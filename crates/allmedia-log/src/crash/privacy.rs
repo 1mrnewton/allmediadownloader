@@ -197,6 +197,14 @@ fn header_value(lower: &str, after: usize) -> Option<(usize, usize)> {
     } else {
         lower.len()
     };
+    // The name may be a part of a login or an address. Without its `@` nobody
+    // knows it for one, and what stands before the name would stay.
+    let is_space = char::is_whitespace;
+    let word = rest.split(is_space).next().unwrap_or_default();
+    if word.contains('@') || word.contains("%40") {
+        let before = lower[..after].rsplit(is_space).next().unwrap_or_default();
+        return Some((after - before.len(), end));
+    }
     Some((start, end))
 }
 
@@ -416,6 +424,8 @@ mod tests {
             ("no \"cookie\" header in\nS", "no \"cookie\" …"),
             ("cookie: this one:\nS", "cookie: …"),
             ("cookie.value: S", "cookie…"),
+            ("mail S.cookies@h.test: no", "mail …"),
+            ("to ftp:/S-cookie:S@h.test/x\nnext", "to …\nnext"),
             ("cookie::Jar: S\nnext", "cookie::Jar: …\nnext"),
             ("cookie_header=S", "cookie_header=…"),
             ("COOKIE => S", "COOKIE => …"),
@@ -596,6 +606,11 @@ mod tests {
         ] {
             texts.push(format!("bad {name} {text}"));
         }
+        // A login with that word in it.
+        for text in ["https://SECRET", "SECRET", "x=1 SECRET"] {
+            texts.push(format!("{text}{name}@h.test/v?t=SECRET"));
+            texts.push(format!("{text}{name}:SECRET@h.test/v: refused"));
+        }
         // A line that was folded.
         texts.push(format!(
             "GET /\n{name}: sid=SECRET;\n b=SECRET\n\tc=SECRET\nHost: a"
@@ -708,6 +723,8 @@ mod tests {
             "cookie",
             "cookie=a ",
             "Cookie: a\n",
+            "cookie ",
+            "cookie:a@b\n",
             "/Users/am",
             "a@b?",
             "[",
