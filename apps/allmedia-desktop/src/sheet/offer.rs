@@ -7,7 +7,7 @@
 
 use std::{cmp::Reverse, path::PathBuf, sync::Arc, time::Duration};
 
-use allmedia_core::{Format, FormatKind, Inspection, MediaInfo, Playlist, PlaylistEntry};
+use allmedia_core::{Format, FormatKind, Inspection, MediaInfo, Playlist, PlaylistEntry, Protocol};
 use gpui::{Image, SharedString};
 
 use super::{
@@ -145,6 +145,17 @@ pub(crate) struct FormatOffer {
     pub(crate) reason: Option<Reason>,
 }
 
+impl FormatOffer {
+    /// Whether the two can't be told apart, because the page says nothing of
+    /// either.
+    fn looks_like(&self, other: &Self) -> bool {
+        let unknown = |of: &Self| {
+            of.quality.is_none() && of.bitrate_kbps.is_none() && of.size == Size::Unknown
+        };
+        unknown(self) && unknown(other) && self.kind == other.kind && self.format == other.format
+    }
+}
+
 /// A language the video is spoken in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SoundOffer {
@@ -218,6 +229,16 @@ impl Offer {
         let several_sounds = sounds(info).len() > 1;
         let mut formats: Vec<&Format> = info.formats.iter().collect();
         formats.sort_by_key(|format| Reverse(rank(format)));
+        let rows = formats.iter().map(|format| FormatOffer {
+            id: format.id.clone(),
+            quality: quality(format).map(Into::into),
+            kind: format.kind,
+            format: words::format_facts(format, several_sounds).into(),
+            bitrate_kbps: format.tbr_kbps.filter(|kbps| *kbps > 0),
+            size: Size::of(format, info.duration_ms),
+            reason: reason(format),
+        });
+        let rows = rows.collect();
         Self {
             title: Some(title(info)),
             uploader: info.uploader.as_ref().and_then(|by| one_line(&by.name)),
@@ -231,18 +252,7 @@ impl Offer {
                 .collect(),
             contents: Contents::One {
                 duration: duration(info),
-                formats: formats
-                    .into_iter()
-                    .map(|format| FormatOffer {
-                        id: format.id.clone(),
-                        quality: quality(format).map(Into::into),
-                        kind: format.kind,
-                        format: words::format_facts(format, several_sounds).into(),
-                        bitrate_kbps: format.tbr_kbps.filter(|kbps| *kbps > 0),
-                        size: Size::of(format, info.duration_ms),
-                        reason: reason(format),
-                    })
-                    .collect(),
+                formats: told_apart(rows, &formats),
                 sounds: sounds(info),
                 subtitles: subtitles(info),
             },
@@ -511,6 +521,30 @@ fn quality(format: &Format) -> Option<String> {
     })
 }
 
+/// The rows of these formats. Those that would look the same go by the names
+/// of their files.
+fn told_apart(rows: Vec<FormatOffer>, formats: &[&Format]) -> Vec<FormatOffer> {
+    let is_alone = |at: usize| {
+        let mut others = rows.iter().enumerate().filter(|(ix, _)| *ix != at);
+        !others.any(|(_, row)| row.looks_like(&rows[at]))
+    };
+    let named = |(at, (row, format)): (usize, (&FormatOffer, &&Format))| {
+        let mut row = row.clone();
+        if let Some(name) = file_name(format).filter(|_| !is_alone(at)) {
+            row.format = words::short_name(name).into();
+        }
+        row
+    };
+    rows.iter().zip(formats).enumerate().map(named).collect()
+}
+
+/// The name of the file in its link. The pieces of a stream have none that
+/// tells anything.
+fn file_name(format: &Format) -> Option<&str> {
+    let name = format.url.path_segments()?.next_back()?;
+    (format.protocol == Protocol::Http && name.contains('.')).then_some(name)
+}
+
 /// The languages of the sounds, each once, in the site's order.
 fn sounds(info: &MediaInfo) -> Vec<SoundOffer> {
     let mut sounds: Vec<SoundOffer> = Vec::new();
@@ -744,6 +778,41 @@ mod tests {
         assert_eq!(sound.kind, FormatKind::AudioOnly);
         assert_eq!(sound.quality, None);
         assert_eq!(sound.format, "M4A · AAC");
+    }
+
+    #[test]
+    fn formats_nothing_is_told_of_are_known_by_their_files() {
+        let bare = |name: &str| {
+            let mut format = format(name, FormatKind::Muxed);
+            format.url = url(&format!("https://cdn.example.com/talk/{name}?token=secret"));
+            (format.width, format.height) = (None, None);
+            (format.tbr_kbps, format.filesize) = (None, None);
+            format
+        };
+        let shown = |formats: &[Format]| -> Vec<String> {
+            let offer = offer(&media(formats.to_vec()));
+            offer
+                .formats()
+                .iter()
+                .map(|f| f.format.to_string())
+                .collect()
+        };
+        const FACTS: &str = "MP4 · H.264 · AAC";
+        let [low, high] = ["low.mp4", "high.mp4"].map(bare);
+        assert_eq!(shown(&[low.clone(), high.clone()]), ["low.mp4", "high.mp4"]);
+        assert_eq!(shown(&[low.clone()]), [FACTS], "alone it needs no name");
+
+        // One word of the page is enough.
+        let mut told = high;
+        told.tbr_kbps = Some(800);
+        assert_eq!(shown(&[told, low]), [FACTS, FACTS]);
+        // And without a name there is nothing to go by.
+        assert_eq!(shown(&["play", "watch"].map(bare)), [FACTS, FACTS]);
+        let streams = ["a.m3u8", "b.m3u8"].map(|name| Format {
+            protocol: Protocol::Hls,
+            ..bare(name)
+        });
+        assert_eq!(shown(&streams), [FACTS, FACTS]);
     }
 
     #[test]

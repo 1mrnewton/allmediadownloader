@@ -145,6 +145,20 @@ pub(super) fn format_facts(format: &Format, with_language: bool) -> String {
     )
 }
 
+/// A file name that fits its column of the table. The end stays, where names
+/// of one video mostly differ.
+pub(super) fn short_name(name: &str) -> String {
+    const START: usize = 6;
+    const END: usize = 13;
+    let len = name.chars().count();
+    if len <= START + 1 + END {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(START).collect();
+    let end: String = name.chars().skip(len - END).collect();
+    format!("{start}…{end}")
+}
+
 /// A codec as people write it, from the way manifests write it.
 fn codec_name(codec: &str) -> Option<String> {
     let codec = codec.trim();
@@ -337,6 +351,20 @@ mod tests {
             assert_eq!(codec_name(codec).as_deref(), Some(name), "{codec}");
         }
         assert_eq!(codec_name("none"), None);
+    }
+
+    #[test]
+    fn a_long_file_name_keeps_its_end() {
+        assert_eq!(short_name("talk.mp4"), "talk.mp4");
+        assert_eq!(short_name("a-talk-in-1080p.mp4"), "a-talk-in-1080p.mp4");
+        assert_eq!(
+            short_name("the-talk-of-the-year-1080p.mp4"),
+            "the-ta…ear-1080p.mp4"
+        );
+        assert_eq!(
+            short_name("Ɛyɛ-asɛm-a-ɛyɛ-dɛ-paa-360p.mp4"),
+            "Ɛyɛ-as…-paa-360p.mp4"
+        );
     }
 
     #[test]
