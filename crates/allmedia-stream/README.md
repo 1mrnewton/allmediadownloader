@@ -333,22 +333,24 @@ stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
 piece. The test fails at 200 MB.
 
 For DASH, `max_resolved_bytes` counts twice. First, while a manifest is read:
-its text, which can be three times as long as what the server sent when it is
-in another encoding than UTF-8, whatever is copied out of it, and all that is
-made from it. Elements and attributes have limits of their own and come to
-64 MB at most. Then, once text and elements are gone, for the links of the one
-track that is fetched. So the worst manifest is one that uses up all three.
+its text, whatever is copied out of it, and all that is made from it. Elements
+and attributes have limits of their own and come to 32 MB at most. Then, once
+text and elements are gone, for the links of the one track that is fetched. So
+the worst manifest is one that uses up all three. In another encoding than
+UTF-8 a text can be three times as long as what the server sent. It has to keep
+to `max_playlist_bytes` like any other.
 
-The test reads twenty manifests that use up one of the limits or several at
-once, measured on macOS on 2026-12-26 in debug and release builds. The whole
-process stayed below 140 MB for a plan and below 190 MB for a fetch, with the
-same 200 MB for the test. The most is taken by two with as many elements and
-attributes as the parser reads, 100 000 segments, and a text that grows to
-three times its length: one lists the segments one by one, the other has three
-long timelines beside the track. With the elements and the segments alone it is
-below 145 MB. Manifests that hide a long text in values or cut it up, so that
-it has to be copied, are refused at 120 MB at most, and 16 MiB of nothing but
-attributes at about 60 MB.
+The test reads twenty-eight manifests that use up one of the limits or several
+at once, measured on macOS on 2026-12-26 in debug and release builds. The whole
+process stayed below 120 MB for a plan and below 170 MB for a fetch, with the
+same 200 MB for the test. The most is taken by manifests of the full 16 MiB
+that have as many elements and attributes as the parser reads, 100 000
+segments, and a text that is not in UTF-8: 164 MB with three long timelines
+beside the track, 161 MB when the segments are listed one by one. Two hundred
+more, varied in what fills them and in how long their texts are, stayed at
+164 MB as well. What is refused takes less: 86 MB when the links come to too
+much, 84 MB when the text is too long once it is read, 68 MB with too many
+periods, and 51 MB with nothing but attributes.
 
 A day in two-second segments has 43 200 entries in a timeline, with two or
 three attributes on each: pictures, sound and a second language use a quarter
