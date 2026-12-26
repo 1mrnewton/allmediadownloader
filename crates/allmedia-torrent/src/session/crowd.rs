@@ -840,8 +840,9 @@ impl Crowd {
         self.wires.shutdown().await;
     }
 
-    /// Ends those who look for peers. The DHT forgets us by itself. Trackers get a moment to hear that we
-    /// have left, for as long as the result is waited for.
+    /// Ends those who look for peers. The DHT forgets us by itself. Trackers
+    /// get a moment to hear that we have left, for as long as the result is
+    /// waited for.
     pub(super) fn say_goodbye(&mut self) -> impl Future<Output = ()> + 'static {
         // The task ends when there is nobody left to make a wish. It has a
         // time limit for the trackers; the second is for itself.

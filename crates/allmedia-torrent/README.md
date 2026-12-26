@@ -193,8 +193,9 @@ The first line, the disk queue, the number of jobs and all times are in
   that IP address, before or after.
 - The same IP address with another port is not banned. A household, a school or
   all customers of a mobile network can share one address, and each client there
-  has its own port. But after three such peers from one IP address nobody is let in from there for 5
-  seconds, and twice as long each further time, up to an hour.
+  has its own port. But after three such peers from one IP address nobody is let
+  in from there for 5 seconds, and twice as long each further time, up to an
+  hour.
 - A peer that connects to us can say that it listens at any port. That counts
   only until a tracker, the caller, the DHT or another peer names the same
   address: then the address is dialled like a new one, whatever the peer that
