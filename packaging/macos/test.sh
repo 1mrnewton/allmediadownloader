@@ -89,5 +89,5 @@ fake python3 'echo "licences: a 1.0.0 has no licence text (it says: nothing)" >&
 fake cargo 'case $1 in pkgid) echo "path+file:///a#0.1.0" ;; *) echo "building"; exit 1 ;; esac'
 stops "a crate without a licence" "licences: a 1.0.0 has no licence text (it says: nothing)"
 
-rm -rf "$bin" target/package/new.noindex
+rm -rf "$bin" target/package/new
 exit "$failed"

@@ -22,7 +22,7 @@ packaging/macos/package.sh universal    # for Apple silicon and Intel in one
 
 It needs Rust, Xcode with its Metal compiler (gpui compiles its shaders), and
 what macOS brings. It says what is missing before it builds anything. Nothing
-is installed, and all of it goes to `target/package/<version>-<arch>.noindex`:
+is installed, and all of it goes to `target/package/<version>-<arch>`:
 
 | Result | `arm64` | `universal` |
 |---|---|---|
@@ -34,14 +34,6 @@ is installed, and all of it goes to `target/package/<version>-<arch>.noindex`:
 
 A second run gives the same app, byte for byte and with the same dates. The
 image around it differs, because macOS gives every new volume an id.
-
-The folder's name ends in `.noindex` because macOS finds every app on the disk
-by itself and would offer this one for opening things. Starting it from there
-still tells the system about it. This takes that back:
-
-```sh
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u <the app>
-```
 
 ### In the bundle
 
@@ -103,12 +95,20 @@ By its path, with folders to throw away:
 run=$PWD/target/package/run
 mkdir -p "$run"
 ALLMEDIA_DATA_DIR=$run/data ALLMEDIA_DOWNLOAD_DIR=$run/downloads \
-    target/package/*.noindex/"All Media Downloader.app"/Contents/MacOS/allmedia
+    target/package/<version>-<arch>/"All Media Downloader.app"/Contents/MacOS/allmedia
 ```
 
-AppKit writes a small file to `~/Library/Preferences` even so. Under
-`sandbox-exec` with a profile that has `(deny file-write*)` for all but that
-folder, and `(deny user-preference-write)`, it starts and leaves nothing.
+Two things are left outside of that folder even so:
+
+- AppKit writes a small file to `~/Library/Preferences`. Under `sandbox-exec`
+  with a profile that has `(deny file-write*)` for all but that folder, and
+  `(deny user-preference-write)`, the app starts and leaves no file.
+- macOS puts the app on its list of what can open things. Making the bundle
+  does not do that, only starting it. This takes it off again:
+
+  ```sh
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u <the app>
+  ```
 
 ### Signing and notarization
 

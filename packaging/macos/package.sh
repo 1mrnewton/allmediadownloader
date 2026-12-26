@@ -85,12 +85,12 @@ identifier=$(sed -n 's/^pub(crate) const APP_ID: &str = "\(.*\)";$/\1/p' apps/al
 [ -n "$identifier" ] || fail "APP_ID is not in apps/allmedia-desktop/src/main.rs any more"
 
 work=$root/target/package
-# macOS finds every app on the disk by itself and offers it for opening files
-# and links. Not in folders with this ending, and these are not installed.
-out=$work/$version-$arch.noindex
-new=$work/new.noindex
+out=$work/$version-$arch
+new=$work/new
 image=$file_name-$version-$arch.dmg
-mount=$new/mount
+# Away from the app: when an image is let go, macOS looks through the folder it
+# was in, and puts the apps it finds on its list of what can open things.
+mount=$work/mount
 # What the disk image shows.
 shown=$new/shown
 app="$shown/$name.app"
