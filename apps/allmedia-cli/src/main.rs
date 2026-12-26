@@ -15,6 +15,8 @@ mod info;
 mod link;
 mod log;
 mod paths;
+mod record;
+mod session;
 mod stop;
 mod ui;
 mod wait;

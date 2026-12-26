@@ -1778,6 +1778,92 @@ mod interrupted {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_record_is_set_aside_and_the_download_starts_over() {
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("damaged");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        for (n, aside) in ["damaged.sqlite3", "damaged-2.sqlite3"].iter().enumerate() {
+            let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
+            stop_after(&sandbox, &server, &args, served + 2 * MIB)
+                .await
+                .stopped();
+            let text = format!("no database {n}");
+            let database = sandbox.path("data").join(
+                sandbox
+                    .databases()
+                    .into_iter()
+                    .find(|f| !f.contains("damaged"))
+                    .unwrap(),
+            );
+            std::fs::write(&database, &text).unwrap();
+            let aside = database.with_extension(aside);
+
+            let ran = sandbox.run(&args).ok();
+            let said = format!(
+                "The record of the last run is damaged and can't be used; it is now {}. \
+                 The download starts over. ",
+                aside.display()
+            );
+            assert!(ran.err.contains(&said), "{}", ran.err);
+            assert_eq!(std::fs::read_to_string(&aside).unwrap(), text);
+            // Its notes went with it, and the new record is gone.
+            let mut options = aside.into_os_string();
+            options.push(".options");
+            assert!(Path::new(&options).exists());
+            assert!(!database.exists());
+            let saved = ran.err.split_once("Saved ").unwrap().1;
+            let (saved, _) = saved.split_once(" (4.0 MiB)").unwrap();
+            assert!(std::fs::read(saved).unwrap() == *server.body);
+            std::fs::remove_dir_all(sandbox.path("out")).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_that_is_in_use_or_not_to_be_read_stays() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("not-damaged");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        let database = sandbox.path("data").join(&sandbox.databases()[0]);
+        let good = std::fs::read(&database).unwrap();
+        let left = sandbox.files("data");
+
+        // This process has it. Even a damaged one is not looked at then.
+        std::fs::write(&database, "not mine").unwrap();
+        let mut lock = database.clone().into_os_string();
+        lock.push(".lock");
+        let lock = std::fs::File::create(&lock).unwrap();
+        lock.lock().unwrap();
+        sandbox
+            .run(&args)
+            .fails_with("error: this download is already running in another terminal\n");
+        assert_eq!(std::fs::read(&database).unwrap(), b"not mine");
+        drop(lock);
+        std::fs::write(&database, good).unwrap();
+
+        let rights = |mode| std::fs::set_permissions(&database, Permissions::from_mode(mode));
+        rights(0o000).unwrap();
+        // Root may read anything, so there is nothing to see as root.
+        if std::fs::read(&database).is_err() {
+            sandbox.run(&args).fails_with(&format!(
+                "error: no permission to read the record of this download ({})\n",
+                database.display()
+            ));
+        }
+        rights(0o644).unwrap();
+        assert_eq!(sandbox.files("data"), left);
+        let from = server.state.range_log.lock().unwrap().len();
+        sandbox.run(&args).ok();
+        assert!(!range_starts(&server, from).contains(&0), "it goes on");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_saved_part_that_is_gone_is_not_called_resuming() {
         let server = slow_server(4 * MIB).await;
         let sandbox = Sandbox::new("start-over");

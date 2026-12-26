@@ -43,6 +43,11 @@ impl Stop {
         Self::Failed(Words::new(why))
     }
 
+    /// The record of this download, which no other shares, is open.
+    pub(crate) fn in_use() -> Self {
+        Self::failed("this download is already running in another terminal")
+    }
+
     /// The same, with advice below the error.
     pub(crate) fn with_next(self, next: impl Into<String>) -> Self {
         let add = |words: Words| Words {
@@ -88,7 +93,7 @@ impl From<CoreError> for Stop {
     fn from(e: CoreError) -> Self {
         // Every download has a database of its own, so it is this one.
         if e.is_in_use() {
-            return Self::failed("this download is already running in another terminal");
+            return Self::in_use();
         }
         Self::failed(core_words(&e))
     }
