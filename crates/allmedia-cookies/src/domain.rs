@@ -109,7 +109,8 @@ pub(crate) fn site_of(domain: &str) -> &str {
 }
 
 /// The host in what a user types for a site: `example.com`, or a link to one
-/// of its pages. `www.` is left out, because nobody means it.
+/// of its pages. `www.` is left out, because nobody means it, but not where
+/// what is left would be another site: `www.localhost` is one of its own.
 pub(crate) fn named(site: &str) -> Option<String> {
     let site = site.trim();
     let url = if site.contains("://") {
@@ -119,7 +120,7 @@ pub(crate) fn named(site: &str) -> Option<String> {
     };
     let host = canonical(url.ok()?.host_str()?).ok()?;
     Some(match host.strip_prefix("www.") {
-        Some(rest) if !is_public_suffix(rest) => rest.to_owned(),
+        Some(rest) if rest != "localhost" && !is_public_suffix(rest) => rest.to_owned(),
         _ => host,
     })
 }
@@ -259,6 +260,9 @@ mod tests {
             ("http://127.0.0.1:8080/", "127.0.0.1"),
             ("http://[::1]:8080/", "[::1]"),
             ("localhost:8080", "localhost"),
+            ("www.localhost:8080", "www.localhost"),
+            ("http://a.www.localhost/", "a.www.localhost"),
+            ("www.www.localhost", "www.localhost"),
             // A site that is called that.
             ("www.com", "www.com"),
         ] {
