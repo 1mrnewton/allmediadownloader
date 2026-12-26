@@ -655,6 +655,9 @@ impl Torrent {
         };
         let max = self.shared.max_peers;
         let per_ip = self.shared.max_peers_per_ip;
+        // Those that are under way count as well, or each call would add as
+        // many again.
+        let mut dials = self.addresses.dials_per_ip();
         let is_full = swarm.count() + self.dials.len() >= max
             || self.shared.connections.available_permits() == 0;
         // A seed that nobody uses has to make room for the other torrents.
@@ -663,7 +666,8 @@ impl Torrent {
             false => {
                 is_full
                     && self.addresses.has_ready(now, |address, id, is_seed| {
-                        swarm.may_dial(address, id, is_seed, 0, per_ip)
+                        let others = dials.get(&address.ip()).copied().unwrap_or(0);
+                        swarm.may_dial(address, id, is_seed, others, per_ip)
                     })
             }
         };
@@ -675,14 +679,10 @@ impl Torrent {
         let room = room
             .min(MOST_DIALS.saturating_sub(self.dials.len()))
             .min(self.shared.connections.available_permits());
-        let mut chosen: Vec<SocketAddr> = Vec::new();
         let next = self.addresses.next(room, now, |address, id, is_seed| {
-            let ip = address.ip();
-            let same = chosen.iter().filter(|other| other.ip() == ip).count();
-            let may = swarm.may_dial(address, id, is_seed, same, per_ip);
-            if may {
-                chosen.push(address);
-            }
+            let others = dials.entry(address.ip()).or_default();
+            let may = swarm.may_dial(address, id, is_seed, *others, per_ip);
+            *others += usize::from(may);
             may
         });
         for address in next {
@@ -997,12 +997,14 @@ impl Torrent {
             return false;
         };
         let per_ip = self.shared.max_peers_per_ip;
+        let dials = self.addresses.dials_per_ip();
         !swarm.is_complete()
             && swarm.count() + self.dials.len() < FEW_PEERS.min(self.shared.max_peers)
             && !self
                 .addresses
                 .has_ready(self.now(), |address, id, is_seed| {
-                    swarm.may_dial(address, id, is_seed, 0, per_ip)
+                    let others = dials.get(&address.ip()).copied().unwrap_or(0);
+                    swarm.may_dial(address, id, is_seed, others, per_ip)
                 })
     }
 

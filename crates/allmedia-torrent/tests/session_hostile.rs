@@ -28,6 +28,7 @@ use stranger::{FAST, Stranger, Strangers, babbles, lies, never_answers};
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -707,6 +708,65 @@ async fn attempts_that_take_long_do_not_break_the_limit() {
     assert_eq!((stats.peers, stats.addresses), (4, 4));
     drop(quick);
     closed.shutdown().await;
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn attempts_that_take_long_count_for_their_ip_address() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let info_hash = torrent.info.info_hash();
+    let mut config = config();
+    config.max_peers_per_ip = 2;
+    config.timing.connect = LIMIT * 10;
+    config.timing.redial = LIMIT * 60;
+    let session = host(&torrent, false, config).await;
+    let handle = session.torrents().remove(0);
+
+    // A tracker names many ports of one machine. All of them are open, and
+    // nobody there says a word.
+    let (to_us, mut accepted) = mpsc::channel(20);
+    let mut listeners = JoinSet::new();
+    let mut there = Vec::new();
+    for _ in 0..20 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        there.push(listener.local_addr().unwrap());
+        let to_us = to_us.clone();
+        listeners.spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = to_us.send(socket).await;
+            }
+        });
+    }
+    let source = PeerSource::Tracker;
+    handle.add_peers(source, there).await.unwrap();
+    let mut two = Vec::new();
+    for round in 0..3 {
+        for _ in 0..2 {
+            let socket = timeout(LIMIT, accepted.recv()).await.unwrap();
+            two.push(socket.unwrap());
+        }
+        // The torrent looks for more four times a second.
+        let third = timeout(Duration::from_secs(1), accepted.recv()).await;
+        assert!(third.is_err(), "round {round}");
+        if round < 2 {
+            // They are gone, and others have their turn.
+            two.clear();
+        }
+    }
+    // Nor are there more when these two are connected.
+    let mut peers = Vec::new();
+    for socket in two {
+        peers.push(Stranger::greet(socket, info_hash, FAST).await.unwrap());
+    }
+    until(&handle, "connected", |stats| stats.peers == 2).await;
+    let third = timeout(Duration::from_secs(1), accepted.recv()).await;
+    assert!(third.is_err());
+    // Those that connect to us are counted for themselves.
+    let peer = Stranger::connect(address(&session), info_hash, FAST).await;
+    peers.push(peer.unwrap());
+    until(&handle, "one more", |stats| stats.peers == 3).await;
+    drop(peers);
+    listeners.shutdown().await;
     stop([session]).await;
 }
 

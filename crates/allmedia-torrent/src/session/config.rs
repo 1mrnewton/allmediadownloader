@@ -27,8 +27,10 @@ pub struct SessionConfig {
     pub max_connections: usize,
     /// Connections of one torrent. The default is 50.
     pub max_peers: usize,
-    /// Connections one IP address may open to a torrent. Several people can
-    /// share an address, but nobody needs many. The default is 8.
+    /// Connections one IP address may open to a torrent, and also how many a
+    /// torrent opens to one IP address, with the attempts that are under
+    /// way. Each of the two has its own count. Several people can share an
+    /// address, but nobody needs many. The default is 8.
     pub max_peers_per_ip: usize,
     /// How many threads may read, write and check pieces at the same time,
     /// for all torrents together. The default is 8.

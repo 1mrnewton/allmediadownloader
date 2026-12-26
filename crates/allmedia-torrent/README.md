@@ -104,7 +104,7 @@ Whatever is slow makes the others wait instead of filling the memory:
 
 | What | Limit |
 |---|---|
-| Connections of a session, of a torrent, and those one IP address may open to a torrent | 200, 50, 8 |
+| Connections of a session, of a torrent, and of a torrent with one IP address | 200, 50, and 8 in each direction, counting attempts |
 | Connections without a whole handshake | 64, and 8 from one IP address |
 | Bytes of a torrent that wait for the disk | 16 MiB, then nothing new is asked for; twice that, then nothing is read |
 | Bytes of blocks between the disk and one peer | 256 KiB |

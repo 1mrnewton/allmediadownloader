@@ -256,6 +256,17 @@ impl Addresses {
         self.entries.values().filter(is_claimed).count()
     }
 
+    /// How many attempts are under way to each IP address.
+    pub(super) fn dials_per_ip(&self) -> HashMap<IpAddr, usize> {
+        let mut dials = HashMap::new();
+        for (address, entry) in &self.entries {
+            if entry.state == State::Dialling {
+                *dials.entry(address.ip()).or_default() += 1;
+            }
+        }
+        dials
+    }
+
     /// True if [`next`](Self::next) would give an address, if there were room
     /// for one.
     pub(super) fn has_ready(
@@ -462,6 +473,23 @@ mod tests {
         assert_eq!(addresses.next(9, at(0), all), [address(2)]);
         assert!(addresses.next(9, at(0), all).is_empty());
         assert!(!addresses.has_ready(at(1_000), all));
+    }
+
+    #[test]
+    fn attempts_are_counted_for_each_ip_address() {
+        let mut addresses = with(1..=4);
+        let elsewhere = SocketAddr::from(([10, 0, 0, 2], 1));
+        addresses.add(elsewhere, PeerSource::Caller);
+        assert!(addresses.dials_per_ip().is_empty());
+        assert_eq!(addresses.next(9, at(0), all).len(), 5);
+        // One is there, one is not, and for one there was no room.
+        addresses.connected(address(1), PeerId::new([1; 20]));
+        addresses.ended(address(2), at(0), false);
+        addresses.released(address(3), at(0));
+        let dials = [(address(4).ip(), 1), (elsewhere.ip(), 1)];
+        assert_eq!(addresses.dials_per_ip(), HashMap::from(dials));
+        addresses.release_dialled(at(0));
+        assert!(addresses.dials_per_ip().is_empty());
     }
 
     #[test]

@@ -341,8 +341,9 @@ impl Swarm {
     }
 
     /// True if it is of use to dial an address: `id` was there the last time,
-    /// and `is_seed` if it had every piece. `others` are being dialled from
-    /// the same IP address, and `per_ip` may be.
+    /// and `is_seed` if it had every piece. `others` are being dialled at the
+    /// same IP address; with those we have dialled before there may be
+    /// `per_ip`.
     pub(super) fn may_dial(
         &self,
         address: SocketAddr,
