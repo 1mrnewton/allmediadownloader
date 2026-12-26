@@ -963,6 +963,53 @@ fn dolby_channels(mask: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// The timeline or the list that each encoding of the first set has, by
+    /// its place in memory.
+    fn places(description: &str, encodings: &str) -> Vec<*const ()> {
+        let text = format!(
+            "<MPD><Period><AdaptationSet>{description}{encodings}</AdaptationSet></Period></MPD>"
+        );
+        let address = Url::parse("https://media.example/m.mpd").unwrap();
+        let manifest = parse(&text, &address, &Limits::default()).unwrap();
+        let encodings = &manifest.periods[0].adaptation_sets[0].representations;
+        let place = |encoding: &Representation| match &encoding.addressing {
+            Addressing::SegmentList(list) => Arc::as_ptr(&list.entries).cast(),
+            Addressing::SegmentTemplate(template) => match &template.schedule.timing {
+                Some(Timing::Timeline(timeline)) => Arc::as_ptr(timeline).cast(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        encodings.iter().map(place).collect()
+    }
+
+    /// A timeline or a list on a set may have 100 000 entries, and the set
+    /// 10 000 encodings. There is one of it for all of them, also when they
+    /// add something of their own.
+    #[test]
+    fn encodings_share_the_timeline_or_the_list_of_their_set() {
+        let timeline = "<SegmentTemplate media='$Time$'><SegmentTimeline><S d='1'/><S d='2'/>\
+            </SegmentTimeline></SegmentTemplate>";
+        let list = "<SegmentList duration='1'><SegmentURL media='a'/><SegmentURL media='b'/>\
+            </SegmentList>";
+        for (description, own) in [
+            (timeline, "<SegmentTemplate timescale='7'/>"),
+            (list, "<SegmentList timescale='7'/>"),
+        ] {
+            let encodings = format!(
+                "<Representation id='a'/><Representation id='b'/>\
+                 <Representation id='c'>{own}</Representation>\
+                 <Representation id='d'>{own}</Representation>"
+            );
+            let places = places(description, &encodings);
+            assert_eq!(places, [places[0]; 4], "{description}");
+        }
+        // One with a timeline of its own has that.
+        let own = format!("<Representation/><Representation>{timeline}</Representation>");
+        let places = places(timeline, &own);
+        assert_ne!(places[0], places[1]);
+    }
+
     #[test]
     fn dolby_masks_count_pairs_twice() {
         for (mask, channels) in [

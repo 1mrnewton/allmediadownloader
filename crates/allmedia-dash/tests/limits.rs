@@ -339,41 +339,6 @@ fn a_day_in_two_second_segments_is_far_below_the_limits() {
     );
 }
 
-/// A long timeline on a set, and as many encodings as may be: what they
-/// share is neither copied nor gone through again for each.
-#[test]
-fn many_encodings_share_one_long_timeline() {
-    let entries = "<S d='1'/>".repeat(100_000);
-    let list = "<SegmentURL media='a' mediaRange='0-1'/>".repeat(100_000);
-    let encodings = "<Representation id='v'/>".repeat(9_000);
-    let several = "<SegmentTemplate timescale='7'/>";
-    for (description, inner) in [
-        (timeline(&entries), String::new()),
-        (timeline(&entries), several.to_owned()),
-        (format!("<SegmentList>{list}</SegmentList>"), String::new()),
-    ] {
-        let encodings = if inner.is_empty() {
-            encodings.clone()
-        } else {
-            format!("<Representation id='v'>{inner}</Representation>").repeat(9_000)
-        };
-        let read = |encodings: &str| {
-            let text = format!(
-                "<MPD><Period><AdaptationSet>{description}{encodings}</AdaptationSet></Period></MPD>"
-            );
-            let start = Instant::now();
-            let manifest = parse(&text, &address()).unwrap();
-            let took = start.elapsed();
-            assert_eq!(count(&manifest), 100_000);
-            took
-        };
-        // Going through the entries for each of them would take thousands
-        // of times as long as for one.
-        let (one, all) = (read("<Representation id='v'/>"), read(&encodings));
-        assert!(all < one * 100, "{one:?} for one, {all:?} for 9000");
-    }
-}
-
 /// A long text on the set, and as many encodings as may be: each keeps its
 /// own copy of what it describes itself with, so that must be short.
 #[test]
