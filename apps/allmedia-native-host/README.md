@@ -60,10 +60,11 @@ To the extension:
   half of a surrogate pair (`"\ud83d"`, which JavaScript has where a script cut
   an emoji in two) becomes U+FFFD, and so does a NUL in a title and any control
   character in a name. One that is no text at all is dropped. A page title of
-  more than 2 KiB is cut.
+  more than 2 KiB is cut, and so is a file name of more than 1 KiB, which keeps
+  its ending (`.zip`, `.tar.gz`).
 - `url` and `page_url` have to be right. A half pair, a control character or
-  more than 16 KiB in one of them is a `bad_request`, and so is every other text
-  that is too long.
+  more than 16 KiB in one of them is a `bad_request`. So is a header that goes
+  on and has a line break, a NUL or more than 32 KiB in its value.
 
 Stdout has nothing but these messages. Errors go to stderr, one line each,
 without a link, title or header in them. The program ends with code 0 when

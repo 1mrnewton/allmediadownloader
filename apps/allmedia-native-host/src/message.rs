@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use allmedia_ipc::{Header, Link, MAX_TITLE, Request};
+use allmedia_ipc::{Header, Link, MAX_FILE_NAME, MAX_TITLE, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -21,6 +21,10 @@ const HEADERS: [&str; 7] = [
     "Accept",
     "Accept-Language",
 ];
+
+/// The longest ending of a file name, in bytes. What follows the last dot of
+/// a longer one is a part of a sentence.
+const MAX_ENDING: usize = 32;
 
 /// The longest text of an answer, in characters. The app keeps to it already;
 /// one of another build might not, and the browser takes no long messages.
@@ -134,6 +138,35 @@ fn title(text: Option<&RawValue>) -> Option<String> {
     Some(title)
 }
 
+/// The name for the file. The app cuts it to what a disk takes; here it only
+/// has to get through, with the ending that says what the file is.
+fn file_name(text: Option<&RawValue>) -> Option<String> {
+    let mut name = repaired(text, char::is_control)?;
+    if name.len() > MAX_FILE_NAME {
+        let ending = ending(&name).to_owned();
+        name.truncate(boundary(&name, MAX_FILE_NAME - ending.len()));
+        name.push_str(&ending);
+    }
+    Some(name)
+}
+
+/// The end of a file name from its last dot on, or from the one before `tar`:
+/// `.zip`, `.tar.gz`. Empty if there is none.
+fn ending(name: &str) -> &str {
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return "";
+    };
+    let tar = stem.len().saturating_sub(4);
+    let packed = stem
+        .get(tar..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(".tar"));
+    let ending = &name[if packed { tar } else { stem.len() }..];
+    if ending.len() > MAX_ENDING {
+        return "";
+    }
+    ending
+}
+
 /// The last place between two characters that is not behind `max`.
 fn boundary(text: &str, max: usize) -> usize {
     let mut end = text.len().min(max);
@@ -141,10 +174,6 @@ fn boundary(text: &str, max: usize) -> usize {
         end -= 1;
     }
     end
-}
-
-fn file_name(text: Option<&RawValue>) -> Option<String> {
-    repaired(text, char::is_control)
 }
 
 /// The text, with U+FFFD for each character that `bad` finds and for each half
@@ -399,6 +428,46 @@ mod tests {
         let more = r#"[{"name":"Cookie","value":"a=1","binaryValue":null,"new":[{}]}]"#;
         let kept = [Header::new("Cookie", "a=1")];
         assert_eq!(one_link("headers", more).headers, kept);
+    }
+
+    #[test]
+    fn a_long_name_loses_the_end_of_its_stem_and_keeps_its_ending() {
+        let long = "é".repeat(MAX_FILE_NAME);
+        let cut = |name: &str| {
+            let link = one_link("file_name", &serde_json::to_string(name).unwrap());
+            link.file_name.unwrap()
+        };
+        for (ending, kept) in [
+            (".zip", ".zip"),
+            (".TAR.GZ", ".TAR.GZ"),
+            (".user.js", ".js"),
+            (".é", ".é"),
+            ("", ""),
+        ] {
+            // An even and an odd number of bytes before the ending.
+            for start in ["", "a"] {
+                let name = cut(&format!("{start}{long}{ending}"));
+                // As long as it can be with whole characters.
+                assert!(name.len() + 1 >= MAX_FILE_NAME, "{ending}: {}", name.len());
+                let stem = name.strip_suffix(kept).unwrap();
+                assert_eq!(stem, &format!("{start}{long}")[..stem.len()], "{ending}");
+            }
+        }
+        // The last dot is one of a sentence.
+        let name = format!("No. 1 {long}");
+        assert_eq!(cut(&name), name[..MAX_FILE_NAME]);
+        let name = format!("{long}. {}", "and more ".repeat(4));
+        assert_eq!(cut(&name), long[..MAX_FILE_NAME]);
+        // Nothing but an ending.
+        let name = format!(".{long}");
+        assert_eq!(cut(&name), name[..MAX_FILE_NAME - 1]);
+
+        // One that just fits is left as it is, and one that a repair makes too
+        // long is not.
+        let name = format!("{}.zip", "a".repeat(MAX_FILE_NAME - 4));
+        assert_eq!(cut(&name), name);
+        let name = format!("{}\n.zip", "a".repeat(MAX_FILE_NAME - 5));
+        assert_eq!(cut(&name), format!("{}.zip", "a".repeat(MAX_FILE_NAME - 5)));
     }
 
     #[test]
