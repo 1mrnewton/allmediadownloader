@@ -1,6 +1,6 @@
 //! Why a download failed, as a kind a UI can act on plus words for the user.
 
-use std::{error::Error, fmt, io};
+use std::{error::Error, fmt, io, path::Path};
 
 use allmedia_assemble::{AssembleError, PartError};
 use allmedia_engine::EngineError;
@@ -151,6 +151,28 @@ pub enum DiskProblem {
     /// Any other, also one from a newer version of the app.
     #[serde(other)]
     Other,
+}
+
+impl DiskProblem {
+    /// The same problem after a look at `folder`, where the file goes. The
+    /// errors do not tell this much: "not found" can be the folder or a file
+    /// in it. And where a disk is not connected, making the folder anew is
+    /// refused, because the place for disks belongs to the system.
+    pub(crate) fn of_folder(self, folder: &Path) -> Self {
+        if matches!(self, Self::Full { .. }) {
+            return self;
+        }
+        match std::fs::metadata(folder) {
+            Ok(found) if !found.is_dir() => Self::MissingFolder,
+            Ok(_) if self == Self::MissingFolder => Self::Other,
+            Ok(_) => self,
+            Err(e) => match Self::from(&e) {
+                Self::MissingFolder => Self::MissingFolder,
+                // It may be there, and nobody can look.
+                _ => self,
+            },
+        }
+    }
 }
 
 impl From<&io::Error> for DiskProblem {

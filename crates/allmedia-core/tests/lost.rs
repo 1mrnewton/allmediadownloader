@@ -233,6 +233,60 @@ async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
     }
 }
 
+/// As with a disk that is not connected: its folder is not there, and nobody
+/// but the system may make one in that place.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_folder_that_cannot_be_made_is_missing_and_not_forbidden() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Setup::new("lost-disk").await;
+    let disks = s.dir.join("disks");
+    let folder = disks.join("mine/downloads");
+    std::fs::create_dir_all(&folder).unwrap();
+    let allow = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let add = async || {
+        let request = AddRequest {
+            dir: Some(folder.clone()),
+            ..AddRequest::new(s.server.url())
+        };
+        s.core.add(request).await.unwrap()
+    };
+    let problem = async |id| {
+        expect_failure(&s.core, id, FailureKind::Disk).await;
+        job(&s.core, id).await.details.facts.disk
+    };
+
+    hold_back(&s.server);
+    let id = add().await;
+    wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+    let had = s.pauses(id).await.downloaded;
+    let_through(&s.server);
+    let away = s.dir.join("away");
+    std::fs::rename(disks.join("mine"), &away).unwrap();
+    allow(&disks, 0o555);
+    s.core.resume(id).await.unwrap();
+    assert_eq!(problem(id).await, Some(DiskProblem::MissingFolder));
+    assert_eq!(job(&s.core, id).await.details.out_of_reach, Some(had));
+    let new = add().await;
+    assert_eq!(problem(new).await, Some(DiskProblem::MissingFolder));
+
+    // It is back, and closed to the app: itself, or the way to it.
+    allow(&disks, 0o755);
+    std::fs::rename(&away, disks.join("mine")).unwrap();
+    for closed in [&folder, &disks] {
+        allow(closed, 0o000);
+        s.core.resume(new).await.unwrap();
+        let problem = problem(new).await;
+        allow(closed, 0o755);
+        assert_eq!(problem, Some(DiskProblem::NoPermission), "{closed:?}");
+    }
+    assert!(s.completes(id).await == *s.server.body);
+    s.core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partial_file_that_was_replaced_is_somebody_elses() {
     let s = Setup::new("lost-replaced").await;

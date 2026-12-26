@@ -86,7 +86,7 @@ use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
     JobDetails, JobRange, JobView, PlaylistPlace, Settings,
     choice::Offer,
-    failure::{DiskProblem, RunFailure},
+    failure::RunFailure,
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
@@ -715,14 +715,7 @@ impl Actor {
         let RunFailure { failure, .. } = failure.into();
         if let Some(entry) = self.jobs.get_mut(&id) {
             let mut facts = failure.facts;
-            // "Not found" can be the folder, or one file in it. Which one
-            // the errors do not say.
-            if let Some(DiskProblem::MissingFolder | DiskProblem::Other) = facts.disk {
-                facts.disk = Some(match entry.folder().is_dir() {
-                    true => DiskProblem::Other,
-                    false => DiskProblem::MissingFolder,
-                });
-            }
+            facts.disk = facts.disk.map(|problem| problem.of_folder(entry.folder()));
             entry.meta.failure = Some(failure.kind);
             entry.meta.facts = facts;
         }
