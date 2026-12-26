@@ -50,7 +50,7 @@ use cutlass_mpegts::{
 use super::{
     Frame, LARGEST,
     sets::{Codec, Description, Opening, Place, Refused, Sets},
-    times::SHARE,
+    times::{AHEAD, SHARE},
 };
 
 /// The length of a picture when nothing says how long it is: a thirtieth
@@ -262,15 +262,29 @@ impl Picture {
         }
     }
 
-    /// Whether one wrong bit explains that a picture waits so long to be shown.
+    /// Whether one wrong bit explains that a picture waits so long to be shown,
+    /// or it says that it does so for longer than any may.
     fn is_flipped(&self, at: usize) -> bool {
         let Packet { dts, pts, .. } = self.held[at].frame.packet;
+        let wait = pts.saturating_sub(dts);
         let usual = dts.saturating_add(self.delay.unwrap_or(0));
         let is_there = |(worth, show): (i64, i64)| {
             // Others may be shown before it that are decoded later.
             (show - usual).abs() <= ROUNDING.max(worth / SHARE)
         };
-        one_bit_off(pts).any(is_there)
+        // Those that are decoded after it are shown at about the pace they are
+        // decoded at. When none of that takes so long, any place among them
+        // will do.
+        let decodes = self.held.iter().map(|held| held.frame.packet.dts);
+        let steps = decodes.clone().skip(1).zip(decodes.clone());
+        let step = steps.map(|(next, decode)| next - decode).max();
+        let step = step.unwrap_or(0).max(self.step);
+        let end = decodes.max().unwrap_or(dts);
+        let end = end.saturating_add(step.saturating_mul(3)).max(usual) + SECOND;
+        let is_among = |(_, show)| (dts..=end).contains(&show);
+        wait > AHEAD
+            || one_bit_off(pts).any(is_there)
+            || (wait > MINUTE && pts > end && one_bit_off(pts).any(is_among))
     }
 
     /// Whether a picture that waits would be shown after this time.

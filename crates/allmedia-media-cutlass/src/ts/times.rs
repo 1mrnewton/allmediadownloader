@@ -85,7 +85,7 @@ const RUN: u32 = 32;
 
 /// How long before a picture is shown it may be decoded: five minutes. That
 /// is two pictures that stand for as long as any do.
-const AHEAD: i64 = 300 * SECOND;
+pub(crate) const AHEAD: i64 = 300 * SECOND;
 
 /// The most that may lie between the last sound of one file and the first of
 /// the next for the sound to have gone on, when nothing says how far its PES
@@ -724,6 +724,7 @@ impl Times {
             |slack| line.covers(Which::Sound, sign.file, |sound| sign.is_among(sound, slack));
         match (before, after) {
             _ if self.is_shown_between(around)
+                || self.is_shown_before(around)
                 || self.is_decoded_too_early(around, line)
                 || self.starts_late(around, line) =>
             {
@@ -804,6 +805,20 @@ impl Times {
             && is_late(next)
             && distance(at, show) >= -ROUNDING
             && distance(show, next) >= -SECOND
+    }
+
+    /// Whether a picture would be decoded after it is shown, or far too early,
+    /// and one bit puts that between the one before it in its file and the
+    /// moment it is shown.
+    fn is_shown_before(&self, around: &Around) -> bool {
+        let last = self.at.filter(|_| !around.is_new_file);
+        let Some((at, show)) = last.zip(around.sign.show) else {
+            return false;
+        };
+        let is_between = |time| distance(at, time) > 0 && distance(time, show) >= 0;
+        (0..=AHEAD).contains(&distance(at, show))
+            && !(-ROUNDING..=AHEAD).contains(&distance(around.time, show))
+            && is_one_bit_off(around.time, is_between)
     }
 
     /// When the first picture of a clock is shown, if that is before it is
