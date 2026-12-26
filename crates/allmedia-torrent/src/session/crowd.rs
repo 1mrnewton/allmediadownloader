@@ -21,6 +21,7 @@ use super::addresses::{Addresses, PeerSource, usable};
 use super::bans::Bans;
 use super::config::Timing;
 use super::disk::Places;
+use super::exchange::Exchange;
 use super::handle::{PeerInfo, TorrentStats};
 use super::listener::{Arrival, OFFERED, Place};
 use super::swarm::{Counters, Gone, Link, Newcomer, Swarm, Why};
@@ -47,6 +48,10 @@ const FEW_PEERS: usize = 10;
 /// While it still needs peers to download from, a torrent keeps one of so
 /// many places free of those that connect to us. They can be anybody.
 const KEPT_FREE: usize = 4;
+
+/// So many addresses from other peers wait to be dialled. There are more where
+/// they came from, and with few at a time it shows early who lies.
+const MOST_EXCHANGED: usize = 50;
 
 /// A new address may take the place of a useless peer so often.
 const EVICT_EVERY: Duration = Duration::from_secs(10);
@@ -321,6 +326,7 @@ impl Crowd {
                 self.gone(gone, now);
             }
         }
+        self.take_exchanged();
         if std::mem::take(&mut self.is_dial_due) {
             self.dial();
         }
@@ -335,16 +341,41 @@ impl Crowd {
         source: PeerSource,
         peers: impl IntoIterator<Item = SocketAddr>,
     ) {
-        if self.is_private && !source.is_for_private() {
+        for peer in peers {
+            self.add_peer(source, peer);
+        }
+    }
+
+    /// True if it is a new one that can be dialled.
+    fn add_peer(&mut self, source: PeerSource, peer: SocketAddr) -> bool {
+        let is_new = (source.is_for_private() || !self.is_private)
+            && usable(peer).is_some_and(|peer| !self.shared.bans.is_banned(peer))
+            && self.addresses.add(peer, source);
+        self.is_dial_due |= is_new;
+        is_new
+    }
+
+    /// Takes some of what other peers have told, if peers are wanted.
+    fn take_exchanged(&mut self) {
+        let waiting = self.addresses.waiting(PeerSource::PeerExchange);
+        let room = MOST_EXCHANGED.saturating_sub(waiting);
+        if !self.is_open || self.is_complete() || room == 0 {
             return;
         }
-        for peer in peers {
-            if let Some(peer) = usable(peer)
-                && !self.shared.bans.is_banned(peer)
+        let Some(exchange) = self.exchange() else {
+            return;
+        };
+        for address in exchange.candidates(room) {
+            if !self.add_peer(PeerSource::PeerExchange, address)
+                && let Some(exchange) = self.exchange()
             {
-                self.is_dial_due |= self.addresses.add(peer, source);
+                exchange.forget(address);
             }
         }
+    }
+
+    fn exchange(&mut self) -> Option<&mut Exchange> {
+        self.swarm.as_mut()?.exchange.as_mut()
     }
 
     fn dial(&mut self) {
@@ -415,6 +446,11 @@ impl Crowd {
     ) {
         let now = self.now();
         self.is_dial_due = true;
+        if self.is_open
+            && let Some(exchange) = self.exchange()
+        {
+            exchange.tried(address, result.is_ok());
+        }
         let (socket, handshake) = match result {
             _ if !self.is_open => {
                 self.addresses.released(address, now);

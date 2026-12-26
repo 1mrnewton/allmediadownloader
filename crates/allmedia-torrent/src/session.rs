@@ -67,6 +67,7 @@ mod config;
 mod crowd;
 mod disk;
 mod error;
+mod exchange;
 mod handle;
 mod listener;
 mod place;
