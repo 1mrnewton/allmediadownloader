@@ -6,10 +6,7 @@
 //! says which parts are there: a promise that progress was kept must not be
 //! wrong.
 
-use std::{
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use std::{fs::Metadata, io::ErrorKind, path::Path};
 
 use allmedia_core::{CoreError, FailureKind, JobView};
 
@@ -158,7 +155,12 @@ fn has_data(job: &JobView) -> bool {
     let mut partial = dest.clone().into_os_string();
     partial.push(".amdpart");
     let parts = dest.with_file_name(format!(".amd-{}", job.id));
-    std::fs::metadata(PathBuf::from(partial)).is_ok_and(|m| m.len() > 0) || parts.is_dir()
+    let is_there = |path: &Path, holds_data: fn(&Metadata) -> bool| match path.metadata() {
+        Ok(found) => holds_data(&found),
+        // What can't be looked at just now is not gone.
+        Err(e) => e.kind() != ErrorKind::NotFound,
+    };
+    is_there(Path::new(&partial), |m| m.len() > 0) || is_there(&parts, Metadata::is_dir)
 }
 
 /// What went wrong in the core itself, or why it couldn't save everything
@@ -228,7 +230,84 @@ fn try_to_write(folder: &Path) -> Result<(), ErrorKind> {
 
 #[cfg(test)]
 mod tests {
+    use allmedia_core::{JobDetails, JobId, JobState};
+
     use super::*;
+
+    const KIB: u64 = 1024;
+
+    /// A failed job whose folder was away at the last try.
+    fn away_job(kind: FailureKind) -> JobView {
+        let mut details = JobDetails::default();
+        details.failure = Some(kind);
+        details.out_of_reach = Some(KIB);
+        JobView {
+            id: JobId::new(),
+            url: "https://x.test/a.bin".into(),
+            name: "a.bin".into(),
+            dest: Some("/no/such/folder/a.bin".into()),
+            state: JobState::Failed { reason: "x".into() },
+            total: Some(4 * KIB),
+            downloaded: 0,
+            created_at: 0,
+            details,
+        }
+    }
+
+    #[test]
+    fn a_saved_part_in_a_folder_that_is_away_is_kept_whatever_the_failure() {
+        let folder = Path::new("/no/such/folder");
+        for (kind, start) in [
+            (
+                FailureKind::NotFound,
+                "The folder /no/such/folder isn't there now. ",
+            ),
+            (
+                FailureKind::Network,
+                "The folder /no/such/folder isn't there now. ",
+            ),
+            (FailureKind::Disk, ""),
+        ] {
+            for (unsaved, end) in [
+                (
+                    None,
+                    ". If the folder comes back, the same command goes on from there.",
+                ),
+                (
+                    Some("no room"),
+                    ", and the progress couldn't be saved: no room. The next run may start over.",
+                ),
+            ] {
+                let failed = explain(&away_job(kind), "x", true, folder, unsaved);
+                assert!(failed.keep, "{kind:?}");
+                let next = failed.stop.words().unwrap().next.clone().unwrap();
+                let part = "The saved part (1.0 KiB of 4.0 KiB) was in it";
+                assert_eq!(next, format!("{start}{part}{end}"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_part_that_cannot_be_looked_at_is_not_gone() {
+        use std::{fs, fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let exe = std::env::current_exe().unwrap();
+        let name = format!("amd-locked-{}", std::process::id());
+        let folder = exe.with_file_name(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.bin.amdpart"), "x").unwrap();
+        let mut job = away_job(FailureKind::Disk);
+        job.dest = Some(folder.join("a.bin"));
+
+        fs::set_permissions(&folder, Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(Left::of(&job, &folder), Left::There);
+        fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(folder.join("a.bin.amdpart")).unwrap();
+        assert_eq!(Left::of(&job, &folder), Left::Nothing);
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(Left::of(&job, &folder), Left::Away);
+    }
 
     #[test]
     fn the_words_of_the_system_lose_their_number() {
