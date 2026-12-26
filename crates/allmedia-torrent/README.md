@@ -540,6 +540,10 @@ rules are the same on every system, so a torrent lands on the same paths
 everywhere. Two files that would land on one path, or a file standing where
 another needs a folder, make the torrent invalid.
 
+Invisible characters that set the direction of writing are dropped. With one
+of them, a program called `photo<U+202E>gpj.exe` looks like `photoexe.jpg` in a
+list of files. The names that the crate gives for showing still have them.
+
 A name that is not UTF-8 keeps every byte on its way to the disk: what is
 plain stays, and the rest (the bytes that are not UTF-8, `%`, and all that
 would become a `_` above) is written as `%XX`. `Песня.mp3` and `Слово.mp3` in Windows-1251
