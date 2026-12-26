@@ -42,7 +42,9 @@ match thumbs.get(request).await {
 
 `Retry-After` counts if it is longer than the 5 minutes, up to an hour. All this
 is remembered in memory only, and `clear` forgets it. So `get` can be called as
-often as the caller likes. Calls for one link share one request.
+often as the caller likes. Calls for one link share one request. A link with a new
+signature counts as another link here, because the server may refuse one and
+answer the other.
 
 ## What is refused
 

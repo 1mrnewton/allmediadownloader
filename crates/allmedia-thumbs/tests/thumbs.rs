@@ -326,6 +326,39 @@ async fn a_refusal_is_remembered_until_the_folder_is_cleared() {
 }
 
 #[tokio::test]
+async fn a_new_signature_does_not_inherit_the_refusal_of_the_old_one() {
+    let signed = |by: &str| format!("/a.jpg?X-Amz-Credential=c&X-Amz-Signature={by}");
+    let server = serve_pages_logged(vec![
+        picture(&signed("old"), b"Request has expired").with_status(403),
+        picture(&signed("new"), JPEG),
+    ])
+    .await;
+    let old = local(&format!("{}{}", server.base, signed("old")));
+    let new = local(&format!("{}{}", server.base, signed("new")));
+
+    let folder = TempFolder::new("signed");
+    let thumbs = folder.thumbs(Limits::default());
+    for _ in 0..2 {
+        assert_eq!(soon(thumbs.get(old.clone())).await.unwrap(), None);
+    }
+    assert_eq!(asked(&server), 1);
+    let thumb = soon(thumbs.get(new.clone())).await.unwrap();
+    assert!(thumb.is_some());
+    // It is one picture, so the old link leads to the file as well.
+    assert_eq!(soon(thumbs.get(old.clone())).await.unwrap(), thumb);
+    assert_eq!(thumbs.cached(&old.url), thumb);
+    assert_eq!(asked(&server), 2);
+    assert_eq!(folder.names().len(), 1);
+
+    // Nor do both share one request.
+    let folder = TempFolder::new("signed-at-once");
+    let thumbs = folder.thumbs(Limits::default());
+    let both = async { tokio::join!(thumbs.get(old), thumbs.get(new)) };
+    let (_, new) = soon(both).await;
+    assert!(new.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn no_reply_is_an_error_and_not_a_missing_picture() {
     let folder = TempFolder::new("away");
     for failed_for in [Duration::ZERO, Duration::from_secs(3600)] {

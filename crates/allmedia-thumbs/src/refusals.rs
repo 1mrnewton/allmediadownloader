@@ -16,7 +16,9 @@ const MOST: usize = 10_000;
 /// A picture as somebody asks for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Ask {
-    pub(crate) key: Key,
+    /// Of the whole link, and not the name of the file: a new signature is a
+    /// new question.
+    pub(crate) link: Key,
     /// Part of the question, because the answer depends on it: a private
     /// address is refused for a public page only.
     pub(crate) page_is_local: bool,
@@ -72,7 +74,7 @@ mod tests {
 
     fn ask(n: usize) -> Ask {
         Ask {
-            key: Key::of(&Url::parse(&format!("https://i.example/{n}")).unwrap()),
+            link: Key::of_whole(&Url::parse(&format!("https://i.example/{n}")).unwrap()),
             page_is_local: false,
         }
     }

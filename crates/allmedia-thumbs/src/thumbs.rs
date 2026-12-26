@@ -90,16 +90,17 @@ impl Thumbs {
     /// Calls for the same link share one request, whatever headers they give.
     /// If one of them is dropped, another goes on.
     pub async fn get(&self, request: ThumbRequest) -> Result<Option<Thumb>, Error> {
-        let ask = Ask {
-            key: Key::of(&request.url),
-            page_is_local: request.page_is_local,
-        };
-        if let Some(thumb) = self.find(&ask.key) {
+        let key = Key::of(&request.url);
+        if let Some(thumb) = self.find(&key) {
             return Ok(Some(thumb));
         }
+        let ask = Ask {
+            link: Key::of_whole(&request.url),
+            page_is_local: request.page_is_local,
+        };
         let answer = self.0.join(ask);
-        let answer = answer.get_or_init(|| self.0.answer(ask, &request)).await;
-        answer.clone()
+        let answer = answer.get_or_init(|| self.0.answer(ask, key, &request));
+        answer.await.clone()
     }
 
     /// The picture behind a link if it is in the folder. Asks no server.
@@ -144,9 +145,9 @@ impl Shared {
         answer
     }
 
-    async fn answer(&self, ask: Ask, request: &ThumbRequest) -> Answer {
+    async fn answer(&self, ask: Ask, key: Key, request: &ThumbRequest) -> Answer {
         // Whoever asked before may have been done just now.
-        if let Some(thumb) = self.folder.find(&ask.key, SystemTime::now()) {
+        if let Some(thumb) = self.folder.find(&key, SystemTime::now()) {
             return Ok(Some(thumb));
         }
         let known = lock(&self.refusals).get(&ask, Instant::now());
@@ -166,7 +167,6 @@ impl Shared {
             };
 
         let folder = self.folder.clone();
-        let key = ask.key;
         let kept = on_disk(move || folder.put(key, &header, &picture, SystemTime::now())).await;
         if let Err(e) = &kept {
             debug!(picture = %key, error = %e, "a picture was not kept");
@@ -181,11 +181,11 @@ impl Shared {
         let refusal = match refused {
             // Its text names the link, and logs end up on the disk.
             Refused::Network(e) => {
-                debug!(picture = %ask.key, "no reply");
+                debug!(link = %ask.link, "no reply");
                 Some(Error::from(e))
             }
             refused => {
-                debug!(picture = %ask.key, why = ?refused, "no picture");
+                debug!(link = %ask.link, why = ?refused, "no picture");
                 None
             }
         };

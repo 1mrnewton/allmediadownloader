@@ -60,13 +60,22 @@ const SIGNATURES: [(&[&str], &[&str]); 4] = [
 pub(crate) struct Key([u8; 32]);
 
 impl Key {
+    /// What the file of the picture is called.
     pub(crate) fn of(url: &Url) -> Self {
         let mut link = url.clone();
-        // No server gets to see it.
-        link.set_fragment(None);
         if is_only_signed(&link) {
             link.set_query(None);
         }
+        Self::of_whole(&link)
+    }
+
+    /// With the signature, whatever its kind. For what is known about the link
+    /// and not about the picture: a server refuses a signature that is too
+    /// old, and sends the picture for a new one.
+    pub(crate) fn of_whole(url: &Url) -> Self {
+        let mut link = url.clone();
+        // No server gets to see it.
+        link.set_fragment(None);
         let mut key = [0; 32];
         key.copy_from_slice(digest(&SHA256, link.as_str().as_bytes()).as_ref());
         Self(key)
@@ -148,6 +157,12 @@ mod tests {
             assert_eq!(key(&format!("https://i.example/a.jpg?{query}")), plain);
             let other = key(&format!("https://i.example/b.jpg?{query}"));
             assert_ne!(other, plain, "{query}");
+
+            let signed = Url::parse(&format!("https://i.example/a.jpg?{query}#top")).unwrap();
+            let link = Key::of_whole(&signed);
+            assert_ne!(link, plain, "{query}");
+            let new = signed.as_str().replace("ignature=", "ignature=new");
+            assert_ne!(link, Key::of_whole(&Url::parse(&new).unwrap()), "{query}");
         }
     }
 
