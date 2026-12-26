@@ -391,6 +391,7 @@ impl Actor {
         entry.rec.filename = Some(name.unwrap_or_default().to_string_lossy().into_owned());
         entry.rec.dest = Some(place.dest.clone());
         entry.replace = place.replace;
+        entry.to_release = None;
         entry.meta.released = false;
         if total.is_some() {
             entry.rec.total = total;
@@ -638,6 +639,7 @@ impl Actor {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
+        entry.to_release = None;
         let Some(part) = entry.rec.dest.as_deref().map(part_path) else {
             return;
         };
@@ -653,13 +655,29 @@ impl Actor {
         if self.unsaved.has(id, Part::Meta) {
             if let Some(entry) = self.jobs.get_mut(&id) {
                 entry.meta.released = false;
-                // This is what is to be saved later.
+                // This is what is to be saved later, and then it is tried
+                // again.
                 entry.rec.meta = entry.meta.to_json();
+                entry.to_release = Some(is_ours);
             }
             return;
         }
         if is_ours {
             remove_file_quietly(&part);
+        }
+    }
+
+    /// Gives back the names that [`Actor::release`] could not, now that the
+    /// database takes what it is told. Not that of a job that runs: it may be
+    /// about to take the name again.
+    pub(super) async fn release_the_rest(&mut self) {
+        let is_ready = |(id, entry): (&JobId, &Entry)| {
+            let is_ours = entry.to_release.filter(|_| entry.run.is_none())?;
+            (!self.unsaved.has(*id, Part::Meta)).then_some((*id, is_ours))
+        };
+        let ready: Vec<_> = self.jobs.iter().filter_map(is_ready).collect();
+        for (id, is_ours) in ready {
+            self.release(id, is_ours).await;
         }
     }
 }

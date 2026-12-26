@@ -120,6 +120,9 @@ struct Entry {
     /// A file at the place the user named is to be replaced
     /// ([`crate::AddRequest::replace`]).
     replace: bool,
+    /// Its name is still to be given back, because the database could not be
+    /// told so: `release` waits for that, with this for its `is_ours`.
+    to_release: Option<bool>,
     /// The user removed this job while it was downloading; the removal
     /// completes once the download has stopped. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
@@ -140,6 +143,7 @@ impl Entry {
             run: None,
             meter: SpeedMeter::new(),
             replace: false,
+            to_release: None,
             removing: None,
             told_position: None,
             is_told: true,
@@ -398,7 +402,10 @@ impl Actor {
                 },
                 Some(msg) = self.irx.recv() => self.internal(msg).await,
                 _ = progress.tick() => self.tell().await,
-                _ = save.tick() => self.save_progress().await,
+                _ = save.tick() => {
+                    self.save_progress().await;
+                    self.release_the_rest().await;
+                }
                 () = sleep_until(retry), if retry.is_some() => self.try_again(),
                 () = sleep_until(deadline), if deadline.is_some() => {
                     self.give_up_waiting().await;

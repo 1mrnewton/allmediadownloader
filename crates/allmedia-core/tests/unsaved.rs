@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{AddRequest, Core, CoreConfig, JobId, JobState};
+use allmedia_core::{AddRequest, Core, CoreConfig, FailureKind, JobId, JobState};
 use allmedia_testkit::{ServerConfig, serve};
 use rusqlite::{Connection, OptionalExtension};
 use support::*;
@@ -183,4 +183,57 @@ async fn every_change_a_full_disk_refused_is_saved_when_there_is_room() {
     assert_eq!(states, want);
     again.shutdown().await.unwrap();
     core.shutdown().await.unwrap();
+}
+
+/// The empty file that keeps the name of a download that did not fit. It can
+/// go only when the database knows, and then it does go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_could_not_be_given_back_is_given_back_later() {
+    for by_shutdown in [false, true] {
+        let server = serve(ServerConfig::new(100 * KIB)).await;
+        server.state.announced_len.store(1 << 50, Ordering::SeqCst);
+        let dir = temp_dir("unsaved-name");
+        let mut cfg = with_database(&dir);
+        if by_shutdown {
+            // Nobody else comes to do it.
+            cfg.save_interval = Duration::from_secs(3600);
+        }
+        let core = Core::spawn(cfg.clone()).await.unwrap();
+        let request = AddRequest {
+            paused: true,
+            ..AddRequest::new(server.url())
+        };
+        let id = core.add(request).await.unwrap();
+
+        let other = beside(&cfg);
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        core.resume(id).await.unwrap();
+        expect_failure(&core, id, FailureKind::Disk).await;
+        let part = dir.join("downloads/file.bin.amdpart");
+        assert!(part.exists(), "nobody may take the name yet");
+        other.execute_batch("COMMIT").unwrap();
+
+        if by_shutdown {
+            core.shutdown().await.unwrap();
+            assert!(!part.exists());
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while part.exists() {
+                assert!(Instant::now() < deadline, "it is still there");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            core.shutdown().await.unwrap();
+        }
+        drop(core);
+
+        // Another download has got the name, and keeps it.
+        std::fs::write(&part, "theirs").unwrap();
+        server.state.announced_len.store(0, Ordering::SeqCst);
+        let core = Core::spawn(cfg).await.unwrap();
+        core.resume(id).await.unwrap();
+        let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        assert!(std::fs::read(done.dest.unwrap()).unwrap() == *server.body);
+        assert_eq!(std::fs::read(&part).unwrap(), b"theirs");
+        core.shutdown().await.unwrap();
+    }
 }
