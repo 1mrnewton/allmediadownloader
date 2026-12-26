@@ -17,7 +17,7 @@ use super::{
     menus,
     model::{Filter, Step},
 };
-use crate::{input, paths::Paths, theme::KeyboardNav};
+use crate::{REPOSITORY, input, paths::Paths, theme::KeyboardNav};
 
 actions!(
     allmedia,
@@ -45,6 +45,7 @@ actions!(
         RevealSelected,
         CopyDetails,
         DeleteFiles,
+        ChooseQuality,
         OpenRowMenu,
         TogglePauseAll,
         // The filters.
@@ -71,12 +72,8 @@ actions!(
         // brings one to life puts its handler on the window.
         OpenSettings,
         StartSelectedNow,
-        ChooseQuality,
     ]
 );
-
-const PROJECT_PAGE: &str = env!("CARGO_PKG_REPOSITORY");
-const NEW_ISSUE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new");
 
 /// The parts of the window that keys are bound in: all of it, the link
 /// field, the list, and the buttons of a row in the list.
@@ -124,8 +121,8 @@ pub(super) fn init(main: AnyWindowHandle, cx: &mut App) {
         });
     });
     cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
-    cx.on_action(|_: &OpenHelp, cx| cx.open_url(PROJECT_PAGE));
-    cx.on_action(|_: &ReportProblem, cx| cx.open_url(NEW_ISSUE));
+    cx.on_action(|_: &OpenHelp, cx| cx.open_url(REPOSITORY));
+    cx.on_action(|_: &ReportProblem, cx| cx.open_url(&format!("{REPOSITORY}/issues/new")));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
@@ -134,7 +131,11 @@ pub(super) fn init(main: AnyWindowHandle, cx: &mut App) {
 
 /// An action can arrive from inside the window's own update, where the
 /// window can't be reached a second time, so this waits for its end.
-fn on_window(main: AnyWindowHandle, cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+pub(super) fn on_window(
+    main: AnyWindowHandle,
+    cx: &mut App,
+    f: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
     cx.defer(move |cx| {
         let _ = main.update(cx, |_, window, cx| f(window, cx));
     });
@@ -240,7 +241,11 @@ impl MainView {
             .on_action(|_: &MinimiseWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen());
-        if self.row_menu.is_some() || self.asking.is_some() {
+        if self.row_menu.is_some()
+            || self.asking.is_some()
+            || self.crashed.is_some()
+            || self.choosing.is_open()
+        {
             return root;
         }
         let offers = self.offers();
@@ -294,6 +299,9 @@ impl MainView {
         .when(allows(Command::DeleteFiles), |root| {
             root.on_action(runs::<DeleteFiles>(Command::DeleteFiles, cx))
         })
+        .when(allows(Command::ChooseQuality), |root| {
+            root.on_action(runs::<ChooseQuality>(Command::ChooseQuality, cx))
+        })
     }
 
     /// What works in the link field, beside typing.
@@ -340,8 +348,16 @@ impl MainView {
                     this.toggle_selected(window, cx);
                 }))
             })
-            .when(allows(Command::Open), |list| {
-                list.on_action(runs::<OpenSelected>(Command::Open, cx))
+            .map(|list| {
+                // Return opens what there is to open: the file, or the sheet
+                // of a download that waits.
+                if allows(Command::Open) {
+                    list.on_action(runs::<OpenSelected>(Command::Open, cx))
+                } else if allows(Command::ChooseQuality) {
+                    list.on_action(runs::<OpenSelected>(Command::ChooseQuality, cx))
+                } else {
+                    list
+                }
             })
             .when(allows(Command::Remove), |list| {
                 list.on_action(runs::<RemoveSelected>(Command::Remove, cx))

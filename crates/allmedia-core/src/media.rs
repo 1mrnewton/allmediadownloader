@@ -6,14 +6,19 @@ use std::sync::Arc;
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Registry, Selector,
-    types::{FileInfo, Format, MediaInfo, Playlist},
+    types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
-use allmedia_stream::{Limits, StreamError, StreamRequest};
+use allmedia_stream::{
+    Limits, StreamError, StreamRequest,
+    dash::{DashManifest, DashPlan},
+};
 
 use crate::{
     CoreError, Failure, FailureKind, FormatPick,
+    failure::after_a_look,
+    list::{Item, item_gone, not_expanded},
     naming::name_from_url,
     pick::{Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
@@ -70,6 +75,9 @@ pub(crate) struct Plan {
     /// The format an earlier run of the job chose. It is taken again,
     /// whatever the selector would say today.
     pub(crate) remembered: Option<FormatPick>,
+    /// Which item of the page the job is, if the page has several and they
+    /// have no links of their own.
+    pub(crate) item: Option<Item>,
 }
 
 /// What a look at a job's link found.
@@ -82,6 +90,9 @@ pub(crate) struct Looked {
     /// The media on the page, with all its formats. `None` where there is
     /// nothing to choose from.
     pub(crate) media: Option<Box<MediaInfo>>,
+    /// The link leads to several items, and the job is none of them: it is
+    /// not a download but the list of some.
+    pub(crate) list: Option<Box<Playlist>>,
     pub(crate) download: Result<Download, Failure>,
     /// The look itself was refused with a status that an expired link gets
     /// (401, 403, 410).
@@ -114,6 +125,15 @@ pub(crate) struct Part {
     /// Where its file or its playlist is.
     pub(crate) request: SourceRequest,
     pub(crate) shape: PartShape,
+    /// Set for a format that is a track of the DASH manifest at the request.
+    pub(crate) track: Option<Track>,
+}
+
+/// One track of a DASH manifest.
+pub(crate) struct Track {
+    pub(crate) id: String,
+    /// The manifest, if it was read a moment ago.
+    pub(crate) manifest: Option<DashManifest>,
 }
 
 impl Download {
@@ -131,6 +151,7 @@ impl From<Failure> for Looked {
         Self {
             facts: None,
             media: None,
+            list: None,
             download: Err(failure),
             refused: false,
         }
@@ -147,6 +168,20 @@ pub(crate) struct Facts {
     /// `None` for a file a site shares, where there is nothing to choose,
     /// and for a media no format of which can be downloaded.
     pub(crate) format: Option<FormatPick>,
+}
+
+impl Facts {
+    /// What is known of `info` before a format is chosen.
+    pub(crate) fn of(info: &MediaInfo) -> Self {
+        let title = info.title.trim();
+        Self {
+            title: (!title.is_empty()).then(|| title.to_owned()),
+            site: info.extractor.clone(),
+            thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
+            duration_ms: info.duration_ms,
+            format: None,
+        }
+    }
 }
 
 impl Media {
@@ -178,22 +213,34 @@ impl Media {
 
     /// What to download for `link`: the formats `plan` chooses from the
     /// media on the page, the file a site shares there, or the link itself
-    /// if it is an ordinary file.
+    /// if it is an ordinary file. Of a page with several items it is the one
+    /// that `plan` names; without a name there is no download, but a list.
     ///
     /// `read` the playlists of the chosen streams, which tell whether they
     /// can be made a file. Without that the answer is the hopeful one: for a
     /// look that only asks what there is, or where the links are now.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
         let looked = match self.extract(link).await {
-            Ok(Extraction::Media(info)) => return self.media(info, plan, link, read).await,
-            Ok(Extraction::File(file)) => shared_file(*file, link),
-            Ok(Extraction::Playlist(_)) => {
-                return Failure::new(
-                    FailureKind::Unsupported,
-                    "posts with several items aren't supported yet",
-                )
-                .into();
+            Ok(Extraction::Media(info)) => {
+                let info = match &plan.item {
+                    // A post can lose items until a single one is left.
+                    Some(item) => item.take_from(vec![PlaylistEntry::Media(info)]),
+                    None => Some(info),
+                };
+                return match info {
+                    Some(info) => self.media(info, plan, link, read).await,
+                    None => item_gone().into(),
+                };
             }
+            Ok(Extraction::Playlist(list)) if plan.item.is_some() => {
+                let item = plan.item.as_ref();
+                return match item.and_then(|item| item.take_from(list.entries)) {
+                    Some(info) => self.media(info, plan, link, read).await,
+                    None => item_gone().into(),
+                };
+            }
+            Ok(Extraction::Playlist(list)) => several(list),
+            Ok(Extraction::File(file)) => shared_file(*file, link),
             // The registry follows these itself.
             Ok(Extraction::Redirect(url)) => {
                 return Failure::from(ExtractError::RedirectLoop(url)).into();
@@ -201,6 +248,7 @@ impl Media {
             Err(ExtractError::PlainFile(_)) => Looked {
                 facts: None,
                 media: None,
+                list: None,
                 download: Ok(Download::File {
                     request: link.clone(),
                     name: None,
@@ -208,14 +256,18 @@ impl Media {
                 refused: false,
             },
             Err(e) => {
-                let refused = matches!(&e, ExtractError::Net(e) if e.is_link_expired());
+                let refused = matches!(e.reason(), ExtractError::Net(e) if e.is_link_expired());
                 return Looked {
                     refused,
                     ..Failure::from(e).into()
                 };
             }
         };
-        // The job started as one format of a media; a file is not that.
+        if plan.item.is_some() {
+            return item_gone().into();
+        }
+        // The job started as one format of a media; a file or a list is not
+        // that.
         match &plan.remembered {
             Some(pick) => format_gone(pick).into(),
             None => looked,
@@ -230,14 +282,7 @@ impl Media {
         link: &SourceRequest,
         read: bool,
     ) -> Looked {
-        let title = info.title.trim();
-        let mut facts = Facts {
-            title: (!title.is_empty()).then(|| title.to_owned()),
-            site: info.extractor.clone(),
-            thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
-            duration_ms: info.duration_ms,
-            format: None,
-        };
+        let mut facts = Facts::of(&info);
         let kit = self.tools.kit().await;
         let mut playlists = Playlists::default();
         let choose = |offered: &Offered<'_, '_>| match &plan.remembered {
@@ -256,7 +301,8 @@ impl Media {
         });
         Looked {
             facts: Some(facts),
-            media: Some(info),
+            media: Some(info).filter(|info| !is_the_link(info)),
+            list: None,
             download,
             refused: false,
         }
@@ -279,7 +325,10 @@ impl Media {
     ) -> Result<FormatPick, Failure> {
         let kit = self.tools.kit().await;
         let choose = |offered: &Offered<'_, '_>| offered.pick(selector).map(|pick| pick.summary());
-        settle(kit, info, playlists, link, choose).await
+        let chosen = settle(kit, info, playlists, link, choose).await;
+        // Nothing is downloaded now, and the answer may be kept for long.
+        playlists.drop_manifests();
+        chosen
     }
 
     /// Looks at `link` with the headers that came with it.
@@ -307,7 +356,8 @@ impl Media {
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
             Err(ExtractError::PlainFile(_)) => {
-                let probe = engine.probe(&UrlSource(link)).await?;
+                let probe = engine.probe(&UrlSource(link)).await;
+                let probe = probe.map_err(after_a_look)?;
                 Ok(Inspection::Plain {
                     name: probe.filename,
                     size: probe.total,
@@ -349,8 +399,12 @@ async fn settle(
             return Err(StreamError::Live.into());
         }
         let request = stream_request(format_request(info, format, link));
-        let pieces = read_playlist(kit, request).await?;
-        playlists.add(format, pieces);
+        if format.protocol == Protocol::Dash {
+            read_manifest(kit, info, playlists, request).await?;
+        } else {
+            let pieces = read_playlist(kit, request).await?;
+            playlists.add(format, pieces);
+        }
     }
 }
 
@@ -371,6 +425,65 @@ async fn read_playlist(kit: &Kit, request: StreamRequest) -> Result<Pieces, Stre
         Err(StreamError::Net(e)) if !is_final(&e) => Err(StreamError::Net(e)),
         // The link is a moment old, so a refusal is not about its age.
         Err(e) => Ok(Pieces::No(e.into())),
+    }
+}
+
+/// Reads the DASH manifest at `request`, and notes what it says about each
+/// format of `info` that is in it.
+async fn read_manifest(
+    kit: &Kit,
+    info: &MediaInfo,
+    playlists: &mut Playlists,
+    request: StreamRequest,
+) -> Result<(), StreamError> {
+    let read = match DashManifest::read(&kit.net, &request, &Limits::default()).await {
+        Ok(manifest) => manifest.plan().await.map(|plan| (manifest, plan)),
+        Err(e) => Err(e),
+    };
+    let read = match read {
+        // As for a playlist: this can be otherwise in a minute.
+        Err(StreamError::Net(e)) if !is_final(&e) => return Err(StreamError::Net(e)),
+        Err(e) => Err(Failure::from(e)),
+        Ok(read) => Ok(read),
+    };
+    let tracks = (info.formats.iter())
+        .filter(|f| f.protocol == Protocol::Dash && f.url == request.url)
+        .filter_map(|f| Some((f, f.track.as_deref()?)));
+    for (format, track) in tracks {
+        let pieces = match &read {
+            Ok((manifest, plan)) => pieces_of_track(manifest, plan, track),
+            Err(why) => Pieces::No(why.clone()),
+        };
+        playlists.add(format, pieces);
+    }
+    if let Ok((manifest, _)) = read {
+        playlists.keep(request.url, manifest);
+    }
+    Ok(())
+}
+
+fn pieces_of_track(manifest: &DashManifest, plan: &DashPlan, track: &str) -> Pieces {
+    use allmedia_stream::Container as Of;
+    // Not every page says that it is live.
+    if plan.live {
+        return Pieces::No(StreamError::Live.into());
+    }
+    let Some(found) = plan.tracks.iter().find(|found| found.id == track) else {
+        // The manifest says why it is not there: DRM, mostly.
+        let why = manifest.check(track).err();
+        return Pieces::No(why.map_or_else(unlisted_stream, Failure::from));
+    };
+    match found.container {
+        Of::FragmentedMp4 => Pieces::In(Some(Container::Mp4)),
+        // Only of MP4 can it be told where one period ends and the next
+        // begins, for the picture as for the sound.
+        _ if plan.periods > 1 => Pieces::No(Failure::new(
+            FailureKind::NeedsStreams,
+            "this stream is made of several parts, in a format whose parts can't be joined yet",
+        )),
+        Of::WebM => Pieces::In(Some(Container::WebM)),
+        Of::MpegTs => Pieces::In(Some(Container::Ts)),
+        _ => Pieces::In(None),
     }
 }
 
@@ -417,6 +530,31 @@ pub(crate) fn parse_selector(text: &str) -> Result<Selector, CoreError> {
     Selector::parse(text).map_err(|e| CoreError::InvalidFormat(e.to_string()))
 }
 
+/// A list, for a job that is not an item of it.
+fn several(list: Playlist) -> Looked {
+    let title = list.title.as_deref().map(str::trim);
+    Looked {
+        facts: Some(Facts {
+            title: title.filter(|t| !t.is_empty()).map(str::to_owned),
+            site: list.extractor.clone(),
+            ..Facts::default()
+        }),
+        media: None,
+        download: Err(not_expanded(&list)),
+        list: Some(Box::new(list)),
+        refused: false,
+    }
+}
+
+/// Whether the link of `info` leads straight to its one file. A video opened
+/// by its own address is an ordinary file to whoever added it.
+fn is_the_link(info: &MediaInfo) -> bool {
+    let [format] = info.formats.as_slice() else {
+        return false;
+    };
+    format.protocol == Protocol::Http && format.url == info.webpage_url
+}
+
 /// A file a site shares on the page at `link`: its own link, headers and
 /// name.
 fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
@@ -430,6 +568,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
             ..Facts::default()
         }),
         media: None,
+        list: None,
         download: Ok(Download::File {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),
@@ -481,6 +620,12 @@ fn download(
         format: format.id.clone(),
         request: format_request(info, format, link),
         shape: playlists.shape(format),
+        track: (format.track.clone())
+            .filter(|_| format.protocol == Protocol::Dash)
+            .map(|id| Track {
+                id,
+                manifest: playlists.manifest(&format.url).cloned(),
+            }),
     });
     let container = pick.container.unwrap_or(Container::Mp4);
     // No server names what is made of parts. A page without a title is

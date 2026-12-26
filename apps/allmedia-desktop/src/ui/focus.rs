@@ -13,9 +13,9 @@ use gpui::{
 use crate::theme::{KeyboardNav, Ring, focus_ring};
 
 /// The key contexts of the two things that hold the keyboard while they are
-/// open.
-pub(super) const MENU: &str = "Menu";
-pub(super) const DIALOG: &str = "Dialog";
+/// open. The window leaves the focus alone as long as one of them is there.
+pub(crate) const MENU: &str = "Menu";
+pub(crate) const DIALOG: &str = "Dialog";
 
 /// What a button does when it is pressed, with the mouse or a key.
 pub(super) type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -59,18 +59,24 @@ pub(super) fn ring(
     window: &Window,
     cx: &App,
 ) -> Option<Div> {
-    let on = focus.tab_stop && focus.is_focused(window);
-    (on && window.is_window_active() && keyboard_nav(cx))
+    (focus.tab_stop && shows_ring(focus, window, cx))
         .then(|| focus_ring(placement, radius, cx).m(px(-border)))
 }
 
+/// Whether the ring of what has this focus is seen: only of what has the
+/// focus, in the active window, and while the user moves with the keyboard.
+/// It does not ask whether the control can be used, as [`ring`] does.
+pub(crate) fn shows_ring(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+    focus.is_focused(window) && window.is_window_active() && is_keyboard_nav(cx)
+}
+
 /// Whether the last move was made with the keyboard.
-pub(super) fn keyboard_nav(cx: &App) -> bool {
+pub(crate) fn is_keyboard_nav(cx: &App) -> bool {
     cx.try_global::<KeyboardNav>().is_some_and(|nav| nav.0)
 }
 
 fn set_keyboard_nav(on: bool, window: &mut Window, cx: &mut App) {
-    if keyboard_nav(cx) != on {
+    if is_keyboard_nav(cx) != on {
         cx.set_global(KeyboardNav(on));
         window.refresh();
     }
@@ -130,7 +136,7 @@ where
 /// It looks after the frame it was drawn in. By then `wanted` may have become
 /// false: a dialog that was answered must not take back the focus it has just
 /// given away.
-pub(super) fn focus_keeper<W>(home: &FocusHandle, wanted: W) -> impl IntoElement + use<W>
+pub(crate) fn focus_keeper<W>(home: &FocusHandle, wanted: W) -> impl IntoElement + use<W>
 where
     W: Fn(&App) -> bool + 'static,
 {
@@ -170,11 +176,11 @@ fn keep_focus(
 }
 
 /// What had the focus before a menu or a dialog took it, and gets it back.
-pub(super) struct FocusBack(Option<FocusHandle>);
+pub(crate) struct FocusBack(Option<FocusHandle>);
 
 impl FocusBack {
     /// Gives the focus to `to` and remembers what had it.
-    pub(super) fn take(to: &FocusHandle, window: &mut Window, cx: &mut App) -> Self {
+    pub(crate) fn take(to: &FocusHandle, window: &mut Window, cx: &mut App) -> Self {
         let back = window.focused(cx);
         // When a mouse press opens it, the element under the pointer would
         // take the focus back.
@@ -193,7 +199,7 @@ impl FocusBack {
 
     /// Gives the focus back. The caller has made sure that it is still there
     /// to be given: when it has gone somewhere else, it stays there.
-    pub(super) fn give_back(&mut self, window: &mut Window) {
+    pub(crate) fn give_back(&mut self, window: &mut Window) {
         match self.0.take() {
             Some(back) => window.focus(&back),
             None => window.blur(),
@@ -201,8 +207,9 @@ impl FocusBack {
     }
 }
 
-/// Moves the focus one stop on, or back, and stays inside `panel`.
-pub(super) fn cycle_focus(panel: &FocusHandle, back: bool, window: &mut Window, cx: &App) {
+/// Moves the focus to the next control inside `panel`, or the one before.
+/// After the last comes the first.
+pub(crate) fn cycle_focus(panel: &FocusHandle, back: bool, window: &mut Window, cx: &App) {
     let before = window.focused(cx);
     let mut first = None;
     loop {
@@ -227,7 +234,7 @@ pub(super) fn cycle_focus(panel: &FocusHandle, back: bool, window: &mut Window, 
 }
 
 /// Tab without a shortcut modifier: `Some(true)` with Shift.
-pub(super) fn tab_direction(stroke: &Keystroke) -> Option<bool> {
+pub(crate) fn tab_direction(stroke: &Keystroke) -> Option<bool> {
     let m = &stroke.modifiers;
     (stroke.key == "tab" && !m.control && !m.alt && !m.platform && !m.function).then_some(m.shift)
 }
@@ -238,7 +245,7 @@ fn moves_focus(stroke: &Keystroke) -> bool {
 }
 
 /// Space or Return, alone.
-pub(super) fn is_press(stroke: &Keystroke) -> bool {
+pub(crate) fn is_press(stroke: &Keystroke) -> bool {
     matches!(stroke.key.as_str(), "space" | "enter") && !stroke.modifiers.modified()
 }
 

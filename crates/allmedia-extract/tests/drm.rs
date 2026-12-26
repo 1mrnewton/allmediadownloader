@@ -145,6 +145,34 @@ async fn dash_manifests_on_a_page() {
 }
 
 #[tokio::test]
+async fn a_protected_picture_with_clear_sound() {
+    let set = |mime: &str, id: &str, protection: &str| {
+        format!(
+            "<AdaptationSet mimeType=\"{mime}\">{protection}<Representation id=\"{id}\" \
+             bandwidth=\"1000\"><BaseURL>{id}</BaseURL></Representation></AdaptationSet>"
+        )
+    };
+    let mpd = |sets: &[String]| format!("<MPD><Period>{}</Period></MPD>", sets.concat());
+    let hd = set("video/mp4", "hd", WIDEVINE_DASH);
+    let (sd, sound) = (set("video/mp4", "sd", ""), set("audio/mp4", "a", ""));
+    let server = site(
+        r#"<title>Film</title><video src="/dark.mpd"></video>"#,
+        vec![
+            Page::new("/dark.mpd", DASH, mpd(&[hd.clone(), sound.clone()])),
+            Page::new("/partly.mpd", DASH, mpd(&[hd, sd, sound])),
+        ],
+    )
+    .await;
+    for path in ["/watch", "/dark.mpd"] {
+        let got = extract(&cx(), &server, path).await;
+        assert!(matches!(got, Err(ExtractError::Drm)), "{path}: {got:?}");
+    }
+    let info = extract(&cx(), &server, "/partly.mpd").await.expect("sd");
+    let ids: Vec<_> = info.formats.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["dash-sd", "dash-a"]);
+}
+
+#[tokio::test]
 async fn links_straight_to_a_manifest() {
     for (mime, body, protected) in [
         (HLS, playlist(FAIRPLAY), true),
@@ -201,8 +229,8 @@ async fn only_a_network_fault_leaves_a_stream_as_it_was_found() {
     let server = site(page, pages).await;
     let info = extract(&cx(), &server, "/watch").await.expect("offered");
     let paths: Vec<_> = info.formats.iter().map(|f| f.url.path()).collect();
-    assert_eq!(paths, ["/gone.m3u8", "/high/index.m3u8", "/low/index.m3u8"]);
-    assert_eq!(info.formats[0].id, "html-0");
+    assert_eq!(paths, ["/high/index.m3u8", "/low/index.m3u8", "/gone.m3u8"]);
+    assert_eq!(info.formats[2].id, "html-0", "the one the page names first");
 
     // Links straight to what only claims to be a manifest.
     let server = site(
@@ -302,7 +330,10 @@ async fn protected_videos_among_others() {
         .iter()
         .map(|m| (m.id.as_str(), m.title.as_str()))
         .collect();
-    assert_eq!(names, [("watch-2", "Trailer"), ("watch-3", "Film (3)")]);
+    assert_eq!(
+        names,
+        [("/trailer.m3u8", "Trailer"), ("/a.mp4", "Film (3)")]
+    );
 
     // Nothing but protected ones, and one that is no video at all.
     let dash = r#"<video src="/film.mpd"></video><video src="/film.m3u8"></video>"#;

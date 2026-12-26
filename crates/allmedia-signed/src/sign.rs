@@ -192,6 +192,9 @@ mod tests {
         let update = key.sign(Kind::Update, 7, PAYLOAD).unwrap();
         let found = "update".to_owned();
         assert_eq!(check(&update, 0), Refusal::WrongKind { found });
+        let scripts = key.sign(Kind::Scripts, 7, PAYLOAD).unwrap();
+        let found = "scripts".to_owned();
+        assert_eq!(check(&scripts, 0), Refusal::WrongKind { found });
         // Longer than `patches`, and beginning with it.
         let future = key.seal(1, "patches2", 7, PAYLOAD).unwrap();
         let found = "patches2".to_owned();

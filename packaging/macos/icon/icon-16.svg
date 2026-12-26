@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- The same icon for 16 px, where a unit of the mark is half a pixel. Its
+       parts are moved to whole pixels: still 8 wide and with every part, but
+       the bar is 2 thick and the heads are 6 tall. -->
+  <path fill="#1C1B19" transform="scale(.015625)" d="M640.59 100C722.19 100 763 100 806.92 113.89C854.88 131.34 892.66 169.12 910.11 217.08C924 261 924 301.81 924 383.41V640.59C924 722.19 924 763 910.11 806.92C892.66 854.88 854.88 892.66 806.92 910.11C763 924 722.19 924 640.59 924H383.41C301.81 924 261 924 217.08 910.11C169.12 892.66 131.34 854.88 113.89 806.92C100 763 100 722.19 100 640.59V383.41C100 301.81 100 261 113.89 217.08C131.34 169.12 169.12 131.34 217.08 113.89C261 100 301.81 100 383.41 100Z"/>
+  <path fill="#3A3835" d="M4 7h8v2H4z"/>
+  <path fill="#35C2D6" d="M4 7h3v2H4zM9 7h1v2H9z"/>
+  <path fill="#EDEAE4" d="M7 5h1v6H7zM10 5h1v6h-1z"/>
+</svg>

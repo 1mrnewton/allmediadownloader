@@ -12,10 +12,11 @@
 
 use std::{fmt::Display, path::PathBuf};
 
+use allmedia_core::Url;
 use allmedia_log::{Config, Level, bare_link};
 use tracing::{error, info};
 
-use crate::paths;
+use crate::{failure::plain, paths, ui};
 
 /// The log takes everything from targets that start with `allmedia`, and
 /// from others warnings only. This crate is called `amd`.
@@ -26,8 +27,9 @@ pub(crate) fn file() -> PathBuf {
 }
 
 /// Starts the log and writes down which command runs. Without a log the
-/// command works all the same, after a warning.
-pub(crate) fn start(command: &str, link: &str, verbose: bool) {
+/// command works all the same, after a warning. A text that is no link is
+/// not written down: nobody knows what it is.
+pub(crate) fn start(command: &str, link: Option<&Url>, verbose: bool) {
     let config = Config {
         level: if verbose { Level::DEBUG } else { Level::INFO },
         stderr: verbose,
@@ -35,13 +37,14 @@ pub(crate) fn start(command: &str, link: &str, verbose: bool) {
     };
     if let Err(e) = allmedia_log::init(config) {
         let too = if verbose { ", so -v shows nothing" } else { "" };
-        eprintln!("warning: {e}{too}");
+        let why = plain(&e.to_string());
+        ui::message(format_args!("warning: {why}{too}"));
     }
     info!(
         target: TARGET,
         version = env!("CARGO_PKG_VERSION"),
         pid = std::process::id(),
-        link = bare_link(link),
+        link = link.map_or("none".into(), |link| bare_link(link.as_str())),
         "amd {command}"
     );
 }

@@ -3,7 +3,7 @@
 One envelope for signed files: what kind of file it is, its serial number, who
 signed it and the payload, all in one file, under an ed25519 signature. For
 things an app fetches from a place it does not have to trust: patch files,
-update manifests.
+update manifests, extractor scripts.
 
 No I/O: bytes in, a payload or a refusal out. The only dependency is `ring`.
 
@@ -40,7 +40,7 @@ Numbers are big-endian.
 | 0 | 16 | `allmedia-signed` in ASCII and a zero byte |
 | 16 | 1 | version of this layout: 1 |
 | 17 | 1 | length of the kind, `k` |
-| 18 | `k` | the kind in ASCII: `patches` or `update` |
+| 18 | `k` | the kind in ASCII: `patches`, `update` or `scripts` |
 | 18 + `k` | 8 | serial number |
 | 26 + `k` | 8 | key id: the first 8 bytes of the SHA-256 of the public key's 32 bytes |
 | 34 + `k` | 4 | length of the payload, `n` |

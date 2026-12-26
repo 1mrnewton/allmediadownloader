@@ -10,11 +10,21 @@ use std::{
 };
 
 use rusqlite::Connection;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
-use crate::{StoreError, lock::DbLock};
+use crate::{
+    StoreError,
+    lock::{Closing, DbLock},
+};
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// What the database thread is sent.
+enum Message {
+    Run(Job),
+    /// Close the file and end. Whatever comes later is not done.
+    Close,
+}
 
 /// Handle to the database thread. Cheap to clone. Dropping the last clone
 /// ends the thread and waits for it, so by then the file is closed and
@@ -26,12 +36,26 @@ pub(crate) struct Db {
 
 struct Worker {
     /// Both are `Some` until the drop.
-    tx: Option<mpsc::Sender<Job>>,
+    tx: Option<mpsc::Sender<Message>>,
     thread: Option<JoinHandle<()>>,
+    /// Tells the next open of this file that it is worth waiting for.
+    closing: Option<Closing>,
+    /// Never sent anything: its sender goes when the file is closed and
+    /// unlocked.
+    open: watch::Receiver<()>,
+}
+
+impl Worker {
+    fn say_closing(&self) {
+        if let Some(closing) = &self.closing {
+            closing.begin();
+        }
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.say_closing();
         // Without a sender the thread runs what is queued, then ends.
         drop(self.tx.take());
         // A reply can wake a caller whose executor then drops it, and its
@@ -75,15 +99,19 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         crate::migrations::run(&mut conn)?;
 
-        let (tx, rx) = mpsc::channel::<Job>();
+        let closing = lock.as_ref().map(DbLock::closing);
+        let (open_tx, open) = watch::channel(());
+        let (tx, rx) = mpsc::channel::<Message>();
         let thread = thread::Builder::new()
             .name("allmedia-store".into())
             .spawn(move || {
                 // Locals drop in reverse order: the connection closes first,
-                // then the lock goes, also if a job panics.
+                // then the lock goes, and then whoever waits for that is
+                // told, also if a job panics.
+                let _open = open_tx;
                 let _lock = lock;
                 let mut conn = conn;
-                for job in rx {
+                while let Ok(Message::Run(job)) = rx.recv() {
                     job(&mut conn);
                 }
             })
@@ -92,8 +120,23 @@ impl Db {
             worker: Arc::new(Worker {
                 tx: Some(tx),
                 thread: Some(thread),
+                closing,
+                open,
             }),
         })
+    }
+
+    /// Ends the database thread, also for the other clones, once it has done
+    /// what it was asked for so far. Returns when the file is closed and
+    /// unlocked.
+    pub(crate) async fn close(&self) {
+        self.worker.say_closing();
+        if let Some(tx) = &self.worker.tx {
+            // An error means that the thread has ended.
+            let _ = tx.send(Message::Close);
+        }
+        let mut open = self.worker.open.clone();
+        while open.changed().await.is_ok() {}
     }
 
     /// Runs `f` on the database thread and returns its result.
@@ -107,9 +150,9 @@ impl Db {
             .tx
             .as_ref()
             .ok_or(StoreError::Closed)?
-            .send(Box::new(move |conn| {
+            .send(Message::Run(Box::new(move |conn| {
                 let _ = reply_tx.send(f(conn));
-            }))
+            })))
             .map_err(|_| StoreError::Closed)?;
         reply_rx.await.map_err(|_| StoreError::Closed)?
     }

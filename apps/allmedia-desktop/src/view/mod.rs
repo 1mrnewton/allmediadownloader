@@ -9,15 +9,17 @@ use std::{
 };
 
 use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_log::crash::Report;
 use gpui::{
-    AnyView, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, MouseMoveEvent,
-    SharedString, StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
-    div, prelude::*,
+    AnyView, AnyWindowHandle, AsyncApp, ClipboardItem, Context, DismissEvent, Div, Entity,
+    FocusHandle, Focusable, MouseMoveEvent, SharedString, StyleRefinement, Subscription, Task,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
 
 use crate::{
+    crash::{self, CrashDialog, CrashEvent, OpenLink},
     format::Day,
     input::{Submit, TextInput},
     paths,
@@ -28,6 +30,7 @@ use crate::{
     ui::{Motion, Stage, Toasts, keyboard_root},
 };
 
+mod choosing;
 mod commands;
 mod empty;
 mod failures;
@@ -39,6 +42,8 @@ mod menus;
 mod messages;
 mod meter;
 mod model;
+mod quality;
+mod questions;
 mod row;
 mod sidebar;
 mod status;
@@ -52,6 +57,7 @@ use model::{Columns, Downloads, Filter, Selection, Toggle};
 
 pub(crate) struct MainView {
     core: CoreHandle,
+    window: AnyWindowHandle,
     /// The interface font's family: the bundled one, or the system's if it
     /// could not be registered.
     font: SharedString,
@@ -62,6 +68,9 @@ pub(crate) struct MainView {
     /// The text the core refused as a link. The field is marked for as long
     /// as it still holds exactly this.
     not_a_link: Option<String>,
+    /// The text of the field that the core is taking as a link. The field is
+    /// as good as empty while it holds this.
+    adding: Option<String>,
     list: Downloads,
     filter: Filter,
     /// The filter the keyboard is on, while the filters have it.
@@ -81,6 +90,10 @@ pub(crate) struct MainView {
     /// The row menu and the dialog, while there is one.
     row_menu: Option<menu::RowMenu>,
     asking: Option<messages::Asking>,
+    /// The dialog about the last crash. It comes before everything else.
+    crashed: Option<Crashed>,
+    /// The format sheet, and the downloads that wait for one.
+    choosing: choosing::Choosing,
     more_places: menu::MorePlaces,
     /// Nothing can be saved to the folder: a banner says so. Whoever watches
     /// it takes the banner away.
@@ -106,6 +119,14 @@ pub(crate) struct MainView {
     /// front or leaving it, and the keyboard leaving the filters and arriving
     /// at the list; and any change of this view.
     _subscriptions: [Subscription; 6],
+}
+
+/// The dialog about a crash, and what waits until it is closed.
+struct Crashed {
+    dialog: Entity<CrashDialog>,
+    /// Downloads whose sheet wanted to open by itself.
+    due: Vec<JobId>,
+    _events: [Subscription; 2],
 }
 
 impl MainView {
@@ -182,11 +203,13 @@ impl MainView {
         let main = cx.entity();
         let mut view = Self {
             core,
+            window: window.window_handle(),
             font: font.into(),
             folder_name: paths::shown(&folder),
             folder,
             input,
             not_a_link: None,
+            adding: None,
             list: Downloads::default(),
             filter: Filter::All,
             nav_at: Filter::All,
@@ -200,6 +223,8 @@ impl MainView {
             offers: None,
             row_menu: None,
             asking: None,
+            crashed: None,
+            choosing: choosing::Choosing::new(cx),
             more_places: menu::MorePlaces::default(),
             folder_blocked: false,
             folder_watch: None,
@@ -221,6 +246,38 @@ impl MainView {
         view
     }
 
+    /// Offers the report of the last crash. For a window that has just opened:
+    /// nothing else has come up in it yet, and until the dialog is closed no
+    /// sheet, menu or question does.
+    pub(crate) fn offer_report(
+        &mut self,
+        report: Report,
+        open_link: OpenLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = crash::offer(report, open_link, window, cx) else {
+            return;
+        };
+        let events = [
+            cx.subscribe(&dialog, |this, _, event, cx| match event {
+                CrashEvent::Copied => this.say("Report copied.", cx),
+            }),
+            cx.subscribe(&dialog, |this, _, _: &DismissEvent, cx| {
+                if let Some(Crashed { due, .. }) = this.crashed.take() {
+                    this.look_after_sheets(due, cx);
+                }
+                cx.notify();
+            }),
+        ];
+        self.crashed = Some(Crashed {
+            dialog,
+            due: Vec::new(),
+            _events: events,
+        });
+        cx.notify();
+    }
+
     // ---- core events --------------------------------------------------------
 
     /// Takes the core's list, or that it could not be read.
@@ -240,6 +297,7 @@ impl MainView {
         self.selection.follow(&before, &self.order());
         let list = &self.list;
         self.selection.keep(|id| list.position(id).is_some());
+        self.note_all_stages(cx);
         cx.notify();
     }
 
@@ -251,6 +309,20 @@ impl MainView {
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
+            _ => None,
+        };
+        // The one download this is about, if it is about where one is.
+        let about = match &event {
+            CoreEvent::Added(job) => {
+                // What a list becomes was never a link of its own. It bears
+                // the time of the list, and there is nothing to ask about it.
+                if job.details.playlist.is_none() {
+                    self.note_added(job.id, job.created_at);
+                }
+                Some(job.id)
+            }
+            CoreEvent::Changed(job) => Some(job.id),
+            CoreEvent::Removed(id) => Some(*id),
             _ => None,
         };
         // Only these can put a row on the screen, or take one off it.
@@ -284,6 +356,9 @@ impl MainView {
         }
         if let Some(id) = done {
             self.end_completion_later(id, cx);
+        }
+        if let Some(id) = about {
+            self.note_stage(id, cx);
         }
     }
 
@@ -349,34 +424,50 @@ impl MainView {
     /// `typed` is the text of the link field, if the link came from there.
     fn add_link(&mut self, link: String, typed: Option<String>, cx: &mut Context<Self>) {
         let core = self.core.clone();
+        if typed.is_some() {
+            self.adding.clone_from(&typed);
+        }
         cx.spawn(async move |this, cx| {
-            let result = core.add(AddRequest::new(&link)).await;
-            let _ = this.update(cx, |this, cx| match (result, typed) {
-                (Ok(_), typed) => {
-                    // What was typed since then is the next link.
-                    if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
-                        this.input.update(cx, |input, cx| input.reset(cx));
-                        this.not_a_link = None;
-                    }
-                    // Show the new download even if a filter hides it.
-                    if this.filter != Filter::All && this.filter != Filter::Active {
-                        this.filter = Filter::All;
-                    }
-                    cx.notify();
+            // One that leads to media waits for the user to pick the quality.
+            let request = AddRequest {
+                ask: true,
+                ..AddRequest::new(&link)
+            };
+            let result = core.add(request).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.adding == typed {
+                    this.adding = None;
                 }
-                (Err(e @ CoreError::InvalidUrl(_)), typed) => {
-                    warn!("{}", words::refused_line(&link, &e));
-                    match typed {
-                        // What was typed is wrong: the field says so, under
-                        // itself, in its own words.
-                        Some(typed) => {
-                            this.not_a_link = Some(typed);
-                            cx.notify();
+                match (result, typed) {
+                    (Ok(_), typed) => {
+                        // What was typed since then is the next link.
+                        if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
+                            this.input.update(cx, |input, cx| input.reset(cx));
+                            this.not_a_link = None;
                         }
-                        None => this.complain(words::refused_link(&link), cx),
+                        // Show the new download even if a filter hides it.
+                        if this.filter != Filter::All && this.filter != Filter::Active {
+                            this.filter = Filter::All;
+                        }
+                        cx.notify();
                     }
+                    (
+                        Err(e @ (CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. })),
+                        typed,
+                    ) => {
+                        warn!("{}", words::refused_line(&link, &e));
+                        match typed {
+                            // What was typed is wrong: the field says so, under
+                            // itself, in its own words.
+                            Some(typed) => {
+                                this.not_a_link = Some(typed);
+                                cx.notify();
+                            }
+                            None => this.complain(words::refused_link(&link), cx),
+                        }
+                    }
+                    (Err(e), _) => this.show_error(&e, cx),
                 }
-                (Err(e), _) => this.show_error(&e, cx),
             });
         })
         .detach();
@@ -396,7 +487,18 @@ impl MainView {
         });
     }
 
-    fn resume_each(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
+    fn resume_each(&mut self, mut ids: Vec<JobId>, cx: &mut Context<Self>) {
+        // The core knows nothing of a failure that is only this window's.
+        ids.retain(|&id| match self.list.let_wait_again(id) {
+            Some(job) => {
+                self.apply(CoreEvent::Changed(job), cx);
+                false
+            }
+            None => true,
+        });
+        if ids.is_empty() {
+            return;
+        }
         self.run(cx, async move |core| {
             each(ids, "resumed", async |id| core.resume(id).await).await
         });
@@ -506,7 +608,7 @@ impl MainView {
             .flex()
             .flex_col()
             .child(self.render_toolbar(window, cx))
-            .children(self.render_banner())
+            .children(self.render_banner(cx))
             .child(self.render_list_header(&t))
             .child(self.render_list(window, cx))
             .child(self.render_status_bar(&t));
@@ -547,6 +649,8 @@ impl Render for MainView {
             .child(self.toasts.clone())
             .children(self.render_row_menu())
             .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
+            .children(self.choosing.sheet())
+            .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
     }
 }
 

@@ -113,6 +113,17 @@ pub(super) fn removed(count: usize) -> String {
     format!("Removed {} downloads.", format::count(count))
 }
 
+/// The banner over the list while downloads wait for their quality.
+pub(super) fn waiting(count: usize) -> String {
+    match count {
+        1 => "1 download is waiting for your choice.".to_owned(),
+        _ => format!(
+            "{} downloads are waiting for your choice.",
+            format::count(count)
+        ),
+    }
+}
+
 /// The banner over the list while the folder can't be written to.
 pub(super) fn folder_blocked(folder: &str) -> String {
     format!("Can’t write to {folder}.")
@@ -173,7 +184,9 @@ pub(super) fn opened_with(texts: &[String], of: usize, error: &CoreError) -> Str
         _ => format!("{} links", format::count(count)),
     };
     let why = match error {
-        CoreError::InvalidUrl(_) => Cow::Borrowed(refused_links(texts)),
+        CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. } => {
+            Cow::Borrowed(refused_links(texts))
+        }
         _ => Cow::Owned(error_text(error)),
     };
     format!("{which} {verb} added. {why}")
@@ -291,6 +304,7 @@ pub(super) fn copied_link(text: &str) -> Result<&str, &'static str> {
 pub(super) fn error_text(error: &CoreError) -> String {
     match error {
         CoreError::InvalidUrl(_) => NOT_A_LINK.to_owned(),
+        CoreError::UnsupportedLink { scheme } => refused_link(&format!("{scheme}:")).to_owned(),
         CoreError::Net(e) => net_text(e.status().map(|status| status.as_u16())),
         CoreError::Store(_) => {
             "Couldn’t save the download list. Open the log for details.".to_owned()
@@ -334,6 +348,7 @@ pub(super) fn refused_line(text: &str, error: &CoreError) -> String {
 fn error_kind(error: &CoreError) -> &'static str {
     match error {
         CoreError::InvalidUrl(_) => "invalid link",
+        CoreError::UnsupportedLink { .. } => "unsupported link",
         CoreError::Net(_) => "network error",
         CoreError::Store(_) => "database error",
         CoreError::Io(_) => "file error",
@@ -396,6 +411,7 @@ mod tests {
             net,
             CoreError::Io("permission denied (os error 13)".to_owned()),
             CoreError::InvalidUrl("relative URL without a base".to_owned()),
+            CoreError::UnsupportedLink { scheme: "magnet" },
             CoreError::InvalidFormat("expected a filter at 3".to_owned()),
             CoreError::NoSuchJob(JobId::new()),
             CoreError::NotAllowed("this download isn't paused"),
@@ -524,9 +540,13 @@ mod tests {
             let repeated = CoreError::InvalidUrl(text.to_owned());
             for error in refused.err().into_iter().chain([repeated]) {
                 let line = refused_line(text, &error);
+                let kind = match error {
+                    CoreError::UnsupportedLink { .. } => "unsupported link",
+                    _ => "invalid link",
+                };
                 assert_eq!(
                     line,
-                    format!("the text was not added: invalid link (scheme: {scheme})")
+                    format!("the text was not added: {kind} (scheme: {scheme})")
                 );
                 let said = words_of(&line);
                 for word in words_of(text) {

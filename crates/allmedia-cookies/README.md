@@ -11,7 +11,10 @@ out. Written from [RFC 6265](https://www.rfc-editor.org/rfc/rfc6265).
   somebody uses. `import_for` keeps those of the site the user named and drops
   the rest.
 - **Values stay secret.** No `Debug`, no `Display`, no error and no report of a
-  bad line shows the value of a cookie, or any text of the input at all.
+  refused cookie shows a value. Errors and reports have no text of the input in
+  them at all, because in a broken line nobody can tell which part is the value.
+  The `Debug` of a cookie, and of a list, does show names, domains and paths, and
+  that of a jar the sites in it.
 - **Nothing gets out of the header.** A name or value with a line break,
   another control character or a `;` is refused on its way in.
 - **Built for files you do not trust**: it never panics, and the size of a file
@@ -73,8 +76,12 @@ assert_eq!(cookies[0].domain(), "example.com");
 # Ok::<(), allmedia_cookies::Error>(())
 ```
 
-- Every field the browsers always give has to be there. Only
-  `expirationDate` may be missing, and it is ignored for a session cookie.
+- Every field the browsers always give has to be there, and of the kind they
+  give it. Only `expirationDate` may be missing, and it is ignored for a session
+  cookie.
+- **A cookie that breaks a rule refuses only itself.** It is reported by its
+  place in the list, with a reason and without a word of what is in it. Only
+  what is no JSON list at all is an error.
 - `sameSite` is ignored. It is about requests that one site makes to another,
   and a download is the user's own.
 - A cookie with a `partitionKey` was stored while its site was shown inside
@@ -134,13 +141,17 @@ instead. A domain belongs to many if it is
   network. `localhost` is the exception.
 - `ac`, `co`, `com`, `edu`, `gob`, `gouv`, `gov`, `mil`, `net`, `nom`, `org` or
   `sch` under a country's two letters: `co.uk`, `com.gh`.
-- `go`, `ne` or `or` in the countries that use them that way: `ci`, `cr`, `id`,
-  `jp`, `ke`, `kr`, `th`, `tz`, `ug`.
+- `go`, `ne` or `or`, each in the countries that use it that way. `go` under
+  `ci`, `cr`, `id`, `jp`, `ke`, `kr`, `th`, `tj`, `tz` and `ug`; `ne` under
+  `jp`, `ke`, `kr`, `tz` and `ug`; `or` under `at`, `bi`, `ci`, `cr`, `id`,
+  `jp`, `ke`, `kr`, `mu`, `th`, `tz` and `ug`. Checked against the list on
+  2026-12-26.
 
 **What it misses**: regions and towns (`tokyo.jp`, `oslo.no`, `k12.ca.us`),
-less common words (`info.pl`), countries that are not written in two Latin
-letters, and services that give each customer a name (`github.io`,
-`blogspot.com`, `herokuapp.com`). A cookie for all hosts of one of these would
+among them the provinces of Italy and the states of the USA (`go.it`, `or.it`,
+`ne.us`, `or.us` and all others), less common words (`info.pl`), countries that
+are not written in two Latin letters, and services that give each customer a
+name (`github.io`, `blogspot.com`, `herokuapp.com`). A cookie for all hosts of one of these would
 go to strangers. Browsers refuse such a cookie and have none to hand over, so it
 can only come from a file somebody made by hand. The other effect is that
 `sites()` lists the names under it as one site, and `remove_site` removes them
@@ -168,10 +179,14 @@ newer version is an error of its own, so that nobody writes over it by mistake.
   administrators. Do not save a jar anywhere else.
 - **The file is always whole.** The new one is written beside the old one, in
   the same folder, flushed to the disk, and renamed over it. If the program is
-  killed in between, the old one is still there, and the next `save` removes
-  what was left.
-- Several programs that save the same file do not damage it, but the last one
-  wins. Let one of them own the jar.
+  killed in between, the old one is still there, and beside it a file
+  `<name>.<process>-<time>.new` with the cookies of the new one. The first
+  `save` after ten minutes removes it: until then it may belong to somebody who
+  is still writing it.
+- **Several can save at once**, threads or programs. All of them succeed, and
+  the last one wins: what the others had is gone. Let one of them own the jar.
+  (One that is held up for more than ten minutes, because the computer sleeps,
+  can fail. The file is whole then, too.)
 
 ## Limits
 

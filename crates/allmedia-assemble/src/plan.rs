@@ -39,6 +39,14 @@ impl Ready {
         }
     }
 
+    /// The pieces of a stream.
+    pub(crate) fn pieces(&self) -> Option<&Pieces> {
+        match self {
+            Self::File { .. } => None,
+            Self::Stream { pieces, .. } => Some(pieces),
+        }
+    }
+
     /// Whether `path` is a file of this part.
     pub(crate) fn has(&self, path: &Path) -> bool {
         match self {

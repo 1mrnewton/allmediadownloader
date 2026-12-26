@@ -4,7 +4,9 @@
 
 mod support;
 
-use allmedia_core::{AddRequest, Core, CoreConfig, CoreError, CoreHandle, JobId, JobState};
+use allmedia_core::{
+    AddRequest, Core, CoreConfig, CoreError, CoreHandle, FailureKind, JobId, JobState,
+};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::*;
 
@@ -160,4 +162,72 @@ async fn a_shutdown_saves_what_could_not_be_saved_before() {
     let first = ranges.iter().map(|r| range_start(r)).min().unwrap();
     assert_eq!(first as u64, ended.kept, "{ranges:?}");
     core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_whose_items_cannot_be_saved_stays_one_job() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let items: Vec<_> = (1..=3)
+        .map(|n| server.url_for(&format!("/{n}.bin")))
+        .collect();
+    for item in &items {
+        server.add_file(item.path(), 10 * KIB, "\"item\"");
+    }
+    let site = Site::new(move |url| list(url, None, items.iter().map(link).collect()));
+    let dir = temp_dir("list-unsaved");
+    let mut cfg = on_a_full_disk(&dir);
+    cfg.extractors = site.registry();
+
+    // The items get their rows, and the list can't lose its own. Nor can the
+    // items theirs, so these are found at the next start.
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let page = format!("{}/watch/list", server.base);
+    let id = core.add(AddRequest::new(page)).await.unwrap();
+    for _ in 0..2 {
+        let why = expect_failure(&core, id, FailureKind::Disk).await;
+        assert!(why.contains("couldn't save the items"), "{why}");
+        assert_eq!(core.list().await.unwrap().len(), 1);
+        core.resume(id).await.unwrap();
+    }
+    expect_failure(&core, id, FailureKind::Disk).await;
+    assert_not_saved(core.shutdown().await);
+    drop(core);
+
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    expect_failure(&core, id, FailureKind::Disk).await;
+    assert_eq!(core.list().await.unwrap().len(), 1);
+
+    make_room(&core).await;
+    core.resume(id).await.unwrap();
+    let all_done = |jobs: &[allmedia_core::JobView]| {
+        jobs.len() == 3 && jobs.iter().all(|j| j.state == JobState::Completed)
+    };
+    let done = wait_for_list(&core, "three files", all_done).await;
+    core.shutdown().await.unwrap();
+    drop(core);
+    let core = Core::spawn(cfg).await.unwrap();
+    assert_eq!(core.list().await.unwrap(), done);
+    core.shutdown().await.unwrap();
+}
+
+/// Whoever has the answer may start the next core on the same database at
+/// once, also in another process, which gets no wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_database_is_free_when_the_shutdown_is_answered() {
+    let dir = temp_dir("shutdown-frees");
+    let mut cfg = config(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    // Not once: a file that is let go of a moment late is free often enough.
+    for round in 0..50 {
+        let core = Core::spawn(cfg.clone()).await.unwrap();
+        let lock = std::fs::File::open(dir.join("amd.sqlite3.lock")).unwrap();
+        assert!(lock.try_lock().is_err(), "held while the core runs");
+
+        core.shutdown().await.unwrap();
+
+        // The handle is still there, as in the apps.
+        let free = lock.try_lock();
+        assert!(free.is_ok(), "round {round}: {free:?}");
+        drop(core);
+    }
 }

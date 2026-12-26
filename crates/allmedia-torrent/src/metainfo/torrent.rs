@@ -54,6 +54,30 @@ impl Metainfo {
         })
     }
 
+    /// Joins the info dictionary that [`metadata::Fetch`] got from peers with
+    /// the trackers and web seeds of the magnet link it was looked up for.
+    /// `None` if the link names another torrent.
+    ///
+    /// A link does not say how its trackers belong together, so each becomes
+    /// a tier of its own: they are asked in the order of the link.
+    ///
+    /// [`metadata::Fetch`]: crate::metadata::Fetch
+    pub fn from_magnet(info: Info, magnet: &Magnet) -> Option<Self> {
+        (info.info_hash() == magnet.info_hash()).then(|| Self {
+            info,
+            announce: None,
+            announce_list: magnet
+                .trackers()
+                .iter()
+                .map(|link| vec![link.clone()])
+                .collect(),
+            web_seeds: magnet.web_seeds().to_vec(),
+            creation_date: None,
+            comment: None,
+            created_by: None,
+        })
+    }
+
     /// What the torrent contains.
     pub fn info(&self) -> &Info {
         &self.info
@@ -403,6 +427,27 @@ mod tests {
             none.magnet().to_string(),
             format!("magnet:?xt=urn:btih:{}&dn=file.bin&xl=10", none.info_hash())
         );
+    }
+
+    #[test]
+    fn info_from_peers_joins_the_trackers_of_its_magnet_link() {
+        let raw = info().encode();
+        let link = Magnet::new(InfoHash::of(&raw))
+            .with_tracker("http://one.example/a")
+            .with_tracker("udp://two.example:6969")
+            .with_web_seed("http://mirror.example/pub/");
+        let read = || Info::from_bytes(&raw).unwrap();
+        let torrent = Metainfo::from_magnet(read(), &link).unwrap();
+        assert_eq!(torrent.info().as_bytes(), raw);
+        assert_eq!(
+            torrent.tracker_tiers(),
+            [["http://one.example/a"], ["udp://two.example:6969"]]
+        );
+        assert_eq!(torrent.web_seeds(), ["http://mirror.example/pub/"]);
+        assert_eq!(torrent.magnet().trackers(), link.trackers());
+
+        let other = Magnet::new(InfoHash::of(b"another torrent"));
+        assert_eq!(Metainfo::from_magnet(read(), &other), None);
     }
 
     #[test]

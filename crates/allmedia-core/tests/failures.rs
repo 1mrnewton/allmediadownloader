@@ -5,7 +5,7 @@
 
 mod support;
 
-use allmedia_core::{AddRequest, Core, CoreHandle, FailureKind, JobId, JobState};
+use allmedia_core::{AddRequest, Core, CoreError, CoreHandle, FailureKind, JobId, JobState};
 use allmedia_extract::{
     ExtractError, Extraction,
     types::{FormatKind, Playlist, Protocol},
@@ -123,7 +123,7 @@ async fn a_silent_clip_downloads_its_video() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_post_with_several_items() {
+async fn a_list_with_nothing_in_it() {
     let site = Site::new(|url| {
         Ok(Extraction::Playlist(Playlist {
             extractor: Site::ID.into(),
@@ -133,9 +133,9 @@ async fn a_post_with_several_items() {
             entries: Vec::new(),
         }))
     });
-    let (_dir, core, id) = job_for_page("fail-several", &site).await;
-    let reason = expect_failure(&core, id, FailureKind::Unsupported).await;
-    assert_eq!(reason, "posts with several items aren't supported yet");
+    let (_dir, core, id) = job_for_page("fail-empty-list", &site).await;
+    let reason = expect_failure(&core, id, FailureKind::NoMedia).await;
+    assert_eq!(reason, "there is nothing in this list");
     core.shutdown().await.unwrap();
 }
 
@@ -205,6 +205,72 @@ async fn a_server_that_cannot_be_reached() {
         .await
         .unwrap();
     expect_failure(&core, id, FailureKind::Network).await;
+    core.shutdown().await.unwrap();
+}
+
+/// A server that gives each link out once: a second request for it gets
+/// `status`. Returns the start of its links.
+async fn serve_once(status: u16, mime: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut given = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                match socket.read_u8().await {
+                    Ok(byte) => request.push(byte),
+                    Err(_) => break,
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+            let answer = if given.contains(&path) {
+                format!("HTTP/1.1 {status} No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                given.push(path);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 4\r\n\
+                     Connection: close\r\n\r\nabcd"
+                )
+            };
+            let _ = socket.write_all(answer.as_bytes()).await;
+        }
+    });
+    base
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_works_only_once() {
+    let dir = temp_dir("fail-once");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    for (status, mime, name) in [
+        (403, "application/zip", "a.zip"),
+        (410, "application/zip", "a.zip"),
+        (403, "video/mp4", "a.mp4"),
+    ] {
+        let base = serve_once(status, mime).await;
+        let link = format!("{base}/{name}?token=x");
+        let id = core.add(AddRequest::new(&link)).await.unwrap();
+        let reason = expect_failure(&core, id, FailureKind::LinkExpired).await;
+        assert!(reason.contains("only once"), "{reason}");
+        assert!(reason.contains("fresh link"), "{reason}");
+        assert_eq!(job(&core, id).await.dest, None);
+        // Used up, it is refused at the first look like any dead link.
+        core.resume(id).await.unwrap();
+        let reason = expect_failure(&core, id, FailureKind::Server).await;
+        assert!(reason.contains(&status.to_string()), "{reason}");
+    }
+    let base = serve_once(403, "application/zip").await;
+    match core.inspect(&format!("{base}/b.zip")).await {
+        Err(CoreError::Failed(failure)) => {
+            assert_eq!(failure.kind, FailureKind::LinkExpired);
+            assert!(failure.message.contains("only once"), "{failure}");
+        }
+        other => panic!("{other:?}"),
+    }
     core.shutdown().await.unwrap();
 }
 

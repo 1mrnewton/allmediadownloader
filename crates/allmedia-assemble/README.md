@@ -56,7 +56,10 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
 ## How it works
 
 - **Parts.** A file goes through `allmedia-engine`, a stream through anything
-  that implements `StreamFetch`; `HlsStream` is there. The video comes first,
+  that implements `StreamFetch`: `HlsStream`, or a track of a `DashStream`. The
+  picture and the sound of a DASH stream are two tracks and so two parts. They
+  share one `DashStream`, which asks for the manifest once and for a fresh link
+  once, so the two always go by the same manifest. The video comes first,
   then the sound. All parts download at the same time and share the engine's
   global speed limit with every other download.
 - **Finish.** A stream's pieces are joined first, then the parts are merged. A
@@ -69,6 +72,16 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   result gets that one's extension. When nobody could say what a single part holds,
   `options.guessed` lets the finish take the pictures alone, or the sound alone,
   if that is all there is.
+- **Picture and sound in step.** The pieces of a DASH track carry times on a
+  clock that may start anywhere, and start again with every period of the
+  manifest. Before a merge the pieces are laid end to end, with their times set
+  to those the manifest gives them in the whole stream, so that each sound
+  stays with its picture. That works for fragmented MP4. Tracks of one period
+  in other containers are joined like any stream. With several periods, tracks
+  whose times can't be told, that were cut at different places, or that go on
+  into the next period for more than two samples end in
+  `AssembleError::OutOfStep`: there is no file rather than one that is out of
+  step. Segments that begin after the end of their period are left out.
 - **Work folder.** Everything lies in the assembly's own work folder until the
   end, and the folder goes with success. `discard` removes it for a download
   that is given up. With `options.keep_note` the folder stays after success,
@@ -97,8 +110,8 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
 - Dropping the handle stops the assembly.
 - Put the work folder on the same disk as the destination or not, as you like:
   the result is written beside the destination either way. Both places need
-  room for the whole download, and a join before a merge needs the stream's
-  size once more in the work folder.
+  room for the whole download, and a stream that is joined before a merge needs
+  its size once more in the work folder.
 
 ## Limits
 

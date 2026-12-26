@@ -141,6 +141,50 @@ pub fn title(html: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Elements with nothing but text in them for a browser, whatever it looks
+/// like. What is in a `<template>` are elements, but not those of the page.
+const NO_ELEMENTS_IN: &[&str] = &[
+    "title", "textarea", "script", "style", "template", "iframe", "noembed", "noframes", "xmp",
+];
+
+/// What the relative links of a page start from: the `href` of its first
+/// `<base>` that has one, itself perhaps relative to the page. One in a
+/// comment or in an element of [`NO_ELEMENTS_IN`] is not on the page, nor is
+/// one in an attribute, such as the `srcdoc` of a frame.
+pub(crate) fn base(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut at = 0;
+    loop {
+        at += lower[at..].find('<')? + 1;
+        let rest = &lower[at..];
+        if rest.starts_with("!--") {
+            // Looked for from the opening dashes on: `<!-->` is a comment.
+            at += 1 + rest[1..].find("-->")? + "-->".len();
+        } else if rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let name = rest
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+                .map_or(rest, |end| &rest[..end]);
+            let (tag, end) = start_tag(html, at + name.len());
+            at = end;
+            if name == "base" {
+                if let Some(href) = tag.attr("href") {
+                    return Some(href.trim().to_owned());
+                }
+            } else if NO_ELEMENTS_IN.contains(&name) {
+                at += lower[at..].find(&format!("</{name}"))?;
+            }
+        }
+    }
+}
+
+/// Whether the lowercase text after a `<` is a tag of this name:
+/// `<videos>` is no `<video>`.
+pub(crate) fn is_named(rest: &str, name: &str) -> bool {
+    rest.strip_prefix(name)
+        .and_then(|after| after.bytes().next())
+        .is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+}
+
 /// Contents of every `<script>` whose `type` is `script_type` (for example
 /// `application/ld+json`).
 pub fn scripts(html: &str, script_type: &str) -> Vec<String> {
@@ -262,6 +306,70 @@ mod tests {
         assert_eq!(video.len(), 1);
         assert_eq!(video[0].attr("src"), Some("/clip.webm"));
         assert_eq!(video[0].attr("controls"), Some(""));
+    }
+
+    #[test]
+    fn the_base_of_relative_links() {
+        for (page, want) in [
+            (r#"<base href="/f/"><base href="/g/">"#, Some("/f/")),
+            (
+                r#"<BASE target=_blank /><Base HREF=" https://x.test/?a&amp;b ">"#,
+                Some("https://x.test/?a&b"),
+            ),
+            (r#"<basefont href="/f/"><p base href="/f/">"#, None),
+            (
+                r#"<!-- <base href="/a/"> --><script>x = '<base href="/b/">'</script>
+                   <template><base href="/c/"></template><base href="/d/">"#,
+                Some("/d/"),
+            ),
+            (r#"<!-- <base href="/a/">"#, None),
+            // In an attribute it is text.
+            (
+                r#"<iframe srcdoc="<base href='https://ads.example/'><p>x"></iframe>"#,
+                None,
+            ),
+            (
+                r#"<div data-html='<base href="https://ads.example/">'><base href="/d/">"#,
+                Some("/d/"),
+            ),
+            (
+                r#"<script data-x="</script><base href='/a/'>">"<base href='/b/'>"</script><base href=/d/>"#,
+                Some("/d/"),
+            ),
+            ("a < b <br/><base href=/d/>", Some("/d/")),
+            // Where a page has only text.
+            (
+                r#"<title>The <base href="https://ads.example/"> tag</title>"#,
+                None,
+            ),
+            (
+                r#"<TITLE lang=en>The <base href="/a/"> tag</TITLE ><base href="/d/">"#,
+                Some("/d/"),
+            ),
+            (
+                r#"<textarea rows=2><base href="https://ads.example/"></textarea>"#,
+                None,
+            ),
+            (
+                r#"<iframe src="/x"><base href="/a/"></iframe><xmp><base href="/b/"></xmp>
+                   <noframes><base href="/c/"></noframes><base href="/d/">"#,
+                Some("/d/"),
+            ),
+            (r#"<title>Never closed <base href="/a/">"#, None),
+            (r#"<titles><base href="/d/">"#, Some("/d/")),
+            ("<base", None),
+            ("<base href", Some("")),
+            ("<", None),
+            ("", None),
+        ] {
+            assert_eq!(base(page).as_deref(), want, "{page}");
+        }
+        // Openings that never close.
+        for open in [
+            "<", "<!--", "<script>", "<title>", "<base>", "<style ", "<p", "<p a=\"", "<p>",
+        ] {
+            let _ = base(&open.repeat(1024 * 1024));
+        }
     }
 
     #[test]

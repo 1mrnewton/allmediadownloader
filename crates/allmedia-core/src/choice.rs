@@ -6,7 +6,10 @@ use std::{
 };
 
 use allmedia_engine::{Engine, SourceRequest};
-use allmedia_extract::{Selector, types::MediaInfo};
+use allmedia_extract::{
+    Selector,
+    types::{MediaInfo, Playlist},
+};
 use tokio::sync::Mutex;
 
 use crate::{Failure, Inspection, media::Media, pick::Playlists};
@@ -15,43 +18,59 @@ use crate::{Failure, Inspection, media::Media, pick::Playlists};
 /// and the list may change, so an older one is made again.
 const FRESH: Duration = Duration::from_secs(5 * 60);
 
-/// The media a waiting job's page offered, kept in memory. Clones share it,
+/// What a waiting job's page offered, kept in memory. Clones share it,
 /// so a look in a task of its own fills in what the actor holds.
 #[derive(Clone, Default)]
 pub(crate) struct Offer(Arc<Mutex<Option<Seen>>>);
 
 struct Seen {
-    info: Arc<MediaInfo>,
-    /// The playlists of its streams that have been read.
-    playlists: Playlists,
+    what: Offering,
     fresh_until: Instant,
 }
 
+/// What there is to choose from.
+#[derive(Clone)]
+pub(crate) enum Offering {
+    /// The formats of a media.
+    Media {
+        info: Arc<MediaInfo>,
+        /// The playlists of its streams that have been read.
+        playlists: Playlists,
+    },
+    /// The items of a list.
+    List(Arc<Playlist>),
+}
+
 impl Seen {
-    fn now(info: Arc<MediaInfo>, playlists: Playlists) -> Self {
+    fn now(what: Offering) -> Self {
         Self {
-            info,
-            playlists,
+            what,
             fresh_until: Instant::now() + FRESH,
         }
     }
 }
 
 impl Offer {
-    pub(crate) fn new(info: MediaInfo) -> Self {
-        Self(Arc::new(Mutex::new(Some(Seen::now(
-            Arc::new(info),
-            Playlists::default(),
-        )))))
+    pub(crate) fn media(info: MediaInfo) -> Self {
+        Self::new(Offering::Media {
+            info: Arc::new(info),
+            playlists: Playlists::default(),
+        })
     }
 
-    /// The media last seen, however long ago, and what is known about its
-    /// streams. `None` if there is none, or if the page is being looked at
-    /// right now.
-    pub(crate) fn last_seen(&self) -> Option<(Arc<MediaInfo>, Playlists)> {
+    pub(crate) fn list(list: Playlist) -> Self {
+        Self::new(Offering::List(Arc::new(list)))
+    }
+
+    fn new(what: Offering) -> Self {
+        Self(Arc::new(Mutex::new(Some(Seen::now(what)))))
+    }
+
+    /// What was last seen, however long ago. `None` if there is nothing, or
+    /// if the page is being looked at right now.
+    pub(crate) fn last_seen(&self) -> Option<Offering> {
         let seen = self.0.try_lock().ok()?;
-        let seen = seen.as_ref()?;
-        Some((seen.info.clone(), seen.playlists.clone()))
+        Some(seen.as_ref()?.what.clone())
     }
 
     /// What there is to choose, from memory or, when that is empty or too
@@ -66,18 +85,29 @@ impl Offer {
     ) -> Result<Inspection, Failure> {
         let mut seen = self.0.lock().await;
         if let Some(seen) = seen.as_mut().filter(|s| Instant::now() < s.fresh_until) {
-            let pick = media
-                .pick(&seen.info, &mut seen.playlists, &link, selector)
-                .await;
-            let info = Box::new(MediaInfo::clone(&seen.info));
-            return Ok(Inspection::Media { info, pick });
+            return Ok(match &mut seen.what {
+                Offering::Media { info, playlists } => {
+                    let pick = media.pick(info, playlists, &link, selector).await;
+                    let info = Box::new(MediaInfo::clone(info));
+                    Inspection::Media { info, pick }
+                }
+                Offering::List(list) => Inspection::Playlist(Playlist::clone(list)),
+            });
         }
         let mut playlists = Playlists::default();
         let looked = media
             .inspect(engine, link, &mut playlists, selector)
             .await?;
-        if let Inspection::Media { info, .. } = &looked {
-            *seen = Some(Seen::now(Arc::new(MediaInfo::clone(info)), playlists));
+        let what = match &looked {
+            Inspection::Media { info, .. } => Some(Offering::Media {
+                info: Arc::new(MediaInfo::clone(info)),
+                playlists,
+            }),
+            Inspection::Playlist(list) => Some(Offering::List(Arc::new(list.clone()))),
+            _ => None,
+        };
+        if let Some(what) = what {
+            *seen = Some(Seen::now(what));
         }
         Ok(looked)
     }
@@ -159,14 +189,17 @@ mod tests {
             }
         };
 
-        let offer = Offer::new(info(&url, 0));
+        let offer = Offer::media(info(&url, 0));
         assert_eq!(title(&offer).await, "visit 0", "from memory");
         offer.0.lock().await.as_mut().unwrap().fresh_until = Instant::now();
         // Two ask at once: the site is asked once.
         let (a, b) = tokio::join!(title(&offer), title(&offer));
         assert_eq!((a.as_str(), b.as_str()), ("visit 1", "visit 1"));
         assert_eq!(title(&offer).await, "visit 1", "kept for the next");
-        assert_eq!(offer.last_seen().unwrap().0.title, "visit 1");
+        let Some(Offering::Media { info: seen, .. }) = offer.last_seen() else {
+            panic!("nothing seen");
+        };
+        assert_eq!(seen.title, "visit 1");
 
         // After a restart there is nothing in memory.
         let offer = Offer::default();

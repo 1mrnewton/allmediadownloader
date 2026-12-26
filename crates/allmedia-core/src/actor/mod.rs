@@ -5,6 +5,7 @@
 //! The rest is split by concern:
 //!
 //! - `jobs`: what the user does to one job (add, pause, resume, remove)
+//! - `expand`: a link to several items becomes several jobs
 //! - `schedule`: the queue, and a run from its start to its result
 //! - `progress`: progress events and the periodic save
 //! - `save`: writing jobs to the database, and what did not get there
@@ -26,9 +27,15 @@
 //!    download has started it runs in tasks of its own; stop it through its
 //!    control.
 //! 6. Once `rec.dest` is set it stays, and no other job may take it. It
-//!    changes only when a file that is not the job's turns up there before
-//!    the job's own is complete (`other_dest`, and the engine's numbering).
-//!    The folder never changes, because the parts are in it.
+//!    changes only when something that is not the job's turns up there
+//!    before the job's own file is complete (`other_dest`, `reserve_place`
+//!    and the engine's numbering). The folder never changes, because the
+//!    parts are in it.
+//!    What keeps the name from other processes is the partial file: it is
+//!    there from the moment the name is chosen, also for a download made of
+//!    parts, and no run goes without it. A job that stops with nothing in
+//!    it gives the name back (`release`); its partial file is then not the
+//!    job's to touch until the name is reserved again.
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
@@ -39,7 +46,11 @@
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
 //!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait;
 //!    whatever resumes jobs leaves it alone.
+//! 10. Jobs that took the place of another are told to the UIs little by
+//!     little (`announce_news`). Until its `Added` was sent (`is_told`), a job
+//!     sends no other event but `Removed`.
 
+mod expand;
 mod jobs;
 mod progress;
 mod save;
@@ -47,7 +58,8 @@ mod schedule;
 mod shutdown;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -62,17 +74,20 @@ use tokio::{
 };
 use tracing::{debug, error, info, warn};
 
+use expand::News;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
-    JobView, Settings,
+    JobView, PlaylistPlace, Settings,
     choice::Offer,
+    failure::RunFailure,
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
     pick::Playlists,
+    saved::Saved,
     source::raised,
     task::{Internal, RunControl},
     tools::Tools,
@@ -81,8 +96,9 @@ use crate::{
 const SETTING_SPEED_LIMIT: &str = "speed_limit";
 const SETTING_MAX_ACTIVE: &str = "max_active";
 
-/// The most jobs whose new place in the queue is told at one time.
-const PLACES_PER_TICK: usize = 200;
+/// The most jobs whose new place in the queue is told at one time, and the
+/// most that are told to have taken another's place.
+const EVENTS_PER_TICK: usize = 200;
 
 struct Entry {
     rec: JobRecord,
@@ -93,12 +109,17 @@ struct Entry {
     offer: Offer,
     run: Option<Run>,
     meter: SpeedMeter,
+    /// A file at the place the user named is to be replaced
+    /// ([`crate::AddRequest::replace`]).
+    replace: bool,
     /// The user removed this job while it was downloading; the removal
     /// completes once the download has stopped. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
     removing: Option<bool>,
     /// The queue position in the last view of this job the UIs were given.
     told_position: Option<usize>,
+    /// The UIs have been told of this job, or could list it from the start.
+    is_told: bool,
 }
 
 impl Entry {
@@ -109,8 +130,10 @@ impl Entry {
             offer: Offer::default(),
             run: None,
             meter: SpeedMeter::new(),
+            replace: false,
             removing: None,
             told_position: None,
+            is_told: true,
         }
     }
 
@@ -119,7 +142,7 @@ impl Entry {
         self.removing.is_none() && self.rec.state == JobState::Queued
     }
 
-    /// Paused until the user has chosen a format.
+    /// Paused until the user has chosen a format, or items of a list.
     fn awaits_choice(&self) -> bool {
         self.meta.awaiting_choice && self.rec.state == JobState::Paused
     }
@@ -127,6 +150,28 @@ impl Entry {
     /// Complete, and what it was made with is there still.
     fn has_leftovers(&self) -> bool {
         self.rec.state == JobState::Completed && self.rec.resume.is_some()
+    }
+
+    /// Whether a file at `part`, where the partial file of this job goes, is
+    /// the job's own. If not, it is another download's.
+    fn owns(&self, part: &Path) -> bool {
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
+        !self.meta.released && !saved().is_some_and(|saved| saved.is_not_at(part))
+    }
+
+    /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
+    /// without its number of bytes only when the folder was not there
+    /// (`finished`).
+    fn out_of_reach(&self) -> Option<u64> {
+        let has_begun = matches!(
+            self.rec.state,
+            JobState::Downloading | JobState::Finalizing | JobState::Completed
+        );
+        if has_begun || self.rec.downloaded > 0 {
+            return None;
+        }
+        let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
+        Some(saved.downloaded()).filter(|bytes| *bytes > 0)
     }
 
     /// Told to pause, and its download has not stopped yet.
@@ -167,6 +212,9 @@ pub(crate) struct Actor {
     max_active: usize,
     /// Some jobs' place in the queue may not be the one the UIs were told.
     queue_moved: bool,
+    /// What the UIs are still to be told about jobs that took another's
+    /// place, in this order.
+    news: VecDeque<News>,
     next_generation: u64,
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
@@ -212,8 +260,16 @@ impl Actor {
 
         let mut order = Vec::new();
         let mut jobs = HashMap::new();
-        for mut rec in store.list_jobs().await? {
-            let meta = JobMeta::read(rec.id, rec.meta.as_deref());
+        let rows = store.list_jobs().await?.into_iter();
+        let mut rows: Vec<(JobRecord, JobMeta)> = rows
+            .map(|rec| {
+                let meta = JobMeta::read(rec.id, rec.meta.as_deref());
+                (rec, meta)
+            })
+            .collect();
+        let mut unsaved = Unsaved::default();
+        Self::tidy(&store, &mut unsaved, &mut rows).await;
+        for (mut rec, meta) in rows {
             // Anything that was in flight when the app stopped goes back in
             // the queue (or is paused, if the user turned that off). A job
             // that waits for a choice goes on waiting.
@@ -248,12 +304,13 @@ impl Actor {
             jobs,
             max_active,
             queue_moved: false,
+            news: VecDeque::new(),
             next_generation: 0,
             itx,
             irx,
             shutdown: None,
             grace: SHUTDOWN_GRACE,
-            unsaved: Unsaved::default(),
+            unsaved,
             closing: watch::Sender::new(false),
             done: false,
         };
@@ -299,6 +356,7 @@ impl Actor {
                 _ = progress.tick() => {
                     self.note_finishing().await;
                     self.emit_progress();
+                    self.announce_news();
                     self.announce_queue();
                 }
                 _ = save.tick() => self.save_progress().await,
@@ -558,6 +616,10 @@ impl Actor {
 
     /// Tells the UIs how a job looks now.
     fn announce(&mut self, id: JobId) {
+        // One they have not heard of is told as it is when its turn comes.
+        if self.jobs.get(&id).is_some_and(|e| !e.is_told) {
+            return;
+        }
         if let Some(v) = self.view_to_send(id) {
             self.emit(CoreEvent::Changed(v));
         }
@@ -567,7 +629,7 @@ impl Actor {
     /// the one they were told. A job that starts, pauses or goes away moves
     /// all the jobs behind it, and none of those changed state.
     ///
-    /// Runs on the progress tick and tells at most [`PLACES_PER_TICK`] jobs,
+    /// Runs on the progress tick and tells at most [`EVENTS_PER_TICK`] jobs,
     /// from the front of the queue: thousands at once would push other
     /// events out of the channel before a UI has read them. The rest follow
     /// on the next ticks.
@@ -585,8 +647,8 @@ impl Actor {
                 place += 1;
                 place
             });
-            if entry.told_position != position {
-                if moved.len() == PLACES_PER_TICK {
+            if entry.is_told && entry.told_position != position {
+                if moved.len() == EVENTS_PER_TICK {
                     self.queue_moved = true;
                     break;
                 }
@@ -614,9 +676,13 @@ impl Actor {
 
     /// Ends a job as failed: the kind goes into its details, the words into
     /// its state.
-    async fn fail(&mut self, id: JobId, failure: Failure) {
+    async fn fail(&mut self, id: JobId, failure: impl Into<RunFailure>) {
+        let RunFailure {
+            failure, disk_full, ..
+        } = failure.into();
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.meta.failure = Some(failure.kind);
+            entry.meta.disk_full = disk_full;
         }
         self.save_meta(id).await;
         let reason = failure.message;
@@ -680,6 +746,9 @@ impl Actor {
 
 fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
     let (rec, meta) = (&entry.rec, &entry.meta);
+    // A job that was under way when the app was killed can have the facts of
+    // an earlier failure saved with it.
+    let has_failed = matches!(rec.state, JobState::Failed { .. });
     JobView {
         id: rec.id,
         url: rec.url.clone(),
@@ -703,13 +772,16 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .as_ref()
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
-            // A job that was under way when the app was killed can have the
-            // kind of an earlier failure saved with it.
-            failure: meta
-                .failure
-                .filter(|_| matches!(rec.state, JobState::Failed { .. })),
+            failure: meta.failure.filter(|_| has_failed),
+            disk_full: meta.disk_full.filter(|_| has_failed),
+            out_of_reach: entry.out_of_reach(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
+            playlist: meta.member.as_ref().map(|m| PlaylistPlace {
+                title: m.title.clone(),
+                index: m.path.last().copied().unwrap_or_default(),
+                count: m.count,
+            }),
             completed_at: rec.completed_at,
         },
     }

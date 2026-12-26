@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -17,15 +18,19 @@ use allmedia_engine::{
     ResumeState, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use allmedia_testkit::{ServerConfig, serve};
+use allmedia_testkit::{Gate, Server, ServerConfig, serve};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 
+/// How often the HTTP layer sends a request that is turned away with a 429,
+/// before the engine hears of it.
+const ATTEMPTS: usize = 2;
+
 fn engine() -> Engine {
     let config = NetConfig {
         retry: RetryPolicy {
-            max_attempts: 2,
+            max_attempts: ATTEMPTS as u32,
             base_delay: Duration::from_millis(10),
             max_delay: Duration::from_millis(50),
         },
@@ -98,29 +103,61 @@ fn assert_file(path: &Path, expected: &[u8]) {
     }
 }
 
-async fn wait_for_bytes(handle: &allmedia_engine::DownloadHandle, bytes: u64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while handle.progress().downloaded < bytes {
-        assert!(
-            Instant::now() < deadline,
-            "download stalled: {:?}",
-            handle.progress()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+/// How long anything may take. Only there to end a test that hangs.
+const HANG: Duration = Duration::from_secs(120);
+
+/// Waits for something that has to happen, however busy the machine is.
+async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(HANG, future).await {
+        Ok(value) => value,
+        Err(_) => panic!("never happened: {what}"),
     }
+}
+
+async fn wait_for_bytes(handle: &allmedia_engine::DownloadHandle, bytes: u64) {
+    soon("so many bytes on the disk", async {
+        while handle.progress().downloaded < bytes {
+            assert!(!handle.is_finished(), "over at {:?}", handle.progress());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// What each of the four connections gets before the server holds it: less
+/// than its part of the smallest file used with it, so that the download
+/// can't be over before the test has done what it does in the middle of it.
+const HELD_AT: u64 = 256 * KIB as u64;
+
+/// Holds the server's transfers at [`HELD_AT`].
+fn hold(server: &Server) -> Gate {
+    server.hold("/file.bin", HELD_AT)
+}
+
+/// The download was paused: its connections, which are still held, send
+/// nothing more, and those of the next run are not held.
+fn end_first_run(server: &Server, gate: &Gate) {
+    server.cut_connections();
+    gate.open();
+}
+
+/// Waits until all four connections are held.
+async fn all_held(gate: &Gate) {
+    soon("four connections held", gate.holds(4)).await;
 }
 
 #[tokio::test]
 async fn multi_connection_download_is_byte_exact() {
     let server = serve(ServerConfig::new(5 * MIB + 321)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("multi");
     let dest = dir.path("out.bin");
 
-    let outcome = engine()
-        .start(request(server.url(), &dest))
-        .wait()
-        .await
-        .unwrap();
+    let handle = engine().start(request(server.url(), &dest));
+    // All four are there at the same time.
+    all_held(&gate).await;
+    gate.open();
+    let outcome = handle.wait().await.unwrap();
 
     assert_eq!(
         outcome,
@@ -133,50 +170,43 @@ async fn multi_connection_download_is_byte_exact() {
     assert!(!part_path(&dest).exists(), "part file renamed away");
     // Probe + at least one request per connection.
     assert!(server.state.range_requests.load(Ordering::SeqCst) >= 5);
-    assert!(
-        server.state.max_active.load(Ordering::SeqCst) >= 2,
-        "ran in parallel"
-    );
 }
 
 #[tokio::test]
 async fn idle_connections_steal_work_from_slow_ones() {
-    // 4 segments of 1 MiB; the connection on the first one is 40x slower.
-    // The fast ones must finish and then split up the slow one's leftover.
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(1),
-        ..ServerConfig::new(4 * MIB)
-    })
-    .await;
-    server.state.slow_first_ms.store(40, Ordering::SeqCst);
+    // 4 segments of 1 MiB; the connection on the first one gets nothing more
+    // after 64 KiB. The others must finish and then split up what it has
+    // left.
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let gate = server.hold_first("/file.bin", 64 * KIB as u64);
     let dir = TempDir::new("steal");
     let dest = dir.path("out.bin");
     let mut req = request(server.url(), &dest);
     req.options.connections = 4;
     req.options.min_split = 128 * KIB as u64;
 
-    engine().start(req).wait().await.unwrap();
+    let handle = engine().start(req);
+    let segment = MIB as u64;
+    soon("somebody helps the slow connection", async {
+        let helps = |r: &String| (1..segment).contains(&range_start(r));
+        while !server.state.range_log.lock().unwrap().iter().any(helps) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    gate.open();
+    handle.wait().await.unwrap();
 
     assert_file(&dest, &server.body);
-    // What happened is in the ranges the server was asked for; no stopwatch,
-    // which would only measure how busy the machine is.
+    // The plan was one range per connection, a quarter of the file each.
     let log = server.state.range_log.lock().unwrap().clone();
     let starts: Vec<u64> = log.iter().skip(1).map(|r| range_start(r)).collect();
-    // The plan: one range per connection, a quarter of the file each.
-    let segment = MIB as u64;
     for planned in [0, segment, 2 * segment, 3 * segment] {
         assert!(
             starts.contains(&planned),
             "no range from {planned}: {log:?}"
         );
     }
-    // Anything more came from steals, and the slow first quarter must be
-    // among the victims: a range that starts inside it was taken over by a
-    // connection that had finished its own.
-    assert!(
-        starts.iter().any(|&s| s > 0 && s < segment),
-        "nobody helped the slow connection: {log:?}"
-    );
 }
 
 /// `bytes=100-199` gives 100.
@@ -211,11 +241,8 @@ async fn server_without_ranges_uses_one_connection() {
 
 #[tokio::test]
 async fn pause_then_resume_continues_where_it_stopped() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(4 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("resume");
     let dest = dir.path("out.bin");
     let engine = engine();
@@ -234,7 +261,7 @@ async fn pause_then_resume_continues_where_it_stopped() {
     // The state survives a trip through JSON (how an app would store it).
     let state: ResumeState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
 
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    end_first_run(&server, &gate);
     let first_run = server.state.range_log.lock().unwrap().len();
     let saved = state.segments.clone();
     let mut req = request(server.url(), &dest);
@@ -269,14 +296,9 @@ fn assert_continued(ranges: &[String], saved: &[Segment]) {
 }
 
 /// Runs a download until `bytes` are on disk, pauses it and returns the
-/// state to resume from. The server must be slow enough not to finish
-/// first, also when the machine is busy and this task gets its turn late.
-async fn pause_after(
-    engine: &Engine,
-    server: &allmedia_testkit::Server,
-    dest: &Path,
-    bytes: u64,
-) -> ResumeState {
+/// state to resume from. The server must hold it ([`hold`]) with that many
+/// bytes sent and the file not complete.
+async fn pause_after(engine: &Engine, server: &Server, dest: &Path, bytes: u64) -> ResumeState {
     let handle = engine.start(request(server.url(), dest));
     wait_for_bytes(&handle, bytes).await;
     handle.pause();
@@ -289,11 +311,8 @@ async fn pause_after(
 
 #[tokio::test]
 async fn resume_without_its_part_file_starts_over() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(4 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("resume-deleted");
     let dest = dir.path("out.bin");
     let engine = engine();
@@ -301,7 +320,7 @@ async fn resume_without_its_part_file_starts_over() {
 
     // Someone cleaned up the folder while the download was paused.
     std::fs::remove_file(part_path(&dest)).unwrap();
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    end_first_run(&server, &gate);
     let served_before = server.state.bytes_served.load(Ordering::SeqCst);
     let mut req = request(server.url(), &dest);
     req.resume = Some(state);
@@ -318,11 +337,8 @@ async fn resume_without_its_part_file_starts_over() {
 
 #[tokio::test]
 async fn resume_with_a_truncated_part_file_starts_over() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(4 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("resume-truncated");
     let dest = dir.path("out.bin");
     let engine = engine();
@@ -336,7 +352,7 @@ async fn resume_with_a_truncated_part_file_starts_over() {
         .unwrap();
     part.set_len(2 * MIB as u64).unwrap();
     drop(part);
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    end_first_run(&server, &gate);
     let mut req = request(server.url(), &dest);
     req.resume = Some(state);
     let outcome = engine.start(req).wait().await.unwrap();
@@ -347,11 +363,8 @@ async fn resume_with_a_truncated_part_file_starts_over() {
 
 #[tokio::test]
 async fn resume_continues_when_the_server_no_longer_sends_an_etag() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(4 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("resume-no-etag");
     let dest = dir.path("out.bin");
     let engine = engine();
@@ -363,7 +376,7 @@ async fn resume_continues_when_the_server_no_longer_sends_an_etag() {
     // before the pause means nothing to it: sent as `If-Range`, it would
     // get the whole file back instead of the ranges.
     server.state.etag.lock().unwrap().clear();
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    end_first_run(&server, &gate);
     let first_run = server.state.request_log.lock().unwrap().len();
     let ranges_before = server.state.range_log.lock().unwrap().len();
     let mut req = request(server.url(), &dest);
@@ -389,29 +402,35 @@ async fn resume_continues_when_the_server_no_longer_sends_an_etag() {
 
 #[tokio::test]
 async fn pause_interrupts_connections_waiting_for_headers() {
+    // The server answers in an hour, and the client has the patience for
+    // that. So if the pause gets through, it didn't wait for either.
+    let hour = Duration::from_secs(60 * 60);
     let server = serve(ServerConfig::new(2 * MIB)).await;
-    server.state.header_delay_ms.store(5_000, Ordering::SeqCst);
+    let state = &server.state;
+    state
+        .header_delay_ms
+        .store(hour.as_millis() as u64, Ordering::SeqCst);
+    let engine = Engine::new(
+        Net::new(&NetConfig {
+            read_timeout: 2 * hour,
+            ..NetConfig::default()
+        })
+        .unwrap(),
+    );
     let dir = TempDir::new("pause-headers");
     let dest = dir.path("out.bin");
 
-    let handle = engine().start(request(server.url(), &dest));
-    // Wait until the probe is done and a range request is waiting for its
-    // headers, however long the machine takes to get there.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while server.state.range_requests.load(Ordering::SeqCst) < 2 {
-        assert!(Instant::now() < deadline, "no range request was sent");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let paused_at = Instant::now();
+    let handle = engine.start(request(server.url(), &dest));
+    // The probe is done and a range request is waiting for its headers.
+    soon("a range request", async {
+        while state.range_requests.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
     handle.pause();
-    let outcome = handle.wait().await.unwrap();
+    let outcome = soon("the pause", handle.wait()).await.unwrap();
 
-    // The server answers after 5 s; the pause must not wait for that.
-    assert!(
-        paused_at.elapsed() < Duration::from_secs(3),
-        "pause waited for the server: {:?}",
-        paused_at.elapsed()
-    );
     let Outcome::Paused(Some(state)) = outcome else {
         panic!("expected a resumable pause, got {outcome:?}");
     };
@@ -422,42 +441,41 @@ async fn pause_interrupts_connections_waiting_for_headers() {
 async fn connection_cap_reduces_connections_instead_of_failing() {
     // The server allows only 2 parallel transfers and answers the rest with
     // 429. We ask for 8; the download must finish with the 2 that got in.
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(1),
-        ..ServerConfig::new(3 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let gate = server.hold("/file.bin", 64 * KIB as u64);
     server.state.max_conns.store(2, Ordering::SeqCst);
     let dir = TempDir::new("cap");
     let dest = dir.path("out.bin");
     let mut req = request(server.url(), &dest);
     req.options.connections = 8;
+    // Refused connections step aside at once. If they came back after a
+    // wait instead, this would never end.
+    req.options.retry_delay = Duration::from_secs(60 * 60);
 
-    let start = Instant::now();
-    engine().start(req).wait().await.unwrap();
+    let rejected = || server.state.rejected.load(Ordering::SeqCst);
+    let handle = engine().start(req);
+    // The HTTP layer repeats a refused request by itself. Were the gate open
+    // by then, there could be a place for it, and the engine would never see
+    // a refusal.
+    soon("two let in, the others refused for good", async {
+        gate.holds(2).await;
+        while rejected() < 6 * ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    gate.open();
+    soon("the download", handle.wait()).await.unwrap();
 
     assert_file(&dest, &server.body);
-    assert!(
-        server.state.rejected.load(Ordering::SeqCst) > 0,
-        "cap was exercised"
-    );
     assert!(server.state.max_active.load(Ordering::SeqCst) <= 2);
-    // Refused connections step aside at once instead of backing off for
-    // seconds each: unhindered this takes a fraction of a second.
-    assert!(
-        start.elapsed() < Duration::from_secs(15),
-        "took {:?}",
-        start.elapsed()
-    );
+    println!("{} requests refused", rejected());
 }
 
 #[tokio::test]
 async fn resume_restarts_when_the_file_changed() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(2 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(2 * MIB)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("changed");
     let dest = dir.path("out.bin");
     let engine = engine();
@@ -470,7 +488,7 @@ async fn resume_restarts_when_the_file_changed() {
     };
 
     *server.state.etag.lock().unwrap() = "\"v2\"".into();
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    end_first_run(&server, &gate);
     let served_before = server.state.bytes_served.load(Ordering::SeqCst);
     let mut req = request(server.url(), &dest);
     req.resume = Some(state);
@@ -503,7 +521,7 @@ async fn dropped_connections_are_retried() {
 
 /// One connection to a server that cuts every range response after
 /// `cut_after` bytes.
-fn flaky(server: &allmedia_testkit::Server, cut_after: usize, dest: &Path) -> DownloadRequest {
+fn flaky(server: &Server, cut_after: usize, dest: &Path) -> DownloadRequest {
     server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
     server.state.drop_after.store(cut_after, Ordering::SeqCst);
     let mut req = request(server.url(), dest);
@@ -555,20 +573,25 @@ async fn a_server_that_never_sends_data_fails_after_max_retries() {
 async fn a_link_that_stops_delivering_fails_after_max_retries_more() {
     // Progress resets the count, but it doesn't switch it off: once the
     // server stops sending data, max_retries failures in a row end it.
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(2),
-        ..ServerConfig::new(8 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(8 * MIB)).await;
     let dir = TempDir::new("stalls");
     let dest = dir.path("out.bin");
     let mut req = flaky(&server, 256 * KIB, &dest);
     req.options.max_retries = 3;
 
+    // The probe and four replies are cut. The one after that gets a little
+    // further than they do and is held there.
+    server.state.drops_left.store(1 + 4, Ordering::SeqCst);
+    let gate = server.hold("/file.bin", 320 * KIB as u64);
+
     let handle = engine().start(req);
     let control = handle.control();
-    wait_for_bytes(&handle, 1024 * KIB as u64).await; // through four cuts
+    soon("the fifth reply", gate.holds(1)).await;
+    // From here on: headers, and then nothing.
+    server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
     server.state.drop_after.store(0, Ordering::SeqCst);
+    server.cut_connections();
+    gate.open();
     let err = handle.wait().await.unwrap_err();
 
     assert!(matches!(err, EngineError::Net(_)), "got {err:?}");
@@ -623,11 +646,8 @@ impl Source for RotatingSource {
 
 #[tokio::test]
 async fn expired_link_is_refreshed_mid_download() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
-        ..ServerConfig::new(3 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("refresh");
     let dest = dir.path("out.bin");
     let source = Arc::new(RotatingSource {
@@ -639,10 +659,10 @@ async fn expired_link_is_refreshed_mid_download() {
     req.options = options();
 
     let handle = engine().start(req);
-    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    all_held(&gate).await;
     // The old link dies: open connections are cut, new ones get 403.
     *server.state.valid_path.lock().unwrap() = "/file.bin?sig=fresh".into();
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    gate.open();
 
     handle.wait().await.unwrap();
     assert_file(&dest, &server.body);
@@ -655,11 +675,8 @@ async fn expired_link_is_refreshed_mid_download() {
 
 #[tokio::test]
 async fn refresh_to_a_server_without_an_etag_continues() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(3 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("refresh-no-etag");
     let dest = dir.path("out.bin");
     let source = Arc::new(RotatingSource {
@@ -671,13 +688,13 @@ async fn refresh_to_a_server_without_an_etag_continues() {
     req.options = options();
 
     let handle = engine().start(req);
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    all_held(&gate).await;
     // The old link dies, and the fresh one is answered by a server that has
     // no ETag for the file. It can't confirm the tag from the probe, so it
     // answers `If-Range` with the whole file: that is not a changed file.
     server.state.etag.lock().unwrap().clear();
     *server.state.valid_path.lock().unwrap() = "/file.bin?sig=fresh".into();
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    gate.open();
 
     let outcome = handle.wait().await.unwrap();
     assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
@@ -689,11 +706,8 @@ async fn refresh_to_a_server_without_an_etag_continues() {
 /// `/other.bin`: a bigger file with another ETag and other bytes. Whether
 /// the server honours `If-Range` or not, the engine must notice.
 async fn refresh_to_another_file(name: &str, ignore_if_range: bool) {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(3 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let gate = hold(&server);
     server.add_file("/other.bin", 4 * MIB, "\"other\"");
     server
         .state
@@ -710,9 +724,9 @@ async fn refresh_to_another_file(name: &str, ignore_if_range: bool) {
     req.options = options();
 
     let handle = engine().start(req);
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    all_held(&gate).await;
     *server.state.valid_path.lock().unwrap() = "/gone".into();
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    gate.open();
 
     let result = handle.wait().await;
     let err = result.expect_err("a different file must not complete");
@@ -740,11 +754,8 @@ async fn refresh_to_a_different_file_fails_without_if_range_support() {
 /// The file is replaced on the server while it downloads: same link, same
 /// length, another ETag and other bytes.
 async fn replaced_mid_download(name: &str, ignore_if_range: bool) {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(3 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let gate = hold(&server);
     server
         .state
         .ignore_if_range
@@ -753,9 +764,9 @@ async fn replaced_mid_download(name: &str, ignore_if_range: bool) {
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    all_held(&gate).await;
     server.replace_file(3 * MIB, "\"v2\"");
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    gate.open();
 
     let err = handle
         .wait()
@@ -778,21 +789,18 @@ async fn file_replaced_mid_download_fails_without_if_range_support() {
 #[tokio::test]
 async fn file_with_a_new_date_mid_download_fails() {
     // No ETag at all: Last-Modified is the only validator.
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(3 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let gate = hold(&server);
     server.state.etag.lock().unwrap().clear();
     *server.state.last_modified.lock().unwrap() = "Wed, 21 Oct 2015 07:28:00 GMT".into();
     let dir = TempDir::new("redated");
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    all_held(&gate).await;
     *server.state.last_modified.lock().unwrap() = "Thu, 22 Oct 2015 09:00:00 GMT".into();
     server.cut_connections();
-    server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    gate.open();
 
     let err = handle.wait().await.expect_err("the file changed");
     assert!(matches!(err, EngineError::FileChanged(_)), "got {err:?}");
@@ -843,17 +851,15 @@ async fn weak_etag_is_not_sent_as_if_range() {
 
 #[tokio::test]
 async fn expired_link_without_refresh_fails_cleanly() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
-        ..ServerConfig::new(2 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(2 * MIB)).await;
+    let gate = hold(&server);
     let dir = TempDir::new("expired");
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    all_held(&gate).await;
     *server.state.valid_path.lock().unwrap() = "/elsewhere".into();
+    gate.open();
 
     let err = handle.wait().await.unwrap_err();
     assert!(matches!(err, EngineError::LinkExpired), "got {err:?}");
@@ -954,7 +960,7 @@ async fn speed_limit_is_respected() {
     // is far more than the check needs.
     let handle = engine().start(req);
     let allowance = RATE / 4;
-    let mut samples = 0;
+    let hung = start + HANG;
     while !handle.is_finished() {
         let downloaded = handle.progress().downloaded;
         let allowed = (start.elapsed().as_secs_f64() * RATE as f64) as u64 + allowance;
@@ -963,24 +969,20 @@ async fn speed_limit_is_respected() {
             "{downloaded} bytes after {:?}, the limit allows {allowed}",
             start.elapsed()
         );
-        samples += 1;
+        // The limiter must not strangle the download either: unlimited it
+        // takes milliseconds and limited about 1.5 s.
+        assert!(Instant::now() < hung, "stuck at {downloaded} bytes");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     handle.wait().await.unwrap();
     let elapsed = start.elapsed();
 
     assert_file(&dest, &server.body);
-    assert!(
-        samples > 20,
-        "only {samples} samples: the check saw nothing"
-    );
     // The same rule at the end: 600 KiB at 400 KiB/s can't take less than
-    // 1.25 s even with the full burst allowance.
+    // 1.25 s even with the full burst allowance. It is the limit itself that
+    // is measured, and a busy machine only adds to the time.
     let fastest = Duration::from_secs_f64((SIZE as u64 - allowance) as f64 / RATE as f64);
     assert!(elapsed >= fastest, "too fast: {elapsed:?}");
-    // And the limiter must not strangle the download. Unlimited it takes
-    // milliseconds and limited about 1.5 s, so a minute means it got stuck.
-    assert!(elapsed < Duration::from_secs(60), "too slow: {elapsed:?}");
 }
 
 #[tokio::test]

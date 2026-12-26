@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-torrent"
-description = "BitTorrent: bencode, .torrent metainfo files, magnet links, tracker and peer messages, picking blocks and keeping pieces on disk, and a tracker client behind a feature."
+description = "BitTorrent: sessions that download and seed, and their parts: bencode, .torrent metainfo files, magnet links, tracker and peer messages, picking blocks, and pieces on disk."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,8 @@ categories = ["parser-implementations", "encoding"]
 
 [features]
 default = ["net"]
-# The part that talks to trackers. Without it the crate opens no socket and
+# The parts that talk to others: sessions, the tracker client and the DHT.
+# Without it the crate opens no socket and
 # needs no async runtime.
 net = ["dep:allmedia-net", "dep:tokio", "dep:tracing"]
 
@@ -38,8 +39,20 @@ tokio = { workspace = true, features = ["io-util", "net"] }
 name = "tracker_net"
 required-features = ["net"]
 
+[[test]]
+name = "session"
+required-features = ["net"]
+
+[[test]]
+name = "session_hostile"
+required-features = ["net"]
+
 [[example]]
 name = "tracker-announce"
+required-features = ["net"]
+
+[[example]]
+name = "torrent-get"
 required-features = ["net"]
 
 [lints]

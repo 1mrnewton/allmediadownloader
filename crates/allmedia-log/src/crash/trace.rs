@@ -137,7 +137,10 @@ mod tests {
         let short = compact(&long, 0);
         let first = short.lines().next().unwrap();
         assert!(first.starts_with("0: +0x"), "{first}\n---\n{long}");
-        assert!(short.contains("the_form_of_this_rust_is_known"), "{short}");
+        // A release build is stripped, and has no names to find.
+        if cfg!(debug_assertions) {
+            assert!(short.contains("the_form_of_this_rust_is_known"), "{short}");
+        }
         assert!(short.len() < long.len());
     }
 }

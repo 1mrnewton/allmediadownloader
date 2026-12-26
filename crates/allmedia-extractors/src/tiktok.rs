@@ -17,11 +17,13 @@ const STATE_SCRIPT_ID: &str = "__UNIVERSAL_DATA_FOR_REHYDRATION__";
 const DETAIL_KEY: &str = "webapp.video-detail";
 const REFERER: &str = "https://www.tiktok.com/";
 
-/// What [`ExtractError::NotSupported`] calls photo posts.
+/// What [`ExtractError::NotSupported`] calls the pages that are no video.
 const PHOTO_POSTS: &str = "TikTok photo posts";
-
-/// What it calls the page of an account.
-const PROFILES: &str = "TikTok profiles";
+const PROFILES: &str = "TikTok profiles; open a video and copy its link";
+const TAGS: &str = "TikTok tag pages; open a video and copy its link";
+const MUSIC: &str = "TikTok music pages; open a video and copy its link";
+const SEARCHES: &str = "TikTok search pages; open a video and copy its link";
+const LIVE_ROOMS: &str = "TikTok live rooms";
 
 /// TikTok videos, short links and embeds.
 #[derive(Debug, Clone, Copy, Default)]
@@ -35,9 +37,8 @@ enum Link {
     Page,
     /// An embed or old-style link: fetch the video page for this id instead.
     VideoId(String),
-    Photo,
-    /// The page of an account.
-    Profile,
+    /// A page we know but can't download from, and what it is called.
+    NoVideo(&'static str),
 }
 
 fn classify(url: &Url) -> Option<Link> {
@@ -50,10 +51,25 @@ fn classify(url: &Url) -> Option<Link> {
         return (parts.len() == 1).then_some(Link::Page);
     }
     let is_id = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // Help, sellers, news and developers have subdomains with pages of the
+    // same names.
+    let is_site = matches!(
+        host.as_str(),
+        "tiktok.com" | "www.tiktok.com" | "m.tiktok.com"
+    );
     match parts.as_slice() {
         [user, "video", id] if user.starts_with('@') && is_id(id) => Some(Link::Page),
-        [user, "photo", id] if user.starts_with('@') && is_id(id) => Some(Link::Photo),
-        [user] if is_handle(user) => Some(Link::Profile),
+        [user, "photo", id] if user.starts_with('@') && is_id(id) => {
+            Some(Link::NoVideo(PHOTO_POSTS))
+        }
+        [user] if is_handle(user) => Some(Link::NoVideo(PROFILES)),
+        [user, "live"] if is_site && is_handle(user) => Some(Link::NoVideo(LIVE_ROOMS)),
+        // The overview of live rooms, and how the app shares one. Below the
+        // overview are pages for creators.
+        ["live"] | ["share", "live", _] if is_site => Some(Link::NoVideo(LIVE_ROOMS)),
+        ["tag", _name, ..] if is_site => Some(Link::NoVideo(TAGS)),
+        ["music", _name, ..] if is_site => Some(Link::NoVideo(MUSIC)),
+        ["search", ..] if is_site => Some(Link::NoVideo(SEARCHES)),
         ["t", _code] => Some(Link::Page),
         ["embed", "v2", id] | ["embed", id] if is_id(id) => Some(Link::VideoId((*id).to_owned())),
         ["v", file] => {
@@ -84,8 +100,7 @@ fn not_a_video(landed: &Url) -> Option<ExtractError> {
         _ => {}
     }
     match classify(landed)? {
-        Link::Photo => Some(ExtractError::NotSupported(PHOTO_POSTS)),
-        Link::Profile => Some(ExtractError::NotSupported(PROFILES)),
+        Link::NoVideo(what) => Some(ExtractError::NotSupported(what)),
         Link::Page | Link::VideoId(_) => None,
     }
 }
@@ -114,8 +129,7 @@ impl Extractor for TikTok {
                 Some(Link::VideoId(id)) => {
                     video_page(&id).ok_or_else(|| ExtractError::Unsupported(url.clone()))?
                 }
-                Some(Link::Photo) => return Err(ExtractError::NotSupported(PHOTO_POSTS)),
-                Some(Link::Profile) => return Err(ExtractError::NotSupported(PROFILES)),
+                Some(Link::NoVideo(what)) => return Err(ExtractError::NotSupported(what)),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let response = cx.get(&page, &[]).await?;
@@ -352,15 +366,54 @@ mod tests {
             ),
             (
                 "https://www.tiktok.com/@a/photo/7012345678901234567",
-                Some(Link::Photo),
+                Some(Link::NoVideo(PHOTO_POSTS)),
             ),
-            ("https://www.tiktok.com/@some.user", Some(Link::Profile)),
+            (
+                "https://www.tiktok.com/@some.user",
+                Some(Link::NoVideo(PROFILES)),
+            ),
             (
                 "https://tiktok.com/@some_user1/?lang=en",
-                Some(Link::Profile),
+                Some(Link::NoVideo(PROFILES)),
+            ),
+            (
+                "https://www.tiktok.com/tag/ghana?lang=en",
+                Some(Link::NoVideo(TAGS)),
+            ),
+            (
+                "https://www.tiktok.com/music/original-sound-6689804660171082501",
+                Some(Link::NoVideo(MUSIC)),
+            ),
+            (
+                "https://www.tiktok.com/search?q=ghana",
+                Some(Link::NoVideo(SEARCHES)),
+            ),
+            (
+                "https://www.tiktok.com/search/video?q=ghana",
+                Some(Link::NoVideo(SEARCHES)),
+            ),
+            (
+                "https://www.tiktok.com/@some.user/live",
+                Some(Link::NoVideo(LIVE_ROOMS)),
+            ),
+            (
+                "https://www.tiktok.com/live",
+                Some(Link::NoVideo(LIVE_ROOMS)),
+            ),
+            (
+                "https://m.tiktok.com/share/live/7210809319192726273",
+                Some(Link::NoVideo(LIVE_ROOMS)),
             ),
             ("https://www.tiktok.com/@", None),
-            ("https://www.tiktok.com/@a/live", None),
+            ("https://www.tiktok.com/@/live", None),
+            ("https://www.tiktok.com/tag/", None),
+            ("https://www.tiktok.com/live/creators/en-US/", None),
+            ("https://support.tiktok.com/live/x", None),
+            ("https://seller.tiktok.com/live", None),
+            ("https://newsroom.tiktok.com/search/abc", None),
+            ("https://developers.tiktok.com/search?q=a", None),
+            ("https://ads.tiktok.com/music/abc", None),
+            ("https://ads.tiktok.com/tag/abc", None),
             ("https://www.tiktok.com/explore", None),
             ("https://www.tiktok.com/", None),
             ("https://www.tiktok.com/@a/video/notanid", None),
@@ -372,17 +425,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn profiles_are_named_without_a_request() {
-        use allmedia_net::{Net, NetConfig};
-        let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
-        let err = TikTok
-            .extract(&cx, &url("https://www.tiktok.com/@some.user"))
-            .await
-            .expect_err("profile");
-        assert!(
-            matches!(err, ExtractError::NotSupported("TikTok profiles")),
-            "{err}"
-        );
+    async fn other_pages_are_named_without_a_request() {
+        use allmedia_net::{Net, NetConfig, RetryPolicy};
+        // Every request of this client goes to a proxy that isn't there.
+        let config = NetConfig {
+            proxy: Some(url("http://127.0.0.1:1")),
+            retry: RetryPolicy::NONE,
+            ..NetConfig::default()
+        };
+        let cx = ExtractCx::new(Net::new(&config).expect("net"));
+        for (path, words) in [
+            (
+                "@some.user",
+                "TikTok profiles aren't supported yet; open a video and copy its link",
+            ),
+            (
+                "tag/ghana",
+                "TikTok tag pages aren't supported yet; open a video and copy its link",
+            ),
+            (
+                "music/a-sound-1",
+                "TikTok music pages aren't supported yet; open a video and copy its link",
+            ),
+            (
+                "search?q=ghana",
+                "TikTok search pages aren't supported yet; open a video and copy its link",
+            ),
+            ("@some.user/live", "TikTok live rooms aren't supported yet"),
+            (
+                "@some.user/photo/1",
+                "TikTok photo posts aren't supported yet",
+            ),
+        ] {
+            let link = url(&format!("https://www.tiktok.com/{path}"));
+            let err = TikTok.extract(&cx, &link).await.expect_err(path);
+            assert!(matches!(err, ExtractError::NotSupported(_)), "{err:?}");
+            assert_eq!(err.to_string(), words);
+        }
     }
 
     #[test]
@@ -400,7 +479,12 @@ mod tests {
         let what = |s: &str| landed(s).map(|e| e.to_string());
         assert_eq!(
             what("https://www.tiktok.com/@some.user?_r=1").as_deref(),
-            Some("TikTok profiles aren't supported yet")
+            Some("TikTok profiles aren't supported yet; open a video and copy its link")
+        );
+        // Where a shared live room lands.
+        assert_eq!(
+            what("https://www.tiktok.com/@some.user/live?_r=1").as_deref(),
+            Some("TikTok live rooms aren't supported yet")
         );
         assert_eq!(
             what("https://www.tiktok.com/@a/photo/7012345678901234567").as_deref(),

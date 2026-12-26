@@ -14,7 +14,7 @@ const MEMORY: usize = 8 * 1024 * 1024;
 fn sandbox() -> Sandbox {
     Sandbox::new(Limits {
         memory_bytes: MEMORY,
-        time_per_call: Duration::from_secs(20),
+        time_per_call: Duration::from_secs(120),
         ..Limits::default()
     })
     .expect("a sandbox")

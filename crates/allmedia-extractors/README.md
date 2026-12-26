@@ -9,20 +9,20 @@ in".
 
 | Site | Extractor | What works | What is refused or not there yet |
 |---|---|---|---|
-| Bluesky | `bluesky` | Posts: videos (also the uploaded file), pictures, links to other sites, media in a quoted post | Posts of authors who only want signed-in viewers |
+| Bluesky | `bluesky` | Posts: videos (also the uploaded file), pictures, links to other sites, media in a quoted post | Profiles, feeds and lists, not yet; subtitles that only the stream lists, not yet; posts of authors who only want signed-in viewers |
 | Dropbox | `dropbox` | Shared files; shared folders, as one zip | Links with a password; links switched off for too much traffic |
 | Google Drive | `gdrive` | Shared files, also large ones behind the "can't scan for viruses" page; shared folders | Google documents, sheets and slides, which are no files; private files and folders; files over their download limit |
-| GitHub | `github` | Release files, whole releases, source archives | Private repositories |
-| GitLab | `gitlab` | On gitlab.com: release files, whole releases, source archives, package files, files of CI jobs | GitLab on other servers; private projects |
+| GitHub | `github` | Release files, whole releases, source archives | Private repositories; repositories, lists of releases, folders, file pages and issues, which are named as such |
+| GitLab | `gitlab` | On gitlab.com: release files, whole releases, source archives, package files, files of CI jobs | GitLab on other servers; private projects; projects, lists of releases, folders, file pages and issues, which are named as such |
 | Instagram | `instagram` | Public posts, reels and carousels, share links | Profiles, not yet; stories and highlights, which need signing in |
 | MediaFire | `mediafire` | Files; public folders | Private folders; files with a password; files MediaFire holds back |
 | OneDrive | `onedrive` | Files anyone with the link can open, on OneDrive and SharePoint; shared folders on a personal OneDrive | Folders on SharePoint and OneDrive for work or school, not yet: they only open with a cookie from the share link, which the client doesn't keep; OneNote notebooks, not yet; links for people who have access already |
 | Pinterest | `pinterest` | Pins: videos, pictures, stories and carousels; `pin.it` links | Boards and profiles, not yet; links whose id starts with `e1_` |
 | Reddit | `reddit` | Posts: videos, GIFs, pictures, galleries, links to other sites; `v.redd.it` and share links | Listings (communities, users, search), not yet; private, quarantined and banned communities |
-| TikTok | `tiktok` | Videos, short links and embeds | Photo posts and profiles, not yet; private and age-restricted videos |
+| TikTok | `tiktok` | Videos, short links and embeds | Photo posts, profiles, tags, music pages, searches and live rooms, not yet; private and age-restricted videos |
 | X | `x` | Posts: videos, GIFs, pictures, one item of a post, media in a quoted post | Profiles, broadcasts and Spaces, not yet; age-restricted posts |
-| YouTube | `youtube` | Every link is recognised, and a video that can't be watched is answered with the reason | **No downloads yet.** Playlists, channels, searches and live streams, not yet; protected videos |
-| Streaming services | `streaming` | Nothing, on purpose | Services whose films and series are DRM-protected (Netflix, Disney+, Prime Video and others): answered with "DRM-protected", without a request |
+| YouTube | `youtube` | Links to videos, Shorts, live streams, playlists, channels and searches are recognised, and a video that can't be watched is answered with the reason | **No downloads yet**, and none of protected videos. Other pages, such as posts and clips, are not recognised |
+| Streaming services | `streaming` | Nothing, on purpose | Services whose films, series and songs are DRM-protected (Netflix, Disney+, Prime Video, also on Amazon's shops, Spotify, Apple Music, TIDAL, Deezer, Amazon Music and others): answered with "DRM-protected", without a request. Podcasts and videos of the music services, not yet |
 
 A link that belongs to none of them goes to the generic extractor of
 `allmedia-extract`, which takes direct media links, manifests, and pages that
@@ -41,10 +41,38 @@ shared, and after opening 200 folders. Where that leaves something out, or a
 folder inside is closed, or something in it is no file, the title of the list
 says so: "Recordings (first 1000 files)".
 
+## Streams
+
+A video on Bluesky, Pinterest, Reddit or X can be a stream, a plain file, or
+both. The stream's manifest is read, and each quality in it is a format of its
+own beside the files, with its size, codecs and bitrate. A quality is left out
+where a file has it in the same size and with its sound, because a file
+downloads better.
+
+Sites don't always say how big the picture in a file is. The best file is then
+asked itself: a small part of an MP4 tells. That look takes five seconds at
+most and is not repeated: the size is a detail. A file whose size stays unknown
+hides no quality, and is not the default beside one whose size is known.
+
 ## Protected media
 
 Protected media is never downloaded. Where a site or a stream says that it is
 under DRM, that is the answer.
+
+In a post with several items, a protected video is left out. The title of the
+list says so: "Paper boat (without 1 protected video)".
+
+## Posts with several items
+
+A post with several pictures or videos becomes a list. One video that the site
+doesn't give, or whose server fails, doesn't fail the others: it is left out,
+and the title of the list says so. Only when a server asks us to slow down is
+that the answer for the whole post.
+
+A download that goes on later finds its video in the list by its id. So the id
+says which video it is, and not where it stands: it is made of the post's id
+and the site's own id of the video, or the path of its file where the site
+gives none. The others may come, go and change places.
 
 ## Use
 

@@ -122,6 +122,12 @@ codecs, picture size, frame rate, bandwidth, channels, language, container and
 about how many bytes. `dash::fetch` makes the promises `fetch` makes, with the
 same options. One identity text serves all tracks of a stream.
 
+Both read the manifest themselves. To ask for it once, read it with
+`dash::DashManifest::read`: its `plan` is the same plan, its `check` says why a
+track can't be fetched, and `dash::fetch_from` fetches a track by it. The
+picture and the sound then go by the same answer, which a server that puts in
+other adverts each time would not give twice.
+
 **What a track is.** A track goes by the id of its `Representation`. When the
 manifest has several periods, the id must be there exactly once in each of
 them, always as pictures or always as sound. Anything else is not in the plan,
@@ -161,7 +167,9 @@ that counts, what is not UTF-8 becomes `U+FFFD`. HLS playlists are always
 UTF-8, as their standard says.
 
 **Periods.** Their pieces come one after the other, and the first piece of each
-later period is in `discontinuities`. `init` holds one initialization section
+later period is in `discontinuities`. `periods` says for each when it starts in
+the whole stream, and what to add to the times in its pieces to get the time in
+the whole stream: each period may have a clock of its own. `init` holds one initialization section
 for all of them. If the periods name it at different addresses, each is
 fetched and they are compared: when they differ, the fetch ends in
 `StreamError::Unsupported`. So does a stream whose periods are a complete file

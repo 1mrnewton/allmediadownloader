@@ -7,21 +7,24 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   stay busy to the end.
 - **Resume across restarts**: `ResumeState` is plain serde data. If the file
   changed on the server (size, ETag, Last-Modified), or the partial file is
-  gone or cut short, it starts over instead of producing a corrupt file.
+  gone or cut short, it starts over instead of producing a corrupt file. It
+  also starts over when nothing but the size could tell (see
+  [Servers that answer oddly](#servers-that-answer-oddly)).
 - **Link refresh**: implement `Source::refresh` and an expired signed URL
-  (401/403/410) is replaced mid-download without losing progress.
+  (401/403/410) is replaced mid-download without losing progress. One
+  connection tries the fresh link, and the rest follow when it delivers.
 - **One file, start to end**: every range response is checked against the
   size, ETag and date of the first one, and asked for with `If-Range` when the
   probe returned a strong ETag. A file replaced in mid-download, or a fresh
   link that leads to another file, ends with `EngineError::FileChanged` rather
-  than a mix of two files. A server that sends no ETag for the same file, on
-  resume or after a link refresh, is not mistaken for one.
+  than a mix of two files.
 - **Never replaces a file by accident**: if anything is at the destination when
   the download is complete (a file, a folder, a link, also a broken one), it is
   left alone and the download is saved as `name (1).ext`, `name (2).ext`, and so
-  on. `Outcome::Completed` says where. Checking the
-  name and taking it is one step for the system, so two programs never both get
-  it. `DownloadOptions::replace` turns this off; the old file is then replaced by the complete new one only.
+  on. `Outcome::Completed` says where. Checking the name and taking it is one
+  step for the system, so two programs never both get it.
+  `DownloadOptions::replace` turns this off; the old file is then replaced, but
+  only by the complete new one.
 - **One partial file, one download**: `reserve(part_path)` creates the partial
   file while you choose a name, and exactly one of any number of callers, also
   in other processes, gets the path. It stays reserved through pauses, failures
@@ -38,18 +41,18 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   redirect names is left out of errors and log lines too; it stays in
   `ProbeInfo::url`, which is where the file is fetched from.
 - **Safe file names**: `sanitize_filename` gives a name that works on every
-  OS, at most 240 bytes, with its extension kept.
+  OS, at most 240 bytes, with its extension kept (`.tar.gz`, `.tar.xz`,
+  `.tar.zst` and `.tar.bz2` whole). `ProbeInfo::filename` without an extension
+  gets the one of the `Content-Type`, for a few types that say what the file
+  is, such as `video/mp4`; never for `application/octet-stream` or `text/html`.
 - **Adapts to connection caps**: when a server answers extra connections with
-  429 or 503, it carries on with fewer instead of failing. A 403 is taken for
-  the same while another connection gets data from the very same link. With no
-  other at work it is an expired link; if the server has shown that it caps
-  connections, or nothing has come from the link yet, the request is first
-  repeated up to three times, because a server can still count a connection
-  that was just closed.
+  429, 503 or 403, it carries on with fewer instead of failing.
 - **Checks for room on the disk** as soon as the size is known, before the
   partial file is made. `EngineError::DiskFull` holds the bytes needed and the
   bytes free, also when the disk fills up in mid-download. A resume needs room
-  only for what is missing. `free_space(path)` tells how much there is.
+  only for what is missing. `free_space(path)` tells how much there is. From a
+  server without ranges there is no resume, so the partial file is deleted when
+  the disk fills up. A reserved one stays, emptied if the disk allows it.
 - **Downloads share a host's connections**: the connections one host allows
   (`NetConfig::max_connections_per_host`) are divided evenly between the
   downloads on it. A download that starts gets a connection at once and its
@@ -86,6 +89,50 @@ match handle.wait().await? {
 
 No global state, no AMD-specific types. Needs a tokio runtime and
 [`allmedia-net`](../allmedia-net).
+
+## Servers that answer oddly
+
+- **The whole file to `If-Range`**, though nothing changed: some caches answer
+  every conditional range that way. If the size, ETag and date are still the
+  known ones, or there is no ETag in the answer, the ranges are asked for
+  without `If-Range` from then on. Every answer is still checked.
+- **Another ETag with every reply.** An ETag is believed once two answers have
+  agreed on it; from then on another one means another file. If the first range
+  answer already differs from the probe, the ETag is dropped when the size and
+  `Last-Modified` are the same, or, without a date, when a third answer brings
+  a third ETag. The same other ETag twice is a changed file.
+  `ResumeState::etag_varies` notes it. A resume then needs the same size and
+  date, and without a date it starts over.
+- **403 for a connection too many.** While another connection gets data from
+  the very same link, that is a cap, and the refused one steps aside. With no
+  other at work the link may have expired, or the server may still count a
+  connection that was just closed. One connection then repeats the request
+  while the others wait: after 0.5, 1 and 2 seconds (`retry_delay`, doubled
+  each time) if nothing has come from the link yet or the server has shown a
+  cap, and once if the link has delivered. If that doesn't help, the link has
+  expired and the source is asked for a fresh one, at most three times. The
+  server may still count the last request to the old link, so each fresh one
+  gets at least one repeat too, after 0.5, 1 and 2 seconds. A dead link with
+  eight connections takes 11 requests and 3.5 seconds. Three fresh links that
+  are all dead add two requests each and another 3.5 seconds.
+- **403, 429 or 503 to the first request.** The probe is repeated after 0.5, 1
+  and 2 seconds as well: four requests in 3.5 seconds, then the error. For a
+  403 the engine does that. For 429 and 503 `allmedia-net` does, as
+  `NetConfig::retry` says; the figures are those of its default. If the server
+  sends a `Retry-After`, that wait counts instead, up to 30 seconds each time.
+- **A link that expires while old connections go on** looks like a cap at
+  first, and refused connections step aside. With the fresh link the cap is
+  forgotten and the full number of connections starts again. A server that
+  really has one says so again.
+
+Known limits:
+
+- Two downloads from one server that caps connections with 403 don't know of
+  each other's connections. The one that gets no connection takes its link for
+  expired after the repeats, and fails if there is no fresh one. The same goes
+  for a cap that other programs use up. 429 and 503 leave no such doubt.
+- Where every reply has another ETag and there is no date, a file that is
+  replaced by one of the same size in mid-download can't be noticed.
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
 Licensed under MIT or Apache-2.0, at your option.

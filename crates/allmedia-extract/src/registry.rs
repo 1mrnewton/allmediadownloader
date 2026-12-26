@@ -47,6 +47,13 @@ impl Registry {
         self
     }
 
+    /// Adds an extractor that is tried before all others so far, such as a
+    /// newer one for a site that has one already.
+    pub fn add_first(&mut self, extractor: impl Extractor + 'static) -> &mut Self {
+        self.extractors.insert(0, Arc::new(extractor));
+        self
+    }
+
     pub fn set_fallback(&mut self, extractor: impl Extractor + 'static) -> &mut Self {
         self.fallback = Some(Arc::new(extractor));
         self
@@ -79,15 +86,23 @@ impl Registry {
     }
 
     /// Extracts `url`, following [`Extraction::Redirect`]s to other extractors.
+    ///
+    /// Where the last of them has no answer, the error names `url` and not
+    /// only the address it led to: see [`ExtractError::Elsewhere`].
     pub async fn extract(&self, cx: &ExtractCx, url: &Url) -> Result<Extraction, ExtractError> {
+        let explain = |error: ExtractError, at: &Url| match at == url {
+            true => error,
+            false => error.led_from(url, at),
+        };
         let mut current = url.clone();
         let mut seen = vec![current.clone()];
         for _ in 0..=MAX_REDIRECTS {
             let extractor = self
                 .find(&current)
-                .ok_or_else(|| ExtractError::Unsupported(current.clone()))?;
+                .ok_or_else(|| explain(ExtractError::Unsupported(current.clone()), &current))?;
             debug!(extractor = extractor.id(), url = %current, "extracting");
-            match extractor.extract(cx, &current).await? {
+            let answer = extractor.extract(cx, &current).await;
+            match answer.map_err(|error| explain(error, &current))? {
                 Extraction::Redirect(next) => {
                     if seen.contains(&next) {
                         return Err(ExtractError::RedirectLoop(next));
@@ -190,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_is_last() {
+    fn extractors_are_asked_in_order_and_the_fallback_last() {
         let mut r = Registry::new();
         r.set_fallback(Fake {
             id: "fallback",
@@ -207,5 +222,13 @@ mod tests {
             Some("site")
         );
         assert_eq!(r.ids(), ["site", "fallback"]);
+        r.add_first(Fake {
+            id: "newer",
+            host: "site.example",
+            to: None,
+        });
+        assert_eq!(r.ids(), ["newer", "site", "fallback"]);
+        let first = r.find(&url("https://site.example/")).map(|e| e.id());
+        assert_eq!(first, Some("newer"));
     }
 }

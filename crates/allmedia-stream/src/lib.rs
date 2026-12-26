@@ -60,7 +60,7 @@ mod state;
 pub use container::Container;
 pub use control::{BoxFuture, Cancel, Decryptor, EncryptedPiece, Progress, ProgressFn, Throttle};
 pub use error::{PieceError, PieceId, StreamError};
-pub use fetch::{FetchOptions, Fetched, fetch};
+pub use fetch::{FetchOptions, Fetched, PeriodTimes, fetch};
 pub use limits::Limits;
 pub use plan::{AudioTrack, MasterPlan, MediaPlan, Plan, Resolution, Variant, plan};
 pub use request::StreamRequest;

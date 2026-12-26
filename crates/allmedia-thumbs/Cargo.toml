@@ -1,0 +1,26 @@
+[package]
+name = "allmedia-thumbs"
+description = "Fetches small pictures of media safely and keeps them in a folder with a cap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# The rules for what is refused are the app's own.
+publish = false
+
+[dependencies]
+allmedia-net.workspace = true
+# SHA-256 for the names of the files.
+ring.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+allmedia-testkit.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+
+[lints]
+workspace = true

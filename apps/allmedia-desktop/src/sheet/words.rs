@@ -86,6 +86,7 @@ pub(super) fn under_heading(offer: &Offer) -> String {
 }
 
 /// One or two sites by name, more of them by their number.
+#[allow(dead_code)] // For the shared sheet (§5.10.2).
 pub(super) fn hosts(hosts: &[SharedString]) -> Option<SharedString> {
     match hosts {
         [] => None,
@@ -96,7 +97,7 @@ pub(super) fn hosts(hosts: &[SharedString]) -> Option<SharedString> {
 }
 
 /// "12:48", "1:02:07": hours only when needed.
-pub(super) fn media_length(length: Duration) -> String {
+pub(crate) fn media_length(length: Duration) -> String {
     // Something that plays is never 0:00 long.
     let secs = length.as_secs().max(1);
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);

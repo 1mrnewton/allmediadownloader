@@ -1,4 +1,5 @@
-//! `allmedia-sign`: makes the key that signs patch files, and signs them.
+//! `allmedia-sign`: makes the keys that sign patch files, update manifests and
+//! extractor scripts, and signs them.
 //! For the maintainer; it is not part of what users get.
 
 mod args;
@@ -11,8 +12,11 @@ use std::{
 };
 
 use allmedia_patches::Payload;
+use allmedia_scripts::Payload as Scripts;
 use allmedia_signed::{Kind, MAX_LEN, PublicKey, Refusal, SigningKey, Verified, verify};
+use allmedia_update::{Manifest, Sha256};
 use args::Command;
+use serde_json::json;
 
 /// Far longer than any key.
 const MAX_KEY_LEN: usize = 4096;
@@ -52,6 +56,7 @@ fn run(command: Command) -> Result<String, String> {
             ))
         }
         Command::Public { key } => Ok(public_half(&read_key(&key)?.public())),
+        Command::Manifest(about) => manifest(&about),
         Command::Sign {
             kind,
             serial,
@@ -120,10 +125,72 @@ fn describe(kind: Kind, payload: &[u8]) -> Result<String, String> {
             Ok(payload) => Ok(format!("values: {}", payload.len())),
             Err(e) => Err(e.to_string()),
         },
+        Kind::Update => match Manifest::parse_strict(payload) {
+            Ok(manifest) => {
+                let systems: Vec<_> = manifest.files.keys().map(|system| system.name()).collect();
+                let systems = match systems.is_empty() {
+                    true => "no system".into(),
+                    false => systems.join(", "),
+                };
+                let mut links = manifest.files.values().map(|file| &file.url);
+                let note = match links.all(|link| link.scheme() == "https") {
+                    true => "",
+                    false => " (for tests only: not over https)",
+                };
+                Ok(format!("version {} for {systems}{note}", manifest.version))
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        Kind::Scripts => match Scripts::parse(payload) {
+            Ok(scripts) => {
+                // Written by whoever holds the key, so they may run here.
+                scripts.try_load().map_err(|e| e.to_string())?;
+                let ids: Vec<_> = scripts.ids().collect();
+                let ids = match ids.is_empty() {
+                    true => "none".into(),
+                    false => ids.join(", "),
+                };
+                let note = match scripts.is_for_tests() {
+                    false => "",
+                    true => " (for tests only: with 127.0.0.1 as a host)",
+                };
+                Ok(format!("scripts: {ids}{note}"))
+            }
+            Err(e) => Err(e.to_string()),
+        },
         _ => Err(format!(
             "this tool can't check the content of kind `{kind}` yet"
         )),
     }
+}
+
+/// The JSON of an update manifest, for the files as they are now.
+fn manifest(about: &args::Manifest) -> Result<String, String> {
+    let mut files = serde_json::Map::new();
+    for (system, path) in &about.files {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or(format!("the name of the file for {system} is not text"))?;
+        let mut url = about.base.clone();
+        url.path_segments_mut()
+            .map_err(|()| "nothing can be added to `--base`")?
+            .pop_if_empty()
+            .push(name);
+        let (size, sha256) = Sha256::of_file(path).map_err(failed(path))?;
+        let file = json!({"url": url, "size": size, "sha256": sha256.to_string()});
+        files.insert(system.name().into(), file);
+    }
+    let mut manifest = json!({
+        "version": about.version.to_string(),
+        "date": about.date,
+        "notes": about.notes,
+        "files": files,
+    });
+    if let Some(from) = &about.direct_from {
+        manifest["direct_from"] = from.to_string().into();
+    }
+    let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    Manifest::parse_strict(json.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(json)
 }
 
 fn read_key(path: &Path) -> Result<SigningKey, String> {

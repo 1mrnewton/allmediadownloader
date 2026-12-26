@@ -1,9 +1,11 @@
 //! The generic extractor over real HTTP, against a local server.
 
+use std::sync::{Arc, Mutex};
+
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Selection,
     Selector, Url,
-    types::{FileInfo, FormatKind, PlaylistEntry},
+    types::{FileInfo, FormatKind, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
@@ -48,6 +50,11 @@ async fn pages_files_and_failures() {
             "text/html",
             r#"<meta property="og:video" content="/watch"><meta property="og:video:type" content="text/html">"#,
         ),
+        Page::new(
+            "/embed-blog",
+            "text/html",
+            r#"<meta property="twitter:player" content="/blog">"#,
+        ),
     ])
     .await;
     let url = |p: &str| Url::parse(&format!("{base}{p}")).expect("url");
@@ -85,6 +92,22 @@ async fn pages_files_and_failures() {
         panic!("expected media");
     };
     assert_eq!(info.title, "Local clip");
+
+    // A player that has nothing: the page that was asked for is named, not the
+    // address of the player.
+    let got = registry.extract(&cx, &url("/embed-blog")).await;
+    let error = got.expect_err("no media");
+    assert!(
+        matches!(error.reason(), ExtractError::NoMedia(_)),
+        "{error:?}"
+    );
+    let words = format!("no video or audio found on {}", url("/embed-blog"));
+    assert_eq!(error.to_string(), words);
+    // On another host, that is named as well.
+    let elsewhere = serve_redirect(url("/blog").to_string()).await;
+    let error = registry.extract(&cx, &elsewhere).await.expect_err("blog");
+    let words = format!("no video or audio found on {elsewhere}, which leads to 127.0.0.1");
+    assert_eq!(error.to_string(), words);
 
     for (path, want) in [
         ("/blog", "no video or audio"),
@@ -279,6 +302,144 @@ async fn web_pages_sent_as_attachments_are_files() {
     match Generic.extract(&cx(), &short).await {
         Err(ExtractError::PlainFile(link)) => assert_eq!(link, url("/export")),
         other => panic!("{other:?}"),
+    }
+}
+
+/// A server that shows a file in a web page to whoever takes pages, and sends
+/// the file itself to everyone else. `/elsewhere` leads browsers to the host
+/// name `localhost`. Returns its base, and the paths asked for with their
+/// `Accept`.
+async fn serve_viewer() -> (Url, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let asked = Arc::clone(&log);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut chunk).await {
+                    Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            let accept = request
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("accept"))
+                })
+                .map(|(_, value)| value.trim())
+                .unwrap_or_default();
+            let takes_pages = accept.contains("html");
+            let line = format!("{path} {}", if takes_pages { "page" } else { accept });
+            asked.lock().expect("log").push(line);
+            let reply = |mime: &str, body: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let viewer = r#"<title>Viewer</title><video src="/shown.mp4"></video>"#;
+            let hls = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n1.ts\n#EXT-X-ENDLIST\n";
+            let dash = r#"<?xml version="1.0"?>
+                <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT4S">
+                <Period><AdaptationSet mimeType="video/mp4">
+                <Representation id="v" bandwidth="1000" width="640" height="360">
+                <BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
+            let reply = match path {
+                "/elsewhere/a.png" if takes_pages => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/media?a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                "/broken.png" if !takes_pages => {
+                    "HTTP/1.1 500 Oh\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                }
+                _ if takes_pages || path.starts_with("/wiki") => reply("text/html", viewer),
+                "/api/clip.mp4" => reply("application/json", r#"{"e":1}"#),
+                "/txt/clip.webm" => reply("text/plain", "not acceptable"),
+                "/txt/live.m3u8" => reply("text/plain", hls),
+                "/xml/show.mpd" => reply("text/xml", dash),
+                "/save/show.mpd" => reply("application/x-download", dash),
+                "/no/live.m3u8" => reply("text/plain", "not acceptable"),
+                "/no/show.mpd" => reply("application/xml", "<error code='406'/>"),
+                "/no/raw.m3u8" => reply("application/octet-stream", "not acceptable"),
+                "/save/clip.mp4" => reply("application/force-download", "film"),
+                "/save/a.png" => reply("application/x-download", "picture"),
+                "/raw/clip.mp4" => reply("application/octet-stream", "film"),
+                _ if path.ends_with(".mp4") => reply("video/mp4", "film"),
+                _ => reply("image/png", "picture"),
+            };
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let base = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("url");
+    (base, log)
+}
+
+#[tokio::test]
+async fn files_that_a_server_shows_in_a_page() {
+    let (base, log) = serve_viewer().await;
+    let url = |path: &str| base.join(path).expect("url");
+    for path in ["/a.png", "/b.JPG?w=1", "/elsewhere/a.png", "/save/a.png"] {
+        log.lock().expect("log").clear();
+        match registry().extract(&cx(), &url(path)).await {
+            Err(ExtractError::PlainFile(link)) => assert_eq!(link, url(path)),
+            other => panic!("{path}: {other:?}"),
+        }
+        let asked = log.lock().expect("log").clone();
+        assert_eq!(asked.first(), Some(&format!("{path} page")));
+        assert_eq!(asked.last(), Some(&format!("{path} */*")));
+    }
+    for path in ["/film.mp4", "/raw/clip.mp4", "/save/clip.mp4"] {
+        match registry().extract(&cx(), &url(path)).await {
+            Ok(Extraction::Media(info)) => {
+                assert_eq!(info.formats[0].id, "direct");
+                assert_eq!(info.formats[0].url, url(path));
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    // Manifests, whatever the server takes them for.
+    for (path, protocol) in [
+        ("/txt/live.m3u8", Protocol::Hls),
+        ("/xml/show.mpd", Protocol::Dash),
+        ("/save/show.mpd", Protocol::Dash),
+    ] {
+        match registry().extract(&cx(), &url(path)).await {
+            Ok(Extraction::Media(info)) => {
+                assert_eq!(info.webpage_url, url(path));
+                assert_eq!(info.formats.len(), 1, "{path}");
+                assert_eq!(info.formats[0].protocol, protocol, "{path}");
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    // Where there is only a page, that is read, and asked for once more only
+    // if the link ends like a file.
+    for (path, requests) in [
+        ("/wiki/File:Cat.webm", 2),
+        ("/broken.png", 2),
+        // Neither an error nor data is the file.
+        ("/api/clip.mp4", 2),
+        ("/txt/clip.webm", 2),
+        ("/no/live.m3u8", 2),
+        ("/no/show.mpd", 2),
+        ("/no/raw.m3u8", 2),
+        ("/watch", 1),
+        ("/page.html", 1),
+    ] {
+        log.lock().expect("log").clear();
+        match registry().extract(&cx(), &url(path)).await {
+            Ok(Extraction::Media(info)) => {
+                assert_eq!(info.title, "Viewer", "{path}");
+                assert_eq!(info.formats[0].url, url("/shown.mp4"), "{path}");
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+        assert_eq!(log.lock().expect("log").len(), requests, "{path}");
     }
 }
 

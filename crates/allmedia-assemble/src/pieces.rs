@@ -18,13 +18,25 @@ use serde::{Deserialize, Serialize};
 use crate::folder::{read_json, size_of, write_json};
 
 /// The pieces of a complete stream.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Pieces {
     pub(crate) init: Option<PathBuf>,
     pub(crate) segments: Vec<PathBuf>,
     /// What the pieces turned out to be, when that could be told.
     pub(crate) container: Option<Container>,
+    /// The periods of a DASH stream: see
+    /// [`Fetched::periods`](allmedia_stream::Fetched::periods). Empty for
+    /// every other stream.
+    pub(crate) periods: Vec<Period>,
     pub(crate) bytes: u64,
+}
+
+/// One period; see [`PeriodTimes`](allmedia_stream::PeriodTimes).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Period {
+    pub(crate) first: usize,
+    pub(crate) start: Option<f64>,
+    pub(crate) shift: Option<f64>,
 }
 
 /// The stored form: names inside the stream's folder, and sizes.
@@ -33,6 +45,9 @@ struct List {
     init: Option<(String, u64)>,
     segments: Vec<(String, u64)>,
     kind: Kind,
+    /// Not in the lists of older versions, which knew no DASH.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    periods: Vec<Period>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -40,6 +55,7 @@ struct List {
 enum Kind {
     Ts,
     Mp4,
+    WebM,
     Unknown,
 }
 
@@ -69,8 +85,16 @@ pub(crate) fn save(folder: &Path, fetched: &Fetched) -> io::Result<u64> {
         kind: match fetched.container {
             allmedia_stream::Container::MpegTs => Kind::Ts,
             allmedia_stream::Container::FragmentedMp4 => Kind::Mp4,
+            allmedia_stream::Container::WebM => Kind::WebM,
             _ => Kind::Unknown,
         },
+        periods: (fetched.periods.iter())
+            .map(|period| Period {
+                first: period.first,
+                start: period.start,
+                shift: period.shift,
+            })
+            .collect(),
     };
     write_json(&list_path(folder), &list)?;
     let all = list.init.iter().chain(&list.segments);
@@ -106,8 +130,10 @@ pub(crate) fn load(folder: &Path) -> Option<Pieces> {
         container: match list.kind {
             Kind::Ts => Some(Container::Ts),
             Kind::Mp4 => Some(Container::Mp4),
+            Kind::WebM => Some(Container::WebM),
             Kind::Unknown => None,
         },
+        periods: list.periods,
         bytes,
     })
 }
@@ -148,16 +174,32 @@ mod tests {
         }
         assert_eq!(load(&folder), None);
 
+        let period = |first, start| Period {
+            first,
+            start,
+            shift: start.map(|start| start - 1.5),
+        };
+        let periods = [period(0, Some(0.0)), period(1, None)];
         let list = |last: &str| List {
             init: Some(("init.mp4".into(), 4)),
             segments: vec![("seg-0.m4s".into(), 3), (last.into(), 3)],
             kind: Kind::Mp4,
+            periods: periods.to_vec(),
         };
         write_json(&list_path(&folder), &list("seg-1.m4s")).expect("written");
         let pieces = load(&folder).expect("complete");
         assert_eq!(pieces.bytes, 10);
         assert_eq!(pieces.container, Some(Container::Mp4));
         assert_eq!(pieces.segments[1], folder.join("seg-1.m4s"));
+        assert_eq!(pieces.periods, periods);
+
+        // As it was written before there were periods in it.
+        let old =
+            r#"{"init":["init.mp4",4],"segments":[["seg-0.m4s",3],["seg-1.m4s",3]],"kind":"mp4"}"#;
+        fs::write(list_path(&folder), old).expect("write");
+        let before = load(&folder).expect("complete");
+        assert_eq!(before.segments, pieces.segments);
+        assert_eq!(before.periods, []);
 
         // Cut short, gone, or not in the folder at all.
         fs::write(folder.join("seg-1.m4s"), "tw").expect("write");

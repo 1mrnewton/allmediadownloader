@@ -15,13 +15,15 @@ BitTorrent, written from scratch. So far:
 - **`storage`**: pieces on disk. Which part of which file a block belongs to,
   writing and reading blocks, checking pieces against their hashes, and
   finding out what is there already.
+- **`session`**: running torrents. It joins the parts above, downloads and
+  seeds.
 
 ## With and without a network
 
 | Feature | What it adds | Dependencies |
 |---|---|---|
 | none | Formats and messages as plain data, and the storage | `ring`, for SHA-1 and random numbers; `icu_normalizer`, to compare file names |
-| `net` (on by default) | `tracker::Announcer`, which talks to trackers | `allmedia-net`, `tokio`, `tracing` |
+| `net` (on by default) | `session::Session`, which downloads and seeds; `tracker::Announcer`, which talks to trackers | `allmedia-net`, `tokio`, `tracing` |
 
 Without `net` nothing opens a socket and nothing needs an async runtime, so it
 runs the same in sync code and under any runtime. `storage` reads and writes
@@ -31,6 +33,112 @@ you already hold.
 ```toml
 allmedia-torrent = { version = "0.1", default-features = false }
 ```
+
+## session
+
+A `Session` has a port and any number of torrents. This is a whole download:
+
+```rust
+use allmedia_net::{Net, NetConfig};
+use allmedia_torrent::Metainfo;
+use allmedia_torrent::session::{Session, SessionConfig, TorrentRequest};
+use allmedia_torrent::storage::{DiskStorage, Selection};
+
+async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let net = Net::new(&NetConfig::default())?;
+    let session = Session::start(SessionConfig::new(net)).await?;
+
+    let metainfo = Metainfo::from_bytes(torrent)?;
+    let storage = DiskStorage::open("Downloads", metainfo.info(), Selection::all())?;
+    let mut request = TorrentRequest::new(metainfo, storage);
+    // Give back as much as was taken, but no longer than an hour.
+    request.seeding.ratio = Some(1.0);
+    request.seeding.time = Some(std::time::Duration::from_secs(3_600));
+    let handle = session.add(request)?;
+
+    handle.downloaded().await?;
+    let stats = handle.stats();
+    println!("complete; {} bytes came, {} went", stats.downloaded, stats.uploaded);
+
+    // Until it has given enough. `handle.stop()` would end it now.
+    handle.wait().await?;
+    // To be given to the next request, as `resume`.
+    let _state: Vec<u8> = handle.resume_state().await?;
+    session.stop().await;
+    Ok(())
+}
+```
+
+- **The handle.** `stats` is brought up to date four times a second and costs
+  nothing to read. `pause` and `resume`, `set_files`, `set_sequential`,
+  `set_seed_limit` and `add_peers` change a torrent while it runs; `peers`,
+  `trackers` and `pieces` give its details. The torrent goes on without a
+  handle, and `Session::get` gives a new one.
+- **States.** `Checking`, then `Downloading`, then `Seeding`; `Paused`,
+  `Failed` and `Stopped`. A torrent fails when its disk does. `resume` then
+  looks at the files again and goes on.
+- **Done** means that every chosen file is complete. It seeds from then on,
+  until it is stopped or a limit in the request is reached.
+- **Starting again.** With the state of the last run only files that have
+  changed since are read. Without it all of them are. Either way no piece that
+  is on the disk and good is downloaded again.
+- **Peers** come from the trackers, by connecting to the session, and from
+  `add_peers`, which takes those found in any other way and is told who found
+  them. A private torrent takes none from the DHT or from other peers.
+- **Speed limits.** `TorrentRequest::down` and `up` take a `Throttle`: one
+  function that waits until so many bytes may pass. One limiter can stand
+  behind many torrents. What the protocol adds to the files counts as well.
+- **The end.** `stop` closes the connections, writes what has arrived, flushes
+  the files and tells the trackers, for which it waits three seconds at most.
+  Dropping the `Session` breaks everything off at once. In both cases no task
+  is left.
+
+### How it is built
+
+One task owns a torrent and all that is known about it; there are no locks
+around the rules. Two tasks for each peer only move bytes between its socket
+and the owner, through channels that hold a few messages. Files are read and
+written, and pieces hashed, on threads for blocking work.
+
+Whatever is slow makes the others wait instead of filling the memory:
+
+| What | Limit |
+|---|---|
+| Connections of a session, of a torrent, and of a torrent with one IP address | 200, 50, and 8 in each direction, counting attempts |
+| Connections without a whole handshake | 64, and 8 from one IP address |
+| Bytes of a torrent that wait for the disk | 16 MiB, then nothing new is asked for; twice that, then nothing is read |
+| Bytes of blocks between the disk and one peer | 256 KiB |
+| Disk jobs of a session, and of a torrent | 8 and 4 |
+| Torrents whose files are looked through at the start, at the same time | 4, beside the disk jobs |
+| Addresses of peers kept for a torrent | 2 000. A tracker or the caller always gets one in ahead of those that peers claim to listen at, of which 5 are dialled at a time |
+
+The first line, the disk queue, the number of jobs and all times are in
+`SessionConfig`.
+
+### Peers that misbehave
+
+- A piece counts only when its hash is right. The peer that is found to have
+  sent a bad one, and any that breaks the protocol, is cut off and its address
+  not dialled again. If it had connected to us, that is every address at which
+  a peer of this name was found on the same IP address, before or after. After
+  three such peers from one IP address nobody is let in from there for 5
+  seconds, and twice as long each further time, up to an hour.
+- A peer that connects to us can say that it listens at any port. That counts
+  only until a tracker, the caller, the DHT or another peer names the same
+  address: then the address is dialled like a new one, whatever the peer that
+  claimed it is or did.
+- Requests that are not answered within a minute go to other peers. Three such
+  minutes in a row, and the connection is closed. Meanwhile such a peer
+  gets nothing from us, except on trial.
+- An address that leads nowhere is dialled again after 15 seconds, then 30,
+  60 and so on, and forgotten after ten times.
+- A peer that was of no use for 20 seconds makes room if others wait.
+- Whoever asks for a torrent that is not there, or that is paused, gets no
+  answer.
+
+Not done yet: magnet links, the DHT, peer exchange and web seeds are not
+joined to a session. Only TCP is spoken, connections are not encrypted, and no
+router is asked to open the port.
 
 ## bencode
 
@@ -396,6 +504,13 @@ and leaves again:
 
 ```text
 cargo run -p allmedia-torrent --example tracker-announce -- some.torrent
+```
+
+`torrent-get` downloads it into a folder. A second start goes on where the
+first one ended, and with `--seed` it gives to others until Return is pressed:
+
+```text
+cargo run --release -p allmedia-torrent --example torrent-get -- some.torrent Downloads
 ```
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).

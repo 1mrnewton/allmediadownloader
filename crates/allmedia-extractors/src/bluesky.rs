@@ -2,13 +2,15 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url,
-    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Subtitle},
+    types::{Author, FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol, Subtitle},
     util::{
         TITLE_CHARS, ext_from_mime, link, new_format, new_media, new_thumbnail, rfc3339,
         small_number, text, title_from_text,
     },
 };
 use serde_json::Value;
+
+use crate::streams;
 
 const ID: &str = "bluesky";
 
@@ -25,6 +27,16 @@ const MIN_PIXELS: u32 = 100;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Bluesky;
 
+/// What a Bluesky link points at.
+#[derive(Debug, PartialEq, Eq)]
+enum Link {
+    Post(PostRef),
+    /// The page of an account, with all its posts.
+    Profile,
+    /// A feed or a list that an account keeps: posts of many.
+    Feed,
+}
+
 /// A post, as a link names it.
 #[derive(Debug, PartialEq, Eq)]
 struct PostRef {
@@ -34,13 +46,13 @@ struct PostRef {
     rkey: String,
 }
 
-fn classify(url: &Url) -> Option<PostRef> {
+fn classify(url: &Url) -> Option<Link> {
     let host = url.host_str()?;
     if !matches!(url.scheme(), "http" | "https") || !matches!(host, "bsky.app" | "www.bsky.app") {
         return None;
     }
     let parts: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
-    let ["profile", actor, "post", rkey] = parts.as_slice() else {
+    let ["profile", actor, page @ ..] = parts.as_slice() else {
         return None;
     };
     // Some apps escape the colons of a DID when they share a link.
@@ -52,10 +64,18 @@ fn classify(url: &Url) -> Option<PostRef> {
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
     };
-    ((is_did || is_handle) && word(&actor, ".-:") && word(rkey, "._~:-")).then(|| PostRef {
-        actor,
-        rkey: (*rkey).to_owned(),
-    })
+    if !(is_did || is_handle) || !word(&actor, ".-:") {
+        return None;
+    }
+    match page {
+        [] => Some(Link::Profile),
+        ["feed" | "lists", _] => Some(Link::Feed),
+        ["post", rkey] if word(rkey, "._~:-") => Some(Link::Post(PostRef {
+            actor,
+            rkey: (*rkey).to_owned(),
+        })),
+        _ => None,
+    }
 }
 
 impl Extractor for Bluesky {
@@ -73,17 +93,26 @@ impl Extractor for Bluesky {
         url: &'a Url,
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
         Box::pin(async move {
-            let post = classify(url).ok_or_else(|| ExtractError::Unsupported(url.clone()))?;
+            let post = match classify(url) {
+                Some(Link::Post(post)) => post,
+                Some(Link::Profile) => return Err(ExtractError::NotSupported("Bluesky profiles")),
+                Some(Link::Feed) => {
+                    return Err(ExtractError::NotSupported("Bluesky feeds and lists"));
+                }
+                None => return Err(ExtractError::Unsupported(url.clone())),
+            };
             let request = thread_url(&post, cx.patches())?;
             let thread: Value = cx.get_json(ID, &request, &[]).await.map_err(explain)?;
             match from_thread(&thread, url, cx.patches())? {
-                Found::Done(extraction) => Ok(extraction),
+                Found::Done(extraction) => streams::open(cx, extraction).await,
                 Found::Video { mut info, upload } => {
                     // The stream is usable on its own, so an account without
                     // a usable data server only costs the original file.
                     if let Some(server) = data_server(cx, &upload.did).await? {
                         add_upload(&mut info, &upload, &server);
                     }
+                    streams::open_video(cx, &mut info).await?;
+                    drop_enlarged(&mut info.formats);
                     Ok(Extraction::Media(info))
                 }
             }
@@ -296,12 +325,7 @@ fn video(
     stream: Url,
     page: Url,
 ) -> Result<Found, ExtractError> {
-    // The ladder behind the playlist tops out at its own sizes, so the
-    // post's aspect ratio says nothing about this format.
-    let formats = vec![Format {
-        ext: "mp4".into(),
-        ..new_format("hls", stream, "m3u8")
-    }];
+    let formats = vec![new_format("hls", stream, "m3u8")];
     let mut info = new_media(ID, post_id(post)?, post.title(), page, formats);
     info.description = text(&post.record["text"]);
     info.timestamp = post.record["createdAt"].as_str().and_then(rfc3339);
@@ -391,6 +415,19 @@ fn add_upload(info: &mut MediaInfo, upload: &Upload, server: &Url) {
     }
 }
 
+/// Leaves out the qualities of the stream in a bigger frame than the upload
+/// has. They are made from the upload, so there is nothing more to see.
+fn drop_enlarged(formats: &mut Vec<Format>) {
+    let upload = formats
+        .iter()
+        .find(|f| f.protocol == Protocol::Http)
+        .and_then(|f| f.width.zip(f.height));
+    let Some((width, height)) = upload else {
+        return;
+    };
+    formats.retain(|f| f.width.is_none_or(|w| w <= width) && f.height.is_none_or(|h| h <= height));
+}
+
 /// The server that keeps an account's files, from the account's DID document.
 /// `None` if the account has no document or none that names a usable server.
 async fn data_server(cx: &ExtractCx, did: &str) -> Result<Option<Url>, ExtractError> {
@@ -476,9 +513,6 @@ mod tests {
                 "https://bsky.app/profile/did%3Aweb%3Asample.example/post/3k",
                 Some(("did:web:sample.example", "3k")),
             ),
-            ("https://bsky.app/profile/sample.example", None),
-            ("https://bsky.app/profile/sample.example/feed/news", None),
-            ("https://bsky.app/profile/sample.example/lists/3k", None),
             ("https://bsky.app/profile/sample.example/post/", None),
             (
                 "https://bsky.app/profile/sample.example/post/3k/liked-by",
@@ -490,12 +524,57 @@ mod tests {
             ("https://notbsky.app/profile/a.example/post/3k", None),
             ("ftp://bsky.app/profile/a.example/post/3k", None),
         ] {
-            let want = want.map(|(actor, rkey)| PostRef {
-                actor: actor.into(),
-                rkey: rkey.into(),
+            let want = want.map(|(actor, rkey)| {
+                Link::Post(PostRef {
+                    actor: actor.into(),
+                    rkey: rkey.into(),
+                })
             });
             assert_eq!(classify(&url(link)), want, "{link}");
         }
+    }
+
+    #[test]
+    fn links_to_many_posts() {
+        for (path, want) in [
+            ("sample.example", Some(Link::Profile)),
+            ("sample.example/?ref=x", Some(Link::Profile)),
+            ("did:plc:aaaabbbbccccddddeeeeffff", Some(Link::Profile)),
+            ("did%3Aweb%3Asample.example", Some(Link::Profile)),
+            ("sample.example/feed/news", Some(Link::Feed)),
+            ("sample.example/lists/3k", Some(Link::Feed)),
+            ("sample.example/followers", None),
+            ("nodots", None),
+            ("", None),
+        ] {
+            let link = url(&format!("https://bsky.app/profile/{path}"));
+            assert_eq!(classify(&link), want, "{path}");
+        }
+        assert_eq!(classify(&url("https://bsky.app/")), None);
+        assert_eq!(classify(&url("https://bsky.app/search?q=sea")), None);
+    }
+
+    #[test]
+    fn enlarged_copies_are_left_out() {
+        let sized = |id: &str, ext: &str, size: Option<(u32, u32)>| Format {
+            width: size.map(|s| s.0),
+            height: size.map(|s| s.1),
+            ..new_format(id, url("https://video.example/a"), ext)
+        };
+        let ids = |upload: Option<(u32, u32)>| {
+            let mut formats = vec![
+                sized("360p", "m3u8", Some((360, 640))),
+                sized("720p", "m3u8", Some((720, 1280))),
+                sized("sound", "m3u8", None),
+                sized("source", "mp4", upload),
+            ];
+            drop_enlarged(&mut formats);
+            let ids = formats.into_iter().map(|f| f.id);
+            ids.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(ids(Some((480, 854))), "360p sound source");
+        assert_eq!(ids(Some((1080, 1920))), "360p 720p sound source");
+        assert_eq!(ids(None), "360p 720p sound source");
     }
 
     const VIDEO: &str = include_str!("../tests/fixtures/bluesky-video.json");

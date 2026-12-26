@@ -23,11 +23,15 @@ mod fonts;
 #[allow(dead_code)]
 #[path = "../src/format.rs"]
 mod format;
+#[allow(dead_code)] // For the fields in `ui`, which the sheet has none of.
+#[path = "../src/input.rs"]
+mod input;
 #[allow(dead_code)]
 #[path = "../src/paths.rs"]
 mod paths;
 #[path = "format_sheet/samples.rs"]
 mod samples;
+#[allow(dead_code)] // The app alone joins it with the core.
 #[path = "../src/sheet/mod.rs"]
 mod sheet;
 #[path = "../src/theme.rs"]
@@ -85,6 +89,8 @@ impl Gallery {
         let options = Options {
             folder: self.folder.clone(),
             preset: Preset::Best,
+            can_remember: true,
+            can_change_folder: true,
         };
         let sheet = cx.new(|cx| {
             let mut sheet = FormatSheet::new((sample.offer)(), options, window, cx);

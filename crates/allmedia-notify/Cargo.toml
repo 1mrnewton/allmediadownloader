@@ -1,0 +1,51 @@
+[package]
+name = "allmedia-notify"
+description = "Notifications of the system for downloads that finished or failed, and keeping the computer awake while there is work."
+version.workspace = true
+edition.workspace = true
+# One above the workspace: `mac-usernotifications`, which shows notifications on
+# macOS, asks for 1.90.
+rust-version = "1.90"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[dependencies]
+# Asks the three systems to stay awake; without it, `unsafe` calls of ours on
+# macOS and Windows. The library alone: its `bin` feature is a program.
+keepawake = "0.6.1"
+# Says in the log that notifications are not shown.
+tracing.workspace = true
+
+# Notifications of the system, one interface for three of them: ours would need
+# `unsafe`. Without `default-features` it brings no D-Bus where there is none.
+#
+# On macOS `preview-macos-un` picks the notification centre of today
+# (`UNUserNotificationCenter`). The other way in goes through one that has been
+# deprecated since macOS 11, never says that a notification was refused, and
+# changes how the whole program reads its bundle identifier.
+[target.'cfg(target_os = "macos")'.dependencies]
+notify-rust = { version = "4.19.1", default-features = false, features = ["preview-macos-un"] }
+
+# `z`: D-Bus in Rust, `zbus`, instead of the C library.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+notify-rust = { version = "4.19.1", default-features = false, features = ["z"] }
+
+[target.'cfg(windows)'.dependencies]
+notify-rust = { version = "4.19.1", default-features = false }
+
+# Waits for the system's answer on the thread that asked. The waiting calls of
+# `notify-rust` won't do: on macOS they depend on what the main thread is doing,
+# and on Linux they close the connection. Already in the tree through it.
+[target.'cfg(unix)'.dependencies]
+futures-lite = { version = "2.7", default-features = false, features = ["std"] }
+
+# The run loop of the example's main thread, which an app has by itself. Already
+# in the tree through `mac-usernotifications`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDate", "NSRunLoop"] }
+
+[lints]
+workspace = true

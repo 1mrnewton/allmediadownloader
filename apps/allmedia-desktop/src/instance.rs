@@ -346,7 +346,12 @@ pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refu
             texts.push(text);
         }
     }
-    let is_about_the_link = |e: &CoreError| matches!(e, CoreError::InvalidUrl(_));
+    let is_about_the_link = |e: &CoreError| {
+        matches!(
+            e,
+            CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. }
+        )
+    };
     // A list that can't be saved matters more than a link that is none.
     let worst = errors.iter().position(|e| !is_about_the_link(e));
     let why = errors.into_iter().nth(worst.unwrap_or(0))?;
@@ -368,6 +373,8 @@ fn request_for(link: Link) -> AddRequest {
         headers: headers.map(|h| (h.name, h.value)).collect(),
         // It can be `../../evil`. The core makes every name safe.
         filename: link.file_name,
+        // One that leads to media waits for the user to pick the quality.
+        ask: true,
         ..AddRequest::new(link.url)
     }
 }
@@ -375,7 +382,9 @@ fn request_for(link: Link) -> AddRequest {
 /// Why the core has not taken a link, for the user of the other process.
 fn sentence(error: &CoreError) -> &'static str {
     match error {
-        CoreError::InvalidUrl(_) => "The app can’t download links of this kind.",
+        CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. } => {
+            "The app can’t download links of this kind."
+        }
         CoreError::Store(_) => "The app can’t save its download list. Its log has the details.",
         CoreError::Shutdown => "The app is closing.",
         _ => "The app can’t add downloads at the moment. Its log has the details.",
@@ -623,7 +632,10 @@ mod tests {
             // Before it comes forward, so that this is what the user sees.
             match tasks.blocking_recv() {
                 Some(WindowTask::Tell(refused)) => {
-                    assert!(matches!(refused.why, CoreError::InvalidUrl(_)));
+                    assert!(matches!(
+                        refused.why,
+                        CoreError::UnsupportedLink { scheme: "magnet" }
+                    ));
                     assert_eq!(refused.texts, ["magnet:?xt=urn:btih:abc", "notalink"]);
                     assert_eq!(refused.of, 3);
                 }

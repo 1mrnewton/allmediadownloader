@@ -206,6 +206,19 @@ impl ExtractCx {
         Ok(self.net.send_builder_any(request).await?)
     }
 
+    /// Asks for the headers of a file and not for the file. For a server that
+    /// makes the file first when it is asked for even one byte of it; others
+    /// tell more in the reply to a GET for a range.
+    pub async fn head(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+    ) -> Result<NetResponse, ExtractError> {
+        let request = self.net.request(Method::HEAD, url.clone());
+        let request = self.with_headers(request, url, headers);
+        Ok(self.net.send_builder(request).await?)
+    }
+
     /// Sends a POST with extra headers and a body. The caller reads the
     /// reply. Name the body's type in `headers` (`Content-Type`:
     /// `application/json`, or `application/x-www-form-urlencoded` for a form).

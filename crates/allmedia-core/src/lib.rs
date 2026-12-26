@@ -8,8 +8,14 @@
 //! A link to a page with video or audio downloads one file, named after the
 //! media's title; a link to an ordinary file downloads as it is.
 //!
-//! Where a site serves the picture and the sound apart, or as an HLS stream,
-//! all of it is downloaded and then put together
+//! A link to several items (an album, a folder, a post with more than one
+//! video) becomes one job for each, in the place of the job that was added:
+//! the UIs hear of the new jobs and then that the first one is gone. Each
+//! knows its [`JobDetails::playlist`]. Lists inside lists are followed three
+//! deep, and one link becomes 10,000 jobs at most.
+//!
+//! Where a site serves the picture and the sound apart, or as an HLS or DASH
+//! stream, all of it is downloaded and then put together
 //! ([`JobState::Finalizing`]). The media backends do that: Cutlass, which is
 //! part of the app, and an ffmpeg that is installed on the machine
 //! ([`CoreConfig::ffmpeg`]) for what Cutlass can't do. The job is one
@@ -41,8 +47,8 @@
 //! ## Letting the user choose
 //!
 //! A job added with [`AddRequest::ask`] is read first and then waits, out of
-//! the queue, until [`CoreHandle::choose`] says which format to take. The
-//! wait outlives a restart.
+//! the queue, until [`CoreHandle::choose`] says which format to take, or
+//! which items of a list. The wait outlives a restart.
 //!
 //! ## Threading
 //!
@@ -64,6 +70,7 @@ mod actor;
 mod choice;
 mod error;
 mod failure;
+mod list;
 mod media;
 mod meta;
 mod naming;
@@ -80,7 +87,7 @@ use std::{
 };
 
 pub use allmedia_extract::{
-    Registry, Url,
+    Preset, Registry, Selection, Selector, Url,
     types::{
         Author, FileInfo, Format, FormatKind, Headers, MediaInfo, Playlist, PlaylistEntry,
         Protocol, Subtitle, Thumbnail,
@@ -90,7 +97,7 @@ pub use allmedia_media::MediaRouter;
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
-pub use failure::{Failure, FailureKind};
+pub use failure::{DiskFull, Failure, FailureKind};
 pub use media::Inspection;
 pub use meta::FormatPick;
 use tokio::{
@@ -167,7 +174,7 @@ impl CoreConfig {
 }
 
 /// A new download.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AddRequest {
     pub url: String,
     /// Request headers that came with the link, such as the `Cookie` and
@@ -179,8 +186,28 @@ pub struct AddRequest {
     pub headers: Vec<(String, String)>,
     /// Folder; defaults to [`CoreConfig::download_dir`].
     pub dir: Option<PathBuf>,
-    /// Filename; defaults to the server's.
+    /// Filename; defaults to the server's. A list of several items doesn't
+    /// use it.
+    ///
+    /// Whoever has the name keeps it: if there is a file already, or a
+    /// download that is to become one, the job's is numbered (`x (1).ext`).
+    /// It can also get its number, or another one, while it is downloaded.
+    /// [`JobView::name`] and [`JobView::dest`] always tell the name that
+    /// counts.
     pub filename: Option<String>,
+    /// Replace the file that has the name in [`AddRequest::filename`]. It
+    /// stays as it is until the new one is complete. Off unless it is turned
+    /// on, and without a filename, or with one that has to be changed to be
+    /// safe, it does nothing.
+    ///
+    /// This counts for that name alone. A folder stays, and so does the file
+    /// another download is making; the job's file is then numbered. A
+    /// download made of parts can turn out to need another container than
+    /// the name says: then its file gets that extension, the named one stays,
+    /// and one that has the new name already stays too. The leave
+    /// to replace ends with the core: a job that is finished after a restart
+    /// is numbered, too, because nobody has said so again.
+    pub replace: bool,
     /// Add it paused instead of queued.
     pub paused: bool,
     /// Which format to download when the link is a page with media, in the
@@ -197,7 +224,30 @@ pub struct AddRequest {
     /// [`AddRequest::format`] is then only what `choices` suggests. A link to
     /// an ordinary file has nothing to choose and downloads at once, and a
     /// media no format of which can be downloaded fails.
+    ///
+    /// Of a link to several items the user chooses which to download
+    /// ([`Choice::Items`]). The jobs for them don't ask again.
     pub ask: bool,
+    /// Make one job for each item when the link leads to several. On unless
+    /// it is turned off; then the job fails and its words say how many items
+    /// there are ([`FailureKind::Unsupported`]).
+    pub expand: bool,
+}
+
+impl Default for AddRequest {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            headers: Vec::new(),
+            dir: None,
+            filename: None,
+            replace: false,
+            paused: false,
+            format: None,
+            ask: false,
+            expand: true,
+        }
+    }
 }
 
 /// What the user picked for a job that waits for it
@@ -211,6 +261,15 @@ pub enum Choice {
     /// These formats, by [`Format::id`]: one, or a video without sound and
     /// a sound alone, which are joined.
     Formats(Vec<String>),
+    /// These items of a list: one job for each, in the order of the list.
+    Items {
+        /// Their places in [`Playlist::entries`], counted from 0. In any
+        /// order; one that is named twice counts once.
+        items: Vec<usize>,
+        /// The format selector for them. `None` leaves it at
+        /// [`AddRequest::format`] or the app's.
+        selector: Option<String>,
+    },
 }
 
 impl AddRequest {
@@ -232,6 +291,18 @@ pub struct JobView {
     pub dest: Option<PathBuf>,
     pub state: JobState,
     pub total: Option<u64>,
+    /// Bytes that are on disk.
+    ///
+    /// For a job that is paused or has failed it is what the next try goes
+    /// on from: more than 0 means that there is progress to speak of, and 0
+    /// that a try begins at the start. A failure that costs what was
+    /// downloaded sets it to 0, whatever it was: the server has another file
+    /// by now ([`FailureKind::FileChanged`]), or the partial file was
+    /// deleted, alone or with its folder.
+    ///
+    /// It is 0 too after a try that failed while the folder was not there,
+    /// but then the job may not have lost anything: see
+    /// [`JobDetails::out_of_reach`].
     pub downloaded: u64,
     /// Unix milliseconds.
     pub created_at: i64,
@@ -264,14 +335,42 @@ pub struct JobDetails {
     /// What kind of failure [`JobState::Failed`] is. Cleared when the job
     /// is tried again.
     pub failure: Option<FailureKind>,
+    /// For a [`FailureKind::Disk`] that is a lack of room: how much was
+    /// needed and how much there was, to say what to free
+    /// ([`DiskFull::missing`]). What was downloaded is kept.
+    pub disk_full: Option<DiskFull>,
+    /// What an earlier try has saved, in bytes, if the folder it is in was
+    /// not there at the last try. [`JobView::downloaded`] is 0 then.
+    ///
+    /// Nobody can tell whether the folder was deleted, or is on a disk that
+    /// is not connected. If it comes back with what was in it, the next try
+    /// goes on from there; if not, that starts over. So this is no progress
+    /// to promise, and no job to throw away as one that has nothing.
+    pub out_of_reach: Option<u64>,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
     /// The job's page has been read and the job, which is
     /// [`JobState::Paused`], waits for [`CoreHandle::choose`].
     pub awaiting_choice: bool,
+    /// The list this job is an item of.
+    pub playlist: Option<PlaylistPlace>,
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
+}
+
+/// Where a job stands in the list it came from.
+///
+/// Like [`JobDetails`] it is built elsewhere only through [`Default`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlaylistPlace {
+    /// The list's title, if it has one.
+    pub title: Option<String>,
+    /// The item's place in the list, counted from 0.
+    pub index: usize,
+    /// How many items the list has, whether or not all were downloaded.
+    pub count: usize,
 }
 
 /// Live numbers for one running job.
@@ -404,8 +503,9 @@ impl CoreHandle {
 
     /// Adds a download. It starts when a queue slot is free.
     ///
-    /// Fails with [`CoreError::InvalidUrl`] for a link that isn't `http` or
-    /// `https`, and with [`CoreError::InvalidFormat`] for a selector in
+    /// Fails with [`CoreError::UnsupportedLink`] for a magnet or FTP link,
+    /// with [`CoreError::InvalidUrl`] for anything else that isn't an `http`
+    /// or `https` link, and with [`CoreError::InvalidFormat`] for a selector in
     /// [`AddRequest::format`] that doesn't parse.
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
         self.ask(|r| Command::Add(request, r)).await?
@@ -486,11 +586,19 @@ impl CoreHandle {
     /// in the queue. Once the download has begun, the choice stays with the
     /// job for good.
     ///
+    /// Where [`CoreHandle::choices`] answers with a list, the choice is
+    /// [`Choice::Items`], and jobs for these items take the place of this
+    /// one.
+    ///
     /// The job goes on waiting when the choice is refused:
     ///
     /// - [`CoreError::InvalidFormat`]: the selector doesn't parse, the job
     ///   has no format with that id, or two ids are not a video without
     ///   sound and a sound.
+    /// - [`CoreError::InvalidItems`]: no item is chosen, or one that the list
+    ///   doesn't have.
+    /// - [`CoreError::NotAllowed`]: items were chosen of a single media, or
+    ///   a format of a list.
     /// - [`CoreError::Failed`]: nothing the page offered fits the selector,
     ///   or the formats can't be downloaded or joined here.
     ///
@@ -499,7 +607,8 @@ impl CoreHandle {
     /// or while it is reading the page again), any format and any selector
     /// that parses is taken. If the page then doesn't have it, the job fails
     /// and says so, and a [`CoreHandle::resume`] reads the page and waits
-    /// for a new choice.
+    /// for a new choice. Items are checked against the length the list had,
+    /// and a list of another length is asked about again in the same way.
     ///
     /// A job that doesn't wait is [`CoreError::NotAllowed`].
     pub async fn choose(&self, id: JobId, choice: Choice) -> Result<(), CoreError> {
