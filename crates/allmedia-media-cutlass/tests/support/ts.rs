@@ -332,6 +332,23 @@ impl Pieces {
         }
     }
 
+    /// Leaves out the times to decode a picture at that say what the time to
+    /// show it says, as encoders do.
+    pub(crate) fn drop_same_times(&mut self) {
+        self.each(|_, packet| {
+            let header = contents(packet);
+            if !starts(packet) || pid(packet) != PICTURE || packet[header + 7] >> 6 != 3 {
+                return;
+            }
+            let times = &mut packet[header + 9..header + 19];
+            if timestamp(times) == timestamp(&times[5..]) {
+                times[0] = (times[0] & 0x0F) | 0x20;
+                times[5..].fill(0xFF);
+                packet[header + 7] &= 0xBF;
+            }
+        });
+    }
+
     /// Puts all sound of a piece into one PES packet, where the first was.
     pub(crate) fn gather_sound(&mut self) {
         let mut count = 0;

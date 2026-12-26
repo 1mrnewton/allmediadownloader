@@ -278,3 +278,64 @@ fn an_advert_after_the_first_piece_of_slides_moves_none_of_them() {
     }
     all_in_step(cases, 13.0);
 }
+
+/// When pictures and sound are shown after a join, from the last sound on.
+fn joined(name: &str, pieces: &Pieces) -> Result<[Vec<f64>; 2], String> {
+    let dir = support::scratch(&format!("encoded-wrong-{name}"));
+    let output = pieces.join(&dir).map_err(|error| error.to_string())?;
+    let got = read(&output.path).expect("read back");
+    fs::remove_dir_all(&dir).expect("clean up");
+    let all = [got.video().shown(), got.audio().shown()];
+    let last = all[1].last().copied().unwrap_or(0.0);
+    Ok(all.map(|times| times.iter().map(|time| time - last).collect()))
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_wrong_time_of_the_first_picture_of_a_clock_moves_no_other() {
+    let mut cases = Vec::new();
+    for (encoder, (name, _)) in ENCODERS.iter().enumerate() {
+        let clip = slides(encoder, 12, 6);
+        cases.push((format!("slides-{name}-alone"), Pieces(Vec::new()), clip));
+        for still in [11.0, 12.0, 20.0] {
+            let clip = still_first(encoder, still, 100);
+            for first in [6.0, 10.0, 20.0] {
+                let name = format!("still-{name}-{first}-{still}");
+                cases.push((name, moving(encoder, first), clip.clone()));
+            }
+        }
+    }
+    let mut count = 0;
+    let mut bad = BTreeMap::new();
+    for (name, before, clip) in cases {
+        let from = [before.shown(ts::PICTURE).len(), before.sounds()];
+        let whole = Pieces([before.0, clip.0].concat());
+        let want = joined(&name, &whole).expect("join");
+        for (at_show, bit) in (12..33).flat_map(|bit| [(true, bit), (false, bit)]) {
+            let mut pieces = whole.clone();
+            if !pieces.damage_time(ts::PICTURE, from[0], at_show, bit) {
+                continue;
+            }
+            count += 1;
+            let name = format!("{name}-{at_show}-{bit}");
+            let got = match joined(&name, &pieces) {
+                Ok(got) => got,
+                Err(error) => {
+                    bad.insert(name, error);
+                    continue;
+                }
+            };
+            // All but that picture.
+            let off = |of: usize, from: usize| {
+                let both = got[of].iter().zip(&want[of]).skip(from);
+                both.map(|(got, want)| (got - want).abs())
+                    .fold(0.0, f64::max)
+            };
+            let off = off(0, from[0] + 1).max(off(1, from[1]));
+            if off > 0.1 {
+                bad.insert(name, format!("off by {off:.2}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of {count}: {bad:#?}", bad.len());
+}

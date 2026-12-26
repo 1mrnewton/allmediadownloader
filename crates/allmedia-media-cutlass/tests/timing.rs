@@ -1502,6 +1502,94 @@ fn a_wrong_time_of_sound_in_one_packet_moves_only_that() {
     });
 }
 
+/// When pictures and sound are shown after a join.
+fn shown(name: &str, pieces: &Pieces) -> [Vec<f64>; 2] {
+    let dir = support::scratch(name);
+    let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let got = read(&output.path).expect("read back");
+    std::fs::remove_dir_all(&dir).expect("clean up");
+    [got.video().shown(), got.audio().shown()]
+}
+
+/// How many pictures and packets of sound from these on are out of step, without
+/// the picture with this number, and how far that one is.
+fn out_of_step(
+    got: &[Vec<f64>; 2],
+    want: &[Vec<f64>; 2],
+    [pictures, sounds]: [usize; 2],
+    wrong: usize,
+) -> (usize, f64) {
+    let last = want[1].len() - 1;
+    let start = got[1][last] - want[1][last];
+    let off = |of: usize, at: usize| (got[of][at] - want[of][at] - start).abs();
+    assert_eq!(
+        [0, 1].map(|of| got[of].len()),
+        [0, 1].map(|of| want[of].len())
+    );
+    let all = (pictures..want[0].len()).filter(|at| *at != wrong);
+    let all = all.map(|at| off(0, at));
+    let all = all.chain((sounds..=last).map(|at| off(1, at)));
+    (all.filter(|off| *off > 0.1).count(), off(0, wrong))
+}
+
+#[test]
+fn a_wrong_time_of_a_still_picture_moves_only_that() {
+    let mut cases = Vec::new();
+    for fixture in ["plain", "h264", "hevc"] {
+        for first in [0.0, 6.0, 10.0, 20.0] {
+            for still in [2.0, 11.0, 12.0, 20.0, 40.0] {
+                for long in [6.0, f64::MAX] {
+                    for early in [false, true] {
+                        // The second clip would go on where the first ends.
+                        if !(early && first == still) {
+                            cases.push((fixture, first, still, long, early));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    each(&cases, |(fixture, first, still, long, early)| {
+        let clip = |pictures, end| Clip {
+            pictures,
+            end,
+            clock: 1.4,
+            long: *long,
+            ahead: 0.0,
+            early: *early,
+        };
+        let second = [vec![0.0], moving(*still, still + 4.0)].concat();
+        let before = moving(0.0, *first).len();
+        let mut clips = vec![clip(second, still + 4.0)];
+        if *first > 0.0 {
+            clips.insert(0, clip(moving(0.0, *first), *first));
+        }
+        let (mut whole, sounds) = pieces_of(fixture, &clips);
+        let heard = sounds[..sounds.len() - 1].iter().sum();
+        whole.drop_same_times();
+        let name = format!(
+            "ts-still-wrong-{fixture}-{first}-{still}-{}-{early}",
+            *long < 9.0
+        );
+        let want = shown(&name, &whole);
+        for (at_show, bit) in (12..33).flat_map(|bit| [(true, bit), (false, bit)]) {
+            let mut pieces = whole.clone();
+            if !pieces.damage_time(ts::PICTURE, before, at_show, bit) {
+                continue;
+            }
+            let name = format!("{name}-{at_show}-{bit}");
+            let got = shown(&name, &pieces);
+            let from = [before, heard];
+            let (rest, it) = out_of_step(&got, &want, from, before);
+            assert_eq!(rest, 0, "{name}: out of step");
+            // Less than ten seconds are not noticed beside a clock that starts
+            // anew. Nor is that a picture is shown later while the sound goes
+            // on, and one that is decoded early may be shown early.
+            assert!(it < still.max(12.0) + 0.1, "{name}: off by {it}");
+        }
+    });
+}
+
 #[test]
 fn a_wrong_time_moves_nothing_but_what_it_is_of() {
     // Pictures in the middle of a piece, and the last, first and second of
