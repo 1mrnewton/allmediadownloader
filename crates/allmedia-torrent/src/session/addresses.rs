@@ -3,6 +3,7 @@
 //! Plain rules without sockets. Times are counted from the start of the
 //! torrent.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -20,6 +21,10 @@ const LAST_PAUSE: Duration = Duration::from_secs(60 * 60);
 /// it again if there is still a peer.
 const MOST_FAILURES: u32 = 10;
 
+/// So many addresses that only a peer itself has named are dialled at a time.
+/// Nobody has to be there, and each can keep us waiting for long.
+const MOST_CLAIMED: usize = 5;
+
 /// So many offences of an IP address have no consequences: others may live
 /// behind it as well.
 const FREE_OFFENCES: u32 = 2;
@@ -31,6 +36,11 @@ const FIRST_PENALTY: Duration = Duration::from_secs(5);
 const MOST_OFFENDERS: usize = 1_000;
 
 /// Who named a peer.
+///
+/// It decides who comes first. Any stranger can claim to listen at many
+/// ports, so such addresses are dialled when there are none from a tracker or
+/// the caller, and make room for those. What the DHT and other peers say is
+/// in between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PeerSource {
@@ -51,6 +61,15 @@ impl PeerSource {
     /// its trackers; the caller decides for itself.
     pub(super) fn is_for_private(self) -> bool {
         !matches!(self, Self::Dht | Self::PeerExchange)
+    }
+
+    /// How much its word counts. More is better.
+    fn weight(self) -> u8 {
+        match self {
+            Self::Incoming => 0,
+            Self::Dht | Self::PeerExchange => 1,
+            Self::Caller | Self::Tracker => 2,
+        }
     }
 }
 
@@ -106,15 +125,19 @@ impl Addresses {
     }
 
     /// Takes an address. False if it was known, cannot be used, or there are
-    /// too many.
+    /// too many. A known one counts from now on as named by the better of
+    /// the two sources.
     pub(super) fn add(&mut self, address: SocketAddr, source: PeerSource) -> bool {
         let Some(address) = usable(address) else {
             return false;
         };
-        if self.entries.contains_key(&address) {
+        if let Some(entry) = self.entries.get_mut(&address) {
+            if source.weight() > entry.source.weight() {
+                entry.source = source;
+            }
             return false;
         }
-        if self.entries.len() >= MOST && !self.make_room() {
+        if self.entries.len() >= MOST && !self.make_room(source) {
             return false;
         }
         self.added += 1;
@@ -131,13 +154,25 @@ impl Addresses {
         true
     }
 
-    /// Forgets the address that failed most often. False if none has failed.
-    fn make_room(&mut self) -> bool {
-        let idle = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.state == State::Idle && entry.failures > 0);
-        let worst = idle.max_by_key(|(_, entry)| (entry.failures, entry.number));
+    /// Forgets an address for one that `source` names: one whose own source
+    /// counts less, or else one of the same kind that failed most often.
+    /// False if there is none.
+    fn make_room(&mut self, source: PeerSource) -> bool {
+        let weight = source.weight();
+        let useless = self.entries.iter().filter(|(_, entry)| {
+            let is_less = entry.source.weight() < weight;
+            match entry.state {
+                State::Idle => is_less || entry.source.weight() == weight && entry.failures > 0,
+                // Or strangers could fill the book by breaking the rules.
+                State::Banned => is_less,
+                State::Dialling | State::Connected => false,
+            }
+        });
+        let worst = useless.max_by_key(|(_, entry)| {
+            let is_idle = entry.state == State::Idle;
+            let weight = Reverse(entry.source.weight());
+            (is_idle, weight, entry.failures, entry.number)
+        });
         let Some(worst) = worst.map(|(address, _)| *address) else {
             return false;
         };
@@ -145,8 +180,9 @@ impl Addresses {
         true
     }
 
-    /// Up to `how_many` addresses to dial now, the most promising first. They
-    /// count as being dialled from here on.
+    /// Up to `how_many` addresses to dial now, those from the best sources
+    /// first and among them the most promising. They count as being dialled
+    /// from here on.
     ///
     /// `may` says no to addresses that are of no use now: it gets the
     /// address, who was there the last time, and whether that was a seed.
@@ -163,22 +199,36 @@ impl Addresses {
             .entries
             .iter()
             .filter(|(_, entry)| entry.state == State::Idle && entry.not_before <= now)
-            .map(|(address, entry)| (entry.failures, entry.not_before, entry.number, *address))
+            .map(|(address, entry)| {
+                let weight = Reverse(entry.source.weight());
+                let order = (entry.failures, entry.not_before, entry.number);
+                (weight, order, *address)
+            })
             .collect();
         ready.sort_unstable();
+        let mut claimed = self.claimed_dials();
         let mut next = Vec::new();
         for (.., address) in ready {
             if next.len() == how_many {
                 break;
             }
             if let Some(entry) = self.entries.get_mut(&address)
+                && (entry.source != PeerSource::Incoming || claimed < MOST_CLAIMED)
                 && may(address, entry.id, entry.is_seed)
             {
+                claimed += usize::from(entry.source == PeerSource::Incoming);
                 entry.state = State::Dialling;
                 next.push(address);
             }
         }
         next
+    }
+
+    /// How many addresses that only a peer itself has named are being dialled.
+    fn claimed_dials(&self) -> usize {
+        let is_claimed =
+            |entry: &&Entry| entry.state == State::Dialling && entry.source == PeerSource::Incoming;
+        self.entries.values().filter(is_claimed).count()
     }
 
     /// True if an address could be dialled now or within a short time.
@@ -424,6 +474,59 @@ mod tests {
         assert!(addresses.add(address(60_000), PeerSource::Tracker));
         assert_eq!(addresses.count(), MOST);
         assert_eq!(addresses.source(address(5)), None);
+    }
+
+    #[test]
+    fn what_strangers_claim_comes_last_and_makes_room() {
+        let mut addresses = Addresses::new(PAUSE);
+        for port in 1..=MOST as u16 {
+            assert!(addresses.add(address(port), PeerSource::Incoming));
+        }
+        assert!(!addresses.add(address(50_000), PeerSource::Incoming));
+        // Also when they are banned, but those that are connected stay.
+        addresses.connected(address(1), PeerId::new([1; 20]));
+        for port in 2..=MOST as u16 {
+            addresses.ban(address(port));
+        }
+        let better = [PeerSource::PeerExchange, PeerSource::Tracker];
+        for (port, source) in (50_001..).zip(better) {
+            assert!(addresses.add(address(port), source));
+        }
+        assert_eq!(addresses.entries.len(), MOST);
+        assert_eq!(addresses.source(address(1)), Some(PeerSource::Incoming));
+
+        // A tracker knows what a stranger has claimed before.
+        let mut addresses = Addresses::new(PAUSE);
+        for port in 1..=4 {
+            addresses.add(address(port), PeerSource::Incoming);
+        }
+        assert!(!addresses.add(address(3), PeerSource::Tracker));
+        assert!(!addresses.add(address(3), PeerSource::Dht));
+        addresses.add(address(5), PeerSource::Dht);
+        addresses.add(address(6), PeerSource::Caller);
+        let next = addresses.next(4, at(0), all);
+        assert_eq!(next, [3, 6, 5, 1].map(address));
+
+        // However many there are, a few are dialled at a time.
+        for port in 10..40 {
+            addresses.add(address(port), PeerSource::Incoming);
+        }
+        assert_eq!(addresses.next(20, at(0), all).len(), MOST_CLAIMED - 1);
+        assert!(addresses.next(20, at(0), all).is_empty());
+        addresses.add(address(7), PeerSource::Tracker);
+        assert_eq!(addresses.next(20, at(0), all), [address(7)]);
+        addresses.ended(address(1), at(0), false);
+        assert_eq!(addresses.next(20, at(0), all).len(), 1);
+    }
+
+    #[test]
+    fn strangers_do_not_push_out_what_others_have_named() {
+        let mut addresses = with(1..=MOST as u16);
+        addresses.ended(address(7), at(0), false);
+        assert!(!addresses.add(address(50_000), PeerSource::Incoming));
+        assert!(!addresses.add(address(50_000), PeerSource::PeerExchange));
+        assert!(addresses.add(address(50_000), PeerSource::Caller));
+        assert_eq!(addresses.source(address(7)), None);
     }
 
     #[test]

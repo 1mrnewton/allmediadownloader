@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
-use allmedia_torrent::peer::{Bitfield, Block, Handshake, Message, Reserved};
+use allmedia_torrent::peer::{Bitfield, Block, ExtendedHandshake, Handshake, Message, Reserved};
 use allmedia_torrent::session::{
     PeerSource, Session, SessionConfig, TorrentRequest, TorrentState, TorrentStats,
 };
@@ -464,6 +464,49 @@ async fn a_slow_disk_makes_the_peers_wait() {
     println!("{} KiB buffered", most / KIB);
     // Twice the queue, what one look at the peers brings in, and the rest.
     assert!(most < 4 * MIB, "{most}");
+    stop([giver, taker]).await;
+}
+
+#[tokio::test]
+async fn a_peer_that_claims_to_listen_everywhere_keeps_nobody_out() {
+    let torrent = Torrent::single("a", 32 * KIB, MIB);
+    let info_hash = torrent.info.info_hash();
+    let taker = host(&torrent, false, config()).await;
+    let taken = taker.torrents().remove(0);
+    let extended = FAST.with_extension_protocol();
+    let mut hostile = Stranger::connect(address(&taker), info_hash, extended)
+        .await
+        .unwrap();
+    // More ports than there are places in the book, in one packet.
+    let mut bytes = Vec::new();
+    for port in 20_000..22_100 {
+        let hello = ExtendedHandshake {
+            port: Some(port),
+            ..ExtendedHandshake::default()
+        };
+        let payload = hello.to_bytes();
+        let message = Message::Extended {
+            id: 0,
+            payload: &payload,
+        };
+        message.encode_into(&mut bytes);
+    }
+    // The answer to this comes when all that is read.
+    Message::Interested.encode_into(&mut bytes);
+    hostile.socket.write_all(&bytes).await.unwrap();
+    hostile
+        .hear(|message| matches!(message, Message::Unchoke).then_some(()))
+        .await
+        .unwrap();
+    until(&taken, "known", |stats| stats.addresses > 0).await;
+    assert_eq!(taken.stats().addresses, 1);
+
+    // It is still there when a tracker names a good one.
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    let good = [address(&giver)];
+    taken.add_peers(PeerSource::Tracker, good).await.unwrap();
+    downloaded(&taken).await;
+    drop(hostile);
     stop([giver, taker]).await;
 }
 

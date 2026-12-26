@@ -920,14 +920,14 @@ impl Torrent {
             for (key, address, id) in output.listening {
                 // Only if nobody else has named it: a peer can claim to be at
                 // any port, and must not be able to speak for another one.
+                // What counts as connected here has to be what the swarm
+                // names when the peer goes, or it would never be free again.
                 if self.addresses.add(address, PeerSource::Incoming)
                     && let Some(address) = usable(address)
+                    && let Some(swarm) = &mut self.swarm
+                    && swarm.set_dial(key, address)
                 {
-                    // It can have left in the meantime.
-                    let swarm = self.swarm.as_mut();
-                    if swarm.is_some_and(|swarm| swarm.set_dial(key, address)) {
-                        self.addresses.connected(address, id);
-                    }
+                    self.addresses.connected(address, id);
                 }
             }
             for gone in output.gone {

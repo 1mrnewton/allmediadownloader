@@ -137,7 +137,8 @@ pub(super) struct Output {
     /// Blocks to read for a peer.
     pub(super) reads: Vec<(PeerKey, Vec<Block>)>,
     pub(super) gone: Vec<Gone>,
-    /// Peers that connected to us and say at which address they listen.
+    /// Peers that connected to us, are still there, and say at which address
+    /// they listen. Each is in here once in its life.
     pub(super) listening: Vec<(PeerKey, SocketAddr, PeerId)>,
 }
 
@@ -163,6 +164,8 @@ struct Peer {
     address: SocketAddr,
     /// Where it can be dialled.
     dial: Option<SocketAddr>,
+    /// It connected to us and has said where it listens. That counts once.
+    has_said_port: bool,
     source: PeerSource,
     is_incoming: bool,
     id: PeerId,
@@ -369,6 +372,7 @@ impl Swarm {
         let peer = Peer {
             address,
             dial: (!is_incoming).then_some(address),
+            has_said_port: false,
             source,
             is_incoming,
             id: handshake.peer_id,
@@ -437,10 +441,15 @@ impl Swarm {
     }
 
     /// Says where a peer that connected to us can be dialled. False if it has
-    /// gone.
+    /// gone, or can be dialled elsewhere.
     pub(super) fn set_dial(&mut self, key: PeerKey, address: SocketAddr) -> bool {
-        let peer = self.peers.get_mut(&key);
-        peer.map(|peer| peer.dial = Some(address)).is_some()
+        match self.peers.get_mut(&key) {
+            Some(peer) if peer.dial.is_none() => {
+                peer.dial = Some(address);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Ends a connection.
@@ -453,6 +462,7 @@ impl Swarm {
         self.choker.leave(key);
         self.to_ask.remove(&key);
         self.to_flush.remove(&key);
+        self.output.listening.retain(|(peer, ..)| *peer != key);
         self.ask_all = true;
         self.departed.insert(key, (peer.address.ip(), peer.dial));
         if self.departed.len() > MOST_DEPARTED {
@@ -623,7 +633,7 @@ impl Swarm {
                 }
                 if let Some(port) = hello.port
                     && peer.is_incoming
-                    && peer.dial.is_none()
+                    && !std::mem::replace(&mut peer.has_said_port, true)
                 {
                     let address = SocketAddr::new(peer.address.ip(), port);
                     self.output.listening.push((key, address, peer.id));
@@ -1446,6 +1456,49 @@ mod tests {
             .unwrap();
         table.swarm.settle(seconds(102));
         assert_eq!(served(&table), keys);
+    }
+
+    #[tokio::test]
+    async fn a_peer_says_once_where_it_listens() {
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        let extended = FAST.with_extension_protocol();
+        let hellos = |ports: std::ops::Range<u16>| -> Vec<Vec<u8>> {
+            let hello = |port| ExtendedHandshake {
+                port: Some(port),
+                ..ExtendedHandshake::default()
+            };
+            ports.map(|port| hello(port).to_bytes()).collect()
+        };
+        let say = |table: &mut Table, key, payloads: &[Vec<u8>]| {
+            let message = |payload| Message::Extended { id: 0, payload };
+            let messages: Vec<_> = payloads.iter().map(|bytes| message(bytes)).collect();
+            table.say(key, &messages, seconds(0));
+        };
+        for number in 1..=2 {
+            let key = table.join(number, extended, seconds(0)).await;
+            let peer = table.swarm.peers.get_mut(&key).unwrap();
+            (peer.is_incoming, peer.dial) = (true, None);
+            // In one packet, and in the next.
+            say(&mut table, key, &hellos(100..600));
+            say(&mut table, key, &hellos(600..700));
+        }
+        let (first, second) = (PeerKey(1), PeerKey(2));
+        let listening = |table: &Table| -> Vec<(PeerKey, u16)> {
+            let said = table.swarm.output.listening.iter();
+            said.map(|(key, address, _)| (*key, address.port()))
+                .collect()
+        };
+        assert_eq!(listening(&table), [(first, 100), (second, 100)]);
+        // Whoever has gone does not listen.
+        table.swarm.close(first, Why::Ended);
+        assert_eq!(listening(&table), [(second, 100)]);
+        // And there is one address for each.
+        let at = |port| SocketAddr::from(([10, 0, 0, 2], port));
+        assert!(!table.swarm.set_dial(first, at(100)));
+        assert!(table.swarm.set_dial(second, at(100)));
+        assert!(!table.swarm.set_dial(second, at(101)));
+        table.swarm.close(second, Why::Ended);
+        assert_eq!(table.swarm.output.gone[1].dial, Some(at(100)));
     }
 
     #[tokio::test]
