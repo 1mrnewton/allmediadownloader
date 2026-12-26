@@ -58,7 +58,7 @@ Read on 26 December 2026:
 
 | | WiX Toolset | NSIS |
 |---|---|---|
-| Version | [7.0.1](https://github.com/wixtoolset/wix/releases), 26 October 2026 | [3.12](https://nsis.sourceforge.io/), 19 April 2026 |
+| Version | [7.0.1](https://github.com/wixtoolset/wix/releases), 26 October 2026 | [3.13](https://nsis.sourceforge.io/Download), 27 September 2026 |
 | Makes | `.msi` | `.exe` |
 | Licence of the source | Microsoft Reciprocal License | [zlib/libpng, with parts under the bzip2 licence and the CPL 1.0](https://nsis.sourceforge.io/License) |
 | Terms of the program | [Open Source Maintenance Fee](https://docs.firegiant.com/wix/osmf/), see below | none besides the licence |
