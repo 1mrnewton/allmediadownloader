@@ -201,14 +201,20 @@ fn header_value(lower: &str, after: usize) -> Option<(usize, usize)> {
     } else {
         lower.len()
     };
-    // The name may be a part of a login or an address. Without its `@` nobody
-    // knows it for one, and what stands before the name would stay.
+    // The name may be a part of a login or a query. What is before it there is
+    // as private, and known for that only by an `@` or `=` that goes with the
+    // value.
     let is_space = char::is_whitespace;
-    let word = rest.split(is_space).next().unwrap_or_default();
-    if word.contains('@') || word.contains("%40") {
-        let before = lower[..after].rsplit(is_space).next().unwrap_or_default();
-        return Some((after - before.len(), end));
-    }
+    let before = lower[..after].rsplit(is_space).next().unwrap_or_default();
+    let word = after - before.len();
+    let behind = rest.split(is_space).next().unwrap_or_default();
+    let start = if behind.contains('@') || behind.contains("%40") {
+        word
+    } else {
+        let login = before.rfind('@').max(before.rfind("%40")).unwrap_or(0);
+        let query = before[login..].find(['?', '#', '&']);
+        query.map_or(start, |query| word + login + query)
+    };
     Some((start, end))
 }
 
@@ -431,6 +437,8 @@ mod tests {
             ("bad cookie S==", "bad cookie …"),
             ("bad cookie ::S", "bad cookie ::…"),
             ("bad cookie S; Secure", "bad cookie …"),
+            ("a.test/v?S+cookie/=S; x", "a.test/v…"),
+            ("S@h.test/cookies: x", "S@h.test/cookies: …"),
             ("mail S.cookies@h.test: no", "mail …"),
             ("to ftp:/S-cookie:S@h.test/x\nnext", "to …\nnext"),
             ("cookie::Jar: S\nnext", "cookie::Jar: …\nnext"),
