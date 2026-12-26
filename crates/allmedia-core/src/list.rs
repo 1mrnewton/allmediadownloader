@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use allmedia_extract::types::{MediaInfo, Playlist, PlaylistEntry};
+use allmedia_extract::types::{LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry};
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord};
 use serde::{Deserialize, Serialize};
@@ -55,26 +55,61 @@ pub(crate) struct Item {
 
 impl Item {
     /// The item as the page has it now; `entries` are those of its list, or
-    /// the one media that is left. Something else is never taken for it.
+    /// the one media that is left, and `left_out` what could not be had of
+    /// it. Something else is never taken for it.
     ///
     /// An id that was the item's alone finds it wherever it is now. Any
     /// other says nothing, so the place has to, and it can only while the
     /// list is as long as it was: when an entry goes, those behind it move
     /// up, and the last one with the id need not be this one.
-    pub(crate) fn take_from(&self, mut entries: Vec<PlaylistEntry>) -> Option<Box<MediaInfo>> {
+    pub(crate) fn find(
+        &self,
+        mut entries: Vec<PlaylistEntry>,
+        left_out: &[LeftOut],
+    ) -> Result<Box<MediaInfo>, Failure> {
         let is_it = |entry: &PlaylistEntry| matches!(entry, PlaylistEntry::Media(info) if info.id == self.id);
         let mut same = (0..entries.len()).filter(|index| is_it(&entries[*index]));
         let at = match (self.unclear_among, same.next(), same.next()) {
-            (None, Some(only), None) => only,
-            (Some(count), ..) if count != entries.len() => return None,
-            _ if entries.get(self.index).is_some_and(is_it) => self.index,
-            _ => return None,
+            (None, Some(only), None) => Some(only),
+            (Some(count), ..) if count != entries.len() => {
+                // Its list may be as long as it was all the same.
+                let is_whole = count == entries.len() + left_out.len();
+                let why = left_out
+                    .iter()
+                    .find(|item| item.index == self.index && item.id == self.id);
+                if let (true, Some(why)) = (is_whole, why) {
+                    return Err(not_had(why));
+                }
+                let before = left_out.iter().filter(|item| item.index < self.index);
+                is_whole.then(|| self.index.saturating_sub(before.count()))
+            }
+            _ => Some(self.index),
         };
-        match entries.swap_remove(at) {
-            PlaylistEntry::Media(info) => Some(info),
-            PlaylistEntry::Url { .. } => None,
+        match at.filter(|at| entries.get(*at).is_some_and(is_it)) {
+            Some(at) => match entries.swap_remove(at) {
+                PlaylistEntry::Media(info) => Ok(info),
+                PlaylistEntry::Url { .. } => Err(item_gone()),
+            },
+            None => Err(match left_out.iter().find(|item| item.id == self.id) {
+                Some(why) if self.unclear_among.is_none() => not_had(why),
+                _ => item_gone(),
+            }),
         }
     }
+}
+
+/// The failure of a job whose [`Item`] is still in its list, but could not be
+/// had this time.
+fn not_had(item: &LeftOut) -> Failure {
+    let kind = match item.reason {
+        LeftOutReason::Protected => FailureKind::Drm,
+        LeftOutReason::NoAnswer => FailureKind::Network,
+        LeftOutReason::ServerError => FailureKind::Server,
+        LeftOutReason::Refused => FailureKind::Refused,
+        LeftOutReason::Gone => FailureKind::NotFound,
+        _ => FailureKind::Other,
+    };
+    Failure::new(kind, &item.message)
 }
 
 /// The failure of a job whose [`Item`] is not behind its link any more.
@@ -356,8 +391,60 @@ mod tests {
         let new = children(&rec, &JobMeta::default(), &list(then.to_vec()), None);
         let items = new.into_iter().filter_map(|(_, meta)| meta.item);
         items
-            .map(|item| item.take_from(now.to_vec()).map(|info| info.title))
+            .map(|item| item.find(now.to_vec(), &[]).ok().map(|info| info.title))
             .collect()
+    }
+
+    /// The title that the item with this id, or else at this place among
+    /// `count`, has in `now`, or what it fails with.
+    fn found_or_why(
+        id: &str,
+        place: Option<(usize, usize)>,
+        now: Vec<PlaylistEntry>,
+        left_out: &[LeftOut],
+    ) -> Result<String, FailureKind> {
+        let item = Item {
+            id: id.into(),
+            index: place.map_or(7, |(index, _)| index),
+            unclear_among: place.map(|(_, count)| count),
+        };
+        let found = item.find(now, left_out);
+        found.map(|info| info.title).map_err(|e| e.kind)
+    }
+
+    #[test]
+    fn an_item_that_was_left_out_says_why() {
+        let now = || vec![info("a", "A"), info("c", "C")];
+        for (reason, kind) in [
+            (LeftOutReason::Protected, FailureKind::Drm),
+            (LeftOutReason::NoAnswer, FailureKind::Network),
+            (LeftOutReason::ServerError, FailureKind::Server),
+            (LeftOutReason::Refused, FailureKind::Refused),
+            (LeftOutReason::Gone, FailureKind::NotFound),
+            (LeftOutReason::Other, FailureKind::Other),
+        ] {
+            let out = [LeftOut::new("b", 1, reason, "the words for it")];
+            assert_eq!(found_or_why("b", None, now(), &out), Err(kind));
+            assert_eq!(found_or_why("a", None, now(), &out), Ok("A".into()));
+            let gone = Err(FailureKind::NotFound);
+            assert_eq!(found_or_why("d", None, now(), &out), gone);
+            assert_eq!(not_had(&out[0]).message, "the words for it");
+        }
+    }
+
+    #[test]
+    fn an_item_without_an_id_of_its_own_is_left_out_by_its_place() {
+        let now = || vec![info("p", "one"), info("p", "three")];
+        let out = [LeftOut::new("p", 1, LeftOutReason::Refused, "no")];
+        let of_three = |place| found_or_why("p", Some((place, 3)), now(), &out);
+        assert_eq!(of_three(0), Ok("one".into()));
+        assert_eq!(of_three(1), Err(FailureKind::Refused));
+        assert_eq!(of_three(2), Ok("three".into()));
+        // The list had another length: which is which, nobody can tell.
+        for place in 0..4 {
+            let found = found_or_why("p", Some((place, 4)), now(), &out);
+            assert_eq!(found, Err(FailureKind::NotFound), "{place}");
+        }
     }
 
     #[test]

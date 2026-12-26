@@ -14,7 +14,10 @@ use std::{
 use allmedia_core::{
     AddRequest, Ask, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
-use allmedia_extract::{ExtractError, Extraction, Url};
+use allmedia_extract::{
+    ExtractError, Extraction, Url,
+    types::{LeftOut, LeftOutReason},
+};
 use allmedia_store::{JobRecord, Store};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::*;
@@ -283,6 +286,62 @@ async fn an_item_that_is_gone_is_not_replaced_by_another() {
         reason(&ended[0]),
         "this item is no longer in the post or list it came from"
     );
+    assert_eq!(ended[1].name, "x-2.mp4");
+    assert_eq!(body_of(&ended[1]), *server.body);
+    core.shutdown().await.unwrap();
+}
+
+/// A video of a post whose server doesn't answer for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_that_was_left_out_says_why_and_can_be_had_later() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let file = server.url();
+    let post = move |url: &Url, ids: &[&str], left_out: Vec<LeftOut>| {
+        let clip = |id: &&str| {
+            let mut info = media(url, id, vec![mp4("720", 720, file.clone())]);
+            info.id = (*id).into();
+            whole(info)
+        };
+        let mut found = list(url, None, ids.iter().map(clip).collect())?;
+        if let Extraction::Playlist(list) = &mut found {
+            list.left_out = left_out;
+        }
+        Ok(found)
+    };
+    let all = ["x-1", "x-2", "x-3"];
+    let site = Site::new(|_| Err(ExtractError::NotFound));
+    let (silent, first) = (site.clone(), post.clone());
+    // The post is read as a list once and then never answers.
+    site.set(move |url| {
+        silent.go_silent(true);
+        first(url, &all, vec![])
+    });
+    let (_dir, _cfg, core) = start("list-left-out", &site).await;
+    let page = format!("{}/watch/post", server.base);
+    core.add(AddRequest::new(page)).await.unwrap();
+    wait_for_list(&core, "the items", |jobs| jobs.len() == 3).await;
+    core.pause_all().await.unwrap();
+
+    let words = "the server of this video does not answer";
+    let without = post.clone();
+    site.set(move |url| {
+        let out = LeftOut::new("x-2", 1, LeftOutReason::NoAnswer, words);
+        without(url, &["x-1", "x-3"], vec![out])
+    });
+    site.go_silent(false);
+    core.resume_all().await.unwrap();
+    let ended = all_end(&core, 3).await;
+    assert_eq!(ended[1].details.failure, Some(FailureKind::Network));
+    assert_eq!(reason(&ended[1]), words);
+    // It is called what it is called in the post.
+    assert_eq!(ended[1].name, "x-2");
+    for n in [0, 2] {
+        assert_eq!(body_of(&ended[n]), *server.body);
+    }
+
+    site.set(move |url| post(url, &all, vec![]));
+    core.resume(ended[1].id).await.unwrap();
+    let ended = all_end(&core, 3).await;
     assert_eq!(ended[1].name, "x-2.mp4");
     assert_eq!(body_of(&ended[1]), *server.body);
     core.shutdown().await.unwrap();
