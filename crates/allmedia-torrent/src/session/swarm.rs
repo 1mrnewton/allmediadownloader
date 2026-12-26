@@ -173,6 +173,10 @@ struct Peer {
     control: usize,
     /// When each open request was made.
     asked: HashMap<Block, Duration>,
+    /// Requests we have taken back and that a peer with the fast extension
+    /// still answers, one way or the other. A block can be in here more than
+    /// once.
+    taken_back: Vec<Block>,
     /// Of the requests that were answered, when the latest was made.
     latest_answered: Duration,
     /// Time limits in a row in which nothing came.
@@ -197,6 +201,16 @@ struct Peer {
 impl Peer {
     fn is_seed(&self) -> bool {
         self.connection.peer_pieces().is_some_and(Bitfield::is_all)
+    }
+
+    /// True if this answer is to a request that was taken back. Answers come
+    /// in the order of the requests.
+    fn is_taken_back(&mut self, block: Block) -> bool {
+        let found = self.taken_back.iter().position(|taken| *taken == block);
+        found.is_some_and(|at| {
+            self.taken_back.swap_remove(at);
+            true
+        })
     }
 
     /// Bytes it keeps in memory here.
@@ -357,6 +371,7 @@ impl Swarm {
             queue: VecDeque::new(),
             control: 0,
             asked: HashMap::new(),
+            taken_back: Vec::new(),
             latest_answered: Duration::ZERO,
             timeouts: 0,
             uploads: VecDeque::new(),
@@ -568,9 +583,13 @@ impl Swarm {
             Event::AllowedFast(piece) => self.picker.allowed_fast(key, piece),
             Event::Suggested(piece) => self.picker.suggested(key, piece),
             Event::Rejected(block) => {
-                peer.asked.remove(&block);
-                self.picker.rejected(key, block, now);
-                self.ask_all = true;
+                // The answer to our cancel says nothing about a request for
+                // the same block that was made since.
+                if !peer.is_taken_back(block) {
+                    peer.asked.remove(&block);
+                    self.picker.rejected(key, block, now);
+                    self.ask_all = true;
+                }
             }
             Event::Interested => self.choker.interested(key, true),
             Event::NotInterested => self.choker.interested(key, false),
@@ -628,6 +647,7 @@ impl Swarm {
             peer.last_block = now;
             peer.last_use = now;
             peer.timeouts = 0;
+            peer.is_taken_back(block);
             if let Some(since) = peer.asked.remove(&block) {
                 peer.latest_answered = peer.latest_answered.max(since);
             }
@@ -902,6 +922,9 @@ impl Swarm {
     fn cancel(&mut self, key: PeerKey, block: Block, now: Duration) {
         if let Some(peer) = self.peers.get_mut(&key) {
             peer.asked.remove(&block);
+            if peer.connection.is_fast() {
+                peer.taken_back.push(block);
+            }
             self.say(key, &Message::Cancel(block));
             self.note_asking(key, now);
             self.to_ask.insert(key);

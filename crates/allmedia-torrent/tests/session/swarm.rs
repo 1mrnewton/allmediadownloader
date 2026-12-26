@@ -104,7 +104,7 @@ async fn a_seed_and_four_downloaders() {
     // Over localhost the seed could serve everybody before they have
     // anything to swap. It is the slowest one here, as in real life.
     let (giver, given, _folder) = seed(&torrent, |request| {
-        request.up = rate(6 * 1024 * KIB);
+        request.up = rate(2 * 1024 * KIB);
     })
     .await;
     let start = Instant::now();
