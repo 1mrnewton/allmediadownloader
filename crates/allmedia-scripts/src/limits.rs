@@ -33,6 +33,7 @@ pub struct Limits {
     /// No script is started while this many threads of the process are still
     /// busy with scripts that were given up on
     /// ([`Sandbox::runaway_threads`](allmedia_js::Sandbox::runaway_threads)).
+    /// With zero, none is ever started.
     pub runaway_threads: usize,
 }
 
