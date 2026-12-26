@@ -118,7 +118,7 @@ impl Dest {
         let (kind, ext) = kind::misnamed_media(file)?;
         let better = Path::new(&*name).with_extension(ext);
         Some(format!(
-            "Note: {name} is a {kind} file, whatever its name says. \
+            "Note: {name} is {kind}, whatever its name says. \
              A program that goes by the name may refuse it; {} would be right.",
             better.display()
         ))

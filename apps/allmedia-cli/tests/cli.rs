@@ -1305,24 +1305,28 @@ async fn a_name_for_another_kind_of_file_is_told() {
     let media = serve(ServerConfig::new(10)).await;
     let webm = b"\x1a\x45\xdf\xa3\x9f\x42\x82\x84webm and more";
     media.add_body("/clip.webm", webm.into(), "\"m\"");
-    let link = page(format!(
-        "<title>Clip</title><video src=\"{}\"></video>",
-        media.url_for("/clip.webm")
-    ))
-    .await;
+    media.add_body("/clip.mp4", b"\0\0\0\x14ftypisom\0\0\0\0".into(), "\"n\"");
     let sandbox = Sandbox::new("other-kind");
-    let get = |name: &str| {
+    for (clip, name, is, better) in [
+        ("/clip.webm", "x.mp4", "a WebM file", "x.webm"),
+        ("/clip.mp4", "x.mp3", "an MP4 file", "x.mp4"),
+        ("/clip.webm", "x.webm", "", ""),
+    ] {
+        let clip = media.url_for(clip);
+        let link = page(format!("<title>Clip</title><video src=\"{clip}\"></video>")).await;
         let out = sandbox.path("out").join(name);
-        let ran = sandbox.run(&["get", &link, "-o", out.to_str().unwrap()]);
+        let ran = sandbox
+            .run(&["get", &link, "-o", out.to_str().unwrap()])
+            .ok();
         // The name is the user's choice, so it stays.
         assert!(out.exists());
-        ran.ok().err
-    };
-    let err = get("x.mp4");
-    let note = "\nNote: x.mp4 is a WebM file, whatever its name says. \
-                A program that goes by the name may refuse it; x.webm would be right.\n";
-    assert!(err.ends_with(note), "{err}");
-    assert!(!get("x.webm").contains("Note"));
+        let note = format!(
+            "\nNote: {name} is {is}, whatever its name says. \
+             A program that goes by the name may refuse it; {better} would be right.\n"
+        );
+        assert_eq!(ran.err.ends_with(&note), !is.is_empty(), "{}", ran.err);
+        assert_eq!(ran.err.contains("Note"), !is.is_empty(), "{}", ran.err);
+    }
 }
 
 /// A server with five clips, a page that has all of them, and what is in each.

@@ -42,17 +42,23 @@ const TAGS: [&str; 16] = [
     "<p",
 ];
 
-/// Containers of video and sound: the name of the kind, and the extensions a
-/// file of it can have.
+/// Containers of video and sound: what a file of the kind is called, and the
+/// extensions it can have, the usual one first.
 const MP4: Kind = (
-    "MP4",
+    "an MP4 file",
     &["mp4", "m4v", "m4a", "m4b", "mov", "3gp", "3g2", "f4v"],
 );
-const WEBM: Kind = ("WebM", &["webm", "weba", "mkv", "mka"]);
-const MATROSKA: Kind = ("Matroska (MKV)", &["mkv", "mka", "mk3d", "mks"]);
-const OGG: Kind = ("Ogg", &["ogg", "oga", "ogv", "opus", "ogx"]);
+const WEBM: Kind = ("a WebM file", &["webm", "weba", "mkv", "mka"]);
+const MATROSKA: Kind = ("a Matroska (MKV) file", &["mkv", "mka", "mk3d", "mks"]);
+const OGG: Kind = ("an Ogg file", &["ogg", "oga", "ogv", "opus", "ogx"]);
 
 type Kind = (&'static str, &'static [&'static str]);
+
+/// The other common extensions of video and sound.
+const OTHER_MEDIA: [&str; 17] = [
+    "mp3", "mp2", "aac", "ac3", "flac", "wav", "aif", "aiff", "wma", "wmv", "avi", "flv", "mpg",
+    "mpeg", "vob", "ts", "m2ts",
+];
 
 /// The file is a web page, and its name promises something else.
 pub(crate) fn is_page_in_disguise(file: &Path) -> bool {
@@ -66,13 +72,13 @@ pub(crate) fn promises_no_page(name: &Path) -> bool {
     ext.contains(|c: char| c.is_ascii_alphabetic()) && !PAGES.contains(&&*ext)
 }
 
-/// The name and the usual extension of what `file` is, if it is a kind of
-/// video or sound other than the one its name says.
+/// What `file` is, in words, and the usual extension of that, if it is another
+/// kind of video or sound than its name says.
 pub(crate) fn misnamed_media(file: &Path) -> Option<(&'static str, &'static str)> {
     let ext = extension(file);
-    let is_media = [MP4, WEBM, MATROSKA, OGG]
+    let is_media = [MP4.1, WEBM.1, MATROSKA.1, OGG.1, &OTHER_MEDIA]
         .iter()
-        .any(|(_, exts)| exts.contains(&&*ext));
+        .any(|exts| exts.contains(&&*ext));
     let (name, exts) = is_media.then(|| container(&head(file).ok()?))??;
     (!exts.contains(&&*ext)).then_some((name, exts[0]))
 }
@@ -168,15 +174,21 @@ mod tests {
         ] {
             assert_eq!(container(head), kind, "{head:?}");
         }
-        // What the name says counts only where both are known.
+        // Only the names of video and sound say what to compare that with.
         let exe = std::env::current_exe().unwrap();
         let folder = exe.with_file_name(format!("amd-kind-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         for (name, head, want) in [
-            ("a.mp4", webm, Some(("WebM", "webm"))),
-            ("a.MP4", mkv, Some(("Matroska (MKV)", "mkv"))),
-            ("a.webm", mp4, Some(("MP4", "mp4"))),
-            ("a.webm", mkv, Some(("Matroska (MKV)", "mkv"))),
+            ("a.mp4", webm, Some(("a WebM file", "webm"))),
+            ("a.MP4", mkv, Some(("a Matroska (MKV) file", "mkv"))),
+            ("a.webm", mp4, Some(("an MP4 file", "mp4"))),
+            ("a.webm", mkv, Some(("a Matroska (MKV) file", "mkv"))),
+            ("a.mp4", b"OggS\0", Some(("an Ogg file", "ogg"))),
+            // The kind of the name is one that isn't looked for.
+            ("a.mp3", mp4, Some(("an MP4 file", "mp4"))),
+            ("a.flac", webm, Some(("a WebM file", "webm"))),
+            ("a.ts", mp4, Some(("an MP4 file", "mp4"))),
+            ("a.mp3", b"ID3\x03\0", None),
             // A WebM is a Matroska file too.
             ("a.mkv", webm, None),
             ("a.m4a", mp4, None),
