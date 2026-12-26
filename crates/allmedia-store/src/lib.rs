@@ -267,14 +267,21 @@ impl Store {
             .await
     }
 
-    /// Records another folder for a job that has no file yet. A destination
-    /// that was chosen for it is forgotten: it was in the old folder.
-    pub async fn set_folder(&self, id: JobId, dir: PathBuf) -> Result<(), StoreError> {
+    /// Records another folder for a job that has no file yet, and the name it
+    /// is to have there, if there is one. A destination that was chosen for it
+    /// is forgotten: it was in the old folder.
+    pub async fn set_folder(
+        &self,
+        id: JobId,
+        dir: PathBuf,
+        filename: Option<String>,
+    ) -> Result<(), StoreError> {
         self.db
             .call(move |c| {
                 c.execute(
-                    "UPDATE jobs SET dir = ?2, dest = NULL, updated_at = ?3 WHERE id = ?1",
-                    params![id.to_string(), path_str(&dir), now_ms()],
+                    "UPDATE jobs SET dir = ?2, filename = ?3, dest = NULL, updated_at = ?4
+                     WHERE id = ?1",
+                    params![id.to_string(), path_str(&dir), filename, now_ms()],
                 )?;
                 Ok(())
             })

@@ -834,8 +834,11 @@ impl CoreHandle {
     /// [`CoreError::NotAllowed`], and neither its file nor its parts move.
     /// [`CoreError::InvalidFolder`]: `folder` is not a whole path.
     ///
-    /// The leave to replace a file ([`AddRequest::replace`]) was for the old
-    /// folder and ends with this, also if the job comes back to it.
+    /// The name is looked for anew in the other folder: a number the file had
+    /// because its name was taken (`x (1).ext`) goes, and it gets one if the
+    /// name is taken there. That is so for a job with
+    /// [`AddRequest::replace`] too: the leave to replace a file was for the
+    /// old folder and ends with this, also if the job comes back to it.
     pub async fn set_folder(&self, id: JobId, folder: impl Into<PathBuf>) -> Result<(), CoreError> {
         let folder = folder.into();
         self.ask(|r| Command::SetFolder(id, folder, r)).await?

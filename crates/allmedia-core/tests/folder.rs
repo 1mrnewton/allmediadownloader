@@ -265,6 +265,54 @@ async fn the_leave_to_replace_a_file_does_not_go_along() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_number_stays_in_the_folder_it_is_for() {
+    let mut s = setup("folder-number").await;
+    let old = s.dir.join("downloads");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("file.bin"), "mine").unwrap();
+    std::fs::write(old.join("own.bin"), "mine").unwrap();
+    let gate = s.server.hold("/file.bin", 0);
+    let mut stopped = Vec::new();
+    // One that is called what its server says, and one that the user named.
+    for name in [None, Some("own.bin")] {
+        let request = AddRequest {
+            filename: name.map(str::to_owned),
+            ..AddRequest::new(s.server.url())
+        };
+        let id = s.core.add(request).await.unwrap();
+        wait_for(&s.core, id, "the start", is(JobState::Downloading)).await;
+        s.core.pause(id).await.unwrap();
+        let j = wait_for(&s.core, id, "the pause", is(JobState::Paused)).await;
+        assert!(j.name.contains(" (1)"), "{}", j.name);
+        stopped.push(id);
+    }
+    s.restart().await;
+    let new = s.dir.join("new");
+    for (id, name) in stopped.iter().zip(["file.bin", "own.bin"]) {
+        s.moves(*id, "new").await;
+        assert_eq!(job(&s.core, *id).await.name, name);
+    }
+    s.restart().await;
+    gate.open();
+    s.core.resume_all().await.unwrap();
+    for (id, name) in stopped.iter().zip(["file.bin", "own.bin"]) {
+        is_in(&s.core, *id, new.join(name), &s.server.body).await;
+    }
+    // In a folder where the name is taken, it gets a number there.
+    std::fs::write(s.dir.join("own.bin"), "mine").unwrap();
+    let request = AddRequest {
+        filename: Some("own.bin".into()),
+        paused: true,
+        ..AddRequest::new(s.server.url())
+    };
+    let id = s.core.add(request).await.unwrap();
+    s.core.set_folder(id, &*s.dir).await.unwrap();
+    s.core.resume(id).await.unwrap();
+    is_in(&s.core, id, s.dir.join("own (1).bin"), &s.server.body).await;
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_folder_that_cannot_be_made_is_changed_for_one_that_can() {
     let s = setup("folder-failed").await;
     let in_the_way = s.dir.join("a-file");

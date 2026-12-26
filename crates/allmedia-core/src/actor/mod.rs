@@ -190,6 +190,15 @@ impl Entry {
         of_file.unwrap_or(&self.rec.dir)
     }
 
+    /// Its file goes to `got`, and was to go to `wanted`. The first name that
+    /// was wanted counts: what comes after it is numbered already.
+    fn note_wanted(&mut self, wanted: &Path, got: &Path) {
+        if wanted != got && self.meta.wanted_name.is_none() {
+            let name = wanted.file_name();
+            self.meta.wanted_name = name.map(|n| n.to_string_lossy().into_owned());
+        }
+    }
+
     /// Whether a file at `part`, where the partial file of this job goes, is
     /// the job's own. If not, it is another download's.
     fn owns(&self, part: &Path) -> bool {

@@ -266,14 +266,19 @@ impl Actor {
                 "the download list can't be saved at the moment",
             ));
         }
-        self.store.set_folder(id, folder.clone()).await?;
+        let entry = self.visible_mut(id)?;
+        // The number it has here says nothing about the other folder.
+        let name = (entry.meta.wanted_name.clone()).or(entry.rec.filename.clone());
+        (self.store.set_folder(id, folder.clone(), name.clone())).await?;
         let entry = self.visible_mut(id)?;
         entry.rec.dir = folder;
+        entry.rec.filename = name;
         // The leave was for a file in the old folder. Nobody has said
         // anything about one that is in this.
         entry.replace = false;
         if let Some(old) = entry.rec.dest.take() {
             entry.meta.released = false;
+            entry.meta.wanted_name = None;
             let had_parts = entry.rec.resume.take().is_some();
             entry.read_ranges();
             self.save_meta(id).await;
