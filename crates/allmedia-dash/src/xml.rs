@@ -789,6 +789,25 @@ mod tests {
         }
     }
 
+    /// The line is that of the entity, not that of the text or the value it is
+    /// in, nor the one where these end.
+    #[test]
+    fn an_entity_that_is_not_defined_is_named_by_its_own_line() {
+        for (text, line) in [
+            ("<MPD><a>&bad;\n\n\n</a></MPD>", 1),
+            ("<MPD>\n<a>x\n&bad;\n\n\n<b/></a></MPD>", 3),
+            ("<MPD>\n<a>&amp;\n&lt; & &amp;&bad;\n&worse;\n</a></MPD>", 3),
+            ("<MPD>\n<a>x<!--\n-->\n\u{20ac}&bad;\n</a></MPD>", 4),
+            ("<MPD>\n<a\nb='1\n&amp;\n&bad;\n\n'\n/></MPD>", 5),
+        ] {
+            assert_eq!(
+                invalid(text),
+                (line, "an entity that is not defined"),
+                "{text:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_text_without_the_root() {
         for text in [
