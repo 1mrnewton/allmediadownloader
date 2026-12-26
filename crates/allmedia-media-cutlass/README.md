@@ -219,17 +219,32 @@ order than they are stored in, that can't be told, and the input is refused.
 **A time that is wrong**, by a damaged bit for instance, moves nothing but the
 picture or the sound it is of. Every PES packet waits for the next one of its
 stream, which says whether the clock has gone to a new place or the time was
-wrong. In the second case it is put between its neighbours. The first sound of a
-stream gets its time from the next one and from its own length. Where the next is
-in another piece, which may have a clock of its own, the pictures of its own
-piece decide instead: a clip may have all its sound in one PES packet. The first
-picture of a clock, when its time is wrong, starts with the sound of its piece.
-When it says that it is decoded more than five minutes before it is shown, one of the two
-times is wrong, and the one that is near the sound counts. Less than 50 ms is not
-noticed, and refuses nothing. A wrong time to show a picture at is
-noticed when it is more than a second away from what is usual, and none of the
-16 pictures decoded after it comes that late as well. When the times of the
-pictures go back and forth all the time, the input is refused.
+wrong.
+
+That a time is not where it was due does not make it wrong: a stream may have
+gaps, and a gap stays where it was. **A time is replaced only when one flipped
+bit explains the difference**, and then by the time without that flip. The first
+sound of a stream is due as long before the next one as it lasts itself. When
+sound is missing between the two and no single bit accounts for it, the first
+keeps its time, and the hole stays behind it. Any other time is believed. Only
+one that can't be right, because it goes back inside a piece or is far from
+all there is in either stream, counts as if there were none: such a picture
+comes after the one before it, and such sound is left out, unless it fills
+the hole it is in to the end.
+
+Where the next time is in another piece, which may have a clock of its own, the
+pictures of its own piece decide instead: a clip may have all its sound in one
+PES packet. The first picture of a clock, when its time is wrong, starts with the
+sound of its piece. When it says that it is decoded more than five minutes before
+it is shown, one of the two times is wrong, and the one that is near the sound
+counts. Less than 50 ms is not noticed, and refuses nothing.
+
+A time to show a picture at is looked at when it is more than a second away from
+what is usual, and none of the 16 pictures decoded after it comes that late as
+well. It is believed too, unless one bit explains it or it waits for more than
+five minutes. When the clock jumps far ahead or back after such a picture, those
+that come later say nothing about it, and it is decided there and then. When
+the times of the pictures go back and forth all the time, the input is refused.
 
 **Pictures may stand for as long as they like, and the sound may be written long
 before them.** An encoder that is given few pictures puts all the sound of a
@@ -269,10 +284,10 @@ cases:
 | A clip whose first picture is decoded early is cut before its sound starts, so that its first piece has pictures alone. That takes a key picture among the first three or so | Picture and sound of that clip may be out of step, by seconds |
 | The first picture of slides is decoded early, the time it is shown at is wrong, and the sound of its clip has not started when the next two pictures have | It is shown when it is decoded, and the sound starts after it by as much as that is early |
 | There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
-| The first picture stands for more than a minute, and neither the sound nor the pictures after it say so | It is shown just before the second |
-| Pictures are stored in another order than they are shown in, one more than the rest is shown over ten seconds after it is decoded, and the sound ends together with the pictures before it | That one picture, the last, is shown right after the others. Without any sound, or when the sound was over earlier, it is shown when it says if that is within a minute |
-| Two pieces with clocks of their own overlap by less than a second or so, as clips shorter than that can | One picture or sound at the border may be off by as much as the overlap |
-| The sound ends together with a moving picture, and one more picture comes more than a second after that | It is shown right after the others |
+| Two or more bits of one time are wrong | It is believed when it could be right, and the file has the gap that it says. When it can't be, the picture follows the one before it, and the sound is left out |
+| Sound is missing right after the first sound of a clock, for exactly as long as one bit is worth, to within a millisecond. With whole frames at 44.1 kHz that takes 46.6 s | The first sound may be taken for the wrong one, and be put right in front of the second |
+| The sound ends together with a moving picture, and one more picture comes after it, later by what one bit is worth to within 50 ms (1.5 s, for instance) or a 64th of it | It is shown right after the others |
+| A clip follows whose clock is behind by less than a second or two, and its pictures go on across the border | That is an overlap in one track only (see above). Some of the sound at the border passes by in an instant |
 
 **What is damaged or missing** is left out, and what follows keeps its time:
 
@@ -396,8 +411,13 @@ cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpe
   that are decoded early, 1500 mixtures of clips at any pace on clocks that
   break anywhere, 1500 of clips with all sound of a piece in one PES packet,
   pictures without sound, and single bits changed in the times of pictures and
-  sound, also of slides, of a still that opens a clip, and of a piece's only
-  sound.
+  sound, also of slides, of a still that opens a clip, of a piece's only
+  sound, and of the last pictures before a clock that is far ahead.
+- `tests/holes.rs`: sound that is missing from transport streams, behind the
+  first sound of the stream and of a clip on another clock, with small and large
+  PES packets: a lost packet, holes of any length up to seconds, and 300 joins
+  of clips with one stretch of sound taken out. The sound stays where it was,
+  and so does the hole.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output and
@@ -405,12 +425,14 @@ cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpe
   stream whose times had to be mended, transport streams made on the spot whose
   parameter sets change or whose pictures stand for long, and the description of
   eight colour formats and depths against ffmpeg's.
-- `tests/encoded.rs` (ignored by default) has x264, with and without pictures
-  stored in another order, and x265 encode slides and clips that open with a
-  still picture, and joins them in 1628 ways: on one clock, on clocks that go
-  back by 1 to 60 seconds, beside a moving clip, with an advert after the first
-  piece, and with clips that have all their sound in one PES packet. It also
-  changes single bits in the times of the first picture of such clips.
+- `tests/encoded.rs` has x264, with and without pictures stored in another
+  order, and x265 encode slides and clips that open with a still picture, and
+  joins them in 1580 ways: on one clock, on clocks that go back by 1 to 60
+  seconds, beside a moving clip, and with clips that have all their sound in
+  one PES packet. It also changes single bits in the times of the first picture
+  of such clips. Those tests are ignored by default. Two need no encoder: an
+  advert after the first piece of slides, in 216 ways made from the fixtures, and
+  one that takes samples away to see that the comparison notices.
 
 The fixtures in `tests/fixtures` are one second of a test pattern and a
 tone, under 100 kB together, and in `ts` three seconds as an MP4 and as the
