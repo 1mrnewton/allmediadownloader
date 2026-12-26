@@ -69,10 +69,17 @@ fn sets_direction(c: char) -> bool {
 /// The core's words for a failure as a sentence: they start with a small
 /// letter and have no full stop.
 pub(crate) fn sentence(words: &str) -> String {
-    let words = one_line(words);
+    match sentence_start(&one_line(words)) {
+        words if words.is_empty() => words,
+        words => words + ".",
+    }
+}
+
+/// The words with a capital letter in front.
+pub(crate) fn sentence_start(words: &str) -> String {
     let mut letters = words.chars();
     match letters.next() {
-        Some(first) => format!("{}{}.", first.to_uppercase(), letters.as_str()),
+        Some(first) => format!("{}{}", first.to_uppercase(), letters.as_str()),
         None => String::new(),
     }
 }
@@ -237,5 +244,6 @@ mod tests {
         );
         assert_eq!(printable("a  \u{1b}[2J\u{202e}b\nc"), "a  [2Jb\nc");
         assert_eq!(sentence("it is a\nstream"), "It is a stream.");
+        assert_eq!(sentence(" "), "");
     }
 }

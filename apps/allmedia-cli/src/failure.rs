@@ -94,6 +94,13 @@ pub(crate) fn explain(
         };
         Failed { stop, keep }
     };
+    if kind == Some(FailureKind::Unsupported)
+        && let Some(holds) = list_of(reason)
+    {
+        let next = "`amd info <link>` lists them with their numbers. Then choose with \
+                    `--items 1,3-5`, say, or take them all with `--items all`.";
+        return failed(format!("this link holds {holds}"), Some(next.into()), false);
+    }
     let left = Left::of(job, folder);
     let shown = folder.display();
     if kind == Some(FailureKind::Disk) && had_data && !folder.is_dir() {
@@ -147,6 +154,13 @@ pub(crate) fn explain(
         next += " To take another format, choose it with -f; `amd info` lists them.";
     }
     failed(why, Some(next), true)
+}
+
+/// How many items there are, as in `3 items`, if the core failed because the
+/// link is one to a list. Only its words tell.
+fn list_of(reason: &str) -> Option<&str> {
+    let (holds, _) = reason.strip_prefix("this link holds ")?.split_once(',')?;
+    Some(holds)
 }
 
 /// Whether anything that was downloaded for the job is on the disk: the

@@ -1,24 +1,21 @@
-//! `amd get`: one download through a core of its own.
+//! `amd get`: one download through a core of its own, or with `--items`
+//! several ([`Several`]).
 //!
-//! The core's database is a small file for this one download, named after
-//! the link and the destination ([`Dest::key`]), so the same command finds
-//! its saved progress again, and different downloads in several terminals
-//! don't get in each other's way. The file is deleted when the download is
-//! complete.
+//! The core's database is a small file for this one command, named after the
+//! link, the items and the destination ([`Dest::key`]), so the same command
+//! finds its saved progress again, and different downloads in several
+//! terminals don't get in each other's way. The file is deleted when
+//! everything asked for is complete ([`Record`]).
 //!
 //! The core fixes a job's headers and format when it is added. A small file
 //! beside the database remembers which ones those were
 //! ([`options_key`]): a command with other ones, a fresh cookie say, takes
 //! the place of the unfinished download instead of continuing it.
 
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::path::Path;
 
 use allmedia_core::{
-    AddRequest, CoreConfig, CoreError, CoreEvent, DEFAULT_FORMAT, JobProgress, JobState, JobView,
-    Url,
+    AddRequest, CoreConfig, CoreEvent, DEFAULT_FORMAT, JobProgress, JobState, JobView, Url,
 };
 
 use crate::{
@@ -28,16 +25,12 @@ use crate::{
     failure::{self, Failed, Left},
     paths,
     record::{self, Record},
-    session::{Front, Next, Session},
+    session::{Answer, Front, Next, Session},
+    several::Several,
     stop::{Stop, interrupts},
     ui::{self, Screen},
-    wait::{Flow, Look},
+    wait::{Look, Meter},
 };
-
-/// How often the status is drawn: in place on a terminal, and as a line of
-/// its own.
-const DRAW_LIVE: Duration = Duration::from_millis(200);
-const DRAW_LINES: Duration = Duration::from_secs(5);
 
 /// The note that holds the headers and format of the job in the database, see
 /// [`options_key`].
@@ -50,7 +43,7 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
             .map_err(|e| Stop::failed(format!("the current folder can't be used: {e}")))?,
     };
     let dest = Dest::new(&args, &default).map_err(Stop::failed)?;
-    let record = Record::new(&dest.key(url.as_str()))?;
+    let record = Record::new(&dest.key(url.as_str(), args.items.as_ref()))?;
     if !record.exists() {
         dest.check_free().map_err(Stop::failed)?;
     }
@@ -86,15 +79,15 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
 }
 
 /// What the user asked for, and where it is kept.
-struct Command {
+pub(crate) struct Command {
     url: Url,
-    args: GetArgs,
-    dest: Dest,
-    record: Record,
+    pub(crate) args: GetArgs,
+    pub(crate) dest: Dest,
+    pub(crate) record: Record,
 }
 
 impl Command {
-    fn format(&self) -> &str {
+    pub(crate) fn format(&self) -> &str {
         self.args.format.as_deref().unwrap_or(DEFAULT_FORMAT)
     }
 
@@ -117,7 +110,12 @@ impl Command {
         config
     }
 
-    fn request(&self) -> AddRequest {
+    /// The speed limit, 0 for none.
+    pub(crate) fn limit(&self) -> u64 {
+        self.args.limit.unwrap_or(0)
+    }
+
+    pub(crate) fn request(&self) -> AddRequest {
         let mut request = AddRequest::new(self.url.clone());
         request.headers = self.args.headers.clone();
         request.dir = Some(self.dest.folder().to_owned());
@@ -128,25 +126,13 @@ impl Command {
 
     /// One run with a core of its own. An error of the core is not in the
     /// user's words yet; then the record is kept.
-    async fn run(&self, front: &mut Front) -> std::result::Result<Result<()>, CoreError> {
-        let session = Session::start(self.config(), front).await?;
-        let limit = self.args.limit.unwrap_or(0);
-        let mut run = Run {
-            session,
-            dest: &self.dest,
-            record: &self.record,
-            options: options_key(&self.args.headers, self.format()),
-            asked: self.args.format.as_deref(),
-            flow: Flow::new(limit),
-            had_data: false,
-            had_folder: self.dest.folder().is_dir(),
-            last_draw: None,
+    async fn run(&self, front: &mut Front) -> Answer<Result<()>> {
+        let mut session = Session::start(self.config(), front).await?;
+        let end = match &self.args.items {
+            Some(items) => Several::new(self, items, &mut session).drive().await,
+            None => self.one(&mut session).await,
         };
-        let mut request = self.request();
-        // This follows one job. A list fails and says how many items it has.
-        request.expand = false;
-        let end = run.drive(request, limit).await;
-        run.session.close().await;
+        session.close().await;
         self.record.is_closed().await;
         Ok(match end? {
             End::Nothing(result) => {
@@ -156,17 +142,38 @@ impl Command {
             End::Kept(result) => result,
         })
     }
+
+    /// Downloads what is behind the link, which has to be one file.
+    async fn one(&self, session: &mut Session<'_>) -> Answer<End> {
+        // 0 is written too: the database remembers the last run's limit.
+        let limit = self.limit();
+        session.core.set_speed_limit(limit).await?;
+        let mut run = Run {
+            session,
+            dest: &self.dest,
+            record: &self.record,
+            options: options_key(&self.args.headers, self.format()),
+            asked: self.args.format.as_deref(),
+            meter: Meter::new(limit),
+            had_data: false,
+            had_folder: self.dest.folder().is_dir(),
+        };
+        let mut request = self.request();
+        // This follows one job. A list fails and says how many items it has.
+        request.expand = false;
+        run.drive(request).await
+    }
 }
 
 /// How a run ended, and whether there is anything in the database that the
 /// same command can use next time.
-enum End {
+pub(crate) enum End {
     Kept(Result<()>),
     Nothing(Result<()>),
 }
 
 impl End {
-    fn new(keep: bool, result: Result<()>) -> Self {
+    pub(crate) fn new(keep: bool, result: Result<()>) -> Self {
         if keep {
             Self::Kept(result)
         } else {
@@ -175,32 +182,24 @@ impl End {
     }
 }
 
-struct Run<'a> {
-    session: Session<'a>,
+struct Run<'a, 'f> {
+    session: &'a mut Session<'f>,
     dest: &'a Dest,
     record: &'a Record,
     /// Stands for the headers and the format of this command.
     options: String,
     /// The format the user asked for, if any.
     asked: Option<&'a str>,
-    flow: Flow,
+    meter: Meter,
     /// Some of the file was there, now or from an earlier run.
     had_data: bool,
     /// The folder to save into was there at some time. One that isn't is
     /// made when the download starts.
     had_folder: bool,
-    last_draw: Option<Instant>,
 }
 
-impl Run<'_> {
-    async fn drive(
-        &mut self,
-        request: AddRequest,
-        limit: u64,
-    ) -> std::result::Result<End, CoreError> {
-        // 0 is written too: the database remembers the last run's limit.
-        self.session.core.set_speed_limit(limit).await?;
-
+impl Run<'_, '_> {
+    async fn drive(&mut self, request: AddRequest) -> Answer<End> {
         let old = self.session.core.list().await?.into_iter().next();
         let options = std::fs::read_to_string(self.record.note(OPTIONS));
         let same = options.is_ok_and(|saved| saved == self.options);
@@ -265,7 +264,7 @@ impl Run<'_> {
                         self.say_continuing(&job, before, lost);
                     }
                     if saved.is_none() {
-                        self.draw(p, &job.state);
+                        self.meter.draw(self.session.screen(), "", p, &job.state);
                     }
                 }
                 Next::Event(_) => continue,
@@ -387,56 +386,34 @@ impl Run<'_> {
     }
 
     fn say_downloading(&mut self, job: &JobView) {
-        let path = self.dest.shown(core_path(job)).display();
-        let total = job.total.map_or("size unknown".into(), ui::bytes);
-        self.session
-            .say(format_args!("Downloading {path} ({total})"));
+        let words = downloading(job, self.dest, None);
+        self.session.say(ui::sentence_start(&words));
         if let Some(note) = no_sound(job, self.asked) {
             self.session.say(note);
         }
     }
 
-    /// The core doesn't say whether the engine used the saved part, so
-    /// unless it is known to be lost, this says only what is known.
     fn say_continuing(&mut self, job: &JobView, saved: u64, lost: bool) {
-        let saved = ui::bytes(saved);
-        let path = self.dest.shown(core_path(job)).display();
-        if lost {
-            self.session.say(format_args!(
-                "The saved part of {path} ({saved}) can't be used any more; starting over."
-            ));
-        } else {
-            let total = job.total.map_or("size unknown".into(), ui::bytes);
-            self.session.say(format_args!(
-                "Downloading {path} ({total}; {saved} saved by the last run)"
-            ));
-        }
+        let words = downloading(job, self.dest, Some((saved, lost)));
+        self.session.say(ui::sentence_start(&words));
     }
+}
 
-    fn draw(&mut self, p: &JobProgress, state: &JobState) {
-        let now = Instant::now();
-        let silence = self.flow.silence(p, now);
-        let live = self.session.screen().is_live();
-        let every = if live { DRAW_LIVE } else { DRAW_LINES };
-        if self
-            .last_draw
-            .is_some_and(|last| now.duration_since(last) < every)
-        {
-            return;
+/// What to say when a download begins. `saved`: what the last run left of it,
+/// and whether that is known to be lost. The core doesn't say whether the
+/// engine used the saved part, so if it isn't, this says only what is known.
+pub(crate) fn downloading(job: &JobView, dest: &Dest, saved: Option<(u64, bool)>) -> String {
+    let path = dest.shown(core_path(job)).display();
+    let total = job.total.map_or("size unknown".into(), ui::bytes);
+    match saved {
+        None => format!("downloading {path} ({total})"),
+        Some((saved, false)) => {
+            let saved = ui::bytes(saved);
+            format!("downloading {path} ({total}; {saved} saved by the last run)")
         }
-        self.last_draw = Some(now);
-        let amount = ui::amount(p);
-        if *state == JobState::Finalizing {
-            // Everything is there, so nothing arrives any more.
-            self.session
-                .screen()
-                .passing(format_args!("{amount}  putting the file together…"));
-        } else if let Some(silence) = silence {
-            self.session
-                .screen()
-                .passing(format_args!("{amount}  {silence}"));
-        } else {
-            self.session.screen().lasting(ui::status(p));
+        Some((saved, true)) => {
+            let saved = ui::bytes(saved);
+            format!("the saved part of {path} ({saved}) can't be used any more; starting over.")
         }
     }
 }
@@ -444,7 +421,7 @@ impl Run<'_> {
 /// What to say when the format that the user `asked` for is a picture alone.
 /// It can be what was wanted, and as easily a number out of the list of
 /// `amd info` whose note was overlooked.
-fn no_sound(job: &JobView, asked: Option<&str>) -> Option<String> {
+pub(crate) fn no_sound(job: &JobView, asked: Option<&str>) -> Option<String> {
     let (asked, label) = (asked?, job.details.format.as_deref()?);
     if !label.ends_with(", no sound") {
         return None;
@@ -473,7 +450,7 @@ fn core_path(job: &JobView) -> &Path {
 /// means only that nothing shows it: a new start can bring more than a small
 /// saved part before the first report. `None` while the engine is still
 /// getting ready and reports nothing at all.
-fn started_over(saved: u64, p: &JobProgress) -> Option<bool> {
+pub(crate) fn started_over(saved: u64, p: &JobProgress) -> Option<bool> {
     if p.downloaded >= saved {
         Some(false)
     } else if p.downloaded > 0 || p.connections > 0 {
@@ -484,11 +461,11 @@ fn started_over(saved: u64, p: &JobProgress) -> Option<bool> {
 }
 
 /// The core finished this job, and its file is still where it put it.
-fn is_finished(job: &JobView) -> bool {
+pub(crate) fn is_finished(job: &JobView) -> bool {
     job.state == JobState::Completed && job.dest.as_ref().is_some_and(|d| d.is_file())
 }
 
-fn of_total(job: &JobView) -> String {
+pub(crate) fn of_total(job: &JobView) -> String {
     ui::of_total(failure::saved(job), job.total)
 }
 

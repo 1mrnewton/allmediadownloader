@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{args::GetArgs, kind};
+use crate::{args::GetArgs, items::Items, kind};
 
 /// The place the user asked for. Paths are absolute.
 #[derive(Debug, PartialEq, Eq)]
@@ -134,8 +134,8 @@ impl Dest {
     }
 
     /// The name, without extension, of the database for this download: the
-    /// same link and destination get the same one every time.
-    pub(crate) fn key(&self, url: &str) -> String {
+    /// same link, items and destination get the same one every time.
+    pub(crate) fn key(&self, url: &str, items: Option<&Items>) -> String {
         let (kind, path) = match self {
             Self::Folder(dir) => ("folder", identity(dir)),
             Self::File { path, .. } => {
@@ -143,7 +143,9 @@ impl Dest {
                 ("file", folder.join(path.file_name().unwrap_or_default()))
             }
         };
-        hash([url, kind, &path.to_string_lossy()])
+        let path = path.to_string_lossy();
+        let items = items.map(|items| format!("items {items}"));
+        hash([url, kind, &path].into_iter().chain(items.as_deref()))
     }
 }
 
@@ -387,7 +389,7 @@ mod tests {
     fn the_key_names_one_command() {
         with_dir("key", |dir| {
             let dest = |args: &GetArgs| Dest::new(args, dir).unwrap();
-            let key = |args: &GetArgs| dest(args).key("https://x.test/a");
+            let key = |args: &GetArgs| dest(args).key("https://x.test/a", None);
             let here = key(&folder(dir));
             assert_eq!(here.len(), 16);
             assert_eq!(here, key(&GetArgs::default()), "the same folder");
@@ -406,7 +408,15 @@ mod tests {
             std::fs::create_dir(dir.join("new")).unwrap();
             assert_eq!(before, key(&folder(dir.join("new"))));
 
-            assert_ne!(here, dest(&folder(dir)).key("https://x.test/b"));
+            assert_ne!(here, dest(&folder(dir)).key("https://x.test/b", None));
+
+            let items = |text| {
+                let items = Items::parse(text).unwrap();
+                dest(&folder(dir)).key("https://x.test/a", Some(&items))
+            };
+            assert_ne!(here, items("all"));
+            assert_ne!(items("1-3"), items("1-4"));
+            assert_eq!(items("3,1-2"), items("1-3"), "the same items");
         });
     }
 

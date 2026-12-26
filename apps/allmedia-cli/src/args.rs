@@ -9,6 +9,8 @@ use std::{ffi::OsString, path::PathBuf};
 
 use allmedia_extract::Selector;
 
+use crate::items::Items;
+
 pub(crate) const USAGE: &str = "\
 amd: All Media Downloader
 
@@ -25,6 +27,9 @@ GET OPTIONS:
     -f, --format <SELECTOR>     Which format of a page's media to download
                                 (default bv*+ba/b/ba: the best video and the best
                                 sound in one file, else the best audio)
+        --items <ITEMS>         Of a link to a list: which items to download, by
+                                their numbers in `amd info`: 1,3-5 for example,
+                                or all
     -c, --connections <N>       Connections per file, 1 to 32 (default 8). Many
                                 servers allow fewer; then fewer are used
     -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second)
@@ -85,6 +90,8 @@ pub(crate) struct GetArgs {
     pub(crate) dir: Option<PathBuf>,
     /// A format selector that can be read, as typed.
     pub(crate) format: Option<String>,
+    /// Which items of a list.
+    pub(crate) items: Option<Items>,
     pub(crate) connections: Option<usize>,
     pub(crate) limit: Option<u64>,
     pub(crate) headers: Vec<(String, String)>,
@@ -168,6 +175,7 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
                 v if v.is_empty() => return Err("--dir needs the name of a folder".into()),
                 v => out.dir = Some(v.into()),
             },
+            "--items" => out.items = Some(Items::parse(&value(&arg)?)?),
             "-c" | "--connections" => {
                 let v = value(&arg)?;
                 let n: usize = v
@@ -196,6 +204,11 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
     }
     if out.output.is_some() && out.dir.is_some() {
         return Err("use either --output or --dir, not both".into());
+    }
+    if out.output.is_some() && out.items.as_ref().is_some_and(|items| !items.is_single()) {
+        return Err(
+            "--output names one file, and these --items can be several; use --dir instead".into(),
+        );
     }
     if out.force && out.output.is_none() {
         return Err("--force only goes with --output".into());
@@ -298,6 +311,28 @@ mod tests {
         assert_eq!(g.dir, Some("/tmp".into()));
         assert_eq!(g.format, Some("ba".into()));
         assert!(!g.force);
+    }
+
+    #[test]
+    fn several_items_go_into_a_folder() {
+        let items = |args: &[&str]| match p(&[&["get", "u"], args].concat()) {
+            Ok(Command::Get(g)) => Ok(g.items.map(|items| items.to_string())),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(items(&[]), Ok(None));
+        assert_eq!(items(&["--items", "4,1-2"]), Ok(Some("1-2,4".into())));
+        assert_eq!(
+            items(&["--items", "all", "-d", "x"]),
+            Ok(Some("all".into()))
+        );
+        assert_eq!(items(&["--items", "4", "-o", "x"]), Ok(Some("4".into())));
+        assert!(items(&["--items"]).is_err());
+        assert!(items(&["--items", "4-"]).is_err());
+        for several in ["1,3", "1-2", "all"] {
+            let e = items(&["-o", "x", "--items", several]).unwrap_err();
+            assert!(e.contains("--output") && e.contains("--dir"), "{e}");
+        }
     }
 
     #[test]

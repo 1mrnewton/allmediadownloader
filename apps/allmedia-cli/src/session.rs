@@ -11,7 +11,8 @@ use tokio::sync::{
 
 use crate::{failure, record::CLOSE_WAIT, ui::Screen, wait::Look};
 
-type Answer<T> = std::result::Result<T, CoreError>;
+/// What the core answers. Its errors are not in the user's words yet.
+pub(crate) type Answer<T> = std::result::Result<T, CoreError>;
 
 /// The two ends of the user: what is on the screen, and Ctrl-C.
 #[derive(Debug)]
