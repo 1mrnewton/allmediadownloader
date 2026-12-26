@@ -20,6 +20,7 @@ use crate::{
     meta::JobMeta,
     naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
+    saved::Saved,
 };
 
 /// The answer to a question about the choice of a job that has none open.
@@ -397,6 +398,57 @@ impl Actor {
             self.save(id, Part::Progress).await;
             self.save_meta(id).await;
             self.set_state(id, JobState::Completed).await;
+        }
+    }
+
+    /// Brings what is saved about unfinished downloads of parts up to what
+    /// their work folders hold. An app that is killed has saved nothing for a
+    /// moment, or nothing at all yet, and everything that is said about the
+    /// job goes by what is saved.
+    pub(super) async fn recover_parts(&mut self) {
+        let mut looks = JoinSet::new();
+        for (id, entry) in &self.jobs {
+            let stored = match entry.rec.resume.as_deref().map(Saved::read) {
+                None => None,
+                Some(Ok(Saved::Parts(record))) => Some(record),
+                // One file, or nothing this version can read.
+                Some(_) => continue,
+            };
+            if entry.rec.state != JobState::Completed
+                && let Some(dest) = &entry.rec.dest
+            {
+                let (id, work) = (*id, work_path(dest, *id));
+                looks.spawn_blocking(move || {
+                    let there = work.is_dir();
+                    let found = there.then(|| allmedia_assemble::recover(&work, stored));
+                    Some((id, found.flatten()?))
+                });
+            }
+        }
+        // As in `complete_placed`.
+        let give_up = Instant::now() + LOOKS;
+        while let Ok(Some(look)) = tokio::time::timeout_at(give_up, looks.join_next()).await {
+            let Ok(Some((id, record))) = look else {
+                continue;
+            };
+            let Some(entry) = self.jobs.get_mut(&id) else {
+                continue;
+            };
+            let total = record.total().map(|(total, _)| total);
+            let saved = Saved::Parts(record);
+            let has_none = entry.rec.resume.is_none() && saved.downloaded() == 0;
+            let json = saved.to_json().filter(|_| !has_none);
+            if json.is_none()
+                || (json == entry.rec.resume && saved.downloaded() == entry.rec.downloaded)
+            {
+                continue;
+            }
+            info!(%id, bytes = saved.downloaded(), "found what the last run left");
+            entry.rec.total = entry.rec.total.or(total);
+            entry.rec.downloaded = saved.downloaded();
+            entry.rec.resume = json;
+            entry.read_ranges();
+            self.save(id, Part::Progress).await;
         }
     }
 

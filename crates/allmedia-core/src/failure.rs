@@ -600,6 +600,11 @@ impl From<StreamError> for Failure {
             // In the words the other ways to find these out have.
             StreamError::Drm { .. } => return ExtractError::Drm.into(),
             StreamError::Expired { .. } => return EngineError::LinkExpired.into(),
+            // The words and the numbers a single file has for it.
+            StreamError::NoRoom { needed, free } => {
+                let (needed, free) = (*needed, *free);
+                return EngineError::DiskFull { needed, free }.into();
+            }
             StreamError::Live => {
                 return Self::new(
                     FailureKind::Unsupported,

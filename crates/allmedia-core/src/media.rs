@@ -166,6 +166,8 @@ pub(crate) struct Part {
     /// Where its file or its playlist is.
     pub(crate) request: SourceRequest,
     pub(crate) shape: PartShape,
+    /// What the site states, in bits per second.
+    pub(crate) bandwidth: Option<u64>,
     /// Set for a format that is a track of the DASH manifest at the request.
     pub(crate) track: Option<Track>,
 }
@@ -811,6 +813,7 @@ fn download(
         format: format.id.clone(),
         request: format_request(info, format, link),
         shape: playlists.shape(format),
+        bandwidth: format.tbr_kbps.map(|kbps| u64::from(kbps) * 1000),
         track: (format.track.clone())
             .filter(|_| format.protocol == Protocol::Dash)
             .map(|id| Track {

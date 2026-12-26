@@ -587,7 +587,7 @@ impl JobTask {
         }
         let work = work_path(&dest, self.id);
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
-        assembly.options.files.connections = self.connections;
+        assembly.options.connections = Some(self.connections);
         assembly.options.guessed = guessed;
         assembly.options.other_containers = containers_instead(&shapes);
         assembly.options.overwrite = replace;
@@ -717,6 +717,7 @@ impl JobTask {
         let aes = Aes128::new(kit.net.clone(), &request)?;
         let stream = HlsStream::new(kit.net.clone(), request)
             .refresh_with(refresh)
+            .with_bandwidth(part.bandwidth)
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
