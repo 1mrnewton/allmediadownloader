@@ -1277,20 +1277,6 @@ mod midway {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn another_terminal_has_the_download() {
-        let server = serve(ServerConfig::new(3 * MIB)).await;
-        let sandbox = Sandbox::new("twice");
-        let ran = get(&sandbox, &server, || {
-            sandbox
-                .run(&["get", server.url().as_str()])
-                .fails_with("error: this download is already running in another terminal\n");
-        })
-        .await;
-        ran.ok();
-        assert_eq!(sandbox.files(""), ["out/file.bin"]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn the_file_changes_on_the_server() {
         let server = serve(ServerConfig::new(3 * MIB)).await;
         let sandbox = Sandbox::new("changed");
@@ -1528,8 +1514,9 @@ mod interrupted {
             server.state.bytes_served.load(Ordering::SeqCst) > MIB as u64
         })
         .await;
-        let ran = sandbox.run(&args);
-        assert_eq!(ran.code, Some(1), "{}", ran.err);
+        sandbox
+            .run(&args)
+            .fails_with("error: this download is already running in another terminal\n");
         finish(first).ok();
         assert_eq!(sandbox.files(""), ["out/file.bin"]);
         assert_eq!(
