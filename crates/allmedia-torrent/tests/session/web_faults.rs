@@ -102,7 +102,7 @@ async fn one_without_ranges_is_dropped_if_a_part_is_wanted() {
 }
 
 #[tokio::test]
-async fn one_without_ranges_is_good_for_whole_files() {
+async fn one_without_ranges_is_good_for_a_torrent_that_is_one_request() {
     let torrent = Torrent::new("t", 64 * KIB, &[("a", 200 * KIB), ("b", 90 * KIB)]);
     let server = WebServer::of(&torrent, |_, _| Does::Whole).await;
     let folder = Folder::new();
@@ -130,6 +130,31 @@ async fn is_left_alone(does: fn() -> Does, mut config: SessionConfig, reason: Fa
     assert_eq!((why, web.downloaded), (reason, came as u64));
     assert_eq!(server.asks().len(), 1);
     finish(&torrent, server, started).await;
+}
+
+#[tokio::test]
+async fn one_without_ranges_is_dropped_however_small_the_files_are() {
+    // The first request is for 1 MiB, wherever it begins. That is never a
+    // number of whole files.
+    let names: Vec<String> = (10..30).map(|at| at.to_string()).collect();
+    let files: Vec<(&str, usize)> = names.iter().map(|name| (&**name, 100 * KIB)).collect();
+    let torrent = Torrent::new("t", 64 * KIB, &files);
+    let server = WebServer::of(&torrent, |_, _| Does::Whole).await;
+    let folder = Folder::new();
+    let session = Session::start(web_config()).await.unwrap();
+    let request = web_request(&torrent, &folder, &[server.link("/")]);
+    let handle = session.add(request).unwrap();
+    let web = until_web(&handle, 0, "dropped", is_dropped).await;
+    let reason = Fault::NoRanges;
+    assert_eq!(web.state, WebSeedState::Dropped { reason });
+    // It has given the files that were asked for as a whole, until one was
+    // not.
+    let asks = server.asks();
+    let (last, whole) = asks.split_last().unwrap();
+    assert!(last.range.len() < 100 * KIB, "{asks:?}");
+    assert!(whole.iter().all(|ask| ask.range == (0..100 * KIB)));
+    assert_eq!(web.downloaded, (whole.len() * 100 * KIB) as u64);
+    finish(&torrent, server, (session, handle, folder)).await;
 }
 
 #[tokio::test]

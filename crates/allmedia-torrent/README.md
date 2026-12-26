@@ -202,7 +202,7 @@ both cases others get what it was asked for.
 | It sends a bad piece | It rests, then gets one piece at a time until one is good. After the third bad piece it is dropped |
 | 404, or any other refusal | Dropped |
 | Its file has another size | Dropped |
-| It ignores ranges and sends the whole file | Good if the whole file was asked for with one request, which is so for files that fit into one. Otherwise dropped, and the file is not read |
+| It ignores ranges and sends the whole file | Taken where the request happened to be for the whole file. The first time it was for a part, dropped, and the file is not read. So it is good for a torrent that fits into one request, and hardly for any other: a run of pieces begins and ends within files, small ones too |
 | It sends the file compressed | Dropped, since nobody could say which bytes have come |
 | It leads elsewhere more than five times, or to something that is not HTTP | Dropped |
 | It is at a private address | Dropped without a request. If only its name leads there, it rests |

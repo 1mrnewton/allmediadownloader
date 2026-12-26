@@ -50,9 +50,14 @@
 //! # Servers without ranges
 //!
 //! Some servers send the whole file whatever part one asks for. Such an
-//! answer is taken when the whole file was asked for, which is so for every
-//! file that fits into one request. Otherwise the server is not used: to skip
-//! what is not needed, one would have to load it.
+//! answer is taken if the request happened to be for the whole file.
+//! Otherwise the server has [no ranges](Fault::NoRanges), and that is final.
+//!
+//! Nothing is done to ask such a server for whole files only. A piece can be
+//! checked only as a whole, and files seldom begin and end where pieces do, so
+//! one would have to load bytes to throw them away. In a session such a server
+//! can give a torrent that fits into one request. Of a larger one, however
+//! small its files are, it is sooner or later asked for a part.
 
 mod address;
 mod reply;
