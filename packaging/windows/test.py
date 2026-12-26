@@ -31,6 +31,19 @@ SPACE = "{http://wixtoolset.org/schemas/v4/wxs}"
 # installed beside the old one. It must never change.
 UPGRADE_CODE = "50D7EFD5-4CA7-451B-B363-763BCB5D7BE3"
 
+# And it knows each component by one of these. A new component gets a new one
+# (uuid.uuid4()) and a line in here. From the first release on none of them
+# changes, and none is used again for something else.
+GUIDS = {
+    "App": "9BC81260-F20B-4BFD-A78F-A2CC0BB7664A",
+    "Capabilities": "A3BD910A-9D38-492D-B9D7-F6699853D695",
+    "Licences": "AFA0DB3A-52AD-4CBA-8772-AA157310B1E7",
+    "NativeHost": "D81CAA13-F69D-44B1-B79D-2D4A7B556ABD",
+    "OpensAmd": "62C3977D-E5CA-46B1-90A2-980502DF9978",
+    "OpensMagnet": "4811AA91-502C-49D3-BE8C-42584208320D",
+    "OpensTorrent": "791BDFB6-1D61-4EB9-8655-9FBEE13A9C30",
+}
+
 # The elements and attributes in use, as the pages of WiX's schema have them:
 # https://docs.firegiant.com/wix/schema/wxs/ (read on 2026-12-26). First those
 # that have to be there, then the others.
@@ -210,6 +223,10 @@ def check_guids(packages, components):
         need(uuid.UUID(guid).version == 4, "%s was not made as a random GUID", guid)
         need(guids.count(guid) == 1, "the GUID %s is there twice", guid)
     need(guids[0] == UPGRADE_CODE, "the UpgradeCode has changed")
+    for component in components:
+        name = component.get("Id")
+        need(name in GUIDS, "the GUID of %s is not written down in test.py", name)
+        need(component.get("Guid") == GUIDS[name], "the GUID of %s has changed", name)
 
 
 def check_files(tree, names):
@@ -617,13 +634,17 @@ class Broken(unittest.TestCase):
             check_sources(files, installed())
 
     def test_guids(self):
-        app = "9BC81260-F20B-4BFD-A78F-A2CC0BB7664A"
+        app = GUIDS["App"]
         self.refused("is no GUID", app, app[:-1])
         self.refused("is no GUID", app, "*")
         self.refused("is no GUID", app, app.replace("F20B", "G20B"))
         self.refused("is no GUID", UPGRADE_CODE, "{%s" % UPGRADE_CODE)
         self.refused("there twice", app, UPGRADE_CODE)
         self.refused("UpgradeCode has changed", UPGRADE_CODE, str(uuid.uuid4()).upper())
+        for name, guid in GUIDS.items():
+            other = str(uuid.uuid4()).upper()
+            self.refused("the GUID of %s has changed" % name, guid, other)
+        self.refused("not written down", 'Component Id="OpensAmd"', 'Component Id="Amd"')
 
     def test_names_of_files(self):
         source = 'Source="%s"'
