@@ -169,16 +169,16 @@ impl<'a> Fields<'a> {
     }
 
     /// A list, each entry read by `read` with its place.
-    pub(crate) fn list<T, E: From<Fault>>(
+    pub(crate) fn list<T>(
         &mut self,
         name: &str,
-        read: impl Fn(Fields<'a>) -> Result<T, E>,
-    ) -> Result<Vec<T>, E> {
+        read: impl Fn(Fields<'a>) -> Result<T, Fault>,
+    ) -> Result<Vec<T>, Fault> {
         let Some(value) = self.take(name) else {
             return Ok(Vec::new());
         };
         let Some(items) = value.as_array() else {
-            return Err(self.wrong(name, "a list").into());
+            return Err(self.wrong(name, "a list"));
         };
         let place = self.place_of(name);
         let entries = items.iter().enumerate();

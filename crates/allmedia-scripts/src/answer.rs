@@ -78,10 +78,14 @@ impl Answer {
                 }
                 Self::Ask(request(fields.inner(kind)?, limits)?, state)
             }
-            "media" => Self::Done(Extraction::Media(Box::new(media(
-                asked,
-                fields.inner(kind)?,
-            )?))),
+            "media" => {
+                let mut item = fields.inner(kind)?;
+                // Reported, whatever else the script says about it.
+                if item.flag("drm")? {
+                    return Err(Failure::Site(ExtractError::Drm));
+                }
+                Self::Done(Extraction::Media(Box::new(media(asked, item)?)))
+            }
             "playlist" => Self::Done(Extraction::Playlist(playlist(asked, fields.inner(kind)?)?)),
             "file" => Self::Done(Extraction::File(Box::new(file(
                 asked,
@@ -189,21 +193,19 @@ fn failure(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<Failure, Fault> {
     Ok(Failure::Site(error))
 }
 
-fn media(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<MediaInfo, Failure> {
-    // Reported, whatever else the script says about it.
-    if fields.flag("drm")? {
-        return Err(Failure::Site(ExtractError::Drm));
-    }
+fn media(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<MediaInfo, Fault> {
+    let drm = fields.flag("drm")?;
     let id = fields.name("id", ID)?;
     let id = fields.need("id", id)?;
     let formats = fields.list("formats", format)?;
-    if formats.is_empty() {
-        return Err(fields.wrong("formats", "a list with a format").into());
+    // Of protected media nothing is fetched, so there may be none to name.
+    if formats.is_empty() && !drm {
+        return Err(fields.wrong("formats", "a list with a format"));
     }
     let mut ids = HashSet::new();
     if let Some(twice) = formats.iter().find(|format| !ids.insert(&format.id)) {
         let what = format!("a list without `{}` twice", twice.id);
-        return Err(fields.wrong("formats", &what).into());
+        return Err(fields.wrong("formats", &what));
     }
     let info = MediaInfo {
         extractor: asked.extractor.into(),
@@ -218,7 +220,7 @@ fn media(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<MediaInfo, Failure>
         formats,
         subtitles: fields.list("subtitles", subtitle)?,
         http_headers: fields.headers("http_headers")?,
-        drm: false,
+        drm,
         is_live: fields.flag("is_live")?,
     };
     fields.finish()?;
@@ -316,12 +318,12 @@ fn format(mut fields: Fields<'_>) -> Result<Format, Fault> {
 
 fn playlist(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<Playlist, Failure> {
     let id = fields.name("id", ID)?;
-    let entry = |mut entry: Fields<'_>| -> Result<PlaylistEntry, Failure> {
+    let entry = |mut entry: Fields<'_>| {
         let link = entry.link("url")?;
         let read = match (link, entry.object("media")?) {
             (Some(url), None) => PlaylistEntry::Url { url },
             (None, Some(item)) => PlaylistEntry::Media(Box::new(media(asked, item)?)),
-            _ => return Err(entry.wrong("url", "there alone, nor is `media`").into()),
+            _ => return Err(entry.wrong("url", "there alone, nor is `media`")),
         };
         entry.finish()?;
         Ok(read)
@@ -338,7 +340,13 @@ fn playlist(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<Playlist, Failur
         entries,
     };
     fields.finish()?;
-    Ok(playlist)
+    // One protected item is marked in the list and leaves the others to the
+    // user. Only when there are no others is it the answer for the link.
+    let protected = |entry: &PlaylistEntry| matches!(entry, PlaylistEntry::Media(item) if item.drm);
+    match playlist.entries.iter().all(protected) {
+        true => Err(Failure::Site(ExtractError::Drm)),
+        false => Ok(playlist),
+    }
 }
 
 fn file(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<FileInfo, Fault> {

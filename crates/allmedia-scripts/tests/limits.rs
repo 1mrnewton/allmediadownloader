@@ -6,7 +6,7 @@ mod support;
 
 use std::time::Duration;
 
-use allmedia_extract::{ExtractError, Extraction, Extractor};
+use allmedia_extract::{ExtractError, Extraction, Extractor, types::PlaylistEntry};
 use allmedia_js::JsError;
 use allmedia_scripts::{Failure, Fault, Limits, ScriptedExtractor};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
@@ -423,14 +423,47 @@ async fn an_error_of_the_script_is_an_error_of_ours() {
         Failure::Script(fault) => assert_eq!(fault, Fault::Changed("why".into())),
         other => panic!("{other:?}"),
     }
-    // Said in passing, and reported like the error, also within a list.
-    let protected = media("media", "drm", "true");
-    let list = format!("{{ playlist: {{ id: 'p', entries: [{protected}] }} }}");
-    for answer in [&protected, &list] {
+}
+
+#[tokio::test]
+async fn protected_media_is_reported_and_leaves_the_rest_of_a_list() {
+    let run = |answer: String| async move {
         let source = format!("function step(input) {{ return {answer}; }}");
-        let result = run(&source, limits()).await;
-        assert!(matches!(result, Err(Site(E::Drm))), "{result:?}");
+        run(&source, limits()).await
+    };
+    let list = |entries: &[&str]| {
+        let entries = entries.join(", ");
+        format!("{{ playlist: {{ id: 'p', entries: [{entries}] }} }}")
+    };
+    let free = media("media", "title", "'free'");
+    let protected = media("media", "drm", "true");
+    // Nothing of it is fetched, so a script need not name what there is.
+    let bare = "{ media: { id: '2', drm: true } }";
+
+    // Alone, or with others like it, it is the answer for the link.
+    for answer in [&protected, bare, &list(&[&protected, bare])] {
+        let result = run(answer.to_owned()).await;
+        let is_drm = matches!(result, Err(Failure::Site(ExtractError::Drm)));
+        assert!(is_drm, "{answer}: {result:?}");
     }
+    let link = "{ url: 'https://a.example/2' }";
+    let Ok(Extraction::Playlist(mixed)) = run(list(&[&free, &protected, bare, link])).await else {
+        panic!("no list");
+    };
+    let marks: Vec<_> = mixed
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            PlaylistEntry::Media(item) => Some(item.drm),
+            PlaylistEntry::Url { .. } => None,
+        })
+        .collect();
+    assert_eq!(marks, [Some(false), Some(true), Some(true), None]);
+
+    // A mark is no way around the checks.
+    let wrong = "{ media: { id: '2', drm: true, title: 7 } }";
+    let result = run(list(&[&free, wrong])).await;
+    assert!(matches!(result, Err(Failure::Script(_))), "{result:?}");
 }
 
 /// Through the registry, as an app does it.

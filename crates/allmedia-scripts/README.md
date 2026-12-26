@@ -207,8 +207,10 @@ six links at most, with an error and without the built-in extractor.
 | `changed` | Nothing yet: the built-in extractor is tried |
 
 The `message`, cut to 200 characters, is for the log. Protected media is
-reported and never worked around: use `drm`. A result with `drm: true` is
-reported in the same way.
+reported and never worked around: use `drm`. A `media` with `drm: true` is
+reported in the same way. In a playlist it stays in its place with that mark,
+needs no `formats`, and is never downloaded, while the other items can be. Only
+if all items have the mark is the whole list reported as protected.
 
 ## What a script can reach
 
