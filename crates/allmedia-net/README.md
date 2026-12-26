@@ -82,6 +82,9 @@ if let Some(to) = reply.redirect() {
   `NetError::AddressNotAllowed`.
 - Through a proxy only an address in the link itself is asked about: the proxy
   looks names up, in its own network.
+- Every request opens a connection of its own. One that another request left open
+  could lead to an address that the rule refuses. So this is for a few small
+  files, not for a download in parts.
 - It takes a host slot like the others, and is never retried.
 
 ## Text

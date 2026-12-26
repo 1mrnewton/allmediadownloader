@@ -5,10 +5,7 @@
 
 use std::{
     net::IpAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use allmedia_net::{Net, NetConfig, NetError, StatusCode, Url, header};
@@ -83,32 +80,26 @@ async fn nothing_is_sent_to_an_address_that_is_not_allowed() {
 }
 
 #[tokio::test]
-async fn a_name_that_changes_its_address_after_the_check_is_refused() {
-    static ASKED: AtomicUsize = AtomicUsize::new(0);
-    // As if the first look-up had given another address than the second.
-    fn once_only(_: IpAddr) -> bool {
-        ASKED.fetch_add(1, Ordering::SeqCst) == 0
-    }
-    let (port, asked) = server(OK).await;
-    let link = format!("http://localhost:{port}/a");
-    let refused = once(&net(), &link, once_only).await.unwrap_err();
-    assert!(
-        matches!(refused, NetError::AddressNotAllowed { .. }),
-        "{refused:?}"
-    );
-    assert!(ASKED.load(Ordering::SeqCst) > 1);
-    assert_eq!(asked.lock().unwrap().len(), 0);
-}
-
-#[tokio::test]
 async fn an_open_connection_is_no_way_around_the_rule() {
+    // The server is on 127.0.0.1 only. `localhost` is ::1 as well, as if a name
+    // had a public and a private address, or had changed from one to the other.
     let (port, asked) = server(OK).await;
     let net = net();
-    let link = format!("http://localhost:{port}/a");
-    let reply = net.send_builder(net.get(Url::parse(&link).unwrap())).await;
-    reply.unwrap().bytes().await.unwrap();
-    assert!(once(&net, &link, not_this_machine).await.is_err());
-    assert_eq!(asked.lock().unwrap().len(), 1);
+    let link = |path: &str| format!("http://localhost:{port}/{path}");
+    let page = net.get(Url::parse(&link("page")).unwrap());
+    let reply = net.send_builder(page).await.unwrap();
+    reply.bytes().await.unwrap();
+    once(&net, &link("allowed"), any).await.unwrap();
+
+    let refused = once(&net, &link("reboot"), not_this_machine).await;
+    assert!(
+        matches!(refused, Err(NetError::AddressNotAllowed { .. })),
+        "{refused:?}"
+    );
+    // Whether there is an answer from ::1 does not matter here.
+    let _ = once(&net, &link("reboot"), |address| address.is_ipv6()).await;
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
 }
 
 #[tokio::test]

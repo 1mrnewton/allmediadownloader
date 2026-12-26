@@ -17,7 +17,7 @@ use url::{Host, Url};
 pub(crate) type Allowed = fn(IpAddr) -> bool;
 
 tokio::task_local! {
-    /// The rule for the request being sent in this task, if it has one.
+    /// The rule for the request being sent in this task.
     static ALLOWED: Allowed;
 }
 
@@ -27,48 +27,37 @@ pub(crate) async fn guarded<F: Future>(allowed: Allowed, request: F) -> F::Outpu
     ALLOWED.scope(allowed, request).await
 }
 
-/// Whether `allowed` accepts an address of `url`'s host. `look_up` is off for
-/// a link that goes through a proxy, which looks the name up itself.
-///
-/// [`Resolver`] is asked only when a new connection is opened. This also
-/// covers a request that would go over one that is open already.
-pub(crate) async fn is_allowed(url: &Url, look_up: bool, allowed: Allowed) -> bool {
+/// Whether `allowed` accepts the address in `url`. `reqwest` connects to that
+/// without asking [`Resolver`]. A name is left to it.
+pub(crate) fn is_allowed(url: &Url, allowed: Allowed) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => allowed(ip.into()),
         Some(Host::Ipv6(ip)) => allowed(ip.into()),
-        // A name that can't be looked up is an error of its own when the
-        // request is sent.
-        Some(Host::Domain(name)) if look_up => match addresses(name).await {
-            Ok(all) => all.iter().any(|address| allowed(address.ip())),
-            Err(_) => true,
-        },
         _ => true,
     }
 }
 
 /// Asks the system for the addresses of a name, as `reqwest` does by default,
 /// and keeps those that the rule of the request accepts.
+///
+/// It is asked only when a connection is opened. So it belongs to a client
+/// that opens one for every request.
 pub(crate) struct Resolver;
 
 impl Resolve for Resolver {
     fn resolve(&self, name: Name) -> Resolving {
         // Read here and not in the future, which may move to another task.
-        let allowed = ALLOWED.try_get().ok();
+        // Should the rule ever get lost on the way, nothing is allowed.
+        let allowed = ALLOWED.try_get().unwrap_or(|_| false);
         Box::pin(async move {
-            let mut all = addresses(name.as_str()).await?;
-            if let Some(allowed) = allowed {
-                all.retain(|address| allowed(address.ip()));
-                if all.is_empty() {
-                    return Err(NotAllowed.into());
-                }
+            let all = GaiResolver::new().call(name.as_str().parse()?).await?;
+            let all: Vec<SocketAddr> = all.filter(|address| allowed(address.ip())).collect();
+            if all.is_empty() {
+                return Err(NotAllowed.into());
             }
             Ok(Box::new(all.into_iter()) as Addrs)
         })
     }
-}
-
-async fn addresses(name: &str) -> Result<Vec<SocketAddr>, Box<dyn Error + Send + Sync>> {
-    Ok(GaiResolver::new().call(name.parse()?).await?.collect())
 }
 
 /// Whether `e` is the refusal of [`Resolver`].
