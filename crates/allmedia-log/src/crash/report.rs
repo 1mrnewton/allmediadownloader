@@ -192,7 +192,11 @@ impl Report {
         let file = File::open(&path).ok()?;
         file.take(MAX_SIZE).read_to_end(&mut text).ok()?;
         // A full disk may have cut its end, in the middle of a character.
-        let text = String::from_utf8_lossy(&text).into_owned();
+        Self::parse(path, String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// `None` if the text is no report of ours.
+    pub(super) fn parse(path: PathBuf, text: String) -> Option<Self> {
         let after = |mark: &str| text.split_once(mark).map(|(_, after)| after);
         let is_ours = text.lines().next()?.ends_with(FIRST_LINE);
         let ended_the_app = match after(ENDED)?.lines().next()?.trim_end() {

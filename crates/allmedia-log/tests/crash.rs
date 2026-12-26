@@ -291,6 +291,13 @@ fn role(name: &str, folder: &Path) {
                 file.display()
             );
             let _ = thread.spawn(move || panic!("{text}")).unwrap().join();
+            // Over many lines, with the value below the name.
+            let sent = Sent {
+                url: LINK,
+                cookie: Some("sid=COOKIE"),
+            };
+            let run = move || panic!("unexpected answer to {sent:#?}");
+            assert!(thread::spawn(run).join().is_err());
             // As most of them are: a value in its debug form.
             let download = || Err::<(), _>(Box::new((link, PRIVATE, file)));
             download().unwrap();
@@ -386,6 +393,13 @@ fn exit_before_abort() {
             process::exit(NO_ABORT);
         }
     }));
+}
+
+#[derive(Debug)]
+#[expect(dead_code, reason = "only printed")]
+struct Sent {
+    url: &'static str,
+    cookie: Option<&'static str>,
 }
 
 struct Broken;
@@ -735,7 +749,7 @@ fn nothing_private_is_left() {
     let run = app.run("private");
     assert_eq!(run.0.status.code(), Some(101), "{run}");
     let reports = app.reports();
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 3);
     for report in &reports {
         let body = issue(report);
         for text in [report.text(), &body] {
@@ -744,12 +758,13 @@ fn nothing_private_is_left() {
             }
             // What is left says what happened all the same.
             assert!(text.contains("https://media.test"), "{text}");
-            assert!(text.contains("<link>"), "{text}");
         }
         assert!(report.text().contains("last lines of the log"));
     }
-    let [first, last] = [&reports[0], &reports[1]].map(Report::text);
+    let [first, wrapped, last] = [0, 1, 2].map(|n| reports[n].text());
+    assert!(first.contains("<link>\n<link>\n"), "{first}");
     assert!(first.contains("can't open ~"), "{first}");
+    assert!(wrapped.contains("\n    cookie: …\n"), "{wrapped}");
     assert!(last.contains("on an `Err` value: (<link>, "), "{last}");
 }
 

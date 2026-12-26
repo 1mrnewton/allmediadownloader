@@ -274,9 +274,13 @@ mod tests {
     use std::{
         collections::BTreeMap,
         fmt::{self, Debug},
+        time::SystemTime,
     };
 
-    use super::*;
+    use super::{
+        super::{About, Report, report::Facts},
+        *,
+    };
 
     fn home(path: &str) -> Home {
         Home {
@@ -499,6 +503,26 @@ mod tests {
         texts
     }
 
+    /// The text of a report with this message, and the title and body that its
+    /// link fills in.
+    fn published(message: &str) -> (String, String) {
+        let facts = Facts {
+            about: About {
+                name: "An App",
+                version: "1",
+            },
+            time: SystemTime::UNIX_EPOCH,
+            thread: "main",
+            place: "a.rs:1:2",
+            message,
+        };
+        let report = Report::parse(PathBuf::from("crash.txt"), facts.text()).unwrap();
+        let link = url::Url::parse(&report.issue_url("ama/app")).unwrap();
+        let filled: String = link.query_pairs().map(|(_, value)| value).collect();
+        assert!(filled.contains("Message: "), "{filled}");
+        (report.text().to_owned(), filled)
+    }
+
     /// A secret stays one in the forms a text takes on its way into a report:
     /// as it is, in one line of the log, and quoted once or twice.
     #[test]
@@ -565,9 +589,11 @@ mod tests {
                     let raw = format!("{before}{text}{after}");
                     let quoted = format!("{raw:?}");
                     for form in [&raw, &one_line(&raw), &quoted, &format!("{quoted:?}")] {
-                        let kept = clean(form, &ama);
-                        let private = kept.contains("SECRET") || kept.contains("kofi");
-                        assert!(!private, "{form}\n{kept}");
+                        let (report, issue) = published(&clean(form, &ama));
+                        for kept in [report, issue] {
+                            let private = kept.contains("SECRET") || kept.contains("kofi");
+                            assert!(!private, "{form}\n{kept}");
+                        }
                     }
                 }
             }
