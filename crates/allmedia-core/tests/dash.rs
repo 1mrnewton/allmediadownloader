@@ -285,7 +285,7 @@ async fn a_page_with_a_manifest_becomes_one_file_with_the_best_picture_and_the_s
     let site = serve_pages_logged(pages).await;
     let dir = temp_dir("dash-page");
     let mut cfg = config(&dir);
-    assert_eq!(cfg.format, DEFAULT_FORMAT);
+    assert_eq!(cfg.format, None, "the best there is");
     cfg.database = Some(dir.join("amd.sqlite3"));
     let core = Core::spawn(cfg).await.unwrap();
     let link = format!("{}/post/1", site.base);

@@ -739,7 +739,7 @@ fn a_video_does_not_wait_in_secret_for_a_slow_file(cx: &mut TestAppContext) {
     let ground = Ground::new("choose-stuck");
     let site = Site::new(&ground.server);
     let mut config = site.config(&ground);
-    config.max_active = 1;
+    config.max_active = Some(1);
     let mut screen = open_on(ground, config, cx);
     screen.server.add_file("/slow.bin", 200_000, "\"v1\"");
     // It never gets past its beginning.

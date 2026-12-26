@@ -92,7 +92,7 @@ async fn queued_jobs_know_their_place() {
     server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
     let dir = temp_dir("queue-position");
     let mut cfg = config(&dir);
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
 
     let mut ids = Vec::new();
@@ -207,7 +207,7 @@ async fn a_job_without_a_file_yet_has_a_readable_name() {
     let base = format!("http://{}", silent.local_addr().unwrap());
     let dir = temp_dir("readable-name");
     let mut cfg = config(&dir);
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     cfg.net.read_timeout = std::time::Duration::from_millis(300);
     let core = Core::spawn(cfg).await.unwrap();
 

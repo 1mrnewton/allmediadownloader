@@ -33,7 +33,7 @@ async fn media_comes_with_the_format_a_download_takes() {
     let mut cfg = config(&dir);
     cfg.extractors = site.registry();
     // The app's own choice, not the best: the answer must follow it.
-    cfg.format = "b[height<=360]".into();
+    cfg.format = Some("b[height<=360]".into());
     let core = Core::spawn(cfg).await.unwrap();
     let mut events = core.subscribe();
     let link = format!("{}/watch/1", server.base);

@@ -34,7 +34,7 @@ pub enum Inspection {
         info: Box<MediaInfo>,
         /// The format a download would take if nobody chose one, or the
         /// failure it would end in. [`crate::CoreHandle::inspect`] answers
-        /// for the app's default selector ([`crate::CoreConfig::format`]),
+        /// for the default quality,
         /// [`crate::CoreHandle::choices`] for the job's own if it has one.
         pick: Result<FormatPick, Failure>,
     },
@@ -185,20 +185,24 @@ impl Facts {
 }
 
 impl Media {
-    /// `format` is the selector from [`crate::CoreConfig::format`].
-    pub(crate) fn new(
-        cx: ExtractCx,
-        registry: Registry,
-        format: &str,
-        tools: Tools,
-    ) -> Result<Self, CoreError> {
-        let selector = parse_selector(format)?;
-        Ok(Self {
+    /// `selector` is for the jobs without one of their own.
+    pub(crate) fn new(cx: ExtractCx, registry: Registry, selector: Selector, tools: Tools) -> Self {
+        Self {
             cx,
             registry,
             selector: Arc::new(selector),
             tools,
-        })
+        }
+    }
+
+    /// For whoever takes a clone from now on. A job that runs keeps its own.
+    pub(crate) fn set_selector(&mut self, selector: Selector) {
+        self.selector = Arc::new(selector);
+    }
+
+    /// As for the selector.
+    pub(crate) fn set_tools(&mut self, tools: Tools) {
+        self.tools = tools;
     }
 
     /// The media backends.

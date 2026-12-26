@@ -353,6 +353,7 @@ fn error_kind(error: &CoreError) -> &'static str {
         CoreError::Store(_) => "database error",
         CoreError::Io(_) => "file error",
         CoreError::InvalidFormat(_) => "invalid format",
+        CoreError::InvalidSetting(_) => "invalid setting",
         CoreError::NoSuchJob(_) => "unknown download",
         CoreError::NotAllowed(_) => "not allowed",
         CoreError::SomeRefused { .. } => "partly refused",

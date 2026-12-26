@@ -23,7 +23,7 @@ async fn a_long_queue_that_moves_does_not_flood_the_events() {
         .store(600_000, Ordering::SeqCst);
     let dir = temp_dir("long-queue");
     let mut cfg = config(&dir);
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
 
     // What a UI knows from events alone. It reads until the last job in the

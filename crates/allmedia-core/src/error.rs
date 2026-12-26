@@ -1,5 +1,6 @@
 use std::{error::Error, fmt};
 
+use allmedia_settings::Invalid;
 use allmedia_store::{JobId, StoreError};
 
 use crate::Failure;
@@ -19,8 +20,8 @@ pub enum CoreError {
         /// added.
         scheme: &'static str,
     },
-    /// [`crate::CoreConfig::format`], [`crate::AddRequest::format`] or a
-    /// [`crate::Choice`] isn't a valid selector, or a choice names a format
+    /// [`crate::CoreConfig::format`], [`crate::AddRequest::format`], a
+    /// [`crate::Quality::Selector`] or a [`crate::Choice`] isn't a valid selector, or a choice names a format
     /// the job doesn't have.
     InvalidFormat(String),
     /// A [`crate::Choice::Items`] names no item, or one that the list
@@ -31,6 +32,8 @@ pub enum CoreError {
     TooManyItems {
         max: usize,
     },
+    /// A setting can't have this value ([`crate::CoreHandle::change_setting`]).
+    InvalidSetting(Invalid),
     NoSuchJob(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a
     /// completed download).
@@ -69,6 +72,7 @@ impl fmt::Display for CoreError {
             Self::InvalidFormat(e) => f.write_str(e),
             Self::InvalidItems(e) => f.write_str(e),
             Self::TooManyItems { max } => write!(f, "choose no more than {max} items"),
+            Self::InvalidSetting(e) => e.fmt(f),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::NotAllowed(why) => f.write_str(why),
             Self::SomeRefused {
@@ -91,6 +95,7 @@ impl Error for CoreError {
             Self::Store(e) => Some(e),
             Self::Net(e) => Some(e),
             Self::Failed(e) => Some(e),
+            Self::InvalidSetting(e) => Some(e),
             _ => None,
         }
     }
@@ -107,6 +112,12 @@ impl CoreError {
 impl From<StoreError> for CoreError {
     fn from(e: StoreError) -> Self {
         Self::Store(e)
+    }
+}
+
+impl From<Invalid> for CoreError {
+    fn from(e: Invalid) -> Self {
+        Self::InvalidSetting(e)
     }
 }
 

@@ -17,7 +17,7 @@ use allmedia_stream::{BoxFuture, FetchOptions, Fetched, StreamError};
 use tokio::sync::OnceCell;
 use tracing::{info, warn};
 
-use crate::{CoreConfig, Failure, FailureKind};
+use crate::{Failure, FailureKind};
 
 /// The media backends of one core. Cheap to clone.
 ///
@@ -31,19 +31,59 @@ struct Inner {
     engine: Engine,
     net: Net,
     given: Option<MediaRouter>,
-    ffmpeg: Option<PathBuf>,
+    /// Where ffmpeg is looked for.
+    places: Discovery,
     kit: OnceCell<Kit>,
 }
 
 impl Tools {
-    pub(crate) fn new(engine: Engine, net: Net, config: &CoreConfig) -> Self {
+    /// `given` are the backends to use instead of the app's own, and `ffmpeg`
+    /// the program to try first.
+    pub(crate) fn new(
+        engine: Engine,
+        net: Net,
+        given: Option<MediaRouter>,
+        ffmpeg: Option<PathBuf>,
+    ) -> Self {
+        Self::looking_in(engine, net, given, places(ffmpeg))
+    }
+
+    fn looking_in(engine: Engine, net: Net, given: Option<MediaRouter>, places: Discovery) -> Self {
         Self(Arc::new(Inner {
             engine,
             net,
-            given: config.media.clone(),
-            ffmpeg: config.ffmpeg.clone(),
+            given,
+            places,
             kit: OnceCell::new(),
         }))
+    }
+
+    /// The same with another `ffmpeg`, which is looked for from now on. Who
+    /// has a clone of these goes on with them.
+    pub(crate) fn with_ffmpeg(&self, ffmpeg: Option<PathBuf>) -> Self {
+        self.anew(places(ffmpeg))
+    }
+
+    fn anew(&self, places: Discovery) -> Self {
+        let Inner {
+            engine, net, given, ..
+        } = &*self.0;
+        let tools = Self::looking_in(engine.clone(), net.clone(), given.clone(), places);
+        tools.look();
+        tools
+    }
+
+    /// The same, but ffmpeg is looked for again: it can have been installed
+    /// since. `None` where that is no question.
+    pub(crate) fn again(&self) -> Option<Self> {
+        let is_missing = self.kit_now().is_some_and(|kit| kit.lacks_ffmpeg);
+        (is_missing && self.0.given.is_none()).then(|| self.anew(self.0.places.clone()))
+    }
+
+    /// Begins to look for them, in a task of its own.
+    pub(crate) fn look(&self) {
+        let tools = self.clone();
+        tokio::spawn(async move { tools.kit().await.assembler.clone() });
     }
 
     /// The backends, once they have been found.
@@ -62,7 +102,7 @@ impl Inner {
         let (router, lacks_ffmpeg) = match &self.given {
             Some(router) => (router.clone(), router.backend("ffmpeg").is_none()),
             None => {
-                let ffmpeg = find_ffmpeg(self.ffmpeg.clone()).await;
+                let ffmpeg = find_ffmpeg(self.places.clone()).await;
                 let lacks = !matches!(
                     ffmpeg.as_ref().map(FfmpegBackend::status),
                     Some(Status::Ready(_))
@@ -84,12 +124,15 @@ impl Inner {
     }
 }
 
-/// Looks for ffmpeg on this machine: `program` first, if the user named one.
-async fn find_ffmpeg(program: Option<PathBuf>) -> Option<FfmpegBackend> {
-    let mut places = Discovery::new();
-    if let Some(program) = program {
-        places = places.with_program(program);
+/// The places of this machine: `program` first, if the user named one.
+fn places(program: Option<PathBuf>) -> Discovery {
+    match program {
+        Some(program) => Discovery::new().with_program(program),
+        None => Discovery::new(),
     }
+}
+
+async fn find_ffmpeg(places: Discovery) -> Option<FfmpegBackend> {
     let found = tokio::task::spawn_blocking(move || places.run()).await;
     match found {
         Ok(backend) => {
@@ -297,6 +340,30 @@ impl Source for Nowhere {
     fn request(&self) -> BoxFuture<'_, Result<SourceRequest, EngineError>> {
         Box::pin(async { Err(EngineError::LinkExpired) })
     }
+}
+
+#[cfg(test)]
+impl Tools {
+    /// The app's own backends, with ffmpeg looked for in `folder` alone.
+    pub(crate) fn of_test(folder: &std::path::Path) -> Self {
+        let net = Net::new(&allmedia_net::NetConfig::default()).expect("a client");
+        let places = Discovery::new()
+            .with_search_path(None)
+            .with_folders(vec![folder.to_owned()]);
+        Self::looking_in(Engine::new(net.clone()), net, None, places)
+    }
+}
+
+/// Puts a program into `folder` that answers as an ffmpeg does which knows
+/// no encoder.
+#[cfg(all(test, unix))]
+pub(crate) fn install_ffmpeg(folder: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let program = folder.join("ffmpeg");
+    let says = "#!/bin/sh\necho 'ffmpeg version 7.1 Copyright (c) the FFmpeg developers'\n";
+    std::fs::write(&program, says).expect("a program");
+    let can_run = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&program, can_run).expect("its mode");
 }
 
 #[cfg(test)]

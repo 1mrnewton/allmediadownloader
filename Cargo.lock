@@ -117,6 +117,7 @@ dependencies = [
  "allmedia-media-cutlass",
  "allmedia-media-ffmpeg",
  "allmedia-net",
+ "allmedia-settings",
  "allmedia-store",
  "allmedia-stream",
  "allmedia-testkit",

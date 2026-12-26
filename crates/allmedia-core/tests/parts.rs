@@ -8,8 +8,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, DEFAULT_FORMAT, FailureKind, JobId,
-    JobState, JobView,
+    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
 use allmedia_extract::{ExtractError, types::Format};
 use allmedia_media::{AudioCodec, MediaError};
@@ -57,7 +56,7 @@ impl Setup {
         });
         let dir = temp_dir(name);
         let mut cfg = config(&dir);
-        assert_eq!(cfg.format, DEFAULT_FORMAT);
+        assert_eq!(cfg.format, None, "the best there is");
         cfg.database = Some(dir.join("amd.sqlite3"));
         cfg.extractors = site.registry();
         change(&mut cfg);
@@ -436,7 +435,7 @@ async fn a_crash_after_the_file_got_its_place_costs_nothing() {
     assert_eq!(now, bytes);
 
     // Once it is saved, the note is not needed any more.
-    s.core.set_max_active(3).await.unwrap();
+    make_room(&s.cfg);
     s.core.shutdown().await.unwrap();
     assert_eq!(s.files(), ["Sunset.mp4"]);
     s.core = Core::spawn(s.cfg.clone()).await.unwrap();

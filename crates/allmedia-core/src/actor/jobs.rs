@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use super::{Actor, Entry, Phase, save::Part};
 use crate::{
-    AddRequest, Choice, CoreError, CoreEvent, FailureFacts,
+    AddRequest, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
     choice::{Offer, Offering},
     list::checked,
     media::parse_selector,
@@ -46,7 +46,8 @@ impl Actor {
         meta.no_expand = !req.expand;
         let mut rec = JobRecord::new(
             url.as_str(),
-            req.dir.unwrap_or_else(|| self.config.download_dir.clone()),
+            req.dir
+                .unwrap_or_else(|| self.preferences.folder().to_owned()),
         );
         rec.headers = req.headers;
         rec.filename = req
@@ -55,7 +56,7 @@ impl Actor {
             .map(sanitize_filename)
             .filter(|f| !f.is_empty());
         let replace = req.replace && rec.filename.is_some() && rec.filename == req.filename;
-        rec.connections = u16::try_from(self.config.connections).unwrap_or(u16::MAX);
+        rec.connections = self.preferences.connections();
         if req.paused {
             rec.state = JobState::Paused;
         }
@@ -121,8 +122,11 @@ impl Actor {
             return Err(CoreError::NotAllowed("this download isn't paused"));
         }
         // A new try: the last failure is history.
-        entry.meta.failure = None;
+        let failure = entry.meta.failure.take();
         entry.meta.facts = FailureFacts::default();
+        if failure == Some(FailureKind::NeedsFfmpeg) {
+            self.look_for_ffmpeg();
+        }
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
         Ok(())

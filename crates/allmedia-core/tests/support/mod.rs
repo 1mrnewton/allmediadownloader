@@ -4,6 +4,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 pub(crate) mod av;
+pub(crate) mod warnings;
 
 use std::{
     path::{Path, PathBuf},
@@ -63,7 +64,7 @@ pub(crate) fn temp_dir(name: &str) -> TestDir {
 
 pub(crate) fn config(dir: &Path) -> CoreConfig {
     let mut c = CoreConfig::new(dir.join("downloads"));
-    c.connections = 4;
+    c.connections = Some(4);
     c.progress_interval = Duration::from_millis(20);
     c.save_interval = Duration::from_millis(50);
     // What a test sees must not depend on an ffmpeg that is installed.
@@ -174,6 +175,15 @@ pub(crate) fn hold_back(server: &Server) {
 /// Ends [`hold_back`]: connections run to the end again.
 pub(crate) fn let_through(server: &Server) {
     server.state.drops_left.store(0, Ordering::SeqCst);
+}
+
+/// Gives a database the setting `max_active`, which the triggers of those in
+/// `fixtures` look for: from here on it takes what they refused. The core has
+/// it open meanwhile, and is not told.
+pub(crate) fn make_room(cfg: &CoreConfig) {
+    let db = rusqlite::Connection::open(cfg.database.as_deref().unwrap()).unwrap();
+    let made = "INSERT INTO settings (key, value) VALUES ('max_active', '3')";
+    db.execute(made, []).unwrap();
 }
 
 /// The first byte of a `Range` header value such as `bytes=100-199`.

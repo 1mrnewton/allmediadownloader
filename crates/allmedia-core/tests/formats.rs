@@ -27,11 +27,7 @@ async fn a_job_downloads_the_format_its_own_selector_picks() {
     let dir = temp_dir("own-selector");
     let mut cfg = config(&dir);
     cfg.extractors = site.registry();
-    assert_eq!(
-        cfg.format,
-        allmedia_core::DEFAULT_FORMAT,
-        "the app wants the best"
-    );
+    assert_eq!(cfg.format, None, "the app wants the best");
     let core = Core::spawn(cfg).await.unwrap();
     let link = format!("{}/watch/1", server.base);
 
@@ -121,7 +117,7 @@ async fn a_resumed_job_takes_its_format_again_after_a_restart() {
     let dir = temp_dir("same-format");
     let mut cfg = config(&dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     cfg.extractors = site.registry();
     let link = format!("{}/watch/1", server.base);
 
@@ -175,7 +171,7 @@ async fn a_job_whose_format_is_gone_fails_instead_of_switching() {
     let dir = temp_dir("format-gone");
     let mut cfg = config(&dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     cfg.extractors = site.registry();
     let link = format!("{}/watch/1", server.base);
 

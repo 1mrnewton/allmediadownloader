@@ -70,6 +70,7 @@ use std::{
 use allmedia_engine::{Engine, SpeedMeter};
 use allmedia_extract::ExtractCx;
 use allmedia_net::{Net, Url};
+use allmedia_settings::{Change, Field};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -84,22 +85,20 @@ use shutdown::{Closing, SHUTDOWN_GRACE};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
-    JobDetails, JobRange, JobView, PlaylistPlace, Settings,
+    JobDetails, JobRange, JobView, PlaylistPlace,
     choice::Offer,
     failure::RunFailure,
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
     pick::Playlists,
+    preferences::Preferences,
     ranges::{held, share},
     saved::Saved,
     source::raised,
     task::{Internal, RunControl},
     tools::Tools,
 };
-
-const SETTING_SPEED_LIMIT: &str = "speed_limit";
-const SETTING_MAX_ACTIVE: &str = "max_active";
 
 /// The most jobs whose new place in the queue is told at one time, and the
 /// most that are told to have taken another's place.
@@ -245,6 +244,9 @@ pub(crate) struct Actor {
     events: broadcast::Sender<CoreEvent>,
     order: Vec<JobId>,
     jobs: HashMap<JobId, Entry>,
+    /// The settings, and what this run was given instead.
+    preferences: Preferences,
+    /// [`Preferences::max_active`], where tests can set it.
     max_active: usize,
     /// Some jobs' place in the queue may not be the one the UIs were told.
     queue_moved: bool,
@@ -275,25 +277,22 @@ impl Actor {
             Some(path) => Store::open(path)?,
             None => Store::in_memory()?,
         };
+        let preferences = Preferences::load(&store, &config).await?;
         let net = Net::new(&config.net)?;
         let engine = Engine::new(net.clone());
-        let tools = Tools::new(engine.clone(), net.clone(), &config);
+        engine.global_limit().set_rate(preferences.speed_limit());
+        let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
+        let tools = Tools::new(engine.clone(), net.clone(), config.media.clone(), ffmpeg);
+        // Nobody waits for them here: by the time a page has been read they
+        // are there, as a rule.
+        tools.look();
         let media = Media::new(
             ExtractCx::new(net),
             config.extractors.clone(),
-            &config.format,
-            tools.clone(),
-        )?;
-        // Looking for ffmpeg takes a moment, and nobody waits for it here:
-        // by the time a page has been read it is done, as a rule.
-        tokio::spawn(async move { tools.kit().await.assembler.clone() });
-
-        let speed_limit = parse_setting(store.setting(SETTING_SPEED_LIMIT).await?).unwrap_or(0);
-        engine.global_limit().set_rate(speed_limit);
-        let max_active = parse_setting(store.setting(SETTING_MAX_ACTIVE).await?)
-            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-            .unwrap_or(config.max_active)
-            .max(1);
+            preferences.selector()?,
+            tools,
+        );
+        let max_active = preferences.max_active();
 
         let mut order = Vec::new();
         let mut jobs = HashMap::new();
@@ -344,6 +343,7 @@ impl Actor {
             events,
             order,
             jobs,
+            preferences,
             max_active,
             queue_moved: false,
             news: VecDeque::new(),
@@ -467,28 +467,14 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Command::Settings(reply) => {
-                let _ = reply.send(self.settings());
+                let _ = reply.send(self.preferences.saved().clone());
             }
             Command::SetSpeedLimit(bps, reply) => {
-                self.engine.global_limit().set_rate(bps);
-                let r = self
-                    .store
-                    .set_setting(SETTING_SPEED_LIMIT, &bps.to_string())
-                    .await
-                    .map_err(CoreError::from);
-                self.emit(CoreEvent::Settings(self.settings()));
-                let _ = reply.send(r);
+                let change = self.preferences.limit_of(bps);
+                let _ = reply.send(self.change_setting(change).await);
             }
-            Command::SetMaxActive(n, reply) => {
-                self.max_active = n.max(1);
-                let r = self
-                    .store
-                    .set_setting(SETTING_MAX_ACTIVE, &self.max_active.to_string())
-                    .await
-                    .map_err(CoreError::from);
-                self.emit(CoreEvent::Settings(self.settings()));
-                self.schedule().await;
-                let _ = reply.send(r);
+            Command::ChangeSetting(change, reply) => {
+                let _ = reply.send(self.change_setting(change).await);
             }
             Command::PauseAll(reply) => {
                 // Everything that is waiting or under way, whether or not
@@ -526,6 +512,41 @@ impl Actor {
                 let _ = reply.send(all_or_some("resumed", refused, ids.len()));
             }
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
+        }
+    }
+
+    /// Saves a change of a setting, makes it count and tells everybody.
+    async fn change_setting(&mut self, change: Change) -> Result<(), CoreError> {
+        let field = change.field();
+        if !self.preferences.change(&self.store, change).await? {
+            return Ok(());
+        }
+        self.emit(CoreEvent::Settings(self.preferences.saved().clone()));
+        match field {
+            Field::LimitDownload => {
+                let limit = self.preferences.speed_limit();
+                self.engine.global_limit().set_rate(limit);
+            }
+            Field::DownloadsAtOnce => {
+                self.max_active = self.preferences.max_active();
+                self.schedule().await;
+            }
+            Field::DefaultQuality => self.media.set_selector(self.preferences.selector()?),
+            Field::Ffmpeg => {
+                let ffmpeg = self.preferences.ffmpeg().map(Path::to_owned);
+                self.media.set_tools(self.media.tools().with_ffmpeg(ffmpeg));
+            }
+            // Read where they are used, or not used here.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Looks for ffmpeg again if there was none: it can have been installed
+    /// since. For a job that is of no use without it.
+    fn look_for_ffmpeg(&mut self) {
+        if let Some(tools) = self.media.tools().again() {
+            self.media.set_tools(tools);
         }
     }
 
@@ -613,13 +634,6 @@ impl Actor {
     fn emit(&self, event: CoreEvent) {
         // No receivers is fine.
         let _ = self.events.send(event);
-    }
-
-    fn settings(&self) -> Settings {
-        Settings {
-            speed_limit: self.engine.global_limit().rate(),
-            max_active: self.max_active,
-        }
     }
 
     fn views(&self) -> Vec<JobView> {
@@ -866,10 +880,6 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-fn parse_setting(v: Option<String>) -> Option<u64> {
-    v?.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -975,6 +985,37 @@ mod tests {
         );
         assert_eq!(views[0].details.failure, Some(FailureKind::Other));
         assert_eq!(views[1].state, JobState::Probing);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_that_lacked_ffmpeg_goes_on_with_one_when_it_is_resumed() {
+        let name = format!("amd-late-ffmpeg-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut actor, ids) = actor_with_paused_jobs(3).await;
+        actor.max_active = 1;
+        actor.media.set_tools(Tools::of_test(&folder));
+        assert!(actor.media.tools().kit().await.lacks_ffmpeg);
+        for id in &ids[..2] {
+            let failure = Failure::new(FailureKind::NeedsFfmpeg, "needs ffmpeg");
+            actor.fail(*id, failure).await;
+        }
+
+        // Any other download has no reason to look for it.
+        crate::tools::install_ffmpeg(&folder);
+        actor.resume(ids[2]).await.unwrap();
+        assert!(actor.media.tools().kit().await.lacks_ffmpeg);
+        actor.resume(ids[0]).await.unwrap();
+        actor.schedule().await;
+        assert!(!actor.media.tools().kit().await.lacks_ffmpeg);
+        let states = states(&actor);
+        assert!(
+            matches!(states[1], JobState::Failed { .. }),
+            "nothing starts by itself: {states:?}"
+        );
+        assert_eq!(states[0], JobState::Probing);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[tokio::test]

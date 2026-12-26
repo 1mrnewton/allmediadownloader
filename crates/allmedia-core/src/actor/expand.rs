@@ -251,7 +251,7 @@ mod tests {
     async fn expanded(n: usize) -> (Actor, broadcast::Receiver<CoreEvent>, JobId) {
         let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
         config.extractors = Registry::new();
-        config.max_active = 1;
+        config.max_active = Some(1);
         let (events, receiver) = broadcast::channel(4096);
         let mut actor = Actor::load(config, events).await.unwrap();
         let request = AddRequest {

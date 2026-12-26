@@ -68,13 +68,17 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
 
     let mut config = CoreConfig::new(dest.folder());
     config.database = Some(database.clone());
-    config.format = format.to_owned();
-    config.max_active = 1;
-    // Saved work waits for `resume`, so the speed limit is set and the
-    // saved progress read before anything runs.
+    // Everything there is a setting for is given, so that none are looked
+    // for or kept in a database that is for one download.
+    config.format = Some(format.to_owned());
+    config.max_active = Some(1);
+    let limit = args.limit.unwrap_or(0);
+    config.speed_limit = Some(limit);
+    // Saved work waits for `resume`, so the saved progress is read before
+    // anything runs.
     config.resume_on_start = false;
     if let Some(n) = args.connections {
-        config.connections = n;
+        config.connections = Some(n);
         // The app opens no more than this to one server for all its downloads
         // together. Here there is one download, and the user said how many.
         let per_host = &mut config.net.max_connections_per_host;
@@ -86,7 +90,6 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     let look = Look::start(&mut screen);
     let core = Core::spawn(config).await?;
     let events = core.subscribe();
-    let limit = args.limit.unwrap_or(0);
     let mut run = Run {
         core,
         stopped: false,
@@ -108,7 +111,7 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     request.replace = args.force;
     // This follows one job. A list fails and says how many items it has.
     request.expand = false;
-    let end = run.drive(request, limit).await;
+    let end = run.drive(request).await;
     run.close().await;
     let (keep, result) = match end {
         Ok(End::Nothing(result)) => (false, result),
@@ -178,14 +181,7 @@ struct Run {
 }
 
 impl Run {
-    async fn drive(
-        &mut self,
-        request: AddRequest,
-        limit: u64,
-    ) -> std::result::Result<End, CoreError> {
-        // 0 is written too: the database remembers the last run's limit.
-        self.core.set_speed_limit(limit).await?;
-
+    async fn drive(&mut self, request: AddRequest) -> std::result::Result<End, CoreError> {
         let old = self.core.list().await?.into_iter().next();
         let same = self.options.same();
         let (mut job, mut saved) = match old {

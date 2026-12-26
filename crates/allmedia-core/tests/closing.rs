@@ -6,7 +6,7 @@ mod support;
 
 use std::{fmt::Debug, future::Future, pin::Pin, time::Duration};
 
-use allmedia_core::{AddRequest, Choice, Core, CoreError, CoreHandle, JobId, JobState};
+use allmedia_core::{AddRequest, Change, Choice, Core, CoreError, CoreHandle, JobId, JobState};
 use allmedia_testkit::{ServerConfig, serve};
 use rusqlite::Connection;
 use support::*;
@@ -74,6 +74,12 @@ fn every_call(core: &CoreHandle, id: JobId, link: &str) -> Vec<(&'static str, Ca
         (
             "settings",
             call(core, |core| async move { core.settings().await }),
+        ),
+        (
+            "change_setting",
+            call(core, |core| async move {
+                core.change_setting(Change::Connections(2)).await
+            }),
         ),
         (
             "set_speed_limit",

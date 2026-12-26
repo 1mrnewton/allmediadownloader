@@ -175,7 +175,7 @@ async fn items_without_links_go_on_as_themselves_after_a_restart() {
     let (one, two) = (a.clone(), b.clone());
     let site = Site::new(move |url| post(url, &one, &two, false));
     let (_dir, mut cfg, core) = start("list-carousel", &site).await;
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     core.shutdown().await.unwrap();
     drop(core);
     hold_back(&server);
@@ -222,7 +222,7 @@ async fn a_link_that_expires_is_found_again_for_the_same_item() {
     let (_dir, mut cfg, core) = start("list-refresh", &site).await;
     core.shutdown().await.unwrap();
     drop(core);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     hold_back(&server);
     let core = Core::spawn(cfg).await.unwrap();
     let page = format!("{}/watch/post", server.base);
@@ -258,7 +258,7 @@ async fn an_item_that_is_gone_is_not_replaced_by_another() {
     let (_dir, mut cfg, core) = start("list-gone", &site).await;
     core.shutdown().await.unwrap();
     drop(core);
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     // The post is read as a list once and then never answers.
     let (silent, entries) = (site.clone(), clip.clone());
@@ -353,7 +353,7 @@ async fn an_expansion_that_was_cut_off_loses_and_doubles_nothing() {
         let (server, files) = three_files().await;
         let site = site_of("List", links(&files));
         let (_dir, mut cfg, core) = start(&format!("list-cut-{written}"), &site).await;
-        cfg.max_active = 1;
+        cfg.max_active = Some(1);
         // The job is caught while it looks at its link.
         site.go_silent(true);
         let page = format!("{}/watch/list", server.base);

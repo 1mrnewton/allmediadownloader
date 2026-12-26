@@ -125,7 +125,7 @@ mod tests {
     use allmedia_net::{Net, NetConfig, Url};
 
     use super::*;
-    use crate::{CoreConfig, tools::Tools};
+    use crate::tools::Tools;
 
     /// A site whose media is titled after the number of the visit.
     #[derive(Clone, Default)]
@@ -177,8 +177,13 @@ mod tests {
         let mut registry = Registry::new();
         registry.add(site.clone());
         let engine = Engine::new(net.clone());
-        let tools = Tools::new(engine.clone(), net.clone(), &CoreConfig::new("unused"));
-        let media = Media::new(ExtractCx::new(net), registry, "b", tools).unwrap();
+        let tools = Tools::new(engine.clone(), net.clone(), None, None);
+        let media = Media::new(
+            ExtractCx::new(net),
+            registry,
+            Selector::parse("b").unwrap(),
+            tools,
+        );
         let url = Url::parse("https://site.example/watch/1").unwrap();
         let selector = Selector::parse("b").unwrap();
         let title = async |offer: &Offer| {
