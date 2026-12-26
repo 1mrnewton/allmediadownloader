@@ -6,6 +6,8 @@
 //! the best quality takes; about any other choice it speaks when it gets it.
 //! So a preset says what it gives only where that is sure, and else nothing.
 
+use std::{borrow::Cow, sync::LazyLock};
+
 use allmedia_core::{
     Choice as CoreChoice, CoreError, DEFAULT_FORMAT, Failure, FailureFacts, FailureKind, Format,
     FormatKind, FormatPick, Inspection, MediaInfo, Playlist, Preset as CorePreset, Protocol,
@@ -213,6 +215,16 @@ fn selector(preset: Preset) -> String {
     }
 }
 
+/// The same, ready to be asked.
+fn parsed(preset: Preset) -> Option<&'static Selector> {
+    static PARSED: LazyLock<Vec<Option<Selector>>> = LazyLock::new(|| {
+        let selectors = PRESETS.iter().map(|preset| selector(*preset));
+        selectors.map(|text| Selector::parse(&text).ok()).collect()
+    });
+    let at = PRESETS.iter().position(|other| *other == preset)?;
+    PARSED.get(at)?.as_ref()
+}
+
 /// What the core takes when nobody chooses: the ids of the formats, and its
 /// words for them.
 #[derive(Clone, Copy)]
@@ -275,12 +287,11 @@ impl<'a> Picked<'a> {
 /// allow. It has said so for what it picked itself, and the same goes for
 /// formats of the same kind.
 fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
-    let mut formats: Vec<Format> = info
-        .formats
-        .iter()
-        .filter(|format| !is_whole_manifest(format))
-        .cloned()
-        .collect();
+    // A list asks this of thousands of videos, and copies take their time.
+    let mut formats = Cow::Borrowed(&info.formats[..]);
+    if formats.iter().any(is_whole_manifest) {
+        formats.to_mut().retain(|format| !is_whole_manifest(format));
+    }
     // The best of what there is may be sound alone. The others are chosen for
     // the picture, or for not having one.
     let is_wanted = |kind: FormatKind| match preset {
@@ -297,11 +308,11 @@ fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
     }
     if !info.formats.iter().any(|format| format.kind.has_audio()) {
         // The whole of a video that has none.
-        for format in &mut formats {
+        for format in formats.to_mut() {
             format.kind = FormatKind::Muxed;
         }
     }
-    let Ok(selector) = Selector::parse(&selector(preset)) else {
+    let Some(selector) = parsed(preset) else {
         return Take::Untold;
     };
     let taken = match selector.select(&formats, info.duration_ms) {
