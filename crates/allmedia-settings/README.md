@@ -84,8 +84,9 @@ One object with a field for each setting. Every field may be missing.
   that from then on. The kind only picks the glyph, so this is no problem to
   report, and the rules and the folder stay as they are.
 - A field with a name that is not known is kept, byte for byte: a newer version
-  wrote it. This does not go for more facts within a category or a row of the
-  schedule. A later version puts those into a field of their own.
+  wrote it. This does not go for more facts within a category, a row of the
+  schedule or a speed limit (`limit_download`, `limit_upload`). A later version
+  puts those into a field of their own.
 - What is no JSON object, or has more than 1 MiB, gives the defaults and one
   problem. `apply` refuses what would make the settings longer than that.
 - `version` is for settings that move. A new setting needs no new version, and
