@@ -21,6 +21,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     Failure, FailureKind, JobRange,
+    actor::Tried,
     choice::Offer,
     failure::{Data, RunFailure, after_a_look},
     list::{became_list, choose_again, empty},
@@ -104,6 +105,9 @@ pub(crate) enum Internal {
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
     Crashed { id: JobId, generation: u64 },
+    /// From no run of a job: what the database lacked has been written, or
+    /// not.
+    Tried(Tried),
 }
 
 /// How a run ended that didn't fail.

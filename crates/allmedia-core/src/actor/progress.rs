@@ -113,6 +113,12 @@ impl Actor {
             return;
         }
         let ids: Vec<_> = updates.iter().map(|(id, _)| *id).collect();
+        if self.unsaved.is_to_wait() {
+            for id in ids {
+                self.unsaved.put_off(id, Part::Progress);
+            }
+            return;
+        }
         let result = self.store.save_progress(updates).await;
         if let Err(e) = &result {
             warn!("couldn't save progress: {e}");

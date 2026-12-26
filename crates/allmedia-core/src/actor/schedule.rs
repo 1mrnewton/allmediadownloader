@@ -290,6 +290,7 @@ impl Actor {
                     self.finished(id, result).await;
                 }
             }
+            Internal::Tried(tried) => self.tried(tried).await,
             Internal::Crashed { id, generation } => {
                 let Some(run) = self.run_mut(id, generation) else {
                     return;
@@ -652,6 +653,8 @@ impl Actor {
         if self.unsaved.has(id, Part::Meta) {
             if let Some(entry) = self.jobs.get_mut(&id) {
                 entry.meta.released = false;
+                // This is what is to be saved later.
+                entry.rec.meta = entry.meta.to_json();
             }
             return;
         }

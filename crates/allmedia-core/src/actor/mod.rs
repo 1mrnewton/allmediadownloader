@@ -16,10 +16,11 @@
 //! 1. Only the actor changes job state or calls the store. A job's task
 //!    sends [`Internal`] messages and never sees an [`Entry`].
 //! 2. Every `Internal` message carries the generation of its run; a message
-//!    from an earlier run is ignored.
+//!    from an earlier run is ignored. Only [`Internal::Tried`] is of no run.
 //! 3. State changes go through `set_state`, which updates memory, saves and
 //!    tells the UIs. What is written about a job after it was added goes
-//!    through `save`, which remembers what failed.
+//!    through `save`, which remembers what failed. Only `save` knows when
+//!    the database can be written to: see there.
 //! 4. A job holds a queue slot exactly while `entry.run` is set. Whatever
 //!    clears `run` is followed by `schedule()` (by the command dispatcher,
 //!    for commands) and, during shutdown, by `check_shutdown()`.
@@ -56,6 +57,8 @@ mod progress;
 mod save;
 mod schedule;
 mod shutdown;
+
+pub(crate) use save::Tried;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -372,6 +375,8 @@ impl Actor {
         self.schedule().await;
         while !self.done {
             let deadline = self.shutdown.as_ref().map(|closing| closing.deadline);
+            // A shutdown makes a last try of its own.
+            let retry = self.unsaved.due().filter(|_| deadline.is_none());
             tokio::select! {
                 cmd = commands.recv(), if commands_open => match cmd {
                     Some(cmd) => self.command(cmd).await,
@@ -384,6 +389,7 @@ impl Actor {
                 Some(msg) = self.irx.recv() => self.internal(msg).await,
                 _ = progress.tick() => self.tell().await,
                 _ = save.tick() => self.save_progress().await,
+                () = sleep_until(retry), if retry.is_some() => self.try_again(),
                 () = sleep_until(deadline), if deadline.is_some() => {
                     self.give_up_waiting().await;
                 }
@@ -757,21 +763,41 @@ impl Actor {
             return;
         }
         let completed = state == JobState::Completed;
+        if completed {
+            entry.rec.completed_at = Some(now_ms());
+        }
         entry.rec.state = state;
         self.save(id, Part::State).await;
         if completed {
             // The store stamps the time; read it back so the view shows
             // the same moment now as after a restart.
-            let saved = match self.store.get_job(id).await {
-                Ok(job) => job.and_then(|j| j.completed_at),
-                Err(_) => None,
-            };
-            if let Some(entry) = self.jobs.get_mut(&id) {
-                entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
-            }
+            self.completed_at(id).await;
             self.drop_work(id).await;
         }
         self.announce(id);
+    }
+
+    /// The database has come to know the state of a job later than the UIs.
+    async fn completion_saved(&mut self, id: JobId) {
+        let entry = self.jobs.get(&id);
+        if !entry.is_some_and(|entry| entry.rec.state == JobState::Completed) {
+            return;
+        }
+        self.completed_at(id).await;
+        self.drop_work(id).await;
+        self.announce(id);
+    }
+
+    /// Reads the time that was stored with a completion.
+    async fn completed_at(&mut self, id: JobId) {
+        if self.unsaved.has(id, Part::State) {
+            return;
+        }
+        if let Ok(Some(saved)) = self.store.get_job(id).await
+            && let Some(entry) = self.jobs.get_mut(&id)
+        {
+            entry.rec.completed_at = saved.completed_at.or(entry.rec.completed_at);
+        }
     }
 }
 
