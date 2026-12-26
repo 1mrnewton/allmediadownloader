@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{FormatKind, Url};
+use allmedia_core::{FormatKind, Playlist, PlaylistEntry, Url};
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
     Render, ScrollDelta, ScrollWheelEvent, SharedString, TestAppContext, VisualTestContext, Window,
@@ -127,6 +127,14 @@ impl Harness<'_> {
     fn click(&mut self, name: &'static str) {
         let at = self.bounds(name).center();
         self.cx.simulate_click(at, Modifiers::default());
+    }
+
+    /// The pointer stays on it until its tooltip is there.
+    fn rest_on(&mut self, name: &'static str) {
+        let at = self.bounds(name).center();
+        self.cx.simulate_mouse_move(at, None, Modifiers::default());
+        self.cx.executor().advance_clock(Duration::from_secs(1));
+        self.cx.run_until_parked();
     }
 
     fn is_in_sight(&mut self, name: &'static str) -> bool {
@@ -414,11 +422,7 @@ fn names_that_are_too_long_stay_apart_and_have_a_tooltip(cx: &mut TestAppContext
     assert_eq!(third, "Talk one.mp4", "there is room for it");
 
     // The pointer rests on the first name.
-    let row = sheet.bounds("format 0");
-    let at = point(row.center().x, row.center().y);
-    sheet.cx.simulate_mouse_move(at, None, Modifiers::default());
-    sheet.cx.executor().advance_clock(Duration::from_secs(1));
-    sheet.cx.run_until_parked();
+    sheet.rest_on("format 0");
     sheet.bounds("tip talk-part-one-1080p-final.mp4");
 }
 
@@ -823,12 +827,48 @@ fn a_link_has_all_that_may_be_seen_of_it_in_a_tooltip(cx: &mut TestAppContext) {
     video.title = "talk.mp4".into();
     video.link = Some("a.example/one/talk.mp4".into());
     let mut sheet = open(offer, cx);
-    let row = sheet.bounds("video 0");
-    let at = point(row.center().x, row.center().y);
-    sheet.cx.simulate_mouse_move(at, None, Modifiers::default());
-    sheet.cx.executor().advance_clock(Duration::from_secs(1));
-    sheet.cx.run_until_parked();
+    sheet.rest_on("video 0");
     sheet.bounds("tip a.example/one/talk.mp4");
+}
+
+/// The links of `crates/allmedia-extractors/tests/onedrive.rs`.
+#[gpui::test]
+fn the_files_of_a_onedrive_folder_each_have_a_name(cx: &mut TestAppContext) {
+    let ids = [
+        "s00000000000000000000000000000002",
+        "s00000000000000000000000000000003",
+        "7",
+    ];
+    let link = |id: &str| {
+        let link = format!(
+            "https://onedrive.live.com/?cid=0123456789ABCDEF&id=0123456789ABCDEF%21{id}\
+             &redeem=aHR0cHM6Ly8xZHJ2Lm1zL3UvcyFhYmM%3D"
+        );
+        Url::parse(&link).unwrap()
+    };
+    let list = Playlist {
+        extractor: "onedrive".into(),
+        id: "0123456789ABCDEF!105".into(),
+        title: Some("Field notes".into()),
+        webpage_url: Url::parse("https://1drv.ms/u/s!abc").unwrap(),
+        entries: ids.map(|id| PlaylistEntry::Url { url: link(id) }).to_vec(),
+        left_out: vec![],
+    };
+    let answers = Answers {
+        presets: &[],
+        takes: &|_, _| Take::Nothing(Reason::not_offered()),
+        reason: &|_| None,
+    };
+    let mut sheet = open(Offer::from_playlist(&list, &answers), cx);
+    let named = sheet
+        .sheet
+        .read_with(sheet.cx, |sheet, _| sheet.videos_named());
+    let names = ids.map(|id| format!("onedrive.live.com?id=0123456789ABCDEF!{id}"));
+    assert_eq!(named, names);
+    // The row has no room for all of it.
+    sheet.rest_on("video 1");
+    let tip = "tip onedrive.live.com?id=0123456789ABCDEF!s00000000000000000000000000000003";
+    sheet.bounds(tip);
 }
 
 #[gpui::test]
