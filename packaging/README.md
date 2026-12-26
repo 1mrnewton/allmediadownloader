@@ -32,8 +32,9 @@ is installed, and all of it goes to `target/package/<version>-<arch>`:
 
 (December 2026. The Intel half was built and checked, and not started.)
 
-A second run gives the same app, byte for byte and with the same dates. The
-image around it differs, because macOS gives every new volume an id.
+A second run gives the same app, byte for byte and with the same dates, and so
+does a build from nothing on the same machine. The file of the image differs
+each time, though what is in it does not.
 
 ### In the bundle
 
@@ -53,8 +54,8 @@ Contents/Resources/Licences.txt
 - **macOS 11.0 or later.** That is Rust's floor on Apple silicon
   ([platform support](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html);
   on Intel it is 10.12), and gpui 0.2.2 compiles its shaders for 10.15.7 (its
-  `build.rs`). Everything is built for 11.0, C code included, and the script
-  checks that. It was not tried on a system older than 27.0.
+  `build.rs`). The script builds for 11.0 and checks that both programs say so.
+  They were not tried on a system older than 27.0.
 - **It claims no links and no files.** The app can't take them from the system
   yet. When it can, the name of the part goes into `OPENS` in `package.sh`.
 - **`LSMultipleInstancesProhibited` is not set.** The app finds a running one
@@ -64,7 +65,7 @@ Contents/Resources/Licences.txt
 
 `icon/icon.svg` is the mark of DESIGN 6.5 on macOS's rounded square: 824 of
 1024 wide, and the mark 62 % of that, so that one unit of its grid is 32. From
-32 px up every edge falls on a whole pixel. At 16 px a unit is half a pixel,
+32 px up every edge of the mark falls on a whole pixel. At 16 px a unit is half a pixel,
 so `icon-16.svg` has the parts moved to whole ones. After a change to either,
 `icon/make.sh` makes the rest again.
 
