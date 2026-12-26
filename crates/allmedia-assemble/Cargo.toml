@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-assemble"
-description = "One download made of several parts (files, HLS streams), finished by one media operation, with pause, resume and progress as a single thing."
+description = "One download made of several parts (files, HLS and DASH streams), finished by one media operation, with pause, resume and progress as a single thing."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-keywords = ["download", "hls", "merge", "video", "resume"]
+keywords = ["download", "hls", "dash", "merge", "video"]
 categories = ["multimedia", "network-programming"]
 
 [dependencies]

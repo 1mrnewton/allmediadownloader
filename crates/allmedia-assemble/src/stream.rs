@@ -13,7 +13,8 @@ use allmedia_stream::{
 
 /// Brings the pieces of one stream into a folder.
 ///
-/// This is where a kind of stream plugs in. [`HlsStream`] is one.
+/// This is where a kind of stream plugs in. [`HlsStream`] is one, and a
+/// [`DashTrack`](crate::DashTrack) another.
 ///
 /// What an implementation keeps to, as [`allmedia_stream::fetch`] does:
 ///
@@ -22,6 +23,8 @@ use allmedia_stream::{
 ///   that a piece is still the right one is its own affair, but links that
 ///   were signed anew must not make it start over: see [`HlsStream`].
 /// - Every file it names in [`Fetched`] is inside the folder.
+/// - [`Fetched::periods`] is empty unless the times in the pieces can be
+///   told to belong with those of another part.
 /// - It stops promptly when [`FetchOptions::cancel`] is used, returns
 ///   [`StreamError::Cancelled`] once nothing touches the folder any more,
 ///   and keeps the complete pieces.
@@ -42,17 +45,20 @@ pub trait StreamFetch: Send + Sync + fmt::Debug {
     /// The default has no way to get one. Any `Expired` returned here means
     /// the same, and the assembly then reports the error of the fetch.
     fn refresh(&self) -> BoxFuture<'_, Result<(), StreamError>> {
-        Box::pin(async {
-            Err(StreamError::Expired {
-                piece: None,
-                status: 0,
-            })
-        })
+        Box::pin(async { Err(no_fresh_link()) })
     }
 }
 
-/// Looks an HLS stream up again: returns the request with a fresh link.
-type Lookup =
+/// Said when there is no way to get a fresh link.
+pub(crate) fn no_fresh_link() -> StreamError {
+    StreamError::Expired {
+        piece: None,
+        status: 0,
+    }
+}
+
+/// Looks a stream up again: returns the request with a fresh link.
+pub(crate) type Lookup =
     dyn Fn() -> BoxFuture<'static, Result<StreamRequest, StreamError>> + Send + Sync + 'static;
 
 /// An HLS stream, fetched with [`allmedia_stream::fetch`].
@@ -127,12 +133,7 @@ impl StreamFetch for HlsStream {
 
     fn refresh(&self) -> BoxFuture<'_, Result<(), StreamError>> {
         Box::pin(async move {
-            let Some(lookup) = &self.lookup else {
-                return Err(StreamError::Expired {
-                    piece: None,
-                    status: 0,
-                });
-            };
+            let lookup = self.lookup.as_ref().ok_or_else(no_fresh_link)?;
             let mut fresh = lookup().await?;
             let mut request = self.request.lock().unwrap_or_else(PoisonError::into_inner);
             if fresh.identity.is_none() {
