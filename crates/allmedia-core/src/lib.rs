@@ -384,6 +384,12 @@ pub struct PlaylistPlace {
     pub index: usize,
     /// How many items the list has, whether or not all were downloaded.
     pub count: usize,
+    /// The job the user added, whose place its items took. The items of a
+    /// list in a list have the same one.
+    pub root: Option<JobId>,
+    /// The place in each list on the way down from there: `index` is the
+    /// last. Jobs of one `root` stand in this order.
+    pub path: Vec<usize>,
 }
 
 /// Live numbers for one running job.

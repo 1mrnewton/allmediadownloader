@@ -343,5 +343,15 @@ mod tests {
         }
         assert_eq!(known, actor.order.iter().copied().collect());
         assert_eq!(known.len(), 4);
+
+        // What a job says of its place is enough to put them in order.
+        let mut views = actor.views();
+        views.sort_by_key(|j| j.id);
+        assert_ne!(views, actor.views());
+        views.sort_by_key(|j| {
+            let place = j.details.playlist.clone().unwrap();
+            (j.created_at, place.root, place.path)
+        });
+        assert_eq!(views, actor.views());
     }
 }
