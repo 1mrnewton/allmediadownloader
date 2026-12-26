@@ -164,14 +164,50 @@ fn header_value(lower: &str, after: usize) -> Option<(usize, usize)> {
         return None;
     }
     let start = after + between.len();
-    // Inside brackets the value may take many lines, and may have brackets
-    // of its own: where it ends is anybody's guess.
-    let end = if between.contains(['(', '[', '{']) {
-        None
+    let first = value.lines().next().unwrap_or_default();
+    // Inside brackets, and on a line below the name, the value may take many
+    // lines, and may have brackets of its own: where it ends is anybody's
+    // guess. `{:#?}` writes all but the plainest values like that.
+    let wrapped = between.contains(['(', '[', '{', '\n']) || leaves_open(first);
+    let end = if wrapped {
+        lower.len()
     } else {
-        value.find('\n')
+        end_of_folded_line(lower, start)
     };
-    Some((start, end.map_or(lower.len(), |end| start + end)))
+    Some((start, end))
+}
+
+/// Whether a bracket is opened in the line and not closed there.
+fn leaves_open(line: &str) -> bool {
+    let mut open = Vec::new();
+    for c in line.chars() {
+        match c {
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
+            _ if open.last() == Some(&c) => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
+}
+
+/// The end of the line that `at` is in, and of the lines below it that are
+/// indented deeper: a header may go on there.
+fn end_of_folded_line(text: &str, at: usize) -> usize {
+    let start = text[..at].rfind('\n').map_or(0, |end| end + 1);
+    let indent = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let own = indent(&text[start..]);
+    let mut end = start;
+    for (n, line) in text[start..].split('\n').enumerate() {
+        if n > 0 && indent(line) <= own {
+            break;
+        }
+        end += line.len() + 1;
+    }
+    end - 1
 }
 
 /// The text without the word after `Bearer` and `Basic`.
@@ -235,6 +271,11 @@ fn push_word(word: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::BTreeMap,
+        fmt::{self, Debug},
+    };
+
     use super::*;
 
     fn home(path: &str) -> Home {
@@ -314,7 +355,7 @@ mod tests {
             (r#"[("cookie", "a=S")]"#, r#"[("cookie", "…"#),
             (
                 "(\n    \"Cookie\",\n    \"a=S\",\n)",
-                "(\n    \"Cookie\",\n    \"…\n)",
+                "(\n    \"Cookie\",\n    \"…",
             ),
             (
                 "Cookie {\n  name: \"sid\",\n  value: \"S\",\n}",
@@ -322,6 +363,20 @@ mod tests {
             ),
             ("cookies: [\n  \"a=S\",\n  \"b=S\"\n]", "cookies: [\n  \"…"),
             ("Authorization(\"S\")", "Authorization(\"…"),
+            (
+                "R {\n  cookie: Some(\n    \"S\",\n  ),\n  n: 1,\n}",
+                "R {\n  cookie: …",
+            ),
+            ("cookie: Jar { sid: [\nS", "cookie: …"),
+            ("cookie: Jar(\"a]\", {\nS", "cookie: …"),
+            // A field that is whole on its line, and a header that is not.
+            (
+                "R {\n  cookie: Some(\"S\"),\n  n: 1,\n}",
+                "R {\n  cookie: …\n  n: 1,\n}",
+            ),
+            ("Cookie: a=S;\n b=S\n\tc=S\nHost: a", "Cookie: …\nHost: a"),
+            ("  Cookie: S\n    S\n  x\n    y", "  Cookie: …\n  x\n    y"),
+            ("Cookie: S\n\n next", "Cookie: …\n\n next"),
             ("Cookie sid=S; b=S", "Cookie …"),
             ("cookie_header=S", "cookie_header=…"),
             ("COOKIE => S", "COOKIE => …"),
@@ -380,6 +435,70 @@ mod tests {
         // A quote ends a link: what is left of its password is found too.
         assert!(!clean("https://u:p\"SECRET@a.test/v?t=SECRET", &ama).contains("SECRET"));
     }
+
+    /// Ways in which a request that has this header is printed over many lines.
+    fn wrapped_header(name: &str) -> Vec<String> {
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "only printed")]
+        struct Named<'a, T> {
+            name: &'a str,
+            sensitive: bool,
+            value: T,
+        }
+        // A field cannot have its name from a variable.
+        fn request(name: &str, value: &dyn Debug) -> String {
+            let field = name.to_lowercase().replace('-', "_");
+            let request = fmt::from_fn(|f| {
+                f.debug_struct("Request")
+                    .field("method", &"GET")
+                    .field(&field, value)
+                    .field("retries", &3)
+                    .finish()
+            });
+            format!("{request:#?}")
+        }
+        let (one, two) = ("sid=SECRET; b=SECRET", "Digest SECRET, n=\"SECRET\"");
+        let nested = Named {
+            name: "sid",
+            sensitive: true,
+            value: Some([one, two]),
+        };
+        let values: [&dyn Debug; 9] = [
+            &one,
+            &Some(one),
+            &Some(Some(two)),
+            &Ok::<_, ()>(two),
+            &nested,
+            &Some(&nested),
+            &[one, two],
+            &(1, one, two),
+            &BTreeMap::from([("sid", one), ("b", two)]),
+        ];
+        let mut texts = Vec::new();
+        for value in values {
+            texts.push(request(name, value));
+            texts.push(format!("{:#?}", BTreeMap::from([(name, value), ("x", &1)])));
+            let accept: &dyn Debug = &"*/*";
+            texts.push(format!("{:#?}", [("accept", accept), (name, value)]));
+            texts.push(format!("{:#?}", Some((name, 1, value))));
+            let (sensitive, name) = (true, name);
+            texts.push(format!(
+                "{:#?}",
+                [Named {
+                    name,
+                    sensitive,
+                    value
+                }]
+            ));
+        }
+        // A line that was folded.
+        texts.push(format!(
+            "GET /\n{name}: sid=SECRET;\n b=SECRET\n\tc=SECRET\nHost: a"
+        ));
+        texts.push(format!("  {name}: sid=SECRET;\n    b=SECRET\n  x: 1"));
+        texts
+    }
+
     /// A secret stays one in the forms a text takes on its way into a report:
     /// as it is, in one line of the log, and quoted once or twice.
     #[test]
@@ -404,6 +523,15 @@ mod tests {
             format!("{failed:?}"),
             format!("[\n    {url:#?},\n    {url:?},\n]"),
         ];
+        let headers: Vec<String> = [
+            "Cookie",
+            "Set-Cookie",
+            "Authorization",
+            "Proxy-Authorization",
+        ]
+        .into_iter()
+        .flat_map(wrapped_header)
+        .collect();
         let written = [
             "https://u:SECRET@h.test/v",
             "https://SECRET@h.test/v",
@@ -430,7 +558,7 @@ mod tests {
         ];
         for text in written
             .into_iter()
-            .chain(debugged.iter().map(String::as_str))
+            .chain(debugged.iter().chain(&headers).map(String::as_str))
         {
             for before in before {
                 for after in after {
