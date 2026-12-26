@@ -144,7 +144,7 @@ pub(super) fn plain(text: &str) -> Option<SharedString> {
 }
 
 /// The text with each `%20` in it as the character it stands for.
-fn decoded(raw: &str) -> Option<String> {
+pub(super) fn decoded(raw: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(raw.len());
     let mut rest = raw.as_bytes();
     while let [byte, after @ ..] = rest {

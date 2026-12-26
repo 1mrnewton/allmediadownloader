@@ -2,13 +2,13 @@
 //! shared folder they are all alike but for a part in the middle or in the
 //! query, so each shows what tells it from the others.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use allmedia_core::Url;
 use gpui::SharedString;
 
 use super::{
-    names::{plain, readable},
+    names::{decoded, plain, readable},
     query,
 };
 use crate::format;
@@ -26,7 +26,15 @@ pub(super) fn bare(link: &Url) -> String {
     let _ = link.set_password(None);
     link.set_query(None);
     link.set_fragment(None);
-    without_logins(link.as_str())
+    let parts = without_logins(link.as_str());
+    let parts = parts.split('/').map(|part| match decoded(part) {
+        // Another link, encoded with all it has.
+        Some(inner) if inner.contains("://") => {
+            bare_text(&inner).map_or(Cow::Borrowed("…"), |inner| inner.to_string().into())
+        }
+        _ => Cow::Borrowed(part),
+    });
+    parts.collect::<Vec<_>>().join("/")
 }
 
 /// The same for a text that may be a link. `None` when nothing is left of it
@@ -400,6 +408,14 @@ mod tests {
             (
                 "https://a.example/https:/hunter2@b.example:81/talk",
                 "https://a.example/https:/b.example:81/talk",
+            ),
+            (
+                "https://a.example/get/https%3A%2F%2Fbob%3Ahunter2%40b.example%2Ftalk%3Fkey=hunter2/hd",
+                "https://a.example/get/https://b.example/talk/hd",
+            ),
+            (
+                "https://a.example/100%25/one%2Ftwo",
+                "https://a.example/100%25/one%2Ftwo",
             ),
             ("https://bob:hunter2@[::1]:81/", "https://[::1]:81/"),
             ("magnet:?xt=urn:btih:hunter2", "magnet:"),
