@@ -167,6 +167,47 @@ stops "a crate without a licence" "licences: a 1.0.0 names no licence"
 small
 works "small programs"
 
+# What the made bundle says about itself.
+says() {
+    plutil -extract "$1" raw -o - "$result/All Media Downloader.app/Contents/Info.plist" 2>/dev/null
+}
+what="no links and no files, unless they are asked for"
+if says CFBundleURLTypes || says CFBundleDocumentTypes; then wrong "it claims some"; else ok; fi
+
+export OPENS="magnet torrent amd"
+small
+works "links and files that the app can open"
+what="all of them, and only once"
+found="$(says CFBundleURLTypes) $(says CFBundleURLTypes.0.CFBundleURLSchemes.0)"
+found="$found $(says CFBundleURLTypes.1.CFBundleURLSchemes.0) $(says CFBundleDocumentTypes)"
+found="$found $(says UTImportedTypeDeclarations.0.UTTypeIdentifier)"
+if [ "$found" = "2 magnet amd 1 org.bittorrent.torrent" ]; then ok; else wrong "it has $found"; fi
+
+# Another file is read in the place of opens/magnet.plist.
+other='for word; do
+    shift
+    case $word in *opens/magnet.plist) word="'$tests'/magnet.plist" ;; esac
+    set -- "$@" "$word"
+done
+exec "$real" "$@"'
+fresh
+fake plutil "$other"
+echo '<plist><dict>' >"$tests/magnet.plist"
+stops "a part that can't be read" "$tests/magnet.plist: (Encountered unexpected EOF)
+package: opens/magnet.plist can't be read"
+small
+fake plutil "$other"
+echo '<plist><dict><key>CFBundleURLType</key><array/></dict></plist>' >"$tests/magnet.plist"
+stops "a part that adds nothing" \
+    "package: opens/magnet.plist has nothing that macOS could hand to the app"
+echo '<plist><dict><key>CFBundleURLTypes</key><string>1</string></dict></plist>' >"$tests/magnet.plist"
+stops "a part with something else than a list" \
+    "package: CFBundleURLTypes in opens/magnet.plist is not a list"
+fresh
+OPENS=none
+stops "a part that is not there" "package: opens/none.plist does not exist"
+unset OPENS
+
 for step in create attach; do
     small
     fake hdiutil 'case $1 in

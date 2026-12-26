@@ -19,7 +19,7 @@ SIGN_IDENTITY=${SIGN_IDENTITY:--}
 # What macOS may hand to the app: the names of files in opens/, with spaces
 # between them. Each one is a promise, so it is added when the app keeps it:
 # "magnet torrent" with M6, "amd" with the app's own links.
-OPENS=""
+OPENS=${OPENS:-}
 
 # The oldest macOS it starts on. Rust's own floor for Apple silicon; gpui
 # 0.2.2 builds its shaders for 10.15.7. Not tried on a system that old.
@@ -76,6 +76,7 @@ xcrun metal --version >/dev/null 2>&1 ||
 
 for part in $OPENS; do
     [ -f "packaging/macos/opens/$part.plist" ] || fail "opens/$part.plist does not exist"
+    plutil -lint -s "packaging/macos/opens/$part.plist" || fail "opens/$part.plist can't be read"
 done
 
 version=$(cargo pkgid --locked -p allmedia-desktop) || fail "cargo can't read the workspace"
@@ -209,12 +210,22 @@ plutil -replace CFBundleVersion -string "${version%%[-+]*}" "$plist"
 plutil -replace CFBundleIdentifier -string "$identifier" "$plist"
 plutil -replace LSMinimumSystemVersion -string "$MIN_MACOS" "$plist"
 for part in $OPENS; do
+    file=packaging/macos/opens/$part.plist
+    added=0
     for key in CFBundleURLTypes CFBundleDocumentTypes UTImportedTypeDeclarations; do
-        # Each list of a part has one entry, and two parts can share a list.
-        entry=$(plutil -extract "$key.0" xml1 -o - "packaging/macos/opens/$part.plist" 2>/dev/null) || continue
-        plutil -extract "$key" xml1 -o /dev/null "$plist" >/dev/null 2>&1 || plutil -insert "$key" -array "$plist"
-        plutil -insert "$key" -xml "$entry" -append "$plist"
+        # A part has some of these lists, and two parts can have the same one.
+        plutil -type "$key" "$file" >/dev/null 2>&1 || continue
+        count=$(plutil -extract "$key" raw -expect array -o - "$file") ||
+            fail "$key in opens/$part.plist is not a list"
+        plutil -type "$key" "$plist" >/dev/null 2>&1 || plutil -insert "$key" -array "$plist"
+        while [ "$count" -gt 0 ]; do
+            count=$((count - 1))
+            entry=$(plutil -extract "$key.$count" xml1 -o - "$file")
+            plutil -insert "$key" -xml "$entry" -append "$plist"
+            added=$((added + 1))
+        done
     done
+    [ "$added" -gt 0 ] || fail "opens/$part.plist has nothing that macOS could hand to the app"
 done
 
 # From the inside out. The hardened runtime is on for the ad-hoc signature
