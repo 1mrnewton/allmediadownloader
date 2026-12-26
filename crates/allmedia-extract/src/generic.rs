@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, drm,
-    manifest::{self, Offer, Seen},
+    manifest::{self, Offer, Seen, Servers},
     util::{
         ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, name_from_url,
         new_format, new_media, protocol_from_ext,
@@ -242,7 +242,10 @@ async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Vid
                 debug!(url = %found.url, "not checked, so not offered");
                 continue;
             }
-            let offer = manifest::read_once(cx, &found.url, &headers, &mut seen).await;
+            // Each is asked for as if it were the only one: a request that is
+            // not repeated would lack the headers of the user's link.
+            let servers = &mut Servers::default();
+            let offer = manifest::read_once(cx, &found.url, &headers, &mut seen, servers).await;
             list.add_stream(found, offer);
         }
         let mut same = (0..read.len())
@@ -281,7 +284,8 @@ async fn direct_stream(
     for found in std::mem::take(&mut info.formats) {
         let offer = match &reply {
             Ok((url, text)) => {
-                manifest::read_text(cx, &found.url, url, text, &[], &mut Seen::default()).await
+                let (seen, servers) = (&mut Seen::default(), &mut Servers::default());
+                manifest::read_text(cx, &found.url, (url, text), &[], seen, servers).await
             }
             Err(_) => {
                 // Broken off on the way.

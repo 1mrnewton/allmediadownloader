@@ -20,71 +20,106 @@
 //! - **Files do without the stream.** If it can't be read or is protected,
 //!   the files are offered and the log says why. When the stream is all there
 //!   is, that is the error.
+//! - **A server that is down costs its time once.** The videos of a post are
+//!   mostly on one server. When that fails for the first, it is asked for the
+//!   second without repeats, and after that for none ([`Servers`]).
+//! - **What is left out is told.** The list has the ids of those videos and
+//!   the reasons, so that nobody takes them for gone.
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction,
-    manifest::{self, Offer},
-    types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
+    manifest::{self, Down, NO_SOUND, Offer, Servers, joined_note},
+    types::{
+        Format, FormatKind, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Protocol,
+    },
 };
 use tracing::{debug, warn};
 
-use crate::frame;
+use crate::frame::Looks;
+
+/// What the videos of one post share while they are opened.
+#[derive(Default)]
+struct Post {
+    servers: Servers,
+    looks: Looks,
+}
+
+/// Why a video could not be opened.
+enum Closed {
+    Because(ExtractError),
+    /// It was not asked for, because its server is down.
+    NotAsked(Down),
+}
 
 /// Opens the streams of every video in `found`.
 ///
 /// A video in a playlist that turns out to have nothing to download, or whose
-/// server fails, is left out, and the title says so. If nothing else is in it,
-/// that is the error. Asked to wait, we ask for none of the others either: the
-/// whole list is there later.
+/// server fails, is left out, and the title and the list say so. If nothing
+/// else is in it, that is the error. Asked to wait, we ask for none of the
+/// others either: the whole list is there later.
 pub(crate) async fn open(
     cx: &ExtractCx,
     mut found: Extraction,
 ) -> Result<Extraction, ExtractError> {
     match &mut found {
         Extraction::Media(info) => open_video(cx, info).await?,
-        Extraction::Playlist(list) => {
-            let (mut refusal, mut failure) = (None, None);
-            let (mut protected, mut closed) = (0, 0);
-            let mut entries = Vec::with_capacity(list.entries.len());
-            for mut entry in std::mem::take(&mut list.entries) {
-                if let PlaylistEntry::Media(info) = &mut entry
-                    && let Err(error) = open_video(cx, info).await
-                {
-                    if matches!(error, ExtractError::RateLimited) {
-                        return Err(error);
-                    }
-                    warn!(extractor = %info.extractor, id = %info.id, %error, "video left out");
-                    match error {
-                        ExtractError::Drm => protected += 1,
-                        _ => closed += 1,
-                    }
-                    if is_final(&error) {
-                        keep_worse(&mut refusal, error);
-                    } else {
-                        failure.get_or_insert(error);
-                    }
-                    continue;
-                }
-                entries.push(entry);
-            }
-            // What may be over later goes before what stays.
-            if let (true, Some(error)) = (entries.is_empty(), failure.or(refusal)) {
-                return Err(error);
-            }
-            list.entries = entries;
-            if let Some(left_out) = left_out(protected, closed) {
-                let title = list.title.as_deref().unwrap_or(&list.id);
-                list.title = Some(format!("{title} ({left_out})"));
-            }
-        }
+        Extraction::Playlist(list) => open_list(cx, list).await?,
         _ => {}
     }
     Ok(found)
 }
 
-/// Says in words for the title which videos are missing: those under DRM, and
-/// those the site didn't give for another reason.
-fn left_out(protected: usize, closed: usize) -> Option<String> {
+async fn open_list(cx: &ExtractCx, list: &mut Playlist) -> Result<(), ExtractError> {
+    let mut post = Post::default();
+    let (mut refusal, mut failure) = (None, None);
+    let mut entries = Vec::with_capacity(list.entries.len());
+    for (index, mut entry) in std::mem::take(&mut list.entries).into_iter().enumerate() {
+        if let PlaylistEntry::Media(info) = &mut entry {
+            post.servers.next_video();
+            let (reason, message) = match open_in(cx, info, |_| false, &mut post).await {
+                Ok(()) => {
+                    entries.push(entry);
+                    continue;
+                }
+                Err(Closed::Because(ExtractError::RateLimited)) => {
+                    return Err(ExtractError::RateLimited);
+                }
+                Err(Closed::Because(error)) => {
+                    let why = (LeftOutReason::from(&error), error.to_string());
+                    if is_final(&error) {
+                        keep_worse(&mut refusal, error);
+                    } else {
+                        failure.get_or_insert(error);
+                    }
+                    why
+                }
+                Err(Closed::NotAsked(down)) => (down.reason, down.message),
+            };
+            warn!(extractor = %info.extractor, id = %info.id, error = message, "video left out");
+            let left_out = LeftOut::new(&info.id, index, reason, message);
+            list.left_out.push(left_out);
+            continue;
+        }
+        entries.push(entry);
+    }
+    // What may be over later goes before what stays.
+    if let (true, Some(error)) = (entries.is_empty(), failure.or(refusal)) {
+        return Err(error);
+    }
+    list.entries = entries;
+    if let Some(left_out) = in_words(&list.left_out) {
+        let title = list.title.as_deref().unwrap_or(&list.id);
+        list.title = Some(format!("{title} ({left_out})"));
+    }
+    Ok(())
+}
+
+/// Says for the title which videos are missing: those under DRM, and those the
+/// site didn't give for another reason.
+fn in_words(left_out: &[LeftOut]) -> Option<String> {
+    let is_protected = |item: &&LeftOut| item.reason == LeftOutReason::Protected;
+    let protected = left_out.iter().filter(is_protected).count();
+    let closed = left_out.len() - protected;
     let videos = |n: usize| if n == 1 { "video" } else { "videos" };
     let mut parts = Vec::new();
     if protected > 0 {
@@ -112,6 +147,21 @@ pub(crate) async fn open_video_until(
     info: &mut MediaInfo,
     is_enough: fn(&ExtractError) -> bool,
 ) -> Result<(), ExtractError> {
+    let opened = open_in(cx, info, is_enough, &mut Post::default()).await;
+    opened.map_err(|closed| match closed {
+        Closed::Because(error) => error,
+        // A server is not down before a second video.
+        Closed::NotAsked(down) => ExtractError::Refused(down.message),
+    })
+}
+
+/// [`open_video_until`] for one of the videos of a post.
+async fn open_in(
+    cx: &ExtractCx,
+    info: &mut MediaInfo,
+    is_enough: fn(&ExtractError) -> bool,
+    post: &mut Post,
+) -> Result<(), Closed> {
     let (files, streams): (Vec<Format>, Vec<Format>) = std::mem::take(&mut info.formats)
         .into_iter()
         .partition(|f| f.protocol == Protocol::Http);
@@ -120,13 +170,17 @@ pub(crate) async fn open_video_until(
         return Ok(());
     }
     let headers: Vec<(String, String)> = info.http_headers.clone().into_iter().collect();
-    let mut refusal = None;
+    let (mut refusal, mut not_asked) = (None, None);
     for stream in &streams {
-        match manifest::read(cx, &stream.url, &headers).await {
+        if let Some(down) = post.servers.why_down(&stream.url) {
+            not_asked = Some(down.clone());
+            continue;
+        }
+        match manifest::read_with(cx, &stream.url, &headers, &mut post.servers).await {
             Ok(offer) => {
                 info.duration_ms = info.duration_ms.or(offer.duration_ms);
                 info.is_live = offer.is_live;
-                info.formats = beside(cx, files, stream, offer, &headers).await;
+                info.formats = beside(cx, files, stream, offer, &headers, &mut post.looks).await;
                 return Ok(());
             }
             Err(error) => {
@@ -146,19 +200,25 @@ pub(crate) async fn open_video_until(
             }
         }
     }
-    match refusal {
-        Some(error) if files.is_empty() => Err(error),
-        error => {
-            if let Some(error) = error {
-                warn!(
-                    extractor = %info.extractor, id = %info.id, %error,
-                    "only the files are offered, not the stream"
-                );
-            }
-            info.formats = files;
-            Ok(())
-        }
+    let closed = refusal.map(Closed::Because);
+    let closed = closed.or(not_asked.map(Closed::NotAsked));
+    if files.is_empty()
+        && let Some(closed) = closed
+    {
+        return Err(closed);
     }
+    if let Some(closed) = closed {
+        let error = match closed {
+            Closed::Because(error) => error.to_string(),
+            Closed::NotAsked(down) => down.message,
+        };
+        warn!(
+            extractor = %info.extractor, id = %info.id, error,
+            "only the files are offered, not the stream"
+        );
+    }
+    info.formats = files;
+    Ok(())
 }
 
 /// The qualities of a stream that no file has, and then the files.
@@ -168,6 +228,7 @@ async fn beside(
     stream: &Format,
     offer: Offer,
     headers: &[(String, String)],
+    looks: &mut Looks,
 ) -> Vec<Format> {
     let mut formats = offer.formats;
     let silent = !stream.kind.has_audio();
@@ -176,15 +237,14 @@ async fn beside(
         if silent && format.acodec.is_none() {
             format.kind = FormatKind::VideoOnly;
         }
-        if stream.note.is_some() {
-            format.note.clone_from(&stream.note);
-        }
+        let no_sound = (format.kind == FormatKind::VideoOnly).then_some(NO_SOUND);
+        format.note = joined_note([no_sound, format.note.as_deref(), stream.note.as_deref()]);
     }
     let has_sound = formats.iter().any(|f| f.kind.has_audio());
     // Sites list the best file last.
     if let Some(best) = files.iter_mut().rfind(|f| is_whole(f, has_sound))
         && size(best).is_none()
-        && let Some((width, height)) = frame::of_file(cx, &best.url, headers).await
+        && let Some((width, height)) = looks.size_of(cx, &best.url, headers).await
     {
         best.width = Some(width);
         best.height = Some(height);
@@ -238,8 +298,18 @@ fn keep_worse(kept: &mut Option<ExtractError>, error: ExtractError) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use super::*;
-    use allmedia_extract::{Url, util::new_format};
+    use allmedia_extract::{
+        Url,
+        util::{new_format, new_media},
+    };
+    use allmedia_net::{Net, NetConfig, RetryPolicy};
+    use allmedia_testkit::{Page, PageServer, serve_pages_logged};
 
     fn format(kind: FormatKind, size: Option<(u32, u32)>) -> Format {
         let url = Url::parse("https://cdn.example/a").expect("url");
@@ -251,8 +321,188 @@ mod tests {
         }
     }
 
+    /// Repeats as the app does, without the waits.
+    fn cx() -> ExtractCx {
+        let mut config = NetConfig::default();
+        config.retry = RetryPolicy {
+            base_delay: std::time::Duration::ZERO,
+            ..config.retry
+        };
+        ExtractCx::new(Net::new(&config).expect("net"))
+    }
+
+    /// The streams of a video: at `/hls/<name>`, or else at `/dash/<name>`.
+    async fn server(answers: &[(&str, u16)]) -> PageServer {
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n";
+        let pages = answers.iter().flat_map(|(name, status)| {
+            ["hls", "dash"].map(|kind| {
+                let body = if *status == 200 { playlist } else { "" };
+                let kind_of = "application/vnd.apple.mpegurl";
+                Page::new(&format!("/{kind}/{name}"), kind_of, body).with_status(*status)
+            })
+        });
+        serve_pages_logged(pages.collect()).await
+    }
+
+    /// A post of these videos on the server at `base`, with a picture after the first.
+    fn post(base: &str, names: &[&str], streams: &[&str]) -> Extraction {
+        let page = Url::parse("https://site.example/post").expect("url");
+        let link = |path: String| page.join(&format!("{base}{path}")).expect("url");
+        let video = |name: &&str| {
+            let formats = streams.iter().map(|kind| Format {
+                protocol: Protocol::Hls,
+                ..new_format(*kind, link(format!("/{kind}/{name}")), "mp4")
+            });
+            let info = new_media("site", *name, "Video", page.clone(), formats.collect());
+            PlaylistEntry::Media(Box::new(info))
+        };
+        let mut entries: Vec<_> = names.iter().map(video).collect();
+        entries.insert(
+            1,
+            PlaylistEntry::Url {
+                url: link("/picture.jpg".into()),
+            },
+        );
+        Extraction::Playlist(Playlist {
+            extractor: "site".into(),
+            id: "post".into(),
+            title: Some("Post".into()),
+            webpage_url: page,
+            entries,
+            left_out: vec![],
+        })
+    }
+
+    async fn opened(found: Extraction) -> Playlist {
+        match open(&cx(), found).await {
+            Ok(Extraction::Playlist(list)) => list,
+            other => panic!("expected a list, got {other:?}"),
+        }
+    }
+
+    /// The id, the place and the reason of each video that was left out.
+    fn missing(list: &Playlist) -> Vec<(&str, usize, LeftOutReason)> {
+        let left_out = list.left_out.iter();
+        left_out
+            .map(|item| (item.id.as_str(), item.index, item.reason))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_post_whose_server_is_down() {
+        let names = ["1", "2", "3", "4", "5"];
+        for streams in [&["hls"][..], &["hls", "dash"]] {
+            let server = server(&names.map(|name| (name, 503))).await;
+            let list = opened(post(&server.base, &names, streams)).await;
+            let asked = |path: &str| server.requests_to(path).len();
+            // As patiently as ever for the first video, once for the second,
+            // and that is that.
+            assert_eq!((asked("/hls/1"), asked("/hls/2")), (4, 1));
+            assert_eq!(asked("/dash/1"), streams.len() - 1);
+            let all = server.request_log.lock().expect("log").len();
+            assert_eq!(all, 4 + streams.len(), "{streams:?}");
+            assert!(all <= 8);
+
+            // The picture is all that is left, and the videos are not gone.
+            assert_eq!(list.entries.len(), 1);
+            let title = "Post (without 5 videos that don't open)";
+            assert_eq!(list.title.as_deref(), Some(title));
+            let why = LeftOutReason::ServerError;
+            assert_eq!(
+                missing(&list),
+                [
+                    ("1", 0, why),
+                    ("2", 2, why),
+                    ("3", 3, why),
+                    ("4", 4, why),
+                    ("5", 5, why)
+                ]
+            );
+            for item in &list.left_out {
+                assert!(item.message.contains("503"), "{}", item.message);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_gives_no_answer() {
+        // It hangs up on everybody.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+        let listener = listener.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let list = opened(post(&base, &["1", "2", "3"], &["hls"])).await;
+        let why = LeftOutReason::NoAnswer;
+        assert_eq!(
+            missing(&list),
+            [("1", 0, why), ("2", 2, why), ("3", 3, why)]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    /// One video fails, and nothing is wrong with the server.
+    #[tokio::test]
+    async fn videos_that_fail_beside_others() {
+        let answers = [
+            ("1", 500),
+            ("2", 200),
+            ("3", 500),
+            ("4", 404),
+            ("5", 403),
+            ("6", 200),
+        ];
+        let server = server(&answers).await;
+        let names = answers.map(|(name, _)| name);
+        let list = opened(post(&server.base, &names, &["hls"])).await;
+        let ids = list.entries.iter().filter_map(|entry| match entry {
+            PlaylistEntry::Media(info) => Some(info.id.as_str()),
+            PlaylistEntry::Url { .. } => None,
+        });
+        assert_eq!(ids.collect::<Vec<_>>(), ["2", "6"]);
+        assert_eq!(
+            missing(&list),
+            [
+                ("1", 0, LeftOutReason::ServerError),
+                ("3", 3, LeftOutReason::ServerError),
+                ("4", 4, LeftOutReason::Gone),
+                ("5", 5, LeftOutReason::Refused),
+            ]
+        );
+        // Repeated for the first, and for no other after it.
+        let asked = names.map(|name| server.requests_to(&format!("/hls/{name}")).len());
+        assert_eq!(asked, [4, 1, 1, 1, 1, 1]);
+    }
+
+    /// The files of a post are there when its streams are not, also where the
+    /// stream was not asked for.
+    #[tokio::test]
+    async fn files_do_without_a_server_that_is_down() {
+        let names = ["1", "2", "3"];
+        let server = server(&names.map(|name| (name, 502))).await;
+        let mut found = post(&server.base, &names, &["hls"]);
+        let Extraction::Playlist(list) = &mut found else {
+            panic!("a list");
+        };
+        for entry in &mut list.entries {
+            if let PlaylistEntry::Media(info) = entry {
+                info.formats.push(format(FormatKind::Muxed, None));
+            }
+        }
+        let list = opened(found).await;
+        assert_eq!((list.entries.len(), list.left_out.len()), (4, 0));
+        assert_eq!(list.title.as_deref(), Some("Post"));
+        assert_eq!(server.request_log.lock().expect("log").len(), 5);
+    }
+
     #[test]
     fn what_a_title_says_is_missing() {
+        let one = |reason| LeftOut::new("1", 0, reason, "it is so");
         for (protected, closed, want) in [
             (0, 0, None),
             (1, 0, Some("without 1 protected video")),
@@ -263,7 +513,9 @@ mod tests {
                 Some("without 3 protected videos and 2 videos that don't open"),
             ),
         ] {
-            assert_eq!(left_out(protected, closed).as_deref(), want);
+            let mut left_out = vec![one(LeftOutReason::NoAnswer); closed];
+            left_out.extend(vec![one(LeftOutReason::Protected); protected]);
+            assert_eq!(in_words(&left_out).as_deref(), want);
         }
     }
 

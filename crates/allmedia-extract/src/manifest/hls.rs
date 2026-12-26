@@ -7,7 +7,7 @@ use allmedia_types::{Format, FormatKind, Protocol};
 use url::Url;
 
 use super::{
-    Candidate, Codecs, MAX_TEXT, NO_SOUND, clean_text, finish, fps, is_web, kbps, language,
+    Candidate, Codecs, MAX_TEXT, clean_text, finish, fps, is_web, kbps, language, no_sound,
     short_side, sound,
 };
 use crate::util::new_format;
@@ -207,7 +207,7 @@ fn from_variant(variant: &Variant, groups: &HashMap<&str, Group>) -> Candidate {
             height,
             fps: fps(variant.frame_rate),
             tbr_kbps,
-            note: (kind == FormatKind::VideoOnly).then(|| NO_SOUND.to_owned()),
+            note: no_sound(kind),
             ..new_format(id, variant.uri.clone(), ext)
         },
     }

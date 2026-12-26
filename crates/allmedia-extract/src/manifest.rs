@@ -63,6 +63,7 @@
 
 mod dash;
 mod hls;
+mod servers;
 mod sound;
 
 use std::{
@@ -79,6 +80,9 @@ use crate::{ExtractCx, ExtractError, drm, util::new_format};
 
 pub use dash::dash_formats;
 pub use hls::hls_formats;
+pub use servers::{Down, Servers};
+
+use servers::What;
 
 /// The most formats taken from one manifest. A real one has a few dozen at
 /// most.
@@ -88,6 +92,11 @@ pub const MAX_FORMATS: usize = 200;
 /// silent file without knowing. Mostly the sound is a track of its own, in the
 /// same list. The words are the same for every site.
 pub const NO_SOUND: &str = "no sound";
+
+/// [`NO_SOUND`] as the note of a format of this kind, or nothing.
+pub fn no_sound(kind: FormatKind) -> Option<String> {
+    (!kind.has_audio()).then(|| NO_SOUND.to_owned())
+}
 
 /// The longest a name, a language or an id made from one may be, in
 /// characters.
@@ -142,7 +151,20 @@ pub async fn read(
     url: &Url,
     headers: &[(String, String)],
 ) -> Result<Offer, ExtractError> {
-    read_once(cx, url, headers, &mut Seen::default()).await
+    read_with(cx, url, headers, &mut Servers::default()).await
+}
+
+/// [`read`] for one of the videos of a post. `servers` keeps what is known of
+/// their servers from one to the next: one that fails is not asked for each of
+/// them as patiently as for the first. Whether it
+/// [is down](Servers::why_down) is for the caller to look at before.
+pub async fn read_with(
+    cx: &ExtractCx,
+    url: &Url,
+    headers: &[(String, String)],
+    servers: &mut Servers,
+) -> Result<Offer, ExtractError> {
+    read_once(cx, url, headers, &mut Seen::default(), servers).await
 }
 
 /// What the playlists read for one page turned out to be, by the links they
@@ -174,14 +196,18 @@ pub(crate) async fn read_once(
     url: &Url,
     headers: &[(String, String)],
     seen: &mut Seen,
+    servers: &mut Servers,
 ) -> Result<Offer, ExtractError> {
     match seen.0.get(url) {
         Some(Known::Protected) => return Err(ExtractError::Drm),
         Some(Known::Quality(length)) => return Ok(one_quality(url, *length)),
         Some(Known::Nothing) | None => {}
     }
-    let offer = match cx.get_text(url, &borrowed(headers)).await {
-        Ok((base, text)) => read_text(cx, url, &base, &text, headers, seen).await,
+    let offer = match servers.get_text(cx, url, headers, What::Manifest).await {
+        Ok((base, text)) => {
+            let reply = (&base, text.as_str());
+            read_text(cx, url, reply, headers, seen, servers).await
+        }
         Err(error) => Err(error),
     };
     let known = match &offer {
@@ -196,19 +222,21 @@ pub(crate) async fn read_once(
     offer
 }
 
-/// [`read`] for a manifest that is here already: `text` came from `url`, and
-/// from `base` after redirects.
+/// [`read`] for a manifest that is here already: it was asked for at `url`,
+/// and the reply is the link it came from after redirects, and its text.
 pub(crate) async fn read_text(
     cx: &ExtractCx,
     url: &Url,
-    base: &Url,
-    text: &str,
+    (base, text): (&Url, &str),
     headers: &[(String, String)],
     seen: &mut Seen,
+    servers: &mut Servers,
 ) -> Result<Offer, ExtractError> {
     let offer = if drm::is_hls(text) {
         match allmedia_hls::parse(text, base) {
-            Ok(Playlist::Master(master)) => master_offer(cx, &master, headers, seen).await?,
+            Ok(Playlist::Master(master)) => {
+                master_offer(cx, &master, headers, seen, servers).await?
+            }
             Ok(Playlist::Media(media)) => media_offer(url, &media)?,
             Err(error) => return Err(refused("hls", text, base, &error)),
         }
@@ -248,6 +276,7 @@ async fn master_offer(
     master: &allmedia_hls::MasterPlaylist,
     headers: &[(String, String)],
     seen: &mut Seen,
+    servers: &mut Servers,
 ) -> Result<Offer, ExtractError> {
     if master.protection().is_drm() {
         return Err(ExtractError::Drm);
@@ -267,8 +296,9 @@ async fn master_offer(
     };
     let known = match seen.0.get(first) {
         Some(known) => *known,
+        None if !servers.has_variants(first) => Known::Nothing,
         None => {
-            let known = match cx.get_text(first, &borrowed(headers)).await {
+            let known = match servers.get_text(cx, first, headers, What::Variant).await {
                 Ok((base, text)) => variant(&base, &text),
                 Err(error) => {
                     debug!(url = %first, %error, "first variant not read");
