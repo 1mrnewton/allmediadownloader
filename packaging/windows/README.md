@@ -99,8 +99,11 @@ administrator.
      with the workload *Desktop development with C++*. It has the linker, and
      the Windows SDK with `rc.exe` and `fxc.exe`;
    - [Python](https://www.python.org/downloads/windows/) 3.9 or later, added to `PATH`;
-   - the [.NET SDK 8](https://dotnet.microsoft.com/download/dotnet/8.0), for
-     which WiX 7 is built. A later one alone may not start it.
+   - the [.NET SDK 10](https://dotnet.microsoft.com/download/dotnet/10.0),
+     which has [support until November 2028](https://dotnet.microsoft.com/platform/support/policy/dotnet-core).
+     WiX 7 is built for .NET 8, whose support ended on 10 November 2026, and
+     [starts on a later one as well](https://github.com/wixtoolset/wix/blob/v7.0.1/src/wix/wix/wix.csproj)
+     (`RollForward`).
 2. **Install WiX.** In a new window. The third line accepts the EULA named
    above, so read it first:
 
