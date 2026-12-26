@@ -17,8 +17,9 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use allmedia_assemble::{
@@ -328,6 +329,8 @@ impl World {
 fn tools(tape: &Arc<Tape>) -> (Net, Engine, Assembler) {
     let net = Net::new(&NetConfig {
         retry: RetryPolicy::NONE,
+        // A server that says nothing says nothing for good.
+        read_timeout: Duration::from_secs(3600),
         ..NetConfig::default()
     })
     .unwrap();
@@ -364,11 +367,28 @@ pub struct BreaksOff {
     pub body: Vec<u8>,
     /// How often the file was asked for, but for the question what it is.
     pub downloads: Arc<AtomicUsize>,
+    /// Has the first download break off. It waits for that after half of the
+    /// file, unless this is `None`.
+    break_now: Option<mpsc::Sender<()>>,
 }
 
 /// Serves one file, whole each time it is asked for. The first `times`
 /// downloads end after half of it.
 pub fn breaks_off(times: usize) -> BreaksOff {
+    serve_half(times, None)
+}
+
+/// The same for one download, which ends when
+/// [`until_waiting`](BreaksOff::until_waiting) says so.
+pub fn breaks_off_when_told() -> BreaksOff {
+    let (tell, told) = mpsc::channel();
+    BreaksOff {
+        break_now: Some(tell),
+        ..serve_half(1, Some(told))
+    }
+}
+
+fn serve_half(times: usize, told: Option<mpsc::Receiver<()>>) -> BreaksOff {
     let body = allmedia_testkit::body(100_000);
     let downloads = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -402,12 +422,16 @@ pub fn breaks_off(times: usize) -> BreaksOff {
                 served.len()
             };
             let _ = socket.write_all(&served[..length]);
+            if let Some(told) = told.as_ref().filter(|_| breaks) {
+                let _ = told.recv();
+            }
         }
     });
     BreaksOff {
         link: Url::parse(&link).unwrap(),
         body,
         downloads,
+        break_now: None,
     }
 }
 
@@ -417,12 +441,14 @@ impl BreaksOff {
         Part::file(Arc::new(UrlSource::new(self.link.clone())), vec![h264()])
     }
 
-    /// Waits until a download has broken off, and the wait before the next
-    /// one has begun.
+    /// Has the download break off, and waits until the wait before the next
+    /// one begins: a file without ranges starts over, so what was there
+    /// counts no more. For [`breaks_off_when_told`].
     pub async fn until_waiting(&self, control: &AssemblyControl) {
-        until(control, |_| self.downloads.load(Ordering::SeqCst) > 0).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(control.progress().connections, 0);
+        until(control, |now| now.downloaded > 0).await;
+        self.break_now.as_ref().unwrap().send(()).unwrap();
+        until(control, |now| (now.downloaded, now.connections) == (0, 0)).await;
+        assert_eq!(self.downloads.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -438,9 +464,15 @@ pub fn names(folder: &Path) -> Vec<String> {
     names
 }
 
+/// How long a test waits for what is sure to come, on a machine that is as
+/// busy as can be. What a pause must not wait for takes an hour in these
+/// tests, or has no end.
+pub const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
 /// Waits until the progress is as wanted.
 pub async fn until(control: &AssemblyControl, wanted: impl Fn(&Progress) -> bool) -> Progress {
-    for _ in 0..4000 {
+    let begun = Instant::now();
+    while begun.elapsed() < LONGEST_WAIT {
         let now = control.progress();
         if wanted(&now) {
             return now;

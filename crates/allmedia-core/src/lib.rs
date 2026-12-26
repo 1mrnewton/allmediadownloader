@@ -18,15 +18,16 @@
 //! stream, all of it is downloaded and then put together
 //! ([`JobState::Finalizing`]). The media backends do that: Cutlass, which is
 //! part of the app, and an ffmpeg that is installed on the machine
-//! ([`CoreConfig::ffmpeg`]) for what Cutlass can't do. The job is one
+//! ([`settings::Values::ffmpeg`]) for what Cutlass can't do. The job is one
 //! download all the same: one progress, one pause, one file at the end.
 //! Until then its parts are in a folder `.amd-<job>` beside that file.
 //!
 //! The format is picked by the job's own selector ([`AddRequest::format`])
-//! or by [`CoreConfig::format`]. The first pick stays with the job: a
-//! resume, a restart of the app and a refreshed link all take the same
-//! format again (or the same two), and a job whose format the page no longer offers fails
-//! ([`FailureKind::FormatGone`]) instead of quietly taking another.
+//! or by the default quality in the settings. The first pick stays with the
+//! job: a resume, a restart of the app and a refreshed link all take the same
+//! format again (or the same two), and a job whose format the page no longer
+//! offers fails ([`FailureKind::FormatGone`]) instead of quietly taking
+//! another.
 //!
 //! Download links found on a page expire. When a server refuses one in the
 //! middle of a download, the page is looked at again and the download goes
@@ -50,9 +51,37 @@
 //!
 //! ## Letting the user choose
 //!
-//! A job added with [`AddRequest::ask`] is read first and then waits, out of
-//! the queue, until [`CoreHandle::choose`] says which format to take, or
-//! which items of a list. The wait outlives a restart.
+//! A job added with [`AddRequest::ask`] is read first and then, if the user
+//! is to be asked about such a link, waits, out of the queue, until
+//! [`CoreHandle::choose`] says which format to take, or which items of a
+//! list. The wait outlives a restart.
+//!
+//! Before that, [`CoreHandle::offers`] tells what each quality would take and
+//! which formats can be downloaded here, [`CoreHandle::set_folder`] changes
+//! where the file goes, and [`JobDetails::batch`] tells which links were
+//! added together ([`CoreHandle::add_many`]).
+//!
+//! ## Settings
+//!
+//! The core holds the user's [`Settings`] and keeps them in the database.
+//! [`CoreHandle::settings`] reads them and [`CoreHandle::change_setting`]
+//! changes one; whoever changed it, every listener is told
+//! ([`CoreEvent::Settings`]). A change is saved before it is confirmed, and
+//! what the core acts on takes effect at once:
+//!
+//! - the speed limit, for what is running too;
+//! - how many downloads run at once: more start right away, and none that
+//!   runs is stopped when there are to be fewer;
+//! - the folder and the connections, for downloads that are added from then
+//!   on;
+//! - the default quality, for downloads whose format isn't picked yet;
+//! - the path to ffmpeg, for downloads that begin or go on from then on.
+//!   Those that failed for want of it ([`FailureKind::NeedsFfmpeg`]) can be
+//!   resumed; nothing starts by itself.
+//!
+//! What an app gives in [`CoreConfig`] counts instead, for one run, and is
+//! never saved. The README of this crate has the settings that are only kept
+//! so far.
 //!
 //! ## Threading
 //!
@@ -79,6 +108,7 @@ mod media;
 mod meta;
 mod naming;
 mod pick;
+mod preferences;
 mod ranges;
 mod saved;
 mod source;
@@ -91,6 +121,7 @@ use std::{
     time::Duration,
 };
 
+pub use allmedia_engine::Packing;
 pub use allmedia_extract::{
     Preset, Registry, Selection, Selector, Url,
     types::{
@@ -100,11 +131,17 @@ pub use allmedia_extract::{
 };
 pub use allmedia_media::MediaRouter;
 use allmedia_net::NetConfig;
+/// Everything about the settings: what each can be, the rules of categories
+/// and of the schedule. The types that are needed most are here at the top
+/// too.
+pub use allmedia_settings as settings;
+pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
 pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
-pub use media::Inspection;
+pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
+pub use preferences::selector_for;
 pub use ranges::JobRange;
 use source::raised;
 use tokio::{
@@ -113,16 +150,33 @@ use tokio::{
 };
 
 /// How the core is set up. Built by the app from its config/paths.
+///
+/// Some of it can be set by the user too ([`Settings`]). There `None` leaves
+/// it to the settings. What is given here counts instead of them for as long
+/// as this core runs, also when the setting is changed meanwhile. It is not
+/// written into the settings: they stay what the user has made them, and
+/// count again at the next start without it.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
     /// SQLite file. `None` keeps everything in memory (tests, one-shot CLI use).
     pub database: Option<PathBuf>,
-    /// Default folder for new downloads.
+    /// The system's Downloads folder, where new downloads go for as long as
+    /// neither [`CoreConfig::save_to`] nor the settings name another one.
     pub download_dir: PathBuf,
+    /// The folder for new downloads, instead of [`settings::Values::save_to`].
+    pub save_to: Option<PathBuf>,
     /// Downloads running at the same time; the rest wait in the queue.
-    pub max_active: usize,
-    /// Connections per download.
-    pub connections: usize,
+    /// Instead of [`settings::Values::downloads_at_once`].
+    pub max_active: Option<usize>,
+    /// Connections per download, instead of [`settings::Values::connections`].
+    ///
+    /// The number that counts at the start raises
+    /// [`NetConfig::max_connections_per_host`] in [`CoreConfig::net`] if that
+    /// is less, for one download could not have as many otherwise.
+    pub connections: Option<usize>,
+    /// Bytes per second across all downloads, 0 for no limit. Instead of
+    /// [`settings::Values::limit_download`].
+    pub speed_limit: Option<u64>,
     pub net: NetConfig,
     /// Continue downloads that were running when the app last quit.
     pub resume_on_start: bool,
@@ -133,10 +187,12 @@ pub struct CoreConfig {
     /// Extractors that find the media behind a link.
     pub extractors: Registry,
     /// Which format to download, in the selector language of
-    /// [`allmedia_extract::Selector`].
-    pub format: String,
-    /// The ffmpeg program to use, from the user's settings. `None` looks for
-    /// one in the usual places. The app never installs one; without it, what
+    /// [`allmedia_extract::Selector`]. Instead of
+    /// [`settings::Values::default_quality`].
+    pub format: Option<String>,
+    /// The ffmpeg program to use, instead of [`settings::Values::ffmpeg`].
+    /// Where neither names one, or that one can't be used, it is looked for
+    /// in the usual places. The app never installs one; without it, what
     /// only ffmpeg can put together is left out
     /// ([`FailureKind::NeedsFfmpeg`]).
     pub ffmpeg: Option<PathBuf>,
@@ -145,9 +201,9 @@ pub struct CoreConfig {
     pub media: Option<MediaRouter>,
 }
 
-/// The default format: the best video with the best sound, joined if the
-/// site serves them apart, else the best file with both, else the best
-/// audio.
+/// What [`Quality::Best`], the default quality, takes: the best video with
+/// the best sound, joined if the site serves them apart, else the best file
+/// with both, else the best audio.
 ///
 /// Which formats count is decided by what can be downloaded here. What no
 /// media backend can put together is passed over for the next best, so the
@@ -162,18 +218,22 @@ pub struct CoreConfig {
 pub const DEFAULT_FORMAT: &str = "bv*+ba/b/ba";
 
 impl CoreConfig {
+    /// Leaves everything that can be set to the settings. `download_dir` is
+    /// the system's Downloads folder.
     pub fn new(download_dir: impl Into<PathBuf>) -> Self {
         Self {
             database: None,
             download_dir: download_dir.into(),
-            max_active: 3,
-            connections: 8,
+            save_to: None,
+            max_active: None,
+            connections: None,
+            speed_limit: None,
             net: NetConfig::default(),
             resume_on_start: true,
             progress_interval: Duration::from_millis(100),
             save_interval: Duration::from_secs(2),
             extractors: allmedia_extractors::registry(),
-            format: DEFAULT_FORMAT.to_owned(),
+            format: None,
             ffmpeg: None,
             media: None,
         }
@@ -191,7 +251,8 @@ pub struct AddRequest {
     /// Headers that belong to a single request (`Host`, `Range`,
     /// `Accept-Encoding`, `Connection`) are left out.
     pub headers: Vec<(String, String)>,
-    /// Folder; defaults to [`CoreConfig::download_dir`].
+    /// Folder; defaults to the one for new downloads
+    /// ([`settings::Values::save_to`]).
     pub dir: Option<PathBuf>,
     /// Filename; defaults to the server's. A list of several items doesn't
     /// use it.
@@ -213,16 +274,19 @@ pub struct AddRequest {
     /// the name says: then its file gets that extension, the named one stays,
     /// and one that has the new name already stays too. The leave
     /// to replace ends with the core: a job that is finished after a restart
-    /// is numbered, too, because nobody has said so again.
+    /// is numbered, too, because nobody has said so again. And it ends when
+    /// the job gets another folder ([`CoreHandle::set_folder`]): a file of
+    /// that name there is not the one that was meant.
     pub replace: bool,
     /// Add it paused instead of queued.
     pub paused: bool,
     /// Which format to download when the link is a page with media, in the
-    /// selector language of [`allmedia_extract::Selector`]. `None` uses
-    /// [`CoreConfig::format`]. The format chosen at the first look at the
-    /// page stays the job's format for good.
+    /// selector language of [`allmedia_extract::Selector`]. `None` uses the
+    /// default quality ([`settings::Values::default_quality`]). The format
+    /// chosen at the first look at the page stays the job's for good.
     pub format: Option<String>,
-    /// Read the link and let the user choose before anything is downloaded.
+    /// Read the link and let the user choose before anything is downloaded:
+    /// always, never, or [as the user has set it](Ask::AsSet).
     ///
     /// Once the page has been read, the job waits as [`JobState::Paused`]
     /// with [`JobDetails::awaiting_choice`] set and leaves its queue slot to
@@ -234,7 +298,7 @@ pub struct AddRequest {
     ///
     /// Of a link to several items the user chooses which to download
     /// ([`Choice::Items`]). The jobs for them don't ask again.
-    pub ask: bool,
+    pub ask: Ask,
     /// Make one job for each item when the link leads to several. On unless
     /// it is turned off; then the job fails and its words say how many items
     /// there are ([`FailureKind::Unsupported`]).
@@ -251,10 +315,42 @@ impl Default for AddRequest {
             replace: false,
             paused: false,
             format: None,
-            ask: false,
+            ask: Ask::Never,
             expand: true,
         }
     }
+}
+
+/// The downloads that one call of [`CoreHandle::add_many`] has added.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Batch {
+    /// What [`JobDetails::batch`] says for each of them. No two batches in
+    /// the list have the same one, and it is kept across restarts.
+    pub number: u64,
+    /// One for each request, in their order: the job, or why this one was
+    /// not added.
+    pub jobs: Vec<Result<JobId, CoreError>>,
+}
+
+/// Whether the user chooses what to download of a link
+/// ([`AddRequest::ask`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Ask {
+    /// No: the format is picked by the selector, and of a list everything is
+    /// downloaded.
+    #[default]
+    Never,
+    /// The job waits for a choice, whatever the settings say.
+    Always,
+    /// As the user has set it ([`settings::Values::ask_quality`]): always,
+    /// only for a link to several items, or never.
+    ///
+    /// The setting counts as it is when the link is read, not when it is
+    /// added. So a change of it is for the links too that are still in the
+    /// queue; a job that waits already goes on waiting.
+    AsSet,
 }
 
 /// What the user picked for a job that waits for it
@@ -366,8 +462,16 @@ pub struct JobDetails {
     /// The job's page has been read and the job, which is
     /// [`JobState::Paused`], waits for [`CoreHandle::choose`].
     pub awaiting_choice: bool,
+    /// The folder the file is in, or will be. [`CoreHandle::set_folder`]
+    /// changes it for a job that has not begun.
+    pub folder: Option<PathBuf>,
     /// The list this job is an item of.
     pub playlist: Option<PlaylistPlace>,
+    /// The number of the links that were added together with this one
+    /// ([`CoreHandle::add_many`]). `None` for a link that was added alone. An
+    /// item of a list has none, for it was not added: what stood in the
+    /// batch was the list.
+    pub batch: Option<u64>,
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
 }
@@ -424,19 +528,14 @@ pub enum CoreEvent {
     Removed(JobId),
     /// Batched progress for every running job.
     Progress(Vec<JobProgress>),
-    Settings(Settings),
-}
-
-/// User-adjustable settings, persisted in the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Settings {
-    /// Bytes per second across all downloads; 0 = unlimited.
-    pub speed_limit: u64,
-    pub max_active: usize,
+    /// The settings have changed, whoever changed them. All of them as they
+    /// are now.
+    Settings(Arc<Settings>),
 }
 
 pub(crate) enum Command {
     Add(AddRequest, oneshot::Sender<Result<JobId, CoreError>>),
+    AddMany(Vec<AddRequest>, oneshot::Sender<Batch>),
     Pause(JobId, oneshot::Sender<Result<(), CoreError>>),
     Resume(JobId, oneshot::Sender<Result<(), CoreError>>),
     Remove {
@@ -451,10 +550,16 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
     },
     Choices(JobId, oneshot::Sender<Result<Inspection, CoreError>>),
+    Offers(
+        JobId,
+        Vec<Quality>,
+        oneshot::Sender<Result<Offers, CoreError>>,
+    ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
-    Settings(oneshot::Sender<Settings>),
+    SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
+    Settings(oneshot::Sender<Arc<Settings>>),
+    ChangeSetting(Change, oneshot::Sender<Result<(), CoreError>>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
-    SetMaxActive(usize, oneshot::Sender<Result<(), CoreError>>),
     PauseAll(oneshot::Sender<Result<(), CoreError>>),
     ResumeAll(oneshot::Sender<Result<(), CoreError>>),
     Shutdown(oneshot::Sender<Result<(), CoreError>>),
@@ -576,6 +681,17 @@ impl CoreHandle {
         self.ask(|r| Command::Add(request, r)).await?
     }
 
+    /// Adds links that belong together, such as those pasted in one go. They
+    /// are in the list in this order, and none starts before all are added.
+    /// A window can tell by [`JobDetails::batch`] whether all of them have
+    /// been read, before it asks about them together.
+    ///
+    /// One that [`CoreHandle::add`] would refuse doesn't keep the others
+    /// from being added: [`Batch::jobs`] says what became of each.
+    pub async fn add_many(&self, requests: Vec<AddRequest>) -> Result<Batch, CoreError> {
+        self.ask(|r| Command::AddMany(requests, r)).await
+    }
+
     /// Pauses a job. Returns once the download has been told; its state
     /// becomes [`JobState::Paused`] when it has written what it holds.
     pub async fn pause(&self, id: JobId) -> Result<(), CoreError> {
@@ -641,10 +757,54 @@ impl CoreHandle {
     ///
     /// This is what the job's page told when it was read. After a restart,
     /// or when that is more than 5 minutes ago, the page is read again,
-    /// which can take as long and fail as [`CoreHandle::inspect`] does; the
-    /// job goes on waiting then.
+    /// which can take as long and fail as [`CoreHandle::inspect`] does.
+    ///
+    /// If it fails, there is nothing to choose from, and the job fails like
+    /// every other whose page can't be read: when this answers with
+    /// [`CoreError::Failed`], the job is [`JobState::Failed`] for the same
+    /// reason. [`CoreHandle::resume`] has the page read again, and the job
+    /// asks again.
     pub async fn choices(&self, id: JobId) -> Result<Inspection, CoreError> {
         self.ask(|r| Command::Choices(id, r)).await?
+    }
+
+    /// The same as [`CoreHandle::choices`], with what a window needs to know
+    /// before the user chooses: what each of these qualities would take, and
+    /// of every format whether it can be downloaded here, and why not.
+    ///
+    /// [`CoreHandle::choose`] judges by the same: it takes what this says can
+    /// be had, and refuses with the same failure what this says can't. To
+    /// offer sound and nothing else, ask about [`Quality::Selector`] with
+    /// `ba`: [`Quality::Audio`] takes a whole video where no sound is offered
+    /// on its own.
+    ///
+    /// The playlists of streams are read for this, as far as needed. A DASH
+    /// manifest tells about all of its tracks. Where a few HLS playlists tell
+    /// the same, the rest are taken to be like them if that means that they
+    /// can be downloaded; what a quality takes, and what is said to be out of
+    /// the question, has been read itself. So the first answer can take
+    /// longer than that of `choices`, most of all without ffmpeg.
+    ///
+    /// A stream whose playlist can't be fetched, whether its server answers
+    /// with an error, breaks off or doesn't answer, is a failure for now. It
+    /// is tried again the next time this is called, after the others. It
+    /// doesn't stand in the way of what another quality takes: that is read
+    /// all the same, so with a server that is down each quality can cost the
+    /// wait for an answer. A server that fails again and again isn't asked for
+    /// the rest of its formats that no quality takes: they have the same
+    /// failure, and come first the next time.
+    ///
+    /// The exception is a server that answers 429 (too many requests). It is
+    /// asked for nothing more at this call, and everything of it that has not
+    /// been read by then has that failure, also what a quality takes.
+    ///
+    /// If there was no ffmpeg, it is looked for again: it can have been
+    /// installed since.
+    ///
+    /// Fails as `choices` does, and with [`CoreError::InvalidFormat`] for a
+    /// [`Quality::Selector`] that doesn't parse.
+    pub async fn offers(&self, id: JobId, qualities: Vec<Quality>) -> Result<Offers, CoreError> {
+        self.ask(|r| Command::Offers(id, qualities, r)).await?
     }
 
     /// Takes the user's choice for a job that waits for one and puts the job
@@ -682,18 +842,76 @@ impl CoreHandle {
         self.ask(|r| Command::Choose(id, choice, r)).await?
     }
 
-    pub async fn settings(&self) -> Result<Settings, CoreError> {
+    /// Has the file of a job go to another folder, which is made if it is not
+    /// there. Of a list that waits for a choice it is the folder for all of
+    /// its items. When this returns, it is saved, and told with
+    /// [`CoreEvent::Changed`] ([`JobDetails::folder`]).
+    ///
+    /// Only for a job that has not begun to write: one that waits for a
+    /// choice or in the queue, is still being read, or was paused or has
+    /// failed with nothing on disk. Any other is refused with
+    /// [`CoreError::NotAllowed`], and neither its file nor its parts move.
+    /// [`CoreError::InvalidFolder`]: `folder` is not a whole path.
+    ///
+    /// The name is looked for anew in the other folder: a number the file had
+    /// because its name was taken (`x (1).ext`) goes, and it gets one if the
+    /// name is taken there. That is so for a job with
+    /// [`AddRequest::replace`] too: the leave to replace a file was for the
+    /// old folder and ends with this, also if the job comes back to it.
+    pub async fn set_folder(&self, id: JobId, folder: impl Into<PathBuf>) -> Result<(), CoreError> {
+        let folder = folder.into();
+        self.ask(|r| Command::SetFolder(id, folder, r)).await?
+    }
+
+    /// The settings as they are saved. What the app gave in its
+    /// [`CoreConfig`] counts instead of them and is not among them.
+    pub async fn settings(&self) -> Result<Arc<Settings>, CoreError> {
         self.ask(Command::Settings).await
     }
 
-    /// Bytes per second across all downloads; 0 = unlimited. Applies live.
+    /// Changes one setting. When this returns, the change is saved and counts;
+    /// everybody who listens is told with [`CoreEvent::Settings`]. A change to
+    /// what the setting is already is no news.
+    ///
+    /// These count at once:
+    ///
+    /// - the speed limit, and how many downloads run at the same time. When
+    ///   it becomes less, the ones that run go on and no new one starts,
+    /// - the download folder, the connections and the default quality, for
+    ///   downloads that are added or read from now on. But the core opens no
+    ///   more connections to one server, for all downloads together, than
+    ///   [`NetConfig::max_connections_per_host`] or the connections that were
+    ///   set when it started, whichever is more. So of a number above that a
+    ///   download has all only after the next start,
+    /// - the path of ffmpeg, for every download that starts from now on.
+    ///   Nothing starts by itself because of it: one that has failed without
+    ///   ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed.
+    ///
+    /// The others are kept for the app that asks for them.
+    ///
+    /// Fails with [`CoreError::InvalidSetting`] for a value the setting can't
+    /// have, with [`CoreError::InvalidFormat`] for a [`Quality::Selector`]
+    /// that doesn't parse, and with [`CoreError::Store`] if it can't be saved.
+    /// Then nothing has changed.
+    pub async fn change_setting(&self, change: Change) -> Result<(), CoreError> {
+        self.ask(|r| Command::ChangeSetting(change, r)).await?
+    }
+
+    /// Sets the speed limit for all downloads together, in bytes per second.
+    /// 0 turns it off and keeps its number.
+    ///
+    /// This is a [`Change::LimitDownload`]: the settings count in KB/s, so
+    /// the number is rounded to one of these.
     pub async fn set_speed_limit(&self, bytes_per_sec: u64) -> Result<(), CoreError> {
         self.ask(|r| Command::SetSpeedLimit(bytes_per_sec, r))
             .await?
     }
 
+    /// Sets how many downloads run at the same time. This is a
+    /// [`Change::DownloadsAtOnce`]; a number out of its range
+    /// ([`settings::DOWNLOADS_AT_ONCE`]) becomes the nearest within.
     pub async fn set_max_active(&self, n: usize) -> Result<(), CoreError> {
-        self.ask(|r| Command::SetMaxActive(n, r)).await?
+        self.change_setting(preferences::at_once(n)).await
     }
 
     /// Pauses every download that is waiting or under way.

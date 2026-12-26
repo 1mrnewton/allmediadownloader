@@ -2,7 +2,7 @@
 
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, Extractor, Generic, Url};
 use allmedia_net::{Net, NetConfig, RetryPolicy};
-use allmedia_testkit::{Page, serve_pages};
+use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -102,6 +102,66 @@ async fn head_asks_for_the_headers_only() {
     assert!(request.starts_with("head /api "), "{request}");
     assert!(request.contains("x-client: web"), "{request}");
     assert!(request.contains("cookie: sid=1"), "{request}");
+}
+
+#[tokio::test]
+async fn a_redirect_leaves_the_links_headers_on_its_origin() {
+    let second = serve_pages_logged(vec![Page::new("/page", "text/html", "second")]).await;
+    let first = serve_pages_logged(vec![
+        Page::redirect("/away", &format!("{}/page", second.base)),
+        Page::redirect("/here", "/page"),
+        Page::new("/page", "text/html", "first"),
+    ])
+    .await;
+    let back = serve_pages_logged(vec![Page::redirect(
+        "/back",
+        &format!("{}/page", first.base),
+    )])
+    .await;
+    let start = serve_pages_logged(vec![Page::redirect(
+        "/start",
+        &format!("{}/back", back.base),
+    )])
+    .await;
+
+    let given = [
+        ("X-Token", "own-1"),
+        ("Cookie", "own-2"),
+        ("Referer", "https://own-3.example/"),
+    ];
+    let given = given.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let link = |base: &str, path: &str| Url::parse(&format!("{base}{path}")).expect("a link");
+    let all = |r: &allmedia_testkit::RequestRecord| {
+        given
+            .iter()
+            .all(|(name, value)| r.header(name) == Some(value))
+    };
+    let none = |r: &allmedia_testkit::RequestRecord| !format!("{r:?}").contains("own-");
+
+    // To a second origin, for each way of asking.
+    let away = link(&first.base, "/away");
+    let cx = cx().with_link_headers(&away, &given);
+    cx.get_text(&away, &[]).await.expect("page");
+    cx.get_any(&away, &[]).await.expect("page");
+    cx.head(&away, &[]).await.expect("page");
+    let asked = first.requests_to("/away");
+    assert!(asked.len() == 3 && asked.iter().all(all), "{asked:?}");
+    let asked = second.requests_to("/page");
+    assert!(asked.len() == 3 && asked.iter().all(none), "{asked:?}");
+
+    // On the same origin they go along.
+    let here = link(&first.base, "/here");
+    cx.get_text(&here, &[]).await.expect("page");
+    let asked = first.requests_to("/page");
+    assert!(asked.len() == 1 && asked.iter().all(all), "{asked:?}");
+
+    // Over two others to the first, which isn't their origin here.
+    let start_link = link(&start.base, "/start");
+    let cx = self::cx().with_link_headers(&start_link, &given);
+    cx.get_text(&start_link, &[]).await.expect("page");
+    assert!(start.requests_to("/start").iter().all(all));
+    assert!(back.requests_to("/back").iter().all(none));
+    assert!(none(&first.requests_to("/page")[1]));
 }
 
 #[tokio::test]

@@ -33,13 +33,23 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
 - **Retries count failures in a row**: a connection that keeps breaking but
   keeps delivering is retried until the file is complete; `max_retries`
   failures without a new byte end the download.
-- **Credentials stay with their host**: `Cookie` and `Authorization` headers
-  given for a link are not sent to another host it redirects to. A user name
+- **Headers stay with their origin**: what was given for a link (`Cookie`, a
+  token, a `Referer`) is not sent to another origin (scheme, host or port) it
+  redirects to, by the first request as little as by those for each range. A
+  redirect back does not bring it back. A user name
   and password inside a link (`https://user:password@host/file`) go with
   every request for the file as `Authorization: Basic`, under the same rule,
   and are kept out of addresses, errors and log lines. A login that a
   redirect names is left out of errors and log lines too; it stays in
   `ProbeInfo::url`, which is where the file is fetched from.
+- **A connection for each range**, also where the server has HTTP/2, over which
+  they would share one. A server with HTTP/2 only is downloaded from with that.
+- **Bytes as they are sent**: a `.tar.gz` stays one, also when the server calls
+  its packing a `Content-Encoding`. A file that the server packs by itself,
+  though it was asked not to, is saved packed under a name that says so
+  (`table.csv.gz`, see `ProbeInfo::packed`), so that its size, its ranges and a
+  resume are always about the same bytes. From a server that packs each range
+  by itself, the file is downloaded without ranges.
 - **Safe file names**: `sanitize_filename` gives a name that works on every
   OS, at most 240 bytes, with its extension kept (`.tar.gz`, `.tar.xz`,
   `.tar.zst` and `.tar.bz2` whole). `ProbeInfo::filename` without an extension

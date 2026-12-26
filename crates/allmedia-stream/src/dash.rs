@@ -265,7 +265,7 @@ pub async fn fetch(
 /// The same as [`fetch`], from a manifest that has been read already.
 ///
 /// `request` is the one the manifest was read with, or one with the same link
-/// and headers. Its credentials go to the host of its link, as always. The
+/// and headers. Its headers go where [`StreamRequest`] says. The
 /// links of the pieces are those in the manifest: after
 /// [`StreamError::Expired`] it has to be read again.
 ///

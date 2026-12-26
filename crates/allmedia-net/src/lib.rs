@@ -8,6 +8,9 @@
 //!   hammered (and the user never gets banned) no matter how many jobs run.
 //! - [`RetryPolicy`] retries transient failures (timeouts, 429, 5xx) with
 //!   exponential backoff and honours `Retry-After`.
+//! - [`SendOptions`] is what one request asks for: which of its headers no other
+//!   site may get, `https` only, a file's bytes as they are sent, a connection
+//!   of its own.
 //! - [`NetError`] says what went wrong in words for the user, tells a proxy's
 //!   failure from the site's, and never prints the secret parts of a link.
 //! - [`Net::send_once`] is for links from a source that must not decide where
@@ -27,9 +30,12 @@ mod date;
 mod error;
 mod limiter;
 mod link;
+mod options;
 mod proxy;
 mod redirect;
 mod retry;
+mod unpack;
+mod versions;
 
 pub use charset::{decode_text, names_encoding};
 pub use client::{Net, NetResponse};
@@ -37,6 +43,7 @@ pub use config::{DEFAULT_USER_AGENT, NetConfig};
 pub use error::NetError;
 pub use limiter::{HostLimiter, HostPermit};
 pub use link::shown;
+pub use options::{SendOptions, is_credential};
 pub use proxy::ProxyFailure;
 pub use retry::RetryPolicy;
 

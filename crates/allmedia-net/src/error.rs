@@ -43,6 +43,10 @@ pub enum NetError {
     /// The server redirected to a link that is neither `http` nor `https`
     /// (`ftp://`, `magnet:`...). `to` is the full link, so don't log it.
     BadRedirect { to: Url },
+    /// The request, or a redirect it got, would have gone to a link that is
+    /// not `https`, and [`SendOptions::https_only`](crate::SendOptions::https_only)
+    /// was set. That one was not sent. `url` is the full link, so don't log it.
+    NotHttps { url: Url },
     /// None of the addresses of the link's host is one the caller of
     /// [`Net::send_once`](crate::Net::send_once) allows. Nothing was sent.
     /// `url` is the full link, so don't log it.
@@ -141,6 +145,11 @@ impl fmt::Display for NetError {
                 "network error: the server redirected to a link that can't be fetched ({})",
                 ShortUrl(to)
             ),
+            Self::NotHttps { url } => write!(
+                f,
+                "not sent: only https links are allowed here ({})",
+                ShortUrl(url)
+            ),
             Self::AddressNotAllowed { url } => write!(
                 f,
                 "not connected: the address of the server is not allowed ({})",
@@ -174,6 +183,10 @@ impl fmt::Debug for NetError {
             Self::BadRedirect { to } => f
                 .debug_struct("BadRedirect")
                 .field("to", &ShortUrl(to))
+                .finish(),
+            Self::NotHttps { url } => f
+                .debug_struct("NotHttps")
+                .field("url", &ShortUrl(url))
                 .finish(),
             Self::AddressNotAllowed { url } => f
                 .debug_struct("AddressNotAllowed")
@@ -335,6 +348,28 @@ fn no_connection(e: &reqwest::Error, peer: &str) -> Option<String> {
     })
 }
 
+/// Whether a request that failed with `e` may have failed because the server
+/// does not speak the version of HTTP it was sent with. `false` where the
+/// server was not reached, or was reached and took too long.
+pub(crate) fn may_be_the_version(e: &reqwest::Error) -> bool {
+    let refused = || innermost_io(e).is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused);
+    !(e.is_builder()
+        || e.is_redirect()
+        || e.is_timeout()
+        || e.is_dns()
+        || tunnel_failure(e).is_some()
+        || refused())
+}
+
+/// Whether a request failed with `e` because the server said that it has none
+/// of the versions of HTTP it was offered.
+pub(crate) fn is_about_the_version(e: &reqwest::Error) -> bool {
+    let alert = rustls::AlertDescription::NoApplicationProtocol;
+    chain(e)
+        .filter_map(|e| e.downcast_ref::<rustls::Error>())
+        .any(|e| *e == rustls::Error::AlertReceived(alert))
+}
+
 /// What was wrong with the secure connection to `peer`.
 fn tls_failure(e: &reqwest::Error, peer: &str) -> Option<String> {
     let tls = chain(e).find_map(|e| e.downcast_ref::<rustls::Error>())?;
@@ -491,6 +526,7 @@ mod tests {
             },
             NetError::BadRedirect { to: headless },
             NetError::BadRedirect { to: link.clone() },
+            NetError::NotHttps { url: link.clone() },
         ] {
             for text in [e.to_string(), format!("{e:?}"), format!("{e:#?}")] {
                 assert!(text.contains("files.example"), "{text}");

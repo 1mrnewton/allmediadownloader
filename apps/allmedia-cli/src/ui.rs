@@ -10,10 +10,11 @@ use allmedia_core::JobProgress;
 
 /// `1536` → `1.5 KiB`.
 pub(crate) fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let mut v = n as f64;
     let mut unit = 0;
-    while v >= 1024.0 && unit < UNITS.len() - 1 {
+    // What would be written as "1024.0" belongs to the next unit.
+    while v >= 1023.95 && unit < UNITS.len() - 1 {
         v /= 1024.0;
         unit += 1;
     }
@@ -35,21 +36,50 @@ pub(crate) fn duration(secs: u64) -> String {
 }
 
 /// Text from a site on one line, without the control characters that could
-/// drive the terminal.
+/// drive the terminal, and without what turns the order of letters around: a
+/// title could make the rest of its line read backwards.
 pub(crate) fn one_line(text: &str) -> String {
-    text.split(|c: char| c.is_whitespace() || c.is_control())
+    text.replace(sets_direction, "")
+        .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
+/// Words that may hold some of a site's, without the characters that
+/// [`one_line`] leaves out. The rest stays as it is: a path can have two
+/// spaces in a row.
+pub(crate) fn printable(text: &str) -> String {
+    text.replace(
+        |c: char| sets_direction(c) || (c.is_control() && c != '\n'),
+        "",
+    )
+}
+
+/// The invisible characters that change the direction of the text around them:
+/// marks, embeddings, overrides and isolates. The same ones never get into
+/// the name of a file (`allmedia-engine`).
+fn sets_direction(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// The core's words for a failure as a sentence: they start with a small
 /// letter and have no full stop.
 pub(crate) fn sentence(words: &str) -> String {
-    let words = one_line(words);
+    match sentence_start(&one_line(words)) {
+        words if words.is_empty() => words,
+        words => words + ".",
+    }
+}
+
+/// The words with a capital letter in front.
+pub(crate) fn sentence_start(words: &str) -> String {
     let mut letters = words.chars();
     match letters.next() {
-        Some(first) => format!("{}{}.", first.to_uppercase(), letters.as_str()),
+        Some(first) => format!("{}{}", first.to_uppercase(), letters.as_str()),
         None => String::new(),
     }
 }
@@ -194,14 +224,26 @@ mod tests {
     fn formatting() {
         assert_eq!(bytes(0), "0 B");
         assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(1024), "1.0 KiB");
         assert_eq!(bytes(1536), "1.5 KiB");
+        assert_eq!(bytes(1024 * 1024 - 1), "1.0 MiB");
         assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+        assert_eq!(bytes(5 << 50), "5.0 PiB");
+        assert_eq!(bytes(u64::MAX), "16.0 EiB");
         assert_eq!(duration(75), "1:15");
         assert_eq!(duration(3725), "1:02:05");
         assert_eq!(waited(Duration::from_millis(11_900)), "11 s");
         assert_eq!(waited(Duration::from_secs(119)), "119 s");
         assert_eq!(waited(Duration::from_secs(120)), "2 min");
         assert_eq!(one_line(" a\n b\u{1b}[2J\t"), "a b [2J");
+        assert_eq!(one_line("a\u{202e}4pm.\u{202c}b \u{200f} c"), "a4pm.b c");
+        // What emoji and several scripts are written with stays.
+        assert_eq!(
+            one_line("👩\u{200d}👧 می\u{200c}خواهم"),
+            "👩\u{200d}👧 می\u{200c}خواهم"
+        );
+        assert_eq!(printable("a  \u{1b}[2J\u{202e}b\nc"), "a  [2Jb\nc");
         assert_eq!(sentence("it is a\nstream"), "It is a stream.");
+        assert_eq!(sentence(" "), "");
     }
 }

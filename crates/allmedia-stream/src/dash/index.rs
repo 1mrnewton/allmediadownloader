@@ -91,7 +91,7 @@ async fn read_part(
     options: &FetchOptions,
 ) -> Result<(Vec<u8>, Option<u64>), Failure> {
     let request = sender.piece(&file.url, Some(range));
-    let mut response = match sender.net().send_builder(request).await {
+    let mut response = match sender.send(request).await {
         Ok(response) => response,
         Err(error) => {
             return Err(match refused(first, error) {

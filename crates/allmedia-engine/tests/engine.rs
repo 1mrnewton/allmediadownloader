@@ -911,8 +911,8 @@ async fn credentials_are_not_sent_on_to_another_host() {
         for name in CREDENTIALS {
             assert_eq!(r.header(name), None, "{name} reached the other host: {r:?}");
         }
-        // Headers that aren't credentials still go along.
-        assert_eq!(r.header("x-client"), Some("amd-test"), "{r:?}");
+        // Nor what may be one and has a name of its own.
+        assert_eq!(r.header("x-client"), None, "{r:?}");
     }
 }
 

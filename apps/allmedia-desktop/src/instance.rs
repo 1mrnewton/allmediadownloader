@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::{AddRequest, CoreHandle};
+use allmedia_core::{AddRequest, Ask, CoreHandle};
 use allmedia_ipc::{
     Answer, Claim, Client, Endpoint, Error, Event, Link, Listener, Reason, Reply, Request, claim,
 };
@@ -363,8 +363,9 @@ fn request_for(link: Link) -> AddRequest {
         headers: headers.map(|h| (h.name, h.value)).collect(),
         // It can be `../../evil`. The core makes every name safe.
         filename: link.file_name,
-        // One that leads to media waits for the user to pick the quality.
-        ask: true,
+        // One that leads to media waits for the user to pick the quality,
+        // unless the settings say that nobody is asked.
+        ask: Ask::AsSet,
         ..AddRequest::new(link.url)
     }
 }

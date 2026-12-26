@@ -8,7 +8,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -266,10 +266,9 @@ async fn a_page_with_several_videos_is_refused_with_their_number() {
     assert!(info.out.contains("entries:     3\n"), "{}", info.out);
     for extra in [&[][..], &["-o", "one.mp4"]] {
         let args = [&["get", link.as_str()], extra].concat();
-        sandbox.run(&args).fails_with(
-            "this link holds 3 items, but only one can be downloaded this way; \
-             use an item's own link, if it has one",
-        );
+        let ran = sandbox.run(&args).fails_with("this link holds 3 items\n");
+        assert!(ran.err.contains("`amd info <link>`"), "{}", ran.err);
+        assert!(ran.err.contains("`--items 1,3-5`"), "{}", ran.err);
         assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
     }
 }
@@ -623,6 +622,25 @@ async fn destinations_that_cannot_work_fail_before_anything_is_written() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_too_long_is_refused_before_any_request() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let sandbox = Sandbox::new("long-name");
+    let get = |name: String| {
+        let out = sandbox.path("out").join(name);
+        sandbox.run(&["get", server.url().as_str(), "-o", out.to_str().unwrap()])
+    };
+    let ran = get("n".repeat(260) + ".bin").fails_with("` is too long: 264 ");
+    assert!(ran.err.contains(", and 255 is the most\n"), "{}", ran.err);
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
+    assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
+
+    // The longest one works, also where the core itself takes a shorter one.
+    let longest = "n".repeat(251) + ".bin";
+    get(longest.clone()).ok();
+    assert_eq!(sandbox.files(""), [format!("out/{longest}")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_folder_overrides_are_honoured() {
     let server = serve(ServerConfig::new(20 * KIB)).await;
     let sandbox = Sandbox::new("folders");
@@ -657,6 +675,20 @@ async fn a_failure_with_nothing_saved_leaves_nothing_and_can_be_retried() {
         *server.body
     );
     assert!(sandbox.files("data").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_does_not_fit_is_told_in_one_kind_of_unit() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    // More than any disk has: 4 PiB.
+    server.state.announced_len.store(4 << 50, Ordering::SeqCst);
+    let sandbox = Sandbox::new("no-room");
+    let ran = sandbox.run(&["get", server.url().as_str()]);
+    let err = ran.fails_with("not enough space on the disk: 4.").err;
+    assert!(err.contains(" PiB needed, "), "{err}");
+    let decimal = |word: &str| ["KB", "MB", "GB", "TB", "PB"].contains(&word);
+    let mut words = err.split(|c: char| !c.is_ascii_alphanumeric());
+    assert!(!words.any(decimal), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -874,6 +906,12 @@ async fn info_on_a_plain_file() {
         assert!(ran.out.contains(line), "{line:?} in {}", ran.out);
     }
     assert!(!ran.out.contains("final url"), "{}", ran.out);
+    assert!(!ran.out.contains("type"), "it has none: {}", ran.out);
+    let page = Page::new("/login.zip", "text/html; charset=utf-8", "<html>");
+    let link = serve_pages(vec![page]).await + "/login.zip";
+    let ran = sandbox.run(&["info", &link]).ok();
+    let line = "\ntype:        text/html (a web page, and not what the name says)\n";
+    assert!(ran.out.contains(line), "{}", ran.out);
 
     server.state.ranges.store(false, Ordering::SeqCst);
     let mut with_login = server.url();
@@ -1176,8 +1214,8 @@ fn hls_pieces(name: &str) -> [Vec<u8>; 2] {
     [map, piece]
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn separate_video_and_sound_become_one_file() {
+/// A stream whose picture and sound are apart, and its link.
+async fn picture_and_sound() -> String {
     let hls = "application/vnd.apple.mpegurl";
     let master = "#EXTM3U\n\
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Akan\",DEFAULT=YES,URI=\"/a/list.m3u8\"\n\
@@ -1196,7 +1234,12 @@ async fn separate_video_and_sound_become_one_file() {
             piece,
         ));
     }
-    let link = format!("{}/show.m3u8", serve_pages(pages).await);
+    format!("{}/show.m3u8", serve_pages(pages).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn separate_video_and_sound_become_one_file() {
+    let link = picture_and_sound().await;
     let sandbox = Sandbox::new("pair");
     sandbox.run(&["get", &link, "-f", "bv+ba"]).ok();
     let files = sandbox.files("");
@@ -1206,6 +1249,387 @@ async fn separate_video_and_sound_become_one_file() {
     for kind in [b"vide", b"soun"] {
         assert!(made.windows(4).any(|w| w == kind), "{files:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_without_sound_is_told_once_with_the_way_to_it() {
+    let link = picture_and_sound().await;
+    let sandbox = Sandbox::new("no-sound");
+    let get = |format: &[&str]| {
+        let args = [&["get", link.as_str()], format].concat();
+        sandbox.run(&args).ok().err
+    };
+    let err = get(&["-f", "bv"]);
+    let note = "\nNote: this format is the picture alone, so the file will have no sound. \
+                If the page has sound, use -f 'bv+ba' to get both.\n";
+    assert_eq!(err.matches(note).count(), 1, "{err}");
+    // What it says works, and has nothing to add.
+    for format in [&["-f", "bv+ba"][..], &["-f", "ba"], &[]] {
+        let err = get(format);
+        assert!(!err.contains("Note: "), "{err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_page_in_place_of_the_file_is_told_and_kept() {
+    let login = "<!doctype html>\n<title>Log in</title><form></form>";
+    let page = |path, name| {
+        let disposition = format!("attachment; filename=\"{name}\"");
+        Page::new(path, "text/html", login).with_header("Content-Disposition", &disposition)
+    };
+    let html = |path, body: &str| Page::new(path, "text/html", body);
+    let latin = "text/html; charset=iso-8859-1";
+    let not_found = "\u{feff}Not found".encode_utf16();
+    let not_found: Vec<u8> = not_found.flat_map(u16::to_le_bytes).collect();
+    let base = serve_pages(vec![
+        html("/login.zip", login),
+        Page::new("/latin.zip", latin, b"Fichier non trouv\xe9."),
+        Page::new("/pre.zip", latin, b"<pre>Fichier non trouv\xe9</pre>"),
+        Page::new("/utf16.zip", "text/html; charset=utf-16", not_found),
+        page("/video", "clip.mp4"),
+        page("/page", "page.html"),
+        html("/text.zip", "File not found."),
+        html(
+            "/meta.zip",
+            "<meta http-equiv=\"refresh\" content=\"0; /login\">",
+        ),
+        html("/center.zip", "<center><h1>403 Forbidden</h1></center>"),
+        html("/h2.mp4", "<h2>Your link has expired</h2>"),
+        html("/form.mp4", "<form action=/login method=post></form>"),
+        // Some servers call every file a web page.
+        html("/real.zip", "PK\u{3}\u{4} and more"),
+    ])
+    .await;
+    let sandbox = Sandbox::new("login");
+    for (path, name, is) in [
+        ("login.zip", "login.zip", Some("a web page")),
+        ("video", "clip.mp4", Some("a web page")),
+        ("page", "page.html", None),
+        ("text.zip", "text.zip", Some("text")),
+        ("latin.zip", "latin.zip", Some("text")),
+        ("pre.zip", "pre.zip", Some("text")),
+        ("utf16.zip", "utf16.zip", Some("text")),
+        ("meta.zip", "meta.zip", Some("a web page")),
+        ("center.zip", "center.zip", Some("a web page")),
+        ("h2.mp4", "h2.mp4", Some("a web page")),
+        ("form.mp4", "form.mp4", Some("a web page")),
+        ("real.zip", "real.zip", None),
+    ] {
+        let ran = sandbox.run(&["get", &format!("{base}/{path}")]).ok();
+        if let Some(is) = is {
+            let warning = format!("\nWarning: {name} is {is} and not what its name says. ");
+            assert!(ran.err.contains(&warning), "{}", ran.err);
+        }
+        let warnings = ran.err.matches("Warning").count();
+        assert_eq!(warnings, usize::from(is.is_some()), "{}", ran.err);
+        assert!(sandbox.path("out").join(name).exists(), "it is kept");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_for_another_kind_of_file_is_told() {
+    let media = serve(ServerConfig::new(10)).await;
+    let webm = b"\x1a\x45\xdf\xa3\x9f\x42\x82\x84webm and more";
+    media.add_body("/clip.webm", webm.into(), "\"m\"");
+    media.add_body("/clip.mp4", b"\0\0\0\x14ftypisom\0\0\0\0".into(), "\"n\"");
+    let sandbox = Sandbox::new("other-kind");
+    for (clip, name, is, better) in [
+        ("/clip.webm", "x.mp4", "a WebM file", "x.webm"),
+        ("/clip.mp4", "x.mp3", "an MP4 file", "x.mp4"),
+        ("/clip.webm", "x.webm", "", ""),
+    ] {
+        let clip = media.url_for(clip);
+        let link = page(format!("<title>Clip</title><video src=\"{clip}\"></video>")).await;
+        let out = sandbox.path("out").join(name);
+        let ran = sandbox
+            .run(&["get", &link, "-o", out.to_str().unwrap()])
+            .ok();
+        // The name is the user's choice, so it stays.
+        assert!(out.exists());
+        let note = format!(
+            "\nNote: {name} is {is}, whatever its name says. \
+             A program that goes by the name may refuse it; {better} would be right.\n"
+        );
+        assert_eq!(ran.err.ends_with(&note), !is.is_empty(), "{}", ran.err);
+        assert_eq!(ran.err.contains("Note"), !is.is_empty(), "{}", ran.err);
+    }
+}
+
+/// A server with five clips, a page that has all of them, and what is in each.
+async fn five_clips(len: usize) -> (Server, String, Vec<Arc<Vec<u8>>>) {
+    let media = serve(ServerConfig::new(10)).await;
+    let bodies = (1..=5)
+        .map(|n| media.add_file(&format!("/clip-{n}.mp4"), len + n, &format!("\"{n}\"")))
+        .collect();
+    let videos: String = (1..=5)
+        .map(|n| {
+            let src = media.url_for(&format!("/clip-{n}.mp4"));
+            format!("<video src=\"{src}\"></video>")
+        })
+        .collect();
+    let link = page(format!("<title>Five clips</title>{videos}")).await;
+    (media, link, bodies)
+}
+
+/// Where the lines say that the items were saved, and that the files there
+/// are the right ones.
+#[track_caller]
+fn assert_saved(err: &str, bodies: &[Arc<Vec<u8>>], items: &[usize]) {
+    let saved: Vec<(usize, &str)> = err
+        .lines()
+        .filter_map(|line| line.strip_prefix("Item ")?.split_once(": saved "))
+        .map(|(item, rest)| (item.parse().unwrap(), rest.rsplit_once(" (").unwrap().0))
+        .collect();
+    let told: Vec<usize> = saved.iter().map(|(item, _)| *item).collect();
+    assert_eq!(told, items, "{err}");
+    for (item, path) in saved {
+        assert!(
+            std::fs::read(path).unwrap() == *bodies[item - 1],
+            "item {item}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chosen_items_of_a_list_are_saved() {
+    let (media, link, bodies) = five_clips(300 * KIB).await;
+    let sandbox = Sandbox::new("items");
+    let asked = || -> Vec<bool> {
+        let was_asked = |n| {
+            !media
+                .state
+                .requests_to(&format!("/clip-{n}.mp4"))
+                .is_empty()
+        };
+        (1..=5).map(was_asked).collect()
+    };
+
+    // One that isn't there: nothing is downloaded, and nothing left behind.
+    let ran = sandbox
+        .run(&["get", &link, "--items", "9"])
+        .refused_with("error: there is no item 9: this link holds 5 items\n");
+    assert!(ran.err.contains("`amd info <link>`"), "{}", ran.err);
+    sandbox
+        .run(&["get", &link, "--items", "4-6"])
+        .refused_with("there is no item 6: this link holds 5 items");
+    assert_eq!(asked(), [false; 5]);
+    assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
+
+    let ran = sandbox.run(&["get", &link, "--items", "2,4-5"]).ok();
+    assert_saved(&ran.err, &bodies, &[2, 4, 5]);
+    assert_eq!(asked(), [false, true, false, true, true]);
+    assert_eq!(sandbox.files("out").len(), 3);
+    assert_eq!(sandbox.files("data"), [""; 0], "nothing is left to do");
+    // The numbers are those of `info`.
+    let info = sandbox.run(&["info", &link]).ok();
+    assert!(info.out.contains("--items 1,3-5"), "{}", info.out);
+
+    // All, into a folder that is made for them.
+    let dir = sandbox.path("new/folder");
+    let args = ["get", &link, "--items", "all", "-d", dir.to_str().unwrap()];
+    let ran = sandbox.run(&args).ok();
+    assert_saved(&ran.err, &bodies, &[1, 2, 3, 4, 5]);
+    assert_eq!(sandbox.files("new/folder").len(), 5);
+
+    // One can have a path of its own, and several can't.
+    let one = sandbox.path("one.mp4");
+    let one = one.to_str().unwrap();
+    for force in [&[][..], &["--force"]] {
+        let args = [&["get", &link, "--items", "3", "-o", one], force].concat();
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[3]);
+        assert!(std::fs::read(one).unwrap() == *bodies[2]);
+    }
+    assert_eq!(
+        sandbox.files("").len(),
+        3 + 5 + 1,
+        "{:?}",
+        sandbox.files("")
+    );
+    let args = ["get", &link, "--items", "3", "-o", one];
+    sandbox.run(&args).fails_with("use --force to replace it");
+    let args = ["get", &link, "--items", "2-3", "-o", one];
+    sandbox.run(&args).refused_with("--output names one file");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_can_be_a_stream() {
+    let show = picture_and_sound().await;
+    let media = serve(ServerConfig::new(10)).await;
+    let clip = media.add_file("/clip.mp4", 100 * KIB, "\"c\"");
+    let link = page(format!(
+        "<title>Mixed</title><video src=\"{}\"></video><video src=\"{show}\"></video>",
+        media.url_for("/clip.mp4")
+    ))
+    .await;
+    let sandbox = Sandbox::new("items-stream");
+    let ran = sandbox.run(&["get", &link, "--items", "all"]).ok();
+    assert!(ran.err.contains("\nItem 1: saved "), "{}", ran.err);
+    assert!(ran.err.contains("\nItem 2: saved "), "{}", ran.err);
+    let files = sandbox.files("out");
+    assert_eq!(files.len(), 2, "{files:?}");
+    let read = |file: &String| std::fs::read(sandbox.path("out").join(file)).unwrap();
+    assert!(files.iter().any(|file| read(file) == *clip));
+    assert!(files.iter().any(|file| &read(file)[4..8] == b"ftyp"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn items_of_a_link_that_is_no_list() {
+    let file = serve(ServerConfig::new(100 * KIB)).await;
+    let media = serve(ServerConfig::new(10)).await;
+    media.add_file("/clip.mp4", 100 * KIB, "\"c\"");
+    let link = page(format!(
+        "<title>One</title><video src=\"{}\"></video>",
+        media.url_for("/clip.mp4")
+    ))
+    .await;
+    let sandbox = Sandbox::new("items-one");
+    for (link, name) in [(file.url().as_str(), "file.bin"), (&link, "One.mp4")] {
+        sandbox
+            .run(&["get", link, "--items", "2"])
+            .refused_with("there is no item 2: this link holds one item");
+        assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
+        for items in ["1", "all"] {
+            let ran = sandbox.run(&["get", link, "--items", items]).ok();
+            assert!(ran.err.contains("\nItem 1: saved "), "{}", ran.err);
+            assert_eq!(sandbox.files(""), [format!("out/{name}")]);
+            std::fs::remove_file(sandbox.path("out").join(name)).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_item_that_fails_leaves_the_others_and_is_tried_again() {
+    let (media, link, bodies) = five_clips(200 * KIB).await;
+    media.expire("/clip-4.mp4");
+    let sandbox = Sandbox::new("items-failed");
+    let args = ["get", &link, "--items", "2,4-5"];
+    let ran = sandbox
+        .run(&args)
+        .fails_with("error: 1 of 3 items failed: 4\n");
+    assert_saved(&ran.err, &bodies, &[2, 5]);
+    assert_eq!(
+        ran.err.matches("\nItem 4: failed").count(),
+        1,
+        "{}",
+        ran.err
+    );
+    assert!(ran.err.ends_with("only that.\n"), "{}", ran.err);
+
+    // The next run asks only for that one.
+    let before = media.state.requests_to("/clip-2.mp4").len();
+    let ran = sandbox.run(&args).fails_with("1 of 3 items failed: 4");
+    assert!(ran.err.contains("has saved 2 of 3 items."), "{}", ran.err);
+    assert_eq!(media.state.requests_to("/clip-2.mp4").len(), before);
+    let fixed = media.add_file("/clip-4.mp4", 100 * KIB, "\"new\"");
+    let mut bodies = bodies;
+    bodies[3] = fixed;
+    let ran = sandbox.run(&args).ok();
+    assert_saved(&ran.err, &bodies, &[2, 4, 5]);
+    assert_eq!(media.state.requests_to("/clip-2.mp4").len(), before);
+    assert_eq!(sandbox.files("out").len(), 3);
+    assert!(sandbox.files("data").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_item_that_is_gone_is_not_called_saved() {
+    let (media, link, bodies) = five_clips(2 * MIB).await;
+    let sandbox = Sandbox::new("items-moved");
+    let args = ["get", &link, "--items", "2,4"];
+    let gate = media.hold("/clip-4.mp4", 0);
+    let child = sandbox.command(&args).spawn().unwrap();
+    gate.holds(1).await;
+    let is_whole = |file: &String| !file.ends_with(".amdpart");
+    let first = sandbox.files("out").into_iter().find(is_whole).unwrap();
+    let first = sandbox.path("out").join(first);
+    std::fs::remove_file(&first).unwrap();
+    gate.open();
+    let ran = finish(child).fails_with("error: 1 of 2 items failed: 2\n");
+    let gone = format!(
+        "\nItem 2: failed: {} was saved, and isn't there any more\n",
+        first.display()
+    );
+    assert!(ran.err.contains(&gone), "{}", ran.err);
+    assert_saved(&ran.err, &bodies, &[4]);
+    let ran = sandbox.run(&args).ok();
+    assert_saved(&ran.err, &bodies, &[2, 4]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_that_is_a_list_itself_counts_as_one() {
+    let (media, _, bodies) = five_clips(100 * KIB).await;
+    let clip = |n: usize| media.url_for(&format!("/clip-{n}.mp4"));
+    let video = |at: String| format!("{{\"@type\":\"VideoObject\",\"name\":\"One\",{at}}}");
+    let first = video(format!("\"contentUrl\":\"{}\"", clip(1)));
+    let album = video("\"embedUrl\":\"/album\"".into());
+    let last = video(format!("\"contentUrl\":\"{}\"", clip(5)));
+    let all = format!(
+        "<title>All</title><script type=\"application/ld+json\">[{first},{album},{last}]</script>"
+    );
+    let videos = [2, 3, 4].map(|n| format!("<video src=\"{}\"></video>", clip(n)));
+    let inner = format!("<title>Album</title>{}", videos.concat());
+    let base = serve_pages(vec![
+        Page::new("/all", "text/html", all),
+        Page::new("/album", "text/html", inner),
+    ])
+    .await;
+    let link = format!("{base}/all");
+    let sandbox = Sandbox::new("items-nested");
+    let info = sandbox.run(&["info", &link]).ok();
+    assert!(info.out.contains("entries:     3\n"), "{}", info.out);
+
+    let args = ["get", &link, "--items", "2-3"];
+    media.expire("/clip-3.mp4");
+    let ran = sandbox
+        .run(&args)
+        .fails_with("error: 1 of 2 items failed: 2\n");
+    let lines = |err: &str| -> Vec<String> {
+        let ends = err.lines().filter(|l| l.starts_with("Item "));
+        let ends = ends.filter_map(|l| l.split_whitespace().nth(2).map(|w| (l, w)));
+        ends.filter(|(_, word)| *word != "downloading")
+            .map(|(line, word)| format!("{}{word}", &line[5..7]))
+            .collect()
+    };
+    let end = ["2:saved", "2:failed:", "2:saved", "3:saved"];
+    assert_eq!(lines(&ran.err), end, "{}", ran.err);
+    assert_eq!(sandbox.files("out").len(), 3);
+    assert!(media.state.requests_to("/clip-1.mp4").is_empty());
+
+    // The next run knows which files belong to which item.
+    let before = media.state.requests_to("/clip-2.mp4").len();
+    media.add_file("/clip-3.mp4", 100 * KIB, "\"3\"");
+    let ran = sandbox.run(&args).ok();
+    let end = ["2:saved", "2:saved", "2:saved", "3:saved"];
+    assert_eq!(lines(&ran.err), end, "{}", ran.err);
+    assert_eq!(media.state.requests_to("/clip-2.mp4").len(), before);
+    assert_eq!(sandbox.files("").len(), 4, "{:?}", sandbox.files(""));
+
+    // One path is no place for three files.
+    let one = sandbox.path("one.mp4");
+    let args = ["get", &link, "--items", "2", "-o", one.to_str().unwrap()];
+    sandbox
+        .run(&args)
+        .refused_with("error: item 2 is a list itself, and holds 3 items; use --dir instead");
+    assert_eq!(sandbox.files("").len(), 4, "{:?}", sandbox.files(""));
+    let args = ["get", &link, "--items", "3", "-o", one.to_str().unwrap()];
+    sandbox.run(&args).ok();
+    assert!(std::fs::read(one).unwrap() == *bodies[4]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn items_that_all_fail_leave_nothing_behind() {
+    let videos = "<video src=\"/a.mp4\"></video><video src=\"/b.mp4\"></video>";
+    let link = page(format!("<title>Gone</title>{videos}")).await;
+    let sandbox = Sandbox::new("items-gone");
+    let ran = sandbox
+        .run(&["get", &link, "--items", "all"])
+        .fails_with("error: 2 of 2 items failed: 1-2\n");
+    for item in 1..=2 {
+        let line = format!("\nItem {item}: failed: ");
+        assert!(ran.err.contains(&line), "{}", ran.err);
+    }
+    assert!(!ran.err.contains("only that"), "{}", ran.err);
+    assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
 }
 
 /// Presses Ctrl-C. That can only be done with the tools at hand on Unix.
@@ -1227,7 +1651,7 @@ mod waiting {
         io::{Read, Write},
         net::TcpListener,
         os::{fd::OwnedFd, unix::ffi::OsStrExt},
-        sync::{Arc, Mutex},
+        sync::Mutex,
         thread::JoinHandle,
     };
 
@@ -1392,6 +1816,49 @@ mod waiting {
                 assert!(time < Duration::from_secs(1), "{command}: {time:?}");
                 run.stop().await;
             }
+        }
+    }
+
+    /// The progress of one after the other in one line, and one line that
+    /// stays for each at the end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn several_items_on_a_terminal() {
+        let (media, link, _) = five_clips(2 * MIB).await;
+        for n in [1, 3] {
+            // Time to draw something.
+            media.set_chunk_delay(&format!("/clip-{n}.mp4"), Duration::from_millis(20));
+        }
+        let gate = media.hold("/clip-4.mp4", MIB as u64);
+        let sandbox = Sandbox::new("items-terminal");
+        let args = ["get", &link, "--items", "1,3-4", "-c", "1"];
+        let run = Watched::start(sandbox.command(&args), true);
+        run.until("Item 4: downloading ").await;
+        gate.holds(1).await;
+        run.until("\r3 of 3   50.0%").await;
+        let text = run.text();
+        for place in ["\r1 of 3  ", "\r2 of 3  "] {
+            assert!(text.contains(place), "{text:?}");
+        }
+        let progress = text
+            .split(['\r', '\n'])
+            .filter(|line| line.contains(" of 3  "));
+        for line in progress {
+            assert!(line.replace("\x1b[K", "").chars().count() < 80, "{line:?}");
+        }
+        let lines = run.stop().await;
+        let starts = [
+            "Item 1: downloading ",
+            "Item 3: downloading ",
+            "Item 4: downloading ",
+            "Pausing… ",
+            "Item 1: saved ",
+            "Item 3: saved ",
+            "Item 4: stopped at 1.0 MiB of 2.0 MiB",
+            "Paused. Run the same command again to go on from here.",
+        ];
+        assert_eq!(lines.len(), starts.len(), "{lines:#?}");
+        for (line, start) in lines.iter().zip(starts) {
+            assert!(line.starts_with(start), "{lines:#?}");
         }
     }
 
@@ -1645,6 +2112,60 @@ mod midway {
     }
 }
 
+const PACKED: &str = "The server sent the file packed with gzip, so its name ends in .gz.";
+
+/// Bytes that are packed are never saved under a name that says otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_server_packs_gets_its_ending_after_an_exact_name() {
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    server.set_header("/file.bin", "Content-Encoding", "gzip");
+    let sandbox = Sandbox::new("packed");
+    let out = sandbox.path("out/t.csv");
+    std::fs::write(&out, b"mine").unwrap();
+    let link = server.url();
+    let args = ["get", link.as_str(), "--force", "-o", out.to_str().unwrap()];
+    for names in [
+        &["t.csv", "t.csv.gz"][..],
+        // The one from before is not what `--force` is about.
+        &["t.csv", "t.csv (1).gz", "t.csv.gz"],
+    ] {
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains(PACKED), "{}", ran.err);
+        assert_eq!(sandbox.files("out"), names);
+        let new = names[1];
+        assert!(
+            ran.err.contains(&format!("{new} (20.0 KiB)")),
+            "{}",
+            ran.err
+        );
+        let saved = std::fs::read(sandbox.path("out").join(new)).unwrap();
+        assert_eq!(saved, *server.body);
+    }
+    assert_eq!(std::fs::read(&out).unwrap(), b"mine");
+
+    // A name that says it already is kept.
+    let out = sandbox.path("out/u.csv.gz");
+    let ran = sandbox
+        .run(&["get", link.as_str(), "-o", out.to_str().unwrap()])
+        .ok();
+    assert!(!ran.err.contains(PACKED), "{}", ran.err);
+    assert_eq!(std::fs::read(&out).unwrap(), *server.body);
+}
+
+/// The same for one item of a list.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_the_server_packs_gets_its_ending_too() {
+    let (media, link, bodies) = five_clips(20 * KIB).await;
+    media.set_header("/clip-3.mp4", "Content-Encoding", "gzip");
+    let sandbox = Sandbox::new("packed-item");
+    let one = sandbox.path("out/one.mp4");
+    let args = ["get", &link, "--items", "3", "-o", one.to_str().unwrap()];
+    let ran = sandbox.run(&args).ok();
+    assert_saved(&ran.err, &bodies, &[3]);
+    assert!(ran.err.contains(PACKED), "{}", ran.err);
+    assert_eq!(sandbox.files("out"), ["one.mp4.gz"]);
+}
+
 /// Ctrl-C can only be sent with the tools at hand on Unix.
 #[cfg(unix)]
 mod interrupted {
@@ -1707,6 +2228,422 @@ mod interrupted {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn chosen_items_go_on_after_a_pause() {
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        // The first goes through, the second stops in the middle.
+        let gate = media.hold("/clip-4.mp4", MIB as u64);
+        let sandbox = Sandbox::new("items-pause");
+        let args = ["get", &link, "--items", "2,4-5", "-c", "2"];
+        let child = sandbox.command(&args).spawn().unwrap();
+        gate.holds(2).await;
+        until("the partial file", || {
+            let files = sandbox.files("out");
+            files.iter().any(|f| f.ends_with(".amdpart"))
+        })
+        .await;
+        interrupt(&child);
+        let ran = finish(child).stopped();
+        assert_saved(&ran.err, &bodies, &[2]);
+        assert!(ran.err.contains("\nItem 4: stopped at "), "{}", ran.err);
+        assert!(ran.err.contains("\nNot begun: 5\n"), "{}", ran.err);
+        assert!(ran.err.ends_with(" to go on from here.\n"), "{}", ran.err);
+        let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4")).len();
+        let before = [asked(2), asked(4)];
+        assert_eq!(asked(5), 0);
+
+        gate.open();
+        // Time for a word about it.
+        media.set_chunk_delay("/clip-4.mp4", Duration::from_millis(20));
+        let served = media.state.bytes_served_on("/clip-4.mp4");
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[2, 4, 5]);
+        assert!(ran.err.contains("has saved 1 of 3 items."), "{}", ran.err);
+        assert!(ran.err.contains(" saved by the last run)"), "{}", ran.err);
+        assert_eq!(asked(2), before[0], "the finished one isn't asked for");
+        assert!(asked(4) > before[1]);
+        let rest = media.state.bytes_served_on("/clip-4.mp4") - served;
+        assert!(rest < 4 * MIB as u64, "{rest} is all of it again");
+        assert_eq!(sandbox.files("out").len(), 3, "{:?}", sandbox.files("out"));
+        assert!(sandbox.files("data").is_empty());
+    }
+
+    /// Runs the command until the server holds one connection to this clip
+    /// back, does `then`, and presses Ctrl-C.
+    async fn stop_at_clip(
+        sandbox: &Sandbox,
+        media: &Server,
+        args: &[&str],
+        clip: usize,
+        then: impl FnOnce(),
+    ) -> Ran {
+        let path = format!("/clip-{clip}.mp4");
+        let gate = media.hold(&path, MIB as u64);
+        let child = sandbox.command(args).spawn().unwrap();
+        gate.holds(1).await;
+        then();
+        interrupt(&child);
+        let ran = finish(child).stopped();
+        gate.open();
+        until("the end of the transfer", || {
+            media.state.active_on(&path) == 0
+        })
+        .await;
+        ran
+    }
+
+    /// The folder goes away while one of the items is downloaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_whose_folder_went_away_are_told_as_they_are() {
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        let sandbox = Sandbox::new("items-folder-gone");
+        let (out, away) = (sandbox.path("out"), sandbox.path("away"));
+        let shown = out.display();
+        let args = ["get", &link, "--items", "2,4-5", "-c", "1"];
+        let lost = |item| {
+            format!("\nItem {item}: stopped; nothing could be kept, so it starts over\nNot begun: ")
+        };
+        let not_there = " was saved, and isn't there any more\n";
+        let wrong = |ran: &Ran| {
+            ["Cancelled", "Paused", ": saved "]
+                .into_iter()
+                .find(|words| ran.err.contains(words))
+        };
+
+        // The first of them, so there is nothing for the next run.
+        let delete = || std::fs::remove_dir_all(&out).unwrap();
+        let ran = stop_at_clip(&sandbox, &media, &args, 2, delete).await;
+        let end = format!(
+            "{}4-5\nStopped. The folder {shown} is gone, so nothing could be kept, ",
+            lost(2)
+        );
+        assert!(ran.err.contains(&end), "{}", ran.err);
+        assert_eq!(wrong(&ran), None, "{}", ran.err);
+        assert_eq!(sandbox.files(""), [""; 0]);
+
+        // The second. The first is complete, and went with the folder.
+        let ran = stop_at_clip(&sandbox, &media, &args, 4, delete).await;
+        let end = format!(
+            "{not_there}{}5\nStopped. The folder {shown} is gone. If it comes back, ",
+            &lost(4)[1..]
+        );
+        assert!(ran.err.contains(&end), "{}", ran.err);
+        assert!(ran.err.contains("\nItem 2: failed: "), "{}", ran.err);
+        assert_eq!(wrong(&ran), None, "{}", ran.err);
+        assert_eq!(sandbox.databases().len(), 1);
+
+        // The next run can't know that it was deleted. What it says to do
+        // then works.
+        let ran = sandbox.run(&args).fails_with(&format!(
+            "\nerror: the folder {shown} isn't there\nWhat the last run finished is in it. "
+        ));
+        assert!(!ran.err.contains("Item "), "{}", ran.err);
+        assert!(!out.exists());
+        std::fs::create_dir(&out).unwrap();
+
+        // It comes back, and what was complete is used.
+        let asked = || media.state.requests_to("/clip-2.mp4").len();
+        let hide = || std::fs::rename(&out, &away).unwrap();
+        stop_at_clip(&sandbox, &media, &args, 4, hide).await;
+        std::fs::rename(&away, &out).unwrap();
+        let before = asked();
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[2, 4, 5]);
+        assert_eq!(asked(), before);
+        assert!(sandbox.files("data").is_empty());
+    }
+
+    /// As with a disk that is unplugged and comes back: a run in between must
+    /// not take what is on it for deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_while_the_folder_is_away_forgets_no_item() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        let sandbox = Sandbox::new("items-away");
+        let (disk, folder) = (sandbox.path("disk"), sandbox.path("disk/clips"));
+        std::fs::create_dir(&disk).unwrap();
+        let shown = folder.to_str().unwrap();
+        let args = ["get", &link, "--items", "all", "-c", "1", "-d", shown];
+        let ran = stop_at_clip(&sandbox, &media, &args, 4, || {}).await;
+        assert_saved(&ran.err, &bodies, &[1, 2, 3]);
+
+        let away = sandbox.path("away");
+        std::fs::rename(&folder, &away).unwrap();
+        let requests = || media.state.requests.load(Ordering::SeqCst);
+        let before = requests();
+        let other_format = [&args[..], &["-f", "b"]].concat();
+        let rights = |mode| std::fs::set_permissions(&disk, Permissions::from_mode(mode)).unwrap();
+        // Whether or not the folder could be made again.
+        for mode in [0o555, 0o755] {
+            rights(mode);
+            for args in [&args[..], &other_format] {
+                let ran = sandbox
+                    .run(args)
+                    .fails_with(&format!("error: the folder {shown} isn't there\n"));
+                assert!(ran.err.contains(" connect that first. "), "{}", ran.err);
+                assert_eq!(sandbox.databases().len(), 1);
+                assert!(!folder.exists());
+            }
+        }
+        assert_eq!(requests(), before, "nothing is asked for");
+
+        std::fs::rename(&away, &folder).unwrap();
+        let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4")).len();
+        let finished = [asked(1), asked(2), asked(3)];
+        let served = media.state.bytes_served_on("/clip-4.mp4");
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains("has saved 3 of 5 items."), "{}", ran.err);
+        assert_saved(&ran.err, &bodies, &[1, 2, 3, 4, 5]);
+        assert_eq!([asked(1), asked(2), asked(3)], finished);
+        let rest = media.state.bytes_served_on("/clip-4.mp4") - served;
+        assert!(rest < 4 * MIB as u64, "{rest} is all of it again");
+        assert_eq!(sandbox.files("").len(), 5, "{:?}", sandbox.files(""));
+    }
+
+    /// The disk is unplugged in the middle of a run that goes on to its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_that_fail_as_the_folder_went_away_name_it() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let (media, link, bodies) = five_clips(2 * MIB).await;
+        let sandbox = Sandbox::new("items-unplugged");
+        let (disk, folder) = (sandbox.path("disk"), sandbox.path("disk/clips"));
+        std::fs::create_dir(&disk).unwrap();
+        let rights = |mode| std::fs::set_permissions(&disk, Permissions::from_mode(mode)).unwrap();
+        rights(0o555);
+        let may_write_anywhere = std::fs::write(disk.join("probe"), "").is_ok();
+        rights(0o755);
+        if may_write_anywhere {
+            return; // As root the folder is made again.
+        }
+        let shown = folder.to_str().unwrap();
+        let args = ["get", &link, "--items", "1-3", "-c", "1", "-d", shown];
+        let gate = media.hold("/clip-2.mp4", MIB as u64);
+        let child = sandbox.command(&args).spawn().unwrap();
+        gate.holds(1).await;
+        let away = sandbox.path("away");
+        std::fs::rename(&folder, &away).unwrap();
+        rights(0o555);
+        gate.open();
+        let ran = finish(child).fails_with("error: 3 of 3 items failed: 1-3\n");
+        let end = format!(
+            "\nThe folder {shown} is gone. If it comes back, the same command goes on with \
+             what is in it.\n"
+        );
+        assert!(ran.err.ends_with(&end), "{}", ran.err);
+
+        rights(0o755);
+        std::fs::rename(&away, &folder).unwrap();
+        let asked = || media.state.requests_to("/clip-1.mp4").len();
+        let before = asked();
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2, 3]);
+        assert_eq!(asked(), before);
+    }
+
+    /// For a moment the page has other things than the items that the last run
+    /// has begun. A command that is refused for that changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_that_is_short_for_a_moment_costs_no_progress() {
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        let clip = |n: usize| media.url_for(&format!("/clip-{n}.mp4"));
+        let short = page(format!("<video src=\"{}\"></video>", clip(1))).await;
+        let two = [1, 2].map(|n| format!("<video src=\"{}\"></video>", clip(n)));
+        let two = page(two.concat()).await;
+        let show = |page: &str| {
+            *media.state.redirects.lock().unwrap() = vec![("/list".into(), page.to_owned())];
+        };
+        show(&link);
+        let list = media.url_for("/list");
+        let sandbox = Sandbox::new("items-short-list");
+        let args = ["get", list.as_str(), "--items", "1-3", "-c", "1"];
+        let ran = stop_at_clip(&sandbox, &media, &args, 2, || {}).await;
+        assert!(ran.err.contains("\nItem 2: stopped at "), "{}", ran.err);
+        // The first has to be chosen again, so the list is looked at.
+        let first = sandbox.files("out");
+        let first = first.iter().find(|file| !file.ends_with(".amdpart"));
+        std::fs::remove_file(sandbox.path("out").join(first.unwrap())).unwrap();
+
+        let left = sandbox.files("");
+        for (page, item, holds) in [(&short, 2, "one item"), (&two, 3, "2 items")] {
+            show(page);
+            let ran = sandbox
+                .run(&args)
+                .refused_with(&format!("there is no item {item}: this link holds {holds}"));
+            assert!(!ran.err.contains("downloaded again"), "{}", ran.err);
+            assert_eq!(sandbox.files(""), left);
+        }
+        show(&link);
+        let served = media.state.bytes_served_on("/clip-2.mp4");
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2, 3]);
+        let rest = media.state.bytes_served_on("/clip-2.mp4") - served;
+        assert!(rest < 4 * MIB as u64, "{rest} is all of it again");
+        assert_eq!(sandbox.files("").len(), 3, "{:?}", sandbox.files(""));
+    }
+
+    /// Without ranges a server can't go on in the middle of a file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_that_have_to_start_over_are_told_so() {
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        media.state.ranges.store(false, Ordering::SeqCst);
+        let sandbox = Sandbox::new("items-no-ranges");
+        let line = "\nItem 2: stopped; nothing could be kept, so it starts over\n";
+        for (items, end) in [
+            (
+                "2",
+                "Stopped. Nothing could be kept, so the next run starts over.\n",
+            ),
+            (
+                "1-3",
+                "Not begun: 3\nPaused. Run the same command again to go on from here.\n",
+            ),
+        ] {
+            let args = ["get", &link, "--items", items];
+            let ran = stop_at_clip(&sandbox, &media, &args, 2, || {}).await;
+            assert!(ran.err.ends_with(&format!("{line}{end}")), "{}", ran.err);
+            assert!(!ran.err.contains("Cancelled"), "{}", ran.err);
+            // Only what the next run can use is left.
+            let left = if items == "2" { 0 } else { 1 };
+            assert_eq!(sandbox.databases().len(), left);
+            assert_eq!(sandbox.files("out").len(), left);
+        }
+        let ran = sandbox.run(&["get", &link, "--items", "1-3"]).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2, 3]);
+        assert_eq!(sandbox.files("").len(), 3, "{:?}", sandbox.files(""));
+    }
+
+    /// The second run has to look at the list again and is stopped while it
+    /// does. The third must not take what that left for one of the items.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_while_the_list_is_looked_at_again() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::atomic::AtomicBool,
+        };
+
+        let (media, _, bodies) = five_clips(2 * MIB).await;
+        let videos = [1, 2].map(|n| {
+            let src = media.url_for(&format!("/clip-{n}.mp4"));
+            format!("<video src=\"{src}\"></video>")
+        });
+        let html = format!("<title>Two</title>{}", videos.concat());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://{}/watch", listener.local_addr().unwrap());
+        // While this is set, the page takes connections and says nothing.
+        let silent = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicBool::new(false));
+        let (is_silent, was_asked) = (silent.clone(), asked.clone());
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for connection in listener.incoming() {
+                let mut connection = connection.unwrap();
+                let _ = connection.read(&mut [0; 4096]);
+                if is_silent.load(Ordering::SeqCst) {
+                    was_asked.store(true, Ordering::SeqCst);
+                    open.push(connection);
+                    continue;
+                }
+                let _ = write!(
+                    connection,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{html}",
+                    html.len()
+                );
+            }
+        });
+
+        let sandbox = Sandbox::new("items-look-again");
+        let args = ["get", &link, "--items", "all", "-c", "2"];
+        // The second item is complete, the first is not.
+        media.expire("/clip-1.mp4");
+        sandbox.run(&args).fails_with("1 of 2 items failed: 1");
+        // Now the second has to be chosen again.
+        for file in sandbox.files("out") {
+            std::fs::remove_file(sandbox.path("out").join(file)).unwrap();
+        }
+        silent.store(true, Ordering::SeqCst);
+        let child = sandbox.command(&args).spawn().unwrap();
+        until("the page", || asked.load(Ordering::SeqCst)).await;
+        interrupt(&child);
+        finish(child).stopped();
+
+        silent.store(false, Ordering::SeqCst);
+        media.add_body("/clip-1.mp4", bodies[0].to_vec(), "\"1\"");
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2]);
+        assert_eq!(sandbox.files("out").len(), 2, "{:?}", sandbox.files("out"));
+        assert!(sandbox.files("data").is_empty());
+    }
+
+    /// Another format makes other files of all items, and a fresh cookie only
+    /// matters to those that are not finished.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chosen_items_with_other_options() {
+        let (media, link, bodies) = five_clips(2 * MIB).await;
+        let sandbox = Sandbox::new("items-options");
+        let args = ["get", &link, "--items", "1-2", "-c", "2"];
+        let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4")).len();
+        let mut finished = 0;
+        for (more, words, first_again) in [
+            (&[][..], "", true),
+            (
+                &["-H", "Cookie: a=b"],
+                "The last run used other headers; its partial downloads are replaced.",
+                false,
+            ),
+            (
+                &["-H", "Cookie: a=b", "-f", "b"],
+                "The last run used another format, so all items are downloaded again.",
+                true,
+            ),
+        ] {
+            let args = [&args[..], more].concat();
+            let gate = media.hold("/clip-2.mp4", MIB as u64);
+            let child = sandbox.command(&args).spawn().unwrap();
+            gate.holds(2).await;
+            interrupt(&child);
+            let ran = finish(child).stopped();
+            assert!(ran.err.contains(words), "{}", ran.err);
+            assert_saved(&ran.err, &bodies, &[1]);
+            assert_eq!(asked(1) > finished, first_again, "{}", ran.err);
+            finished = asked(1);
+            gate.open();
+            // The next one is not for those that were held here.
+            until("the end of the old transfers", || {
+                media.state.active_on("/clip-2.mp4") == 0
+            })
+            .await;
+        }
+        let ran = sandbox
+            .run(&[&args[..], &["-H", "Cookie: a=b", "-f", "b"]].concat())
+            .ok();
+        assert_saved(&ran.err, &bodies, &[1, 2]);
+        assert_eq!(asked(1), finished);
+        // Of the first item two files, as it was finished twice.
+        assert_eq!(sandbox.files("out").len(), 3, "{:?}", sandbox.files("out"));
+        assert!(sandbox.files("data").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_the_server_packs_gets_its_ending_after_a_pause_too() {
+        let server = slow_server(8 * MIB).await;
+        server.set_header("/file.bin", "Content-Encoding", "gzip");
+        let sandbox = Sandbox::new("packed-pause");
+        let (link, out) = (server.url(), sandbox.path("out/t.csv"));
+        let args = ["get", link.as_str(), "-o", out.to_str().unwrap()];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains(PACKED), "{}", ran.err);
+        assert_eq!(sandbox.files(""), ["out/t.csv.gz"]);
+        let saved = std::fs::read(sandbox.path("out/t.csv.gz")).unwrap();
+        assert!(saved == *server.body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_pause_that_cannot_be_saved_promises_nothing() {
         let server = slow_server(16 * MIB).await;
         let sandbox = Sandbox::new("pause-unsaved");
@@ -1761,6 +2698,134 @@ mod interrupted {
         let from = server.state.range_log.lock().unwrap().len();
         sandbox.run(&args).ok();
         assert!(!range_starts(&server, from).contains(&0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_record_is_set_aside_and_the_download_starts_over() {
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("damaged");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        for n in 1..=5 {
+            let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
+            stop_after(&sandbox, &server, &args, served + 2 * MIB)
+                .await
+                .stopped();
+            let database = sandbox.path("data").join(
+                sandbox
+                    .databases()
+                    .into_iter()
+                    .find(|f| !f.contains("damaged"))
+                    .unwrap(),
+            );
+            let mut damaged = std::fs::read(&database).unwrap();
+            assert_eq!(damaged[60..64], [0, 0, 0, 2], "the version of the core's");
+            match n {
+                // Text in its place, or only its first page is good.
+                1 => damaged = b"no database".into(),
+                2 => damaged[4096..].fill(b'x'),
+                // The number of a format that SQLite doesn't have.
+                3 => damaged[47] = 9,
+                // The version of the core's is too low. One that is too high
+                // can be right: `a_record_of_a_newer_version_is_named_and_stays`.
+                4 => damaged[63] = 0,
+                _ => damaged[63] = 1,
+            }
+            std::fs::write(&database, &damaged).unwrap();
+            let aside = match n {
+                1 => database.with_extension("damaged.sqlite3"),
+                n => database.with_extension(format!("damaged-{n}.sqlite3")),
+            };
+
+            let ran = sandbox.run(&args).ok();
+            let said = format!(
+                "The record of the last run is damaged and can't be used; it is now {}. \
+                 The download starts over. ",
+                aside.display()
+            );
+            assert!(ran.err.contains(&said), "{}", ran.err);
+            assert!(std::fs::read(&aside).unwrap() == damaged);
+            // Its notes went with it, and the new record is gone.
+            let mut options = aside.into_os_string();
+            options.push(".options");
+            assert!(Path::new(&options).exists());
+            assert!(!database.exists());
+            let saved = ran.err.split_once("Saved ").unwrap().1;
+            let (saved, _) = saved.split_once(" (4.0 MiB)").unwrap();
+            assert!(std::fs::read(saved).unwrap() == *server.body);
+            std::fs::remove_dir_all(sandbox.path("out")).unwrap();
+        }
+    }
+
+    /// The number of the version can be damaged too, and nothing tells.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_of_a_newer_version_is_named_and_stays() {
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("newer-record");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        let database = sandbox.path("data").join(&sandbox.databases()[0]);
+        let mut newer = std::fs::read(&database).unwrap();
+        newer[60..64].fill(1);
+        std::fs::write(&database, &newer).unwrap();
+        let ran = sandbox.run(&args).fails_with(&format!(
+            "error: the record of this download was made by a newer version of amd, \
+             or is damaged ({})\n",
+            database.display()
+        ));
+        assert!(ran.err.ends_with(" delete the file.\n"), "{}", ran.err);
+        assert!(std::fs::read(&database).unwrap() == newer);
+        // What it says works.
+        std::fs::remove_file(&database).unwrap();
+        sandbox.run(&args).ok();
+        assert!(sandbox.files("data").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_that_is_in_use_or_not_to_be_read_stays() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("not-damaged");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        let database = sandbox.path("data").join(&sandbox.databases()[0]);
+        let good = std::fs::read(&database).unwrap();
+        let left = sandbox.files("data");
+
+        // This process has it. Even a damaged one is not looked at then.
+        std::fs::write(&database, "not mine").unwrap();
+        let mut lock = database.clone().into_os_string();
+        lock.push(".lock");
+        let lock = std::fs::File::create(&lock).unwrap();
+        lock.lock().unwrap();
+        sandbox
+            .run(&args)
+            .fails_with("error: this download is already running in another terminal\n");
+        assert_eq!(std::fs::read(&database).unwrap(), b"not mine");
+        drop(lock);
+        std::fs::write(&database, good).unwrap();
+
+        let rights = |mode| std::fs::set_permissions(&database, Permissions::from_mode(mode));
+        rights(0o000).unwrap();
+        // Root may read anything, so there is nothing to see as root.
+        if std::fs::read(&database).is_err() {
+            sandbox.run(&args).fails_with(&format!(
+                "error: no permission to read the record of this download ({})\n",
+                database.display()
+            ));
+        }
+        rights(0o644).unwrap();
+        assert_eq!(sandbox.files("data"), left);
+        let from = server.state.range_log.lock().unwrap().len();
+        sandbox.run(&args).ok();
+        assert!(!range_starts(&server, from).contains(&0), "it goes on");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1894,8 +2959,16 @@ mod interrupted {
         assert!(ran.err.contains("saved by the last run"), "{}", ran.err);
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
 
-        // With it, the finished download only has to move into place.
+        // While the folder is away, nobody can tell whether the finished
+        // file is still in it.
         let before = server.state.requests.load(Ordering::SeqCst);
+        let (folder, away) = (sandbox.path("out"), sandbox.path("away"));
+        std::fs::rename(&folder, &away).unwrap();
+        let gone = format!("error: the folder {} isn't there\n", folder.display());
+        sandbox.run(&args).fails_with(&gone);
+        std::fs::rename(&away, &folder).unwrap();
+
+        // With --force, the finished download only has to move into place.
         sandbox.run(&args).ok();
         assert_eq!(server.state.requests.load(Ordering::SeqCst), before);
         assert_eq!(sandbox.files(""), ["out/a.bin"]);
@@ -2004,6 +3077,27 @@ mod interrupted {
         assert!(ran.err.contains("starting over"), "{}", ran.err);
         assert_eq!(sandbox.files(""), ["out/file.bin"]);
         assert!(std::fs::read(sandbox.path("out/file.bin")).unwrap() == *server.body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_went_away_before_the_stop_is_named() {
+        let server = slow_server(16 * MIB).await;
+        let sandbox = Sandbox::new("stop-folder-gone");
+        let out = sandbox.path("out");
+        let args = ["get", server.url().as_str()].map(str::to_owned);
+        let child = sandbox.command(&args).spawn().unwrap();
+        until("some data", || {
+            server.state.bytes_served.load(Ordering::SeqCst) > MIB as u64
+        })
+        .await;
+        std::fs::remove_dir_all(&out).unwrap();
+        interrupt(&child);
+        let ran = finish(child).stopped();
+        let folder = format!("Stopped. The folder {} ", out.display());
+        assert!(ran.err.contains(&folder), "{}", ran.err);
+        server.set_chunk_delay("/file.bin", Duration::ZERO);
+        sandbox.run(&args).ok();
+        assert!(std::fs::read(out.join("file.bin")).unwrap() == *server.body);
     }
 
     #[tokio::test(flavor = "multi_thread")]

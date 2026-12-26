@@ -6,7 +6,9 @@ mod support;
 
 use std::{fmt::Debug, future::Future, pin::Pin, time::Duration};
 
-use allmedia_core::{AddRequest, Choice, Core, CoreError, CoreHandle, JobId, JobState};
+use allmedia_core::{
+    AddRequest, Change, Choice, Core, CoreError, CoreHandle, JobId, JobState, Quality,
+};
 use allmedia_testkit::{ServerConfig, serve};
 use rusqlite::Connection;
 use support::*;
@@ -65,6 +67,12 @@ fn every_call(core: &CoreHandle, id: JobId, link: &str) -> Vec<(&'static str, Ca
             call(core, move |core| async move { core.choices(id).await }),
         ),
         (
+            "offers",
+            call(core, move |core| async move {
+                core.offers(id, vec![Quality::Best]).await
+            }),
+        ),
+        (
             "choose",
             call(
                 core,
@@ -72,8 +80,27 @@ fn every_call(core: &CoreHandle, id: JobId, link: &str) -> Vec<(&'static str, Ca
             ),
         ),
         (
+            "add_many",
+            call(core, move |core| async move {
+                core.add_many(vec![AddRequest::new("https://site.example/a")])
+                    .await
+            }),
+        ),
+        (
+            "set_folder",
+            call(core, move |core| async move {
+                core.set_folder(id, "/tmp/elsewhere").await
+            }),
+        ),
+        (
             "settings",
             call(core, |core| async move { core.settings().await }),
+        ),
+        (
+            "change_setting",
+            call(core, |core| async move {
+                core.change_setting(Change::Connections(2)).await
+            }),
         ),
         (
             "set_speed_limit",

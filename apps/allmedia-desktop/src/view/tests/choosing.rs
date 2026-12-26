@@ -12,7 +12,7 @@ use std::{
 };
 
 use allmedia_core::{
-    FileInfo, Format, FormatKind, Headers, MediaInfo, MediaRouter, Protocol, Registry, Url,
+    Ask, FileInfo, Format, FormatKind, Headers, MediaInfo, MediaRouter, Protocol, Registry, Url,
 };
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic,
@@ -283,7 +283,7 @@ impl Screen<'_> {
     fn hand_over(&mut self, video: &str) -> JobId {
         let core = self.read_core();
         let request = AddRequest {
-            ask: true,
+            ask: Ask::Always,
             ..AddRequest::new(self.server.url_for(&format!("/watch/{video}")))
         };
         wait_for(core.add(request), PATIENCE).unwrap().unwrap()
@@ -740,7 +740,7 @@ fn a_video_does_not_wait_in_secret_for_a_slow_file(cx: &mut TestAppContext) {
     let ground = Ground::new("choose-stuck");
     let site = Site::new(&ground.server);
     let mut config = site.config(&ground);
-    config.max_active = 1;
+    config.max_active = Some(1);
     let mut screen = open_on(ground, config, cx);
     screen.server.add_file("/slow.bin", 200_000, "\"v1\"");
     // It never gets past its beginning.

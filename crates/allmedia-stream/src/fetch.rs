@@ -654,7 +654,7 @@ async fn try_piece(
 ) -> Result<(), Failure> {
     let piece = &job.pieces[index];
     let request = job.sender.piece(&piece.url, piece.range);
-    let mut response = match job.sender.net().send_builder(request).await {
+    let mut response = match job.sender.send(request).await {
         Ok(response) => response,
         Err(error) => return Err(refused(piece.id, error)),
     };

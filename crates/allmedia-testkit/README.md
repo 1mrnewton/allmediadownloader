@@ -58,6 +58,7 @@ arrives eight times as fast as on one.
 | `add_stream(path, len)` | A file of unknown length on its own path: `200` without `Content-Length`, ETag or ranges, ended by closing the connection. Returns its content |
 | `require_basic_auth(path, user, password)` | `path` answers `401` unless the request carries `Authorization: Basic` with exactly these credentials. Checked before anything else the path does, a redirect included. Returns the URL without credentials |
 | `set_chunk_delay(path, delay)` | Throttles one path on its own, instead of `chunk_delay_ms` |
+| `set_header(path, name, value)` | A header more in every answer of `path` with a file in it: a `Content-Type`, a `Content-Encoding` for a packed body |
 | `hold(path, after)` | Holds every transfer on `path` after so many bytes, until the test opens the `Gate` it gets. See below |
 | `hold_first(path, after)` | The same for transfers that start at the first byte: one connection slower than the others |
 | `replace_file(len, etag)` | A new version of the main file on the same path: other length, ETag and bytes. Cuts the transfers in flight. Returns the new content |

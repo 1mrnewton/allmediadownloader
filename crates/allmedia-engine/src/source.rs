@@ -1,6 +1,6 @@
 use std::{fmt, future::Future, pin::Pin};
 
-use allmedia_net::Url;
+use allmedia_net::{Url, is_credential};
 
 use crate::EngineError;
 
@@ -11,30 +11,24 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// What to fetch: a URL plus any headers the server requires (cookies,
 /// referer, a specific user agent, ...).
 ///
-/// The headers are meant for the host of `url`. If that link redirects to
-/// another host, the ones that carry credentials (`Cookie`, `Authorization`,
-/// `Proxy-Authorization`) stay behind; the rest go along.
+/// The headers are meant for the origin of `url` (its scheme, host and
+/// port), all of them: a `Referer` for a media host is one that this host
+/// wants to see. They go with every request to it. If the link redirects to
+/// another origin they stay behind, and the requests for the file's bytes,
+/// which go straight to where the link led, don't carry them either.
+/// `Range`, `If-Range` and `Accept-Encoding` are the engine's own, and
+/// ignored here.
 ///
 /// A user name and password inside the link (`https://user:password@host/`)
-/// are credentials too. They are sent as `Authorization: Basic` with every
-/// request for the file on the link's own host, and stay behind like the
-/// headers when the link leads to another host. An `Authorization` header
-/// given here takes their place.
+/// are treated the same. They are sent as `Authorization: Basic`. An
+/// `Authorization` header given here takes their place.
 ///
-/// The `Debug` form hides the password and the values of the credential
-/// headers, so a request can be logged.
+/// The `Debug` form hides the password and the values of the headers that
+/// [`is_credential`] recognises, so a request can be logged.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SourceRequest {
     pub url: Url,
     pub headers: Vec<(String, String)>,
-}
-
-/// Headers that identify the user to one site and must not travel to
-/// another.
-pub(crate) fn is_credential(name: &str) -> bool {
-    ["cookie", "authorization", "proxy-authorization"]
-        .iter()
-        .any(|h| name.trim().eq_ignore_ascii_case(h))
 }
 
 const HIDDEN: &str = "***";
@@ -121,9 +115,10 @@ mod tests {
             SourceRequest::new(Url::parse("https://user:hunter2@site.example/f?x=1").unwrap())
                 .header("Cookie", "sid=abc123")
                 .header("authorization", "Bearer tok456")
+                .header("X-Token", "own789")
                 .header("Referer", "https://site.example/page");
         let printed = format!("{req:?}");
-        for secret in ["hunter2", "abc123", "tok456"] {
+        for secret in ["hunter2", "abc123", "tok456", "own789"] {
             assert!(!printed.contains(secret), "{printed}");
         }
         // What is safe stays readable.
@@ -135,15 +130,5 @@ mod tests {
         // The request itself is untouched.
         assert_eq!(req.url.password(), Some("hunter2"));
         assert_eq!(req.headers[0].1, "sid=abc123");
-    }
-
-    #[test]
-    fn credential_headers_are_recognised_whatever_their_case() {
-        for name in ["Cookie", "AUTHORIZATION", " proxy-authorization "] {
-            assert!(is_credential(name), "{name}");
-        }
-        for name in ["Referer", "User-Agent", "X-Cookie"] {
-            assert!(!is_credential(name), "{name}");
-        }
     }
 }

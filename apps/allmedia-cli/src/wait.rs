@@ -5,9 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-use allmedia_core::JobProgress;
+use allmedia_core::{JobId, JobProgress, JobState};
 
-use crate::ui::{Screen, waited};
+use crate::ui::{self, Screen, waited};
 
 const LOOKING: &str = "Looking at the link…";
 
@@ -27,6 +27,18 @@ impl Look {
     /// Says at once that there is something going on.
     pub(crate) fn start(screen: &mut Screen) -> Self {
         screen.passing(LOOKING);
+        Self {
+            since: Instant::now(),
+            next: PATIENCE,
+        }
+    }
+
+    /// Starts again for the page of another item. On a terminal that is shown;
+    /// elsewhere only a wait that is worth a line.
+    pub(crate) fn again(screen: &mut Screen) -> Self {
+        if screen.is_live() {
+            screen.passing(LOOKING);
+        }
         Self {
             since: Instant::now(),
             next: PATIENCE,
@@ -113,6 +125,79 @@ impl Flow {
         } else {
             format!("no data from the server for {time}, still trying")
         })
+    }
+}
+
+/// How often the progress is drawn: in place on a terminal, and as a line of
+/// its own.
+const DRAW_LIVE: Duration = Duration::from_millis(200);
+const DRAW_LINES: Duration = Duration::from_secs(5);
+
+/// Shows how far the download that is running has come.
+#[derive(Debug)]
+pub(crate) struct Meter {
+    /// In bytes per second, 0 for none.
+    limit: u64,
+    flow: Flow,
+    /// The download that `flow` is about.
+    job: Option<JobId>,
+    last_draw: Option<Instant>,
+}
+
+impl Meter {
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            flow: Flow::new(limit),
+            job: None,
+            last_draw: None,
+        }
+    }
+
+    /// Draws `p`, unless that was done a moment ago. `place` is where the
+    /// download stands among several, or empty; what is said of each of those
+    /// at the end is all that has to stay of it.
+    pub(crate) fn draw(
+        &mut self,
+        screen: &mut Screen,
+        place: &str,
+        p: &JobProgress,
+        state: &JobState,
+    ) {
+        if self.job.replace(p.id) != Some(p.id) {
+            self.flow = Flow::new(self.limit);
+        }
+        let now = Instant::now();
+        let silence = self.flow.silence(p, now);
+        let every = if screen.is_live() {
+            DRAW_LIVE
+        } else {
+            DRAW_LINES
+        };
+        if self
+            .last_draw
+            .is_some_and(|last| now.duration_since(last) < every)
+        {
+            return;
+        }
+        self.last_draw = Some(now);
+        let amount = ui::amount(p);
+        if *state == JobState::Finalizing {
+            // Everything is there, so nothing arrives any more.
+            screen.passing(format_args!("{place}{amount}  putting the file together…"));
+        } else if let Some(silence) = silence {
+            // On a line of 80 characters there is room for two of the three.
+            let place = if place.is_empty() {
+                format!("{amount}  ")
+            } else {
+                place.to_owned()
+            };
+            screen.passing(format_args!("{place}{silence}"));
+        } else if place.is_empty() {
+            screen.lasting(ui::status(p));
+        } else {
+            screen.passing(format_args!("{place}{}", ui::status(p)));
+        }
     }
 }
 

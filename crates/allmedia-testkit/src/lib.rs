@@ -154,6 +154,9 @@ pub struct State {
     /// A delay per 16 KiB for single paths, instead of `chunk_delay_ms`
     /// ([`Server::set_chunk_delay`]).
     delays: Mutex<Vec<(String, u64)>>,
+    /// Extra response headers for single paths, as `(path, name, value)`
+    /// ([`Server::set_header`]).
+    headers: Mutex<Vec<(String, String, String)>>,
     /// Counters per path ([`State::active_on`] and its neighbours).
     paths: Mutex<HashMap<String, Arc<PathStats>>>,
     /// The main file's content after [`Server::replace_file`].
@@ -424,6 +427,13 @@ impl Server {
         delays.push((path.to_owned(), delay.as_millis() as u64));
     }
 
+    /// Adds a header to every answer of `path` that has a file in it, such as
+    /// a `Content-Type`, or a `Content-Encoding` for a body that is packed.
+    pub fn set_header(&self, path: &str, name: &str, value: &str) {
+        let mut headers = self.state.headers.lock().unwrap();
+        headers.push((path.to_owned(), name.to_owned(), value.to_owned()));
+    }
+
     /// Holds every transfer on `path` before it has sent more than `after`
     /// bytes (it sends whole pieces of 16 KiB), until the test opens the
     /// [`Gate`]. For whatever a test does in the middle of a download: with a
@@ -688,6 +698,9 @@ async fn handle(
     }
     if let Some(d) = disposition.as_ref().as_ref().filter(|_| is_main) {
         head.push_str(&format!("Content-Disposition: {d}\r\n"));
+    }
+    for (_, name, value) in (state.headers.lock().unwrap().iter()).filter(|h| h.0 == req.path) {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
     socket.write_all(head.as_bytes()).await?;

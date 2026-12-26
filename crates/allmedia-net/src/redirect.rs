@@ -10,28 +10,19 @@ use std::time::Instant;
 use reqwest::{
     Client, Method, Request, Response, StatusCode,
     header::{
-        AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderName,
-        LOCATION, PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
+        CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, LOCATION, TRANSFER_ENCODING,
     },
     redirect::Policy,
 };
 use url::Url;
+
+use crate::SendOptions;
 
 tokio::task_local! {
     /// How many redirects led to the request being sent in this task. Set by
     /// [`execute`] only.
     static FOLLOWED: usize;
 }
-
-/// The headers meant for the site a request was made for, and for no other.
-const FOR_ONE_ORIGIN: [HeaderName; 6] = [
-    AUTHORIZATION,
-    COOKIE,
-    HeaderName::from_static("cookie2"),
-    PROXY_AUTHORIZATION,
-    REFERER,
-    WWW_AUTHENTICATE,
-];
 
 /// The headers that describe a body.
 const ABOUT_THE_BODY: [HeaderName; 4] = [
@@ -102,9 +93,23 @@ impl Kept {
         }
     }
 
+    /// The same request once more. `None` if its body can't be sent again.
+    pub(crate) fn again(&self) -> Option<Request> {
+        self.request.try_clone().filter(|_| !self.without_body)
+    }
+
     /// The request to send after a redirect with `status` to `to`. `None` if
     /// its body would have to be sent again and can't be.
-    pub(crate) fn redirected(self, status: StatusCode, to: Url) -> Option<Request> {
+    ///
+    /// If `to` is on another origin, the headers that are not for that one
+    /// are taken out ([`SendOptions::for_origin`]). They are gone for good:
+    /// what follows is made from the request returned here.
+    pub(crate) fn redirected(
+        self,
+        status: StatusCode,
+        to: Url,
+        options: &SendOptions,
+    ) -> Option<Request> {
         let Self {
             mut request,
             without_body,
@@ -130,7 +135,11 @@ impl Kept {
         }
 
         if to.origin() != request.url().origin() {
-            remove(&mut request, &FOR_ONE_ORIGIN);
+            let stay: Vec<_> = (request.headers().keys())
+                .filter(|name| options.stays(name))
+                .cloned()
+                .collect();
+            remove(&mut request, &stay);
         }
         *request.url_mut() = to;
 
@@ -150,9 +159,17 @@ fn remove(request: &mut Request, names: &[HeaderName]) {
 
 #[cfg(test)]
 mod tests {
-    use reqwest::header::HeaderValue;
+    use reqwest::header::{AUTHORIZATION, COOKIE, HeaderValue, PROXY_AUTHORIZATION, REFERER};
 
     use super::*;
+
+    const FOR_ONE_ORIGIN: [HeaderName; 5] = [
+        AUTHORIZATION,
+        COOKIE,
+        PROXY_AUTHORIZATION,
+        REFERER,
+        HeaderName::from_static("x-own"),
+    ];
 
     fn request(method: Method, url: &str) -> Request {
         let mut request = Request::new(method, Url::parse(url).unwrap());
@@ -164,7 +181,8 @@ mod tests {
     }
 
     fn redirected(request: &Request, status: StatusCode, to: &str) -> Option<Request> {
-        Kept::of(request).redirected(status, Url::parse(to).unwrap())
+        let options = SendOptions::new().for_origin(["X-Own"]);
+        Kept::of(request).redirected(status, Url::parse(to).unwrap(), &options)
     }
 
     #[test]
@@ -236,7 +254,13 @@ mod tests {
         };
         let to = Url::parse("https://files.example/b").unwrap();
         let again = StatusCode::TEMPORARY_REDIRECT;
-        assert!(kept().redirected(again, to.clone()).is_none());
-        assert!(kept().redirected(StatusCode::SEE_OTHER, to).is_some());
+        let options = SendOptions::new();
+        assert!(kept().redirected(again, to.clone(), &options).is_none());
+        assert!(
+            kept()
+                .redirected(StatusCode::SEE_OTHER, to, &options)
+                .is_some()
+        );
+        assert!(kept().again().is_none());
     }
 }

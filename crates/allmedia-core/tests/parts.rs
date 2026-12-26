@@ -5,16 +5,18 @@
 
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, DEFAULT_FORMAT, FailureKind, JobId,
-    JobState, JobView,
+    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
 use allmedia_extract::{ExtractError, types::Format};
 use allmedia_media::{AudioCodec, MediaError};
 use allmedia_store::{JobRecord, ProgressUpdate, Store};
-use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages_logged};
+use allmedia_testkit::{Gate as Hold, Page, Server, ServerConfig, serve, serve_pages_logged};
 use support::{av::*, *};
 
 const VIDEO: &str = "/v.mp4?sig=1";
@@ -32,7 +34,8 @@ const SOUND: &str = "/a.m4a?sig=1";
 /// ```
 const REFUSES_COMPLETION: &[u8] = include_bytes!("fixtures/refuses-completion.sqlite3");
 
-/// Long enough to be stopped on the way: see [`hold_back`].
+/// Long enough to be stopped on the way: see [`Setup::half_way`] and
+/// [`hold_back`].
 const LONG: usize = 9 * 1024 * KIB;
 
 /// One site with one page, and the core that downloads from it.
@@ -43,6 +46,8 @@ struct Setup {
     formats: Arc<Mutex<Vec<Format>>>,
     cfg: CoreConfig,
     core: CoreHandle,
+    /// What keeps a video from getting any further: see [`Setup::half_way`].
+    held: Mutex<Vec<Hold>>,
     dir: TestDir,
 }
 
@@ -57,7 +62,7 @@ impl Setup {
         });
         let dir = temp_dir(name);
         let mut cfg = config(&dir);
-        assert_eq!(cfg.format, DEFAULT_FORMAT);
+        assert_eq!(cfg.format, None, "the best there is");
         cfg.database = Some(dir.join("amd.sqlite3"));
         cfg.extractors = site.registry();
         change(&mut cfg);
@@ -68,6 +73,7 @@ impl Setup {
             formats,
             cfg,
             core,
+            held: Mutex::default(),
             dir,
         }
     }
@@ -100,18 +106,36 @@ impl Setup {
         self.core.add(AddRequest::new(page)).await.unwrap()
     }
 
-    /// A job for a pair whose sound is there and whose video is held back
-    /// part of the way.
+    /// A job for a pair whose sound is complete. The server sends no more than
+    /// 1 MiB of the video on each connection until [`Setup::go_on`].
     async fn half_way(&self) -> JobId {
         self.offer_pair(LONG);
-        hold_back(&self.server);
+        let hold = self.server.hold(VIDEO, 1024 * KIB as u64);
+        self.held.lock().unwrap().push(hold);
         let id = self.add().await;
+        // It has this name when all of it is there.
+        let sound = self.work(id).join("part-1.media");
+        wait_until("the sound", || sound.exists()).await;
         let sound = fixture("aac.m4a").len() as u64;
         wait_for(&self.core, id, "some of the video", |j| {
             j.downloaded > sound + 256 * KIB as u64
         })
         .await;
         id
+    }
+
+    /// The server sends all of the video again. Of the transfers it held,
+    /// nothing more comes.
+    fn go_on(&self) {
+        self.server.cut_connections();
+        for hold in self.held.lock().unwrap().drain(..) {
+            hold.open();
+        }
+    }
+
+    /// Where the parts of a job are.
+    fn work(&self, id: JobId) -> PathBuf {
+        self.dir.join(format!("downloads/.amd-{id}"))
     }
 
     /// The core stops and another one starts with the same database.
@@ -240,7 +264,10 @@ async fn a_linked_stream_of_only_pictures_or_only_sound_is_taken_as_it_is() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_pair_goes_on_after_a_restart() {
-    let mut s = Setup::new("parts-resume", |_| {}).await;
+    // With more, one that is done takes over a piece of what another has
+    // asked for already.
+    let one = |cfg: &mut CoreConfig| cfg.connections = Some(1);
+    let mut s = Setup::new("parts-resume", one).await;
     let id = s.half_way().await;
     s.core.pause(id).await.unwrap();
     let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
@@ -254,7 +281,7 @@ async fn a_paused_pair_goes_on_after_a_restart() {
         (still.state, still.downloaded),
         (JobState::Paused, paused.downloaded)
     );
-    let_through(&s.server);
+    s.go_on();
     let from = s.server.state.range_log.lock().unwrap().len();
     let sound_before = s.requests_to(SOUND);
     let video_before = s.server.state.bytes_served_on(VIDEO);
@@ -263,15 +290,12 @@ async fn a_paused_pair_goes_on_after_a_restart() {
 
     // The sound was complete, and of the video only the rest came.
     assert_eq!(s.requests_to(SOUND), sound_before);
-    let rest = LONG as u64 - (paused.downloaded - sound as u64);
-    let asked: u64 = ranges_since(&s.server, from)
-        .iter()
-        .map(|range| {
-            let (_, end) = range.split_once('-').unwrap();
-            end.parse::<u64>().unwrap() + 1 - range_start(range) as u64
-        })
-        .sum();
-    assert_eq!(asked, rest);
+    let had = paused.downloaded - sound as u64;
+    let rest = LONG as u64 - had;
+    assert_eq!(
+        ranges_since(&s.server, from),
+        [format!("bytes={had}-{}", LONG - 1)]
+    );
     // One byte more: the probe.
     let served = s.server.state.bytes_served_on(VIDEO) - video_before;
     assert!((rest..=rest + 1).contains(&served), "{served} of {rest}");
@@ -284,18 +308,22 @@ async fn a_paused_stream_goes_on_under_a_fresh_link() {
     let old = serve_stream(&s.server, "/hls/", "?sig=1");
     // The last segment is not to be had before the pause.
     let body = padded(fixture("segments/seg2.m4s"), 4 * 1024 * KIB);
-    let slow = "/hls/seg2.m4s?sig=1";
-    s.server.add_body(slow, body.clone(), "\"piece\"");
-    s.server
-        .set_chunk_delay(slow, std::time::Duration::from_millis(100));
+    let last = "/hls/seg2.m4s?sig=1";
+    s.server.add_body(last, body.clone(), "\"piece\"");
+    s.server.hold(last, 1024 * KIB as u64);
     s.offer(vec![hls("hls-720", 720, old)]);
     let id = s.add().await;
-    // A piece has its name once it is complete. Bytes would not tell: those
-    // of the slow one count from the start.
-    let pieces = s.dir.join(format!("downloads/.amd-{id}/part-0"));
-    let complete = ["init.mp4", "seg-000000.m4s", "seg-000001.m4s"];
+    // A piece that is in this list, with the end of its line, is not asked
+    // for again. Bytes would not tell: those of the last one count from the
+    // start.
+    let list = s.work(id).join("part-0/stream.state");
     wait_until("the other pieces", || {
-        complete.iter().all(|name| pieces.join(name).exists())
+        let list = std::fs::read_to_string(&list).unwrap_or_default();
+        let complete = ["init.mp4", "seg-000000.m4s", "seg-000001.m4s"];
+        complete.iter().all(|name| {
+            let mut lines = list.split_inclusive('\n');
+            lines.any(|line| line.starts_with(name) && line.ends_with('\n'))
+        })
     })
     .await;
     s.core.pause(id).await.unwrap();
@@ -335,7 +363,7 @@ async fn removing_with_files_leaves_nothing() {
     gone(id).await;
 
     // While the file is being made.
-    let_through(&s.server);
+    s.go_on();
     s.offer_pair(200 * KIB);
     let id = s.add().await;
     wait_for(&s.core, id, "the finish", is(JobState::Finalizing)).await;
@@ -436,7 +464,7 @@ async fn a_crash_after_the_file_got_its_place_costs_nothing() {
     assert_eq!(now, bytes);
 
     // Once it is saved, the note is not needed any more.
-    s.core.set_max_active(3).await.unwrap();
+    make_room(&s.cfg);
     s.core.shutdown().await.unwrap();
     assert_eq!(s.files(), ["Sunset.mp4"]);
     s.core = Core::spawn(s.cfg.clone()).await.unwrap();
