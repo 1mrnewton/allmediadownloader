@@ -54,8 +54,7 @@ occasions.
 
    | Public half of | goes into | address of |
    |---|---|---|
-   | `allmedia-patches.key` | `Config::keys` for `Patches`, in `allmedia-patches` | `patches.signed`, in `Config::source` |
-   | the same one | `Config::keys` for `ScriptFetcher`, in `allmedia-scripts` | `scripts.signed`, in `Config::source` |
+   | `allmedia-patches.key` | `BUILT_IN`, in `crates/allmedia-core/src/live.rs` | `patches.signed` and `scripts.signed`, in the same place |
    | `allmedia-updates.key` | `Config::keys` for `Updates`, in `allmedia-update` | `update.signed`, in `Config::sources` |
 
    Give no crate the key of another row. A key can sign every kind of file, so
