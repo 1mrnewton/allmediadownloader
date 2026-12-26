@@ -2,8 +2,6 @@
 //!
 //! [`Button`] and [`IconButton`] are whole controls: they take the focus,
 //! show the ring, answer Space and Return and carry a tooltip.
-//! [`primary_button`] gives the bare box of a button to a caller that adds
-//! its own `on_click`; it is not a tab stop.
 
 use gpui::{
     App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, IntoElement, SharedString,
@@ -16,8 +14,8 @@ use super::{
     tooltip::{TooltipExt, tip_text},
 };
 use crate::theme::{
-    BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, CONTROL_MD, CONTROL_SM, MARK, R_MD, Ring, SP_4, SP_6,
-    SP_8, SP_12, SP_16, TEXT_MD_HEAVY, TEXT_MD_STRONG, TEXT_SM_STRONG, TextExt, TextToken, Theme,
+    BORDER, CONTROL_LG, CONTROL_MD, CONTROL_SM, MARK, R_MD, Ring, SP_4, SP_6, SP_8, SP_12, SP_16,
+    TEXT_MD_HEAVY, TEXT_MD_STRONG, TEXT_SM_STRONG, TextExt, TextToken, Theme,
 };
 
 /// The hover group of an icon button, so its glyph can follow the hover.
@@ -544,23 +542,6 @@ fn icon_face(
             icon(icon_name, t.text_secondary)
                 .group_hover(ICON_BUTTON, move |s| s.text_color(primary)),
         )
-}
-
-/// The box of the one primary button of a region. Disabled, it has no fill.
-pub(crate) fn primary_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    enabled: bool,
-    t: &Theme,
-) -> Stateful<Div> {
-    let phase = if enabled {
-        Phase::Ready
-    } else {
-        Phase::Disabled
-    };
-    face(id.into(), ButtonKind::Primary, ButtonSize::Large, phase, t)
-        .min_w(px(BUTTON_PRIMARY_MIN_W))
-        .child(label.into())
 }
 
 #[cfg(test)]

@@ -33,7 +33,7 @@ pub(crate) use {
         BarFill, BarRange, RangeTip, Work, details_bar, details_working_bar, mark_bar, segment_bar,
         working_bar,
     },
-    button::{Button, ButtonKind, ButtonSize, IconButton, hover_label, primary_button},
+    button::{Button, ButtonKind, ButtonSize, IconButton, hover_label},
     choice::{Check, Checkbox, Segmented, check_box},
     dialog::{Dialog, DialogEvent, DialogText},
     field::{Field, FieldEvent, FieldLook, path_field},
