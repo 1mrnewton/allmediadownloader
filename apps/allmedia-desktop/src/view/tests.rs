@@ -8,7 +8,8 @@ use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobProgress, JobS
 use allmedia_ipc::Link;
 use allmedia_testkit::{Server, ServerConfig, serve};
 use gpui::{
-    Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px, size,
+    Bounds, Entity, Modifiers, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 use tokio::runtime::Runtime;
 
@@ -21,7 +22,7 @@ use crate::{
     instance::{Place, add_each, take_place},
     quit::wait_for,
     testing::{Folders, PATIENCE},
-    theme::{ReduceMotion, ThemeChoice},
+    theme::{MS_SCROLLBAR_HIDE, ROW_H, ReduceMotion, ThemeChoice},
     ui::{Dialog, DialogText},
 };
 
@@ -275,6 +276,107 @@ fn failed() -> JobState {
     JobState::Failed {
         reason: "GET https://bob:hunter2@files.test/b.zip?token=tok3n: 403".to_owned(),
     }
+}
+
+// ---- the scrollbar ----------------------------------------------------------
+
+impl Screen<'_> {
+    /// Fifteen or three downloads that are all done, so nothing moves by
+    /// itself. The first of them is the last row.
+    fn fill(&mut self, count: usize) {
+        for at in 0..count {
+            self.show(&format!("{at}.zip"), JobState::Completed);
+        }
+    }
+
+    /// The thumb of the list's scrollbar, while it shows. The window
+    /// remembers where it was last, also when it is gone.
+    fn thumb(&mut self) -> Option<Bounds<Pixels>> {
+        self.cx.run_until_parked();
+        let bar = self.read(|view| view.scrollbar.clone());
+        let is_shown = bar.read_with(self.cx, |bar, _| bar.is_shown());
+        self.cx.debug_bounds("thumb").filter(|_| is_shown)
+    }
+
+    fn wheel(&mut self, down: f32) {
+        let position = self.place("the list").center();
+        self.cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-down))),
+            ..Default::default()
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn rest(&mut self) {
+        let rest = Duration::from_millis(MS_SCROLLBAR_HIDE + 1);
+        self.cx.executor().advance_clock(rest);
+        self.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn the_scrollbar_of_the_list_shows_while_it_is_needed(cx: &mut TestAppContext) {
+    let mut screen = open("scrollbar", cx);
+    screen.fill(15);
+    let list = screen.place("the list");
+    assert!(list.size.height < px(15. * ROW_H));
+    assert_eq!(screen.thumb(), None);
+
+    screen.wheel(ROW_H);
+    let thumb = screen.thumb().expect("a thumb while it scrolls");
+    assert!(list.contains(&thumb.origin) && thumb.top() > list.top());
+    // It is beside what a row has at its end, and not over it.
+    screen.point_at("row 10.zip");
+    assert!(thumb.left() >= screen.place("more 10.zip").right());
+
+    // Further than there is: the thumb is at the end, and so is the last row,
+    // all of it and with no gap under it.
+    screen.wheel(100. * ROW_H);
+    let thumb = screen.thumb().expect("a thumb at the end");
+    let last = screen.place("row 0.zip");
+    assert_eq!(
+        (thumb.bottom(), last.bottom()),
+        (list.bottom(), list.bottom())
+    );
+    assert_eq!(last.size.height, px(ROW_H));
+    screen.rest();
+    assert_eq!(screen.thumb(), None);
+
+    // While the pointer is in its lane, and a moment longer.
+    let lane = point(list.right() - px(2.), list.center().y);
+    screen
+        .cx
+        .simulate_mouse_move(lane, None, Modifiers::default());
+    screen.rest();
+    assert_eq!(screen.thumb(), Some(thumb));
+    screen.point_at("row 0.zip");
+    screen.rest();
+    assert_eq!(screen.thumb(), None);
+
+    // The keyboard and a filter take the list along.
+    screen.focus_list();
+    screen.keys("up");
+    assert!(screen.thumb().is_some());
+    screen.rest();
+    screen.keys("secondary-4");
+    assert_eq!(screen.thumb().expect("a thumb").top(), list.top());
+}
+
+#[gpui::test]
+fn a_short_list_has_no_scrollbar(cx: &mut TestAppContext) {
+    let mut screen = open("scrollbar-none", cx);
+    screen.fill(3);
+    screen.wheel(ROW_H);
+    let list = screen.place("the list");
+    let lane = point(list.right() - px(2.), list.center().y);
+    screen
+        .cx
+        .simulate_mouse_move(lane, None, Modifiers::default());
+    screen.focus_list();
+    screen.keys("down down secondary-4");
+    // Not once in all of that.
+    assert!(!screen.has_drawn("thumb"));
 }
 
 // ---- the row menu -----------------------------------------------------------

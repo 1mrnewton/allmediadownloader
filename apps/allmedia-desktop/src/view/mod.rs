@@ -27,7 +27,7 @@ use crate::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
         SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
-    ui::{Motion, Stage, Toasts, keyboard_root},
+    ui::{Motion, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
 mod choosing;
@@ -107,6 +107,7 @@ pub(crate) struct MainView {
     /// What the menu bar was last set with.
     menus: Option<menus::Labels>,
     scroll: UniformListScrollHandle,
+    scrollbar: Entity<Scrollbar>,
     /// Has the focus when nothing in the window does.
     root_focus: FocusHandle,
     nav_focus: FocusHandle,
@@ -199,7 +200,7 @@ impl MainView {
             }
         });
 
-        let stage = Stage::default();
+        let (stage, scroll) = (Stage::default(), UniformListScrollHandle::new());
         let main = cx.entity();
         let mut view = Self {
             core,
@@ -232,7 +233,8 @@ impl MainView {
             motion: cx.new(|_| Motion::new(stage.clone())),
             stage,
             menus: None,
-            scroll: UniformListScrollHandle::new(),
+            scrollbar: cx.new(|_| Scrollbar::of_list(&scroll)),
+            scroll,
             root_focus: cx.focus_handle(),
             nav_focus,
             list_focus,
@@ -588,7 +590,7 @@ impl MainView {
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
         self.nav_at = filter;
-        self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.scroll_to(0, gpui::ScrollStrategy::Top, cx);
         cx.notify();
     }
 }

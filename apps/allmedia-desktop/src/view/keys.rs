@@ -421,7 +421,7 @@ impl MainView {
     ) {
         cx.set_global(KeyboardNav(true));
         if let Some(at) = self.order().iter().position(|&other| other == id) {
-            self.scroll.scroll_to_item(at, strategy);
+            self.scroll_to(at, strategy, cx);
         }
         cx.notify();
     }
