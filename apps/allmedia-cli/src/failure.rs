@@ -36,10 +36,11 @@ pub(crate) fn explain(job: &JobView, reason: &str, had_data: bool, folder: &Path
         Failed { stop, keep }
     };
     if kind == Some(FailureKind::Disk) && had_data && !folder.is_dir() {
-        // The record stays: it finds the rest when the disk is back.
-        let next = "What was downloaded went with it. If it is on a disk that is not \
-                    connected, connect that and run the same command. Otherwise the \
-                    same command starts over.";
+        // The record stays, as the core may find the rest when the disk is
+        // back. It decides that, so this doesn't promise it.
+        let next = "What was downloaded went with it. If the folder is on a disk that is \
+                    not connected, connect that first. The same command goes on from \
+                    what it finds there, or starts over.";
         let why = format!("the folder {} is gone", folder.display());
         return failed(why, Some(next.into()), true);
     }

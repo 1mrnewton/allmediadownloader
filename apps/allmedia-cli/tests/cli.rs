@@ -1336,7 +1336,7 @@ mod midway {
             .await
             .fails_with(&format!("error: the folder {} is gone\n", out.display()));
         assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
-        let next = "Otherwise the same command starts over.\n";
+        let next = "goes on from what it finds there, or starts over.\n";
         assert!(ran.err.ends_with(next), "{}", ran.err);
         assert!(!goes_on(&sandbox, &server));
     }
@@ -1351,7 +1351,13 @@ mod midway {
             .await
             .fails_with(" is gone\n");
         std::fs::rename(&away, &out).unwrap();
-        assert!(goes_on(&sandbox, &server));
+        // Whether it still trusts the partial file is up to the core. The
+        // download has to work either way.
+        let ran = sandbox.run(&["get", server.url().as_str(), "-c", "2"]).ok();
+        let (_, saved) = ran.err.split_once("Saved ").unwrap();
+        let (saved, _) = saved.split_once(" (16.0 MiB)").unwrap();
+        assert!(std::fs::read(saved).unwrap() == *server.body);
+        assert!(sandbox.files("data").is_empty());
     }
 
     #[cfg(unix)]
@@ -1445,6 +1451,45 @@ mod interrupted {
             std::fs::read(sandbox.path("out/file.bin")).unwrap(),
             *server.body
         );
+    }
+
+    /// As on a disk that is not connected for one run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_is_away_when_the_command_starts() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let server = slow_server(8 * MIB).await;
+        let sandbox = Sandbox::new("disk-away");
+        let (disk, away) = (sandbox.path("disk"), sandbox.path("away"));
+        let folder = disk.join("out");
+        std::fs::create_dir_all(&folder).unwrap();
+        let link = server.url();
+        let shown = folder.to_str().unwrap();
+        let args = ["get", link.as_str(), "-c", "2", "-d", shown];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+
+        std::fs::rename(&folder, &away).unwrap();
+        let rights = |mode| std::fs::set_permissions(&disk, Permissions::from_mode(mode)).unwrap();
+        rights(0o555);
+        // Root may write anywhere, so for root the folder is made again.
+        if std::fs::write(disk.join("probe"), "").is_err() {
+            let ran = sandbox
+                .run(&args)
+                .fails_with(&format!("error: the folder {shown} is gone\n"));
+            assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
+        }
+        rights(0o755);
+        let _ = std::fs::remove_file(disk.join("probe"));
+        std::fs::rename(&away, &folder).unwrap();
+
+        let from = server.state.range_log.lock().unwrap().len();
+        sandbox.run(&args).ok();
+        assert!(!range_starts(&server, from).contains(&0), "it started over");
+        assert_eq!(sandbox.files(""), ["disk/out/file.bin"]);
+        let file = std::fs::read(folder.join("file.bin")).unwrap();
+        assert!(file == *server.body);
     }
 
     #[tokio::test(flavor = "multi_thread")]
