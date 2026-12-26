@@ -23,7 +23,7 @@ use super::bans::Bans;
 use super::config::Timing;
 use super::dht;
 use super::disk::Places;
-use super::exchange::Exchange;
+use super::exchange::{Exchange, Records};
 use super::handle::{PeerInfo, TorrentStats};
 use super::listener::{Arrival, Place, offered};
 use super::swarm::{Counters, Gone, Link, Newcomer, Swarm, Why};
@@ -127,8 +127,11 @@ pub(super) struct Crowd {
     /// They will be in a moment, so nobody is told that we have left.
     is_held: bool,
 
-    /// None before the first check, and none after a failure.
+    /// None before the first check, and none after a failure. It is changed
+    /// with [`set_swarm`](Self::set_swarm).
     pub(super) swarm: Option<Swarm>,
+    /// What the word of peers was worth, while there is no swarm.
+    records: Records,
     peers_made: u64,
     /// The tasks that read from peers and write to them.
     wires: JoinSet<()>,
@@ -200,6 +203,7 @@ impl Crowd {
             is_open: false,
             is_held: false,
             swarm: None,
+            records: Records::default(),
             peers_made: 0,
             wires: JoinSet::new(),
             events,
@@ -268,6 +272,20 @@ impl Crowd {
             swarm.close_all(Why::Leaving);
         }
         self.settle(false)
+    }
+
+    /// Puts another swarm in the place of the last one, or none. Whoever has
+    /// named addresses without anybody there is not forgiven by that.
+    pub(super) fn set_swarm(&mut self, swarm: Option<Swarm>) {
+        if let Some(exchange) = self.exchange() {
+            self.records = std::mem::take(&mut exchange.records);
+        }
+        self.swarm = swarm;
+        let records = std::mem::take(&mut self.records);
+        match self.exchange() {
+            Some(exchange) => exchange.records = records,
+            None => self.records = records,
+        }
     }
 
     /// To be called after [`close`](Self::close) if it will be open again in

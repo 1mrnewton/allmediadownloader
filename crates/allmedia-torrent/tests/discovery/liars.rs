@@ -9,9 +9,10 @@ use std::time::Duration;
 use allmedia_torrent::peer::{Message, MetadataMessage};
 use allmedia_torrent::pex::PexMessage;
 use allmedia_torrent::session::{PeerSource, Session, TorrentRequest, TorrentState};
-use allmedia_torrent::{Magnet, PeerId};
+use allmedia_torrent::storage::{DiskStorage, Selection};
+use allmedia_torrent::{InfoHash, Magnet, PeerId};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::magnets::album;
 use crate::network::{end, name, network, with_dht};
@@ -96,6 +97,24 @@ async fn makes_up_peers(mut peer: Stranger, number: u8, named: Arc<AtomicUsize>)
     peer.hear(|_| None::<()>).await;
 }
 
+/// Five of them, all behind one IP address.
+async fn gossips(info_hash: InfoHash, named: &Arc<AtomicUsize>) -> Vec<Strangers> {
+    let mut gossips = Vec::new();
+    for number in 0..5 {
+        let named = named.clone();
+        let gossip = Strangers::start(info_hash, EXTENDED, move |peer| {
+            makes_up_peers(peer, number, named.clone())
+        });
+        gossips.push(gossip.await);
+    }
+    gossips
+}
+
+/// The most attempts to reach made-up addresses that one IP address can cause:
+/// 50 that lead nowhere, 20 that are under way when it is found out, and 20
+/// that are broken off and made again when the details are here.
+const MADE_UP: u64 = 50 + 20 + 20;
+
 #[tokio::test]
 async fn liars_cost_little_and_change_nothing() {
     let torrent = album();
@@ -124,14 +143,7 @@ async fn liars_cost_little_and_change_nothing() {
         gives_details(peer, size, 1, count.clone(), move |at| piece_of(&right, at))
     })
     .await;
-    let mut gossips = Vec::new();
-    for number in 0..5 {
-        let named = named.clone();
-        let gossip = Strangers::start(info_hash, EXTENDED, move |peer| {
-            makes_up_peers(peer, number, named.clone())
-        });
-        gossips.push(gossip.await);
-    }
+    let gossips = gossips(info_hash, &named).await;
 
     let mut config = config();
     config.timing.connect = Duration::from_millis(300);
@@ -173,12 +185,11 @@ async fn liars_cost_little_and_change_nothing() {
     downloaded(&handle).await;
     assert_same(&torrent, &folder);
 
-    // What it has cost. The bound for the dials: 50 made-up addresses of one
-    // IP address, 50 more that wait and 20 under way when it is found out, and
-    // the 8 peers with real addresses a few times.
+    // What it has cost. The 8 peers with real addresses are dialled a few
+    // times.
     let stats = handle.stats();
     assert!(most_memory < MOST_MEMORY, "{most_memory} bytes");
-    assert!(stats.dials <= 50 + 50 + 20 + 8 * 5, "{} dials", stats.dials);
+    assert!(stats.dials <= MADE_UP + 8 * 5, "{} dials", stats.dials);
     assert!(
         stats.addresses <= 50 + 20 + 8,
         "{} addresses",
@@ -188,6 +199,56 @@ async fn liars_cost_little_and_change_nothing() {
     assert_eq!(liar.connections(), 1);
     drop((liar, half, gossips));
     stop([taker, giver]).await;
+}
+
+#[tokio::test]
+async fn a_liar_is_not_forgiven_when_the_details_are_here() {
+    let torrent = album();
+    let info_hash = torrent.info.info_hash();
+    let named = Arc::new(AtomicUsize::new(0));
+    let gossips = gossips(info_hash, &named).await;
+    let mut config = config();
+    config.timing.connect = Duration::from_millis(300);
+    let taker = Session::start(config).await.unwrap();
+    let mut request = TorrentRequest::magnet(Magnet::new(info_hash));
+    request.peers = gossips.iter().map(|gossip| gossip.address).collect();
+    let handle = taker.add(request).unwrap();
+    let all_heard = async |times: usize| {
+        let end = Instant::now() + LIMIT;
+        while named.load(Ordering::Relaxed) < times * 50_000 {
+            assert!(Instant::now() < end, "{:#?}", handle.stats());
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    all_heard(1).await;
+    until(&handle, "through with them", |stats| stats.dials >= 5 + 50).await;
+
+    // Somebody gives the details and is gone before the files are wanted.
+    let (first, _, _given) = seed(&torrent, |_| {}).await;
+    let source = PeerSource::Caller;
+    let there = [first.local_addr()];
+    handle.add_peers(source, there).await.unwrap();
+    timeout(LIMIT, handle.details()).await.unwrap().unwrap();
+    first.stop().await;
+    let folder = Folder::new();
+    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap();
+    handle.choose(storage, Vec::new()).await.unwrap();
+
+    // All five are dialled again and say it all again.
+    all_heard(2).await;
+    // Time enough for attempts that should not be made.
+    sleep(Duration::from_secs(1)).await;
+    let (second, _, _given) = seed(&torrent, |_| {}).await;
+    let there = [second.local_addr()];
+    handle.add_peers(source, there).await.unwrap();
+    downloaded(&handle).await;
+    assert_same(&torrent, &folder);
+    // The five and the two givers, and the one that has gone up to 10 times
+    // more.
+    let dials = handle.stats().dials;
+    assert!(dials <= MADE_UP + 7 * 2 + 10, "{dials} dials");
+    drop(gossips);
+    stop([taker, first, second]).await;
 }
 
 /// For details that have 30 KiB, seven peers, and what they have sent.

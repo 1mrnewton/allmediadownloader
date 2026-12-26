@@ -360,7 +360,7 @@ impl Torrent {
             Err(error) => return self.fail(error),
         };
         swarm.set_sequential(self.is_sequential);
-        self.crowd.swarm = Some(swarm);
+        self.crowd.set_swarm(Some(swarm));
         self.count_bytes(found.wanted);
         self.was_complete = false;
         self.activate();
@@ -413,7 +413,7 @@ impl Torrent {
         self.leave();
         self.disk.clear();
         // What of it is good is found out by the next check.
-        self.crowd.swarm = None;
+        self.crowd.set_swarm(None);
         for choice in self.choices.drain(..) {
             self.files = choice.files;
             let _ = choice.answer.send(Err(error.clone()));

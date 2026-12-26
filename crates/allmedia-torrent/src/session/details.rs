@@ -198,7 +198,7 @@ impl Seeker {
         // What an earlier search had is gone. That is little: a pause is
         // rare, and details are small.
         let swarm = Swarm::searching(self.wanted.link.info_hash(), rules, seed);
-        self.crowd.swarm = Some(swarm);
+        self.crowd.set_swarm(Some(swarm));
         self.crowd.open();
         self.phase = Phase::Looking;
     }
@@ -206,7 +206,7 @@ impl Seeker {
     /// Closes all connections and lets nobody in.
     fn leave(&mut self) {
         self.crowd.close();
-        self.crowd.swarm = None;
+        self.crowd.set_swarm(None);
     }
 
     fn fail(&mut self, error: Error) {

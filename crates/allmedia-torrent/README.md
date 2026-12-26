@@ -174,7 +174,7 @@ Whatever is slow makes the others wait instead of filling the memory:
 | Attempts to connect at the same time, for a torrent | 20, and 5 to addresses that peers claim to listen at |
 | Attempts to reach an address, in a row | 10; 3 if the DHT named it, 1 if a peer did |
 | Addresses from other peers that wait to be dialled | 50 |
-| Addresses without anybody there that one IP address may name | 50, and 10 more for each at which there was somebody |
+| Addresses without anybody there that one IP address may name, as long as the torrent runs | 50, and 10 more for each at which there was somebody. Then those that wait are forgotten |
 | Addresses banned by a session | 10 000, then the oldest is forgotten |
 | Memory for the details of a magnet link | 32 MiB, for the largest there may be |
 | Details given to a peer | four times the whole, for each connection |
