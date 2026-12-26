@@ -8,7 +8,7 @@ use allmedia_net::NetError;
 #[non_exhaustive]
 pub enum Error {
     /// The server was not reached or the connection broke off. This machine
-    /// may be offline.
+    /// may be offline. The text names the link without its query.
     Network(Arc<NetError>),
     /// The folder can't be read or written.
     Folder(Arc<io::Error>),

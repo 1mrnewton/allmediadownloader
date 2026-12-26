@@ -18,8 +18,12 @@ use allmedia_net::Url;
 use ring::digest::{SHA256, digest};
 
 /// The kinds of signed links whose query says nothing about the file: the
-/// names that have to be there, and those that may be.
-const SIGNATURES: [(&[&str], &[&str]); 5] = [
+/// names that have to be there, and those that may be. Taken from what Amazon
+/// and Google document, on 2026-12-26.
+///
+/// The pictures of TikTok are signed with `x-expires` and `x-signature`, but
+/// carry six more parameters that nobody explains, so they count in full.
+const SIGNATURES: [(&[&str], &[&str]); 4] = [
     // Amazon S3 and everything that speaks its language.
     (
         &["x-amz-signature", "x-amz-credential"],
@@ -27,6 +31,7 @@ const SIGNATURES: [(&[&str], &[&str]); 5] = [
             "x-amz-algorithm",
             "x-amz-date",
             "x-amz-expires",
+            "x-amz-region-set",
             "x-amz-security-token",
             "x-amz-signedheaders",
         ],
@@ -41,12 +46,13 @@ const SIGNATURES: [(&[&str], &[&str]); 5] = [
             "x-goog-signedheaders",
         ],
     ),
-    // The older kind of S3.
-    (&["signature", "awsaccesskeyid", "expires"], &[]),
-    // Amazon CloudFront.
-    (&["signature", "key-pair-id"], &["expires", "policy"]),
-    // The servers TikTok keeps its pictures on.
-    (&["x-signature", "x-expires"], &[]),
+    // Amazon CloudFront, with an end or with a policy. Next to a policy,
+    // `Expires` would be a parameter of the site's own.
+    (
+        &["signature", "key-pair-id", "expires"],
+        &["hash-algorithm"],
+    ),
+    (&["signature", "key-pair-id", "policy"], &["hash-algorithm"]),
 ];
 
 /// The name of a picture: the SHA-256 of its link.
@@ -135,10 +141,9 @@ mod tests {
             "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F1&X-Amz-Date=20261226T000000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=ab",
             "X-Amz-Security-Token=t&X-Amz-Credential=other&X-Amz-Signature=cd",
             "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=c&X-Goog-Date=1&X-Goog-Expires=2&X-Goog-SignedHeaders=host&X-Goog-Signature=ef",
-            "AWSAccessKeyId=AK&Expires=1&Signature=s%3D",
+            "X-Amz-Region-Set=*&X-Amz-Credential=c&X-Amz-Signature=01",
             "Expires=1&Signature=s&Key-Pair-Id=K",
-            "Policy=p&Signature=s&Key-Pair-Id=K",
-            "x-expires=1798243200&x-signature=mfB%2B",
+            "Policy=p&Signature=s&Key-Pair-Id=K&Hash-Algorithm=SHA256",
         ] {
             assert_eq!(key(&format!("https://i.example/a.jpg?{query}")), plain);
             let other = key(&format!("https://i.example/b.jpg?{query}"));
@@ -169,12 +174,13 @@ mod tests {
             "https://i.example/a.jpg?signature=1",
             "https://i.example/a.jpg?x-expires=1",
             // Signed, and something else.
-            "https://i.example/a.jpg?x-expires=1&x-signature=2&id=5",
-            "https://i.example/a.jpg?x-expires=1&x-signature=2&id=6",
-            "https://i.example/a.jpg?AWSAccessKeyId=A&Expires=1&Signature=s&versionId=1",
-            "https://i.example/a.jpg?AWSAccessKeyId=A&Expires=1&Signature=s&versionId=2",
-            // The needed parts of two kinds make none.
-            "https://i.example/a.jpg?x-signature=2&X-Amz-Credential=1",
+            "https://i.example/a.jpg?Expires=1&Signature=s&Key-Pair-Id=K&id=5",
+            "https://i.example/a.jpg?Expires=1&Signature=s&Key-Pair-Id=K&id=6",
+            "https://i.example/a.jpg?Expires=1&Policy=p&Signature=s&Key-Pair-Id=K",
+            "https://i.example/a.jpg?X-Amz-Credential=c&X-Amz-Signature=s&versionId=1",
+            "https://i.example/a.jpg?X-Amz-Credential=c&X-Amz-Signature=s&versionId=2",
+            // Parts of two kinds make none.
+            "https://i.example/a.jpg?X-Goog-Signature=2&X-Amz-Credential=1",
         ];
         for (n, link) in links.iter().enumerate() {
             for other in &links[..n] {
