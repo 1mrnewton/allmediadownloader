@@ -188,20 +188,21 @@ impl Run {
         let (mut job, mut saved) = match old {
             // The last run was cut off just before it tidied up.
             Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
-            Some(job) if same && job.state.can_resume() && job.downloaded > 0 => {
+            // Also what was out of reach last time: its folder may be back.
+            Some(job) if same && job.state.can_resume() && kept(&job) > 0 => {
                 self.core.resume(job.id).await?;
-                let saved = job.downloaded;
+                let saved = kept(&job);
                 (job, Some(saved))
             }
             // Nothing this command can continue, so it starts afresh, with
             // its own options.
             old => {
                 if let Err(e) = self.dest.check_free() {
-                    let nothing = old.is_none_or(|job| job.downloaded == 0);
+                    let nothing = old.is_none_or(|job| kept(&job) == 0);
                     return Ok(End::new(!nothing, Err(e)));
                 }
                 if let Some(job) = old {
-                    if !same && job.downloaded > 0 && !is_finished(&job) {
+                    if !same && kept(&job) > 0 && !is_finished(&job) {
                         eprintln!(
                             "The last run used other headers or another format; \
                              its partial download ({}) is replaced.",
@@ -303,6 +304,13 @@ impl Run {
                 "Paused at {}. Run the same command again to resume.",
                 of_total(&job)
             );
+        } else if job.details.out_of_reach.is_some() {
+            eprintln!(
+                "Stopped. If {} is there with the saved part ({}), \
+                 the same command goes on from it.",
+                self.dest.folder().display(),
+                of_total(&job)
+            );
         } else if job.dest.is_none() {
             eprintln!("Cancelled before the download started.");
             return End::Nothing(Ok(()));
@@ -339,6 +347,14 @@ impl Run {
         let keep = if job.downloaded > 0 {
             eprintln!(
                 "Progress kept ({}). Run the same command to retry.",
+                of_total(job)
+            );
+            true
+        } else if job.details.out_of_reach.is_some() {
+            eprintln!(
+                "{} isn't there now, and the saved part ({}) was in it. \
+                 If it comes back, run the same command to go on from there.",
+                self.dest.folder().display(),
                 of_total(job)
             );
             true
@@ -442,8 +458,17 @@ fn is_finished(job: &JobView) -> bool {
     job.state == JobState::Completed && job.dest.as_ref().is_some_and(|d| d.is_file())
 }
 
+/// The bytes the job has, or had when its folder was last there.
+fn kept(job: &JobView) -> u64 {
+    match job.downloaded {
+        0 => job.details.out_of_reach.unwrap_or(0),
+        bytes => bytes,
+    }
+}
+
+/// [`kept`] in words.
 fn of_total(job: &JobView) -> String {
-    let done = ui::bytes(job.downloaded);
+    let done = ui::bytes(kept(job));
     match job.total {
         Some(t) => format!("{done} of {}", ui::bytes(t)),
         None => done,
