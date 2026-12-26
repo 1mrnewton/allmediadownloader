@@ -137,19 +137,23 @@ fn is_between(c: char) -> bool {
     c.is_whitespace() || "\"'`\\,:=>()[]{}".contains(c)
 }
 
-/// Where the last sign is that something follows, and that a sentence has no
-/// use for: it may be what tells the name of a header from its value.
+/// Where the last sign is that a sentence has no use for: it may be what tells
+/// the name of a header from its value. One that only closes the text, as the
+/// quote behind all of it, does not count.
 fn last_sign(text: &str) -> Option<usize> {
-    let bytes = text.trim_end_matches(is_between).as_bytes();
+    let closes = |c: char| c.is_whitespace() || "\"'`\\,)]}".contains(c);
+    let bytes = text.trim_end_matches(closes).as_bytes();
     (0..bytes.len()).rfind(|&at| {
         let before = at.checked_sub(1).map(|at| bytes[at]);
+        let in_word = before.is_some_and(|b| b.is_ascii_alphanumeric());
         match bytes[at] {
             // `cookie::Jar` is a name in code.
-            b':' => before != Some(b':') && bytes.get(at + 1) != Some(&b':'),
+            b':' if in_word => bytes.get(at + 1) != Some(&b':'),
+            b':' => before != Some(b':'),
             // One behind a letter closes a quote, or is an apostrophe.
-            b'\'' | b'`' => !before.is_some_and(|b| b.is_ascii_alphanumeric()),
+            b'\'' | b'`' => !in_word,
             // A line break or a tab, which a backslash may stand for.
-            c => c.is_ascii_control() || b"\\\"=>([{".contains(&c),
+            c => c.is_ascii_control() || b"\\\";=>([{".contains(&c),
         }
     })
 }
@@ -424,6 +428,9 @@ mod tests {
             ("no \"cookie\" header in\nS", "no \"cookie\" …"),
             ("cookie: this one:\nS", "cookie: …"),
             ("cookie.value: S", "cookie…"),
+            ("bad cookie S==", "bad cookie …"),
+            ("bad cookie ::S", "bad cookie ::…"),
+            ("bad cookie S; Secure", "bad cookie …"),
             ("mail S.cookies@h.test: no", "mail …"),
             ("to ftp:/S-cookie:S@h.test/x\nnext", "to …\nnext"),
             ("cookie::Jar: S\nnext", "cookie::Jar: …\nnext"),
@@ -601,6 +608,8 @@ mod tests {
             "`SECRET`",
             "-> SECRET",
             "SECRET: too long",
+            "SECRET==",
+            "SECRET; Secure; HttpOnly",
             "SECRET (os error 22)",
             "line .a.test\tTRUE\t/\tTRUE\t0\tsid\tSECRET",
         ] {

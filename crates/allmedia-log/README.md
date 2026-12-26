@@ -222,7 +222,7 @@ The user may post it in public, so it holds less than the log:
   the `Debug` form of a `Url`, as `unwrap` and `assert_eq!` print it;
 - the home folder is `~`;
 - what follows the name of a `Cookie` or `Authorization` header goes, unless it
-  is a plain sentence: `the cookie file is damaged` stays. A `:`, `=` or `>`, a
+  is a plain sentence: `the cookie file is damaged` stays. A `:`, `;`, `=` or `>`, a
   quote, a bracket, a tab or a line break anywhere behind the name makes it
   more than that. If a value stands right behind the name and ends on its line,
   as in `cookie: Some("a=b"),`, that line goes, with those below it that are
