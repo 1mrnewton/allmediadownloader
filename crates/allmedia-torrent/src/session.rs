@@ -108,10 +108,20 @@
 //! has to make room when others wait. A connection that asks for a torrent
 //! the session does not have is closed without an answer.
 //!
+//! # Web seeds
+//!
+//! Web servers that have the files are asked for whole pieces beside the
+//! peers, a few at a time, unless `SessionConfig::web_seeds` switches that off
+//! or the feature `webseed` is missing. What they send is checked like
+//! everything else. A server that sends bad pieces, or does not have the files
+//! as they should be, is not asked again. One on this machine or in a private
+//! network is asked only if a tracker of the torrent is there as well. The
+//! README has the rules.
+//!
 //! # Not here yet
 //!
-//! Web seeds are not joined to a session. The DHT is used over IPv4 only.
-//! Connections are not encrypted, and only TCP is spoken.
+//! The DHT is used over IPv4 only. Connections are not encrypted, and only TCP
+//! is spoken.
 
 mod addresses;
 mod bans;
