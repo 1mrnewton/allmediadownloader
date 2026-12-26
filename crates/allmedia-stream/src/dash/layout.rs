@@ -190,7 +190,8 @@ fn section(
     if let Some(init) = &init {
         room.link(&init.url)?;
     }
-    let mut segments = Vec::new();
+    let left = room.max_segments.saturating_sub(room.segments);
+    let mut segments = Vec::with_capacity(list.size_hint().0.min(left));
     let mut seconds = Some(0.0);
     let mut last = None;
     let period = known.map(|known| known.as_secs_f64());
@@ -207,7 +208,9 @@ fn section(
             cause => StreamError::PieceLink { piece, cause },
         })?;
         let segment = Segment {
-            url: segment.url,
+            // A link that was put together has room for up to twice its
+            // length. A copy has none to spare.
+            url: segment.url.clone(),
             range: segment.byte_range,
             start: segment.start,
             duration: segment.duration,
@@ -287,8 +290,9 @@ impl Section {
 
 /// Cuts a file up by the index that was read from it. It stays one whole file
 /// when the index does not fit, or has nothing the period plays. Of a file
-/// that other periods use as well only that is listed. `room` counts the pieces of all such files,
-/// so that their lists stay in bounds before [`layout`] counts everything.
+/// that other periods use as well only that is listed. `room` counts the
+/// pieces of all such files, so that their lists stay in bounds before
+/// [`layout`] counts everything.
 pub(super) fn cut(
     whole: Section,
     index: &SegmentIndex,

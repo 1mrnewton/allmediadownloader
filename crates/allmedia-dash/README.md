@@ -153,12 +153,14 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   `S` has no `t` or does not start later.
 - **Size**: more than `Limits::max_segments` segments in one representation
   (100 000 unless you say otherwise); more than `Limits::max_entries` periods,
-  adaptation sets and representations together (10 000); links of all
-  representations that take more than `Limits::max_resolved_bytes` of memory
-  (64 MiB); more than
-  `Limits::max_elements` XML elements (500 000), nested deeper than
-  `Limits::max_depth` (64); an attribute longer than
-  `Limits::max_attribute_bytes` (65 536) or more than 128 on one element.
+  adaptation sets and representations together (10 000); a text that takes more
+  than `Limits::max_resolved_bytes` of memory (64 MiB) together with all that is
+  copied out of it or made from it, links above all; more than
+  `Limits::max_elements` XML elements (500 000), or nested deeper than
+  `Limits::max_depth` (64); more than `Limits::max_attributes` attributes on all
+  of them together (1 000 000), or more than 128 on one; an attribute longer
+  than `Limits::max_attribute_bytes` (65 536), or one whose name, or the space
+  around its `=`, is longer than 255 bytes (`Limits::MAX_NAME_BYTES`).
 
 `segments()` adds one: a list that goes on to the end of a period with no known
 end. An item of the list is an error when its link cannot be resolved, is too
@@ -183,6 +185,32 @@ period divided by it, rounded up, as the standard says. A manifest that rounds
 its own length up can therefore announce one segment more than there is.
 `SegmentTemplate::last_may_be_missing` says when that is possible.
 
+## How much memory it takes
+
+A text is read into a tree first, and the manifest is made from that. The two
+largest things in it are bounded by number, `Limits::max_elements` and
+`Limits::max_attributes`. An element takes 32 bytes and an attribute 16: where
+in the text they are, and no copy. With both limits used up that is
+500 000 × 32 + 1 000 000 × 16 bytes, 32 MB. The tree goes when the manifest is
+made.
+
+Everything else counts against `Limits::max_resolved_bytes`, 64 MiB: the text
+itself, what is copied out of it, and the manifest that is made from it. Names
+and values stay in the text, except values with an `&` in them and text around
+a comment. Of the manifest the links count, each written out in full, the
+entries of lists and timelines, and the descriptions. A text that grows while
+it is put together counts twice, because it gets up to twice the room it needs,
+a short one counts with the 16 bytes that are the least a piece of memory has,
+and a list with all the entries it has room for. So a manifest takes about
+100 MB at most at the default limits, the tree included.
+
+Long manifests stay well below that. A day in two-second segments is 43 200
+`S` elements in a `SegmentTimeline`. With `t` and `d` on each, pictures, sound
+and a second language come to 130 000 elements and 259 000 attributes, 8 MB,
+and count as 13 MB against the 64 MiB. Eleven such timelines fit in one
+manifest, or seven with an `r` on every `S` as well. Representations usually
+share the timeline of their adaptation set.
+
 ## Protection
 
 Any `ContentProtection` element means DRM. Widevine, PlayReady and FairPlay are
@@ -194,7 +222,8 @@ pictures is reported as clear, and the manifest as a whole as protected.
 Key ids, `pssh` data and licence links are not in the result.
 
 `protection(text)` answers this one question for a manifest that `parse`
-refuses for another reason.
+refuses for another reason. `parse_or_refusal` answers it along with the
+refusal, so that the text is not read a second time.
 
 ## Try it
 

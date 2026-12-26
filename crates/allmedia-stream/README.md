@@ -158,6 +158,14 @@ link ends the fetch with the segment's number.
 - When a manifest names several servers (more than one `BaseURL`), only the
   first is used.
 
+**In which encoding.** That of a byte order mark, else the `charset` in the
+answer's `Content-Type`, else the one in the manifest's own XML declaration
+(`<?xml version="1.0" encoding="ISO-8859-1"?>`), else UTF-8. All encodings that
+browsers know are read. A name they do not know counts as none, in the header
+(`charset=binary`) as in the declaration (EBCDIC, say, or UTF-7). With no name
+that counts, what is not UTF-8 becomes `U+FFFD`. HLS playlists are always
+UTF-8, as their standard says.
+
 **Periods.** Their pieces come one after the other, and the first piece of each
 later period is in `discontinuities`. `periods` says for each when it starts in
 the whole stream, and what to add to the times in its pieces to get the time in
@@ -175,8 +183,8 @@ with the first of them. One of which two periods play the same, all of it or up
 to where both periods end, comes twice, because it is shown twice: an advert,
 say. Anything else that would bring the same part of a file twice ends in
 `StreamError::Unsupported` before the first segment is asked for, such as an
-advert that ends earlier in the same segment the second time. A file that only one period uses
-comes with all its index lists.
+advert that ends earlier in the same segment the second time. A file that only
+one period uses comes with all its index lists.
 
 **Not fetched**: live manifests and those that do not say where the stream ends
 (`StreamError::Live`), and tracks under any `ContentProtection`, of their own
@@ -198,10 +206,10 @@ seg-000002.ts 940 0c11d6a09e3b2f84
 
 The fields are the piece's file name, its size and its identity. A line is
 added only after the piece has its final name. A fetch trusts a line only if
-it is whole, the identity is the one the piece has now, and
-the file is there with exactly that size; any other piece is downloaded
-again. So a file that was deleted, cut short or grown by hand comes again,
-and a folder without its state file proves nothing.
+it is whole, the identity is the one the piece has now, and the file is there
+with exactly that size; any other piece is downloaded again. So a file that
+was deleted, cut short or grown by hand comes again, and a folder without its
+state file proves nothing.
 
 **What makes a piece the same piece.** Two qualities of one video often name
 their segments alike, `720p/seg-0.ts` and `360p/seg-0.ts`, so a piece is
@@ -234,12 +242,28 @@ ended: the folder then holds the recorded pieces, those two files and nothing
 else, and can be fetched into again or deleted. Dropping the future stops a
 fetch too, but nobody waits for the disk work then.
 
+A fetch that ends before its first piece is complete, whether it was
+cancelled, dropped or failed, leaves nothing. It removes its two files again,
+and every folder it created. A folder that was there before stays. There are
+two exceptions:
+
+- When several fetches start on a missing folder at the same moment and none
+  of them brings a piece, the folder may stay, empty and unlocked. One of them
+  created it and another held it last, and that one cannot tell it from a
+  folder that was there before.
+- When the folder holds the pieces of another stream, or of this one under
+  other links and without an identity text, the fetch gives them up as soon as
+  it has the folder: the state file starts anew without them. If it then ends
+  early, their files stay, but nothing says any more that they are complete,
+  and a fetch of that other stream downloads them again.
+
 One fetch at a time writes into a folder, across all processes: it holds a
 system lock on `stream.lock` until its last disk work has ended. Another
-fetch waits up to two seconds for it, which covers one that was just dropped,
-and then ends with `StreamError::Busy`. On a file system that cannot
-lock, such as a network mount without a lock service, this protection is
-missing.
+fetch waits for it, ten seconds unless `FetchOptions::folder_wait` says
+otherwise, and then ends with `StreamError::Busy`. One that was just dropped
+needs a moment of that, or seconds on a busy disk. On a file system that
+cannot lock, such as a network mount without a lock service, this protection
+is missing.
 
 ## When pieces fail
 
@@ -247,6 +271,7 @@ missing.
 |---|---|
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
 | Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
+| A key does not come: no answer, a proxy that fails, 408, 429, 5xx | `aes::Aes128` asks three times, waiting 250 ms, then 500. Any other answer, and a proxy that wants a login, is final |
 | The index of a DASH file still missing after the same retries | The file is fetched whole, or `StreamError::Index`: see [DASH](#dash) |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
 | 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |
@@ -283,14 +308,14 @@ numbers; these are the defaults.
 
 | What | Limit | Past it |
 |---|---|---|
-| Playlist or manifest text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares | `PlaylistTooLarge` |
+| Playlist or manifest text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares; a manifest in another encoding than UTF-8 is counted again as the text it makes | `PlaylistTooLarge` |
 | One link: the playlist's address, as given and after redirects, a piece's, and that of a piece's key | 8 KiB (`max_link_bytes`) | `LinkTooLong` |
 | One link as it stands in the playlist's text | the same 8 KiB, before the playlist is parsed | `PlaylistLinkTooLong` |
-| The memory the playlist's text and its links take, each link written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
+| The memory an HLS playlist's text and its links take, each link written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
 | Segments in a media playlist | 100 000 (`max_segments`) | `TooManySegments` |
 | The segments of a DASH track and their links, all periods together | the same `max_segments` and `max_resolved_bytes`; each link counts twice its length | `TooManySegments`, `LinksTooLarge` |
-| Links of all representations in a manifest | `max_resolved_bytes` | `LinksTooLarge` |
-| Elements, depth and entries of a manifest | the parser's own limits: 500 000, 64 and 10 000 | `Manifest` |
+| The memory a manifest takes beside its elements and attributes: its text, what is copied out of it, the links of all representations, lists and timelines | `max_resolved_bytes`, counted as it is read | `LinksTooLarge` |
+| Elements, their attributes, depth and entries of a manifest | the parser's own limits: 500 000, 1 000 000, 64 and 10 000 | `Manifest` |
 | The index of a DASH file | 4 MiB | the file is fetched whole |
 | Entries in a master playlist | 10 000 (the parser's own limit) | `Playlist` |
 | One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
@@ -313,12 +338,34 @@ letters and digits, so a link that names a host is measured, not guessed.
 fourteen different ways and has each read in a process of its own: measured
 on macOS on 2026-12-25, in debug and release builds, the whole process
 stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
-piece. The test fails at 200 MB.
+piece. The test fails at 220 MB.
 
-For DASH it does the same with eight manifests. On the same day seven of them
-stayed below 145 MB, plan or fetch. The eighth is 16 MiB of elements with
-nothing but attributes, which are all kept until the manifest is read: up to
-200 MB for a plan and 290 MB for a fetch. The test fails at 350 MB there.
+For DASH, `max_resolved_bytes` counts twice. First, while a manifest is read:
+its text, whatever is copied out of it, and all that is made from it. Elements
+and attributes have limits of their own and come to 32 MB at most. Then, once
+text and elements are gone, for the links of the one track that is fetched. So
+the worst manifest is one that uses up all three. In another encoding than
+UTF-8 a text can be three times as long as what the server sent. It has to keep
+to `max_playlist_bytes` like any other.
+
+The test reads thirty manifests that use up one of the limits or several at
+once, measured on macOS on 2026-12-26 in debug and release builds. The whole
+process stayed below 130 MB for a plan and below 200 MB for a fetch; the test
+fails at 220 MB. The most is taken by a manifest of the full 16 MiB that also
+has as many elements and attributes as the parser reads, and whose other tracks
+are large as well: they are still there while the 100 000 links of the track
+are written out. With three long timelines beside the track, 7 579 more
+representations with long names and a text that is not in UTF-8 it is 195 MB,
+and 128 MB for the plan. The others take 167 MB at most. A hundred more, varied
+in what fills them and in how long their texts are, stayed at 188 MB. What is
+refused can take as much as a plan, because the refusal may come last: 126 MB
+when the links come to too much, and 131 MB when the last template of such a
+manifest has no `media`. A text that is too long once it is read takes 84 MB,
+too many periods 70 MB, and nothing but attributes 52 MB.
+
+A day in two-second segments has 43 200 entries in a timeline, with two or
+three attributes on each: pictures, sound and a second language use a quarter
+of the elements and at most two fifths of the attributes.
 
 A whole-file piece must be answered with status 200 and at least one byte.
 Another status that is no error (204, say) and an empty body are failed

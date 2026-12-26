@@ -12,7 +12,8 @@
 //!   failure from the site's, and never prints the secret parts of a link.
 //! - [`Net::send_once`] is for links from a source that must not decide where
 //!   this machine connects to: it asks before a connection is opened.
-//! - [`decode_text`] reads a page as text in the encoding it is in.
+//! - [`decode_text`] reads a page as text in the encoding it is in, and
+//!   [`names_encoding`] says whether the `Content-Type` alone tells which.
 //!
 //! A [`NetResponse`] keeps its host permit until it is dropped, so a slot stays
 //! taken for the whole time a body is being downloaded, not only while headers
@@ -30,7 +31,7 @@ mod proxy;
 mod redirect;
 mod retry;
 
-pub use charset::decode_text;
+pub use charset::{decode_text, names_encoding};
 pub use client::{Net, NetResponse};
 pub use config::{DEFAULT_USER_AGENT, NetConfig};
 pub use error::NetError;

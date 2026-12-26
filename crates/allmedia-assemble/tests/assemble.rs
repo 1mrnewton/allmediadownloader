@@ -2,7 +2,15 @@
 
 mod support;
 
-use std::{fs, path::PathBuf, sync::Arc, sync::atomic::Ordering, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use allmedia_assemble::{
     AssembleError, Assembler, Assembly, Finish, Outcome, Part, Phase, StreamFetch, discard,
@@ -576,11 +584,12 @@ async fn an_expired_stream_carries_on_with_a_fresh_link() {
     world.clean_up();
 }
 
-/// A stream whose folder is held by somebody else for the first few times.
+/// A stream whose folder somebody else holds when the fetch begins.
 #[derive(Debug)]
 struct Held {
     stream: Arc<dyn StreamFetch>,
-    times: std::sync::atomic::AtomicUsize,
+    lock: Arc<Mutex<Option<fs::File>>>,
+    fetches: Arc<AtomicUsize>,
 }
 
 impl StreamFetch for Held {
@@ -589,25 +598,44 @@ impl StreamFetch for Held {
         folder: &'a std::path::Path,
         options: FetchOptions,
     ) -> BoxFuture<'a, Result<Fetched, StreamError>> {
-        if self.times.load(Ordering::SeqCst) == 0 {
-            return self.stream.fetch(folder, options);
-        }
-        self.times.fetch_sub(1, Ordering::SeqCst);
-        let folder = folder.to_owned();
-        Box::pin(async move { Err(StreamError::Busy { folder }) })
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        fs::create_dir_all(folder).expect("a folder");
+        let file = fs::File::create(folder.join("stream.lock")).expect("a lock file");
+        file.lock().expect("locked");
+        *self.lock.lock().expect("no panic") = Some(file);
+        self.stream.fetch(folder, options)
     }
 }
 
+/// The fetch waits for its folder by itself, and nobody waits a second time
+/// after that.
 #[tokio::test]
-async fn a_folder_that_is_about_to_be_free_is_waited_for() {
+async fn a_folder_that_is_held_is_waited_for_once() {
     let world = World::new("held", 10, Duration::ZERO).await;
-    let held = Held {
-        stream: Arc::new(world.assembler.hls(world.request())),
-        times: 3.into(),
-    };
-    let assembly = world.merge(vec![Part::stream(Arc::new(held), vec![h264()])]);
-    let handle = world.assembler.start(assembly, None);
-    assert!(result(handle.wait().await.expect("finished")) == world.joined(MP4));
+    for (wait, freed) in [(Duration::ZERO, false), (Duration::from_secs(3600), true)] {
+        let (lock, fetches) = (Arc::default(), Arc::default());
+        let held = Held {
+            stream: Arc::new(world.assembler.hls(world.request())),
+            lock: Arc::clone(&lock),
+            fetches: Arc::clone(&fetches),
+        };
+        let mut assembly = world.merge(vec![Part::stream(Arc::new(held), vec![h264()])]);
+        assembly.options.streams.folder_wait = wait;
+        world.forget();
+        let handle = world.assembler.start(assembly, None);
+        if freed {
+            while !world.requests().iter().any(|path| path.contains(".m3u8")) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            lock.lock().expect("no panic").take();
+            assert!(result(handle.wait().await.expect("finished")) == world.joined(MP4));
+        } else {
+            let error = handle.wait().await.expect_err("busy");
+            assert!(error.to_string().contains("another download"), "{error}");
+            discard(&world.work()).await.expect("removed");
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
     world.clean_up();
 }
 

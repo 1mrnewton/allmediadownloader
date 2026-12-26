@@ -97,8 +97,9 @@ pub enum StreamError {
         limit: usize,
     },
     /// The playlist's text and its links, each written out in full, would
-    /// take more memory than [`Limits::max_resolved_bytes`]. The playlist was not
-    /// parsed.
+    /// take more memory than [`Limits::max_resolved_bytes`]. An HLS playlist
+    /// was not parsed. Of a DASH manifest, the reading stopped there, or the
+    /// list of the track's pieces was not made to its end.
     ///
     /// [`Limits::max_resolved_bytes`]: crate::Limits::max_resolved_bytes
     LinksTooLarge {
@@ -189,7 +190,14 @@ pub enum StreamError {
         /// The folder.
         folder: PathBuf,
     },
-    /// The caller cancelled the fetch. Complete pieces stay in the folder.
+    /// The caller cancelled the fetch. Nothing is made or locked any more.
+    ///
+    /// Complete pieces of the stream stay in the folder. If there are none,
+    /// the fetch leaves nothing of its own, neither files nor a folder it
+    /// made. Two things can be left all the same: an empty folder, when
+    /// several fetches started on a missing one at the same moment, and the
+    /// files of another stream that were there before, but without the state
+    /// file that listed them.
     Cancelled,
 }
 
@@ -332,7 +340,7 @@ impl fmt::Display for StreamError {
             ),
             Self::LinksTooLarge { limit } => write!(
                 f,
-                "the playlist's links, written out in full, take more than {limit} bytes"
+                "the playlist's text and links, written out in full, take more than {limit} bytes"
             ),
             Self::TooManySegments { limit } => {
                 write!(f, "the playlist has more than {limit} segments")

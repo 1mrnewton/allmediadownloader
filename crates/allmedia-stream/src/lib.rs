@@ -1,10 +1,10 @@
 //! Brings the pieces of an HLS or DASH stream to disk.
 //!
-//! This crate reads a stream's playlist or manifest and downloads its pieces into a
-//! folder: the initialization section and every segment, several at a time,
-//! each under a temporary name until it is complete. It does not join them:
-//! what comes back is the list of files in playback order, for a muxer to
-//! take from there.
+//! This crate reads a stream's playlist or manifest and downloads its pieces
+//! into a folder: the initialization section and every segment, several at a
+//! time, each under a temporary name until it is complete. It does not join
+//! them: what comes back is the list of files in playback order, for a muxer
+//! to take from there.
 //!
 //! - [`plan`] fetches one playlist and says what it is. A master playlist
 //!   comes back as its variants and audio tracks, with absolute links.
@@ -49,6 +49,7 @@ mod disk;
 mod error;
 mod estimate;
 mod fetch;
+mod folder;
 mod limits;
 mod pieces;
 mod plan;
@@ -66,6 +67,11 @@ pub use request::StreamRequest;
 
 /// The URL type of this crate's API, from the `url` crate.
 pub use url::Url;
+
+/// The server of the tests in `tests/`, for those that need to see inside.
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 /// The example in the README is compiled with the doc tests.
 #[cfg(doctest)]

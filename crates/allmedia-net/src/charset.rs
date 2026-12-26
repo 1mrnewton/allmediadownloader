@@ -4,7 +4,7 @@
 //! in a browser: a byte order mark, the `Content-Type`, what the page says of
 //! itself, and only then a guess.
 
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252, X_USER_DEFINED};
+use encoding_rs::{CoderResult, Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252, X_USER_DEFINED};
 use reqwest::header::HeaderValue;
 
 /// How far into a page its own word for its encoding is looked for. The HTML
@@ -30,13 +30,48 @@ pub fn decode_text(mut body: Vec<u8>, content_type: Option<&HeaderValue>) -> Str
     let (encoding, mark) =
         Encoding::for_bom(&body).unwrap_or_else(|| (encoding_of(&body, content_type), 0));
     if encoding != UTF_8 {
-        let (text, _) = encoding.decode_without_bom_handling(&body[mark..]);
-        return text.into_owned();
+        return decode(encoding, &body[mark..]);
     }
     body.drain(..mark);
     // Nearly every page: checked, not copied.
-    String::from_utf8(body)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    String::from_utf8(body).unwrap_or_else(|error| decode(UTF_8, error.as_bytes()))
+}
+
+/// `body` as text, in as much memory as the text takes: how long it becomes is
+/// found out first. The most it could become is three times the body, and for
+/// a large one that is a lot to hold for nothing.
+fn decode(encoding: &'static Encoding, body: &[u8]) -> String {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut part = [0; 4096];
+    let (mut rest, mut length) = (body, 0);
+    loop {
+        let (result, read, written, _) = decoder.decode_to_utf8(rest, &mut part, true);
+        rest = &rest[read..];
+        length += written;
+        if result == CoderResult::InputEmpty {
+            break;
+        }
+    }
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut text = String::with_capacity(length + SPARE);
+    let mut rest = body;
+    loop {
+        let (result, read, _) = decoder.decode_to_string(rest, &mut text, true);
+        rest = &rest[read..];
+        if result == CoderResult::InputEmpty {
+            return text;
+        }
+        text.reserve_exact(SPARE);
+    }
+}
+
+/// Room for a few signs more: a decoder stops when the next one might not fit.
+const SPARE: usize = 16;
+
+/// Whether a `Content-Type` names an encoding that [`decode_text`] knows. If
+/// not, a caller who knows better what the body is can look in it for one.
+pub fn names_encoding(content_type: &HeaderValue) -> bool {
+    charset_in(content_type.as_bytes()).is_some()
 }
 
 /// The encoding of a body without a byte order mark.
@@ -324,6 +359,8 @@ mod tests {
             ("", "none"),
         ] {
             assert_eq!(name(charset_in(header.as_bytes())), want, "{header}");
+            let header = HeaderValue::from_str(header).expect("header");
+            assert_eq!(names_encoding(&header), want != "none", "{header:?}");
         }
     }
 

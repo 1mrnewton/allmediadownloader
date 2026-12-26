@@ -91,7 +91,8 @@ async fn the_number_at_once_is_the_callers_choice() {
         let vod = Arc::new(Vod::ts(12));
         let server = Server::start({
             let vod = Arc::clone(&vod);
-            move |request| vod.reply(request).delay(Duration::from_millis(10))
+            // Long enough for two to meet, on a busy machine too.
+            move |request| vod.reply(request).delay(Duration::from_millis(50))
         })
         .await;
         let folder = support::folder(&format!("parallel-{parallel}"));

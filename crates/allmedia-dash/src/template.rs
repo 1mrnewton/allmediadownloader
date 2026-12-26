@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use crate::Limits;
 use crate::error::DashError;
+use crate::room::ALLOCATION;
 
 /// The longest a 64-bit number is written.
 const MAX_DIGITS: usize = 20;
@@ -127,13 +128,13 @@ impl Template {
         Ok(Self { parts })
     }
 
-    /// The memory it takes, apart from room that was left over.
+    /// The memory it takes, with room that was left over.
     pub(crate) fn bytes(&self) -> usize {
         let text = |part: &Part| match part {
-            Part::Text(text) => text.len(),
+            Part::Text(text) => ALLOCATION + text.capacity(),
             Part::Number(_) | Part::Time(_) => 0,
         };
-        let parts = self.parts.len() * size_of::<Part>();
+        let parts = self.parts.capacity() * size_of::<Part>();
         parts + self.parts.iter().map(text).sum::<usize>()
     }
 

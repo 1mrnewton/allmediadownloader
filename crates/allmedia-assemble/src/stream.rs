@@ -28,6 +28,8 @@ use allmedia_stream::{
 /// - It stops promptly when [`FetchOptions::cancel`] is used, returns
 ///   [`StreamError::Cancelled`] once nothing touches the folder any more,
 ///   and keeps the complete pieces.
+/// - A folder that a fetch before it still holds is waited for, as long as
+///   [`FetchOptions::folder_wait`] says. [`StreamError::Busy`] is final.
 /// - Every byte goes through [`FetchOptions::throttle`], and progress to
 ///   [`FetchOptions::progress`].
 pub trait StreamFetch: Send + Sync + fmt::Debug {
