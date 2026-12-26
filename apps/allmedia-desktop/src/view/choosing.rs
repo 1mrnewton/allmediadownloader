@@ -183,13 +183,13 @@ impl MainView {
         let core = self.core.clone();
         let look = cx.spawn(async move |this, cx| {
             let found = core.choices(id).await;
-            let _ = this.update(cx, |this, cx| match found.as_ref().map(quality::found) {
+            let _ = this.update(cx, |this, cx| match quality::found(found) {
                 Ok(Found::Sheet(offer)) => {
                     this.note_title(id, &offer, cx);
                     this.leave_to_user(id, cx);
                 }
                 Ok(Found::Take(answer)) => this.take(id, answer, cx),
-                Err(e) => this.cannot_ask(id, e, cx),
+                Err(e) => this.cannot_ask(id, &e, cx),
             });
         });
         self.choosing.looks.insert(id, look);
@@ -346,7 +346,7 @@ impl MainView {
             self.next_sheet(window, cx);
             return;
         }
-        let offer = match found.as_ref().map(quality::found) {
+        let offer = match quality::found(found) {
             Ok(Found::Sheet(offer)) => {
                 self.note_title(id, &offer, cx);
                 *offer
@@ -357,7 +357,7 @@ impl MainView {
                 return;
             }
             Err(e) => {
-                self.cannot_ask(id, e, cx);
+                self.cannot_ask(id, &e, cx);
                 self.end_round(window, cx);
                 return;
             }
@@ -511,14 +511,14 @@ impl MainView {
             cx,
             async move || core.choices(id).await,
             move |this, sheet, found, window, cx| {
-                match found.as_ref().map(quality::found) {
+                match quality::found(found) {
                     Ok(Found::Sheet(offer)) => {
                         sheet.update(cx, |sheet, cx| sheet.set_offer(*offer, cx));
                         return;
                     }
                     Ok(Found::Take(answer)) => this.take(id, answer, cx),
                     Err(e) => {
-                        this.cannot_ask(id, e, cx);
+                        this.cannot_ask(id, &e, cx);
                         this.choosing.questions.stop();
                     }
                 }

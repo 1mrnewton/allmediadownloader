@@ -34,8 +34,15 @@ pub(super) enum Found {
     Take(CoreChoice),
 }
 
-pub(super) fn found(found: &Inspection) -> Found {
-    match found {
+/// What to do about what the core found. An error is why there is nothing to
+/// be done: no sheet opens for something that can't be downloaded at all.
+pub(super) fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreError> {
+    Ok(match found? {
+        Inspection::Media {
+            info,
+            pick: Err(why),
+            ..
+        } if is_out_of_reach(&info) => return Err(CoreError::Failed(why)),
         // There is no sheet for several videos yet. So every one of them is
         // taken, as where there is no window.
         Inspection::Playlist(list) => Found::Take(CoreChoice::Items {
@@ -44,11 +51,21 @@ pub(super) fn found(found: &Inspection) -> Found {
         }),
         // A file is what it is. It only gets here if the link led to
         // something else before.
-        found => match offer(found) {
+        found => match offer(&found) {
             Some(offer) => Found::Sheet(Box::new(offer)),
             None => Found::Take(CoreChoice::Selector(DEFAULT_FORMAT.to_owned())),
         },
-    }
+    })
+}
+
+/// Whether the app can take none of the formats, whatever is installed.
+fn is_out_of_reach(info: &MediaInfo) -> bool {
+    info.drm || info.formats.iter().all(is_dash)
+}
+
+/// A part of a DASH stream, which the core can't take yet.
+fn is_dash(format: &Format) -> bool {
+    format.protocol == Protocol::Dash || format.track.is_some()
 }
 
 /// What the page calls it, as the sheet has it.
@@ -182,7 +199,7 @@ fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
     let mut formats: Vec<Format> = info
         .formats
         .iter()
-        .filter(|f| f.protocol != Protocol::Dash && f.track.is_none())
+        .filter(|format| !is_dash(format))
         .cloned()
         .collect();
     if preset == Preset::Audio {

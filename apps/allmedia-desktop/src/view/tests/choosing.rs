@@ -740,6 +740,30 @@ fn a_page_that_cannot_be_read_any_more_fails_in_its_row(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn no_sheet_opens_for_what_cannot_be_downloaded_at_all(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-protected", cx);
+    screen.write("the next link");
+    screen.hand_over("talk");
+    let id = screen.until_waits("talk");
+    let ground = screen.quit();
+    // The site has put it under protection since.
+    let link = ground.server.url_for("/low.mp4");
+    site.set(move |page| {
+        let mut info = media(page, vec![format("low", 360, &link)]);
+        info.drm = true;
+        Ok(Extraction::Media(Box::new(info)))
+    });
+    let config = site.config(&ground);
+    let mut screen = open_on(ground, config, cx);
+    screen.until_waits("talk");
+    screen.click("choose talk");
+    screen.until_state(id, "Failed");
+    let sentence = "This video is DRM-protected and can’t be downloaded.";
+    assert_eq!(screen.why(id), sentence);
+    assert!(!screen.read(|view| view.choosing.is_open()));
+}
+
+#[gpui::test]
 fn a_list_is_taken_whole_without_a_question(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-list", cx);
     let paths = ["/one.bin", "/two.bin", "/three.bin"];
