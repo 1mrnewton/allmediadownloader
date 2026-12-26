@@ -83,6 +83,17 @@ impl Answer {
         let refusal = Refusal::about(&self.secrets, Reason::Declined, message);
         self.reply.send(Reply::Refused(refusal)).is_ok()
     }
+
+    /// As [`Answer::refuse`], with a sentence of the app's own. It has nothing
+    /// of the request in it, so it arrives whole, also where it says how a
+    /// link begins.
+    pub fn refuse_with(self, sentence: &'static str) -> bool {
+        let refusal = Refusal {
+            reason: Reason::Declined,
+            message: sentence.to_owned(),
+        };
+        self.reply.send(Reply::Refused(refusal)).is_ok()
+    }
 }
 
 impl fmt::Debug for Answer {
