@@ -800,7 +800,11 @@ mod tests {
         const FACTS: &str = "MP4 · H.264 · AAC";
         let [low, high] = ["low.mp4", "high.mp4"].map(bare);
         assert_eq!(shown(&[low.clone(), high.clone()]), ["low.mp4", "high.mp4"]);
-        assert_eq!(shown(&[low.clone()]), [FACTS], "alone it needs no name");
+        assert_eq!(
+            shown(std::slice::from_ref(&low)),
+            [FACTS],
+            "alone it needs no name"
+        );
 
         // One word of the page is enough.
         let mut told = high;
