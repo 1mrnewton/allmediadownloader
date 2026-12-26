@@ -183,6 +183,7 @@ async fn a_database_from_before_the_details_loads_and_its_jobs_run() {
         {
             let mut d = JobDetails::default();
             d.host = Some("127.0.0.1".into());
+            d.folder = Some(dir.join("downloads"));
             d
         },
         "a failure from before has words but no kind"
