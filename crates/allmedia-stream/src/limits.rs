@@ -10,7 +10,9 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// The most bytes of playlist text that are read. The default is 16 MiB.
-    /// The text is held in memory while it is parsed.
+    /// The text is held in memory while it is parsed. A DASH manifest in
+    /// another encoding than UTF-8 becomes up to three times as long as it was
+    /// sent, so its text has to keep to the limit once more after that.
     pub max_playlist_bytes: u64,
     /// The most bytes a link may have: the playlist's own address, as given
     /// and as it is after redirects, and the link of every piece. The

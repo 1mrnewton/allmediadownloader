@@ -264,7 +264,7 @@ async fn read_manifest(
 
 fn parse(answer: Answer, limits: &Limits) -> Result<Manifest, StreamError> {
     let url = answer.url.clone();
-    let text = answer.into_manifest();
+    let text = answer.into_manifest(limits)?;
     let parser_limits = allmedia_dash::Limits {
         max_segments: limits.max_segments,
         max_resolved_bytes: limits.max_resolved_bytes,

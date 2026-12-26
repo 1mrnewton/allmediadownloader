@@ -300,7 +300,7 @@ numbers; these are the defaults.
 
 | What | Limit | Past it |
 |---|---|---|
-| Playlist or manifest text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares | `PlaylistTooLarge` |
+| Playlist or manifest text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares; a manifest in another encoding than UTF-8 is counted again as the text it makes | `PlaylistTooLarge` |
 | One link: the playlist's address, as given and after redirects, a piece's, and that of a piece's key | 8 KiB (`max_link_bytes`) | `LinkTooLong` |
 | One link as it stands in the playlist's text | the same 8 KiB, before the playlist is parsed | `PlaylistLinkTooLong` |
 | The memory an HLS playlist's text and its links take, each link written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |

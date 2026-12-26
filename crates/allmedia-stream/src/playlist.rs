@@ -46,14 +46,22 @@ impl Answer {
     /// XML declaration names, else in UTF-8. A name that stands for no
     /// encoding counts as none, wherever it is.
     ///
-    /// The text takes at most three bytes for each one of the body, like that
-    /// of a body that is no text at all.
-    pub(crate) fn into_manifest(self) -> String {
+    /// # Errors
+    ///
+    /// [`StreamError::PlaylistTooLarge`] when the text is longer than
+    /// [`Limits::max_playlist_bytes`]. A sign of one byte can take three in
+    /// it, so a body within the limit can bring a text far past it.
+    pub(crate) fn into_manifest(self, limits: &Limits) -> Result<String, StreamError> {
         let content_type = self
             .content_type
             .filter(names_encoding)
             .unwrap_or_else(|| type_by_declaration(&self.body));
-        decode_text(self.body, Some(&content_type))
+        let text = decode_text(self.body, Some(&content_type));
+        let limit = limits.max_playlist_bytes;
+        if text.len() as u64 > limit {
+            return Err(StreamError::PlaylistTooLarge { limit });
+        }
+        Ok(text)
     }
 }
 
@@ -211,7 +219,7 @@ mod tests {
             content_type: (!content_type.is_empty()).then(|| content_type.parse().unwrap()),
             url: Url::parse("https://media.example/m.mpd").unwrap(),
         };
-        answer.into_manifest()
+        answer.into_manifest(&Limits::default()).unwrap()
     }
 
     /// A manifest with one letter outside ASCII, written as `letter`.
@@ -294,6 +302,34 @@ mod tests {
         for content_type in ["", "text/xml; charset=windows-1251"] {
             let marked = text(&body, content_type);
             assert_eq!(marked, format!("{latin}<MPD id='\u{e9}'/>"));
+        }
+    }
+
+    /// The size limit is for what was sent and for the text it makes.
+    #[test]
+    fn a_manifest_that_is_too_long_once_it_is_read_is_refused() {
+        let windows = "<?xml version='1.0' encoding='windows-1252'?>";
+        for (declaration, letter) in [(windows, 0x80), ("", 0xff)] {
+            // Three bytes in the text for each of these.
+            let body = manifest(declaration, &[letter; 100]);
+            let read = |max_playlist_bytes: usize| {
+                let answer = Answer {
+                    body: body.clone(),
+                    content_type: None,
+                    url: Url::parse("https://media.example/m.mpd").unwrap(),
+                };
+                answer.into_manifest(&Limits {
+                    max_playlist_bytes: max_playlist_bytes as u64,
+                    ..Limits::default()
+                })
+            };
+            let length = body.len() + 200;
+            assert_eq!(read(length).unwrap().len(), length);
+            let refused = read(length - 1).unwrap_err();
+            assert!(
+                matches!(refused, StreamError::PlaylistTooLarge { limit } if limit == length as u64 - 1),
+                "{refused}"
+            );
         }
     }
 

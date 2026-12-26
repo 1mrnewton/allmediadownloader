@@ -386,12 +386,20 @@ fn manifests() -> Vec<(&'static str, usize, String)> {
     ]
 }
 
-/// As many bytes as a manifest may have.
+/// As many bytes as a manifest may have, as it is sent and as text.
 const LONGEST: usize = 16 * 1024 * 1024;
 
-/// A manifest in windows-1252 with the track `v`: this in front of the track,
-/// and as often as the manifest has room for it. There, a euro sign is one
-/// byte, and three in the text made from it.
+/// The euro sign in windows-1252: one byte, and three in the text made of it.
+const EURO: u8 = 0x80;
+
+/// How long the text of these bytes is.
+fn text_length(bytes: &[u8]) -> usize {
+    bytes.len() + 2 * bytes.iter().filter(|byte| **byte == EURO).count()
+}
+
+/// A manifest in windows-1252 with the track `v`. In front of the track stands
+/// `head`, then `inside`, and then `again` as often as the text has room for
+/// it.
 fn euros(head: &str, inside: &[u8], again: &[u8]) -> Vec<u8> {
     let template = "<SegmentTemplate media='$Number%09d$' duration='1'/>";
     euros_before(template, head, inside, again)
@@ -408,19 +416,77 @@ fn euros_before(segments: &str, head: &str, inside: &[u8], again: &[u8]) -> Vec<
          </Representation></AdaptationSet></Period></MPD>"
     );
     let mut body = [head.as_bytes(), inside].concat();
-    let left = LONGEST - body.len() - tail.len();
-    body.extend(again.repeat(left / again.len()));
+    let left = LONGEST.saturating_sub(text_length(&body) + tail.len());
+    body.extend(again.repeat(left / text_length(again)));
     body.extend(tail.as_bytes());
     body
 }
 
+/// One long address and one template for everything, `inside` once and `junk`
+/// 489 000 times: elements that are of no use, but have to be read. All of the
+/// short texts in them have an `&`, and so are copied.
+fn beside_an_address(declaration: &str, letters: usize, inside: &str, junk: &str) -> Vec<u8> {
+    let address = "b".repeat(letters);
+    format!(
+        "{declaration}<MPD mediaPresentationDuration='PT100000S'><BaseURL>{address}/v</BaseURL>\
+         <Period><SegmentTemplate media='$Number$' initialization='i' duration='1'/>{inside}{}",
+        junk.repeat(489_000)
+    )
+    .into_bytes()
+}
+
+/// 9 900 encodings of one set, and then more periods than there may be.
+fn many_periods(declaration: &str, text: &[u8]) -> Vec<u8> {
+    let encodings = (0..9_900).map(|index| format!("<Representation id='r{index}'/>"));
+    let set = format!(
+        "<AdaptationSet>{}</AdaptationSet></Period>",
+        encodings.collect::<String>()
+    );
+    let mut body = beside_an_address(declaration, 4_090, &set, "<Period a='&' b='&'>&</Period>");
+    let first = body
+        .windows(12)
+        .position(|part| part == b"<Period a='&")
+        .unwrap();
+    body.splice(
+        first..first,
+        [b"<Period><x>", text, b"</x></Period>"].concat(),
+    );
+    body.extend(b"</MPD>");
+    body
+}
+
+/// 4 900 sets with one encoding each, and the track `v` with an address of its
+/// own.
+fn many_sets(letters: usize) -> Vec<u8> {
+    let sets = (0..4_900)
+        .map(|index| format!("<AdaptationSet><Representation id='r{index}'/></AdaptationSet>"));
+    let sets: String = sets.collect();
+    let mut body = beside_an_address("", letters, &sets, "<x a='&' b='&'>&</x>");
+    // As long as 100 000 links may be.
+    let own = "l".repeat(298);
+    let track = format!(
+        "<AdaptationSet mimeType='video/mp4'><Representation id='v'><BaseURL>/{own}/</BaseURL>\
+         <SegmentTemplate media='$Number%09d$' duration='1'/></Representation></AdaptationSet>\
+         </Period></MPD>"
+    );
+    body.extend(track.as_bytes());
+    body
+}
+
+/// How a manifest ends that is read, and those that are not.
+const READ: Option<&str> = None;
+const TOO_LONG: Option<&str> = Some("the playlist is larger than 16777216 bytes");
+const TOO_MUCH: Option<&str> = Some("written out");
+const TOO_MANY: Option<&str> = Some("more than 10000 periods");
+
 /// Manifests that take more than one limit at a time, or a part of one in a
-/// way that is not seen from their length. Those that end as `true` says are
-/// read, and the others are refused.
-fn hostile() -> Vec<(&'static str, usize, Vec<u8>, bool)> {
-    let euro = |count: usize| [0x80].repeat(count);
+/// way that is not seen from their length. With each goes what the refusal
+/// says, or [`READ`].
+fn hostile() -> Vec<(&'static str, usize, Vec<u8>, Option<&'static str>)> {
+    let euro = |count: usize| [EURO].repeat(count);
     let value = |bytes: &[u8]| [b"<x a='&", bytes, b"'/>"].concat();
     let part = [euro(2000), b"<!---->".to_vec()].concat();
+    let parts = [b"<x>".to_vec(), part.repeat(2_780), b"</x>".to_vec()].concat();
     let elements = |count: usize| "<x a='&' b='&'/>".repeat(count);
     let tracks = |count: usize| {
         let tracks = (0..count).map(|index| {
@@ -443,36 +509,45 @@ fn hostile() -> Vec<(&'static str, usize, Vec<u8>, bool)> {
         let tracks: String = (0..3).map(track).collect();
         format!("<AdaptationSet mimeType='video/mp4'>{tracks}</AdaptationSet>")
     };
-    let list = "<SegmentURL media='&' mediaRange='1-2'/>".repeat(99_990);
-    let list = format!("<SegmentList>{list}</SegmentList>");
+    let list = |media: &str| {
+        let list = format!("<SegmentURL media='&{media}' mediaRange='1-2'/>").repeat(99_990);
+        format!("<SegmentList>{list}</SegmentList>")
+    };
     let undeclared = |body: Vec<u8>| {
         let end = body.iter().position(|byte| *byte == b'>').unwrap();
         let mut body = body[end + 1..].to_vec();
         body.iter_mut()
-            .filter(|byte| **byte == 0x80)
+            .filter(|byte| **byte == EURO)
             .for_each(|byte| *byte = 0xff);
         body
     };
     let one_text = |count: usize| [b"<x>".to_vec(), euro(count), b"</x>".to_vec()].concat();
+    let windows = "<?xml version='1.0' encoding='windows-1252'?>";
     vec![
+        (
+            "a text too long once it is read",
+            330,
+            euros("", &one_text(16_770_000), b" "),
+            TOO_LONG,
+        ),
         (
             "one long text",
             330,
-            euros("", &one_text(16_770_000), b" "),
-            true,
+            euros("", &one_text(5_590_000), b" "),
+            READ,
         ),
         (
             "long values",
             300,
             euros("", b"", &value(&euro(21_000))),
-            false,
+            READ,
         ),
-        ("a text in parts", 300, euros("<x>", b"", &part), false),
+        ("a text in parts", 300, euros("", &parts, b" "), READ),
         (
             "values that are no text",
             300,
             undeclared(euros("", b"", &value(&euro(21_000)))),
-            false,
+            READ,
         ),
         (
             "tracks, elements and long values",
@@ -482,58 +557,91 @@ fn hostile() -> Vec<(&'static str, usize, Vec<u8>, bool)> {
                 elements(200_000).as_bytes(),
                 &value(&euro(21_000)),
             ),
-            false,
+            TOO_MUCH,
         ),
         (
             "elements and short values",
             330,
             euros("", elements(499_900).as_bytes(), b" "),
-            true,
+            READ,
         ),
         (
             "elements and a long text",
             330,
-            euros(&elements(499_900), &one_text(8_300_000), b" "),
-            true,
+            euros(&elements(499_900), &one_text(2_700_000), b" "),
+            READ,
         ),
         (
             "elements, timelines and a long text",
             330,
             euros(
                 &format!("{timelines}{}", elements(200_000)),
-                &one_text(8_000_000),
+                &one_text(2_700_000),
                 b" ",
             ),
-            true,
+            READ,
         ),
         (
             "elements, a list and a long text",
             330,
-            euros_before(
-                &list,
-                &elements(399_900),
-                &one_text(16_600_000 - 399_900 * 17 - list.len()),
-                b" ",
-            ),
-            true,
+            euros_before(&list(""), &elements(399_900), &one_text(1_900_000), b" "),
+            READ,
         ),
         (
             "elements, a list and timelines",
             330,
             euros_before(
-                &list,
+                &list(""),
                 &format!("{timelines}{}", elements(100_000)),
                 b"",
                 b" ",
             ),
-            true,
+            READ,
         ),
         (
             "elements and tracks",
             330,
             euros(&tracks(9_981), elements(470_000).as_bytes(), b" "),
-            true,
+            READ,
         ),
+        (
+            "a list with long names and a long text",
+            235,
+            euros_before(
+                &list(&"s".repeat(98)),
+                "",
+                &one_text(250_000),
+                b"<x a='&' b='&'>&</x>",
+            ),
+            READ,
+        ),
+        (
+            "a label as long as fits beside elements",
+            330,
+            euros(
+                &format!(
+                    "<AdaptationSet><Label>{}</Label></AdaptationSet>",
+                    "l".repeat(7_000_000)
+                ),
+                b"",
+                b"<x a='&' b='&'>&</x>",
+            ),
+            READ,
+        ),
+        (
+            "periods, encodings and a long text",
+            330,
+            many_periods(windows, &euro(1_800_000)),
+            TOO_LONG,
+        ),
+        (
+            "periods and encodings",
+            330,
+            many_periods("", b"x"),
+            TOO_MANY,
+        ),
+        ("sets below a long address", 330, many_sets(4_300), TOO_MUCH),
+        ("sets below a shorter address", 330, many_sets(2_200), READ),
     ]
 }
 
@@ -581,13 +689,12 @@ async fn a_dash_manifest_at_the_default_limits_stays_in_bounds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dash_manifest_that_strains_several_limits_stays_in_bounds() {
-    for (name, address, body, is_read) in hostile() {
+    for (name, address, body, refusal) in hostile() {
         let [planned, fetched] = plan_and_fetch(name, address, body).await;
         for ((ended, _), end) in [(planned, "planned"), (fetched, "expired")] {
-            if is_read {
-                assert_eq!(ended, end, "{name}");
-            } else {
-                assert!(ended.contains("written out"), "{name}: {ended}");
+            match refusal {
+                None => assert_eq!(ended, end, "{name}"),
+                Some(refusal) => assert!(ended.contains(refusal), "{name}: {ended}"),
             }
         }
     }
