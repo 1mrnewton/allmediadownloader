@@ -3,6 +3,7 @@
 mod event;
 mod icon;
 mod menu;
+mod pace;
 mod words;
 
 pub use event::{Events, LimitChoice, TrayEvent};

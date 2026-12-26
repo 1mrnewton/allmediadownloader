@@ -40,6 +40,23 @@ impl Ink {
     }
 }
 
+/// How the icon has to be drawn for the place it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Look {
+    pub(crate) ink: Ink,
+    /// In pixels a side. More than one where the system picks.
+    pub(crate) sizes: &'static [u32],
+}
+
+impl Look {
+    pub(crate) fn draw(self, kind: IconKind) -> Vec<Picture> {
+        self.sizes
+            .iter()
+            .map(|size| draw(kind, self.ink, *size))
+            .collect()
+    }
+}
+
 /// A square picture: four bytes a pixel, red, green, blue and alpha, not
 /// multiplied, from the top left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +67,7 @@ pub(crate) struct Picture {
 
 /// Draws the icon `size` pixels a side. The size has to be even, which keeps
 /// the middle line between two pixels; the systems ask for no other.
-pub(crate) fn draw(kind: IconKind, ink: Ink, size: u32) -> Picture {
+fn draw(kind: IconKind, ink: Ink, size: u32) -> Picture {
     let size = size.next_multiple_of(2).max(2);
     let mut canvas = Canvas {
         size,
