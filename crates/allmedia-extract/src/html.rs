@@ -141,10 +141,16 @@ pub fn title(html: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Elements with nothing but text in them for a browser, whatever it looks
+/// like. What is in a `<template>` are elements, but not those of the page.
+const NO_ELEMENTS_IN: &[&str] = &[
+    "title", "textarea", "script", "style", "template", "iframe", "noembed", "noframes", "xmp",
+];
+
 /// What the relative links of a page start from: the `href` of its first
 /// `<base>` that has one, itself perhaps relative to the page. One in a
-/// comment, a script or a template is not on the page, nor is one in an
-/// attribute, such as the `srcdoc` of a frame.
+/// comment or in an element of [`NO_ELEMENTS_IN`] is not on the page, nor is
+/// one in an attribute, such as the `srcdoc` of a frame.
 pub(crate) fn base(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let mut at = 0;
@@ -164,7 +170,7 @@ pub(crate) fn base(html: &str) -> Option<String> {
                 if let Some(href) = tag.attr("href") {
                     return Some(href.trim().to_owned());
                 }
-            } else if matches!(name, "script" | "style" | "template") {
+            } else if NO_ELEMENTS_IN.contains(&name) {
                 at += lower[at..].find(&format!("</{name}"))?;
             }
         }
@@ -331,6 +337,23 @@ mod tests {
                 Some("/d/"),
             ),
             ("a < b <br/><base href=/d/>", Some("/d/")),
+            // Where a page has only text.
+            (r#"<title>The <base href="https://ads.example/"> tag</title>"#, None),
+            (
+                r#"<TITLE lang=en>The <base href="/a/"> tag</TITLE ><base href="/d/">"#,
+                Some("/d/"),
+            ),
+            (
+                r#"<textarea rows=2><base href="https://ads.example/"></textarea>"#,
+                None,
+            ),
+            (
+                r#"<iframe src="/x"><base href="/a/"></iframe><xmp><base href="/b/"></xmp>
+                   <noframes><base href="/c/"></noframes><base href="/d/">"#,
+                Some("/d/"),
+            ),
+            (r#"<title>Never closed <base href="/a/">"#, None),
+            (r#"<titles><base href="/d/">"#, Some("/d/")),
             ("<base", None),
             ("<base href", Some("")),
             ("<", None),
@@ -340,7 +363,7 @@ mod tests {
         }
         // Openings that never close.
         for open in [
-            "<", "<!--", "<script>", "<base>", "<style ", "<p", "<p a=\"", "<p>",
+            "<", "<!--", "<script>", "<title>", "<base>", "<style ", "<p", "<p a=\"", "<p>",
         ] {
             let _ = base(&open.repeat(1024 * 1024));
         }
