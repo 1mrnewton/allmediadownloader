@@ -3,13 +3,14 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, HlsStream, Phase};
+use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
     DownloadControl, DownloadRequest, Engine, EngineError, Progress, Source, SourceRequest,
     UrlSource,
 };
 use allmedia_extract::{Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
+use allmedia_net::Url;
 use allmedia_store::JobId;
 use allmedia_stream::{BoxFuture, StreamError, StreamRequest, aes::Aes128};
 use tokio::{
@@ -507,8 +508,10 @@ impl JobTask {
         let kinds = |part: &Part| part.shape.streams.iter().map(StreamDesc::kind).collect();
         let said: Vec<Vec<StreamKind>> = parts.iter().map(kinds).collect();
         let mut inputs = Vec::with_capacity(parts.len());
+        // The tracks of one manifest are parts that share it.
+        let mut manifests = Vec::new();
         for (index, part) in parts.into_iter().enumerate() {
-            inputs.push(self.input(kit, &links, index, part)?);
+            inputs.push(self.input(kit, &links, index, part, &mut manifests)?);
         }
         let work = work_path(&dest, self.id);
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
@@ -595,17 +598,15 @@ impl JobTask {
         links: &Arc<PageLinks>,
         index: usize,
         part: Part,
+        manifests: &mut Vec<(Url, Arc<DashStream>)>,
     ) -> Result<allmedia_assemble::Part, Failure> {
         let streams = part.shape.streams;
         if !part.shape.is_stream {
             let source = PageSource::new(links.clone(), index);
             return Ok(allmedia_assemble::Part::file(Arc::new(source), streams));
         }
-        // The pieces of a stream are known by this and by their names, so
-        // that they still count under a link that was signed anew.
-        let what = format!("job {}, format {}", self.id, part.format);
-        let request = stream_request(part.request).identity(what);
-        let aes = Aes128::new(kit.net.clone(), &request)?;
+        // Works for any track of a manifest: what it gives is the link of the
+        // manifest.
         let links = links.clone();
         let refresh = move || -> BoxFuture<'static, Result<StreamRequest, StreamError>> {
             let links = links.clone();
@@ -617,6 +618,31 @@ impl JobTask {
                 })
             })
         };
+        // The pieces of a stream are known by this and by their names, so
+        // that they still count under a link that was signed anew.
+        let what = format!("job {}, format {}", self.id, part.format);
+        if let Some(track) = part.track {
+            let url = part.request.url.clone();
+            let known = manifests.iter().find(|(of, _)| *of == url);
+            let stream = match known {
+                Some((_, stream)) => stream.clone(),
+                None => {
+                    let request = stream_request(part.request).identity(what);
+                    let mut stream =
+                        DashStream::new(kit.net.clone(), request).refresh_with(refresh);
+                    if let Some(manifest) = track.manifest {
+                        stream = stream.with_manifest(manifest);
+                    }
+                    let stream = Arc::new(stream);
+                    manifests.push((url, stream.clone()));
+                    stream
+                }
+            };
+            let track = stream.track(track.id);
+            return Ok(allmedia_assemble::Part::stream(Arc::new(track), streams));
+        }
+        let request = stream_request(part.request).identity(what);
+        let aes = Aes128::new(kit.net.clone(), &request)?;
         let stream = HlsStream::new(kit.net.clone(), request)
             .refresh_with(refresh)
             .decrypt_with(Arc::new(aes));

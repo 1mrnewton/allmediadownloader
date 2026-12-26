@@ -67,6 +67,8 @@ pub struct DashPlan {
     /// The stream is still running, or has no known end. [`fetch`] refuses
     /// it.
     pub live: bool,
+    /// How many periods the stream is cut into.
+    pub periods: usize,
     /// The tracks that can be fetched, in the order the manifest lists them.
     ///
     /// Left out are subtitles and pictures for a seek bar, tracks for fast

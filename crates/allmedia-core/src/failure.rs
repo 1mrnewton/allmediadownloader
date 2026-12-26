@@ -33,7 +33,7 @@ pub enum FailureKind {
     /// DRM-protected. Never downloaded.
     Drm,
     /// The media is only offered as a kind of stream the app cannot
-    /// download yet: DASH, or a form of HLS that is not handled.
+    /// download yet: a form of HLS or DASH that is not handled.
     NeedsStreams,
     /// The media could be downloaded if ffmpeg were installed: nothing else
     /// here can make one file of its parts. The app never installs it.
@@ -216,6 +216,7 @@ impl From<AssembleError> for RunFailure {
             {
                 Data::Useless
             }
+            AssembleError::OutOfStep { .. } => Data::Useless,
             _ => Data::Kept,
         };
         Self {
@@ -420,6 +421,7 @@ impl From<StreamError> for Failure {
             // Well formed, and more than the app can do yet.
             StreamError::Encrypted
             | StreamError::Unsupported(_)
+            | StreamError::Track { .. }
             | StreamError::NotMediaPlaylist => FailureKind::NeedsStreams,
             StreamError::Playlist(_)
             | StreamError::Manifest(_)
@@ -489,6 +491,7 @@ impl From<AssembleError> for Failure {
             | AssembleError::NotAWorkFolder { .. }
             | AssembleError::Io { .. } => FailureKind::Disk,
             AssembleError::Unsupported(_) => FailureKind::Unsupported,
+            AssembleError::OutOfStep { .. } => FailureKind::NeedsStreams,
             AssembleError::Invalid(_) => FailureKind::Internal,
             _ => return crashed(&e),
         };
