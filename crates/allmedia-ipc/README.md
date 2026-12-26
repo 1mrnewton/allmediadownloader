@@ -124,9 +124,15 @@ app     {"reply":"accepted"}
 - The other requests are `{"request":"show"}`, which brings the window to the
   front, and `{"request":"ping"}`, which the listener answers without the app.
 - Of a link only `url` is required.
+- A link that breaks a limit does not spoil the others. The app never sees
+  it, and the reply names it by its place in the request, the first being 1,
+  without repeating it:
+  `{"reply":"accepted","left_out":[{"number":3,"message":"a link is not valid"}]}`.
+  In Rust that is `Reply::AcceptedWithout`.
 - A request that is not taken gets
   `{"reply":"refused","reason":"…","message":"…"}`. The reasons are `declined`
-  (the app said no), `invalid` (it breaks a limit or lacks something),
+  (the app said no), `invalid` (it breaks a limit, lacks something or has not
+  one good link),
   `unknown` (a request that this build does not know) and `unanswered`.
 - Unknown fields are ignored, so new ones need no new version. The version
   changes only for what a partner can't skip. Then both sides get an error
@@ -159,6 +165,10 @@ handed its link over after 1.4 s.
 
 Links, file names and header names may not contain control characters, nor
 header values line breaks.
+
+The size of the message and the number of links are limits of the request.
+All others are limits of a link: one that breaks them is left out, and the
+request is only refused if no link is left.
 
 ## Known limits
 
