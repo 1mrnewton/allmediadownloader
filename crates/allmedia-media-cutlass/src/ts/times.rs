@@ -1540,6 +1540,13 @@ fn is_the_right_first(this: &Sign, next: &Sign, sound: Option<&Span>, after: Opt
     let Some(after) = after else {
         return Told::Later;
     };
+    // Only this one is where the sound is. The one after them may be by another
+    // clock.
+    let is_with_sound =
+        |sound: &Span| this.is_off(sound.first) <= ROUNDING && !sound.covers(next.time, MINUTE);
+    if sound.is_some_and(is_with_sound) {
+        return Told::Is(true);
+    }
     let fits = |sign: &Sign| distance(sign.time, after) >= 0;
     match (fits(this), fits(next), sound) {
         (true, false, _) => Told::Is(true),
