@@ -12,9 +12,11 @@ keywords = ["cookies", "cookie-jar", "netscape", "rfc6265", "http"]
 categories = ["web-programming", "parser-implementations"]
 
 [dependencies]
-# The extension's cookies and the saved jar are JSON.
+# The extension's cookies and the saved jar are JSON. Raw values keep the
+# extension's cookies and their fields apart, so that a broken one refuses only
+# itself.
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 # Links to pick cookies for, and one way to write a host name: lower case,
 # punycode, IP addresses in their usual form.
 url.workspace = true
