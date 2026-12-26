@@ -65,7 +65,11 @@ fn is_out_of_reach(info: &MediaInfo, why: FailureKind) -> bool {
     if info.drm {
         return true;
     }
-    let left = || info.formats.iter().filter(|format| !is_whole_manifest(format));
+    let left = || {
+        info.formats
+            .iter()
+            .filter(|format| !is_whole_manifest(format))
+    };
     if left().any(|format| format.protocol == Protocol::Http) {
         // A file can be had, whatever became of the streams beside it.
         return false;

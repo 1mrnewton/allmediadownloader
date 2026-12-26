@@ -6,7 +6,10 @@
 //! asked, the window looks at what the link led to, and answers by itself
 //! where there is nothing to ask.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use allmedia_core::{
     Choice as CoreChoice, CoreError, CoreEvent, FailureKind, Inspection, JobId, JobState,
@@ -25,12 +28,23 @@ use super::{
 };
 use crate::sheet::{Choice, FormatSheet, Message, Offer, Options, Preset, SheetEvent};
 
+/// How long what a look found is good for a sheet. The core goes by what a
+/// page told for as long, and then reads it again.
+const GOOD_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// One sheet follows the other, and nothing shows in between. Unless the core
+/// takes longer than this to say what the next one offers.
+pub(super) const A_MOMENT: Duration = Duration::from_millis(300);
+
 /// The sheet of the window and what leads to it.
 pub(super) struct Choosing {
     pub(super) questions: Questions,
     /// The downloads that the window looks into or answers for. Dropped, a
     /// look is forgotten.
     looks: HashMap<JobId, Task<()>>,
+    /// What the looks found, for the first sheet of each download. A server
+    /// that does not answer keeps whoever asks waiting, and once is enough.
+    found: HashMap<JobId, (Instant, Box<Offer>)>,
     reading: Option<Reading>,
     open: Option<OpenSheet>,
     /// What had the focus when the first sheet of a round was asked for.
@@ -44,9 +58,11 @@ struct Reading {
     id: JobId,
     /// What the link field held when it began.
     typed: String,
-    /// The first of a round somebody asked for: the banner says it works.
-    is_first: bool,
+    /// The banner says that the app is at it: somebody asked for it just now,
+    /// or it takes longer than a moment.
+    is_told: bool,
     _task: Task<()>,
+    _moment: Option<Task<()>>,
 }
 
 struct OpenSheet {
@@ -62,6 +78,7 @@ impl Choosing {
         Self {
             questions: Questions::default(),
             looks: HashMap::new(),
+            found: HashMap::new(),
             reading: None,
             open: None,
             back: None,
@@ -84,8 +101,11 @@ impl Choosing {
             .is_some_and(|reading| reading.id == id)
     }
 
-    fn is_by_itself(&self) -> bool {
-        matches!(self.questions.now(), Some((_, Opened::ByItself)))
+    /// What the look into this download has found a while ago at most. Once:
+    /// a second sheet for it asks the core anew.
+    fn just_found(&mut self, id: JobId) -> Option<Offer> {
+        let (at, offer) = self.found.remove(&id)?;
+        (at.elapsed() < GOOD_FOR).then_some(*offer)
     }
 }
 
@@ -111,6 +131,9 @@ impl MainView {
         } else if !self.choosing.looks.contains_key(&id) {
             self.look_into(id, cx);
         }
+        if !self.list.waits(id) {
+            self.choosing.found.remove(&id);
+        }
         let due = self.choosing.questions.note(id, self.stage_of(id));
         self.tell_of_stuck();
         self.look_after_sheets(due, cx);
@@ -120,6 +143,7 @@ impl MainView {
     pub(super) fn note_all_stages(&mut self, cx: &mut Context<Self>) {
         let list = &self.list;
         self.choosing.looks.retain(|id, _| list.is_unopened(*id));
+        self.choosing.found.retain(|id, _| list.waits(*id));
         for id in self.list.unopened() {
             if !self.choosing.looks.contains_key(&id) {
                 self.look_into(id, cx);
@@ -148,7 +172,7 @@ impl MainView {
     /// Opens a sheet for these downloads if one may open by itself, and takes
     /// away one whose download is no longer there to choose for. The core's
     /// news come without a window, so this goes and gets it.
-    fn look_after_sheets(&mut self, due: Vec<JobId>, cx: &mut Context<Self>) {
+    fn look_after_sheets(&mut self, mut due: Vec<JobId>, cx: &mut Context<Self>) {
         let is_stale = |this: &Self| {
             let open = this.choosing.open.as_ref();
             open.is_some_and(|open| !this.list.waits(open.id))
@@ -162,6 +186,7 @@ impl MainView {
                 if is_stale(this) {
                     this.close_sheet(window, cx);
                 }
+                due.retain(|id| this.list.waits(*id));
                 if !due.is_empty()
                     && this.choosing.reading.is_none()
                     && Opened::ByItself.may_open(this.around(None, window, cx))
@@ -196,6 +221,7 @@ impl MainView {
             let _ = this.update(cx, |this, cx| match quality::found(found) {
                 Ok(Found::Sheet(offer)) => {
                     this.note_media(id, &offer, cx);
+                    this.choosing.found.insert(id, (Instant::now(), offer));
                     this.leave_to_user(id, cx);
                 }
                 Ok(Found::Take(answer)) => this.take(id, answer, cx),
@@ -306,20 +332,19 @@ impl MainView {
         self.choosing.reading = None;
         self.choosing.back = window.focused(cx);
         if let Some(id) = self.choosing.questions.begin(ids, opened) {
-            self.read_choices(id, true, window, cx);
+            self.ask_for(id, opened == Opened::ByHand, window, cx);
         }
         cx.notify();
     }
 
-    /// Asks the core what there is to choose from. It mostly knows, but may
-    /// have to read the page again.
-    fn read_choices(
-        &mut self,
-        id: JobId,
-        is_first: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Opens the sheet of this download with what a look has just found, or
+    /// else once the core has said what there is to choose from. The core
+    /// mostly knows, but may have to read the page again.
+    fn ask_for(&mut self, id: JobId, is_told: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(offer) = self.choosing.just_found(id) {
+            self.open_sheet(id, offer, window, cx);
+            return;
+        }
         let core = self.core.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let found = core.choices(id).await;
@@ -327,11 +352,23 @@ impl MainView {
                 this.choices_read(id, found, window, cx);
             });
         });
+        let moment = (!is_told).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(A_MOMENT).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(reading) = &mut this.choosing.reading {
+                        reading.is_told = true;
+                        cx.notify();
+                    }
+                });
+            })
+        });
         self.choosing.reading = Some(Reading {
             id,
             typed: self.input.read(cx).text().to_owned(),
-            is_first,
+            is_told,
             _task: task,
+            _moment: moment,
         });
     }
 
@@ -374,6 +411,10 @@ impl MainView {
             self.end_round(window, cx);
             return;
         }
+        self.open_sheet(id, offer, window, cx);
+    }
+
+    fn open_sheet(&mut self, id: JobId, offer: Offer, window: &mut Window, cx: &mut Context<Self>) {
         let options = Options {
             folder: self.folder.clone(),
             preset: Preset::Best,
@@ -414,7 +455,7 @@ impl MainView {
         let next = self.choosing.questions.go_on(|id| list.waits(id));
         match next {
             Some((id, opened)) if opened.may_open(self.around(None, window, cx)) => {
-                self.read_choices(id, false, window, cx);
+                self.ask_for(id, false, window, cx);
             }
             _ => self.end_round(window, cx),
         }
@@ -559,15 +600,12 @@ impl MainView {
     // ---- the banner ---------------------------------------------------------
 
     /// What the banner says about the downloads that wait. Nothing while a
-    /// sheet asks about them, or is about to: the pages of the links that were
-    /// added with them are being read.
+    /// sheet asks about them, or is about to in a moment, or the pages of the
+    /// links that were added with them are being read.
     pub(super) fn waiting_banner(&self) -> Option<Waiting> {
         let choosing = &self.choosing;
-        if choosing.is_open() || choosing.is_by_itself() {
-            return None;
-        }
         let reading = choosing.reading.as_ref();
-        if reading.is_some_and(|reading| !reading.is_first) {
+        if choosing.is_open() || reading.is_some_and(|reading| !reading.is_told) {
             return None;
         }
         let mut waiting = self.list.waiting();

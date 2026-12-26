@@ -18,10 +18,10 @@ use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic,
     types::{Playlist, PlaylistEntry},
 };
-use allmedia_testkit::{Page, serve_pages};
+use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
 use gpui::{FocusHandle, MouseDownEvent, MouseUpEvent, Point};
 
-use super::*;
+use super::{super::choosing::A_MOMENT, *};
 use crate::{
     sheet::{Choice, FormatSheet, Preset},
     theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
@@ -981,6 +981,87 @@ fn every_quality_of_a_manifest_can_be_chosen(cx: &mut TestAppContext) {
     }
     let pieces = ["/0-1.m4s", "/1-1.m4s", "/2-1.m4s"].map(asked);
     assert_eq!(pieces, [0, 1, 2], "the best, the smaller, and the sound");
+}
+
+#[gpui::test]
+fn a_server_that_does_not_answer_is_waited_for_once(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-asked-once");
+    let page = Page::new("/high.m3u8", "text/plain", "busy").with_status(503);
+    let busy = ground.runtime.block_on(serve_pages_logged(vec![page]));
+    let stream = Format {
+        protocol: Protocol::Hls,
+        ..format(
+            "high",
+            1080,
+            &Url::parse(&format!("{}/high.m3u8", busy.base)).unwrap(),
+        )
+    };
+    let file = format("low", 360, &ground.server.url_for("/low.mp4"));
+    let site = Site::with(vec![stream, file]);
+    let mut config = site.config(&ground);
+    config.media = None;
+    config.net.retry.max_attempts = 1;
+    let mut screen = open_on(ground, config, cx);
+    let asked = || busy.requests_to("/high.m3u8").len();
+
+    // For a sheet that opens by itself.
+    screen.paste("talk");
+    screen.until_sheet("talk");
+    assert_eq!(asked(), 1);
+    screen.keys("escape");
+    screen.until("the row to go", |view| view.list.rows().is_empty());
+
+    // And for one that somebody opens from the row.
+    screen.write("the next link");
+    screen.hand_over("later");
+    let id = screen.until_waits("later");
+    assert_eq!(asked(), 2);
+    screen.click("choose later");
+    screen.until_sheet("later");
+    assert_eq!(asked(), 2);
+    screen.keys("escape");
+    screen.until("the sheet to close", |view| !view.choosing.is_open());
+    // Whoever comes back to it wants to know whether it answers by now.
+    assert_eq!(screen.state(id), Some("Choose quality"));
+    screen.click("choose later");
+    screen.until_sheet("later");
+    assert_eq!(asked(), 3);
+}
+
+#[gpui::test]
+fn the_banner_tells_when_the_next_sheet_takes_long(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-slow-next", cx);
+    screen.write("the next link");
+    for video in ["first", "second"] {
+        screen.hand_over(video);
+        screen.until_waits(video);
+    }
+    // Afterwards nobody remembers what the pages offered.
+    let ground = screen.quit();
+    let config = site.config(&ground);
+    let mut screen = open_on(ground, config, cx);
+    let first = screen.until_waits("first");
+    screen.until_waits("second");
+    site.silence(&["second"]);
+    screen.press_banner();
+    screen.until_sheet("first");
+    screen.keys("enter");
+    screen.until("the first to go on", |view| {
+        !view.list.waits(first) && !view.choosing.is_open()
+    });
+    screen.a_while();
+    let banner = |screen: &mut Screen| {
+        screen.read(|view| view.waiting_banner().map(|now| (now.count, now.is_busy)))
+    };
+    // Nothing shows between two sheets, for a moment.
+    assert_eq!(banner(&mut screen), None);
+    screen.cx.executor().advance_clock(A_MOMENT);
+    screen.a_while();
+    assert_eq!(banner(&mut screen), Some((1, true)));
+    screen.place("banner");
+    site.silence(&[]);
+    screen.until_sheet("second");
+    assert_eq!(banner(&mut screen), None);
 }
 
 #[gpui::test]
