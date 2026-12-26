@@ -22,7 +22,7 @@ use super::{
     words,
 };
 use crate::{
-    instance::Refused,
+    refused::Refused,
     ui::{Banner, BannerKind, Button, Dialog, DialogEvent, DialogText, Toast, ToastKind},
 };
 
@@ -59,8 +59,7 @@ impl MainView {
     /// another process has handed to it. Whoever asked it has written the
     /// log's line.
     pub(crate) fn opened_links_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
-        let Refused { why, texts, of } = refused;
-        self.complain(words::opened_with(texts, *of, why), cx);
+        self.complain(refused.toast(), cx);
     }
 
     // ---- questions ----------------------------------------------------------

@@ -13,6 +13,7 @@ mod instance;
 mod log;
 mod paths;
 mod quit;
+mod refused;
 mod settings;
 mod sheet;
 mod startup;

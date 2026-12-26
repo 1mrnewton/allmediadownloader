@@ -415,6 +415,21 @@ pub(super) fn looks_like_link(text: &str) -> bool {
     text.contains("://") || text.starts_with("magnet:")
 }
 
+/// The links in a text that was typed or pasted, which stand between spaces
+/// or on lines of their own. Whatever stands between them is given to the core
+/// as well: it may have been meant as one. A text without a link in it is one
+/// thing that is none.
+pub(super) fn links_in(text: &str) -> Vec<&str> {
+    if looks_like_link(text) {
+        text.split_whitespace().collect()
+    } else {
+        Some(text.trim())
+            .filter(|text| !text.is_empty())
+            .into_iter()
+            .collect()
+    }
+}
+
 /// What a row's bar shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Bar {
@@ -2537,6 +2552,26 @@ mod tests {
         assert!(!looks_like_link(""));
         assert!(!looks_like_link("example"));
         assert!(!looks_like_link("a video about magnets"));
+    }
+
+    #[test]
+    fn links_are_told_apart_by_the_space_between_them() {
+        let one = "https://example.com/1.zip";
+        for (text, links) in [
+            (one, &[one][..]),
+            ("  https://example.com/1.zip\n", &[one]),
+            (
+                "https://example.com/1.zip magnet:?xt=a\r\n\n\tnotalink",
+                &[one, "magnet:?xt=a", "notalink"],
+            ),
+            ("See https://example.com/1.zip", &["See", one]),
+            // Nothing in it could be one, so nothing in it was meant as one.
+            ("a video about magnets", &["a video about magnets"]),
+            (" example ", &["example"]),
+            (" \n", &[]),
+        ] {
+            assert_eq!(links_in(text), links, "{text:?}");
+        }
     }
 
     #[test]

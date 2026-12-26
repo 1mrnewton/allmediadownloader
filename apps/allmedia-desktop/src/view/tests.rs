@@ -4,8 +4,8 @@
 
 use std::{path::PathBuf, thread, time::Instant};
 
-use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobProgress, JobState};
-use allmedia_ipc::Link;
+use allmedia_core::{AddRequest, Core, CoreConfig, FailureKind, JobDetails, JobProgress, JobState};
+use allmedia_ipc::{Client, Endpoint, Link, Reply, Request};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use gpui::{
     Bounds, Entity, Modifiers, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, TestAppContext,
@@ -19,7 +19,7 @@ mod crashed;
 
 use crate::{
     do_for_others, input,
-    instance::{Place, add_each, take_place},
+    instance::{self, Place, take_place},
     quit::wait_for,
     testing::{Folders, PATIENCE},
     theme::{MS_SCROLLBAR_HIDE, ROW_H, ReduceMotion, ThemeChoice},
@@ -263,6 +263,19 @@ impl Screen<'_> {
     fn asks(&mut self) -> Option<String> {
         let asking = self.read(|view| view.asking.as_ref().map(|open| open.dialog.clone()))?;
         Some(asking.read_with(self.cx, |dialog, _| dialog.title().to_string()))
+    }
+
+    /// What the link field holds that was refused, and what is said of it.
+    fn refusal(&mut self) -> Option<(String, String)> {
+        self.read(|view| {
+            let refused = view.not_a_link.as_ref()?;
+            Some((refused.text.clone(), refused.why.to_string()))
+        })
+    }
+
+    fn copy(&mut self, text: &str) {
+        self.cx
+            .write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
     }
 
     fn typed(&mut self) -> String {
@@ -925,9 +938,7 @@ fn the_field_tells_apart_what_it_can_and_cannot_take(cx: &mut TestAppContext) {
         screen.cx.simulate_input(typed);
         screen.keys("enter");
         screen.until("the refusal", |view| view.not_a_link.is_some());
-        let refused = screen.read(|view| view.not_a_link.clone()).unwrap();
-        assert_eq!(refused, typed);
-        assert_eq!(words::refused_link(&refused), said);
+        assert_eq!(screen.refusal(), Some((typed.to_owned(), said.to_owned())));
         // The message is under the field, and nothing came into the list.
         let (field, message) = (screen.place("link field"), screen.place("link message"));
         assert!(message.top() > field.bottom() && message.left() == field.left());
@@ -940,22 +951,212 @@ fn the_field_tells_apart_what_it_can_and_cannot_take(cx: &mut TestAppContext) {
     }
 }
 
+/// Three links and a word that is none, as they are copied from a list.
+fn three_links_and(screen: &Screen, others: &[&str]) -> String {
+    let mut lines: Vec<String> = ["a", "b", "c"]
+        .map(|name| screen.server.url_for(&format!("/{name}.bin")).to_string())
+        .into();
+    lines.insert(1, others.join("\t"));
+    lines.join("\r\n")
+}
+
 #[gpui::test]
-fn links_refused_at_launch_are_told_in_a_toast(cx: &mut TestAppContext) {
-    let mut screen = open("launch-refused", cx);
+fn several_links_are_added_at_once_and_the_refused_ones_stay(cx: &mut TestAppContext) {
+    let mut screen = open("field-several", cx);
+    screen.show("a.zip", JobState::Paused);
+    let one = "This isn’t a link. Links start with http:// or https://";
+    let two = "2 links weren’t added. Magnet links can’t be downloaded yet.";
+    let magnet = "magnet:?xt=urn:btih:abc";
+    let mut rows = 1;
+    for (refused, said) in [
+        (&["notalink"][..], Some(one)),
+        (&[magnet, "notalink"], Some(two)),
+        (&[], None),
+    ] {
+        screen.keys("secondary-3");
+        assert_eq!(screen.read(|view| view.filter), Filter::Paused);
+        let copied = three_links_and(&screen, refused);
+        screen.copy(&copied);
+        screen.keys("secondary-l secondary-v enter");
+        rows += 3;
+        screen.until("the links", |view| {
+            view.adding.is_none() && view.list.rows().len() == rows
+        });
+        let left = refused.join(" ");
+        assert_eq!(screen.typed(), left);
+        assert_eq!(screen.refusal(), said.map(|said| (left, said.to_owned())));
+        assert!(screen.field_has_focus());
+        // They can be seen.
+        assert_eq!(screen.read(|view| view.filter), Filter::All);
+        // The good ones are not brought back.
+        screen.keys("secondary-z");
+        assert_eq!(screen.typed(), refused.join(" "));
+        assert_eq!(screen.told(), Vec::<String>::new());
+        screen.keys("escape");
+        assert!(screen.refusal().is_none());
+    }
+}
+
+/// The longest sentence, in the smallest window.
+#[gpui::test]
+fn the_message_under_the_field_fits_the_window(cx: &mut TestAppContext) {
+    let mut screen = open("field-message", cx);
+    let (width, height) = crate::theme::WINDOW_MIN;
+    screen.cx.simulate_resize(size(px(width), px(height)));
+    screen.copy(&vec!["a://b"; 1200].join(" "));
+    screen.keys("secondary-v enter");
+    screen.until("the refusal", |view| view.not_a_link.is_some());
+    let said = "1,200 links weren’t added. This isn’t a link. \
+                Links start with http:// or https://";
+    assert_eq!(screen.refusal().unwrap().1, said);
+    let (field, message) = (screen.place("link field"), screen.place("link message"));
+    assert!(message.left() == field.left());
+    assert!(message.right() < px(width), "{message:?}");
+    // It takes two lines there, and one where there is room.
+    let lines = message.size.height;
+    screen.keys("backspace");
+    screen.cx.simulate_resize(size(px(1120.), px(height)));
+    screen.keys("enter");
+    screen.until("the refusal", |view| view.not_a_link.is_some());
+    assert!(screen.place("link message").size.height < lines);
+}
+
+#[gpui::test]
+fn several_links_are_added_from_the_clipboard_too(cx: &mut TestAppContext) {
+    let mut screen = open("clipboard-several", cx);
+    screen.cx.simulate_input("hello");
+    let copied = three_links_and(&screen, &["notalink", "ftp://files.test/a.zip"]);
+    screen.copy(&copied);
+    screen.keys("secondary-shift-v");
+    screen.until("the links", |view| view.list.rows().len() == 3);
+    let isnt_a_link = "This isn’t a link. Links start with http:// or https://";
+    let mut said = vec![format!("2 of 5 links weren’t added. {isnt_a_link}")];
+    assert_eq!(screen.told(), said);
+    // What is being typed is left alone.
+    assert_eq!((screen.typed().as_str(), screen.refusal()), ("hello", None));
+
+    for (copied, told) in [
+        ("two words", "There’s no link on the clipboard.".to_owned()),
+        ("", "There’s no link on the clipboard.".to_owned()),
+        ("word", format!("The link wasn’t added. {isnt_a_link}")),
+    ] {
+        screen.copy(copied);
+        screen.keys("secondary-shift-v");
+        said.retain(|said| *said != told);
+        said.push(told);
+        let last = said.last().cloned();
+        for _ in 0..200 {
+            if screen.told().last() == last.as_ref() {
+                break;
+            }
+            screen.a_while();
+        }
+        assert_eq!(screen.told(), said);
+    }
+    assert_eq!(screen.read(|view| view.list.rows().len()), 3);
+}
+
+/// A text that was refused is told in the same words whichever way it came:
+/// typed into the field, with the start of the app, with a second start, and
+/// from the browser.
+#[gpui::test]
+fn a_refused_text_is_told_in_the_same_words_by_all_four_ways(cx: &mut TestAppContext) {
+    let mut screen = open("four-ways", cx);
+    let data = screen.folders.0.data.clone();
+    let Place::App(Ok(claimed)) = take_place(&data, &[]) else {
+        panic!("not the app");
+    };
     let core = screen.read(|view| view.core.clone());
-    let links = ["notalink", "ftp://bob:hunter2@files.test/a.zip"].map(Link::new);
-    let refused = wait_for(add_each(&core, links.into()), PATIENCE).unwrap();
-    let refused = refused.expect("none of them is taken");
-    screen.view.update(screen.cx, |view, cx| {
-        view.opened_links_refused(&refused, cx)
-    });
-    screen.cx.run_until_parked();
-    let toasts = screen.read(|view| view.toasts.clone());
-    assert_eq!(
-        toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
-        ["2 links weren’t added. Only http and https links can be downloaded."]
-    );
+    let (_reception, tasks) = claimed.serve(core.clone());
+    let window = screen.cx.window_handle().downcast::<MainView>().unwrap();
+    screen.cx.update(|_, cx| do_for_others(window, tasks, cx));
+    // The newest toast. Another one is shown before each of the ways.
+    let told = |screen: &mut Screen| screen.told().pop().unwrap();
+    let next = |screen: &mut Screen| {
+        screen
+            .view
+            .update(screen.cx, |view, cx| view.say("Next.", cx));
+    };
+
+    for (text, said) in [
+        (
+            "magnet:?xt=urn:btih:abc",
+            "Magnet links can’t be downloaded yet.",
+        ),
+        ("MAGNET:?xt=a", "Magnet links can’t be downloaded yet."),
+        (
+            "ftp://bob:hunter2@files.test/a.zip",
+            "FTP links can’t be downloaded yet.",
+        ),
+        (
+            "ftps://files.test/a.zip",
+            "FTP links can’t be downloaded yet.",
+        ),
+        (
+            " sftp://files.test/a.zip ",
+            "FTP links can’t be downloaded yet.",
+        ),
+        ("https://", "This link has a mistake in it. Copy it again."),
+        (
+            "http://files.test:port/a.zip",
+            "This link has a mistake in it. Copy it again.",
+        ),
+        // Every part of this one is also in the sentence.
+        (
+            "link",
+            "This isn’t a link. Links start with http:// or https://",
+        ),
+        (
+            "not a link",
+            "This isn’t a link. Links start with http:// or https://",
+        ),
+        (
+            "file:///tmp/a.zip",
+            "This isn’t a link. Links start with http:// or https://",
+        ),
+    ] {
+        let toast = format!("The link wasn’t added. {said}");
+        screen.cx.simulate_input(text);
+        screen.keys("enter");
+        screen.until("the refusal", |view| view.not_a_link.is_some());
+        assert_eq!(screen.refusal(), Some((text.to_owned(), said.to_owned())));
+        screen.keys("secondary-a backspace");
+
+        let links = instance::links([text.into()]);
+        next(&mut screen);
+        let refused = wait_for(instance::add_each(&core, links.clone()), PATIENCE).unwrap();
+        screen.view.update(screen.cx, |view, cx| {
+            view.opened_links_refused(&refused.unwrap(), cx)
+        });
+        assert_eq!(told(&mut screen), toast);
+
+        next(&mut screen);
+        let second = thread::spawn({
+            let (data, links) = (data.clone(), links.clone());
+            move || take_place(&data, &links)
+        });
+        // It ends once the window has come forward.
+        while !second.is_finished() {
+            screen.a_while();
+        }
+        assert!(matches!(second.join().unwrap(), Place::HandedOver));
+        assert_eq!(told(&mut screen), toast);
+
+        next(&mut screen);
+        let client = Client::new(&Endpoint::new(&data).unwrap());
+        let request = Request::Add { links };
+        let reply = screen.runtime.block_on(client.send(&request, PATIENCE));
+        // The browser hears it in the same words, too.
+        match reply.unwrap() {
+            Reply::Refused(refusal) => assert_eq!(refusal.message, said),
+            reply => panic!("{reply:?}"),
+        }
+        while told(&mut screen) == "Next." {
+            screen.a_while();
+        }
+        assert_eq!(told(&mut screen), toast);
+    }
+    assert_eq!(screen.read(|view| view.list.rows().len()), 0);
 }
 
 #[gpui::test]
@@ -970,17 +1171,16 @@ fn links_of_a_second_start_that_are_refused_are_told_in_a_toast(cx: &mut TestApp
     screen.cx.update(|_, cx| do_for_others(window, tasks, cx));
 
     let good = screen.server.url().to_string();
-    let links = ["magnet:?xt=urn:btih:abc", &good].map(Link::new);
+    let links = ["magnet:?xt=urn:btih:abc", &good, "notalink"].map(Link::new);
     let second = thread::spawn(move || take_place(&data, &links));
     // It ends once the window has come forward.
     while !second.is_finished() {
         screen.a_while();
     }
     assert!(matches!(second.join().unwrap(), Place::HandedOver));
-    let toasts = screen.read(|view| view.toasts.clone());
     assert_eq!(
-        toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
-        ["1 of 2 links wasn’t added. Magnet links can’t be downloaded yet."]
+        screen.told(),
+        ["2 of 3 links weren’t added. Magnet links can’t be downloaded yet."]
     );
     screen.until("the good link", |view| {
         view.list.order(Filter::All).len() == 1

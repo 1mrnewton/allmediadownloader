@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use allmedia_core::CoreError;
 
 use super::model::{Question, looks_like_link};
-use crate::format;
+use crate::{format, refused};
 
 /// The file manager has a name of its own on each system.
 pub(super) const SHOW_IN_FOLDER: &str = if cfg!(target_os = "macos") {
@@ -129,83 +129,6 @@ pub(super) fn folder_blocked(folder: &str) -> String {
     format!("Can’t write to {folder}.")
 }
 
-/// Said of a text that is no link at all. It ends as the links begin, and a
-/// full stop would look like part of them.
-const NOT_A_LINK: &str = "This isn’t a link. Links start with http:// or https://";
-const NO_MAGNETS: &str = "Magnet links can’t be downloaded yet.";
-const NO_FTP: &str = "FTP links can’t be downloaded yet.";
-const DAMAGED_LINK: &str = "This link has a mistake in it. Copy it again.";
-
-/// What a text is that the core did not take for a link, by the way it
-/// begins: the core has one error for all of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Refusal {
-    Magnet,
-    Ftp,
-    /// It begins as a web link does and goes wrong after that.
-    Damaged,
-    NoLink,
-}
-
-impl Refusal {
-    fn of(text: &str) -> Self {
-        match known_scheme(text) {
-            "magnet" => Self::Magnet,
-            "ftp" | "ftps" => Self::Ftp,
-            "http" | "https" => Self::Damaged,
-            _ => Self::NoLink,
-        }
-    }
-}
-
-/// Why the core did not take a text that was typed or pasted. The text
-/// itself is not repeated.
-pub(super) fn refused_link(text: &str) -> &'static str {
-    match Refusal::of(text) {
-        Refusal::Magnet => NO_MAGNETS,
-        Refusal::Ftp => NO_FTP,
-        Refusal::Damaged => DAMAGED_LINK,
-        Refusal::NoLink => NOT_A_LINK,
-    }
-}
-
-/// Said when the core did not take `texts`, which are some or all of the `of`
-/// links the app was given from outside: how many, and why. They are not
-/// repeated: there is no telling what they were.
-pub(super) fn opened_with(texts: &[String], of: usize, error: &CoreError) -> String {
-    let count = texts.len();
-    let verb = if count == 1 { "wasn’t" } else { "weren’t" };
-    let which = match count {
-        _ if count < of => {
-            let (count, of) = (format::count(count), format::count(of));
-            format!("{count} of {of} links")
-        }
-        1 => "The link".to_owned(),
-        _ => format!("{} links", format::count(count)),
-    };
-    let why = match error {
-        CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. } => {
-            Cow::Borrowed(refused_links(texts))
-        }
-        _ => Cow::Owned(error_text(error)),
-    };
-    format!("{which} {verb} added. {why}")
-}
-
-/// One reason for all of these texts.
-fn refused_links(texts: &[String]) -> &'static str {
-    let mut kinds: Vec<_> = texts.iter().map(|text| Refusal::of(text)).collect();
-    kinds.dedup();
-    match kinds[..] {
-        [Refusal::Magnet] => NO_MAGNETS,
-        [Refusal::Ftp] => NO_FTP,
-        [Refusal::Damaged] if texts.len() == 1 => "It has a mistake in it.",
-        [Refusal::Damaged] => "They have mistakes in them.",
-        _ if kinds.contains(&Refusal::Damaged) => "The app can’t download from them.",
-        _ => "Only http and https links can be downloaded.",
-    }
-}
-
 /// The name of the download of `link` as it may be shown. The core names a
 /// download by its link while there is nothing better, and a link has its
 /// login and its query with it. A link inside a longer name loses them as
@@ -278,33 +201,14 @@ pub(super) const LIST_UNREADABLE: (&str, &str) = (
     "Close the app and open it again. The log has the details.",
 );
 
-const NO_COPIED_LINK: &str = "There’s no link on the clipboard.";
-const SEVERAL_COPIED_LINKS: &str =
-    "There’s more than one link on the clipboard. Copy one link at a time.";
-const MORE_THAN_A_COPIED_LINK: &str =
-    "There’s more than a link on the clipboard. Copy the link alone.";
-
-/// The link in a copied text, or what to say when the text is not one link
-/// and nothing else. The core would take two links on two lines for one:
-/// line breaks mean nothing inside a link.
-pub(super) fn copied_link(text: &str) -> Result<&str, &'static str> {
-    let text = text.trim();
-    let words = text.split_whitespace();
-    let is_one_word = words.clone().count() == 1;
-    match words.filter(|word| looks_like_link(word)).count() {
-        // Whether a single word is a link is for the core to say.
-        _ if is_one_word => Ok(text),
-        0 => Err(NO_COPIED_LINK),
-        1 => Err(MORE_THAN_A_COPIED_LINK),
-        _ => Err(SEVERAL_COPIED_LINKS),
-    }
-}
+/// Said when the clipboard has nothing that could be a link.
+pub(super) const NO_COPIED_LINK: &str = "There’s no link on the clipboard.";
 
 /// The plain sentence for an error that has no row to stand in.
-pub(super) fn error_text(error: &CoreError) -> String {
+pub(crate) fn error_text(error: &CoreError) -> String {
     match error {
-        CoreError::InvalidUrl(_) => NOT_A_LINK.to_owned(),
-        CoreError::UnsupportedLink { scheme } => refused_link(&format!("{scheme}:")).to_owned(),
+        CoreError::InvalidUrl(_) => refused::reason("").to_owned(),
+        CoreError::UnsupportedLink { scheme } => refused::reason(&format!("{scheme}:")).to_owned(),
         CoreError::Net(e) => net_text(e.status().map(|status| status.as_u16())),
         CoreError::Store(_) => {
             "Couldn’t save the download list. Open the log for details.".to_owned()
@@ -335,44 +239,6 @@ pub(super) fn error_text(error: &CoreError) -> String {
     }
 }
 
-/// The log's line for a text the core did not take. Nothing in it is the
-/// text's own: a password pasted by mistake can stand anywhere, and what the
-/// core says of the text can repeat its first word as a scheme. So the line
-/// is built from this file's words alone.
-pub(super) fn refused_line(text: &str, error: &CoreError) -> String {
-    let (kind, scheme) = (error_kind(error), known_scheme(text));
-    format!("the text was not added: {kind} (scheme: {scheme})")
-}
-
-/// The kind of an error, for the log.
-fn error_kind(error: &CoreError) -> &'static str {
-    match error {
-        CoreError::InvalidUrl(_) => "invalid link",
-        CoreError::UnsupportedLink { .. } => "unsupported link",
-        CoreError::Net(_) => "network error",
-        CoreError::Store(_) => "database error",
-        CoreError::Io(_) => "file error",
-        CoreError::InvalidFormat(_) => "invalid format",
-        CoreError::NoSuchJob(_) => "unknown download",
-        CoreError::NotAllowed(_) => "not allowed",
-        CoreError::SomeRefused { .. } => "partly refused",
-        CoreError::Failed(_) => "failed look",
-        CoreError::NotSaved(_) => "not saved",
-        CoreError::Shutdown => "stopped core",
-        _ => "unnamed error",
-    }
-}
-
-/// What the text begins with, if that is a scheme from this list. The word
-/// returned is the list's.
-fn known_scheme(text: &str) -> &'static str {
-    let start = text.split_once(':').map_or("", |(start, _)| start.trim());
-    ["http", "https", "ftp", "ftps", "magnet", "file"]
-        .into_iter()
-        .find(|scheme| start.eq_ignore_ascii_case(scheme))
-        .unwrap_or("other")
-}
-
 /// The error does not say which host it was, so the sentence can't either.
 fn net_text(status: Option<u16>) -> String {
     match status {
@@ -387,10 +253,9 @@ fn net_text(status: Option<u16>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{AddRequest, Core, CoreConfig, JobId};
+    use allmedia_core::{Core, CoreConfig, JobId};
 
     use super::*;
-    use crate::{quit::wait_for, testing::PATIENCE};
 
     /// The store's and the network's errors have no public way to be made,
     /// so the core is made to fail with them.
@@ -427,7 +292,8 @@ mod tests {
 
     fn check(text: &str) {
         assert!(text.chars().count() <= 100, "too long: {text}");
-        assert!(text.ends_with('.') || text == NOT_A_LINK, "{text}");
+        let ends_as_links_begin = text.ends_with(refused::reason(""));
+        assert!(text.ends_with('.') || ends_as_links_begin, "{text}");
         assert!(!text.contains('\'') && !text.contains('!'), "{text}");
         let lower = text.to_lowercase();
         for word in ["invalid", "unexpected", "went wrong", "please", "error"] {
@@ -454,7 +320,6 @@ mod tests {
     #[test]
     fn each_error_has_its_sentence() {
         let text = |error| error_text(&error);
-        assert_eq!(text(CoreError::InvalidUrl(String::new())), NOT_A_LINK);
         assert_eq!(
             text(CoreError::NotAllowed("this download isn't paused")),
             "This download can’t be paused or resumed at the moment."
@@ -487,108 +352,6 @@ mod tests {
         // A heading has no full stop.
         assert!(!what.ends_with('.'));
         check(&format!("{what}. {then}"));
-    }
-
-    /// The words of a text: its runs of letters and digits.
-    fn words_of(text: &str) -> Vec<String> {
-        let words = text.split(|c: char| !c.is_alphanumeric());
-        let words = words.filter(|word| !word.is_empty());
-        words.map(str::to_lowercase).collect()
-    }
-
-    #[test]
-    fn a_refused_text_brings_no_secret_into_the_log() {
-        let texts = [
-            // Before a link, and around it.
-            (
-                "Username: bob Password: hunter2 https://site.test/login",
-                "other",
-            ),
-            ("hunter4 https://h.test", "other"),
-            ("bob hunter2 https://h.test/v tok3n", "other"),
-            // Inside it.
-            ("ftp://bob:hunter2@h.test/v.mp4?token=tok3n", "ftp"),
-            ("https://bob:hunter2@h.test:port/v", "https"),
-            ("https://bob:hun/ter2@h.test/v#tok3n", "https"),
-            ("magnet:?xt=urn:btih:tok3n&tr=hunter2", "magnet"),
-            ("FILE:///home/bob/hunter2.txt", "file"),
-            // After it.
-            ("https://h.test/v hunter2", "https"),
-            ("http://h.test/v bob:hunter2", "http"),
-            // On lines of their own.
-            ("bob\nhunter2\nhttps://h.test/v", "other"),
-            ("https://h.test/v\r\nbob\r\nhunter2", "https"),
-            ("\thttps://h.test/v\n\ntok3n", "https"),
-            // What the core would name as a scheme.
-            ("hunter2:rest", "other"),
-            ("hunter2://h.test/v", "other"),
-            ("bob:hunter2@h.test/v", "other"),
-            ("https.hunter2:rest", "other"),
-            // No link at all.
-            ("hunter2", "other"),
-            ("", "other"),
-        ];
-        let core = Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts");
-        for (text, scheme) in texts {
-            // The core's real refusal, and one that repeats all of the text.
-            // It takes some of these for a link, so nothing may start.
-            let request = AddRequest {
-                paused: true,
-                ..AddRequest::new(text)
-            };
-            let refused = wait_for(core.add(request), PATIENCE).expect("an answer");
-            let repeated = CoreError::InvalidUrl(text.to_owned());
-            for error in refused.err().into_iter().chain([repeated]) {
-                let line = refused_line(text, &error);
-                let kind = match error {
-                    CoreError::UnsupportedLink { .. } => "unsupported link",
-                    _ => "invalid link",
-                };
-                assert_eq!(
-                    line,
-                    format!("the text was not added: {kind} (scheme: {scheme})")
-                );
-                let said = words_of(&line);
-                for word in words_of(text) {
-                    assert!(word == scheme || !said.contains(&word), "{word:?}: {line}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_log_names_every_error_by_a_kind_of_its_own() {
-        let errors = every_error();
-        let mut kinds: Vec<_> = errors.iter().map(error_kind).collect();
-        kinds.sort_unstable();
-        kinds.dedup();
-        assert_eq!(kinds.len(), errors.len());
-        assert!(!kinds.contains(&"unnamed error"));
-    }
-
-    #[test]
-    fn a_copied_text_is_one_link_or_is_refused() {
-        let one = "https://example.com/1.zip";
-        assert_eq!(copied_link(one), Ok(one));
-        assert_eq!(copied_link("  https://example.com/1.zip\n"), Ok(one));
-        // One word goes to the core, which knows what a link is.
-        assert_eq!(copied_link("example"), Ok("example"));
-        for two in ["\n", "\r\n", " ", "\t", "\n\n"] {
-            let text = format!("{one}{two}magnet:?xt=urn:btih:abc");
-            assert_eq!(copied_link(&text), Err(SEVERAL_COPIED_LINKS));
-        }
-        let sentence = format!("See {one} for the file");
-        assert_eq!(copied_link(&sentence), Err(MORE_THAN_A_COPIED_LINK));
-        for none in ["", " \n", "two words"] {
-            assert_eq!(copied_link(none), Err(NO_COPIED_LINK));
-        }
-        for text in [
-            NO_COPIED_LINK,
-            SEVERAL_COPIED_LINKS,
-            MORE_THAN_A_COPIED_LINK,
-        ] {
-            check(text);
-        }
     }
 
     #[test]
@@ -695,83 +458,20 @@ mod tests {
         assert_eq!(shown_name(link, link), "h.test");
     }
 
-    const MAGNET: &str = "magnet:?xt=urn:btih:tok3n&tr=hunter2";
-    const FTP: &str = "ftp://bob:hunter2@h.test/v.mp4";
-    const DAMAGED: &str = "https://bob:hunter2@h.test:port/v";
-
     #[test]
-    fn a_refused_link_is_told_why_by_its_kind() {
-        for (text, said) in [
-            (MAGNET, "Magnet links can’t be downloaded yet."),
-            (
-                "MAGNET:?xt=urn:btih:abc",
-                "Magnet links can’t be downloaded yet.",
-            ),
-            (FTP, "FTP links can’t be downloaded yet."),
-            ("ftps://h.test/v.mp4", "FTP links can’t be downloaded yet."),
-            (DAMAGED, "This link has a mistake in it. Copy it again."),
-            ("https://", "This link has a mistake in it. Copy it again."),
-            ("hunter2", NOT_A_LINK),
-            ("", NOT_A_LINK),
-            ("hunter2:rest", NOT_A_LINK),
-            ("a video about magnets: part 2", NOT_A_LINK),
-            ("file:///home/bob/hunter2.txt", NOT_A_LINK),
-        ] {
-            assert_eq!(refused_link(text), said, "{text}");
-            check(refused_link(text));
-        }
-        // Only what the app can download is given as an example.
-        assert_eq!(
-            NOT_A_LINK,
-            "This isn’t a link. Links start with http:// or https://"
-        );
-    }
-
-    #[test]
-    fn links_the_app_was_opened_with_are_counted_and_not_repeated() {
-        let none = CoreError::InvalidUrl("hunter2".to_owned());
-        let said = |texts: &[&str], of| {
-            let texts: Vec<_> = texts.iter().map(|&text| text.to_owned()).collect();
-            let said = opened_with(&texts, of, &none);
-            check(&said);
-            assert!(!said.contains("hunter2") && !said.contains("bob"), "{said}");
-            said
-        };
-        assert_eq!(
-            said(&["hunter2"], 1),
-            "The link wasn’t added. Only http and https links can be downloaded."
-        );
-        assert_eq!(
-            said(&["hunter2", FTP], 2),
-            "2 links weren’t added. Only http and https links can be downloaded."
-        );
-        assert_eq!(
-            said(&[MAGNET], 3),
-            "1 of 3 links wasn’t added. Magnet links can’t be downloaded yet."
-        );
-        assert_eq!(
-            said(&[FTP, FTP], 3),
-            "2 of 3 links weren’t added. FTP links can’t be downloaded yet."
-        );
-        assert_eq!(
-            said(&[DAMAGED], 1),
-            "The link wasn’t added. It has a mistake in it."
-        );
-        assert_eq!(
-            said(&[DAMAGED, DAMAGED], 2),
-            "2 links weren’t added. They have mistakes in them."
-        );
-        assert_eq!(
-            said(&[DAMAGED, MAGNET, DAMAGED], 3),
-            "3 links weren’t added. The app can’t download from them."
-        );
-        // The longest sentence there is, with a number nobody reaches.
-        let many = vec!["hunter2".to_owned(); 1204];
+    fn what_stands_in_a_toast_or_a_banner_is_short() {
+        // The most links that another process hands over at once.
+        let count = allmedia_ipc::MAX_LINKS;
         for error in every_error() {
-            check(&opened_with(&many, many.len(), &error));
+            let repeated = |_| CoreError::InvalidUrl(String::new());
+            let mut errors: Vec<_> = (1..count).map(repeated).collect();
+            errors.push(error);
+            let links = errors.into_iter().map(|e| ("a".to_owned(), e)).collect();
+            check(&refused::Refused::new(links, count).unwrap().toast());
         }
         check(&folder_blocked("~/Downloads"));
         check(&removed(3));
+        check(NO_COPIED_LINK);
     }
 
     #[test]

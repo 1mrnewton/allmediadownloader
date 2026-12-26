@@ -7,7 +7,8 @@
 //! closed, which is the first step of quitting.
 //!
 //! Links hold logins and headers hold cookies. The log gets the number of
-//! links and their hosts, and an answer is one of a few fixed sentences.
+//! links and their hosts, and an answer is one of a few sentences that repeat
+//! nothing of them.
 
 use std::{
     ffi::OsString,
@@ -16,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::{AddRequest, CoreError, CoreHandle};
+use allmedia_core::{AddRequest, CoreHandle};
 use allmedia_ipc::{
     Answer, Claim, Client, Endpoint, Error, Event, Link, Listener, Reason, Reply, Request, claim,
 };
@@ -30,6 +31,7 @@ use tracing::{info, warn};
 
 use crate::{
     quit::wait_for,
+    refused::Refused,
     startup::{Cause, Failure},
 };
 
@@ -58,8 +60,8 @@ pub(crate) enum Place {
 /// The links of a command line, as another process can use them too.
 pub(crate) fn links(args: impl IntoIterator<Item = OsString>) -> Vec<Link> {
     args.into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .filter(|arg| !arg.trim().is_empty())
+        .map(|arg| arg.to_string_lossy().trim().to_owned())
+        .filter(|arg| !arg.is_empty())
         .map(|arg| Link::new(from_anywhere(arg)))
         .collect()
 }
@@ -118,8 +120,10 @@ enum Decision {
 enum NotTaken {
     /// It was about to end, and let the request go.
     Ended,
-    /// It said no, with this sentence.
+    /// It said no, with this sentence, and has its window say so too.
     Declined(String),
+    /// It made nothing of the request, and says so in this sentence.
+    NotUnderstood(String),
     Error(Error),
 }
 
@@ -157,17 +161,27 @@ async fn hand_over(app: &Client, links: &[Link]) -> Result<(), NotTaken> {
         return ask(app, &Request::Show).await;
     }
     let links = links.to_vec();
-    ask(app, &Request::Add { links }).await?;
-    // The links are there, which is what counts.
-    let _ = ask(app, &Request::Show).await;
-    Ok(())
+    let added = ask(app, &Request::Add { links }).await;
+    if !matches!(added, Ok(()) | Err(NotTaken::Declined(_))) {
+        return added;
+    }
+    match ask(app, &Request::Show).await {
+        // The window tells which links were refused, and why.
+        Ok(()) => Ok(()),
+        // Without it the answer is all there is. If it is a yes, the links
+        // are there, which is what counts.
+        Err(_) => added,
+    }
 }
 
 async fn ask(app: &Client, request: &Request) -> Result<(), NotTaken> {
     match app.send(request, ANSWER_WAIT).await {
         Ok(Reply::Accepted) => Ok(()),
-        Ok(Reply::Refused(refusal)) if refusal.reason == Reason::Unanswered => Err(NotTaken::Ended),
-        Ok(Reply::Refused(refusal)) => Err(NotTaken::Declined(refusal.message)),
+        Ok(Reply::Refused(refusal)) => Err(match refusal.reason {
+            Reason::Unanswered => NotTaken::Ended,
+            Reason::Declined => NotTaken::Declined(refusal.message),
+            _ => NotTaken::NotUnderstood(refusal.message),
+        }),
         Err(Error::NotRunning) => Err(NotTaken::Ended),
         Err(e) => Err(NotTaken::Error(e)),
     }
@@ -177,8 +191,10 @@ async fn ask(app: &Client, request: &Request) -> Result<(), NotTaken> {
 fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
     let cant_start = |cause, error: String| Failure::new(cause, data.to_owned(), error);
     match why {
-        NotTaken::Declined(message) if links > 0 => Failure::not_added(links, message, None),
-        NotTaken::Declined(message) => cant_start(Cause::NoAnswer, message),
+        NotTaken::Declined(message) | NotTaken::NotUnderstood(message) => match links {
+            0 => cant_start(Cause::NoAnswer, message),
+            _ => Failure::not_added(links, message, None),
+        },
         NotTaken::Ended => cant_start(
             Cause::NoAnswer,
             "the running app ended before it answered, several times".to_owned(),
@@ -200,8 +216,7 @@ fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
 pub(crate) enum WindowTask {
     /// Come forward, and answer.
     Show(Answer),
-    /// Tell the user of these links. The other process hears only that the
-    /// rest of them were taken.
+    /// Tell the user of these links that were not added.
     Tell(Refused),
 }
 
@@ -303,10 +318,9 @@ async fn receive(
     listener.close().await;
 }
 
-/// Adds the links that the core takes, and answers. If it takes none of them,
-/// the answer says why, in a sentence for the user that repeats nothing of
-/// the links. If it takes some, there is no room for the others in the answer,
-/// and they are returned.
+/// Adds the links that the core takes, and answers. The others are returned,
+/// for the window to tell the user of them. If there are only those, the
+/// answer says why, in the same words.
 async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) -> Option<Refused> {
     info!(
         links = links.len(),
@@ -314,56 +328,32 @@ async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) ->
         "links from another process"
     );
     let refused = add_each(core, links).await;
-    let (waited, untold) = match refused {
-        Some(all) if all.texts.len() == all.of => (answer.refuse(sentence(&all.why)), None),
-        some => (answer.accept(), some),
+    let waited = match &refused {
+        Some(all) if all.is_all() => match all.fault() {
+            Some(fault) => answer.refuse_with(fault),
+            None => answer.refuse(&all.reason()),
+        },
+        _ => answer.accept(),
     };
     if !waited {
         warn!("the other process left before it had its answer");
     }
-    untold
-}
-
-/// What the core did not take of several links.
-pub(crate) struct Refused {
-    /// The error that matters most.
-    pub(crate) why: CoreError,
-    /// The links it did not take. They may be anything, a password too, so
-    /// they are neither shown nor logged.
-    pub(crate) texts: Vec<String>,
-    /// How many links there were.
-    pub(crate) of: usize,
+    refused
 }
 
 /// Adds the links that the core takes, and tells of the others.
 pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refused> {
     let of = links.len();
-    let (mut errors, mut texts) = (Vec::new(), Vec::new());
+    let mut refused = Vec::new();
     for link in links {
         let text = link.url.clone();
         if let Err(e) = core.add(request_for(link)).await {
-            errors.push(e);
-            texts.push(text);
+            refused.push((text, e));
         }
     }
-    let is_about_the_link = |e: &CoreError| {
-        matches!(
-            e,
-            CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. }
-        )
-    };
-    // A list that can't be saved matters more than a link that is none.
-    let worst = errors.iter().position(|e| !is_about_the_link(e));
-    let why = errors.into_iter().nth(worst.unwrap_or(0))?;
-    let kind = if is_about_the_link(&why) {
-        // The core's text can repeat how the link starts, and that may be the
-        // start of a password.
-        "invalid link".to_owned()
-    } else {
-        why.to_string()
-    };
-    warn!(links = texts.len(), of, "links not added: {kind}");
-    Some(Refused { why, texts, of })
+    let refused = Refused::new(refused, of)?;
+    warn!("{}", refused.log_line());
+    Some(refused)
 }
 
 /// The title and the page of a link have no place in the core.
@@ -376,18 +366,6 @@ fn request_for(link: Link) -> AddRequest {
         // One that leads to media waits for the user to pick the quality.
         ask: true,
         ..AddRequest::new(link.url)
-    }
-}
-
-/// Why the core has not taken a link, for the user of the other process.
-fn sentence(error: &CoreError) -> &'static str {
-    match error {
-        CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. } => {
-            "The app can’t download links of this kind."
-        }
-        CoreError::Store(_) => "The app can’t save its download list. Its log has the details.",
-        CoreError::Shutdown => "The app is closing.",
-        _ => "The app can’t add downloads at the moment. Its log has the details.",
     }
 }
 
@@ -521,6 +499,8 @@ mod tests {
             "é",
         ];
         assert_eq!(urls(args(&typed)), typed);
+        let around = typed.map(|text| format!(" {text}\r\n"));
+        assert_eq!(urls(args(&around.each_ref().map(String::as_str))), typed);
         // A second start with nothing but these is one without links.
         assert_eq!(args(&["", " "]), []);
     }
@@ -576,7 +556,7 @@ mod tests {
             panic!("taken");
         };
         assert_eq!(reason, Reason::Declined);
-        assert_eq!(message, "The app can’t download links of this kind.");
+        assert_eq!(message, "FTP links can’t be downloaded yet.");
         assert_eq!(app.jobs(), []);
 
         // One of two is enough. The good one is there.
@@ -632,12 +612,11 @@ mod tests {
             // Before it comes forward, so that this is what the user sees.
             match tasks.blocking_recv() {
                 Some(WindowTask::Tell(refused)) => {
-                    assert!(matches!(
-                        refused.why,
-                        CoreError::UnsupportedLink { scheme: "magnet" }
-                    ));
-                    assert_eq!(refused.texts, ["magnet:?xt=urn:btih:abc", "notalink"]);
-                    assert_eq!(refused.of, 3);
+                    assert_eq!(refused.texts(), ["magnet:?xt=urn:btih:abc", "notalink"]);
+                    assert_eq!(
+                        refused.toast(),
+                        "2 of 3 links weren’t added. Magnet links can’t be downloaded yet."
+                    );
                 }
                 _ => panic!("the window is not told"),
             }
@@ -648,19 +627,38 @@ mod tests {
     }
 
     #[test]
-    fn a_second_start_tells_by_itself_when_all_its_links_were_refused() {
+    fn the_window_tells_also_when_all_links_of_a_second_start_were_refused() {
         let folders = Folders::new("all-bad");
         let (app, mut tasks) = App::serve(claimed(&folders), &folders);
-        let links = args(&["magnet:?xt=urn:btih:abc", "notalink"]);
-        let Place::Failed(failure) = take_place(&folders.0.data, &links) else {
-            panic!("the links were taken");
+        let links = args(&["notalink", "magnet:?xt=urn:btih:abc"]);
+        let said = "2 links weren’t added. This isn’t a link. \
+                    Links start with http:// or https://";
+        let start = || take_place(&folders.0.data, &links);
+        let told = |tasks: &mut Tasks| match tasks.blocking_recv() {
+            Some(WindowTask::Tell(refused)) => assert_eq!(refused.toast(), said),
+            _ => panic!("the window is not told"),
         };
-        assert_eq!(
-            failure.to_string(),
-            "The links weren’t added. The app can’t download links of this kind."
-        );
-        // Once is enough.
-        assert!(tasks.try_recv().is_err());
+        thread::scope(|scope| {
+            let second = scope.spawn(start);
+            told(&mut tasks);
+            come_forward(&mut tasks);
+            // Once is enough.
+            assert!(matches!(second.join().unwrap(), Place::HandedOver));
+        });
+
+        // A window that does not come forward has told nobody.
+        thread::scope(|scope| {
+            let second = scope.spawn(start);
+            told(&mut tasks);
+            match tasks.blocking_recv() {
+                Some(WindowTask::Show(answer)) => drop(answer),
+                _ => panic!("nobody has asked for the window"),
+            }
+            match second.join().unwrap() {
+                Place::Failed(failure) => assert_eq!(failure.to_string(), said),
+                other => panic!("{other:?}"),
+            }
+        });
         assert_eq!(app.jobs(), []);
     }
 
@@ -788,7 +786,12 @@ mod tests {
         let error = NotTaken::Error;
         assert_eq!(
             said(NotTaken::Declined("The app is closing.".to_owned()), 2),
-            "The links weren’t added. The app is closing."
+            "2 links weren’t added. The app is closing."
+        );
+        // An app of an older build may have other limits.
+        assert_eq!(
+            said(NotTaken::NotUnderstood("too many links".to_owned()), 1),
+            "The link wasn’t added. too many links"
         );
         // Whether to add it again is for the user to find out.
         assert_eq!(
@@ -799,7 +802,7 @@ mod tests {
         let too_many = Request::add(["a"; allmedia_ipc::MAX_LINKS + 1]).check();
         assert_eq!(
             said(error(Error::Request(too_many.unwrap_err())), 1001),
-            "The links weren’t added. This can’t be handed to the running app. \
+            "1,001 links weren’t added. This can’t be handed to the running app. \
              (more than 1000 links)"
         );
         let no_answer = "All Media Downloader can’t start. The app is already running, but it \

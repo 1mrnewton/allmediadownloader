@@ -217,10 +217,20 @@ impl TextInput {
         self.set(Moment::default(), cx);
     }
 
-    /// Empties the field for good: its text has done its work.
-    pub(crate) fn reset(&mut self, cx: &mut Context<Self>) {
+    /// Takes the text away for good, which has done its work, and leaves
+    /// `rest` of it with the caret at the end.
+    pub(crate) fn reset(&mut self, rest: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let content = rest.into();
+        let end = content.len();
         self.history = History::default();
-        self.set(Moment::default(), cx);
+        self.set(
+            Moment {
+                content,
+                selected: end..end,
+                reversed: false,
+            },
+            cx,
+        );
     }
 
     fn now(&self) -> Moment {
@@ -1061,9 +1071,13 @@ mod tests {
     fn a_link_that_was_added_does_not_come_back(cx: &mut TestAppContext) {
         let (input, cx) = field(cx);
         cx.simulate_input(LINK);
-        input.update(cx, |input, cx| input.reset(cx));
+        input.update(cx, |input, cx| input.reset("", cx));
         cx.simulate_keystrokes("secondary-z");
         assert_eq!(seen(&input, cx), "|");
+        // Nor when others that were typed with it are left.
+        input.update(cx, |input, cx| input.reset("a b", cx));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(seen(&input, cx), "a b|");
     }
 
     #[test]
