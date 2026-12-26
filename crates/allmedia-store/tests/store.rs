@@ -117,6 +117,24 @@ async fn settings_upsert() {
 }
 
 #[tokio::test]
+async fn a_setting_that_is_no_text_is_a_damaged_one() {
+    let path = temp_db("setting-damage");
+    let store = Store::open(&path).unwrap();
+    for (key, value) in [("cut", "CAST(x'7b22ff7d' AS TEXT)"), ("bytes", "x'7b7d'")] {
+        store.set_setting(key, "private").await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let sql = format!("UPDATE settings SET value = {value} WHERE key = '{key}'");
+        assert_eq!(conn.execute(&sql, []).unwrap(), 1);
+        let read = store.setting(key).await;
+        assert!(matches!(read, Err(StoreError::Corrupt(_))), "{read:?}");
+        store.set_setting(key, "new").await.unwrap();
+        assert_eq!(store.setting(key).await.unwrap().as_deref(), Some("new"));
+    }
+    drop(store);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn survives_reopen() {
     let path = temp_db("reopen");
     let job = JobRecord::new("https://a.test/x", "/dl");

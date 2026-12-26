@@ -336,16 +336,25 @@ impl Store {
             .await
     }
 
+    /// Fails with [`StoreError::Corrupt`] if there is a value and it is no
+    /// text: only this entry is damaged then, and [`Store::set_setting`]
+    /// replaces it.
     pub async fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         let key = key.to_owned();
         self.db
             .call(move |c| {
-                Ok(
-                    c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
-                        r.get(0)
+                let value = c
+                    .query_row("SELECT value FROM settings WHERE key = ?1", [&key], |r| {
+                        Ok(match r.get_ref(0)? {
+                            ValueRef::Text(text) => String::from_utf8(text.to_vec()).ok(),
+                            _ => None,
+                        })
                     })
-                    .optional()?,
-                )
+                    .optional()?;
+                match value {
+                    Some(None) => Err(StoreError::Corrupt(format!("the setting {key} is no text"))),
+                    found => Ok(found.flatten()),
+                }
             })
             .await
     }

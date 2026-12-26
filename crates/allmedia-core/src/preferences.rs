@@ -100,14 +100,19 @@ impl Preferences {
             format: config.format.clone(),
             ffmpeg: config.ffmpeg.clone(),
         };
-        let (saved, is_damaged) = match store.setting(SETTINGS).await? {
-            Some(json) => read(&json),
+        let (saved, is_damaged) = match store.setting(SETTINGS).await {
+            Ok(Some(json)) => read(&json),
+            Err(StoreError::Corrupt(why)) => {
+                warn!("the saved settings can't be read, so all have their defaults: {why}");
+                (Settings::default(), true)
+            }
+            Err(e) => return Err(e.into()),
             // The two old ones are of no use to a run that was given both,
             // such as one of the command line.
-            None if given.max_active.is_some() && given.speed_limit.is_some() => {
+            Ok(None) if given.max_active.is_some() && given.speed_limit.is_some() => {
                 (Settings::default(), false)
             }
-            None => (take_over(store).await?, false),
+            Ok(None) => take_over(store).await?,
         };
         Ok(Self {
             saved: Arc::new(saved),
@@ -222,12 +227,14 @@ fn read(json: &str) -> (Settings, bool) {
     (settings, is_damaged)
 }
 
-/// The settings of a database from before there was one place for them. What
-/// there is of them is moved there, so this is done once.
-async fn take_over(store: &Store) -> Result<Settings, StoreError> {
-    let number = |text: Option<String>| text?.trim().parse::<u64>().ok();
-    let speed_limit = number(store.setting(OLD_SPEED_LIMIT).await?);
-    let max_active = number(store.setting(OLD_MAX_ACTIVE).await?);
+/// The settings of a database from before there was one place for them, and
+/// whether one of them could not be read. What there is of them is moved
+/// there, so this is done once.
+async fn take_over(store: &Store) -> Result<(Settings, bool), StoreError> {
+    let speed_limit = old_number(store, OLD_SPEED_LIMIT).await?;
+    let max_active = old_number(store, OLD_MAX_ACTIVE).await?;
+    let is_damaged = speed_limit.is_err() || max_active.is_err();
+    let (speed_limit, max_active) = (speed_limit.ok().flatten(), max_active.ok().flatten());
 
     let mut settings = Settings::default();
     let changes = [
@@ -246,7 +253,26 @@ async fn take_over(store: &Store) -> Result<Settings, StoreError> {
             Err(e) => warn!("couldn't save the settings of an earlier version: {e}"),
         }
     }
-    Ok(settings)
+    Ok((settings, is_damaged))
+}
+
+/// One of the two old settings, `None` if it was never set. The inner error
+/// is for one that is there and is no number: the log has a line about it.
+async fn old_number(store: &Store, key: &str) -> Result<Result<Option<u64>, ()>, StoreError> {
+    let why = match store.setting(key).await {
+        Ok(None) => return Ok(Ok(None)),
+        Ok(Some(text)) => match text.trim().parse() {
+            Ok(number) => return Ok(Ok(Some(number))),
+            Err(e) => e.to_string(),
+        },
+        Err(StoreError::Corrupt(why)) => why,
+        Err(e) => return Err(e),
+    };
+    warn!(
+        setting = key,
+        "a setting of an earlier version can't be read, so it has its default: {why}"
+    );
+    Ok(Err(()))
 }
 
 #[cfg(test)]
@@ -416,6 +442,17 @@ mod tests {
             Err(CoreError::Store(_))
         ));
         assert_eq!(*own.saved(), before);
+    }
+
+    #[tokio::test]
+    async fn only_what_is_damaged_is_a_reason_for_the_defaults() {
+        let store = Store::in_memory().unwrap();
+        store.close().await;
+        let failed = Preferences::load(&store, &CoreConfig::new("/system")).await;
+        assert!(matches!(
+            failed.err(),
+            Some(CoreError::Store(StoreError::Closed))
+        ));
     }
 
     #[tokio::test]
