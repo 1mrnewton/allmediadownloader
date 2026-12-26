@@ -425,10 +425,10 @@ async fn a_dash_stream_becomes_one_file_in_the_quality_asked_for() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dash_download_that_was_killed_is_gone_on_with() {
-    let (server, link) = dash_page().await;
-    // The last piece of the picture never ends.
+/// Runs `amd get` for the link of [`dash_page`] until everything but the last
+/// piece of the picture is there and that is saved, and kills it.
+async fn kill_part_way(server: &Server, link: &str, sandbox: &Sandbox) {
+    // That piece never ends.
     let last = "/film/0-4.m4s";
     let folder = "../../crates/allmedia-core/tests/fixtures/dash/0-4.m4s";
     let mut body = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(folder)).unwrap();
@@ -439,8 +439,7 @@ async fn a_dash_download_that_was_killed_is_gone_on_with() {
     server.add_body(last, body, "\"piece\"");
     server.set_chunk_delay(last, Duration::from_secs(3600));
 
-    let sandbox = Sandbox::new("dash-killed");
-    let mut child = sandbox.command(&["get", &link]).spawn().unwrap();
+    let mut child = sandbox.command(&["get", link]).spawn().unwrap();
     // Progress is saved every two seconds. The record says how many pieces of
     // the picture there are, and that the sound is complete.
     let is_saved = || {
@@ -459,8 +458,14 @@ async fn a_dash_download_that_was_killed_is_gone_on_with() {
     }
     child.kill().unwrap();
     child.wait().unwrap();
-
     server.set_chunk_delay(last, Duration::ZERO);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dash_download_that_was_killed_is_gone_on_with() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-killed");
+    kill_part_way(&server, &link, &sandbox).await;
     let asked = |file: &str| server.state.requests_to(&format!("/film/{file}")).len();
     let pieces = ["init-0.m4s", "0-1.m4s", "0-3.m4s", "init-2.m4s", "2-5.m4s"];
     let before = pieces.map(asked);
@@ -468,6 +473,25 @@ async fn a_dash_download_that_was_killed_is_gone_on_with() {
     assert_eq!(pieces.map(asked), before, "only what was missing");
     assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
     assert_eq!(sandbox.files(""), ["out/Bars.mp4"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_download_that_is_protected_now_leaves_nothing() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-killed-drm");
+    kill_part_way(&server, &link, &sandbox).await;
+    assert!(!sandbox.files("out").is_empty());
+
+    let folder = "../../crates/allmedia-core/tests/fixtures/dash/film.mpd";
+    let manifest =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(folder)).unwrap();
+    let mark =
+        r#"<ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>"#;
+    let manifest = manifest.replace("<Representation ", &format!("{mark}<Representation "));
+    server.add_body("/film/film.mpd", manifest.into_bytes(), "\"drm\"");
+    let ran = sandbox.run(&["get", &link]).fails_with("DRM");
+    assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
+    assert_eq!(sandbox.files("out"), [""; 0]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
