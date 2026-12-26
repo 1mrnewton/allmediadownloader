@@ -19,8 +19,8 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    EngineError, Packing, ProbeInfo, Progress, RateLimiter, RateShare, Segment, SegmentTable,
-    Source, SourceRequest,
+    EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
+    SegmentTable, Source, SourceRequest,
     file::PartFile,
     probe::{self, Target, content_range_start, content_range_total},
     room,
@@ -304,6 +304,16 @@ impl DownloadControl {
     /// is done, or if the server doesn't support ranges.
     pub fn resume_state(&self) -> Option<ResumeState> {
         self.shared.resume_state()
+    }
+
+    /// The byte ranges of the file, how far each is, and where data is coming
+    /// in. In the order in which they were made, not by their place in the
+    /// file. `None` when there is no [`resume_state`](Self::resume_state).
+    ///
+    /// What they hold together can be a little ahead of what
+    /// [`progress`](Self::progress) counts at the same moment.
+    pub fn ranges(&self) -> Option<Vec<RangeProgress>> {
+        self.shared.table().as_ref().map(SegmentTable::ranges)
     }
 
     /// Asks every connection to stop after flushing what it has. The download
@@ -1420,6 +1430,7 @@ async fn fetch_segment(
     // server that takes longer to start than a turn lasts, downloads that
     // take turns would only ever open connections.
     let mut delivered = false;
+    let mut receiving = None;
     'transfer: loop {
         let chunk = loop {
             tokio::select! {
@@ -1470,6 +1481,7 @@ async fn fetch_segment(
         // books of both limits, so whatever comes next waits for it.
         delivered = true;
         connection.received();
+        receiving.get_or_insert_with(|| Receiving::new(&ctx.shared, idx));
         let book = |bytes: usize| {
             ctx.global.book(bytes as u64);
             ctx.options.limit.book(bytes as u64);
@@ -1531,10 +1543,39 @@ async fn fetch_segment(
     // bytes are written another download may be using the slot.
     drop(res);
     drop(connection);
+    drop(receiving);
     if flush(ctx, idx, &mut buf).await? {
         return Ok(SegmentEnd::Done);
     }
     Ok(SegmentEnd::Shared)
+}
+
+/// Marks a segment as receiving, for as long as it's alive.
+struct Receiving<'a> {
+    shared: &'a Shared,
+    idx: SegmentIdx,
+}
+
+impl<'a> Receiving<'a> {
+    fn new(shared: &'a Shared, idx: SegmentIdx) -> Self {
+        let receiving = Self { shared, idx };
+        receiving.mark(true);
+        receiving
+    }
+
+    /// Not through [`Shared::with_table`]: it changes nothing about what can
+    /// be claimed.
+    fn mark(&self, is_receiving: bool) {
+        if let Some(table) = self.shared.table().as_mut() {
+            table.set_receiving(self.idx, is_receiving);
+        }
+    }
+}
+
+impl Drop for Receiving<'_> {
+    fn drop(&mut self) {
+        self.mark(false);
+    }
 }
 
 /// Writes the buffer at the segment's cursor. Returns `true` when the

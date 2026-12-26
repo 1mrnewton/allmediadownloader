@@ -5,8 +5,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, Progress, Source, SourceRequest,
-    UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, Progress, RangeProgress, Segment,
+    Source, SourceRequest, UrlSource,
 };
 use allmedia_extract::{Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
@@ -20,13 +20,15 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::{
-    Failure, FailureKind,
+    Failure, FailureKind, JobRange,
+    actor::Tried,
     choice::Offer,
     failure::{Data, RunFailure, after_a_look},
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
     naming::{Place, part_path, work_path},
     pick::choice_gone,
+    ranges::{held, job_ranges, share},
     saved::Saved,
     source::{NoFreshLink, PageLinks, PageSource},
     tools::{Kit, PartShape, containers_instead, finish as finish_as},
@@ -103,6 +105,9 @@ pub(crate) enum Internal {
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
     Crashed { id: JobId, generation: u64 },
+    /// From no run of a job: what the database lacked has been written, or
+    /// not.
+    Tried(Tried),
 }
 
 /// How a run ended that didn't fail.
@@ -122,6 +127,8 @@ pub(crate) enum Ended {
 /// Status and pause of a run whose download has started.
 pub(crate) struct RunControl {
     download: Running,
+    /// What was told last: see [`RunControl::watch`].
+    pub(crate) ranges: Option<Arc<[JobRange]>>,
     /// Raised to end a look for a fresh link, which the engine waits for
     /// without watching for a pause.
     stop: watch::Sender<bool>,
@@ -161,6 +168,34 @@ impl RunControl {
         }
     }
 
+    /// The progress and the ranges, which belong together. For telling: the
+    /// ranges are only a new list if they have changed since the last call.
+    pub(crate) fn watch(&mut self) -> (Progress, Option<Arc<[JobRange]>>) {
+        let (mut progress, ranges) = match &self.download {
+            Running::File(control) => {
+                let progress = control.progress();
+                let ranges = control.ranges().or_else(|| in_one_piece(&progress));
+                (progress, ranges)
+            }
+            Running::Parts(control) => {
+                let now = control.progress();
+                let progress = Progress {
+                    downloaded: now.downloaded,
+                    total: now.total,
+                    connections: now.connections,
+                };
+                (progress, now.ranges)
+            }
+        };
+        let ranges = ranges.map(job_ranges);
+        if let Some(ranges) = &ranges {
+            // The number was read a moment before them.
+            progress.downloaded = held(ranges);
+        }
+        share(&mut self.ranges, ranges);
+        (progress, self.ranges.clone())
+    }
+
     /// Everything is downloaded, and one file is being made of it.
     pub(crate) fn is_finishing(&self) -> bool {
         match &self.download {
@@ -182,6 +217,23 @@ impl RunControl {
             Running::Parts(control) => Some(Saved::Parts(control.resume_record())),
         }
     }
+}
+
+/// The one range of a file from a server that sends it only as a whole.
+fn in_one_piece(progress: &Progress) -> Option<Vec<RangeProgress>> {
+    let end = progress.total?.checked_sub(1)?;
+    let is_receiving = progress.connections > 0;
+    // Before the server has answered, nothing is known.
+    (is_receiving || progress.downloaded > 0).then(|| {
+        vec![RangeProgress {
+            segment: Segment {
+                start: 0,
+                end,
+                downloaded: progress.downloaded,
+            },
+            is_receiving,
+        }]
+    })
 }
 
 /// One download's life: find the media, get a destination, download.
@@ -411,7 +463,11 @@ impl JobTask {
         let _ = self.itx.send(Internal::Started {
             id: self.id,
             generation: self.generation,
-            control: RunControl { download, stop },
+            control: RunControl {
+                download,
+                ranges: None,
+                stop,
+            },
         });
     }
 

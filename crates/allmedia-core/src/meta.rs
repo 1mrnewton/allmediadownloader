@@ -8,7 +8,8 @@ use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::{
-    DiskFull, FailureKind,
+    FailureFacts, FailureKind,
+    failure::DiskProblem,
     list::{Item, Member},
 };
 
@@ -49,9 +50,9 @@ pub(crate) struct JobMeta {
     /// Why the job failed. Cleared when it is tried again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<FailureKind>,
-    /// The numbers of a failure for lack of room.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) disk_full: Option<DiskFull>,
+    /// What is known of that failure.
+    #[serde(skip_serializing_if = "is_default")]
+    pub(crate) facts: FailureFacts,
     /// The user wants to choose the format ([`crate::AddRequest::ask`]) and
     /// has not done so yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -108,6 +109,11 @@ impl JobMeta {
                 return Self::default();
             }
         };
+        let mut facts: FailureFacts = field(id, &mut map, "facts").unwrap_or_default();
+        // Where these numbers were before there were other facts.
+        if let Some(room) = field(id, &mut map, "disk_full") {
+            facts.disk.get_or_insert(DiskProblem::Full { room });
+        }
         Self {
             title: field(id, &mut map, "title"),
             site: field(id, &mut map, "site"),
@@ -116,7 +122,7 @@ impl JobMeta {
             format: field(id, &mut map, "format"),
             selector: field(id, &mut map, "selector"),
             failure: field(id, &mut map, "failure"),
-            disk_full: field(id, &mut map, "disk_full"),
+            facts,
             ask: field(id, &mut map, "ask").unwrap_or_default(),
             awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
             chosen: field(id, &mut map, "chosen").unwrap_or_default(),
@@ -138,6 +144,10 @@ impl JobMeta {
     }
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 fn field<T: DeserializeOwned>(id: JobId, map: &mut Map<String, Value>, name: &str) -> Option<T> {
     let value = map.remove(name).filter(|v| !v.is_null())?;
     match serde_json::from_value(value) {
@@ -154,6 +164,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::DiskFull;
 
     fn read(text: &str) -> JobMeta {
         JobMeta::read(JobId::new(), Some(text))
@@ -172,7 +183,14 @@ mod tests {
             }),
             selector: Some("b[height<=720]".into()),
             failure: Some(FailureKind::FormatGone),
-            disk_full: Some(DiskFull { needed: 2, free: 1 }),
+            facts: FailureFacts {
+                status: Some(404),
+                disk: Some(DiskProblem::Full {
+                    room: Some(DiskFull { needed: 2, free: 1 }),
+                }),
+                page_not_understood: true,
+                list_too_long: true,
+            },
             ask: true,
             awaiting_choice: true,
             chosen: true,
@@ -220,6 +238,41 @@ mod tests {
                 ..JobMeta::default()
             }
         );
+    }
+
+    #[test]
+    fn a_failure_from_before_its_facts_loads() {
+        // As the versions before wrote them.
+        let full = read(r#"{"failure":"disk","disk_full":{"needed":5000,"free":3800}}"#);
+        assert_eq!(full.failure, Some(FailureKind::Disk));
+        let room = Some(DiskFull {
+            needed: 5000,
+            free: 3800,
+        });
+        assert_eq!(full.facts.disk, Some(DiskProblem::Full { room }));
+        let gone = read(r#"{"title":"t","failure":"server"}"#);
+        assert_eq!(gone.failure, Some(FailureKind::Server));
+        assert_eq!(gone.facts, FailureFacts::default());
+    }
+
+    #[test]
+    fn facts_from_a_newer_version_load_as_far_as_they_are_known() {
+        let full = DiskProblem::Full { room: None };
+        for (disk, problem) in [
+            (r#""worn""#, DiskProblem::Other),
+            (r#"{"worn":{"x":1}}"#, DiskProblem::Other),
+            ("[1]", DiskProblem::Other),
+            (r#"{"full":{"room":7}}"#, full),
+        ] {
+            let meta = read(&format!(
+                r#"{{"failure":"disk","facts":{{"status":507,"disk":{disk},"tries":3}}}}"#
+            ));
+            assert_eq!(meta.facts.status, Some(507), "{disk}");
+            assert_eq!(meta.facts.disk, Some(problem), "{disk}");
+        }
+        assert_eq!(read(r#"{"facts":{"disk":null}}"#).facts.disk, None);
+        let full = read(r#"{"facts":{"disk":{"full":{}}}}"#);
+        assert_eq!(full.facts.disk, Some(DiskProblem::Full { room: None }));
     }
 
     #[test]

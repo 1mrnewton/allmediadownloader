@@ -141,22 +141,29 @@ fn without_number(name: &str) -> Option<String> {
 }
 
 /// Something readable for a job whose filename isn't known yet: the last
-/// part of the link's path, else the link itself.
+/// part of the link's path, else the host.
+///
+/// Never the link itself. It can hold a login or a token, and a name is
+/// shown, printed and copied where nobody expects one.
+pub(crate) fn name_from_url(url: &str) -> String {
+    let url = allmedia_net::Url::parse(url).ok();
+    (url.as_ref())
+        .and_then(|url| name_from_path(url).or_else(|| Some(url.host_str()?.to_owned())))
+        // No link that is downloaded gets here. A record can hold anything.
+        .unwrap_or_else(|| "download".to_owned())
+}
+
+/// The last part of the path of `url`, if it has one.
 ///
 /// It is only shown, and no file is named after it. Decoding can bring out
 /// a slash or a control character all the same (`..%2F..%2Fx`), and a UI may
 /// treat a name as a path or print it to a terminal, so it goes through the
 /// rules for filenames here. It is also the name the file gets if the server
 /// has no better one.
-pub(crate) fn name_from_url(url: &str) -> String {
-    allmedia_net::Url::parse(url)
-        .ok()
-        .and_then(|u| {
-            let last = u.path_segments()?.rev().find(|s| !s.is_empty())?;
-            let text = percent_decode_str(last).decode_utf8_lossy();
-            Some(sanitize_filename(&text)).filter(|name| !name.is_empty())
-        })
-        .unwrap_or_else(|| url.to_owned())
+pub(crate) fn name_from_path(url: &allmedia_net::Url) -> Option<String> {
+    let last = url.path_segments()?.rev().find(|s| !s.is_empty())?;
+    let text = percent_decode_str(last).decode_utf8_lossy();
+    Some(sanitize_filename(&text)).filter(|name| !name.is_empty())
 }
 
 #[cfg(test)]
@@ -269,7 +276,6 @@ mod tests {
     #[test]
     fn readable_names() {
         assert_eq!(name_from_url("https://x.test/dir/file.iso?x=1"), "file.iso");
-        assert_eq!(name_from_url("https://x.test/"), "https://x.test/");
         assert_eq!(
             name_from_url("https://x.test/A%20long%20title.mp4"),
             "A long title.mp4"
@@ -293,8 +299,40 @@ mod tests {
             name_from_url("https://x.test/a%5Cb%00c%1B%0A.txt"),
             "a_b_c__.txt"
         );
-        // Nothing is left of it: the link says more.
-        let blank = "https://x.test/%20";
-        assert_eq!(name_from_url(blank), blank);
+        // Nothing is left of it: the host says more.
+        assert_eq!(name_from_url("https://x.test/%20"), "x.test");
+    }
+
+    #[test]
+    fn a_name_never_holds_the_rest_of_the_link() {
+        for (link, name) in [
+            // Without a path.
+            ("https://x.test", "x.test"),
+            ("https://x.test/", "x.test"),
+            ("https://x.test///", "x.test"),
+            ("https://x.test:8443/", "x.test"),
+            ("http://127.0.0.1:8080/", "127.0.0.1"),
+            ("http://[::1]:8080/", "[::1]"),
+            // With a login.
+            ("https://bob:hunter2@x.test/", "x.test"),
+            ("https://bob:hunter2@x.test/a.zip", "a.zip"),
+            ("https://tok3n@x.test", "x.test"),
+            // With a query or a fragment.
+            ("https://x.test/?token=tok3n", "x.test"),
+            ("https://x.test?file=/a/b.zip", "x.test"),
+            ("https://x.test/#tok3n", "x.test"),
+            ("https://x.test/a.zip?token=tok3n#tok3n", "a.zip"),
+            ("https://x.test/dir/?token=tok3n", "dir"),
+            (
+                "https://bob:hunter2@x.test:8443/?token=tok3n#frag",
+                "x.test",
+            ),
+            // Nothing a download is added with, but a record can hold it.
+            ("bob:hunter2", "download"),
+            ("//x.test/?token=tok3n", "download"),
+            ("", "download"),
+        ] {
+            assert_eq!(name_from_url(link), name, "{link}");
+        }
     }
 }

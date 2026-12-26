@@ -122,6 +122,7 @@ dependencies = [
  "allmedia-testkit",
  "cutlass-isobmff",
  "percent-encoding",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

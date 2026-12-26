@@ -37,7 +37,11 @@
 //! [`JobView::details`] carries what the core has learned about a job: the
 //! title, the site, a thumbnail, the chosen format, its place in the queue,
 //! and for a failed job the [`FailureKind`], which tells a UI what to offer
-//! (sign in, try later, nothing). It is saved with the job.
+//! (sign in, try later, nothing). [`FailureFacts`] beside it have what else
+//! is known, as numbers and not as words. It is saved with the job.
+//!
+//! Which bytes of a file are on disk is in [`JobProgress::ranges`] while the
+//! job runs, and in [`JobDetails::ranges`] while it does not.
 //!
 //! [`CoreHandle::inspect`] looks at a link without downloading it: the
 //! media and its formats, with the one a download would take. The types it
@@ -75,6 +79,7 @@ mod media;
 mod meta;
 mod naming;
 mod pick;
+mod ranges;
 mod saved;
 mod source;
 mod task;
@@ -97,12 +102,14 @@ pub use allmedia_media::MediaRouter;
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
-pub use failure::{DiskFull, Failure, FailureKind};
+pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
 pub use media::Inspection;
 pub use meta::FormatPick;
+pub use ranges::JobRange;
+use source::raised;
 use tokio::{
     runtime::Runtime,
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
 };
 
 /// How the core is set up. Built by the app from its config/paths.
@@ -335,10 +342,10 @@ pub struct JobDetails {
     /// What kind of failure [`JobState::Failed`] is. Cleared when the job
     /// is tried again.
     pub failure: Option<FailureKind>,
-    /// For a [`FailureKind::Disk`] that is a lack of room: how much was
-    /// needed and how much there was, to say what to free
-    /// ([`DiskFull::missing`]). What was downloaded is kept.
-    pub disk_full: Option<DiskFull>,
+    /// What else is known about that failure: a status, what is wrong with
+    /// the disk and how much to free on it. Empty for a job that has not
+    /// failed.
+    pub facts: FailureFacts,
     /// What an earlier try has saved, in bytes, if the folder it is in was
     /// not there at the last try. [`JobView::downloaded`] is 0 then.
     ///
@@ -347,6 +354,12 @@ pub struct JobDetails {
     /// goes on from there; if not, that starts over. So this is no progress
     /// to promise, and no job to throw away as one that has nothing.
     pub out_of_reach: Option<u64>,
+    /// Which of the [`JobView::downloaded`] bytes are on disk, as they were
+    /// last saved; they add up to that number. For a job that is not
+    /// running: one that runs tells it anew with each
+    /// [`JobProgress::ranges`]. `None` for a stream, whose size is not known
+    /// before its end, for a job that has not begun, and for a complete one.
+    pub ranges: Option<Arc<[JobRange]>>,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
@@ -374,9 +387,11 @@ pub struct PlaylistPlace {
 }
 
 /// Live numbers for one running job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobProgress {
     pub id: JobId,
+    /// 0 with no `connections` and no `ranges` while the server is still to
+    /// answer: a job that goes on has what [`JobView::downloaded`] says.
     pub downloaded: u64,
     /// The size; of a stream an estimate until its last piece has come, so
     /// it can move.
@@ -386,6 +401,13 @@ pub struct JobProgress {
     pub speed: u64,
     pub connections: u16,
     pub eta_secs: Option<u64>,
+    /// Which bytes are on disk and where more are being written, in the
+    /// order of the file. They never overlap and add up to `downloaded`.
+    /// There are 64 at the most: of more, the smallest gaps are closed.
+    ///
+    /// The list is shared, and the same as in the event before while nothing
+    /// has changed. `None` for a stream, and for a file of unknown size.
+    pub ranges: Option<Arc<[JobRange]>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -457,10 +479,13 @@ impl Core {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(4096);
         let actor = actor::Actor::load(config, events.clone()).await?;
+        let closing = actor.closing();
         tokio::spawn(actor.run(cmd_rx));
         Ok(CoreHandle {
             tx: cmd_tx,
             events,
+            closing,
+            timer: tokio::runtime::Handle::current(),
             runtime: None,
         })
     }
@@ -484,9 +509,22 @@ impl Drop for RuntimeGuard {
 pub struct CoreHandle {
     tx: mpsc::UnboundedSender<Command>,
     events: broadcast::Sender<CoreEvent>,
+    /// Raised by the first call of [`CoreHandle::shutdown`], for the actor
+    /// may be busy at that moment.
+    closing: watch::Sender<bool>,
+    /// Where the core runs: a UI may ask from a thread without a timer.
+    timer: tokio::runtime::Handle,
     runtime: Option<Arc<RuntimeGuard>>,
 }
 
+/// How long an answer may take once the core is being shut down. It writes
+/// what is unsaved then, and hears nothing while the disk or another program
+/// makes it wait.
+const LAST_ANSWER: Duration = Duration::from_millis(500);
+
+/// Every call but the first [`CoreHandle::shutdown`] ends promptly once that
+/// has been called, with [`CoreError::Shutdown`] if there is no answer. What
+/// was asked for right before may be done all the same.
 impl CoreHandle {
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.events.subscribe()
@@ -496,9 +534,30 @@ impl CoreHandle {
         &self,
         make: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, CoreError> {
+        let answer = self.send(make)?;
+        tokio::select! {
+            biased;
+            answer = answer => answer.map_err(|_| CoreError::Shutdown),
+            () = self.no_answer() => Err(CoreError::Shutdown),
+        }
+    }
+
+    fn send<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<oneshot::Receiver<T>, CoreError> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(make(tx)).map_err(|_| CoreError::Shutdown)?;
-        rx.await.map_err(|_| CoreError::Shutdown)
+        Ok(rx)
+    }
+
+    /// Ends a while after the core has begun to shut down.
+    async fn no_answer(&self) {
+        raised(&mut self.closing.subscribe()).await;
+        // It ends at once where the runtime is gone.
+        let _ = (self.timer)
+            .spawn(async { tokio::time::sleep(LAST_ANSWER).await })
+            .await;
     }
 
     /// Adds a download. It starts when a queue slot is free.
@@ -597,6 +656,8 @@ impl CoreHandle {
     ///   sound and a sound.
     /// - [`CoreError::InvalidItems`]: no item is chosen, or one that the list
     ///   doesn't have.
+    /// - [`CoreError::TooManyItems`]: more items than one link may become
+    ///   downloads.
     /// - [`CoreError::NotAllowed`]: items were chosen of a single media, or
     ///   a format of a list.
     /// - [`CoreError::Failed`]: nothing the page offered fits the selector,
@@ -654,7 +715,15 @@ impl CoreHandle {
     /// same and this answers [`CoreError::NotSaved`]: at the next start some
     /// downloads may be as they were before their last change.
     /// [`CoreError::Shutdown`]: the core had stopped before.
+    ///
+    /// Only the first call waits for as long as that takes. One that is made
+    /// while the core is stopping has the same answer if it comes soon, and
+    /// else [`CoreError::Shutdown`], which does not say that all is saved.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
-        self.ask(Command::Shutdown).await?
+        if self.closing.send_replace(true) {
+            return self.ask(Command::Shutdown).await?;
+        }
+        let answer = self.send(Command::Shutdown)?;
+        answer.await.map_err(|_| CoreError::Shutdown)?
     }
 }

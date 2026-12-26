@@ -104,6 +104,7 @@ impl Actor {
         if let Err(e) = self.save_the_rest().await {
             lost.push(e.to_string());
         }
+        self.release_the_rest().await;
         for id in self.order.clone() {
             self.drop_work(id).await;
         }
