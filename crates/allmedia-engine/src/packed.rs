@@ -23,6 +23,8 @@
 
 use std::path::{Path, PathBuf};
 
+use tracing::warn;
+
 /// How a server has packed a file on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -32,6 +34,8 @@ pub enum Packing {
     Zstd,
     /// The `deflate` of HTTP, which is the zlib format.
     Zlib,
+    /// What the old Unix program `compress` makes.
+    Compress,
 }
 
 impl Packing {
@@ -42,25 +46,30 @@ impl Packing {
             Self::Brotli => ".br",
             Self::Zstd => ".zst",
             Self::Zlib => ".zz",
+            Self::Compress => ".Z",
         }
     }
 
     /// The packing a `Content-Encoding` names. Of several, the last: it is
     /// around the others. `None` also for one that isn't known, and for texts
-    /// some servers put there that are no packing (`utf-8`, `binary`).
+    /// some servers put there that are no packing (`utf-8`, `binary`). The log
+    /// tells of those: the file is saved under a name that says nothing of it.
     fn named_by(encoding: &str) -> Option<Self> {
-        match encoding
+        let outermost = encoding
             .rsplit(',')
-            .next()?
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+            .map(str::trim)
+            // `identity` says that nothing was done.
+            .find(|name| !name.is_empty() && !name.eq_ignore_ascii_case("identity"))?;
+        match outermost.to_ascii_lowercase().as_str() {
             "gzip" | "x-gzip" => Some(Self::Gzip),
             "br" => Some(Self::Brotli),
             "zstd" => Some(Self::Zstd),
             "deflate" => Some(Self::Zlib),
-            _ => None,
+            "compress" | "x-compress" => Some(Self::Compress),
+            unknown => {
+                warn!(encoding = ?unknown, "the server names an encoding that isn't known; the file is saved as it is sent");
+                None
+            }
         }
     }
 
@@ -71,6 +80,7 @@ impl Packing {
             Self::Brotli => &[".br", ".tbr"],
             Self::Zstd => &[".zst", ".tzst", ".zstd"],
             Self::Zlib => &[".zz", ".zlib"],
+            Self::Compress => &[".z", ".taz"],
         };
         let name = name.to_ascii_lowercase();
         extensions.iter().any(|ext| name.ends_with(ext))
@@ -87,6 +97,7 @@ impl Packing {
             Self::Brotli => &["application/x-brotli"],
             Self::Zstd => &["application/zstd", "application/x-zstd"],
             Self::Zlib => &["application/zlib"],
+            Self::Compress => &["application/x-compress"],
         };
         let essence = content_type.split(';').next().unwrap_or_default().trim();
         types.iter().any(|t| t.eq_ignore_ascii_case(essence))
@@ -139,8 +150,16 @@ mod tests {
             ("a.tar.gz", "application/gzip", "br", Some(Brotli)),
             ("a.csv", "text/csv", "gzip, zstd", Some(Zstd)),
             ("a.csv", "text/csv", "deflate", Some(Zlib)),
+            ("a.csv", "text/csv", "compress", Some(Compress)),
+            ("a.csv", "text/csv", "X-Compress", Some(Compress)),
+            ("a.tar.Z", "application/x-tar", "x-compress", None),
+            // Nothing was done to it after that.
+            ("a.csv", "text/csv", "gzip, identity", Some(Gzip)),
+            ("a.csv", "text/csv", "br, Identity ,", Some(Brotli)),
             ("a.csv", "text/csv", "identity", None),
             ("a.csv", "text/csv", "utf-8", None),
+            // What is around the rest isn't known, so no name can say it.
+            ("a.csv", "text/csv", "gzip, lzma", None),
             ("a.csv", "text/csv", "", None),
         ] {
             assert_eq!(
