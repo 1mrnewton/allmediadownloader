@@ -700,7 +700,9 @@ impl Times {
         let is_among =
             |slack| line.covers(Which::Sound, sign.file, |sound| sign.is_among(sound, slack));
         match (before, after) {
-            _ if self.is_shown_between(around) => Told::Is(false),
+            _ if self.is_shown_between(around) || self.is_decoded_too_early(around, line) => {
+                Told::Is(false)
+            }
             (Order::Yes, Order::Yes) => Told::Is(true),
             (Order::Free, _) if self.shown_before(around, line).is_some() => Told::Is(false),
             (Order::Free, Order::Yes | Order::Free) if is_among(NEAR) => Told::Is(true),
@@ -777,6 +779,22 @@ impl Times {
         let is_nearer = distance(sound, show).abs() < around.sign.is_off(sound);
         let is_in_order = around.next.is_none_or(|next| distance(show, next) >= 0);
         (is_before && is_nearer && is_in_order).then_some(show)
+    }
+
+    /// Whether the first picture of a clock would be decoded longer before it
+    /// is shown than any is, and the moment it is shown is the one that fits
+    /// the sound of its file, or the next picture.
+    fn is_decoded_too_early(&self, around: &Around, line: &Line) -> bool {
+        let sign = &around.sign;
+        let is_first = self.at.is_none() || around.is_new_file;
+        let Some(show) = sign.show.filter(|_| is_first) else {
+            return false;
+        };
+        let sound = line.span(Which::Sound, sign.file).map(|sound| sound.first);
+        distance(around.time, show) > AHEAD
+            && sound
+                .or(around.next)
+                .is_none_or(|near| distance(show, near).abs() < sign.is_off(near))
     }
 
     /// Which of two times in one file is right that are the wrong way round,
