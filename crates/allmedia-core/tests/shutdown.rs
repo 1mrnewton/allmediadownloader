@@ -209,3 +209,25 @@ async fn a_list_whose_items_cannot_be_saved_stays_one_job() {
     assert_eq!(core.list().await.unwrap(), done);
     core.shutdown().await.unwrap();
 }
+
+/// Whoever has the answer may start the next core on the same database at
+/// once, also in another process, which gets no wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_database_is_free_when_the_shutdown_is_answered() {
+    let dir = temp_dir("shutdown-frees");
+    let mut cfg = config(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    // Not once: a file that is let go of a moment late is free often enough.
+    for round in 0..50 {
+        let core = Core::spawn(cfg.clone()).await.unwrap();
+        let lock = std::fs::File::open(dir.join("amd.sqlite3.lock")).unwrap();
+        assert!(lock.try_lock().is_err(), "held while the core runs");
+
+        core.shutdown().await.unwrap();
+
+        // The handle is still there, as in the apps.
+        let free = lock.try_lock();
+        assert!(free.is_ok(), "round {round}: {free:?}");
+        drop(core);
+    }
+}
