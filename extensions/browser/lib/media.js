@@ -224,6 +224,22 @@ function serialOf(text) {
   return number && /^\d{1,2}$/.test(number) ? `${own} ${number}` : "";
 }
 
+/**
+ * Whether a path leads to another video of the series that a master's name
+ * counts, as "720p/film-2" does beside "film-1". Each folder and the name are
+ * read on their own: taken together, "2500/film-1" would be the first video of
+ * a series "2500 film". And other words before a number count something else,
+ * as in "rendition_0/index".
+ */
+function isSibling(master, path) {
+  const here = serialOf(master.name);
+  const serials = path.split("/").map(serialOf);
+  return !!here && !serials.includes(here) && serials.some((one) => ownPart(one) === ownPart(here));
+}
+
+/** Whether a path names a numbered video and a size, as "trailer-2/720p" does. There the number can't count the qualities. */
+const isNumbered = (path) => saysSize(path) && path.split("/").some((part) => serialOf(part));
+
 /** How often small letters turn into big ones, letters into digits, or digits into letters. */
 const turnsOf = (text) => text.match(/[a-z](?=[A-Z\d])|[A-Z](?=\d)|\d(?=[A-Za-z])/g)?.length ?? 0;
 
@@ -310,9 +326,8 @@ export function belongsTo(entry, url, at) {
     if (isNext(first, tail, entry.variants)) return false;
     return soon || tail[0] === "/" || saysVariant(tail) || wordsOf(tail).some((word) => /^\d{3,}$/.test(word) && !/^(?:19|20)\d\d$/.test(word));
   }
-  // "film-1.m3u8" and "film-2_720p.m3u8".
-  const [here, there] = [serialOf(first.name), serialOf(rest)];
-  if (isVariant(first) || (here && there && here !== there)) return false;
+  if (isVariant(first) || isSibling(first, rest)) return false;
+  if (serialOf(first.name) && isNumbered(rest) && !carriesName(first, other)) return false;
   // The root is everybody's folder, so being below it says nothing.
   const root = !!below && first.folder === "/";
   if (isMaster(first) && !ownPart(first.name) && !root) return true;
@@ -344,6 +359,8 @@ export function isLike(master, variant, url) {
   const named = mine !== null && startsWithName(first, mine + known.name);
   if (named && !startsWithName(first, theirs + other.name)) return false;
   if (carriesName(first, known) && !carriesName(first, other)) return false;
+  // If the known one is called like a sibling as well, its number does not count the videos.
+  if (isSibling(first, (theirs ?? other.folder) + other.name) && !isSibling(first, (mine ?? known.folder) + known.name)) return false;
   // The master's folder is the video's own, for a quality lies below it. The root is nobody's.
   if (mine && theirs && first.folder !== "/") {
     return named || isKindOf(mine.split("/"), theirs.split("/"));
