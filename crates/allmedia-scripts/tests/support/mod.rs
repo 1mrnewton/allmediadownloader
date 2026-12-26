@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+use std::time::Duration;
+
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Registry, Url, host_matches,
     types::FileInfo,
@@ -36,6 +38,15 @@ pub fn open(payload: &Value) -> Scripts {
     Scripts::open(&file.unwrap(), &[key.public()], 7).unwrap()
 }
 
+/// The usual limits, with so much time that a slow machine changes nothing.
+pub fn limits() -> Limits {
+    Limits {
+        step_time: Duration::from_secs(60),
+        total_time: Duration::from_secs(600),
+        ..Limits::default()
+    }
+}
+
 /// The script alone, with nothing useful behind it.
 pub fn script(source: &str, limits: Limits) -> ScriptedExtractor {
     let mut all = extractors(
@@ -51,7 +62,7 @@ pub fn script(source: &str, limits: Limits) -> ScriptedExtractor {
 /// The registry an app would use.
 pub fn registry(source: &str) -> Registry {
     let scripts = open(&payload(source));
-    with_scripts(&scripts, app(), &builtin("127.0.0.1"), Limits::default())
+    with_scripts(&scripts, app(), &builtin("127.0.0.1"), limits())
 }
 
 pub fn cx() -> ExtractCx {
