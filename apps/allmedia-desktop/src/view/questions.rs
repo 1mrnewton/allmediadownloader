@@ -13,7 +13,7 @@ use allmedia_core::JobId;
 /// Links added within this of each other were added together: those of one
 /// command line, or of one press in the browser. The core has no word for
 /// it, so the time of adding has to tell. Nobody pastes two links this fast.
-const TOGETHER_MS: i64 = 250;
+const TOGETHER_MS: u64 = 250;
 
 /// How far a download is on its way to a question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +97,7 @@ impl Questions {
     pub(super) fn added(&mut self, id: JobId, at: i64) {
         let link = (id, Stage::Unread);
         match self.batches.last_mut() {
-            Some(batch) if at.saturating_sub(batch.last_at) <= TOGETHER_MS => {
+            Some(batch) if at.abs_diff(batch.last_at) <= TOGETHER_MS => {
                 batch.last_at = batch.last_at.max(at);
                 batch.links.push(link);
             }
@@ -250,9 +250,14 @@ mod tests {
         let mut questions = Questions::default();
         let [first, second] = ids();
         questions.added(first, 5000);
-        questions.added(second, 5000 + TOGETHER_MS + 1);
+        questions.added(second, 5251);
         assert_eq!(questions.note(second, Stage::Waits), [second]);
         assert_eq!(questions.note(first, Stage::Waits), [first]);
+        // Also when the clock was set back between them.
+        let [first, second] = ids();
+        questions.added(first, 9000);
+        questions.added(second, 2000);
+        assert_eq!(questions.note(second, Stage::Waits), [second]);
     }
 
     #[test]
