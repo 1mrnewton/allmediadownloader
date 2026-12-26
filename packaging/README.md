@@ -206,9 +206,9 @@ AppImage. It installs nothing and downloads nothing. All of it goes to
 | `AllMediaDownloader-<version>-<arch>.AppDir` | The folder that the AppImage is made of |
 | `AllMediaDownloader-<version>-<arch>.AppImage` | One file for every other distribution |
 
-Without `appimagetool` it makes the first two and says where to get it. Set
-`APPIMAGETOOL` to its path, or have it on the `PATH`. That program in turn
-fetches the small runtime that starts an AppImage, unless
+Without `appimagetool` it makes the first two, says where to get it, and ends
+with an error. Set `APPIMAGETOOL` to its path, or have it on the `PATH`. That
+program in turn fetches the small runtime that starts an AppImage, unless
 `APPIMAGETOOL_RUNTIME_FILE` names one.
 
 The same programs at the same commit give the same `.deb`, byte for byte.
@@ -263,7 +263,7 @@ stops the script. The table says where each comes from:
 | `libc6`, `libgcc-s1` | Rust's standard library | the programs |
 | `libxcb1` | gpui on X11 | gpui's feature `x11`: x11rb. `ci.yml` installs its `-dev` |
 | `libxkbcommon0`, `libxkbcommon-x11-0` | gpui's keyboard | gpui's features `x11` and `wayland`: xkbcommon. `ci.yml`, too |
-| `libfreetype6`, `libstdc++6` | gpui's fonts, only where the build finds a FreeType to link to | zed-font-kit: `build.rs` of freetype-sys |
+| `libfreetype6` or `libstdc++6` | gpui's fonts: the system's FreeType where the build finds 24.3.18 or later, otherwise a copy built in, as C++ | zed-font-kit: `build.rs` of freetype-sys |
 | `libwayland-client0` | gpui on Wayland, opened when it starts | gpui's `Cargo.toml`: wayland-backend with `dlopen` |
 | `libvulkan1` | gpui draws with it, opened when it starts | blade-graphics: ash |
 | `ca-certificates` | every `https` link | reqwest: rustls-platform-verifier, rustls-native-certs |
