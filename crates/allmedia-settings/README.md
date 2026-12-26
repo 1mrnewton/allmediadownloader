@@ -80,6 +80,9 @@ One object with a field for each setting. Every field may be missing.
 - A field that is missing has its default. One that is wrong too, and it is
   reported with its name and what it was. Of a list only the entries that are
   wrong are left out, so one of them does not cost all categories.
+- A category whose `kind` is not known has the kind `other`, and is saved with
+  that from then on. The kind only picks the glyph, so this is no problem to
+  report, and the rules and the folder stay as they are.
 - A field with a name that is not known is kept, byte for byte: a newer version
   wrote it. This does not go for more facts within a category or a row of the
   schedule. A later version puts those into a field of their own.
