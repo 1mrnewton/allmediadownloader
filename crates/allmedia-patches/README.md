@@ -14,7 +14,7 @@ let patches = Patches::new(config);
 
 patches.load_cached()?;                  // at the start, without network
 match patches.refresh().await? {         // whenever the caller likes
-    Refresh::New(values) => { /* with_patches(values) from now on */ }
+    Refresh::New(file) => { /* with_patches(file.payload().patches().clone()) from now on */ }
     Refresh::NothingNew | Refresh::NotForThisVersion { .. } | Refresh::Off => {}
 }
 ```
@@ -22,6 +22,13 @@ match patches.refresh().await? {         // whenever the caller likes
 There is no default source and no built-in key. Without either, `refresh` makes
 no request and returns `Off`, and without a key `load_cached` finds nothing.
 There is no task or timer in here either: the caller decides when to refresh.
+
+`Patches` is `Fetcher<Payload>`. The fetcher works for every kind of signed file
+whose payload implements `Content`: which kind it is, how it is read and for
+which versions of the app it is. It has one file in use at a time
+(`Fetcher::current`). The scripts of
+[`allmedia-scripts`](../allmedia-scripts/README.md) come with it too. What is
+said below about checks and the cache holds for each kind.
 
 ## What a file says
 
@@ -47,8 +54,9 @@ The payload is JSON in an envelope of
   too new for it. One of the two is enough. Other versions of the app keep what
   they have. A test version such as `0.4.0-beta.1` counts as `0.4.0`.
 
-Reading is strict. Another field, a name that comes twice, or a value beyond a
-limit makes the whole file unusable. The limits: 256 extractors, 256 values
+Reading is strict. Another field, a name that comes twice, also deep within a
+value, an `app` that is `null` or has a `null` in it, or a value beyond a limit
+makes the whole file unusable. The limits: 256 extractors, 256 values
 each, names of 1 to 64 visible ASCII characters, texts of 4096 bytes, lists of
 1024 entries, 4 levels of nesting, 256 KiB for the file.
 
@@ -66,11 +74,16 @@ every load.
    `Config::timeout`, 60 seconds unless set.
 3. It is signed as patches by one of the keys.
 4. Its serial number is not lower than the highest one seen. So whoever
-   controls the network or the repository can't bring back an old file.
+   controls the network or the repository can't bring back an old file. The
+   number of a genuine file counts from the moment its signature was found
+   right, also if this version can't read the rest.
 5. What it says can be read, and is for this version of the app.
 
 If not, the values in use stay in use, the cached file stays as it is, and the
 caller is told why. Nothing here is fatal.
+
+If another process brought a newer file while this one waited for its reply,
+that is no error: the newer file is taken from the cache.
 
 Limits of this:
 
@@ -85,13 +98,16 @@ Limits of this:
 
 ## The cache
 
-Two files in the folder of the caller's choice, each written whole or not at
-all:
+In the folder of the caller's choice, which several kinds of files can share.
+Each file is written whole or not at all, and its name begins with the kind:
 
 - `patches.signed`: the file as it came.
 - `patches.seen.json`: the highest serial number seen with each key, and the ETag of
   the cached file. The next request sends it, so an unchanged file is not sent
   again.
+- `patches.lock`: empty. Whoever changes the other two holds a lock on it, from
+  reading the note to writing it. So the app and the command-line tool can
+  refresh at the same moment, and the higher number stays.
 
 A damaged or exchanged `patches.signed` is ignored, and the next refresh
 replaces it. If `patches.seen.json` is lost, the number in the signed file still
