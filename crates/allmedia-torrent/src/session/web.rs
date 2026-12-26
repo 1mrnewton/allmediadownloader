@@ -410,11 +410,15 @@ impl WebSeeds {
         seed.is_proven = false;
         seed.unchecked.clear();
         let why = Fault::BadPiece;
+        if seed.bad >= MOST_BAD {
+            seed.state = State::Dropped(why);
+            return;
+        }
+        // It can be resting already, for as long as it has asked for.
         let until = now + rest(self.timing.redial, seed.bad);
-        seed.state = match seed.bad {
-            ..MOST_BAD => State::Resting { until, why },
-            _ => State::Dropped(why),
-        };
+        if !matches!(seed.state, State::Resting { until: later, .. } if later > until) {
+            seed.state = State::Resting { until, why };
+        }
     }
 
     /// To be called after each batch of news and a few times a second. Unless
@@ -963,6 +967,27 @@ mod tests {
             let rest = Duration::from_secs(rest);
             assert_eq!(stage.rest(0), Some((Fault::Busy(429), rest)));
             stage.now += rest;
+        }
+    }
+
+    #[test]
+    fn a_bad_piece_does_not_shorten_a_rest() {
+        // How long it rests already, and what is left of it 5 seconds later,
+        // when a piece from before turns out to be bad.
+        let busy = Fault::Busy(429);
+        for (asked, rest) in [
+            (1800, (busy, ms(1_795_000))),
+            (1, (Fault::BadPiece, ms(15_000))),
+        ] {
+            let mut stage = Stage::new(100, &["http://h.example/t"], Rule::new(false));
+            let order = stage.order();
+            stage.say(&order, What::Bytes(vec![0; PIECE as usize]));
+            let asked = Duration::from_secs(asked);
+            stage.say(&order, What::Failed(busy, Some(asked)));
+            stage.now += ms(5000);
+            stage.swarm.failed(0);
+            assert!(stage.settle().is_empty());
+            assert_eq!(stage.rest(0), Some(rest));
         }
     }
 
