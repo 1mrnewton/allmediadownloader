@@ -69,6 +69,7 @@ pub(crate) enum Message {
     /// if that is less than is free (others may want the same space), and while
     /// more is ticked than is free. The sheet says the same by itself when it
     /// knows of too little space, so this is for an answer to Download.
+    #[allow(dead_code)] // Until the window starts the download that Download asks for.
     NoSpace(DiskSpace),
     AlreadyListed,
 }
@@ -129,6 +130,7 @@ impl Focusable for TorrentSheet {
 impl TorrentSheet {
     /// A sheet that takes the focus. The window draws it as the last child of
     /// its root, which it covers, and drops it on [`DismissEvent`].
+    #[allow(dead_code)] // Until the window opens the sheet for a torrent it has read.
     pub(crate) fn new(
         torrent: &Torrent,
         options: Options,
@@ -178,6 +180,7 @@ impl TorrentSheet {
 
     /// Says what is wrong, or takes back what was said before. The user can act
     /// again. What the sheet knows of the disk without a message stays.
+    #[allow(dead_code)] // Until the window knows that a torrent is listed, or has no room.
     pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
         self.busy = false;
         self.message = message;
@@ -190,6 +193,7 @@ impl TorrentSheet {
         cx.notify();
     }
 
+    #[allow(dead_code)] // Until the window starts the download, and that can fail.
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();
@@ -197,6 +201,7 @@ impl TorrentSheet {
 
     /// Another folder to save to, and what is known of its disk. Also for the
     /// same folder when there is more space now, or less.
+    #[allow(dead_code)] // Until the window has the folder that Change… asks for.
     pub(crate) fn set_folder(
         &mut self,
         folder: PathBuf,
