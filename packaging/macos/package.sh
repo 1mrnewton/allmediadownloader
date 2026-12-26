@@ -88,7 +88,7 @@ work=$root/target/package
 out=$work/$version-$arch
 new=$out.new
 image=$file_name-$version-$arch.dmg
-mount=$work/mount
+mount=$new/mount
 # What the disk image shows.
 shown=$new/shown
 app="$shown/$name.app"
@@ -201,8 +201,8 @@ for program in $programs; do
     ids=$(dwarfdump --uuid "$file" | awk '{ print $2, $3 }' | sort)
     [ "$ids" = "$(dwarfdump --uuid "$new/$program.dSYM" | awk '{ print $2, $3 }' | sort)" ] ||
         fail "$program.dSYM does not belong to $program"
-    # The one that is known: gpui 0.2.2 keeps the place of its shaders.
-    private=$(strings -a "$file" | grep -F "$HOME/" | grep -v '/gpui-[0-9.]*/./src/platform/mac/shaders.metal$' | head -3) || :
+    # One kind is known: gpui's compiled shaders say how they were made.
+    private=$(strings -a "$file" | grep -F "$HOME/" | grep -v -F -e /shaders.metal -e /shaders.air | head -3) || :
     [ -z "$private" ] || fail "$program has paths of this machine in it: $private"
 done
 
@@ -223,6 +223,7 @@ codesign --verify --deep --strict "$mount/$name.app"
 [ "$(readlink "$mount/Applications")" = /Applications ] || fail "the image has no link to Applications"
 hdiutil detach -quiet "$mount"
 trap - EXIT
+rmdir "$mount"
 
 mv "$app" "$new/"
 rm -r "$shown"
