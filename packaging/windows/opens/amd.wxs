@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The app's own links. Off until the app takes them from the system. The key
+  "amd" itself is not touched: it is short enough for others to have it.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <ComponentGroup Id="OpensAmd">
+      <Component Id="OpensAmd" Directory="AppFolder" Guid="62C3977D-E5CA-46B1-90A2-980502DF9978">
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.amd"
+                       Type="string" Value="$(Name) link" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.amd" Name="URL Protocol"
+                       Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.amd\shell\open\command"
+                       Type="string" Value='"[AppFolder]allmedia.exe" "%1"' />
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Capabilities\UrlAssociations" Name="amd"
+                       Type="string" Value="AllMediaDownloader.amd" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
