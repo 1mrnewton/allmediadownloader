@@ -14,8 +14,8 @@ use crate::{
 /// and `amd get` answers it only when every file asked for is complete.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// The command line is wrong, whatever the site, the server and the disk
-    /// have to say.
+    /// The command line is wrong. That mostly shows before the site is asked
+    /// for anything; that a list has no such item only shows after it.
     Usage(Words),
     /// It was tried and did not work. One file of several that is missing is
     /// enough.

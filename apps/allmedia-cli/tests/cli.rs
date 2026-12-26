@@ -2159,6 +2159,70 @@ mod interrupted {
         assert!(sandbox.files("data").is_empty());
     }
 
+    /// The second run has to look at the list again and is stopped while it
+    /// does. The third must not take what that left for one of the items.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_while_the_list_is_looked_at_again() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::atomic::AtomicBool,
+        };
+
+        let (media, _, bodies) = five_clips(2 * MIB).await;
+        let videos = [1, 2].map(|n| {
+            let src = media.url_for(&format!("/clip-{n}.mp4"));
+            format!("<video src=\"{src}\"></video>")
+        });
+        let html = format!("<title>Two</title>{}", videos.concat());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://{}/watch", listener.local_addr().unwrap());
+        // While this is set, the page takes connections and says nothing.
+        let silent = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicBool::new(false));
+        let (is_silent, was_asked) = (silent.clone(), asked.clone());
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for connection in listener.incoming() {
+                let mut connection = connection.unwrap();
+                let _ = connection.read(&mut [0; 4096]);
+                if is_silent.load(Ordering::SeqCst) {
+                    was_asked.store(true, Ordering::SeqCst);
+                    open.push(connection);
+                    continue;
+                }
+                let _ = write!(
+                    connection,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{html}",
+                    html.len()
+                );
+            }
+        });
+
+        let sandbox = Sandbox::new("items-look-again");
+        let args = ["get", &link, "--items", "all", "-c", "2"];
+        // The second item is complete, the first is not.
+        media.expire("/clip-1.mp4");
+        sandbox.run(&args).fails_with("1 of 2 items failed: 1");
+        // Now the second has to be chosen again.
+        for file in sandbox.files("out") {
+            std::fs::remove_file(sandbox.path("out").join(file)).unwrap();
+        }
+        silent.store(true, Ordering::SeqCst);
+        let child = sandbox.command(&args).spawn().unwrap();
+        until("the page", || asked.load(Ordering::SeqCst)).await;
+        interrupt(&child);
+        finish(child).stopped();
+
+        silent.store(false, Ordering::SeqCst);
+        media.add_body("/clip-1.mp4", bodies[0].to_vec(), "\"1\"");
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2]);
+        assert_eq!(sandbox.files("out").len(), 2, "{:?}", sandbox.files("out"));
+        assert!(sandbox.files("data").is_empty());
+    }
+
     /// Another format makes other files of all items, and a fresh cookie only
     /// matters to those that are not finished.
     #[tokio::test(flavor = "multi_thread")]

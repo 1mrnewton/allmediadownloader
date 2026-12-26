@@ -214,6 +214,12 @@ impl<'a, 'f> Several<'a, 'f> {
         if let Err(e) = self.command.dest.check_free() {
             return Ok(Some(self.end(Err(Stop::failed(e)))));
         }
+        // If this run ends before the choice is made, the job for the list
+        // stays in the database. The next run must not take it for an item
+        // that the note names and that has no job any more.
+        if let Err(e) = self.save() {
+            return Ok(Some(self.end(Err(e))));
+        }
         let mut request = self.command.request();
         request.ask = true;
         let root = self.session.core.add(request).await?;
