@@ -121,11 +121,25 @@ $wix = Invoke-Tool 'wix does not start; it needs .NET, see step 1 of packaging\w
 if ("$wix" -notmatch "^$([regex]::Escape($WixVersion))(\+|$)") {
     throw "this needs WiX $WixVersion and finds ${wix}: dotnet tool update --global wix --version $WixVersion"
 }
-$extensions = Invoke-Tool 'wix can not say which extensions it has' {
+# Not by way of Invoke-Tool: WiX ends with 2 when it has no extension yet, and
+# it writes its errors where its answers go. An extension that is there and
+# whole is one line, its name and its version. Before the licence is accepted
+# WiX answers nothing but WIX7015, except to --version.
+$util = 'WixToolset.Util.wixext'
+$answer = @(& {
+    $ErrorActionPreference = 'Continue'
     wix extension list --global
-}
-if (-not ("$extensions" -match 'WixToolset\.Util\.wixext')) {
-    throw "WiX has no Util extension yet: wix extension add --global WixToolset.Util.wixext/$WixVersion"
+})
+$ended = $LASTEXITCODE
+if ($answer -notcontains "$util $WixVersion") {
+    $answer | ForEach-Object { Write-Host $_ }
+    if ("$answer" -match 'WIX7015') {
+        throw 'the licence of WiX has not been accepted on this computer yet: read it, and accept it as in step 2 of packaging\windows\README.md'
+    }
+    if ($ended -ne 0 -and $ended -ne 2) {
+        throw 'WiX does not say which extensions it has. If the lines above do not help, install it again as in step 2 of packaging\windows\README.md'
+    }
+    throw "WiX needs its Util extension, whole and in version ${WixVersion}: wix extension add --global $util/$WixVersion"
 }
 
 # gpui compiles its shaders with fxc.exe. By itself it only looks for the one
@@ -220,8 +234,9 @@ foreach ($name in $Installed) {
 }
 $msi = Join-Path $new "AllMediaDownloader-$version-x64.msi"
 $written = @(Get-ChildItem "$sources\*.wxs" | ForEach-Object { $_.FullName })
-Invoke-Tool 'wix did not make the installer. If it says WIX7015, its licence has not been accepted yet: see step 2 of packaging\windows\README.md' {
-    wix build -arch x64 -ext WixToolset.Util.wixext -bindpath $stage -pdbtype none -out $msi @written
+# With the version: without one WiX takes the highest it has.
+Invoke-Tool 'wix did not make the installer; the lines above say what it does not take, and packaging\windows\allmedia.wxs is the place to change' {
+    wix build -arch x64 -ext "$util/$WixVersion" -bindpath $stage -pdbtype none -out $msi @written
 }
 # The rules of Windows Installer (ICE). Warnings pass: ICE91 and ICE61 are
 # expected, see README.md.

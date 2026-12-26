@@ -386,6 +386,13 @@ def script():
     return sources.read(HERE, "package.ps1")
 
 
+def steps():
+    """The owner's steps in the README, by their numbers."""
+    owner = sources.read(HERE, "README.md").split("\n## The owner's steps\n")[1]
+    parts = re.split(r"(?m)^(\d+)\. ", owner.split("\n## ")[0])
+    return dict(zip(map(int, parts[1::2]), parts[2::2]))
+
+
 def icon():
     with open(os.path.join(HERE, "icon", "AllMedia.ico"), "rb") as file:
         return file.read()
@@ -568,9 +575,25 @@ class Script(unittest.TestCase):
 
     def test_the_readme_has_the_same_wix(self):
         (version,) = re.findall(r"(?m)^\$WixVersion = '(.+)'$", script())
-        readme = sources.read(HERE, "README.md")
-        self.assertIn("wix --version %s\n" % version, readme)
-        self.assertIn("WixToolset.Util.wixext/%s\n" % version, readme)
+        self.assertIn("wix --version %s\n" % version, steps()[2])
+        self.assertIn("WixToolset.Util.wixext/%s\n" % version, steps()[2])
+
+    def test_what_it_says_to_do_is_in_the_readme(self):
+        # Without its licence accepted WiX does nothing, so the first question
+        # to it is where that shows.
+        before = script().split("Write-Step 'The sources of the installer'")[0]
+        self.assertIn("-match 'WIX7015'", before)
+        self.assertIn("wix eula accept", steps()[2])
+        told = re.findall(r"step (\d+) of packaging\\windows\\README", script())
+        self.assertEqual(set(told), {"1", "2"})
+        self.assertIn(".NET", steps()[1])
+        values = dict(re.findall(r"(?m)^(\$\w+) = '(.+)'$", script()))
+        commands = re.findall(r"(?:wix extension add|dotnet tool install) [^\"]+", script())
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            for name, value in values.items():
+                command = command.replace(name, value)
+            self.assertIn("   %s\n" % command, steps()[2])
 
 
 class Broken(unittest.TestCase):
