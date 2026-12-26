@@ -159,10 +159,9 @@ pub struct Limits {
     /// The most attributes of all elements together, namespaces not
     /// counted. The default is 1 000 000.
     ///
-    /// Elements and attributes are kept until the whole text is read. On a
-    /// 64-bit machine an element takes 40 bytes, or 64 with text in it, and
-    /// an attribute 24, or 32 with an `&` in its value. So both limits
-    /// together come to 64 MB beside the text.
+    /// Elements and attributes are kept until the manifest is made from
+    /// them. An element takes 32 bytes and an attribute 16, so both limits
+    /// together come to 32 MB beside the text.
     ///
     /// A day in two-second segments is 43 200 `S` elements. With `t`, `d` and
     /// `r` on each, that is 129 600 attributes, and seven such timelines fit
@@ -179,12 +178,13 @@ pub struct Limits {
     /// attributes, in bytes. The default is 64 MiB.
     ///
     /// The text itself counts, what is copied out of it (values with an `&`
-    /// in them, text in several parts), and all that the parsed manifest is
-    /// made of: links written out in full, lists and timelines, descriptions.
+    /// in them, text in several parts), where the text inside elements is,
+    /// and all that the parsed manifest is made of: links written out in full,
+    /// lists and timelines, descriptions.
     /// One long address or pattern above ten thousand representations is a
     /// short text and is kept once for each of them. The count errs upwards,
     /// mostly to twice what is kept: a text or a list that grows gets up to
-    /// twice the room it needs.
+    /// twice the room it needs, and the shortest text 16 bytes.
     pub max_resolved_bytes: u64,
 }
 

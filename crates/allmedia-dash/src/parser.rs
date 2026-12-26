@@ -243,7 +243,7 @@ impl Parser<'_> {
                 .or_else(|| representations.first()?.content_type.clone()),
             language: self.room.copy(described(node.attribute("lang")))?,
             roles,
-            label: self.room.copy(label)?,
+            label: self.room.copy(label.as_deref())?,
             trick_mode: node.children().any(property),
             representations,
             own_protection: outer.protection,
@@ -433,7 +433,7 @@ impl Base {
         let Some(link) = base_link(node) else {
             return Ok(self.clone());
         };
-        let base = join(&self.links.base, link.text(), link.line())?;
+        let base = join(&self.links.base, &link.text(), link.line())?;
         room.take(size_of::<Url>())?;
         room.grown(base.as_str().len())?;
         Ok(Self {

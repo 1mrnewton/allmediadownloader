@@ -3,8 +3,8 @@
 //!
 //! The elements are kept in one flat list, linked by index. Nothing here
 //! calls itself, so depth costs no stack, neither while reading nor when
-//! the document is dropped. Names and values borrow from the text unless an
-//! entity had to be replaced.
+//! the document is dropped. Names and values stay in the text, and only their
+//! places in it are kept, unless an entity had to be replaced.
 //!
 //! A text can consist of little but the shortest elements there are, so what
 //! is kept for each is kept small.
@@ -14,34 +14,38 @@ use std::num::NonZeroU32;
 
 use crate::Limits;
 use crate::error::DashError;
-use crate::room::{ALLOCATION, Room};
+use crate::room::Room;
 
 /// The elements of a text, in the order their start tags appear. The first
 /// is the root.
 ///
 /// Every element and every attribute is kept until the manifest is made from
 /// them, so [`Limits::max_elements`] and [`Limits::max_attributes`] bound how
-/// much memory that takes.
-#[derive(Debug, Default)]
+/// much memory that takes. All else counts in the [`Room`] of the manifest.
+///
+/// No text is longer than 32 bits can count, so neither is anything in it.
+#[derive(Debug)]
 pub(crate) struct Document<'a> {
-    elements: Vec<Element<'a>>,
-    attributes: Vec<Attribute<'a>>,
-    /// The texts of the elements that have one.
-    texts: Vec<Cow<'a, str>>,
-    /// The values of the attributes that are not what they are written like.
+    text: &'a str,
+    elements: Vec<Element>,
+    attributes: Vec<Attribute>,
+    /// The pieces of text inside the elements.
+    pieces: Vec<Piece>,
+    /// The values and pieces that are not what they are written like.
     replaced: Values,
 }
 
 #[derive(Debug)]
-struct Element<'a> {
+struct Element {
     /// The name without its namespace prefix.
-    name: &'a str,
+    name: Span,
     line: u32,
     /// Where the element's attributes are in the document's list.
     first_attribute: u32,
     attribute_count: u32,
-    /// The text directly inside the element, without its children's.
-    text: Place,
+    /// The first piece of the text directly inside the element, without its
+    /// children's.
+    first_piece: Place,
     /// Indexes into the document's list. The root is nobody's child, so 0
     /// says "none".
     first_child: u32,
@@ -49,26 +53,43 @@ struct Element<'a> {
 }
 
 #[derive(Debug)]
-struct Attribute<'a> {
+struct Attribute {
     /// From the first letter of its name to the quote that ends its value.
-    written: &'a str,
+    written: Span,
     /// How long the name is, its namespace prefix included.
     name_length: u32,
     /// Where its value is, if entities were replaced in it.
     replaced: Place,
 }
 
-impl<'a> Attribute<'a> {
-    fn name(&self) -> (Option<&'a str>, &'a str) {
-        split_name(&self.written[..self.name_length as usize])
+/// Text between two tags, comments or other marks.
+#[derive(Debug)]
+struct Piece {
+    written: Span,
+    /// Where it is, if entities were replaced in it.
+    replaced: Place,
+    /// The next one inside the same element.
+    next: Place,
+}
+
+/// A part of the text.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    start: u32,
+    length: u32,
+}
+
+impl Span {
+    /// The part of this length that ends here.
+    fn ending_at(end: usize, length: usize) -> Self {
+        Self {
+            start: (end - length) as u32,
+            length: length as u32,
+        }
     }
 
-    /// The value between its quotes, before entities are replaced.
-    fn raw(&self) -> &'a str {
-        // `name = "value"`: the space around the `=` holds no quote.
-        let rest = &self.written[self.name_length as usize..];
-        let open = rest.find(['"', '\'']).map_or(rest.len(), |at| at + 1);
-        rest.get(open..rest.len() - 1).unwrap_or("")
+    fn of(self, text: &str) -> &str {
+        &text[self.start as usize..][..self.length as usize]
     }
 }
 
@@ -78,9 +99,8 @@ struct Place(Option<NonZeroU32>);
 
 impl Place {
     /// The place of the last entry of a list with `length` entries.
-    fn last_of(length: usize) -> Option<Self> {
-        let place = NonZeroU32::new(u32::try_from(length).ok()?)?;
-        Some(Self(Some(place)))
+    fn last_of(length: usize) -> Self {
+        Self(NonZeroU32::new(length as u32))
     }
 
     fn index(self) -> Option<usize> {
@@ -93,13 +113,27 @@ impl Place {
 struct Values {
     text: String,
     /// Where each ends, and the next one begins.
-    ends: Vec<usize>,
+    ends: Vec<u32>,
 }
 
 impl Values {
     fn get(&self, index: usize) -> &str {
         let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.text[start..self.ends[index]]
+        &self.text[start as usize..self.ends[index] as usize]
+    }
+}
+
+impl Attribute {
+    fn name<'a>(&self, text: &'a str) -> (Option<&'a str>, &'a str) {
+        split_name(&self.written.of(text)[..self.name_length as usize])
+    }
+
+    /// The value between its quotes, before entities are replaced.
+    fn raw<'a>(&self, text: &'a str) -> &'a str {
+        // `name = "value"`: the space around the `=` holds no quote.
+        let rest = &self.written.of(text)[self.name_length as usize..];
+        let open = rest.find(['"', '\'']).map_or(rest.len(), |at| at + 1);
+        rest.get(open..rest.len() - 1).unwrap_or("")
     }
 }
 
@@ -128,12 +162,12 @@ pub(crate) struct Node<'d, 'a> {
 }
 
 impl<'d, 'a> Node<'d, 'a> {
-    fn element(self) -> &'d Element<'a> {
+    fn element(self) -> &'d Element {
         &self.document.elements[self.index]
     }
 
     pub(crate) fn is(self, name: &str) -> bool {
-        self.element().name == name
+        self.element().name.of(self.document.text) == name
     }
 
     /// The line the start tag begins on.
@@ -141,7 +175,7 @@ impl<'d, 'a> Node<'d, 'a> {
         self.element().line as usize
     }
 
-    fn attributes(self) -> &'d [Attribute<'a>] {
+    fn attributes(self) -> &'d [Attribute] {
         let element = self.element();
         let first = element.first_attribute as usize;
         &self.document.attributes[first..][..element.attribute_count as usize]
@@ -161,21 +195,44 @@ impl<'d, 'a> Node<'d, 'a> {
     }
 
     fn find(self, name: &str, prefixed: bool) -> Option<&'d str> {
+        let text = self.document.text;
         let attribute = self.attributes().iter().find(|attribute| {
-            let (prefix, local) = attribute.name();
+            let (prefix, local) = attribute.name(text);
             local == name && prefix.is_some() == prefixed
         })?;
         let value = match attribute.replaced.index() {
             Some(index) => self.document.replaced.get(index),
-            None => attribute.raw(),
+            None => attribute.raw(text),
         };
         Some(value.trim()).filter(|value| !value.is_empty())
     }
 
-    /// The text directly inside the element, without spaces around it.
-    pub(crate) fn text(self) -> &'d str {
-        let index = self.element().text.index();
-        index.map_or("", |index| self.document.texts[index].trim())
+    /// The text directly inside the element, without spaces around it. It is
+    /// put together here when it is in several pieces.
+    pub(crate) fn text(self) -> Cow<'d, str> {
+        let mut pieces = self.pieces();
+        let first = pieces.next().unwrap_or_default();
+        let Some(second) = pieces.next() else {
+            return Cow::Borrowed(first.trim());
+        };
+        let mut whole = [first, second].concat();
+        whole.extend(pieces);
+        whole.truncate(whole.trim_end().len());
+        whole.drain(..whole.len() - whole.trim_start().len());
+        Cow::Owned(whole)
+    }
+
+    fn pieces(self) -> impl Iterator<Item = &'d str> {
+        let document = self.document;
+        let mut next = self.element().first_piece;
+        std::iter::from_fn(move || {
+            let piece = &document.pieces[next.index()?];
+            next = piece.next;
+            Some(match piece.replaced.index() {
+                Some(index) => document.replaced.get(index),
+                None => piece.written.of(document.text),
+            })
+        })
     }
 
     pub(crate) fn children(self) -> impl Iterator<Item = Node<'d, 'a>> {
@@ -204,12 +261,18 @@ impl<'d, 'a> Node<'d, 'a> {
 
 /// Reads a text up to the end of its root element, which must be called
 /// `root`. What follows the root is not looked at. `room` is that for a
-/// manifest with this text: what is copied out of the text is counted there.
+/// manifest with this text: what is copied out of the text is counted there,
+/// and the pieces of text.
 pub(crate) fn read<'a>(
     text: &'a str,
     root: &str,
     room: &mut Room<'_>,
 ) -> Result<Document<'a>, DashError> {
+    if u32::try_from(text.len()).is_err() {
+        return Err(DashError::LinksTooLarge {
+            limit: u32::MAX.into(),
+        });
+    }
     Reader {
         text,
         position: text.len() - text.trim_start_matches('\u{feff}').len(),
@@ -217,7 +280,13 @@ pub(crate) fn read<'a>(
         counted_to: 0,
         limits: room.limits,
         room,
-        document: Document::default(),
+        document: Document {
+            text,
+            elements: Vec::new(),
+            attributes: Vec::new(),
+            pieces: Vec::new(),
+            replaced: Values::default(),
+        },
         open: Vec::new(),
     }
     .read(root)
@@ -243,6 +312,7 @@ struct Open<'a> {
     name: &'a str,
     /// 0 while there is none.
     last_child: usize,
+    last_piece: Place,
 }
 
 impl<'a> Reader<'a, '_, '_> {
@@ -257,15 +327,15 @@ impl<'a> Reader<'a, '_, '_> {
                     self.invalid("the text ends inside an element")
                 });
             };
-            self.add_text(&rest[..before], true)?;
             self.position += before;
+            self.add_text(&rest[..before], self.position, true)?;
 
             let rest = &rest[before..];
             if rest.starts_with("<!--") {
                 self.skip_past(4, "-->", "a comment does not end")?;
             } else if rest.starts_with("<![CDATA[") {
                 let inside = self.skip_past(9, "]]>", "a CDATA section does not end")?;
-                self.add_text(inside, false)?;
+                self.add_text(inside, self.position - "]]>".len(), false)?;
             } else if rest.starts_with("<?") {
                 self.skip_past(2, "?>", "a processing instruction does not end")?;
             } else if rest.starts_with("<!") {
@@ -326,10 +396,10 @@ impl<'a> Reader<'a, '_, '_> {
         Ok(&self.text[from..from + length])
     }
 
-    /// Adds text to the innermost open element.
-    fn add_text(&mut self, raw: &'a str, entities: bool) -> Result<(), DashError> {
+    /// Adds text to the innermost open element: `raw`, which ends at `end`.
+    fn add_text(&mut self, raw: &str, end: usize, entities: bool) -> Result<(), DashError> {
         let blank = raw.trim_ascii().is_empty();
-        let Some(open) = self.open.last() else {
+        let Some(open) = self.open.last_mut() else {
             // Nothing but space may come before the root.
             return if blank {
                 Ok(())
@@ -337,41 +407,49 @@ impl<'a> Reader<'a, '_, '_> {
                 Err(DashError::NotAManifest)
             };
         };
-        let index = open.index;
-        let text = self.document.elements[index].text.index();
         // The space between child elements is not worth keeping.
-        if raw.is_empty() || (blank && text.is_none()) {
+        let before = open.last_piece.index();
+        if raw.is_empty() || (blank && before.is_none()) {
             return Ok(());
         }
-        let text = match text {
-            Some(text) => text,
-            None => {
-                let texts = &mut self.document.texts;
-                texts.push(Cow::Borrowed(""));
-                let place = Place::last_of(texts.len()).ok_or(TOO_MANY_ELEMENTS)?;
-                self.document.elements[index].text = place;
-                self.document.texts.len() - 1
+        let pieces = &mut self.document.pieces;
+        let place = Place::last_of(pieces.len() + 1);
+        open.last_piece = place;
+        let first = &mut self.document.elements[open.index].first_piece;
+        if let Some(before) = before {
+            // A text in several pieces is copied when it is asked for.
+            if first.index() == Some(before) {
+                self.room.grown(pieces[before].written.length as usize)?;
             }
+            self.room.grown(raw.len())?;
+            pieces[before].next = place;
+        } else {
+            *first = place;
+        }
+        let piece = Piece {
+            written: Span::ending_at(end, raw.len()),
+            replaced: Place::default(),
+            next: Place::default(),
         };
-        let text = &mut self.document.texts[text];
-        let has_entities = entities && raw.contains('&');
-        if text.is_empty() && !has_entities {
-            *text = Cow::Borrowed(raw);
-            return Ok(());
-        }
-        // From here on it is a copy: what it was so far, and this. There may
-        // be one for every element, so the least a copy takes counts as well.
-        if let Cow::Borrowed(before) = text {
-            self.room.take(ALLOCATION)?;
-            self.room.grown(before.len())?;
-        }
-        self.room.grown(raw.len())?;
-        if !has_entities {
-            text.to_mut().push_str(raw);
-        } else if !replace_entities(raw, text.to_mut()) {
-            return Err(self.invalid(UNDEFINED));
+        self.room.push(pieces, piece)?;
+        if entities && raw.contains('&') {
+            let replaced = self.replace(raw)?;
+            if let Some(piece) = self.document.pieces.last_mut() {
+                piece.replaced = replaced;
+            }
         }
         Ok(())
+    }
+
+    /// Keeps `raw` with its entities replaced.
+    fn replace(&mut self, raw: &str) -> Result<Place, DashError> {
+        self.room.grown(raw.len())?;
+        let values = &mut self.document.replaced;
+        if !replace_entities(raw, &mut values.text) {
+            return Err(self.invalid(UNDEFINED));
+        }
+        self.room.push(&mut values.ends, values.text.len() as u32)?;
+        Ok(Place::last_of(values.ends.len()))
     }
 
     fn start_tag(&mut self, root: &str) -> Result<(), DashError> {
@@ -397,9 +475,8 @@ impl<'a> Reader<'a, '_, '_> {
         }
 
         let index = self.document.elements.len();
-        let index_kept = u32::try_from(index).map_err(|_| TOO_MANY_ELEMENTS)?;
         let first_attribute = self.document.attributes.len();
-        let first_kept = u32::try_from(first_attribute).map_err(|_| TOO_MANY_ATTRIBUTES)?;
+        let name_kept = Span::ending_at(self.position, local.len());
         let ended = loop {
             self.skip_space();
             match self.text.as_bytes().get(self.position) {
@@ -420,21 +497,20 @@ impl<'a> Reader<'a, '_, '_> {
         };
 
         self.document.elements.push(Element {
-            name: local,
-            // Only ever shown to somebody.
-            line: u32::try_from(line).unwrap_or(u32::MAX),
-            first_attribute: first_kept,
+            name: name_kept,
+            line: line as u32,
+            first_attribute: first_attribute as u32,
             // No more than `Limits::MAX_ATTRIBUTES`.
             attribute_count: (self.document.attributes.len() - first_attribute) as u32,
-            text: Place::default(),
+            first_piece: Place::default(),
             first_child: 0,
             next_sibling: 0,
         });
         if let Some(parent) = self.open.last_mut() {
             if parent.last_child == 0 {
-                self.document.elements[parent.index].first_child = index_kept;
+                self.document.elements[parent.index].first_child = index as u32;
             } else {
-                self.document.elements[parent.last_child].next_sibling = index_kept;
+                self.document.elements[parent.last_child].next_sibling = index as u32;
             }
             parent.last_child = index;
         }
@@ -443,6 +519,7 @@ impl<'a> Reader<'a, '_, '_> {
                 index,
                 name,
                 last_child: 0,
+                last_piece: Place::default(),
             });
         }
         Ok(())
@@ -483,25 +560,19 @@ impl<'a> Reader<'a, '_, '_> {
                 limit: self.limits.max_attributes,
             });
         }
-        let twice = |other: &Attribute<'_>| other.name() == (None, local);
+        let text = self.text;
+        let twice = |other: &Attribute| other.name(text) == (None, local);
         if prefix.is_none() && self.document.attributes[first..].iter().any(twice) {
             return Err(self.invalid("an attribute is written twice"));
         }
-        let name_length =
-            u32::try_from(name.len()).map_err(|_| DashError::AttributesTooLarge { line })?;
-        let mut replaced = Place::default();
-        if raw.contains('&') {
-            self.room.grown(raw.len())?;
-            let values = &mut self.document.replaced;
-            if !replace_entities(raw, &mut values.text) {
-                return Err(self.invalid(UNDEFINED));
-            }
-            values.ends.push(values.text.len());
-            replaced = Place::last_of(values.ends.len()).ok_or(TOO_MANY_ATTRIBUTES)?;
-        }
+        let replaced = if raw.contains('&') {
+            self.replace(raw)?
+        } else {
+            Place::default()
+        };
         self.document.attributes.push(Attribute {
-            written: &self.text[from..self.position],
-            name_length,
+            written: Span::ending_at(self.position, self.position - from),
+            name_length: name.len() as u32,
             replaced,
         });
         Ok(())
@@ -523,15 +594,6 @@ impl<'a> Reader<'a, '_, '_> {
 }
 
 const UNDEFINED: &str = "an entity that is not defined";
-
-/// More of something than the document's lists can count, which only a caller
-/// who raised the [`Limits`] and has gigabytes of text can reach.
-const TOO_MANY_ELEMENTS: DashError = DashError::TooManyElements {
-    limit: u32::MAX as usize,
-};
-const TOO_MANY_ATTRIBUTES: DashError = DashError::TooManyAttributes {
-    limit: u32::MAX as usize,
-};
 
 /// Adds `raw` to `text` with the five named entities and numeric references
 /// replaced, once: what comes out is not looked at again, and is never longer
@@ -652,6 +714,22 @@ mod tests {
         assert_eq!(document.root().attribute("a"), Some("<>&\"'AB"));
         // Replaced once: "&amp;amp;" is "&amp;", not "&".
         assert_eq!(document.root().text(), "x&amp;yz<&amp;>!");
+    }
+
+    /// Each element has the text directly inside it, whatever stands between
+    /// the pieces, and spaces are cut only around the whole.
+    #[test]
+    fn text_in_several_pieces() {
+        let document = read(
+            "<MPD> <!-- c --> x <a> 1<b> 2 </b><![CDATA[]]>3 </a> <![CDATA[ &amp; ]]> z &amp;<b/>\n\
+             </MPD>",
+        )
+        .unwrap();
+        let texts: Vec<_> = document.nodes().map(Node::text).collect();
+        assert_eq!(texts, ["x   &amp;  z &", "13", "2", ""]);
+        // Only what has to be put together is copied.
+        let copied = texts.iter().map(|text| matches!(text, Cow::Owned(_)));
+        assert_eq!(copied.collect::<Vec<_>>(), [true, true, false, false]);
     }
 
     #[test]
@@ -816,17 +894,12 @@ mod tests {
 
     /// What the README says the tree takes.
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn what_is_kept_is_as_small_as_the_readme_says() {
-        let element = size_of::<Element<'_>>();
-        let with_text = element + size_of::<Cow<'_, str>>();
-        let attribute = size_of::<Attribute<'_>>();
-        let replaced = attribute + size_of::<usize>();
-        assert_eq!((element, with_text), (40, 64));
-        assert_eq!((attribute, replaced), (24, 32));
+        let (element, attribute) = (size_of::<Element>(), size_of::<Attribute>());
+        assert_eq!((element, attribute), (32, 16));
         let limits = Limits::default();
-        let most = limits.max_elements * with_text + limits.max_attributes * replaced;
-        assert_eq!(most, 64_000_000);
+        let most = limits.max_elements * element + limits.max_attributes * attribute;
+        assert_eq!(most, 32_000_000);
     }
 
     #[test]

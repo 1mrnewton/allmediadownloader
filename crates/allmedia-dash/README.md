@@ -188,26 +188,27 @@ its own length up can therefore announce one segment more than there is.
 
 A text is read into a tree first, and the manifest is made from that. The two
 largest things in it are bounded by number, `Limits::max_elements` and
-`Limits::max_attributes`. On a 64-bit machine an element takes 40 bytes, or 64
-with text in it, and an attribute 24, or 32 with an `&` in its value. With both
-limits used up that is 500 000 × 64 + 1 000 000 × 32 bytes, 64 MB. The tree
-goes when the manifest is made.
+`Limits::max_attributes`. An element takes 32 bytes and an attribute 16: where
+in the text they are, and no copy. With both limits used up that is
+500 000 × 32 + 1 000 000 × 16 bytes, 32 MB. The tree goes when the manifest is
+made.
 
 Everything else counts against `Limits::max_resolved_bytes`, 64 MiB: the text
 itself, what is copied out of it, and the manifest that is made from it. Names
 and values stay in the text, except values with an `&` in them and text around
 a comment. Of the manifest the links count, each written out in full, the
-entries of lists and timelines, and the descriptions. Whatever grows while it
-is put together counts twice, because it gets up to twice the room it needs.
-So a manifest takes about 130 MB at most at the default limits, the tree
-included.
+entries of lists and timelines, and the descriptions. A text that grows while
+it is put together counts twice, because it gets up to twice the room it needs,
+a short one counts with the 16 bytes that are the least a piece of memory has,
+and a list with all the entries it has room for. So a manifest takes about
+100 MB at most at the default limits, the tree included.
 
 Long manifests stay well below that. A day in two-second segments is 43 200
 `S` elements in a `SegmentTimeline`. With `t` and `d` on each, pictures, sound
-and a second language come to 130 000 elements and 259 000 attributes, 11 MB,
-and count as 17 MB against the 64 MiB. Eleven such timelines fit in one manifest, or
-seven with an `r` on every `S` as well. Representations usually share the
-timeline of their adaptation set.
+and a second language come to 130 000 elements and 259 000 attributes, 8 MB,
+and count as 13 MB against the 64 MiB. Eleven such timelines fit in one
+manifest, or seven with an `r` on every `S` as well. Representations usually
+share the timeline of their adaptation set.
 
 ## Protection
 
