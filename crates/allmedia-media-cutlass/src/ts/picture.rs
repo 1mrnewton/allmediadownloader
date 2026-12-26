@@ -19,10 +19,11 @@
 //! says so ([`Held`]).
 //!
 //! When none can say so any longer, because the stream is over or its clock
-//! starts anew, the sound does: a picture is shown when it says if the sound
-//! went on until then. If the sound was over before, one picture alone is
-//! taken for damaged when the sound ended together with the pictures before
-//! it. That can move the last picture of a stream, and no other.
+//! starts anew, further back or far ahead, the sound does: a picture is shown
+//! when it says if the sound went on until then. If the sound was over before,
+//! it still is, unless one wrong bit explains that it would wait so long, or it
+//! would wait for longer than any does. As with the other times
+//! ([`super::times`]), the bit is then put right.
 //!
 //! What comes before the first key picture of the whole stream can't be
 //! decoded and is left out. After that nothing is: a later file that does not

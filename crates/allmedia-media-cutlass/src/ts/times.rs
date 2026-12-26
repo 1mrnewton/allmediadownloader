@@ -11,8 +11,17 @@
 //! breaks between two pieces looks the same at first. What tells them apart is
 //! the next time of the same stream: after a break it goes on from the new
 //! place, and after a wrong one from the old. So every PES packet waits for
-//! the next one that has a time ([`Times`]). When its own turns out to be
-//! wrong, it gets the place between its neighbours.
+//! the next one that has a time ([`Times`]).
+//!
+//! That a time is far from where it is due does not make it wrong. Streams
+//! have gaps, and a writer may do as it likes. So a time is only replaced when
+//! one wrong bit explains it ([`Times::restored`]): with that bit put right it
+//! lies where it is due, or between its neighbours where it did not before.
+//! Then that is the time. Any other time is believed, and leaves the gap it
+//! says. Only one that can't be right counts as if there were none: it goes back
+//! inside a file, or is far from all there is before and after it in either
+//! stream. A picture with such a time comes after the one before it. Sound is
+//! left out, unless it fills the hole it is in to the end ([`Mended`]).
 //!
 //! # Far apart
 //!
@@ -31,8 +40,8 @@
 //! sound has in the same file, or in those around it for as long as the sound
 //! goes on ([`Span`]). The first sound of a clip is told by the next one and by
 //! how long it lasts itself, or by the pictures of its file when the next one
-//! is in another. The first picture of a clock, when it is wrong, starts with
-//! the sound of its file.
+//! is in another. The two may be further apart than it lasts: then sound is
+//! missing between them, and the first is right all the same.
 //!
 //! Where that says nothing, as in a stream with no sound, a time is compared
 //! with those around it and with what the other stream had when its PES packet
@@ -741,7 +750,7 @@ impl Times {
                 Told::Is(false)
             }
             (Order::Yes, Order::Yes) => Told::Is(true),
-            (Order::Free, _) if self.shown_before(around, line).is_some() => Told::Is(false),
+            (Order::Free, _) if self.is_shown_early(around, line) => Told::Is(false),
             (Order::Free, Order::Yes | Order::Free) if is_among(NEAR) => Told::Is(true),
             (Order::Yes, Order::Free) if next.is_some() => match (self.at, sound) {
                 (Some(at), Some(sound)) => {
@@ -832,16 +841,19 @@ impl Times {
             && is_one_bit_off(around.time, is_between)
     }
 
-    /// When the first picture of a clock is shown, if that is before it is
-    /// decoded and nearer to where the sound starts. Then the other is wrong.
-    fn shown_before(&self, around: &Around, line: &Line) -> Option<u64> {
-        let sound = line.span(Which::Sound, around.sign.file)?.first;
+    /// Whether the first picture of a clock is shown before it is decoded, and
+    /// nearer to where the sound starts. Then the other is wrong.
+    fn is_shown_early(&self, around: &Around, line: &Line) -> bool {
         let is_first = self.at.is_none() || around.is_new_file;
-        let show = around.sign.show.filter(|_| is_first)?;
+        let sound = line.span(Which::Sound, around.sign.file);
+        let show = around.sign.show.filter(|_| is_first);
+        let Some((sound, show)) = sound.map(|sound| sound.first).zip(show) else {
+            return false;
+        };
         let is_before = distance(show, around.time) > ROUNDING;
         let is_nearer = distance(sound, show).abs() < around.sign.is_off(sound);
         let is_in_order = around.next.is_none_or(|next| distance(show, next) >= 0);
-        (is_before && is_nearer && is_in_order).then_some(show)
+        is_before && is_nearer && is_in_order
     }
 
     /// Whether a time comes after the next one, which goes on into the one after
@@ -1377,7 +1389,6 @@ impl Times {
             .zip(around.next)
             .filter(|(at, next)| self.which == Which::Picture && !follows(*at, *next))
             .and_then(|(at, next)| self.far_from_both(at, next, around));
-        let shown = self.shown_before(around, line);
         // The next one may have a clock of its own, and this one the last's.
         let file = around.sign.file;
         let link = |from, to| line.link(Which::Sound, from, to);
@@ -1386,11 +1397,8 @@ impl Times {
             && (around.next_sign).is_some_and(|next| link(file, next.file) == Link::Back);
         // A clock that went back says that the last time is of no use.
         let is_new = self.which == Which::Picture && link(self.file, file) == Link::Back;
-        let opens = line.span(Which::Sound, file).filter(|_| is_new);
         Some(match (self.at, around.next) {
-            _ if self.which == Which::Picture && shown.is_some() => shown.unwrap_or(around.time),
-            (_, None) if opens.is_some() => opens.map_or(around.time, |sound| sound.first),
-            (_, Some(next)) if is_new => self.opens_with_sound(moved(next, -step), around, line),
+            (_, Some(next)) if is_new => moved(next, -step),
             (Some(at), Some(_)) if far.is_some() => far.unwrap_or(at),
             (Some(at), None) => moved(at, step),
             (Some(at), _) if is_last => moved(at, step),
@@ -1401,9 +1409,7 @@ impl Times {
             }
             // A clock starts anew where a file does.
             (Some(at), Some(_)) if !around.is_new_file => moved(at, step),
-            (_, Some(next)) if self.which == Which::Picture => {
-                self.opens_with_sound(moved(next, -step), around, line)
-            }
+            (_, Some(next)) if self.which == Which::Picture => moved(next, -step),
             // Nothing says how long before the next this sound starts.
             _ => return None,
         })
@@ -1437,20 +1443,6 @@ impl Times {
         let show = show.map_or(decode, |raw| time::unwrap(raw, decode));
         let pes = with(pes, Some(show), Some(decode));
         Part::Pes { pes, short }
-    }
-
-    /// The time of the first picture of a file that may start a clock: with the
-    /// sound of the file, or at `usual`, right before the next, when the sound
-    /// does not start well before that.
-    fn opens_with_sound(&self, usual: u64, around: &Around, line: &Line) -> u64 {
-        let is_in_order = |sound: u64| {
-            let mut last = self.at.iter().filter(|_| !self.may_be_new(around, line));
-            last.all(|at| distance(*at, sound) >= 0)
-                && (SECOND..=AHEAD).contains(&distance(sound, usual))
-        };
-        let sound = line.span(Which::Sound, around.sign.file);
-        let sound = sound.map(|sound| sound.first);
-        sound.filter(|sound| is_in_order(*sound)).unwrap_or(usual)
     }
 
     /// The time of a picture between two that are far apart, when it is not

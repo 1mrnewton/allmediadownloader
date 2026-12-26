@@ -151,7 +151,9 @@ fn wrong_in(got: &Movie, clips: &[Pieces], most: f64) -> Option<String> {
         let first = mine.iter().copied().fold(*start, f64::min);
         longest = longest.max(first - ended);
         let last = mine.iter().copied().fold(0.0, f64::max);
-        ended = heard.last().map_or(last, |heard| last.max(heard + ONE_PACKET));
+        ended = heard
+            .last()
+            .map_or(last, |heard| last.max(heard + ONE_PACKET));
     }
     (furthest.abs() > 0.1 || longest > most)
         .then(|| format!("off by {furthest:.2}, {longest:.2} s of nothing"))
