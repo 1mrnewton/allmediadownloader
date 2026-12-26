@@ -139,15 +139,39 @@ mod small_disk {
             let image = disk.dir.0.join("disk.dmg");
             std::fs::create_dir(disk.root()).unwrap();
             // ExFAT takes at most 11 characters.
-            let create = ["create", "-size", "40m", "-fs", fs, "-volname", "amd-test"];
+            let create = ["create", "-size", "40m", "-fs", fs, "-volname", "AMD-TEST"];
             hdiutil(Command::new("hdiutil").args(create).arg(&image));
+            disk.attach(&image);
+            disk
+        }
+
+        fn attach(&self, image: &Path) {
             hdiutil(
                 Command::new("hdiutil")
                     .args(["attach", "-nobrowse", "-mountpoint"])
-                    .arg(disk.root())
-                    .arg(&image),
+                    .arg(self.root())
+                    .arg(image),
             );
-            disk
+        }
+
+        fn detach(&self) {
+            hdiutil(
+                Command::new("hdiutil")
+                    .args(["detach", "-force", "-quiet"])
+                    .arg(self.root()),
+            );
+        }
+
+        /// Pulls the disk out. What is on it is what was at this moment:
+        /// nothing that the system still had in memory. [`Disk::connect`]
+        /// brings that back.
+        fn pull_out(&self) {
+            std::fs::copy(self.dir.0.join("disk.dmg"), self.dir.0.join("then.dmg")).unwrap();
+            self.detach();
+        }
+
+        fn connect(&self) {
+            self.attach(&self.dir.0.join("then.dmg"));
         }
 
         fn root(&self) -> PathBuf {
@@ -200,6 +224,65 @@ mod small_disk {
 
     /// The file systems, and whether a file with holes takes up less space.
     const DISKS: [(&str, bool); 3] = [("APFS", true), ("HFS+", false), ("ExFAT", false)];
+
+    /// Whether the last sync was before the disk went or never, the download
+    /// goes on from what is on it.
+    #[tokio::test]
+    #[ignore = "makes and mounts disk images"]
+    async fn a_disk_that_is_pulled_out_leaves_no_holes() {
+        const HELD: usize = 6 * MIB;
+        for fs in ["APFS", "HFS+", "ExFAT", "MS-DOS"] {
+            for is_synced in [true, false] {
+                for is_paused in [true, false] {
+                    let case = format!("{fs}, synced: {is_synced}, paused: {is_paused}");
+                    let disk = Disk::new("pulled", fs);
+                    let server = serve(ServerConfig::new(24 * MIB)).await;
+                    let gate = server.hold("/file.bin", HELD as u64);
+                    let dest = disk.root().join("out.bin");
+                    let mut first = request(server.url(), &dest);
+                    first.options.connections = 2;
+                    first.options.sync_every = match is_synced {
+                        true => Duration::from_millis(10),
+                        false => Duration::from_secs(3600),
+                    };
+                    let handle = engine().start(first);
+                    let control = handle.control();
+                    wait_for_bytes(&handle, 2 * HELD).await;
+                    let on_disk = || control.resume_state().unwrap().downloaded();
+                    while is_synced && on_disk() < 2 * HELD as u64 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+
+                    disk.pull_out();
+                    if is_paused {
+                        handle.pause();
+                        let ended = handle.wait().await;
+                        assert!(matches!(ended, Ok(Outcome::Paused(_))), "{case}: {ended:?}");
+                    } else {
+                        gate.open();
+                        let error = handle.wait().await.unwrap_err();
+                        assert!(matches!(error, EngineError::Io(_)), "{case}: {error:?}");
+                    }
+                    let known = if is_synced { 2 * HELD as u64 } else { 0 };
+                    assert_eq!(on_disk(), known, "{case}");
+
+                    gate.open();
+                    disk.connect();
+                    let mut again = request(server.url(), &dest);
+                    again.resume = control.resume_state();
+                    let log = || server.state.range_log.lock().unwrap().clone();
+                    let before = log().len();
+                    let ended = engine().start(again).wait().await.unwrap();
+                    assert!(matches!(ended, Outcome::Completed { .. }), "{case}");
+                    assert!(std::fs::read(&dest).unwrap() == *server.body, "{case}");
+                    let from_zero =
+                        |range: &String| range.starts_with("bytes=0-") && range != "bytes=0-0";
+                    let is_anew = log()[before..].iter().any(from_zero);
+                    assert_eq!(is_anew, !is_synced, "{case}");
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     #[ignore = "makes and mounts disk images"]

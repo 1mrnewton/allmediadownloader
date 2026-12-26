@@ -182,7 +182,9 @@ pub struct CoreConfig {
     pub resume_on_start: bool,
     /// How often progress events are sent.
     pub progress_interval: Duration,
-    /// How often running downloads' progress is saved to the database.
+    /// How often running downloads' progress is saved to the database, and
+    /// their files are synced to the disk: only what is there is saved as
+    /// progress, so a crash or a power cut costs about twice this.
     pub save_interval: Duration,
     /// Extractors that find the media behind a link.
     pub extractors: Registry,

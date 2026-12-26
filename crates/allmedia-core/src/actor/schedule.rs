@@ -158,6 +158,7 @@ impl Actor {
                 false => Lists::Expand,
             },
             connections: usize::from(entry.rec.connections.max(1)),
+            sync_every: self.config.save_interval,
             resume,
         };
         self.next_generation += 1;

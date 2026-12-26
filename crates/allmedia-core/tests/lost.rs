@@ -8,8 +8,8 @@ mod support;
 use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreHandle, DiskProblem, FailureFacts, FailureKind, JobId,
-    JobState, JobView,
+    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, DiskProblem, FailureFacts, FailureKind,
+    JobId, JobState, JobView,
 };
 use allmedia_extract::ExtractError;
 use allmedia_testkit::{Server, ServerConfig, serve};
@@ -491,5 +491,84 @@ async fn a_failure_for_another_reason_tells_what_is_really_there() {
         assert_eq!(fails().await, 0, "{path}");
         assert!(!s.files().iter().any(|name| name.ends_with(".amdpart")));
         s.core.shutdown().await.unwrap();
+    }
+}
+
+/// A disk that is pulled out loses what the system had not brought to it yet,
+/// and has the file in its full length all the same. The images are made with
+/// `hdiutil`, which needs no special rights.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "makes and mounts disk images"]
+async fn a_real_disk_that_is_pulled_out_leaves_no_holes() {
+    use std::{
+        path::Path,
+        process::{Command, Stdio},
+        time::Duration,
+    };
+
+    const LEN: usize = 24 * 1024 * KIB;
+    const HELD: u64 = 6 * 1024 * KIB as u64;
+
+    fn hdiutil(args: &[&str], paths: &[&Path]) -> bool {
+        let mut command = Command::new("hdiutil");
+        let quiet = command.args(args).args(paths);
+        let quiet = quiet.stdout(Stdio::null()).stderr(Stdio::null());
+        quiet.status().unwrap().success()
+    }
+    /// Takes the disk away again, also when the test fails.
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            hdiutil(&["detach", "-force"], &[&self.0]);
+        }
+    }
+    let attach = |image: &Path, to: &Path| {
+        let args = ["attach", "-nobrowse", "-mountpoint"];
+        assert!(hdiutil(&args, &[to, image]));
+        Mounted(to.to_owned())
+    };
+
+    for fs in ["MS-DOS", "ExFAT", "APFS"] {
+        // Synced all the time, or not once before the disk goes.
+        for every in [Duration::from_millis(50), Duration::from_secs(3600)] {
+            let case = format!("{fs}, {every:?}");
+            let mut s = Setup::new("lost-pulled-out").await;
+            s.core.shutdown().await.unwrap();
+            let [image, then, disk] = ["disk.dmg", "then.dmg", "disk"].map(|n| s.dir.join(n));
+            std::fs::create_dir(&disk).unwrap();
+            let create = ["create", "-size", "40m", "-fs", fs, "-volname", "AMD-TEST"];
+            assert!(hdiutil(&create, &[&image]), "{case}");
+            let mounted = attach(&image, &disk);
+            s.cfg.download_dir = disk.join("downloads");
+            s.cfg.connections = Some(2);
+            s.cfg.save_interval = every;
+            s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+
+            let body = s.server.replace_file(LEN, "\"v1\"");
+            let gate = s.server.hold("/file.bin", HELD);
+            // The job itself says only what was saved.
+            let mut events = s.core.subscribe();
+            let id = s.core.add(AddRequest::new(s.server.url())).await.unwrap();
+            let has_both = |event| matches!(event, CoreEvent::Progress(jobs) if jobs[0].downloaded >= 2 * HELD);
+            let both = async { while !has_both(events.recv().await.unwrap()) {} };
+            tokio::time::timeout(LONGEST_WAIT, both).await.unwrap();
+            if every < Duration::from_secs(1) {
+                // Or a sync could come between the copy and the end, and the
+                // job would know of more than the copy has.
+                let is_saved = |j: &JobView| j.downloaded >= 2 * HELD;
+                wait_for(&s.core, id, "all of it synced", is_saved).await;
+            }
+            std::fs::copy(&image, &then).unwrap();
+            drop(mounted);
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            s.restart().await;
+
+            let _mounted = attach(&then, &disk);
+            gate.open();
+            assert!(s.completes(id).await == *body, "{case}");
+            s.core.shutdown().await.unwrap();
+        }
     }
 }

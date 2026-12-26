@@ -4,6 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
@@ -276,6 +277,8 @@ pub(crate) struct JobTask {
     /// What a list behind the link is to the job.
     pub(crate) lists: Lists,
     pub(crate) connections: usize,
+    /// See [`crate::CoreConfig::save_interval`].
+    pub(crate) sync_every: Duration,
     pub(crate) resume: Option<Saved>,
 }
 
@@ -542,6 +545,7 @@ impl JobTask {
 
         let mut request = DownloadRequest::new(source, dest.clone());
         request.options.connections = self.connections;
+        request.options.sync_every = self.sync_every;
         request.options.part_path = Some(part_path(&dest));
         request.options.replace = replace;
         request.options.check = is_media.then(|| FileCheck::new(not_protected));
@@ -612,6 +616,7 @@ impl JobTask {
         let work = work_path(&dest, self.id);
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.files.connections = self.connections;
+        assembly.options.files.sync_every = self.sync_every;
         assembly.options.guessed = guessed;
         assembly.options.other_containers = containers_instead(&shapes);
         assembly.options.overwrite = replace;

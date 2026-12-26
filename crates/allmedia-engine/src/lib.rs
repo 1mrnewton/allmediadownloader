@@ -7,6 +7,10 @@
 //!   store anywhere. If the file changed on the server, or the partial file
 //!   is gone or cut short, the download starts over instead of producing a
 //!   corrupt file.
+//! - **Nothing is claimed that the disk could still lose**: the partial file
+//!   is synced now and then ([`DownloadOptions::sync_every`]), and a resume
+//!   goes on from the last time. A disk that is pulled out or a power cut
+//!   costs a few seconds of the download, and never leaves holes in it.
 //! - **Link refresh**: downloads come from a [`Source`]. When a signed link
 //!   expires mid-download (401/403/410), the source is asked for a new one and
 //!   the same file continues.
@@ -77,6 +81,7 @@ mod rate;
 mod room;
 mod segments;
 mod source;
+mod synced;
 mod traffic;
 
 pub use download::{

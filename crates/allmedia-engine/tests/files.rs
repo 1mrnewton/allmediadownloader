@@ -306,6 +306,42 @@ async fn a_file_that_is_turned_down_replaces_nothing() {
     }
 }
 
+/// What the system still has in memory is lost when the disk is pulled out,
+/// so the state for a resume does not claim it. The
+/// tests in `room.rs` pull real disks out.
+#[tokio::test]
+async fn the_resume_state_claims_only_what_was_synced() {
+    let (server, _gate) = held_server(true).await;
+    let dir = TempDir::new();
+    let start = |sync_every| {
+        let mut r = request(server.url(), &dir.path("out.bin"));
+        r.options.sync_every = sync_every;
+        engine().start(r)
+    };
+    let claimed = |handle: &DownloadHandle| handle.control().resume_state().unwrap().downloaded();
+
+    let handle = start(Duration::from_secs(3600));
+    running(&handle).await;
+    assert_eq!(claimed(&handle), 0);
+    // The last sync is when it stops.
+    let control = handle.control();
+    handle.pause();
+    let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
+        panic!("not paused");
+    };
+    assert!(state.downloaded() > 0);
+    assert_eq!(state.downloaded(), control.progress().downloaded);
+
+    let handle = start(Duration::from_millis(10));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while handle.control().resume_state().is_none() || claimed(&handle) == 0 {
+        assert!(Instant::now() < deadline, "never synced");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    handle.pause();
+    handle.wait().await.unwrap();
+}
+
 /// What a process that died between taking the name and moving the file
 /// there leaves: an empty file, and the partial file with everything in it.
 #[tokio::test]

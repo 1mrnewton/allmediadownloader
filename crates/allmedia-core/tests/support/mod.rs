@@ -29,7 +29,7 @@ pub(crate) const KIB: usize = 1024;
 /// How long a test waits for what is sure to come. Only a test that fails
 /// takes so long: a busy machine needs seconds for what is otherwise done in
 /// a moment.
-const LONGEST_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// A folder for one test, inside the build's `target/` folder so nothing is
 /// written elsewhere on the machine. It is deleted when the test ends,

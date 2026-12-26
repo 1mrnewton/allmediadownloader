@@ -81,9 +81,15 @@ impl PartFile {
         };
     }
 
+    /// Has the system bring what was written to the disk. Blocks.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all().map_err(|e| gone_or(e, &self.path))
+    }
+
     /// Moves the file to its final name, which it returns: `dest`, or with
     /// `replace` off and something there already, the next free name after it
     /// ([`numbered`]). With a `check` only if that has nothing against it.
+    /// [`sync`](Self::sync) comes first: this does not do it.
     ///
     /// Fails with [`PartFileGone`] if the file is no longer where it was
     /// opened.
@@ -95,7 +101,6 @@ impl PartFile {
     ) -> Result<PathBuf, EngineError> {
         tokio::task::spawn_blocking(move || {
             let Self { file, path } = self;
-            file.sync_all().map_err(|e| gone_or(e, &path))?;
             if is_another_file(&file, &path) {
                 return Err(PartFileGone::error(&path).into());
             }

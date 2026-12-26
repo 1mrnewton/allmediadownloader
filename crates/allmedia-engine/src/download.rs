@@ -1,11 +1,11 @@
 use std::{
-    fmt,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use allmedia_net::{
@@ -27,6 +27,7 @@ use crate::{
     probe::{self, Target, content_range_len, content_range_start, content_range_total},
     room,
     segments::SegmentIdx,
+    synced::Synced,
     traffic::{Doubt, MAX_REPEATS, Refusal, Refused, Traffic},
 };
 
@@ -64,6 +65,12 @@ pub struct DownloadOptions {
     /// Has the last word on the complete file, before it gets its name and
     /// replaces anything.
     pub check: Option<FileCheck>,
+    /// How often the partial file is synced to the disk while the download
+    /// runs. Only what was synced is in
+    /// [`resume_state`](DownloadControl::resume_state), so this is about what
+    /// a crash, a power cut or a disk that is pulled out costs. On a disk
+    /// that takes long over it, it is done less often.
+    pub sync_every: Duration,
 }
 
 /// Looks at a complete file that is still under its partial name, and says
@@ -102,6 +109,7 @@ impl Default for DownloadOptions {
             part_path: None,
             replace: false,
             check: None,
+            sync_every: Duration::from_secs(2),
         }
     }
 }
@@ -265,6 +273,7 @@ impl Engine {
             traffic: Traffic::default(),
             signal: stop_tx,
             claimable: watch::Sender::new(true),
+            synced: Synced::default(),
         });
         let task = tokio::spawn(run(self.clone(), request, shared.clone()));
         DownloadHandle { shared, task }
@@ -309,7 +318,7 @@ impl DownloadHandle {
     pub async fn wait(self) -> Result<Outcome, EngineError> {
         self.task
             .await
-            .map_err(|e| EngineError::Io(std::io::Error::other(e)))?
+            .map_err(|e| EngineError::Io(io::Error::other(e)))?
     }
 }
 
@@ -332,6 +341,11 @@ impl DownloadControl {
     /// The current resume state, for saving periodically while the download
     /// runs (so a crash loses at most a few seconds). `None` until the probe
     /// is done, or if the server doesn't support ranges.
+    ///
+    /// It holds what is on the disk itself, which can be a little less than
+    /// [`progress`](Self::progress) counts
+    /// ([`DownloadOptions::sync_every`]). When the download has stopped it
+    /// has everything, unless the disk went away or takes very long.
     pub fn resume_state(&self) -> Option<ResumeState> {
         self.shared.resume_state()
     }
@@ -340,6 +354,7 @@ impl DownloadControl {
     /// in. In the order in which they were made, not by their place in the
     /// file. `None` when there is no [`resume_state`](Self::resume_state).
     ///
+    /// They count what was written, also what is not in the resume state yet.
     /// What they hold together can be a little ahead of what
     /// [`progress`](Self::progress) counts at the same moment.
     pub fn ranges(&self) -> Option<Vec<RangeProgress>> {
@@ -354,6 +369,14 @@ impl DownloadControl {
 }
 
 const UNKNOWN: u64 = u64::MAX;
+
+/// After a sync the disk is left alone for so many times as long as that
+/// took: other writes to the file may have to wait for it.
+const SYNC_REST: u32 = 10;
+
+/// How long a download that was stopped waits for its last sync. If it takes
+/// longer, the one before it counts.
+const LAST_SYNC: Duration = Duration::from_secs(3);
 
 /// A connection writes what it has received at least this often, however
 /// little it is. Progress counts written bytes: under a speed limit a
@@ -551,6 +574,8 @@ struct Shared {
     /// A connection that waits for a host slot watches it: when the last
     /// such range is gone there is nothing left to wait for.
     claimable: watch::Sender<bool>,
+    /// What of the table is on the disk.
+    synced: Synced,
 }
 
 impl Shared {
@@ -580,7 +605,9 @@ impl Shared {
             trust,
             encoding: _,
         } = meta?;
-        let segments = self.table().as_ref()?.segments();
+        // Set together with the table.
+        self.table().as_ref()?;
+        let segments = self.synced.segments();
         Some(ResumeState {
             total,
             etag,
@@ -859,6 +886,7 @@ async fn run_segmented(
     shared
         .downloaded
         .store(table.downloaded(), Ordering::Relaxed);
+    shared.synced.begin(table.segments());
     *shared.table() = Some(table);
     let meta = FileMeta::new(total, info, resumed);
     let etag_varies = meta.trust == EtagTrust::Useless;
@@ -896,32 +924,86 @@ async fn run_segmented(
         running: JoinSet::new(),
         next_id: 0,
     };
-    let mut connections = opts.connections.max(1);
-    loop {
-        workers.run(connections).await?;
-        if shared.with_table(|t| t.is_complete()) {
-            break;
+    let mut broken = None;
+    let fetched = {
+        let fetch = workers.fetch();
+        tokio::pin!(fetch);
+        loop {
+            tokio::select! {
+                fetched = &mut fetch => break fetched,
+                e = keep_synced(shared, &file, opts.sync_every), if broken.is_none() => {
+                    // What comes now would be lost too.
+                    shared.signal.send_if_modified(|signal| {
+                        let runs = *signal == Signal::Run;
+                        if runs {
+                            *signal = Signal::Abort;
+                        }
+                        runs
+                    });
+                    broken = Some(e);
+                }
+            }
         }
-        if shared.signal() != Signal::Run {
-            return Ok(Outcome::Paused(shared.resume_state()));
-        }
-        // Nobody paused, no connection failed, and bytes are missing: the
-        // last connection found nothing to claim and left in the very
-        // moment in which another one stepped aside for it (the server
-        // wanted fewer) and had not let go of its range yet. One goes on.
-        // It has nobody to step aside for, so it finishes or fails.
-        debug!("no connection left before the last byte; going on with one");
-        connections = 1;
-    }
+    };
     drop(workers);
     drop(ctx);
 
+    let disk_failed = |e| {
+        let written = shared.downloaded.load(Ordering::Relaxed);
+        room::write_error(e, &part_path, total.saturating_sub(written))
+    };
+    if !matches!(fetched, Ok(true)) {
+        // Nobody writes any more, so this one has everything. If it fails,
+        // the state says less.
+        match tokio::time::timeout(LAST_SYNC, sync(shared, &file)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(path = %part_path.display(), "couldn't sync: {e}"),
+            Err(_) => warn!(path = %part_path.display(), "the disk is slow; not waiting for it"),
+        }
+        fetched?;
+        return match broken {
+            Some(e) if shared.signal() != Signal::Pause => Err(disk_failed(e)),
+            _ => Ok(Outcome::Paused(shared.resume_state())),
+        };
+    }
+    sync(shared, &file).await.map_err(disk_failed)?;
     let path = finish(request, file, info.packed).await?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
 }
 
-/// Gives the complete `file` its name, and returns that.
+/// Has the disk take what was written to `file` so far, and notes it for the
+/// resume state.
+async fn sync(shared: &Arc<Shared>, file: &PartFile) -> io::Result<()> {
+    let (shared, file) = (shared.clone(), file.clone());
+    let written = |shared: &Shared| {
+        let table = shared.table();
+        table
+            .as_ref()
+            .map(SegmentTable::segments)
+            .unwrap_or_default()
+    };
+    let work = move || shared.synced.sync(|| written(&shared), || file.sync());
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)?
+}
+
+/// Syncs the file now and then for as long as the download runs, until that
+/// fails.
+async fn keep_synced(shared: &Arc<Shared>, file: &PartFile, every: Duration) -> io::Error {
+    let mut wait = every;
+    loop {
+        tokio::time::sleep(wait).await;
+        let began = Instant::now();
+        if let Err(e) = sync(shared, file).await {
+            return e;
+        }
+        wait = every.max(began.elapsed().saturating_mul(SYNC_REST));
+    }
+}
+
+/// Gives the complete `file`, which is synced, its name, and returns that.
 async fn finish(
     request: &DownloadRequest,
     file: PartFile,
@@ -966,6 +1048,29 @@ struct Left {
 }
 
 impl Workers {
+    /// Downloads until every byte is there (`true`), or the download is
+    /// stopped.
+    async fn fetch(&mut self) -> Result<bool, EngineError> {
+        let shared = self.ctx.shared.clone();
+        let mut connections = self.ctx.options.connections.max(1);
+        loop {
+            self.run(connections).await?;
+            if shared.with_table(|t| t.is_complete()) {
+                return Ok(true);
+            }
+            if shared.signal() != Signal::Run {
+                return Ok(false);
+            }
+            // Nobody paused, no connection failed, and bytes are missing: the
+            // last connection found nothing to claim and left in the very
+            // moment in which another one stepped aside for it (the server
+            // wanted fewer) and had not let go of its range yet. One goes on.
+            // It has nobody to step aside for, so it finishes or fails.
+            debug!("no connection left before the last byte; going on with one");
+            connections = 1;
+        }
+    }
+
     fn spawn(&mut self) {
         self.running.spawn(worker(self.ctx.clone(), self.next_id));
         self.next_id += 1;
@@ -998,7 +1103,7 @@ impl Workers {
                     None => return failed.map_or(Ok(()), Err),
                 },
             };
-            match left.unwrap_or_else(|e| Err(EngineError::Io(std::io::Error::other(e)))) {
+            match left.unwrap_or_else(|e| Err(EngineError::Io(io::Error::other(e)))) {
                 // It was still counted as running when the fresh link came.
                 Ok(left) if left.generation < *self.ctx.generation.borrow() => self.spawn(),
                 Ok(_) => {}
@@ -1476,7 +1581,7 @@ async fn fetch_segment(
     debug!(segment = idx, %range, "connection open");
 
     let mut buf = Vec::with_capacity(ctx.options.write_buffer);
-    let mut flushed = std::time::Instant::now();
+    let mut flushed = Instant::now();
     // A connection is not given up before it has brought something: with a
     // server that takes longer to start than a turn lasts, downloads that
     // take turns would only ever open connections.
@@ -1499,7 +1604,7 @@ async fn fetch_segment(
                         if flush(ctx, idx, &mut buf).await? {
                             return Ok(SegmentEnd::Done);
                         }
-                        flushed = std::time::Instant::now();
+                        flushed = Instant::now();
                     }
                 }
             }
@@ -1568,7 +1673,7 @@ async fn fetch_segment(
                                 book(chunk.len());
                                 return Ok(SegmentEnd::Done);
                             }
-                            flushed = std::time::Instant::now();
+                            flushed = Instant::now();
                         }
                     }
                 }
@@ -1579,7 +1684,7 @@ async fn fetch_segment(
                     book(chunk.len());
                     return Ok(SegmentEnd::Done);
                 }
-                flushed = std::time::Instant::now();
+                flushed = Instant::now();
             }
         }
         if seat.should_yield() {
@@ -1940,7 +2045,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     };
     let mut offset = 0u64;
     let mut buf = Vec::with_capacity(request.options.write_buffer);
-    let mut flushed = std::time::Instant::now();
+    let mut flushed = Instant::now();
     loop {
         let chunk = tokio::select! {
             biased;
@@ -1967,7 +2072,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
                         write(offset, std::mem::take(&mut buf)).await?;
                         offset += len;
                         shared.downloaded.store(offset, Ordering::Relaxed);
-                        flushed = std::time::Instant::now();
+                        flushed = Instant::now();
                     }
                 }
             }
@@ -1989,6 +2094,13 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         )));
     }
     shared.total.store(offset, Ordering::Relaxed);
+    let synced = {
+        let file = file.clone();
+        tokio::task::spawn_blocking(move || file.sync()).await
+    };
+    synced
+        .unwrap_or_else(|e| Err(io::Error::other(e)))
+        .map_err(|e| room::write_error(e, part_path, 0))?;
     let path = finish(request, file, packed).await?;
     info!(path = %path.display(), bytes = offset, "download complete");
     Ok(Outcome::Completed {
