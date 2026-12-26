@@ -1,0 +1,251 @@
+//! A link that was caught on a page: the video a browser was playing, handed
+//! over by the extension together with the page it was on.
+//!
+//! If the page's site has an extractor, that one knows more than the link
+//! does: the best quality, the title, a link that can be found again. So the
+//! page is read first (`way`), and the caught link is what remains when the
+//! page has nothing to offer: a feed or a start page belongs to a site as
+//! well, and is no post. Of any other page only the title and the host are
+//! used (`names`).
+//!
+//! Which of the two links a job went for is kept with the job. From then on
+//! it goes the same way: after a pause, after a restart, and when its links
+//! have run out.
+
+mod names;
+mod way;
+
+use std::{borrow::Cow, sync::Arc};
+
+use allmedia_engine::SourceRequest;
+use allmedia_extract::{ExtractError, Extraction, types::PlaylistEntry};
+use allmedia_net::Url;
+use allmedia_store::JobRecord;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    list::Item,
+    media::{Media, link_request},
+    meta::JobMeta,
+    naming::name_from_path,
+};
+pub(crate) use names::PageTitle;
+
+/// The page a link was caught on ([`crate::AddRequest::page`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaughtPage {
+    /// The page's link, as the browser shows it. One that is not `http` or
+    /// `https` counts as not given.
+    pub url: String,
+    /// The page's title. It names a download whose own link says nothing
+    /// (`master.m3u8`, `videoplayback`), as long as neither the server nor
+    /// the site has a better name.
+    pub title: Option<String>,
+    /// The link itself is what the user wants, such as a file their browser
+    /// was about to save, and not what a player on the page was seen to load.
+    /// The page is not read then, whatever its site.
+    ///
+    /// Not on YouTube: there the extractor's answer is the only one.
+    pub wants_link: bool,
+}
+
+/// What a job keeps of its [`CaughtPage`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Caught {
+    /// The page's link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wants_link: bool,
+    /// `None` until one of the links has led to something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    way: Option<Way>,
+}
+
+/// Which of the two links a job goes for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Way {
+    /// The page's, with the extractor of its site.
+    Page,
+    /// The one that was caught.
+    Link,
+}
+
+/// What a run has found out about the way of its job.
+#[derive(Debug)]
+pub(crate) struct Decided {
+    way: Way,
+    /// The one item of the page's list that has exactly the caught link.
+    item: Option<Item>,
+}
+
+impl Caught {
+    /// `None` if there is nothing in `page` that could be used.
+    pub(crate) fn new(page: CaughtPage) -> Option<Self> {
+        let url = web_link(&page.url);
+        let title = page.title.as_deref().and_then(names::in_one_line);
+        (url.is_some() || title.is_some()).then(|| Self {
+            page: url.map(String::from),
+            title,
+            wants_link: page.wants_link,
+            way: None,
+        })
+    }
+
+    /// The link of the page.
+    fn page(&self) -> Option<Url> {
+        web_link(self.page.as_deref()?)
+    }
+
+    /// The request for the page. Of the headers of `link`, which came with
+    /// the caught link and belong to its origin, it has only those that
+    /// belong to its own.
+    fn page_request(&self, link: &SourceRequest) -> Option<SourceRequest> {
+        let url = self.page()?;
+        let headers = match url.origin() == link.url.origin() {
+            true => link.headers.clone(),
+            false => Vec::new(),
+        };
+        Some(SourceRequest { url, headers })
+    }
+
+    fn page_title(&self) -> Option<PageTitle> {
+        self.title.as_deref().map(PageTitle::new)
+    }
+}
+
+/// The link of a job, `link`, or its page's if it goes for that.
+pub(crate) fn follow(meta: &JobMeta, link: SourceRequest) -> SourceRequest {
+    let caught = meta.caught.as_ref();
+    let caught = caught.filter(|caught| caught.way == Some(Way::Page));
+    let page = caught.and_then(|caught| caught.page_request(&link));
+    page.unwrap_or(link)
+}
+
+/// The job as if it had been added with the link it goes for: what is made of
+/// a list that was found on the page has its links and headers from there.
+pub(crate) fn as_followed<'a>(rec: &'a JobRecord, meta: &JobMeta) -> Cow<'a, JobRecord> {
+    let went_for_page = meta.caught.as_ref().and_then(|c| c.way) == Some(Way::Page);
+    let Some(link) = web_link(&rec.url).filter(|_| went_for_page) else {
+        return Cow::Borrowed(rec);
+    };
+    let followed = follow(meta, link_request(link, &rec.headers));
+    let mut rec = rec.clone();
+    rec.url = followed.url.into();
+    rec.headers = followed.headers;
+    Cow::Owned(rec)
+}
+
+/// What an item that has no link but that of its list keeps: the page of the
+/// caught link, if that was the list.
+pub(crate) fn of_item(list: &JobMeta) -> Option<Caught> {
+    let caught = list.caught.clone();
+    caught.filter(|caught| caught.way == Some(Way::Link))
+}
+
+/// The media behind a job's link, for a look at what a waiting job offers.
+pub(crate) fn for_choice(media: Media, meta: &JobMeta) -> Media {
+    let caught = meta.caught.as_ref().and_then(|caught| {
+        Some(match caught.way? {
+            Way::Page => Seen::Item(Arc::new(meta.item.clone()?)),
+            Way::Link => Seen::Link(caught.page_title()?),
+        })
+    });
+    media.caught(caught)
+}
+
+/// Keeps the way a run went. `true` if the job looks different with it.
+pub(crate) fn keep(meta: &mut JobMeta, decided: Decided) -> bool {
+    let Some(caught) = &mut meta.caught else {
+        return false;
+    };
+    let is_new = caught.way != Some(decided.way);
+    caught.way = Some(decided.way);
+    if decided.item.is_some() {
+        meta.item = decided.item;
+    }
+    is_new
+}
+
+/// The link of the page a job was caught on.
+pub(crate) fn page_link(meta: &JobMeta) -> Option<&str> {
+    meta.caught.as_ref()?.page.as_deref()
+}
+
+/// The name of a job whose file has none yet, if its page has a better one
+/// than its link.
+pub(crate) fn row_name(rec: &JobRecord, meta: &JobMeta) -> Option<String> {
+    let caught = meta.caught.as_ref()?;
+    let title = caught.page_title()?;
+    let link = web_link(&rec.url)?;
+    let is_better = caught.way == Some(Way::Page) || names::says_nothing_of(&link);
+    is_better.then(|| title.stem()).flatten()
+}
+
+/// `filename`, unless it only repeats the end of the link it came with. The
+/// extension gives such names, and they are no wish of anybody's: the server,
+/// the site and the page's title are asked before.
+pub(crate) fn wish(page: Option<&CaughtPage>, link: &Url, filename: String) -> Option<String> {
+    let is_repeated = page.is_some() && name_from_path(link).as_ref() == Some(&filename);
+    (!is_repeated).then_some(filename)
+}
+
+/// What a [`Media`] knows of the job it is asked for.
+#[derive(Clone)]
+pub(crate) enum Seen {
+    /// The caught link is read, and this is the title of its page.
+    Link(PageTitle),
+    /// The page is read, and the job is this item of it.
+    Item(Arc<Item>),
+}
+
+impl Seen {
+    /// Names what a link led to after its page, if it has no name of its own.
+    pub(crate) fn name(&self, found: &mut Extraction) {
+        if let (Self::Link(title), Extraction::Media(info)) = (self, found) {
+            title.put_on(info);
+        }
+    }
+
+    /// The media the job is, out of what its page has.
+    pub(crate) fn item_of(&self, found: Extraction) -> Result<Extraction, ExtractError> {
+        let Self::Item(item) = self else {
+            return Ok(found);
+        };
+        let entries = match found {
+            Extraction::Media(info) => vec![PlaylistEntry::Media(info)],
+            Extraction::Playlist(list) => list.entries,
+            other => return Ok(other),
+        };
+        let info = item.take_from(entries).ok_or(ExtractError::NotFound)?;
+        Ok(Extraction::Media(info))
+    }
+
+    /// Filenames for the file of a server that calls it `servers`.
+    pub(crate) fn file_name(&self, servers: &str) -> Option<String> {
+        match self {
+            Self::Link(title) => title.instead_of(servers),
+            Self::Item(_) => None,
+        }
+    }
+}
+
+fn web_link(text: &str) -> Option<Url> {
+    let url = Url::parse(text.trim()).ok()?;
+    let is_web = matches!(url.scheme(), "http" | "https") && url.host_str().is_some();
+    is_web.then_some(url)
+}
+
+/// One with everything in it.
+#[cfg(test)]
+pub(crate) fn example() -> Caught {
+    Caught {
+        page: Some("https://site.example/watch/1".into()),
+        title: Some("Sunset".into()),
+        wants_link: true,
+        way: Some(Way::Page),
+    }
+}

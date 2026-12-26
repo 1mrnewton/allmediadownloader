@@ -9,6 +9,7 @@ use tracing::warn;
 
 use crate::{
     FailureFacts, FailureKind,
+    caught::Caught,
     failure::DiskProblem,
     list::{Item, Member},
 };
@@ -99,6 +100,10 @@ pub(crate) struct JobMeta {
     /// another folder ([`crate::CoreHandle::set_folder`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) wanted_name: Option<String>,
+    /// The page the link was caught on, and which of the two the job goes
+    /// for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) caught: Option<Caught>,
 }
 
 impl JobMeta {
@@ -147,6 +152,7 @@ impl JobMeta {
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
             wanted_name: field(id, &mut map, "wanted_name"),
+            caught: field(id, &mut map, "caught"),
         }
     }
 
@@ -232,6 +238,7 @@ mod tests {
             items: Some(vec![0, 2]),
             released: true,
             wanted_name: Some("clip.mp4".into()),
+            caught: Some(crate::caught::example()),
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

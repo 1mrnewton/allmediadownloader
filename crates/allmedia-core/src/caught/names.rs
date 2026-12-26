@@ -1,0 +1,281 @@
+//! Names for what a page's player loads. Its link often ends in a word that
+//! every stream has (`master.m3u8`), in a number or in a hash. The page has a
+//! title, and that is what the user knows it by.
+
+use std::sync::Arc;
+
+use allmedia_extract::{types::MediaInfo, util::name_from_url};
+use allmedia_net::Url;
+
+use crate::naming::{name_from_path, stem_from_title};
+
+/// Words that say what kind of thing a link leads to, and not what it is.
+const WORDS: &[&str] = &[
+    "audio",
+    "chunk",
+    "chunklist",
+    "clip",
+    "content",
+    "dash",
+    "default",
+    "download",
+    "file",
+    "frag",
+    "fragment",
+    "full",
+    "hd",
+    "high",
+    "hls",
+    "index",
+    "init",
+    "level",
+    "live",
+    "low",
+    "main",
+    "manifest",
+    "master",
+    "media",
+    "medium",
+    "movie",
+    "original",
+    "out",
+    "output",
+    "play",
+    "player",
+    "playlist",
+    "prog",
+    "sd",
+    "segment",
+    "source",
+    "src",
+    "stream",
+    "track",
+    "transcode",
+    "uhd",
+    "variant",
+    "vid",
+    "video",
+    "videoplayback",
+    // Endings that stand in front of the real one (`video.mp4.m3u8`).
+    "aac",
+    "avc",
+    "av1",
+    "h264",
+    "h265",
+    "hevc",
+    "ism",
+    "m3u8",
+    "m4a",
+    "m4s",
+    "m4v",
+    "mov",
+    "mp3",
+    "mp4",
+    "mpd",
+    "ts",
+    "urlset",
+    "vp9",
+    "webm",
+];
+
+/// From this length on, nothing but hexadecimal digits is a hash.
+const HASH: usize = 12;
+/// From this length on, one word of capitals, small letters and digits is a
+/// key and no name.
+const KEY: usize = 16;
+
+/// The title of the page a link was caught on. Cheap to clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageTitle(Arc<str>);
+
+impl PageTitle {
+    pub(super) fn new(title: &str) -> Self {
+        Self(title.into())
+    }
+
+    /// The title as a filename without its ending. `None` if nothing in it
+    /// can be in one.
+    pub(super) fn stem(&self) -> Option<String> {
+        Some(stem_from_title(&self.0)).filter(|stem| !stem.is_empty())
+    }
+
+    /// Calls `info`, which is what the caught link leads to, by this title if
+    /// its own says nothing.
+    pub(super) fn put_on(&self, info: &mut MediaInfo) {
+        let own = info.title.trim();
+        if own.is_empty() || says_nothing(own) || is_host(own, &info.webpage_url) {
+            info.title = (*self.0).to_owned();
+        }
+    }
+
+    /// The name of a file that its server calls `name`, if that says nothing.
+    pub(super) fn instead_of(&self, name: &str) -> Option<String> {
+        if !says_nothing(name) {
+            return None;
+        }
+        let stem = self.stem()?;
+        Some(match split(name).1 {
+            Some(ext) => format!("{stem}.{ext}"),
+            None => stem,
+        })
+    }
+}
+
+/// A title as one line of text. `None` if it is empty.
+pub(super) fn in_one_line(title: &str) -> Option<String> {
+    let words = title.split(|c: char| c.is_whitespace() || c.is_control());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Whether the end of `link` says nothing about what it leads to.
+pub(super) fn says_nothing_of(link: &Url) -> bool {
+    name_from_path(link).is_none_or(|name| says_nothing(&name))
+}
+
+/// Whether `title` is only the host, which is what a link without a path is
+/// called by.
+fn is_host(title: &str, link: &Url) -> bool {
+    link.host_str() == Some(title) && name_from_url(link) == title
+}
+
+/// Whether nobody would know a file by this name: it is made of words that
+/// any stream has, of numbers, or is a hash.
+fn says_nothing(name: &str) -> bool {
+    let (stem, _) = split(name);
+    if is_hash(stem) {
+        return true;
+    }
+    let mut words = stem.split(|c: char| !c.is_alphanumeric());
+    words.all(|word| word.is_empty() || is_number(word) || is_general(word) || is_key(word))
+}
+
+/// The name without its ending, and that. Not every dot begins one.
+fn split(name: &str) -> (&str, Option<&str>) {
+    let is_ending = |ext: &str| {
+        let is_plain = ext.bytes().all(|b| b.is_ascii_alphanumeric());
+        (1..=5).contains(&ext.len()) && is_plain && !is_number(ext)
+    };
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && is_ending(ext) => (stem, Some(ext)),
+        _ => (name, None),
+    }
+}
+
+/// `7`, `1080p`, `1280x720`, `2500k`, or one letter and a number (`v2`,
+/// `w1804289383`).
+fn is_number(word: &str) -> bool {
+    let digits = word.strip_prefix(|c: char| c.is_ascii_alphabetic());
+    let digits = digits.unwrap_or(word);
+    let digits = digits.trim_end_matches(['p', 'P', 'k', 'K', 'i']);
+    let has_digit = digits.bytes().any(|b| b.is_ascii_digit());
+    has_digit && digits.bytes().all(|b| b.is_ascii_digit() || b == b'x')
+}
+
+/// One of [`WORDS`], also with a number behind it (`stream2`).
+fn is_general(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let bare = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    WORDS.contains(&word.as_str()) || WORDS.contains(&bare)
+}
+
+/// Hexadecimal digits, also with the dashes of a UUID.
+fn is_hash(stem: &str) -> bool {
+    let digits = || stem.bytes().filter(|b| !matches!(b, b'-' | b'_'));
+    is_hex(digits()) && digits().count() >= HASH
+}
+
+fn is_hex(mut bytes: impl Iterator<Item = u8>) -> bool {
+    bytes.all(|b| b.is_ascii_hexdigit())
+}
+
+/// A word in which capitals, small letters and digits are mixed, or a long
+/// one of hexadecimal digits.
+fn is_key(word: &str) -> bool {
+    let has = |what: fn(&u8) -> bool| word.bytes().any(|b| what(&b));
+    let is_mixed = word.is_ascii()
+        && word.len() >= KEY
+        && has(u8::is_ascii_uppercase)
+        && has(u8::is_ascii_lowercase)
+        && has(u8::is_ascii_digit);
+    is_mixed || (word.len() >= HASH && is_hex(word.bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_say_nothing() {
+        for name in [
+            "master.m3u8",
+            "Master.M3U8",
+            "playlist",
+            "index-v1-a1.m3u8",
+            "index_720p.m3u8",
+            "chunklist_w1804289383.m3u8",
+            "manifest.mpd",
+            "videoplayback",
+            "videoplayback.mp4",
+            "video.mp4",
+            "video.mp4.m3u8",
+            "stream2.mp4",
+            "1280x720.mp4",
+            "1080.mp4",
+            "184467.mp4",
+            "download",
+            "d41d8cd98f00b204e9800998ecf8427e.mp4",
+            "3f2504e0-4f89-11d3-9a0c-0305e82c3301.mp4",
+            "3f2504e04f8911d39a0c_720p.mp4",
+            "aB3dE5fG7hJ9kL1mN.mp4",
+            "...",
+            "",
+        ] {
+            assert!(says_nothing(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn names_that_say_something() {
+        for name in [
+            "Big_Buck_Bunny.m3u8",
+            "big-buck-bunny-1080p.mp4",
+            "talk.mp4",
+            "video of the talk.mp4",
+            "accede.mp4",
+            "Übung.mp4",
+            "講演.mp4",
+            "report 2026.pdf",
+            "file.bin of mine",
+        ] {
+            assert!(!says_nothing(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_title_takes_the_place_of_a_name_that_says_nothing() {
+        let title = PageTitle::new("A talk: part 1/2");
+        let instead = |name| title.instead_of(name);
+        let is = |name: &str| Some(name.to_owned());
+        assert_eq!(instead("videoplayback.mp4"), is("A talk_ part 1_2.mp4"));
+        assert_eq!(instead("videoplayback"), is("A talk_ part 1_2"));
+        assert_eq!(instead("lecture.mp4"), None);
+        assert_eq!(PageTitle::new("...").instead_of("video.mp4"), None);
+    }
+
+    #[test]
+    fn a_title_is_one_line() {
+        let line = |title| in_one_line(title);
+        assert_eq!(line(" A\ttalk\r\n(live) "), Some("A talk (live)".into()));
+        assert_eq!(line("A\u{0}B"), Some("A B".into()));
+        assert_eq!(line(" \n "), None);
+    }
+
+    #[test]
+    fn links_without_an_end() {
+        let of = |link: &str| says_nothing_of(&Url::parse(link).expect("url"));
+        assert!(of("https://cdn.example/"));
+        assert!(of("https://cdn.example/clips/master.m3u8?token=talk"));
+        assert!(!of("https://cdn.example/clips/talk/"));
+    }
+}

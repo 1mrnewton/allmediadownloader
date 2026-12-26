@@ -39,6 +39,17 @@
 //! page that an extractor doesn't understand any more is tried once more when
 //! there is something new.
 //!
+//! ## Links caught in a browser
+//!
+//! A link can come with the page it was caught on ([`AddRequest::page`]). If
+//! the page's site has an extractor, the page is read first, and what it has
+//! is the download. If it has nothing (it is a feed, the post is gone, the
+//! site wants a sign-in), the caught link is used instead, and for a page of
+//! any other site at once. The page's title then names what has no name of
+//! its own. Protected media stays protected: the caught link is no way
+//! around that, and on YouTube it is none around any other answer. Which of
+//! the two links a job went for stays with it.
+//!
 //! ## What a job knows
 //!
 //! [`JobView::details`] carries what the core has learned about a job: the
@@ -106,6 +117,7 @@
 //! it gets `RecvError::Lagged`; call [`CoreHandle::list`] to resync.
 
 mod actor;
+mod caught;
 mod choice;
 mod error;
 mod failure;
@@ -144,6 +156,7 @@ use allmedia_net::NetConfig;
 pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
+pub use caught::CaughtPage;
 pub use error::CoreError;
 pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
 pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
@@ -263,6 +276,11 @@ pub struct AddRequest {
     /// Headers that belong to a single request (`Host`, `Range`,
     /// `Accept-Encoding`, `Connection`) are left out.
     pub headers: Vec<(String, String)>,
+    /// The page the link was caught on, if a browser gave it. What that
+    /// means is said [above](crate#links-caught-in-a-browser). The headers
+    /// are those of the link: the page gets them only if it is on the same
+    /// origin.
+    pub page: Option<CaughtPage>,
     /// Folder; defaults to the one for new downloads
     /// ([`settings::Values::save_to`]).
     pub dir: Option<PathBuf>,
@@ -322,6 +340,7 @@ impl Default for AddRequest {
         Self {
             url: String::new(),
             headers: Vec::new(),
+            page: None,
             dir: None,
             filename: None,
             replace: false,
@@ -441,6 +460,9 @@ pub struct JobDetails {
     pub site: Option<String>,
     /// Host of the job's link, without a leading `www.`.
     pub host: Option<String>,
+    /// Host of the page the link was caught on ([`AddRequest::page`]), the
+    /// site the user knows it from. Without a leading `www.`.
+    pub page_host: Option<String>,
     /// Link to the media's largest thumbnail.
     pub thumbnail: Option<String>,
     /// Length of the media in milliseconds.

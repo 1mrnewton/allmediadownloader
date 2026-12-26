@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use super::{Actor, EVENTS_PER_TICK, Entry, Phase, expand::News, save::Part};
 use crate::{
     AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
+    caught::{self, Caught},
     choice::{Offer, Offering},
     list::checked,
     media::parse_selector,
@@ -77,6 +78,7 @@ impl Actor {
         meta.ask = req.ask == Ask::Always;
         meta.ask_as_set = req.ask == Ask::AsSet;
         meta.no_expand = !req.expand;
+        let page = req.page.as_ref();
         let mut rec = JobRecord::new(
             url.as_str(),
             req.dir
@@ -87,7 +89,9 @@ impl Actor {
             .filename
             .as_deref()
             .map(sanitize_filename)
-            .filter(|f| !f.is_empty());
+            .filter(|f| !f.is_empty())
+            .and_then(|name| caught::wish(page, &url, name));
+        meta.caught = req.page.and_then(Caught::new);
         let replace = req.replace && rec.filename.is_some() && rec.filename == req.filename;
         rec.connections = self.preferences.connections();
         if req.paused {

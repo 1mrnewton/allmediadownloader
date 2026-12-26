@@ -11,7 +11,9 @@ use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord};
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, Failure, FailureFacts, FailureKind, media::Facts, meta::JobMeta};
+use crate::{
+    CoreError, Failure, FailureFacts, FailureKind, caught::of_item, media::Facts, meta::JobMeta,
+};
 
 /// How many lists deep a link is followed: the list behind it, the lists in
 /// that, and the lists in those.
@@ -243,6 +245,7 @@ pub(crate) fn children(
                     index,
                     unclear_among: (!is_clear).then_some(list.entries.len()),
                 });
+                child.caught = of_item(meta);
                 let facts = Facts::of(info);
                 child.title = facts.title;
                 child.site = Some(facts.site);
