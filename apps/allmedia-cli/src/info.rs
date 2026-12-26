@@ -15,7 +15,7 @@ use allmedia_core::{
     Inspection, MediaInfo, Playlist, PlaylistEntry, Protocol, Url,
 };
 use allmedia_extract::ExtractCx;
-use allmedia_net::{Net, header::CONTENT_TYPE};
+use allmedia_net::{Net, NetResponse, header::CONTENT_TYPE};
 use tokio::time::timeout;
 
 use crate::{
@@ -110,9 +110,21 @@ async fn type_on_server(
         last.set_password(url.password()).ok()?;
     }
     let cx = ExtractCx::new(net).with_link_headers(url, &headers);
-    let reply = cx.head(&last, &[]).await.ok()?;
+    if let Ok(reply) = cx.head(&last, &[]).await
+        && let Some(kind) = type_in(&reply)
+    {
+        return Some(kind);
+    }
+    // Links that are signed for GET refuse the other question, and those are
+    // the ones that run out and lead to a page. Nothing of the file is read.
+    let reply = cx.get(&last, &[("Range", "bytes=0-0")]).await.ok()?;
+    type_in(&reply)
+}
+
+/// The type that a reply names, without what may follow it, as in
+/// `text/html; charset=utf-8`.
+fn type_in(reply: &NetResponse) -> Option<String> {
     let kind = reply.headers().get(CONTENT_TYPE)?.to_str().ok()?;
-    // Without what may follow, as in `text/html; charset=utf-8`.
     let kind = ui::one_line(kind.split(';').next()?);
     (!kind.is_empty()).then_some(kind)
 }
@@ -453,6 +465,50 @@ mod tests {
             let link = at(path);
             assert_eq!(type_on_server(net(), &link, mine(), &link).await, None);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_answers_only_get_is_asked_for_one_byte() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = url(&format!(
+            "http://{}/login.zip",
+            listener.local_addr().unwrap()
+        ));
+        let server = std::thread::spawn(move || {
+            [
+                "403 Forbidden\r\nContent-Type: text/plain",
+                "206 Partial Content\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Content-Range: bytes 0-0/36",
+            ]
+            .map(|answer| {
+                let (mut connection, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    connection.read_exact(&mut byte).unwrap();
+                    request.extend(byte);
+                }
+                let request = String::from_utf8(request).unwrap().to_lowercase();
+                let body = if request.starts_with("get") { "<" } else { "" };
+                write!(
+                    connection,
+                    "HTTP/1.1 {answer}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+                request
+            })
+        });
+        let net = Net::new(&Default::default()).unwrap();
+        let mine = vec![("Cookie".to_owned(), "a=b".to_owned())];
+        let kind = type_on_server(net, &link, mine, &link).await;
+        assert_eq!(kind.as_deref(), Some("text/html"));
+        let [first, second] = server.join().unwrap();
+        assert!(first.starts_with("head /login.zip "), "{first}");
+        assert!(second.starts_with("get /login.zip "), "{second}");
+        assert!(second.contains("\r\nrange: bytes=0-0\r\n"), "{second}");
+        assert!(second.contains("\r\ncookie: a=b\r\n"), "{second}");
     }
 
     /// The columns are those of the heading, whatever is in them.
