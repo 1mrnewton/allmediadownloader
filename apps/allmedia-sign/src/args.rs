@@ -22,8 +22,8 @@ USAGE:
         like 2026-12-25. SYSTEM is one or more of macos-aarch64, macos-x86_64,
         windows-x86_64, linux-x86_64 and linux-aarch64.
     allmedia-sign sign --kind <KIND> --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
-        Check the payload and sign it. KIND is patches or update. N is higher
-        than in any file of that kind before.
+        Check the payload and sign it. KIND is patches, update or scripts. N
+        is higher than in any file of that kind before.
     allmedia-sign verify --public <KEY> <FILE>
         Check a signed file as the app does. KEY is the public half: 64
         hexadecimal digits.
@@ -219,7 +219,7 @@ fn manifest(given: &mut Given) -> Result<Manifest, String> {
 
 fn kind(text: &OsString) -> Result<Kind, String> {
     let kind = Kind::ALL.into_iter().find(|kind| text == kind.name());
-    kind.ok_or("`--kind` is `patches` or `update`".into())
+    kind.ok_or("`--kind` is `patches`, `update` or `scripts`".into())
 }
 
 fn serial(text: &OsString) -> Result<u64, String> {
@@ -261,6 +261,11 @@ mod tests {
             read("keygen --out k"),
             Ok(Command::Keygen { out: "k".into() })
         );
+        for kind in Kind::ALL {
+            let line = format!("sign --kind {kind} --serial 7 --key k p --out o");
+            assert!(matches!(read(&line), Ok(Command::Sign { kind: k, .. }) if k == kind));
+            assert!(USAGE.contains(kind.name()));
+        }
         assert_eq!(read("public k"), Ok(Command::Public { key: "k".into() }));
         for line in ["", "--help", "help", "sign --help", "keygen -h"] {
             assert_eq!(read(line), Ok(Command::Help), "{line}");

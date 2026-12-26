@@ -1,11 +1,12 @@
 # allmedia-sign
 
-The maintainer's tool: makes the keys that sign patch files and update
-manifests, and signs them. Users don't get it. What a patch file says is
-described in [`allmedia-patches`](../../crates/allmedia-patches/README.md), what
-an update manifest says in
-[`allmedia-update`](../../crates/allmedia-update/README.md), and the bytes of a
-signed file in [`allmedia-signed`](../../crates/allmedia-signed/README.md).
+The maintainer's tool: makes the keys that sign patch files, update manifests
+and extractor scripts, and signs them. Users don't get it. What a patch file
+says is described in [`allmedia-patches`](../../crates/allmedia-patches/README.md),
+what an update manifest says in
+[`allmedia-update`](../../crates/allmedia-update/README.md), what a file of
+scripts says in [`allmedia-scripts`](../../crates/allmedia-scripts/README.md), and
+the bytes of a signed file in [`allmedia-signed`](../../crates/allmedia-signed/README.md).
 
 ```
 allmedia-sign keygen --out <KEYFILE>
@@ -57,7 +58,7 @@ connections, so it also runs on a machine without network.
 2. Sign it, with a serial number that is higher than in every file before. The
    date and a counter do well: `2026122501` is the first of 25 December 2026.
    Apps refuse a file with a lower number than one they have seen, for good. So
-   take care not to type a digit too many. Patches and updates are counted apart.
+   take care not to type a digit too many. Each kind of file is counted apart.
 
    ```
    allmedia-sign sign --kind patches --serial 2026122501 \
@@ -75,6 +76,49 @@ connections, so it also runs on a machine without network.
 
 To take a patch back, publish a file without it, under a new, higher number.
 Putting the old file back does nothing: apps refuse it.
+
+## Each script: sign and publish
+
+For a site that changed in more than a constant. How a script is written is in
+the README of [`allmedia-scripts`](../../crates/allmedia-scripts/README.md).
+
+1. Write the script as a file of its own, such as `tiktok.js`, and try it
+   against the site with `ScriptedExtractor::run`.
+2. Put it into `scripts.json`, with the hosts whose links it takes and the hosts
+   it may ask. Name no host it does not need. With `jq`:
+
+   ```
+   jq -n --rawfile source tiktok.js '{
+     app: {before: "0.4.0"},
+     scripts: [{
+       id: "tiktok",
+       links: ["tiktok.com"],
+       requests: ["tiktok.com"],
+       source: $source
+     }]
+   }' > scripts.json
+   ```
+
+   The file replaces the one before it as a whole, so keep the scripts that are
+   still needed. With `before`, the script ends with the version that has the
+   repair built in.
+3. Sign it, with a serial number higher than in every file of scripts before:
+
+   ```
+   allmedia-sign sign --kind scripts --serial 2026122501 \
+       --key /Volumes/KEYS/allmedia-patches.key scripts.json --out scripts.signed
+   ```
+
+   The tool loads every script in the sandbox first. One that can't be loaded or
+   has no function `step` is not signed. It does not call `step`, so it can't
+   tell whether a script works.
+4. Check it as the app will: `allmedia-sign verify --public <public key>
+   scripts.signed`. It names the scripts, and says so if one is only for tests
+   because it lists `127.0.0.1`.
+5. Publish `scripts.signed` at the address the app asks, over `https`. Its
+   content is public.
+
+To take the scripts back, publish `{"scripts": []}` under a new, higher number.
 
 ## Each release: sign and publish the update manifest
 
