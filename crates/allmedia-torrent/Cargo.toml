@@ -50,5 +50,9 @@ required-features = ["net"]
 name = "tracker-announce"
 required-features = ["net"]
 
+[[example]]
+name = "torrent-get"
+required-features = ["net"]
+
 [lints]
 workspace = true
