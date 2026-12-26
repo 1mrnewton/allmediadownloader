@@ -93,6 +93,18 @@ async fn state_destination_progress_and_delete() {
 }
 
 #[tokio::test]
+async fn a_completion_keeps_the_time_it_is_given() {
+    let store = Store::in_memory().unwrap();
+    let job = JobRecord::new("https://a.test/file.zip", "/dl");
+    let id = job.id;
+    store.insert_job(job).await.unwrap();
+    store.set_completed(id, 1_700_000_000_123).await.unwrap();
+    let got = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!(got.state, JobState::Completed);
+    assert_eq!(got.completed_at, Some(1_700_000_000_123));
+}
+
+#[tokio::test]
 async fn settings_upsert() {
     let store = Store::in_memory().unwrap();
     assert_eq!(store.setting("speed_limit").await.unwrap(), None);

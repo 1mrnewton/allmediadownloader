@@ -51,6 +51,8 @@ enum Write {
     Progress(ProgressUpdate),
     Meta(Option<String>),
     State(JobState),
+    /// With the time in Unix milliseconds: this can be written much later.
+    Completed(i64),
     Removal,
 }
 
@@ -60,8 +62,8 @@ impl Write {
             Self::Destination(name, dest) => store.set_destination(id, name, dest).await,
             Self::Progress(update) => store.save_progress(vec![(id, update)]).await,
             Self::Meta(meta) => store.set_meta(id, meta).await,
-            // The store stamps a completed job with the time of the write.
             Self::State(state) => store.set_state(id, state).await,
+            Self::Completed(at) => store.set_completed(id, at).await,
             Self::Removal => store.delete_job(id).await,
         }
     }
@@ -246,7 +248,10 @@ impl Actor {
                 resume: rec.resume.clone(),
             }),
             Part::Meta => Write::Meta(rec.meta.clone()),
-            Part::State => Write::State(rec.state.clone()),
+            Part::State => match (&rec.state, rec.completed_at) {
+                (JobState::Completed, Some(at)) => Write::Completed(at),
+                (state, _) => Write::State(state.clone()),
+            },
             Part::Removal => Write::Removal,
         })
     }
@@ -273,7 +278,8 @@ impl Actor {
         }
         for (id, part) in settled {
             if part == Part::State {
-                self.completion_saved(id).await;
+                // It had to wait for this if the job is complete.
+                self.drop_work(id).await;
             }
         }
     }

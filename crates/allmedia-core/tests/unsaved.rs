@@ -111,6 +111,10 @@ async fn a_job_that_finished_while_the_database_was_locked_is_not_downloaded_aga
         is_begun: false,
     };
     wait_for_row(&other, id, Some(saved)).await;
+    // Written later, and as of when it was.
+    let finished = done.details.completed_at;
+    assert!(finished.is_some());
+    assert_eq!(job(&core, id).await.details.completed_at, finished);
     let cut = cut_off(&cfg, &dir.join("cut"));
 
     let requests = server.state.requests.load(Ordering::SeqCst);
@@ -119,6 +123,7 @@ async fn a_job_that_finished_while_the_database_was_locked_is_not_downloaded_aga
     assert_eq!(after.state, JobState::Completed);
     assert_eq!(after.dest, done.dest);
     assert_eq!(after.downloaded, SIZE as u64);
+    assert_eq!(after.details.completed_at, finished);
     let file = std::fs::read(done.dest.unwrap()).unwrap();
     assert!(file == *server.body);
     // One that was to run again would have begun before this one ends.

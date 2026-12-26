@@ -772,35 +772,9 @@ impl Actor {
         entry.rec.state = state;
         self.save(id, Part::State).await;
         if completed {
-            // The store stamps the time; read it back so the view shows
-            // the same moment now as after a restart.
-            self.completed_at(id).await;
             self.drop_work(id).await;
         }
         self.announce(id);
-    }
-
-    /// The database has come to know the state of a job later than the UIs.
-    async fn completion_saved(&mut self, id: JobId) {
-        let entry = self.jobs.get(&id);
-        if !entry.is_some_and(|entry| entry.rec.state == JobState::Completed) {
-            return;
-        }
-        self.completed_at(id).await;
-        self.drop_work(id).await;
-        self.announce(id);
-    }
-
-    /// Reads the time that was stored with a completion.
-    async fn completed_at(&mut self, id: JobId) {
-        if self.unsaved.has(id, Part::State) {
-            return;
-        }
-        if let Ok(Some(saved)) = self.store.get_job(id).await
-            && let Some(entry) = self.jobs.get_mut(&id)
-        {
-            entry.rec.completed_at = saved.completed_at.or(entry.rec.completed_at);
-        }
     }
 }
 

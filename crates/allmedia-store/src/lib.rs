@@ -201,6 +201,8 @@ impl Store {
             .await
     }
 
+    /// Records a state as of now, [`JobState::Completed`] with this moment as
+    /// the time of completion.
     pub async fn set_state(&self, id: JobId, state: JobState) -> Result<(), StoreError> {
         self.db
             .call(move |c| {
@@ -211,6 +213,21 @@ impl Store {
                         completed_at = COALESCE(?4, completed_at)
                      WHERE id = ?1",
                     params![id.to_string(), to_json(&state)?, now, completed],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Records that a job was completed at `at`, in Unix milliseconds. That can
+    /// be a while ago, if it could not be written down at once.
+    pub async fn set_completed(&self, id: JobId, at: i64) -> Result<(), StoreError> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE jobs SET state = ?2, updated_at = ?3, completed_at = ?4
+                     WHERE id = ?1",
+                    params![id.to_string(), to_json(&JobState::Completed)?, now_ms(), at],
                 )?;
                 Ok(())
             })
