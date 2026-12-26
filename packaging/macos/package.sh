@@ -217,7 +217,7 @@ if [ "$SIGN_IDENTITY" != - ]; then
 fi
 
 # As a user gets it, but out of sight.
-trap 'hdiutil detach -quiet "$mount" || :' EXIT
+trap 'hdiutil detach -quiet -force "$mount" || :' EXIT
 trap 'exit 1' HUP INT TERM
 hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mount" "$new/$image"
 diff -r "$app" "$mount/$name.app" || fail "the app in the image is not the one that was made"
