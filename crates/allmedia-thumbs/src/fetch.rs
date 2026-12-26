@@ -72,7 +72,7 @@ impl Rule {
 pub(crate) enum Refused {
     /// Neither `http` nor `https`.
     Link,
-    /// The page may not send us there.
+    /// The page may not send us there, as the link itself says.
     Address,
     TooManyRedirects,
     /// Any status but 200, and how long the server asks to wait.
@@ -82,7 +82,10 @@ pub(crate) enum Refused {
     /// More points than anybody should decode.
     TooManyPoints,
     TooSlow,
-    /// There was no reply, or not all of it.
+    /// There was no reply, or not all of it. Or the name of the host stands for
+    /// addresses only that the page may not send us to. That can change: before
+    /// one has logged in to a public Wi-Fi, it often gives every name an address
+    /// of its own.
     Network(NetError),
 }
 
@@ -110,7 +113,7 @@ impl Refused {
 impl From<NetError> for Refused {
     fn from(e: NetError) -> Self {
         match e {
-            NetError::AddressNotAllowed { .. } => Self::Address,
+            NetError::AddressNotAllowed { url } if url.domain().is_none() => Self::Address,
             e => Self::Network(e),
         }
     }
@@ -258,6 +261,14 @@ mod tests {
         assert!(limits.gone_for > limits.refused_for);
         assert_eq!(wait(Refused::NoPicture), limits.gone_for);
         assert_eq!(wait(Refused::TooSlow), limits.refused_for);
+
+        let not_allowed = |link: &str| {
+            let url = Url::parse(link).unwrap();
+            wait(NetError::AddressNotAllowed { url }.into())
+        };
+        assert_eq!(not_allowed("http://10.0.0.1/a.jpg"), limits.gone_for);
+        assert_eq!(not_allowed("http://[fe80::1]/a.jpg"), limits.gone_for);
+        assert_eq!(not_allowed("https://i.example/a.jpg"), limits.failed_for);
     }
 
     #[test]

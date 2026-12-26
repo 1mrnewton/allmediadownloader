@@ -218,7 +218,7 @@ mod tests {
     use std::{
         io::Read,
         net::{IpAddr, TcpListener},
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use allmedia_net::NetConfig;
@@ -302,6 +302,32 @@ mod tests {
         let link = link.replace("127.0.0.1", "localhost");
         assert_not_sent_to(&link, rule, "router-name").await;
         assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_name_with_a_private_address_for_now_is_no_missing_picture() {
+        static LOGGED_IN: AtomicBool = AtomicBool::new(false);
+        // As in a Wi-Fi that sends everybody to its own page at first.
+        let rule = Rule {
+            link: |_| true,
+            address: |_| LOGGED_IN.load(Ordering::SeqCst),
+        };
+        let site = serve_pages_logged(vec![Page::new("/a.png", "image/png", PNG)]).await;
+        let link = format!("{}/a.png", site.base).replace("127.0.0.1", "localhost");
+        let request = ThumbRequest::new(Url::parse(&link).unwrap());
+        let folder = TempFolder::new("wifi");
+        let limits = Limits {
+            failed_for: Duration::ZERO,
+            ..Limits::default()
+        };
+        let net = Net::new(&NetConfig::default()).unwrap();
+        let thumbs = Thumbs::with_rule(net, folder.path().to_owned(), limits, rule).unwrap();
+
+        let answer = thumbs.get(request.clone()).await;
+        assert!(matches!(answer, Err(Error::Network(_))), "{answer:?}");
+        assert_eq!(site.request_log.lock().unwrap().len(), 0);
+        LOGGED_IN.store(true, Ordering::SeqCst);
+        assert!(thumbs.get(request).await.unwrap().is_some());
     }
 
     #[test]
