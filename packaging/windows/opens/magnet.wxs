@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Magnet links (M6). Off until the app takes them from the system. The app is
+  one to choose: the key "magnet" itself, which another program may have,
+  is not touched.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <ComponentGroup Id="OpensMagnet">
+      <Component Id="OpensMagnet" Directory="AppFolder" Guid="4811AA91-502C-49D3-BE8C-42584208320D">
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.magnet"
+                       Type="string" Value="Magnet link" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.magnet" Name="URL Protocol"
+                       Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.magnet\shell\open\command"
+                       Type="string" Value='"[AppFolder]allmedia.exe" "%1"' />
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Capabilities\UrlAssociations" Name="magnet"
+                       Type="string" Value="AllMediaDownloader.magnet" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
