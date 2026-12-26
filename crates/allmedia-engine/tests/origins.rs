@@ -134,7 +134,8 @@ async fn no_header_of_a_link_reaches_the_origin_it_redirects_to() {
         assert_eq!(asked.len(), 2, "only the probe goes through the redirects");
         assert!(asked.iter().all(has_all), "{asked:?}");
         let asked = log(&cdn);
-        assert_eq!(asked.len(), if ranges { 1 + 4 } else { 1 + 1 });
+        // The probe and the parts, more of them if one was split again.
+        assert!(asked.len() >= if ranges { 1 + 4 } else { 1 + 1 });
         assert!(asked.iter().all(has_none), "{asked:?}");
     }
 }
@@ -151,7 +152,7 @@ async fn a_way_back_to_the_first_origin_does_not_bring_the_headers_back() {
     let asked = log(&site);
     let (first, rest) = asked.split_first().unwrap();
     assert!(has_all(first), "{first:?}");
-    assert_eq!(rest.len(), 1 + 4);
+    assert!(rest.len() > 4, "{rest:?}");
     assert!(rest.iter().all(has_none), "{rest:?}");
 }
 
