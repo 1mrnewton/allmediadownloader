@@ -259,6 +259,8 @@ impl Net {
             // A login a redirect put there. For an `http` link, the proxy
             // would get to read it.
             remove_login(request.url_mut());
+            // After the copy for the next link was made, so they stay here.
+            options.each_hop.add_to(&mut request);
             let response = self.exchange(request, options.kind, *followed).await?;
             if let Some(err) = self.proxy_login_error(&response) {
                 return Err(err);

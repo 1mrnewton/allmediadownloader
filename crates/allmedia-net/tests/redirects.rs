@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url};
+use allmedia_net::{
+    HopHeaders, Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url,
+    header::{COOKIE, HeaderMap},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -70,7 +73,21 @@ impl Server {
 
     /// The last request, and the value of each header in it.
     fn last(&self) -> Asked {
-        Asked(self.asked.lock().unwrap().last().unwrap().clone())
+        self.nth_last(0)
+    }
+
+    /// The request before the last `n`.
+    fn nth_last(&self, n: usize) -> Asked {
+        Asked(
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .nth(n)
+                .unwrap()
+                .clone(),
+        )
     }
 
     fn count(&self) -> usize {
@@ -386,4 +403,85 @@ async fn the_time_for_a_request_is_for_all_of_its_redirects() {
     let request = net.get(link).timeout(Duration::from_millis(300));
     let err = net.send_builder(request).await.unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err}");
+}
+
+/// Gives each server a cookie that names its port, and the path asked for.
+fn cookies() -> HopHeaders {
+    HopHeaders::new(|url, _| {
+        let cookie = format!("at={}{}", url.port().unwrap(), url.path());
+        HeaderMap::from_iter([(COOKIE, cookie.parse().unwrap())])
+    })
+}
+
+#[tokio::test]
+async fn each_link_gets_the_headers_made_for_it() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    let net = net();
+    let back = second.redirect(302, first.file().as_str());
+    let options = SendOptions::new().each_hop(&cookies());
+    for own in [None, Some("own=1")] {
+        let link = with_login(first.redirect(302, back.as_str()));
+        let mut request = net.get(link.clone()).header("X-Client", "mine");
+        if let Some(own) = own {
+            request = request.header("Cookie", own);
+        }
+        let reply = net.send_with(request.build().unwrap(), &options).await;
+        assert_eq!(reply.unwrap().url(), &first.file());
+
+        let at = |url: &Url| Some(format!("at={}{}", url.port().unwrap(), url.path()));
+        for (asked, url) in [
+            (first.nth_last(1), &link),
+            (second.last(), &back),
+            (first.last(), &first.file()),
+        ] {
+            // One header, made for this link.
+            assert_eq!(asked.header("cookie"), at(url).as_deref());
+            assert_eq!(asked.0.matches("at=").count(), 1);
+            assert!(!asked.0.contains("own=1"));
+            assert_eq!(asked.header("x-client"), Some("mine"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_request_gets_them_again() {
+    let server = Server::start().await;
+    let net = Net::new(&NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(1),
+            ..RetryPolicy::default()
+        },
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let options = SendOptions::new().each_hop(&cookies());
+    let link = server.redirect(503, "nowhere");
+    let request = net.get(link).build().unwrap();
+    assert!(net.send_with(request, &options).await.is_err());
+    assert_eq!(server.count(), 2);
+    for asked in [server.nth_last(1), server.last()] {
+        assert_eq!(asked.0.matches("at=").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn nothing_to_add_leaves_the_request_as_it_is() {
+    let server = Server::start().await;
+    let net = net();
+    let nothing = HopHeaders::new(|_, _| HeaderMap::new());
+    for options in [
+        SendOptions::new(),
+        SendOptions::new().each_hop(&HopHeaders::default()),
+        SendOptions::new().each_hop(&nothing),
+    ] {
+        let link = with_login(server.redirect(302, "/file"));
+        let request = net.get(link).header("Cookie", "own=1").header("A", "b");
+        let reply = net.send_with(request.build().unwrap(), &options).await;
+        reply.unwrap();
+    }
+    let asked = server.asked.lock().unwrap();
+    assert_eq!(asked.len(), 6);
+    assert_eq!(asked[..2], asked[2..4]);
+    assert_eq!(asked[..2], asked[4..]);
 }

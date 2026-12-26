@@ -1,5 +1,7 @@
 use reqwest::header::{HeaderName, REFERER};
 
+use crate::HopHeaders;
+
 /// What a request asks of [`Net`](crate::Net) beyond its method, link, headers
 /// and body. The default asks for nothing.
 ///
@@ -15,6 +17,7 @@ pub struct SendOptions {
     for_origin: Vec<HeaderName>,
     pub(crate) https_only: bool,
     pub(crate) kind: Kind,
+    pub(crate) each_hop: HopHeaders,
 }
 
 /// What the reply is, which decides about the connection it comes over.
@@ -48,6 +51,16 @@ impl SendOptions {
         let names = names.into_iter();
         self.for_origin
             .extend(names.filter_map(|name| name.as_ref().trim().parse::<HeaderName>().ok()));
+        self
+    }
+
+    /// `headers` is asked for more headers at each link the request goes to,
+    /// the first one and each one that a redirect leads to. What it gives for
+    /// one of them is never sent to another, not even on the same server:
+    /// unlike [`SendOptions::for_origin`], which is about the headers that the
+    /// request has from the start.
+    pub fn each_hop(mut self, headers: &HopHeaders) -> Self {
+        self.each_hop = headers.clone();
         self
     }
 
