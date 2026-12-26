@@ -359,6 +359,27 @@ describe("a master whose name ends in a number", () => {
     for (const first of GAPS) for (const second of GAPS) expect(await play(urls, first, second)).toEqual([1, HOME + urls[0]]);
   });
 
+  test.each([
+    [["/v/track-1.m3u8", "/v/hls/track-1.m3u8", "/v/hls/track-2.m3u8"]],
+    [["/v/track-1.m3u8", "/v/audio/track-1/index.m3u8", "/v/audio/track-2/index.m3u8"]],
+    [["/v/quality-1.m3u8", "/v/hls/quality-1.m3u8", "/v/hls/quality-2.m3u8"]],
+    [["/v/quality-1.m3u8", "/v/quality_1/index.m3u8", "/v/quality_2/index.m3u8"]],
+    [["/v/rendition-1.m3u8", "/v/rendition_1/rendition-1_1.m3u8", "/v/rendition_2/rendition-1_2.m3u8"]],
+  ])("that may as well count its tracks: %j", async (urls) => {
+    for (const second of GAPS) expect(await play(urls, SOON, second)).toEqual([1, HOME + urls[0]]);
+  });
+
+  test("that may as well count its tracks: video1, where all come soon", async () => {
+    for (const make of [(n) => `/v/hls/video${n}.m3u8`, (n) => `/v/video${n}/index.m3u8`]) {
+      expect(await play(["/v/video1.m3u8", make(1), make(2)], SOON, SOON)).toEqual([1, `${HOME}/v/video1.m3u8`]);
+    }
+  });
+
+  test("called like a quality is still sent, whatever lies beside it", async () => {
+    const urls = ["/v/quality-1.m3u8", "/v/iframe.m3u8", "/v/1280x720.m3u8"];
+    expect((await play(urls, 4000, SOON))[1]).toBe(HOME + urls[0]);
+  });
+
   test("is no home for a playlist of another numbered video", async () => {
     for (const other of ["/v/trailer-2_720p.m3u8", "/v/trailer-2/720p.m3u8", "/v/720p/trailer-2.m3u8", "/v/720p/film-2.m3u8", "/v/2500/film-2.m3u8"]) {
       const browser = await tab();

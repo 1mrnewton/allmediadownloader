@@ -215,6 +215,8 @@ const BITRATE = /^(?!(?:19|20)\d\d$)\d{3,}$/;
 /** The usual bitrates of a sound track. Beside bitrates of a video, "film_64" is no 64th film. */
 const SOUND_RATE = /^(?:24|32|40|48|56|64|80|96)$/;
 
+/** Whether the number behind a word counts qualities or tracks, though it may as well count videos. */
+const isCountWord = (word) => word === "track" || COUNTED.test(word);
 const wordsOf = (text) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 const saysQuality = (text) => wordsOf(text).some((word) => QUALITY.test(word));
 const saysVariant = (text) => wordsOf(text).some((word) => QUALITY.test(word) || TRACK.test(word));
@@ -257,8 +259,19 @@ const isUntitled = ({ name }) => UNTITLED.exec(name)?.[0] === name;
 function isSibling(master, path) {
   const read = isUntitled(master) ? untitledOf : serialOf;
   const here = read(master.name);
-  const numbers = path.split("/").map(read).filter((one) => one && one.series === here?.series).map(({ number }) => number);
-  return numbers.length > 0 && !numbers.includes(here.number);
+  const parts = path.split("/");
+  const numbers = parts.map(read).filter((one) => one && one.series === here?.series).map(({ number }) => number);
+  return numbers.length > 0 && !numbers.includes(here.number) && !parts.some((part) => startsWithName(master, part));
+}
+
+/** Whether a master is called as its own tracks or qualities may be: "video1", "track-1", "quality-1". */
+const isCalledLikeParts = (master) => !isVariant(master) && (isUntitled(master) || isCountWord(serialOf(master.name)?.series));
+
+/** Whether a path says nothing but a word that counts and its number: "audio/track-2" and "track-2/index", but not "0/track-2". */
+function isBareCount(path) {
+  const parts = path.split("/").filter((part) => ![PLAIN, TRACK].some((one) => one.test(part.toLowerCase())));
+  const isBare = (part) => UNTITLED.exec(part)?.[0] === part || (wordsOf(part).length === 2 && isCountWord(serialOf(part)?.series));
+  return parts.length === 1 && isBare(parts[0]);
 }
 
 /**
@@ -269,7 +282,7 @@ function isSibling(master, path) {
  */
 function isNumbered(path) {
   const parts = path.split("/");
-  const isTitle = (part) => serialOf(part) && ownPart(part) !== "track" && !COUNTED.test(ownPart(part));
+  const isTitle = (part) => serialOf(part) && !isCountWord(ownPart(part));
   const at = parts.findIndex(isTitle);
   return at >= 0 && (at === parts.length - 1 || parts.slice(at).some((part) => saysVariant(part) || COUNT.test(part)));
 }
@@ -362,7 +375,9 @@ export function belongsTo(entry, url, at) {
   }
   // "video-1" beside "video-2" may be a track, but one with folders below it is a video.
   const untitled = !!below && isUntitled(first);
-  if ((isVariant(first) && !untitled) || isSibling(first, rest)) return false;
+  if (isVariant(first) && !untitled) return false;
+  // "hls/video2" may be a quality of "video1" as well as the next video.
+  if (isSibling(first, rest) && !(untitled && !isVariant(first) && isBareCount(rest))) return false;
   if (serialOf(first.name) && isNumbered(rest) && !carriesName(first, other)) return false;
   // The root is everybody's folder, so being below it says nothing.
   const root = !!below && first.folder === "/";
@@ -393,11 +408,16 @@ export const isLike = (master, variant, url) => resembles(master, variant, url) 
 /** Whether it would be one, but is called like the next video of a series: as "hls/auto/film-2" beside "film-1". */
 export const isLikeOfNext = (master, variant, url) => resembles(master, variant, url) && isOfNext(master, variant, url);
 
-/** Where the known one is called like a sibling as well, its number does not count the videos. */
+/**
+ * Where the known one is called like a sibling as well, its number does not
+ * count the videos. And "hls/track-2" is one more track of "track-1", as long
+ * as nothing else in it names a quality.
+ */
 function isOfNext(master, variant, url) {
   const [first, known, other] = [place(master), place(variant), place(url)];
   const path = (one) => pathBelow(first, one) ?? one.folder;
-  return isSibling(first, path(other) + other.name) && !isSibling(first, path(known) + known.name);
+  const there = path(other) + other.name;
+  return isSibling(first, there) && !isSibling(first, path(known) + known.name) && !(isCalledLikeParts(first) && isBareCount(there));
 }
 
 /** The folders between a master's own one and a playlist's, or `null` if that lies elsewhere. */
@@ -535,6 +555,9 @@ export function isCalledPart(url) {
   if (!one || isMaster(one) || isPlaylist(one)) return false;
   return LANGUAGE.test(one.name) || wordsOf(one.name).every((word) => [QUALITY, TRACK, LEVEL, PLAIN, COUNTED, /^[a-z]?\d{1,2}$/].some((kind) => kind.test(word)));
 }
+
+/** Whether a playlist may have others for its parts: one called "quality-1" may be a video as well. */
+export const mayHaveParts = (url) => !isCalledPart(url) || isCountWord(serialOf(place(url).name)?.series);
 
 /** Whether a file lies in the folder of the manifest `manifest`, or below it. */
 export function liesBy(manifest, url) {
