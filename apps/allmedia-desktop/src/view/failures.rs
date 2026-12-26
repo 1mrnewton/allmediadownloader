@@ -2,9 +2,9 @@
 //! what happened and then what to do.
 //!
 //! The core gives the kind and a technical text. That text is for the log and
-//! for "Copy details" and never shown. Only two facts are read out of it,
+//! for "Copy details" and never shown. Only three facts are read out of it,
 //! because the core has no other place for them yet: the status a server
-//! answered with, and whether a disk was full.
+//! answered with, whether a disk was full, and whether a list was too long.
 
 use allmedia_core::FailureKind;
 
@@ -51,6 +51,11 @@ pub(super) fn sentence(
         Some(K::Drm) => "This video is DRM-protected and can’t be downloaded.".to_owned(),
         Some(K::SignInNeeded) => "This post is private or needs a login.".to_owned(),
         Some(K::GeoBlocked) => "This video isn’t available in your country.".to_owned(),
+        Some(K::Unsupported) if is_list_too_long(reason) => {
+            "This list is too long to download at once. Add a shorter one, or links to single \
+             items."
+                .to_owned()
+        }
         Some(K::Unsupported) => "The app can’t download from this link yet.".to_owned(),
         Some(K::RateLimited) => {
             format!("{who} is limiting downloads at the moment. Retry later.")
@@ -117,6 +122,13 @@ fn is_disk_full(reason: &str) -> bool {
 /// another matter: it has room for one file and none for the next.
 pub(super) fn is_about_folder(kind: Option<FailureKind>, reason: &str) -> bool {
     kind == Some(FailureKind::Disk) && !is_disk_full(reason)
+}
+
+/// Whether a list holds more than the core makes downloads of. It says so in
+/// one way when it is to take the whole list, and in another when all of the
+/// items were chosen.
+fn is_list_too_long(reason: &str) -> bool {
+    reason.contains("one link can't become more than") || reason.contains("choose no more than")
 }
 
 /// Whether an extractor did not understand its site, or several handed the
@@ -250,6 +262,18 @@ mod tests {
                 K::Unsupported,
                 "this link isn't supported: https://example.com/a",
                 "The app can’t download from this link yet.",
+            ),
+            (
+                K::Unsupported,
+                "this list has 10001 items, and one link can't become more than 10000 downloads",
+                "This list is too long to download at once. Add a shorter one, or links to \
+                 single items.",
+            ),
+            (
+                K::Unsupported,
+                "choose no more than 10000 items",
+                "This list is too long to download at once. Add a shorter one, or links to \
+                 single items.",
             ),
             (
                 K::RateLimited,
