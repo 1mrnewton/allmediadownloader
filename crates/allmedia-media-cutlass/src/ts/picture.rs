@@ -368,8 +368,14 @@ impl Picture {
             let is_reached = held.frame.packet.pts.saturating_sub(near) <= decode;
             if is_reached || *passed >= DEPTH {
                 // In another file the clock may have started anew without a step
-                // that shows it.
-                let may_be_right = held.frame.file != file && !self.is_flipped(at);
+                // that shows it. Unless the pictures went on at their pace, and one
+                // bit has it shown by now.
+                let packet = &held.frame.packet;
+                let by_now = packet.dts..=decode.saturating_add(near);
+                let is_due = |(_, show)| by_now.contains(&show);
+                let may_be_right = held.frame.file != file
+                    && (held.is_apart || !one_bit_off(packet.pts).any(is_due))
+                    && !self.is_flipped(at);
                 self.decide(at, is_reached || may_be_right);
             }
         }
@@ -417,7 +423,8 @@ impl Picture {
         if let Some(mut last) = self.last.take() {
             let step = decode.saturating_sub(last.frame.packet.dts);
             let is_new = last.frame.file != file;
-            let is_due = (step - self.step).abs() <= self.step.max(ROUNDING);
+            let pace = self.step;
+            let is_due = (step - pace).abs() <= pace.max(ROUNDING);
             if last.frame.file == file && (1..=LONGEST).contains(&step) {
                 self.step = step;
             }
@@ -434,6 +441,9 @@ impl Picture {
                 self.close(self.sound);
                 self.shown = None;
                 self.opened = None;
+            }
+            if is_new && (step - pace).abs() > ROUNDING {
+                self.held.iter_mut().for_each(|held| held.is_apart = true);
             }
             self.pass(decode, file, out);
         }
@@ -459,7 +469,11 @@ impl Picture {
                 keyframe: unit.keyframe,
             },
         };
-        self.last = Some(Held { frame, passed });
+        self.last = Some(Held {
+            frame,
+            passed,
+            is_apart: false,
+        });
         Ok(())
     }
 
@@ -537,6 +551,8 @@ struct Held {
     /// How many pictures were decoded after it, while they have to say
     /// whether the time it is shown at is right.
     passed: Option<u32>,
+    /// Whether the next file did not go on at the pace of the pictures.
+    is_apart: bool,
 }
 
 impl Held {

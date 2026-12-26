@@ -12,7 +12,10 @@ use std::{
     fs,
     ops::{Range, RangeInclusive},
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 
@@ -41,8 +44,12 @@ fn ticks(track: u32, milliseconds: i64) -> i64 {
 }
 
 /// Checks many cases, a few at a time. A join waits for the file system most
-/// of its time, so this helps on any machine.
+/// of its time, so this helps on any machine. Only one test does it at a time:
+/// all of them at once take twice as long.
 fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
+    static ONE: Mutex<()> = Mutex::new(());
+    // One that failed says nothing of the next.
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let next = AtomicUsize::new(0);
     thread::scope(|scope| {
         for _ in 0..16 {
