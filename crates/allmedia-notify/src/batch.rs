@@ -346,8 +346,33 @@ mod tests {
             note("a.zip", "Failed · Can’t reach moc.elpmaxe <a href=x>.")
         );
 
-        test.finished("\u{202e}\n");
-        assert_eq!(test.only(), note("Unnamed download", "Finished · 1.42 GB"));
+        let gap = "\u{2800}".repeat(30);
+        test.finished(&format!("film.mp4{gap}.exe"));
+        assert_eq!(test.only(), note("film.mp4 .exe", "Finished · 1.42 GB"));
+    }
+
+    #[test]
+    fn a_name_that_shows_nothing() {
+        let names = [
+            "",
+            "\u{202e}\n",
+            "\u{3164}",
+            "\u{2800}\u{2800}",
+            "\u{ad}",
+            "\u{200d}",
+            "\u{e0041}\u{e0042}",
+        ];
+        for name in names {
+            let mut test = Test::new();
+            test.finished(name);
+            let expected = note("Unnamed download", "Finished · 1.42 GB");
+            assert_eq!(test.only(), expected, "{name:?}");
+        }
+
+        // The reason of a failure is cleaned the same way.
+        let mut test = Test::new();
+        test.failed("a.zip", "\u{2800}\u{200d}");
+        assert_eq!(test.only(), note("a.zip", "Failed"));
     }
 
     #[test]

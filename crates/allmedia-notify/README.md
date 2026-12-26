@@ -38,10 +38,11 @@ waiting when the window came to the front is dropped: it is on screen.
 | Several, failed | `5 downloads failed` | |
 | Both | `4 downloads finished` | `1 failed` |
 
-Names and reasons may come from a server. Control characters, spaces without
-width and marks that turn the direction of the text go, line breaks and runs of
-blanks become one space, a title has at most 80 characters and keeps the file's
-extension, a body has at most 200.
+Names and reasons may come from a server. Control characters, signs that nobody
+sees and marks that turn the direction of the text go. Line breaks and runs of
+blanks become one space, and letters without ink count as blanks. A name with
+nothing left to show is `Unnamed download`. A title has at most 80 characters and
+keeps the file's extension, a body has at most 200.
 
 **Nobody waits.** `event` and `show` return at once. While the system hangs over
 one notification (on macOS that can be until the user has answered a question),
