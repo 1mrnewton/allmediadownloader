@@ -6,11 +6,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg_attr(test, expect(dead_code, reason = "tests have a folder of their own"))]
 const APP_DIR: &str = "AllMediaDownloader";
 
 /// The folder for app state: `ALLMEDIA_DATA_DIR`, else the OS default.
+#[cfg(not(test))]
 pub(crate) fn data() -> PathBuf {
     var("ALLMEDIA_DATA_DIR").unwrap_or_else(|| data_dir(&home()).join(APP_DIR))
+}
+
+/// Unit tests get one in the build's output, whatever is set: some of the
+/// code writes a file to see whether it can, and must not do that in the
+/// folder of whoever runs the tests.
+#[cfg(test)]
+pub(crate) fn data() -> PathBuf {
+    let exe = env::current_exe().expect("the path of the test");
+    exe.with_file_name("amd-unit-test-data")
 }
 
 /// The folder in it for the records of unfinished downloads.
@@ -29,6 +40,7 @@ fn var(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg_attr(test, expect(dead_code, reason = "tests have a folder of their own"))]
 fn home() -> PathBuf {
     let found = if cfg!(windows) {
         var("USERPROFILE")
@@ -38,6 +50,7 @@ fn home() -> PathBuf {
     found.unwrap_or_else(|| PathBuf::from("."))
 }
 
+#[cfg_attr(test, expect(dead_code, reason = "tests have a folder of their own"))]
 fn data_dir(home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
         home.join("Library").join("Application Support")
