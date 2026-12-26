@@ -352,7 +352,7 @@ impl Run {
             }
             // The record stays, so the same command (with `--force`, say)
             // finishes the move without downloading again.
-            Err(e) => End::Kept(Err(Stop::failed(failure::plain(&e)))),
+            Err(e) => End::Kept(Err(Stop::failed(e))),
         }
     }
 
@@ -518,8 +518,9 @@ async fn delete_database(database: &Path) {
             }
             if Instant::now() >= deadline {
                 ui::message(format_args!(
-                    "Note: couldn't delete {}: {e}",
-                    path.display()
+                    "Note: couldn't delete {}: {}",
+                    path.display(),
+                    failure::plain(&e.to_string())
                 ));
                 break;
             }

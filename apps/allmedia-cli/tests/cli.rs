@@ -986,6 +986,7 @@ async fn info_works_without_a_log() {
         assert_eq!(lines.len(), 2, "{}", ran.err);
         assert!(lines[0].starts_with("warning: "), "{}", ran.err);
         assert!(lines[0].contains("amd.log"), "{}", ran.err);
+        assert!(!ran.err.contains("os error"), "{}", ran.err);
     };
     // A file stands where the data folder should be.
     std::fs::write(sandbox.path("data"), "").unwrap();
@@ -1339,6 +1340,31 @@ async fn a_folder_that_refuses_the_file_is_named() {
     }
     rights(0o755);
     assert!(sandbox.files("").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_current_folder_that_is_gone_is_told_without_a_number() {
+    let sandbox = Sandbox::new("no-cwd");
+    let gone = sandbox.path("cwd/gone");
+    std::fs::create_dir(&gone).unwrap();
+    // The shell takes the folder away and becomes `amd`.
+    let mut command = Command::new("sh");
+    let amd = sandbox.command(&["get", "http://127.0.0.1:9/a"]);
+    command
+        .args(["-c", "rmdir ../gone && exec \"$0\" \"$@\""])
+        .arg(amd.get_program())
+        .args(amd.get_args())
+        .current_dir(&gone)
+        .env("HOME", sandbox.path("home"))
+        .env("ALLMEDIA_DATA_DIR", sandbox.path("data"))
+        .env_remove("ALLMEDIA_DOWNLOAD_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let ran = finish(command.spawn().unwrap())
+        .fails_with("error: the current folder can't be used: No such file or directory\n");
+    assert!(!ran.err.contains("os error"), "{}", ran.err);
 }
 
 /// Failures in the middle of a download, and what is said to come next.

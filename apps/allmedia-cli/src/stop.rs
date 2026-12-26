@@ -5,7 +5,10 @@
 use allmedia_core::CoreError;
 use tokio::sync::mpsc;
 
-use crate::{Result, failure::core_words};
+use crate::{
+    Result,
+    failure::{core_words, plain},
+};
 
 /// Why the command ends. Success is not here: it is `Ok`, with the code 0,
 /// and `amd get` answers it only when every file asked for is complete.
@@ -72,9 +75,10 @@ impl Stop {
 }
 
 impl Words {
+    /// `why` may end in the words of the system, number and all.
     fn new(why: impl Into<String>) -> Self {
         Self {
-            why: why.into(),
+            why: plain(&why.into()),
             next: None,
         }
     }

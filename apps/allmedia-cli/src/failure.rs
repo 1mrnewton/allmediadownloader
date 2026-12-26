@@ -54,7 +54,7 @@ pub(crate) fn explain(
     }
     let why = match kind {
         Some(FailureKind::Disk) => disk(reason, folder),
-        _ => plain(reason),
+        _ => reason.to_owned(),
     };
     if kind == Some(FailureKind::FileChanged) {
         let next = "What was downloaded is of the old file and can't be used. \
