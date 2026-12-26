@@ -738,6 +738,7 @@ impl FormatSheet {
                     .child(
                         cut_text("title", words::heading(&self.offer), TITLE_LINES)
                             .text(TEXT_MD_STRONG)
+                            .features(features_name())
                             .text_color(t.text_primary),
                     )
                     .when(!under.is_empty(), |text| {
@@ -1132,6 +1133,7 @@ impl FormatSheet {
             cut_text("title", video.title.clone(), 1)
                 .flex_1()
                 .text(TEXT_MD)
+                .features(features_name())
                 .text_color(ink(t.text_primary)),
         )
         .child(match &video.reason {

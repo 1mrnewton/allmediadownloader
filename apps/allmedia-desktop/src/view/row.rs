@@ -17,9 +17,9 @@ use super::{
 use crate::{
     format::Day,
     theme::{
-        self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FileKind, KeyboardNav, MARKER,
-        NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD,
-        TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
+        self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FeaturesExt, FileKind, KeyboardNav,
+        MARKER, NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16,
+        TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
     },
     ui::{self, BarFill, Button, ButtonSize, IconButton, Stage, TooltipExt},
 };
@@ -368,6 +368,7 @@ impl MainView {
             .child(
                 ui::cut_text("name", row.name().into_owned(), 1)
                     .text(TEXT_MD_STRONG)
+                    .features(theme::features_name())
                     .text_color(t.text_primary),
             )
             .child(
