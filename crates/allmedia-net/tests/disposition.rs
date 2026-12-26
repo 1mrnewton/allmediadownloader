@@ -15,6 +15,8 @@ fn plain_names() {
         ("attachment; filename=two words.bin", Some("two words.bin")),
         ("attachment; FileName=a.zip; x=y", Some("a.zip")),
         ("attachment;filename = \"a.zip\" ;size=3", Some("a.zip")),
+        ("attachment filename=\"a = b.zip\"", Some("a = b.zip")),
+        ("filename=a.zip", Some("a.zip")),
         // A semicolon in quotes is part of the name, and so is an escaped
         // quote.
         ("attachment; filename=\"a; b.zip\"", Some("a; b.zip")),
@@ -34,6 +36,135 @@ fn plain_names() {
     ] {
         assert_eq!(name(header).as_deref(), wanted, "{header}");
     }
+}
+
+/// The name that is read from a plain `filename` of this value, in quotes and
+/// without them.
+#[track_caller]
+fn assert_plain(value: &str, wanted: &str) {
+    for header in [
+        format!("attachment; filename=\"{value}\"; size=3"),
+        format!("attachment; filename={value}"),
+    ] {
+        assert_eq!(name(&header).as_deref(), Some(wanted), "{header}");
+    }
+}
+
+#[test]
+fn plain_names_encoded_like_a_link() {
+    for (value, wanted) in [
+        ("encoded%20name%20(1).zip", "encoded name (1).zip"),
+        ("%E6%97%A5%e6%9c%ac.zip", "日本.zip"),
+        ("na%C3%AFve + more.zip", "naïve + more.zip"),
+        ("100%25.zip", "100%.zip"),
+        ("a%3Bb%22c.zip", "a;b\"c.zip"),
+        // Undone once.
+        ("a%2520b.zip", "a%20b.zip"),
+        // Text, whatever it looks like. Whoever saves the file sees to that.
+        ("..%2F..%2Fx", "../../x"),
+        ("%2e%2e%5Cx", "..\\x"),
+    ] {
+        assert_plain(value, wanted);
+    }
+}
+
+#[test]
+fn plain_names_encoded_like_a_mail_header() {
+    for (value, wanted) in [
+        ("=?UTF-8?B?w6l0w6kuemlw?=", "été.zip"),
+        ("=?utf-8?b?w6l0w6kuemlw?=", "été.zip"),
+        ("=?UTF-8?Q?=C3=A9t=c3=a9_=231.zip?=", "été #1.zip"),
+        ("=?utf-8?q?plain.zip?=", "plain.zip"),
+        ("=?ISO-8859-1?Q?na=EFve.zip?=", "naïve.zip"),
+        ("=?iso-8859-1?B?bmHvdmUuemlw?=", "naïve.zip"),
+        ("=?UTF-8*fr?Q?=C3=A9.zip?=", "é.zip"),
+        ("=?GB2312?B?1tDOxC56aXA=?=", "中文.zip"),
+        // With its padding and without.
+        ("=?UTF-8?B?YS56aXA=?=", "a.zip"),
+        ("=?UTF-8?B?YS56aXA?=", "a.zip"),
+        ("=?UTF-8?B?YWIuemlwLg==?=", "ab.zip."),
+        ("=?UTF-8?B?YWIuemlwLg?=", "ab.zip."),
+        // A long name is several words. The space between them is not in it,
+        // and a character can be in two of them.
+        ("=?UTF-8?Q?one_?= =?UTF-8?Q?two.zip?=", "one two.zip"),
+        ("=?UTF-8?B?w6k=?=  =?UTF-8?B?LnppcA==?=", "é.zip"),
+        ("=?UTF-8?Q?=E6=97?= =?UTF-8?B?pS56aXA=?=", "日.zip"),
+        ("=?UTF-8?Q?=C3=A9?= =?ISO-8859-1?Q?=E9.zip?=", "éé.zip"),
+        // Text around a word stays, with its spaces.
+        ("=?UTF-8?B?w6l0w6k=?=.zip", "été.zip"),
+        (
+            "An =?UTF-8?Q?=C3=A9t=C3=A9?= in 100%25.zip",
+            "An été in 100%25.zip",
+        ),
+        ("=?or not?.zip =?UTF-8?Q?=C3=A9?=", "=?or not?.zip é"),
+        // Text, whatever it looks like.
+        ("=?UTF-8?B?Li4vLi4veA==?=", "../../x"),
+        ("=?UTF-8?Q?..=2F..=2Fx?=", "../../x"),
+        ("=?UTF-8?Q?a%20b.zip?=", "a%20b.zip"),
+    ] {
+        assert_plain(value, wanted);
+    }
+}
+
+#[test]
+fn a_broken_encoding_stays_as_it_is() {
+    for value in [
+        // Percent signs that are text, alone or among escapes.
+        "100%.zip",
+        "100%",
+        "50% off.zip",
+        "50%zz.zip",
+        "100%+5off.zip",
+        "a%20b%2.zip",
+        "a%20b 100%.zip",
+        // Not UTF-8.
+        "na%EFve.zip",
+        "%E6%97.zip",
+        // No end, no known kind, no known charset.
+        "=?UTF-8?B?w6l0w6kuemlw",
+        "=?UTF-8?B?w6l0w6kuemlw?",
+        "=?UTF-8?X?w6l0w6kuemlw?=",
+        "=?UTF-8?=",
+        "=?x-unheard-of?Q?a.zip?=",
+        "=??Q?a.zip?=",
+        // Not base64, not an escape, not the charset it says.
+        "=?UTF-8?B?w6l0w!?=",
+        "=?UTF-8?B?w6l0w?=",
+        "=?UTF-8?B?w6=l0w6k?=",
+        "=?UTF-8?Q?=C3=ZZ.zip?=",
+        "=?UTF-8?Q?a.zip=?=",
+        "=?UTF-8?Q?na=EFve.zip?=",
+        "=?UTF-8?Q?日.zip?=",
+        // One word that can't be read, one that can.
+        "=?UTF-8?Q?=C3=A9?= =?UTF-8?Q?=C3?=",
+    ] {
+        assert_plain(value, value);
+    }
+}
+
+#[test]
+fn no_header_is_too_odd() {
+    // Everything that means something here, in every order.
+    let tokens = [
+        "filename", "*", "=", "\"", "\\", ";", " ", "'", "=?", "?=", "UTF-8", "?Q?", "?B?", "%",
+        "C3", "é",
+    ];
+    let mut header = String::new();
+    for number in 0..tokens.len().pow(4) {
+        header.clear();
+        header.push_str("attachment; filename=");
+        let mut rest = number;
+        for _ in 0..4 {
+            header.push_str(tokens[rest % tokens.len()]);
+            rest /= tokens.len();
+        }
+        for found in disposition_names(header.as_bytes()) {
+            assert!(!found.trim().is_empty(), "{header}");
+        }
+    }
+    // One full of beginnings costs no more than its length.
+    let beginnings = format!("filename=\"{}\"", "=?a?B? ".repeat(100_000));
+    assert_eq!(name(&beginnings).map(|n| n.len()), Some(700_000));
 }
 
 #[test]
