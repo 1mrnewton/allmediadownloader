@@ -21,10 +21,14 @@ use crate::{
     theme::{
         BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
         FILE_COL_SIZE, FeaturesExt, ICON, MS_PANEL_IN, MS_PANEL_OUT, NAME_MIN_W, OneLine,
-        PANEL_RISE, ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12, SP_16,
-        TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme, features_data,
+        PANEL_RISE, R_LG, ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12,
+        SP_16, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme,
+        features_data,
     },
-    ui::{Button, ButtonKind, ButtonSize, Checkbox, TooltipExt, cut_text, icon},
+    ui::{
+        Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, TooltipExt, check_box,
+        cut_text, cycle_focus, icon, message, panel, row, rows, section, shows_ring, tab_direction,
+    },
 };
 
 const TITLE_LINES: usize = 2;
@@ -99,7 +103,7 @@ pub(crate) struct TorrentSheet {
     order: FocusHandle,
     cancel: FocusHandle,
     /// What had the focus before the sheet took it.
-    back: Option<FocusHandle>,
+    back: FocusBack,
 
     scroll: ScrollHandle,
     list_at: Place,
@@ -136,7 +140,10 @@ impl TorrentSheet {
         cx.on_release_in(window, |sheet, window, cx| sheet.give_back(window, cx))
             .detach();
         let tree = Tree::new(torrent);
-        let sheet = Self {
+        let [panel, list, order, cancel] = [(); 4].map(|()| cx.focus_handle());
+        let home = home(&tree, &list, &cancel);
+        let back = FocusBack::take(home, window, cx);
+        Self {
             title: names::title(&torrent.name),
             facts: words::facts(torrent, &tree),
             cursor: if tree.has_folder() {
@@ -152,22 +159,17 @@ impl TorrentSheet {
             ticked_then: 0,
             busy: false,
             closing: false,
-            panel: cx.focus_handle(),
-            list: cx.focus_handle(),
-            order: cx.focus_handle(),
-            cancel: cx.focus_handle(),
-            back: window.focused(cx),
+            panel,
+            list,
+            order,
+            cancel,
+            back,
             scroll: ScrollHandle::new(),
             list_at: Place::default(),
             order_at: Place::default(),
             message_h: px(0.),
             to_reveal: false,
-        };
-        // When a mouse press opens it, the element under the pointer would
-        // take the focus back.
-        window.prevent_default();
-        window.focus(sheet.home());
-        sheet
+        }
     }
 
     /// Says what is wrong, or takes back what was said before. The user can act
@@ -308,25 +310,12 @@ impl TorrentSheet {
 
     // ---- keyboard ---------------------------------------------------------------
 
-    /// Where the focus goes when nothing else has it.
-    fn home(&self) -> &FocusHandle {
-        if self.tree.files() > 0 {
-            &self.list
-        } else {
-            &self.cancel
-        }
-    }
-
     fn give_back(&mut self, window: &mut Window, cx: &mut App) {
         // The controls are inside the panel, but it may not have been drawn
         // yet.
-        let ours = self.panel.contains_focused(window, cx) || self.home().is_focused(window);
-        if !ours {
-            return;
-        }
-        match self.back.take() {
-            Some(back) => window.focus(&back),
-            None => window.blur(),
+        let home = home(&self.tree, &self.list, &self.cancel);
+        if self.panel.contains_focused(window, cx) || home.is_focused(window) {
+            self.back.give_back(window);
         }
     }
 
@@ -356,8 +345,8 @@ impl TorrentSheet {
     /// key gets out.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if let Some(back) = parts::tab_direction(&event.keystroke) {
-            parts::cycle_focus(&self.panel, back, window, cx);
+        if let Some(back) = tab_direction(&event.keystroke) {
+            cycle_focus(&self.panel, back, window, cx);
             self.reveal_focused(window);
             cx.notify();
             return;
@@ -553,7 +542,7 @@ impl TorrentSheet {
             .py(px(SP_8))
             .children(self.message(t))
             .child(
-                parts::section(words::FILES, words::selected(&self.tree), t)
+                section(words::FILES, Some(words::selected(&self.tree).into()), t)
                     .debug_selector(|| "files".into()),
             )
             .child(self.list(t, window, cx))
@@ -580,20 +569,19 @@ impl TorrentSheet {
     /// The message with the room under it.
     fn message(&self, t: &Theme) -> Option<Div> {
         let text = self.message_text()?;
-        let message = parts::message(!self.is_listed(), text, t);
-        let message = message.debug_selector(|| "message".into());
+        let message = message(!self.is_listed(), text, t).debug_selector(|| "message".into());
         Some(div().flex_none().pb(px(SP_8)).child(message))
     }
 
     /// The box for all files, then the tree. Only the rows in sight are drawn:
     /// a torrent can have many thousands.
     fn list(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
-        let ringed = self.cursor == Row::All && parts::shows_ring(&self.list, window, cx);
+        let ringed = self.cursor == Row::All && shows_ring(&self.list, window, cx);
         let all = self.tree.has_folder().then(|| {
-            parts::row("all", ringed, t, cx)
+            row("all", TABLE_ROW_H, true, ringed, t, cx)
                 .debug_selector(|| "all".into())
                 .gap(px(SP_8))
-                .child(parts::check_box(self.tree.all(), t).debug_selector(|| "check all".into()))
+                .child(check_box(self.tree.all(), true, t).debug_selector(|| "check all".into()))
                 .child(
                     div()
                         .text(TEXT_MD)
@@ -604,7 +592,7 @@ impl TorrentSheet {
         });
         let draw = cx.processor(|sheet, lines: Range<usize>, window, cx| {
             let t = Theme::of(cx);
-            let ringed = parts::shows_ring(&sheet.list, window, cx);
+            let ringed = shows_ring(&sheet.list, window, cx);
             let nodes = &sheet.tree.in_view()[lines];
             nodes
                 .iter()
@@ -620,14 +608,15 @@ impl TorrentSheet {
             .track_focus(&self.list.clone().tab_stop(self.tree.files() > 0))
             .child(parts::place(&self.list_at, &self.scroll))
             .children(all)
-            .child(parts::rows(self.tree.in_view().len(), draw))
+            .child(rows(self.tree.in_view().len(), TABLE_ROW_H, draw))
     }
 
     fn node(&self, ix: usize, ringed: bool, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let node = self.tree.node(ix);
-        let row = Row::Node(ix);
+        let this = Row::Node(ix);
         let level = node.depth.min(DEEPEST);
-        parts::row(("node", ix), ringed && self.cursor == row, t, cx)
+        let ringed = ringed && self.cursor == this;
+        row(("node", ix), TABLE_ROW_H, true, ringed, t, cx)
             .debug_selector(|| format!("node {ix}"))
             // A name can stack its accents higher than its row.
             .overflow_hidden()
@@ -645,7 +634,7 @@ impl TorrentSheet {
                     line.child(div().flex_none().w(px(CONTROL_SM)))
                 }),
             })
-            .child(parts::check_box(node.check(), t).debug_selector(|| format!("check {ix}")))
+            .child(check_box(node.check(), true, t).debug_selector(|| format!("check {ix}")))
             .child(
                 div()
                     .flex()
@@ -676,7 +665,7 @@ impl TorrentSheet {
                     .text_color(t.text_secondary)
                     .child(format::size(node.size)),
             )
-            .on_click(cx.listener(move |sheet, _, window, cx| sheet.tick(row, window, cx)))
+            .on_click(cx.listener(move |sheet, _, window, cx| sheet.tick(this, window, cx)))
     }
 
     fn order(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
@@ -797,15 +786,20 @@ impl TorrentSheet {
     }
 }
 
+/// What has the focus at first: the list, or the way out when it is empty.
+fn home<'a>(tree: &Tree, list: &'a FocusHandle, cancel: &'a FocusHandle) -> &'a FocusHandle {
+    if tree.files() > 0 { list } else { cancel }
+}
+
 impl Render for TorrentSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         let tallest = window.viewport_size().height - px(SHEET_WINDOW_MARGIN);
         self.settle(&t, window, cx);
-        let panel = parts::panel(&t)
+        let panel = panel(R_LG, &t)
             .debug_selector(|| "sheet".into())
             .track_focus(&self.panel)
-            .key_context(parts::DIALOG)
+            .key_context(DIALOG)
             .capture_key_down(cx.listener(Self::on_key_first))
             .on_key_down(cx.listener(Self::on_key))
             .relative()

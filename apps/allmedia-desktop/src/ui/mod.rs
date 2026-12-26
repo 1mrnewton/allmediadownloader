@@ -15,9 +15,12 @@ mod focus;
 mod highlight;
 mod icon;
 mod menu;
+mod message;
 mod motion;
 mod popup;
+mod rows;
 mod scrollbar;
+mod section;
 mod select;
 mod surface;
 mod toast;
@@ -31,7 +34,7 @@ pub(crate) use {
         working_bar,
     },
     button::{Button, ButtonKind, ButtonSize, IconButton, hover_label, primary_button},
-    choice::{Check, Checkbox, Segmented},
+    choice::{Check, Checkbox, Segmented, check_box},
     dialog::{Dialog, DialogEvent, DialogText},
     field::{Field, FieldEvent, FieldLook, path_field},
     fitted::{fitted_line, path_line},
@@ -42,8 +45,11 @@ pub(crate) use {
     highlight::{Typed, named_item, next_item, typed_letter},
     icon::{icon, mark},
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
+    message::message,
     motion::{Motion, Stage},
+    rows::{row, rows},
     scrollbar::Scrollbar,
+    section::section,
     select::{Select, Selected},
     surface::{floating, panel},
     toast::{Toast, ToastKind, Toasts},
