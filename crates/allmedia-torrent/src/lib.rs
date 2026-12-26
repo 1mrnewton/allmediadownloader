@@ -21,6 +21,11 @@
 //! - [`peer`]: the peer wire protocol (BEP 3) with the fast extension
 //!   (BEP 6), the extension protocol (BEP 10) and metadata exchange (BEP 9),
 //!   as messages and state without sockets.
+//! - [`metadata`]: getting the info dictionary of a magnet link from peers,
+//!   and giving it to others.
+//! - [`pex`]: peers that tell each other of peers (BEP 11).
+//! - [`dht`]: the distributed hash table (BEP 5), which finds peers without
+//!   a tracker.
 //! - [`picker`]: which block to ask which peer for.
 //! - [`storage`]: pieces on disk. Which part of which file a block belongs
 //!   to, writing and reading blocks, checking pieces, and finding out what is

@@ -2,11 +2,14 @@
 
 use std::time::Duration;
 
+use allmedia_torrent::Magnet;
+use allmedia_torrent::pex::PexMessage;
 use allmedia_torrent::session::{PeerSource, TorrentHandle, TorrentRequest};
 use tokio::time::{Instant, sleep};
 
-use crate::magnets::{album, link};
+use crate::magnets::album;
 use crate::storage_support::Folder;
+use crate::stranger::{EXTENDED, Strangers};
 use crate::support::*;
 
 /// The ports at which its peers are, and who named them.
@@ -64,21 +67,26 @@ async fn the_two_ends_of_a_chain_find_each_other() {
 #[tokio::test]
 async fn it_works_before_the_details_are_known() {
     let torrent = album();
+    let info_hash = torrent.info.info_hash();
     let (giver, _, _given) = seed(&torrent, |_| {}).await;
-    // It knows the one with the files, but they give it nothing it could
-    // pass on: it wants none of them.
-    let middle = session().await;
-    let folder = Folder::new();
-    let mut request = request(&torrent, &folder);
-    request.files = vec![allmedia_torrent::picker::Priority::Normal; 3];
-    request.peers = vec![giver.local_addr()];
-    let between = middle.add(request).unwrap();
-    until(&between, "connected", |stats| stats.addresses > 0).await;
+    // It knows somebody who has everything, and nothing else.
+    let there = giver.local_addr();
+    let gossip = Strangers::start(info_hash, EXTENDED, move |mut peer| async move {
+        let Some(hello) = peer.introduce(None, None).await else {
+            return;
+        };
+        let id = hello.extensions.id(PexMessage::NAME).unwrap();
+        peer.exchange(id, &[there]).await;
+        peer.hear(|_| None::<()>).await;
+    });
+    let gossip = gossip.await;
+    let link = Magnet::new(info_hash).with_peer(&gossip.address.to_string());
     let taker = session().await;
-    let end = Folder::new();
-    let request = TorrentRequest::magnet_into(link(&torrent, &[&middle]), end.root());
+    let folder = Folder::new();
+    let request = TorrentRequest::magnet_into(link, folder.root());
     let handle = taker.add(request).unwrap();
     downloaded(&handle).await;
-    assert_same(&torrent, &end);
-    stop([giver, middle, taker]).await;
+    assert_same(&torrent, &folder);
+    drop(gossip);
+    stop([giver, taker]).await;
 }

@@ -28,6 +28,41 @@
 //! # }
 //! ```
 //!
+//! # Magnet links
+//!
+//! A link names a torrent and says nothing about its contents. A request
+//! [made from one](TorrentRequest::magnet) gives a torrent that asks peers
+//! for the details first, in the state
+//! [`GettingDetails`](TorrentState::GettingDetails). When they are here and
+//! their SHA-1 is the name in the link, it waits: nothing is written before
+//! the caller has seen what it is and has said
+//! [where the files go](TorrentHandle::choose).
+//!
+//! ```no_run
+//! use allmedia_torrent::picker::Priority;
+//! use allmedia_torrent::session::{Session, TorrentRequest};
+//! use allmedia_torrent::storage::{DiskStorage, Selection};
+//!
+//! # async fn add(session: &Session, link: &str) -> Result<(), Box<dyn std::error::Error>> {
+//! let torrent = session.add(TorrentRequest::magnet(link.parse()?))?;
+//! // However long it takes: the caller decides when to give up.
+//! let metainfo = torrent.details().await?;
+//! // With this the next run need not ask peers again.
+//! std::fs::write("some.torrent", metainfo.to_bytes())?;
+//!
+//! let info = metainfo.info();
+//! let storage = DiskStorage::open("downloads", info, Selection::all())?;
+//! // The first file, and nothing else.
+//! let mut files = vec![Priority::Skip; info.files().len()];
+//! files[0] = Priority::Normal;
+//! torrent.choose(storage, files).await?;
+//! torrent.downloaded().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`TorrentRequest::magnet_into`] is for a caller who has nothing to choose.
+//!
 //! # Who does what
 //!
 //! One task owns a torrent, with all that is known about it: the
@@ -42,14 +77,31 @@
 //!
 //! # What a session does with peers
 //!
-//! Addresses come from the trackers, from the caller and from peers that
-//! connect; [`TorrentHandle::add_peers`] is the one way in for all that are
-//! found by others, and [`PeerSource`] says who it was. An address that leads
-//! nowhere is tried again after a pause that doubles each time.
+//! Addresses come from the trackers, the DHT, other peers, the caller, and
+//! peers that connect; [`PeerSource`] says which it was. All of them go into
+//! one list, of which each origin that strangers can write to has a limited
+//! share. An address that leads nowhere is tried again after a pause that
+//! doubles each time.
+//!
+//! The session has one node of the DHT, on the UDP port beside its TCP port,
+//! unless [`SessionConfig::dht`] says otherwise. A torrent looks there at its
+//! start, every quarter of an hour, and as soon as it has nobody to talk to;
+//! that also makes it known to others. The nodes to join by are the caller's
+//! to name, and those that are known at the end to keep
+//! ([`SessionState::dht`]).
+//!
+//! A private torrent uses its trackers and nothing else. It neither asks the
+//! DHT nor tells peers of one another, and without a tracker it is refused.
+//! Whether a magnet link leads to one is only known when its details are
+//! here: until then it is looked for like any other, and afterwards all that
+//! did not come from a tracker or the caller is forgotten.
 //!
 //! All peers are strangers. One that breaks the protocol, or that is found to
-//! have sent a bad piece, is cut off and not dialled again, and an IP address
-//! from which such peers keep coming is kept out for a while. Connections
+//! have sent a bad piece or false details, is cut off. The address where it
+//! was found is neither dialled nor let in again as long as the session runs,
+//! for no torrent and whoever names it. The same IP address with another port
+//! is another client, since many people can share one; but if such peers keep
+//! coming from there, it is kept out for a while. Connections
 //! are limited [in all](SessionConfig::max_connections), [for each
 //! torrent](SessionConfig::max_peers) and [for each IP
 //! address](SessionConfig::max_peers_per_ip), and a peer that is of no use
@@ -58,8 +110,8 @@
 //!
 //! # Not here yet
 //!
-//! Magnet links, the DHT, peer exchange and web seeds are not joined to a
-//! session. Connections are not encrypted, and only TCP is spoken.
+//! Web seeds are not joined to a session. The DHT is used over IPv4 only.
+//! Connections are not encrypted, and only TCP is spoken.
 
 mod addresses;
 mod bans;

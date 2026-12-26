@@ -91,7 +91,10 @@ async fn a_link_with_a_folder_starts_by_itself() {
     let (giver, _, _given) = seed(&torrent, |_| {}).await;
     let taker = session().await;
     let folder = Folder::new();
-    let request = TorrentRequest::magnet_into(link(&torrent, &[&giver]), folder.root());
+    // Peers in a link can have names, and nonsense does no harm.
+    let there = format!("localhost:{}", giver.local_addr().port());
+    let link_by_name = link(&torrent, &[]).with_peer("nonsense").with_peer(&there);
+    let request = TorrentRequest::magnet_into(link_by_name, folder.root());
     let handle = taker.add(request).unwrap();
     downloaded(&handle).await;
     assert_same(&torrent, &folder);
@@ -147,4 +150,28 @@ async fn it_says_how_the_search_is_going() {
     assert!(matches!(beside.stats().state, TorrentState::Stopped));
     assert!(matches!(beside.details().await, Err(Error::Stopped)));
     stop([giver, taker, other]).await;
+}
+
+#[tokio::test]
+async fn a_folder_that_is_none_is_a_failure_that_can_be_mended() {
+    let torrent = album();
+    let (giver, _, _given) = seed(&torrent, |_| {}).await;
+    let taker = session().await;
+    let folder = Folder::new();
+    let place = folder.root().join("place");
+    fs::write(&place, b"in the way").unwrap();
+    let request = TorrentRequest::magnet_into(link(&torrent, &[&giver]), &place);
+    let handle = taker.add(request).unwrap();
+    let failed = tokio::time::timeout(LIMIT, handle.downloaded())
+        .await
+        .unwrap();
+    assert!(matches!(failed, Err(Error::Storage(_))), "{failed:?}");
+    // What is in it is known all the same.
+    assert!(handle.metainfo().is_some());
+    fs::remove_file(&place).unwrap();
+    handle.resume().await.unwrap();
+    downloaded(&handle).await;
+    let first = place.join(torrent.info.safe_path(0).unwrap());
+    assert_eq!(fs::read(first).unwrap(), torrent.files[0]);
+    stop([giver, taker]).await;
 }
