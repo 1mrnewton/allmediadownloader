@@ -26,8 +26,9 @@ struct Group {
     codec: Option<String>,
     /// The bitrate of the best of those variants.
     kbps: u32,
-    /// The bitrate of a variant that plays nothing but a track of this group.
-    sound_kbps: Option<u32>,
+    /// The bitrates of the variants that play nothing but a track of this
+    /// group.
+    alone_kbps: Vec<Option<u32>>,
 }
 
 impl Group {
@@ -40,9 +41,12 @@ impl Group {
     }
 
     /// The bitrate of its track, where a variant states it: one without a
-    /// picture, for a group with a single track.
+    /// picture, for a group with a single track. Several such variants must
+    /// agree. If they don't, nothing says which of them is this track.
     fn stated_kbps(&self) -> Option<u32> {
-        self.sound_kbps.filter(|_| self.linked == 1 && !self.inside)
+        let (first, others) = self.alone_kbps.split_first()?;
+        let agree = others.iter().all(|kbps| kbps == first);
+        first.filter(|_| agree && self.linked == 1 && !self.inside)
     }
 }
 
@@ -108,7 +112,7 @@ fn groups(master: &MasterPlaylist) -> HashMap<&str, Group> {
             group.kbps = group.kbps.max(kbps.unwrap_or(0));
             let codecs = Codecs::of(&variant.codecs);
             if is_sound(variant, &codecs) {
-                group.sound_kbps = group.sound_kbps.max(kbps);
+                group.alone_kbps.push(kbps);
             }
             if group.codec.is_none() {
                 group.codec = codecs.audio;
@@ -411,6 +415,19 @@ mod tests {
             rates(&[one.clone(), video.clone(), alone.clone()]),
             [Some(130)]
         );
+        // Again on another server, and in another quality.
+        let copy = alone.replace("sound-only", "//b.example/sound-only");
+        let better = alone.replace("130000", "160000").replace("only", "hi");
+        assert_eq!(
+            rates(&[one.clone(), alone.clone(), copy.clone(), video.clone()]),
+            [Some(130)]
+        );
+        for text in [
+            [one.clone(), alone.clone(), better.clone(), video.clone()],
+            [one.clone(), better, copy, alone.clone()],
+        ] {
+            assert_eq!(rates(&text), [None]);
+        }
         // Of which of two tracks, it does not say.
         assert_eq!(rates(&[one, two, video, alone]), [None, None]);
     }
