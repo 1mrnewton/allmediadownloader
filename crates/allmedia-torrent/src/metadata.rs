@@ -88,8 +88,9 @@
 //! - A turn ends when the copy is complete, when nobody who adds to it can be
 //!   asked any more, or when nothing was added to it for 90 seconds while
 //!   others wait for theirs. A piece that a peer sends for its own copy again
-//!   counts as added too, but only eight times in a turn: a slow peer may have
-//!   been asked for so many before its turn, and answers them first.
+//!   counts as added too, but only as often in a turn as a peer may owe
+//!   answers: a slow one may have been asked for so many before its turn, and
+//!   sends them first.
 //! - An honest peer that answers in order and fills its own copy needs one
 //!   turn if it always sends the next piece in less than 70 seconds. A shared
 //!   copy needs one if there is a peer that is never silent for 10 seconds.
@@ -122,9 +123,12 @@
 //!   come from it for 10 seconds, however many answers it owes, so a slow peer
 //!   that keeps sending is not. A silent one gets one more request and twice
 //!   as long, as it may have forgotten the others. It never owes more than
-//!   eight answers: from then on it only gets the time. After the third
-//!   silence in a row it is given up, until something comes from it after all.
-//!   Its copy is kept until then, unless others need the memory.
+//!   eight answers, and never more than one above the number of pieces: from
+//!   then on it only gets the time. So a slow peer that is asked for the last
+//!   pieces again and again is not used up by that, however small the
+//!   dictionary. After the third silence in a row it is given up, until
+//!   something comes from it after all. Its copy is kept until then, unless
+//!   others need the memory.
 //! - It is not asked twice for the same piece while there is another. What it
 //!   owes is in its queue, and the same again would only make that longer.
 //! - Others are asked for a piece that was asked for 10 seconds ago, but

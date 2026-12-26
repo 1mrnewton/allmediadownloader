@@ -387,6 +387,8 @@ fn a_liar_with_nobody_beside_it_is_named_at_once() {
 #[derive(Debug, Clone, Copy)]
 struct Line {
     speed: u32,
+    /// It sends so many pieces at once before it is as slow as that.
+    rushes: u32,
     /// Every how many requests it forgets one; 0 is never.
     forgets: u32,
     /// The first piece it sends is false.
@@ -425,6 +427,7 @@ impl Line {
 fn line(speed: u32) -> Line {
     Line {
         speed,
+        rushes: 0,
         forgets: 0,
         lies: false,
         from: 0,
@@ -466,6 +469,8 @@ struct Sender {
     /// What we should have from it. When it is asked for one of them again,
     /// it knows that we threw its copy away.
     sent: BTreeSet<u32>,
+    /// How many pieces it has sent in all.
+    answered: u32,
     /// How often it has rejected since the last piece.
     rejected: u32,
 }
@@ -481,7 +486,8 @@ impl Sender {
         }
         let length = MetadataMessage::piece_len(size, *piece).expect("it is one of them");
         // A reject has next to no bytes.
-        let takes = f64::from(if *gives { length } else { 0 }) / f64::from(line.speed);
+        let is_quick = !gives || self.answered < line.rushes;
+        let takes = f64::from(if is_quick { 0 } else { length }) / f64::from(line.speed);
         self.through = line.through(now, takes);
         if self.is_stopping(line, size) && line.rejects == 0 {
             self.through += Duration::from_secs(9);
@@ -554,6 +560,9 @@ fn search(raw: &[u8], lines: &[Line]) -> End {
                     let gives = line.lies
                         || matches!(serve.answer(peer, piece), MetadataMessage::Data { .. });
                     sender.queue.push_back((piece, gives));
+                    let pieces = sizes[peer as usize].div_ceil(PIECE as u32) as usize;
+                    let owes = sender.queue.len();
+                    assert!(line.lies || owes <= 8.min(pieces + 1), "{lines:?}: {owes}");
                     if sender.queue.len() == 1 {
                         sender.start(line, sizes[peer as usize], now);
                     }
@@ -599,6 +608,7 @@ fn search(raw: &[u8], lines: &[Line]) -> End {
             continue;
         }
         sender.sent.insert(piece);
+        sender.answered += 1;
         sender.rejected = 0;
         sender.start(line, size, now);
         let start = piece as usize * PIECE;
@@ -615,16 +625,21 @@ fn search(raw: &[u8], lines: &[Line]) -> End {
 /// make it slower.
 #[test]
 fn slow_peers_that_answer_in_order_are_as_fast_as_their_lines() {
-    for raw in [info(20_000, 9), info(50_000, 9)] {
+    for raw in [500, 1_600, 4_000, 20_000, 50_000].map(|hashes| info(hashes, 9)) {
         let pieces = raw.len().div_ceil(PIECE) as u32;
         for speed in [100, 300, 500, 1_000, 1_600, 3_000, 4_000, 5_000, 50_000] {
             let (time, requests) = on_lines(&raw, &[line(speed)]);
             let best = raw.len() as f64 / f64::from(speed);
             assert!(time < best + 1.0, "{speed}: {time} s, not {best} s");
             // While it is silent it gets one more now and then, but it never
-            // owes more than eight.
-            let most = if speed > 1_700 { pieces } else { pieces + 16 };
+            // owes more than eight, or one more than there are.
+            let repeats = if speed > 1_700 { 0 } else { 8.min(pieces) };
+            let most = pieces + repeats;
             assert!(requests <= most, "{speed}: {requests} for {pieces} pieces");
+        }
+        if pieces < 25 {
+            // Too few to share them evenly.
+            continue;
         }
         for speeds in [
             &[500, 500, 500][..],
@@ -742,11 +757,20 @@ fn a_fast_peer_gets_the_memory_that_slow_ones_hold() {
 /// it took. The honest ones must not be asked for more than what one that
 /// allows everything four times gives out.
 fn found_after(raw: &[u8], liars: &[Line], honest: &[Line]) -> f64 {
-    let end = search(raw, &[liars, honest].concat());
-    assert!(end.found, "stopped at {} s: {liars:?}", end.seconds);
+    found_between(raw, liars, honest, &[])
+}
+
+/// The same with more liars after them.
+fn found_between(raw: &[u8], before: &[Line], honest: &[Line], after: &[Line]) -> f64 {
+    let lines = [before, honest, after].concat();
+    let end = search(raw, &lines);
+    assert!(end.found, "stopped at {} s: {lines:?}", end.seconds);
     let most = Serve::<Peer>::TIMES * raw.len().div_ceil(PIECE) as u32;
-    let asked = &end.asked[liars.len()..];
-    assert!(asked.iter().all(|asked| *asked <= most), "{asked:?}");
+    let asked = &end.asked[before.len()..][..honest.len()];
+    assert!(
+        asked.iter().all(|asked| *asked <= most),
+        "{asked:?}: {lines:?}"
+    );
     end.seconds
 }
 
@@ -876,9 +900,7 @@ fn liars_as_slow_as_an_honest_peer_do_not_shut_it_out() {
             for number in numbers {
                 let liars = vec![liar(piece_every(every)); number];
                 let time = found_after(raw, &liars, &[line(speed)]);
-                // The bound in the documentation of the module.
-                let most = (3 * number + 2) * 90 * (count + 9);
-                assert!(time < most as f64, "{speed}, {number}: {time} s");
+                assert!(time < bound(raw, number), "{speed}, {number}: {time} s");
                 // Every liar has a turn and sends all of it, at worst.
                 let alone = raw.len() as f64 / f64::from(speed);
                 let turns = (number * count) as f64 * f64::from(every.max(70));
@@ -897,6 +919,14 @@ fn liars_as_slow_as_an_honest_peer_do_not_shut_it_out() {
             }
         }
     });
+}
+
+/// The most seconds that a search may take once the last peer has come, by the
+/// documentation of the module, if so many others are there before the honest
+/// one is through.
+fn bound(raw: &[u8], others: usize) -> f64 {
+    let pieces = raw.len().div_ceil(PIECE);
+    ((3 * others + 2) * 90 * (pieces + 9)) as f64
 }
 
 /// Without an honest peer all of them are asked as often as they may be, and

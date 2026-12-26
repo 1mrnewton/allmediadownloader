@@ -12,9 +12,8 @@ use crate::{Info, InfoHash, metainfo};
 const MAX_OPEN: usize = 4;
 
 /// Requests that a peer may owe in all, with those that it was asked for
-/// because it was silent. A slow one is silent before every piece, so without
-/// a limit its queue would only grow. After an answer there is always room for
-/// one more, so one that forgot the others still gets it.
+/// because it was silent. A small dictionary has a lower limit: see
+/// [`max_owed`].
 const MAX_OWED: usize = 2 * MAX_OPEN;
 
 /// Peers that may be asked for the same piece at a time, when no other piece
@@ -214,6 +213,16 @@ impl Owed {
     }
 }
 
+/// How many requests a peer may owe in all if it claims this size. A slow one
+/// is silent before every piece, so without a limit its queue would only grow.
+/// Once all that is missing is in there, the rest is repeats, and an honest
+/// peer may give out everything only four times. So it is one more than there
+/// are pieces at most. After an answer there is always room for one more, so
+/// one that forgot the others still gets it.
+fn max_owed(size: u32) -> usize {
+    MAX_OWED.min(piece_count(size) as usize + 1)
+}
+
 #[derive(Debug)]
 struct Peer<K> {
     /// The size it claims.
@@ -296,7 +305,7 @@ impl<K: Copy + Eq> Peer<K> {
 
     /// True if it owes so much that not even silence gets it more.
     fn is_full(&self) -> bool {
-        self.owed.len() >= MAX_OWED
+        self.owed.len() >= max_owed(self.size)
     }
 
     /// When it has been silent once more, if anything is expected of it. That
@@ -658,7 +667,7 @@ impl<K: Copy + Ord> Fetch<K> {
     /// but no more than were in the queue when it began.
     fn has_repeated(&mut self, copy: CopyOf<K>) {
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.copy == copy)
-            && turn.repeats < MAX_OWED
+            && turn.repeats < max_owed(copy.0)
         {
             turn.repeats += 1;
             turn.grew = self.now;
