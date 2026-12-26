@@ -45,6 +45,7 @@ const LAYOUTS = [
   [1, "/v/film-1 late /v/hls/film-1/2500/index", 2, "/v/hls/film-1/2500/index"],
   [1, "/v/7 late /v/2500/7", 2, "/v/2500/7"],
   [1, "/v/film late //edge/x/film_720p", 2, "//edge/x/film_720p"],
+  [1, "/v/video-1 /v/cats /v/hls/video-1_2500 /v/hls/video-1_5000 late /v/hls/cats_2500 /v/hls/cats_5000", 4, "/v/hls/cats_5000"],
   [2, "/lists/42 /hls/42/720p /hls/42/1080p", 3, "/lists/42"],
   [2, "/lists/42 /hls/42/720p late /hls/42/1080p", 3, "/lists/42"],
   [2, "/lists/42 /hls/42/1 late /hls/42/2", 3, "/hls/42/2"],

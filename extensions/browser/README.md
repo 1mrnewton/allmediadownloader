@@ -226,6 +226,10 @@ One video is listed more than once:
    `/v/7`, late `/v/2500/7`. On a second server names never tell for that long:
    `/v/film`, late `//edge/x/film_720p`. The button sends the quality. Once one
    quality is known, the others belong to its master at any time.
+   So it is with the second of two videos whose masters are loaded at once, if it
+   starts later: `/v/video-1`, `/v/cats`, `/v/hls/video-1_2500`,
+   `/v/hls/video-1_5000`, late `/v/hls/cats_2500`, `/v/hls/cats_5000`. The first
+   video is one entry and the second is three, and the button sends the last.
 2. The qualities lie in quite another folder of the same server: `/lists/42`,
    `/hls/42/720p`, `/hls/42/1080p`. The button sends the master if the first
    quality is not late and they have sizes or bitrates in their names or
