@@ -54,8 +54,14 @@ To the extension:
 - Of the headers only `Referer`, `Origin`, `Cookie`, `Authorization`,
   `User-Agent`, `Accept` and `Accept-Language` go on to the app. The others
   are dropped without a word.
-- A page title of more than 2 KiB is cut. Every other text that is too long
-  is a `bad_request`.
+- `page_title` and `file_name` only help, and never cost the link. In both,
+  half of a surrogate pair (`"\ud83d"`, which JavaScript has where a script cut
+  an emoji in two) becomes U+FFFD, and so does a NUL in a title and any control
+  character in a name. One that is no text at all is dropped. A page title of
+  more than 2 KiB is cut.
+- `url` and `page_url` have to be right. A half pair, a control character or
+  more than 16 KiB in one of them is a `bad_request`, and so is every other text
+  that is too long.
 
 Stdout has nothing but these messages. Errors go to stderr, one line each,
 without a link, title or header in them. The program ends with code 0 when
