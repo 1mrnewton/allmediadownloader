@@ -14,7 +14,7 @@
 //! use allmedia_torrent::storage::{DiskStorage, Selection};
 //!
 //! # async fn download(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-//! let session = Session::start(SessionConfig::new(Net::new(NetConfig::default())?)).await?;
+//! let session = Session::start(SessionConfig::new(Net::new(&NetConfig::default())?)).await?;
 //!
 //! let metainfo = Metainfo::from_bytes(bytes)?;
 //! let storage = DiskStorage::open("downloads", metainfo.info(), Selection::all())?;
