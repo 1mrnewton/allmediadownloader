@@ -18,14 +18,18 @@ use crate::{Result, failure, paths, stop::Stop, ui};
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// What SQLite says about a file that is no database, or one that is broken,
-/// and about a database that isn't one of the core's. Of a file that is in
-/// use, that may not be read or that is on a full disk it says something else.
-const DAMAGED: [&str; 5] = [
+/// and about a database that isn't one of the core's. The last two: the number
+/// of its version is too low, so the core makes again what is there. Of a file
+/// that is in use, that may not be read or that is on a full disk it says
+/// something else.
+const DAMAGED: [&str; 7] = [
     "file is not a database",
     "unsupported file format",
     "malformed",
     "no such table: ",
     "no such column: ",
+    " already exists",
+    "duplicate column name: ",
 ];
 
 /// What the core says about a database whose version it doesn't know. A newer

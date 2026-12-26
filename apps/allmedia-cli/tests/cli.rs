@@ -2626,7 +2626,7 @@ mod interrupted {
         let sandbox = Sandbox::new("damaged");
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2"];
-        for (n, aside) in ["damaged", "damaged-2", "damaged-3"].iter().enumerate() {
+        for n in 1..=5 {
             let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
             stop_after(&sandbox, &server, &args, served + 2 * MIB)
                 .await
@@ -2638,16 +2638,24 @@ mod interrupted {
                     .find(|f| !f.contains("damaged"))
                     .unwrap(),
             );
-            // Text in its place, or only its first page is good, or the
-            // number of a format that SQLite doesn't have.
             let mut damaged = std::fs::read(&database).unwrap();
+            assert_eq!(damaged[60..64], [0, 0, 0, 2], "the version of the core's");
             match n {
-                0 => damaged = b"no database".into(),
-                1 => damaged[4096..].fill(b'x'),
-                _ => damaged[47] = 9,
+                // Text in its place, or only its first page is good.
+                1 => damaged = b"no database".into(),
+                2 => damaged[4096..].fill(b'x'),
+                // The number of a format that SQLite doesn't have.
+                3 => damaged[47] = 9,
+                // The version of the core's is too low. One that is too high
+                // can be right: `a_record_of_a_newer_version_is_named_and_stays`.
+                4 => damaged[63] = 0,
+                _ => damaged[63] = 1,
             }
             std::fs::write(&database, &damaged).unwrap();
-            let aside = database.with_extension(format!("{aside}.sqlite3"));
+            let aside = match n {
+                1 => database.with_extension("damaged.sqlite3"),
+                n => database.with_extension(format!("damaged-{n}.sqlite3")),
+            };
 
             let ran = sandbox.run(&args).ok();
             let said = format!(
