@@ -1183,7 +1183,7 @@ async fn a_speed_limit_is_shared_evenly_between_downloads() {
     let live = start("/live", "live.bin");
     let all = [&a, &b, &live];
 
-    // Divided by connections, the stream would get 6%.
+    // Divided by connections, the stream would get 6% at most.
     let length = Duration::from_secs(5);
     window("a third each", &all, LIMIT, length, |parts| {
         shared(parts, 0.25, 0.42)
