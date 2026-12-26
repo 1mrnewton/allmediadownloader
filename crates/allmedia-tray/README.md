@@ -7,7 +7,9 @@ not show through it.
 - **The menu is data.** `TrayState::menu` makes a tree of items from the state
   of the app, with every word and its place. It can be tested without a system.
 - **An open menu stays calm.** States can come as fast as they like. The system
-  hears of at most one change a second, and only of the items that differ.
+  hears of at most one change a second, and only of the items that differ. A
+  file that finishes changes the lines of "Recently finished" and takes none
+  out, because that would close the menu on macOS (see below).
 - **The icon is drawn in code**, on whole pixels, from the geometry of the mark.
   There are no picture files. On macOS it is a template image: black with alpha.
 - **Names come from servers**, so they lose their control characters and those
@@ -57,6 +59,27 @@ Read in the sources of `tray-icon` 0.29.0, `muda` 0.22.3, `ksni` 0.3.9 and
   not of the application.
 - The example compares the application's class, menu bar and delegate before the
   tray is made and after it is gone.
+
+**macOS: what closes an open menu**
+
+- `muda` ends the tracking of a menu whenever it drops one of its references to
+  it (`src/platform_impl/macos/mod.rs`, l. 112: `cancelTrackingWithoutAnimation`,
+  which "dismisses the menu immediately" as AppKit's `NSMenu.h` has it).
+  `Submenu::remove_at` makes such references for the time of the call (l. 472),
+  so taking an item out of a submenu closes the whole menu.
+  `Menu::remove_at` (l. 148) makes none, and neither do putting an item in and
+  changing one.
+- So the lines of "Recently finished" stay where they are and get another text.
+  Which file a line stands for is looked up when it is clicked.
+- When there are fewer files than before, the last lines do go, and an open menu
+  closes. `muda` has no way to hide an item, and a line for a file that is gone
+  would be worse. When it is the user who shortens the list, in the window, the
+  menu is closed already. An app that shortens it for another reason should know
+  this.
+- Counted on 26 December 2026 with a stand-in for that AppKit method: no call
+  for five files, a sixth and a seventh, another order, a new speed, and pause
+  to resume; two calls for each line that goes. With the menu open on the screen
+  it is not tried.
 
 **macOS: where the tray can be made**
 
