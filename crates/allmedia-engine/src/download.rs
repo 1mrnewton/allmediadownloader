@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{HostLimiter, HostPermit, Net, NetResponse, StatusCode, Url, header};
+use allmedia_net::{
+    HostLimiter, HostPermit, Net, NetError, NetResponse, RequestBuilder, SendOptions, StatusCode,
+    Url, header,
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::watch,
@@ -16,10 +19,10 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    EngineError, ProbeInfo, Progress, RateLimiter, RateShare, Segment, SegmentTable, Source,
-    SourceRequest,
+    EngineError, Packing, ProbeInfo, Progress, RateLimiter, RateShare, Segment, SegmentTable,
+    Source, SourceRequest,
     file::PartFile,
-    probe::{self, content_range_start, content_range_total},
+    probe::{self, Target, content_range_start, content_range_total},
     room,
     segments::SegmentIdx,
     traffic::{Doubt, MAX_REPEATS, Refusal, Refused, Traffic},
@@ -124,7 +127,9 @@ pub enum Outcome {
     Completed {
         /// Where the file is. Not always [`DownloadRequest::dest`]: if
         /// something was there by the end of the download, this is
-        /// `name (1).ext`, `name (2).ext`, and so on.
+        /// `name (1).ext`, `name (2).ext`, and so on. And if the server
+        /// sent the file packed although nobody asked for that, the name
+        /// says so: `name.ext.gz` ([`ProbeInfo::packed`]).
         path: PathBuf,
         bytes: u64,
     },
@@ -143,8 +148,9 @@ pub struct DownloadRequest {
     /// complete. If anything is here by then (a file, a folder, a link,
     /// also a broken one), it is left alone and the download gets the next
     /// free name, `name (1).ext` and so on, unless
-    /// [`DownloadOptions::replace`] is set. [`Outcome::Completed`] says
-    /// where the file is.
+    /// [`DownloadOptions::replace`] is set. A file the server has packed
+    /// ([`ProbeInfo::packed`]) gets `.gz` or the like at the end of the name
+    /// if it isn't there. [`Outcome::Completed`] says where the file is.
     ///
     /// A process killed in the instant in which the file gets its name can
     /// leave an empty file under it. The partial file is complete then, and
@@ -679,6 +685,11 @@ struct Ctx {
     global: RateShare,
     /// The size of the file.
     total: u64,
+    /// Whether ranges are fetched at the same time, so that each needs a
+    /// connection of its own ([`SendOptions::file_part`]). Not for a file
+    /// that is too small to be split: it can use the connection that is open
+    /// from the probe.
+    side_by_side: bool,
 }
 
 /// The request connections use now. `generation` goes up on each refresh,
@@ -686,6 +697,8 @@ struct Ctx {
 struct Current {
     req: SourceRequest,
     url: Url,
+    /// See [`ProbeInfo::left_origin`].
+    left_origin: bool,
     generation: u64,
     refreshes: u32,
     /// The `If-Range` value of range requests: the strong ETag this run's
@@ -813,6 +826,7 @@ async fn run_segmented(
         current: tokio::sync::Mutex::new(Current {
             req,
             url: info.url.clone(),
+            left_origin: info.left_origin,
             generation: 0,
             refreshes: 0,
             if_range: info
@@ -830,6 +844,7 @@ async fn run_segmented(
         options: opts.clone(),
         global: engine.global_limit.share(),
         total,
+        side_by_side: opts.connections > 1 && missing / 2 >= opts.min_split,
     });
 
     let mut workers = Workers {
@@ -858,12 +873,20 @@ async fn run_segmented(
     drop(ctx);
 
     let path = file
-        .finish(request.dest.clone(), opts.replace)
+        .finish(saved_as(request, info.packed), opts.replace)
         .await
         // Also a new name takes a little space.
         .map_err(|e| room::write_error(e, &part_path, 0))?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
+}
+
+/// Where the file goes: a name that says so, if the server packed it.
+fn saved_as(request: &DownloadRequest, packed: Option<Packing>) -> PathBuf {
+    match packed {
+        Some(packed) => packed.dest(&request.dest),
+        None => request.dest.clone(),
+    }
 }
 
 /// The connections of a download.
@@ -1254,6 +1277,7 @@ async fn refresh(ctx: &Ctx, worker: usize, seen: u64) -> Result<(), EngineError>
         cur.seat = Arc::new(Seat::take(&ctx.engine.net, &fresh.url)?);
     }
     cur.url = fresh.url.clone();
+    cur.left_origin = false;
     cur.req = fresh;
     cur.generation += 1;
     cur.refreshes += 1;
@@ -1261,6 +1285,14 @@ async fn refresh(ctx: &Ctx, worker: usize, seen: u64) -> Result<(), EngineError>
     ctx.shared.traffic.refreshed(worker, cur.generation);
     ctx.generation.send_replace(cur.generation);
     Ok(())
+}
+
+async fn send(
+    net: &Net,
+    request: RequestBuilder,
+    options: &SendOptions,
+) -> Result<NetResponse, NetError> {
+    net.send_with(request.build()?, options).await
 }
 
 async fn fetch_segment(
@@ -1282,7 +1314,7 @@ async fn fetch_segment(
     // between the grant and here) is given back, and the wait starts again
     // where the download is now. Otherwise the request would take a slot
     // of the new host that isn't counted as this download's.
-    let (req, url, generation, if_range, mut connection, Slot { seat, permit }) = loop {
+    let (req, (url, left_origin), generation, if_range, mut connection, slot) = loop {
         // From here to the end of the round the slot is held; a round that
         // doesn't end in a request gives it back.
         let held = match slot.take() {
@@ -1329,7 +1361,7 @@ async fn fetch_segment(
         if let Some(connection) = ctx.shared.traffic.ask(cur.generation, worker) {
             break (
                 cur.req.clone(),
-                cur.url.clone(),
+                (cur.url.clone(), cur.left_origin),
                 cur.generation,
                 cur.if_range.clone(),
                 connection,
@@ -1337,6 +1369,7 @@ async fn fetch_segment(
             );
         }
     };
+    let Slot { seat, permit } = slot;
     // Read after the wait: another connection may have taken the end of
     // this range meanwhile.
     let seg = ctx.shared.with_table(|t| t.segment(idx));
@@ -1349,7 +1382,14 @@ async fn fetch_segment(
     // `If-Range` tells the server which version we hold pieces of. If it has
     // another one it answers 200 with the whole file instead of a range from
     // the wrong file.
-    let mut builder = probe::build(net, &req, &url, Some(&range));
+    let to = Target {
+        url: &url,
+        left_origin,
+    };
+    let (mut builder, mut options) = probe::build(net, &req, to, Some(&range));
+    if ctx.side_by_side {
+        options = options.file_part();
+    }
     if let Some(tag) = &if_range {
         builder = builder.header(header::IF_RANGE, tag);
     }
@@ -1358,7 +1398,7 @@ async fn fetch_segment(
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
-        sent = permit.offer(net.send_builder(builder)) => sent,
+        sent = permit.offer(send(net, builder, &options)) => sent,
     };
     let mut res = match sent {
         Ok(res) => res,
@@ -1737,12 +1777,16 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
         permit = seat.connection() => permit?,
     };
-    let builder = probe::build(net, req, &info.url, None);
+    let to = Target {
+        url: &info.url,
+        left_origin: info.left_origin,
+    };
+    let (builder, options) = probe::build(net, req, to, None);
     let mut connection = (shared.traffic.ask(0, 0)).expect("it has nobody to wait for");
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
-        sent = permit.offer(net.send_builder(builder)) => sent,
+        sent = permit.offer(send(net, builder, &options)) => sent,
     };
     let mut res = sent.map_err(|e| {
         // No `Source::refresh` here: without ranges there's nothing to
@@ -1757,6 +1801,8 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     if let Some(total) = res.content_length() {
         shared.total.store(total, Ordering::Relaxed);
     }
+    // From this answer and not the probe's: its bytes are the file.
+    let packed = probe::info_from_response(&res).packed;
 
     let expected = shared.total.load(Ordering::Relaxed);
     if expected != UNKNOWN {
@@ -1826,7 +1872,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     }
     shared.total.store(offset, Ordering::Relaxed);
     let path = file
-        .finish(request.dest.clone(), request.options.replace)
+        .finish(saved_as(request, packed), request.options.replace)
         .await
         .map_err(|e| room::write_error(e, part_path, 0))?;
     info!(path = %path.display(), bytes = offset, "download complete");
@@ -2036,6 +2082,8 @@ mod tests {
         };
         let info = |last_modified: Option<&str>| ProbeInfo {
             url: Url::parse("http://site.example/f").unwrap(),
+            left_origin: false,
+            packed: None,
             total: Some(1000),
             ranges: true,
             etag: Some("\"new\"".into()),

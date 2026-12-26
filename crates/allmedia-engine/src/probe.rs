@@ -3,21 +3,21 @@
 
 use std::time::Duration;
 
-use allmedia_net::{Net, NetError, NetResponse, StatusCode, Url, header};
+use allmedia_net::{Net, NetError, NetResponse, SendOptions, StatusCode, Url, header};
 use percent_encoding::percent_decode_str;
 use tracing::debug;
 
-use crate::{EngineError, SourceRequest, source::is_credential};
+use crate::{EngineError, Packing, SourceRequest};
 
 /// What the server said about a file before downloading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeInfo {
     /// URL after redirects. Connections use this directly, so redirects
-    /// aren't followed again by every connection. If it is on another host
-    /// than the source's link, the source's `Cookie`, `Authorization` and
-    /// `Proxy-Authorization` headers are not sent to it, and neither are a
-    /// user name and password written into the source's link. Those two are
-    /// never part of this address.
+    /// aren't followed again by every connection. If it is on another origin
+    /// than the source's link, or [`ProbeInfo::left_origin`] is set, none of
+    /// the source's headers are sent to it, and neither are a user name and
+    /// password written into the source's link. Those two are never part of
+    /// this address.
     ///
     /// A redirect can name a login of its own
     /// (`Location: https://user:password@host/file`). That one is part of
@@ -25,6 +25,10 @@ pub struct ProbeInfo {
     /// errors and log lines leave it out. Do the same before showing the
     /// address anywhere.
     pub url: Url,
+    /// A redirect led to another origin, and a later one perhaps back again.
+    /// The source's headers stayed behind there, and the file was found
+    /// without them.
+    pub left_origin: bool,
     /// Size in bytes, if the server said.
     pub total: Option<u64>,
     /// The server honours `Range` requests, so the file can be split across
@@ -34,8 +38,14 @@ pub struct ProbeInfo {
     pub last_modified: Option<String>,
     /// A safe filename from `Content-Disposition` or the URL. If that has no
     /// extension, it gets the one of the `Content-Type`, for a few types
-    /// that leave no doubt.
+    /// that leave no doubt. A file the server has packed gets the extension
+    /// that says so ([`ProbeInfo::packed`]).
     pub filename: String,
+    /// The server sends the file packed although it was asked not to, and
+    /// the file isn't a packed one by its own name or type. The packed bytes
+    /// are what is downloaded, and [`ProbeInfo::total`] counts them.
+    /// `None`: what is sent is the file.
+    pub packed: Option<Packing>,
 }
 
 impl ProbeInfo {
@@ -45,39 +55,58 @@ impl ProbeInfo {
     }
 }
 
-/// Builds a request with the source's headers and no compression. Compression
-/// is turned off on purpose: byte offsets must match the file on disk.
+/// Headers the engine sets itself. One from the source would be a second.
+const OWN: [header::HeaderName; 3] = [header::ACCEPT_ENCODING, header::RANGE, header::IF_RANGE];
+
+/// Where a request for the file goes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Target<'a> {
+    /// The source's own link, or the address that link redirected to
+    /// ([`ProbeInfo::url`]).
+    pub(crate) url: &'a Url,
+    /// See [`ProbeInfo::left_origin`].
+    pub(crate) left_origin: bool,
+}
+
+/// Builds a request with the source's headers and no compression, and says
+/// how it is to be sent. Compression is turned off on purpose: byte offsets
+/// must match the file on disk.
 ///
-/// `url` is where the request goes. It is the source's own link, or the
-/// address that link redirected to ([`ProbeInfo::url`]). The source's
-/// headers were given for its own link: when `url` is on another host (or
-/// port, or scheme), the ones that carry credentials stay behind, as they do
-/// when the HTTP client follows the redirect itself.
+/// The source's headers were given for its own link. When the request goes to
+/// another origin (scheme, host or port) they are left out, and when a
+/// redirect takes it to one the HTTP client drops them. So the second server
+/// never gets them, whoever follows the redirect.
 ///
 /// A user name and password written into the source's link
-/// (`https://user:password@host/file`) are credentials of the same kind.
+/// (`https://user:password@host/file`) are treated the same.
 /// They go out as an `Authorization: Basic` header on every request to the
 /// link's own host, the probe as much as each range, and never as part of
 /// the address, so no error or log line that names the address shows them.
 pub(crate) fn build(
     net: &Net,
     req: &SourceRequest,
-    url: &Url,
+    to: Target<'_>,
     range: Option<&str>,
-) -> allmedia_net::RequestBuilder {
-    let other_host = !same_host(&req.url, url);
+) -> (allmedia_net::RequestBuilder, SendOptions) {
+    let is_home = !to.left_origin && req.url.origin() == to.url.origin();
     // An address that names its own login (a redirect may) uses that one.
-    let login = Login::of(url).or_else(|| Login::of(&req.url).filter(|_| !other_host));
+    let login = Login::of(to.url).or_else(|| Login::of(&req.url).filter(|_| is_home));
     let mut b = net
-        .get(without_login(url))
+        .get(without_login(to.url))
         .header(header::ACCEPT_ENCODING, "identity");
+    let mut options = SendOptions::new().file();
     let mut authorized = false;
-    for (k, v) in &req.headers {
-        if other_host && is_credential(k) {
-            continue;
+    if is_home {
+        let is_own = |name: &str| {
+            OWN.iter()
+                .any(|own| name.eq_ignore_ascii_case(own.as_str()))
+        };
+        let headers = req.headers.iter().map(|(k, v)| (k.trim(), v));
+        for (name, value) in headers.filter(|(name, _)| !is_own(name)) {
+            authorized |= name.eq_ignore_ascii_case("authorization");
+            b = b.header(name, value.as_str());
+            options = options.for_origin([name]);
         }
-        authorized |= k.trim().eq_ignore_ascii_case("authorization");
-        b = b.header(k.as_str(), v.as_str());
     }
     // An `Authorization` header the source gave outranks the link's login:
     // a server reads only one.
@@ -87,7 +116,7 @@ pub(crate) fn build(
     if let Some(range) = range {
         b = b.header(header::RANGE, range);
     }
-    b
+    (b, options)
 }
 
 /// The user name and password written into a link.
@@ -121,16 +150,6 @@ pub(crate) fn without_login(url: &Url) -> Url {
     url
 }
 
-/// Same scheme, host and port (the default port counts when none is
-/// written). Another port is another server, and the same server over plain
-/// HTTP is no place for what was given to it over HTTPS: neither gets the
-/// credentials.
-fn same_host(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
 /// How long to wait before a refused probe is repeated.
 const PROBE_WAITS: [Duration; 3] = [
     Duration::from_millis(500),
@@ -162,15 +181,20 @@ pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, E
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
 /// support and the full size in one round trip; a `200` means no ranges.
 async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
-    let res = match net
-        .send_builder(build(net, req, &req.url, Some("bytes=0-0")))
-        .await
-    {
+    let to = Target {
+        url: &req.url,
+        left_origin: false,
+    };
+    let send = async |range| {
+        let (request, options) = build(net, req, to, range);
+        net.send_with(request.build()?, &options).await
+    };
+    let res = match send(Some("bytes=0-0")).await {
         Ok(res) => res,
         // An empty file has no byte 0, so a correct server answers 416.
         // Ask again without a range.
         Err(NetError::Status { status, .. }) if status == StatusCode::RANGE_NOT_SATISFIABLE => {
-            net.send_builder(build(net, req, &req.url, None)).await?
+            send(None).await?
         }
         Err(e) => return Err(e.into()),
     };
@@ -179,7 +203,7 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     Ok(info_from_response(&res))
 }
 
-fn info_from_response(res: &NetResponse) -> ProbeInfo {
+pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
     let headers = res.headers();
     let text = |name: header::HeaderName| {
         headers
@@ -208,15 +232,30 @@ fn info_from_response(res: &NetResponse) -> ProbeInfo {
         .map(|n| sanitize_filename(&n))
         .find(|n| !n.is_empty())
         .unwrap_or_else(|| "download".to_owned());
-    let filename = with_extension(filename, text(header::CONTENT_TYPE).as_deref());
+    let content_type = text(header::CONTENT_TYPE);
+    let filename = with_extension(filename, content_type.as_deref());
+    let packed = Packing::of(
+        &filename,
+        content_type.as_deref(),
+        text(header::CONTENT_ENCODING).as_deref(),
+    );
+    let filename = match packed {
+        Some(packed) => shorten(
+            &format!("{filename}{}", packed.extension()),
+            MAX_FILENAME_BYTES,
+        ),
+        None => filename,
+    };
 
     ProbeInfo {
         url: res.url().clone(),
+        left_origin: res.left_origin(),
         total,
         ranges,
         etag: text(header::ETAG),
         last_modified: text(header::LAST_MODIFIED),
         filename,
+        packed,
     }
 }
 
@@ -579,23 +618,37 @@ mod tests {
     }
 
     fn headers_sent(from: &str, to: &str) -> Vec<String> {
+        headers_sent_after(from, to, false)
+    }
+
+    fn headers_sent_after(from: &str, to: &str, left_origin: bool) -> Vec<String> {
         let net = Net::new(&allmedia_net::NetConfig::default()).unwrap();
         let req = SourceRequest::new(Url::parse(from).unwrap())
             .header("Cookie", "a=1")
             .header("AUTHORIZATION", "Bearer x")
             .header("proxy-authorization", "Basic x")
             .header("Referer", "https://site.example/page")
-            .header("User-Agent", "test");
-        let built = build(&net, &req, &Url::parse(to).unwrap(), Some("bytes=0-0"))
-            .build()
-            .unwrap();
+            .header("User-Agent", "test")
+            .header(" Range ", "bytes=5-")
+            .header("Accept-Encoding", "br");
+        let to = Url::parse(to).unwrap();
+        let to = Target {
+            url: &to,
+            left_origin,
+        };
+        let (built, _) = build(&net, &req, to, Some("bytes=0-0"));
+        let built = built.build().unwrap();
+        // The engine's own are there once, as it set them.
+        assert_eq!(built.headers()[header::RANGE], "bytes=0-0");
+        assert_eq!(built.headers()[header::ACCEPT_ENCODING], "identity");
+        assert_eq!(built.headers().len(), built.headers().keys_len());
         let mut names: Vec<String> = built.headers().keys().map(|k| k.to_string()).collect();
         names.sort();
         names
     }
 
     #[test]
-    fn credentials_go_only_to_the_host_they_were_given_for() {
+    fn headers_go_only_to_the_origin_they_were_given_for() {
         let all = [
             "accept-encoding",
             "authorization",
@@ -605,7 +658,7 @@ mod tests {
             "referer",
             "user-agent",
         ];
-        let without = ["accept-encoding", "range", "referer", "user-agent"];
+        let without = ["accept-encoding", "range"];
         let from = "https://site.example/get?id=1";
 
         assert_eq!(headers_sent(from, from), all);
@@ -620,6 +673,8 @@ mod tests {
             without
         );
         assert_eq!(headers_sent(from, "http://site.example/file"), without);
+        // Back at the link's origin, but by way of another.
+        assert_eq!(headers_sent_after(from, from, true), without);
         // Same host and port, but no longer encrypted.
         let secure = "https://site.example:8443/get";
         assert_eq!(
@@ -633,9 +688,12 @@ mod tests {
     /// `build` makes for `to`, from a source at `from`.
     fn login_sent(from: SourceRequest, to: &str) -> (String, Vec<String>) {
         let net = Net::new(&allmedia_net::NetConfig::default()).unwrap();
-        let built = build(&net, &from, &Url::parse(to).unwrap(), None)
-            .build()
-            .unwrap();
+        let to = Url::parse(to).unwrap();
+        let to = Target {
+            url: &to,
+            left_origin: false,
+        };
+        let built = build(&net, &from, to, None).0.build().unwrap();
         let sent = built
             .headers()
             .get_all(header::AUTHORIZATION)
