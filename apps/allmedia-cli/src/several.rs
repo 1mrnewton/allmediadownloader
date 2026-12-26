@@ -11,6 +11,8 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    io::ErrorKind,
+    path::Path,
     time::Duration,
 };
 
@@ -22,7 +24,9 @@ use tokio::time::{Instant, timeout_at};
 use crate::{
     dest::{Dest, options_key},
     failure::{self, Failed, Left},
-    get::{Command, End, downloading, is_finished, no_sound, of_total, started_over},
+    get::{
+        Command, End, downloading, folder_is_gone, is_finished, no_sound, of_total, started_over,
+    },
     items::Items,
     log,
     session::{Answer, Next, Session},
@@ -64,7 +68,8 @@ impl Row {
         }
     }
 
-    /// Something was written for it, in this run or an earlier one.
+    /// Something was written for it, in this run or an earlier one. The
+    /// folder to save into was there then.
     fn has_begun(&self) -> bool {
         self.told || self.had_data || self.job.state == JobState::Completed
     }
@@ -536,16 +541,22 @@ impl<'a, 'f> Several<'a, 'f> {
             self.session.say(format_args!("Not begun: {waiting}"));
         }
         let folder = self.command.dest.folder();
+        let is_folder_gone = has_begun && !folder.is_dir();
+        let shown = folder.display();
         let next = match self.session.unsaved() {
             _ if !keep && !has_begun => "Cancelled before anything was downloaded.".to_owned(),
+            _ if !keep && is_folder_gone => folder_is_gone(folder),
             _ if !keep => "Stopped. Nothing could be kept, so the next run starts over.".to_owned(),
             Some(why) => {
-                format!("The progress couldn't be saved: {why}. The next run may start over.")
+                let gone = match is_folder_gone {
+                    true => format!("The folder {shown} is gone. "),
+                    false => String::new(),
+                };
+                format!("{gone}The progress couldn't be saved: {why}. The next run may start over.")
             }
-            None if !folder.is_dir() => format!(
-                "Paused. The folder {} isn't there now; when it is back, \
-                 the same command goes on from here.",
-                folder.display()
+            None if is_folder_gone => format!(
+                "Stopped. The folder {shown} is gone. If it comes back, the same command goes \
+                 on with what is in it; if not, it starts over."
             ),
             None => "Paused. Run the same command again to go on from here.".to_owned(),
         };
@@ -623,6 +634,11 @@ impl<'a, 'f> Several<'a, 'f> {
             };
         }
         let place = match &row.job.dest {
+            // It can be long ago that it was complete.
+            Some(saved) if is_gone(saved) => Err(format!(
+                "{} was saved, and isn't there any more",
+                self.command.dest.shown(saved).display()
+            )),
             Some(saved) => self.command.dest.place(saved),
             None => Err("the core didn't say where it saved the file".into()),
         };
@@ -699,6 +715,12 @@ struct Ended {
 
 fn is_running(state: &JobState) -> bool {
     matches!(state, JobState::Downloading | JobState::Finalizing)
+}
+
+/// A file that can't be looked at just now is not gone.
+fn is_gone(file: &Path) -> bool {
+    let found = file.symlink_metadata();
+    found.is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 fn items_in_words(n: usize) -> String {

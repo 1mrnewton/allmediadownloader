@@ -318,12 +318,7 @@ impl Run<'_, '_> {
             // It went away in the middle of the download, and what was
             // downloaded with it.
             _ if left == Left::Nothing && self.had_folder && !self.dest.folder().is_dir() => {
-                let folder = self.dest.folder().display();
-                self.session.say(format_args!(
-                    "Stopped. The folder {folder} is gone, so nothing could be kept, and the \
-                     same command starts over. If the folder is on a disk that is not \
-                     connected, connect that first."
-                ));
+                self.session.say(folder_is_gone(self.dest.folder()));
             }
             Some(why) if left == Left::There || was_running => self.session.say(format_args!(
                 "Stopped at {}, but the progress couldn't be saved: {why}. \
@@ -437,6 +432,16 @@ pub(crate) fn no_sound(job: &JobView, asked: Option<&str>) -> Option<String> {
         "Note: this format is the picture alone, so the file will have no sound. \
          If the page has sound, {add} to get both."
     ))
+}
+
+/// What to say after Ctrl-C when the folder went away in the middle of the
+/// download, and all that was downloaded with it.
+pub(crate) fn folder_is_gone(folder: &Path) -> String {
+    format!(
+        "Stopped. The folder {} is gone, so nothing could be kept, and the same command starts \
+         over. If the folder is on a disk that is not connected, connect that first.",
+        folder.display()
+    )
 }
 
 /// Where the core puts the file, or as much of that as is known.

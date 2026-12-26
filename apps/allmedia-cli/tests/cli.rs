@@ -1502,6 +1502,30 @@ async fn one_item_that_fails_leaves_the_others_and_is_tried_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_finished_item_that_is_gone_is_not_called_saved() {
+    let (media, link, bodies) = five_clips(2 * MIB).await;
+    let sandbox = Sandbox::new("items-moved");
+    let args = ["get", &link, "--items", "2,4"];
+    let gate = media.hold("/clip-4.mp4", 0);
+    let child = sandbox.command(&args).spawn().unwrap();
+    gate.holds(1).await;
+    let is_whole = |file: &String| !file.ends_with(".amdpart");
+    let first = sandbox.files("out").into_iter().find(is_whole).unwrap();
+    let first = sandbox.path("out").join(first);
+    std::fs::remove_file(&first).unwrap();
+    gate.open();
+    let ran = finish(child).fails_with("error: 1 of 2 items failed: 2\n");
+    let gone = format!(
+        "\nItem 2: failed: {} was saved, and isn't there any more\n",
+        first.display()
+    );
+    assert!(ran.err.contains(&gone), "{}", ran.err);
+    assert_saved(&ran.err, &bodies, &[4]);
+    let ran = sandbox.run(&args).ok();
+    assert_saved(&ran.err, &bodies, &[2, 4]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_item_that_is_a_list_itself_counts_as_one() {
     let (media, _, bodies) = five_clips(100 * KIB).await;
     let clip = |n: usize| media.url_for(&format!("/clip-{n}.mp4"));
@@ -2181,6 +2205,58 @@ mod interrupted {
         })
         .await;
         ran
+    }
+
+    /// The folder goes away while one of the items is downloaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_whose_folder_went_away_are_told_as_they_are() {
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        let sandbox = Sandbox::new("items-folder-gone");
+        let (out, away) = (sandbox.path("out"), sandbox.path("away"));
+        let shown = out.display();
+        let args = ["get", &link, "--items", "2,4-5", "-c", "1"];
+        let lost = |item| {
+            format!("\nItem {item}: stopped; nothing could be kept, so it starts over\nNot begun: ")
+        };
+        let not_there = " was saved, and isn't there any more\n";
+        let wrong = |ran: &Ran| {
+            ["Cancelled", "Paused", ": saved "]
+                .into_iter()
+                .find(|words| ran.err.contains(words))
+        };
+
+        // The first of them, so there is nothing for the next run.
+        let delete = || std::fs::remove_dir_all(&out).unwrap();
+        let ran = stop_at_clip(&sandbox, &media, &args, 2, delete).await;
+        let end = format!(
+            "{}4-5\nStopped. The folder {shown} is gone, so nothing could be kept, ",
+            lost(2)
+        );
+        assert!(ran.err.contains(&end), "{}", ran.err);
+        assert_eq!(wrong(&ran), None, "{}", ran.err);
+        assert_eq!(sandbox.files(""), [""; 0]);
+
+        // The second. The first is complete, and went with the folder.
+        let ran = stop_at_clip(&sandbox, &media, &args, 4, delete).await;
+        let end = format!(
+            "{not_there}{}5\nStopped. The folder {shown} is gone. If it comes back, ",
+            &lost(4)[1..]
+        );
+        assert!(ran.err.contains(&end), "{}", ran.err);
+        assert!(ran.err.contains("\nItem 2: failed: "), "{}", ran.err);
+        assert_eq!(wrong(&ran), None, "{}", ran.err);
+        assert_eq!(sandbox.databases().len(), 1);
+
+        // It comes back, and what was complete is used.
+        let asked = || media.state.requests_to("/clip-2.mp4").len();
+        let hide = || std::fs::rename(&out, &away).unwrap();
+        stop_at_clip(&sandbox, &media, &args, 4, hide).await;
+        std::fs::rename(&away, &out).unwrap();
+        let before = asked();
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[2, 4, 5]);
+        assert_eq!(asked(), before);
+        assert!(sandbox.files("data").is_empty());
     }
 
     /// Without ranges a server can't go on in the middle of a file.
