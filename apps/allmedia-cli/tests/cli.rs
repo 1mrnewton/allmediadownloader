@@ -2152,6 +2152,20 @@ async fn a_file_the_server_packs_gets_its_ending_after_an_exact_name() {
     assert_eq!(std::fs::read(&out).unwrap(), *server.body);
 }
 
+/// The same for one item of a list.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_the_server_packs_gets_its_ending_too() {
+    let (media, link, bodies) = five_clips(20 * KIB).await;
+    media.set_header("/clip-3.mp4", "Content-Encoding", "gzip");
+    let sandbox = Sandbox::new("packed-item");
+    let one = sandbox.path("out/one.mp4");
+    let args = ["get", &link, "--items", "3", "-o", one.to_str().unwrap()];
+    let ran = sandbox.run(&args).ok();
+    assert_saved(&ran.err, &bodies, &[3]);
+    assert!(ran.err.contains(PACKED), "{}", ran.err);
+    assert_eq!(sandbox.files("out"), ["one.mp4.gz"]);
+}
+
 /// Ctrl-C can only be sent with the tools at hand on Unix.
 #[cfg(unix)]
 mod interrupted {
