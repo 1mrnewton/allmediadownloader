@@ -11,7 +11,8 @@ const MAX_MESSAGE: usize = 300;
 #[derive(Debug)]
 pub enum Failure {
     /// An answer all the same: the script says why there is nothing to get, or
-    /// the site could not be reached. The built-in extractor is not asked.
+    /// the host of the link could not be reached. The built-in extractor is
+    /// not asked.
     Site(ExtractError),
     /// The script is no use for this link. The built-in extractor is tried.
     Script(Fault),
@@ -31,6 +32,9 @@ pub enum Fault {
     /// It asked for a link it may not ask, or was led to one. Holds the link
     /// without its query.
     NotAllowed(String),
+    /// A host other than that of the link gave no whole reply. Holds the
+    /// reason, without the query of a link.
+    NoReply(String),
     /// Something is larger than allowed: what, and how many bytes it may have.
     TooLarge(&'static str, usize),
     /// It still wanted to make a request at its last step.
@@ -50,6 +54,7 @@ impl fmt::Display for Fault {
             Self::Sandbox(e) => e.to_string(),
             Self::Answer(what) => format!("the script's answer can't be used: {what}"),
             Self::NotAllowed(link) => format!("the script may not ask {link}"),
+            Self::NoReply(why) => format!("the script got no reply: {why}"),
             Self::TooLarge(what, most) => format!("{what} is larger than {most} bytes"),
             Self::TooManySteps(most) => format!("the script came to no end in {most} steps"),
             Self::TooSlow(most) => format!("the script came to no end in {most:?}"),

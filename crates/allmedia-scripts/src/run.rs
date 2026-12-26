@@ -1,6 +1,6 @@
 //! One step of a script in the sandbox, and the requests in between.
 
-use allmedia_extract::{ExtractCx, Extraction, Url};
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, Url};
 use allmedia_js::{JsError, Limits as SandboxLimits, Sandbox, Value};
 use allmedia_net::{
     NetResponse, decode_text,
@@ -99,6 +99,13 @@ impl ScriptedExtractor {
         };
         let Request { url, headers, body } = request;
         may_ask(&url)?;
+        // The site is out of reach, or only a host the script names: one that
+        // is mistyped or gone, and that the built-in extractor may not need.
+        let is_the_site = url.host() == link.host();
+        let no_reply = |error: ExtractError| match is_the_site {
+            true => Failure::Site(error),
+            false => Fault::NoReply(error.to_string()).into(),
+        };
         let headers: Vec<_> = headers
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
@@ -107,13 +114,17 @@ impl ScriptedExtractor {
             None => cx.get_any(&url, &headers).await,
             Some(body) => cx.post_any(&url, &headers, body).await,
         };
-        let reply = reply.map_err(Failure::Site)?;
+        let reply = reply.map_err(no_reply)?;
         // The client follows redirects and tells only where they ended.
         may_ask(reply.url())?;
-        self.read(reply).await
+        self.read(reply, no_reply).await
     }
 
-    async fn read(&self, mut reply: NetResponse) -> Result<Value, Failure> {
+    async fn read(
+        &self,
+        mut reply: NetResponse,
+        no_reply: impl Fn(ExtractError) -> Failure,
+    ) -> Result<Value, Failure> {
         let status = f64::from(reply.status().as_u16());
         let url = without_login(reply.url());
         let headers = visible(reply.headers());
@@ -122,7 +133,7 @@ impl ScriptedExtractor {
         let too_large = || Failure::from(Fault::TooLarge("a reply to the script", most));
         let mut body = Vec::new();
         loop {
-            let chunk = reply.chunk().await.map_err(|e| Failure::Site(e.into()))?;
+            let chunk = reply.chunk().await.map_err(|e| no_reply(e.into()))?;
             let Some(chunk) = chunk else { break };
             if body.len() + chunk.len() > most {
                 return Err(too_large());

@@ -256,6 +256,8 @@ why only scripts signed by the maintainer are run.
 
 After the error `changed`, and after everything that is the script's own fault:
 an exception, a limit, an answer the contract does not have, a request to a host
-that is not listed. Another error is an answer like any other, and so is a site
-that can't be reached. `ScriptedExtractor::run` runs a script without the
+that is not listed. Also when another host than that of the link gives no reply:
+a listed API can be mistyped or gone while the site still works. If the host of
+the link itself can't be reached, that is the answer, and so is every other
+error of the script. `ScriptedExtractor::run` runs a script without the
 built-in extractor behind it and tells which of these it was.

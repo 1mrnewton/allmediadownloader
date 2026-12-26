@@ -4,10 +4,12 @@
 
 mod support;
 
-use allmedia_extract::{ExtractError, Extraction, Url};
-use allmedia_scripts::{Failure, Fault};
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, Url};
+use allmedia_net::{Net, NetConfig, RetryPolicy};
+use allmedia_scripts::{Failure, Fault, extractors, with_scripts};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
-use support::{cx, is_built_in, limits, registry, script, url};
+use serde_json::json;
+use support::{app, builtin, cx, is_built_in, limits, open, payload, registry, script, url};
 
 /// Asks for `link` and gives back all it is told, as the description.
 fn tells_all(link: &str) -> String {
@@ -142,6 +144,42 @@ async fn a_refusal_of_the_site_is_a_reply_and_no_connection_is_an_error() {
         .await;
     let is_net = matches!(result, Err(Failure::Site(ExtractError::Net(_))));
     assert!(is_net, "{result:?}");
+}
+
+/// Nothing leaves this machine: the way out is a proxy that is not there.
+#[tokio::test]
+async fn an_api_that_gives_no_reply_leaves_the_link_to_the_built_in_extractor() {
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = url(&format!("http://{}", free.local_addr().unwrap()));
+    drop(free);
+    let net = Net::new(&NetConfig {
+        proxy: Some(proxy),
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    });
+    let cx = ExtractCx::new(net.unwrap());
+
+    let mut payload = payload(&tells_all("https://api.site.example/v?key=k3y"));
+    payload["scripts"][0]["links"] = json!(["site.example"]);
+    payload["scripts"][0]["requests"] = json!(["site.example"]);
+    let (scripts, builtin) = (open(&payload), builtin("site.example"));
+    let alone = extractors(&scripts, app(), &builtin, limits()).remove(0);
+    let registry = with_scripts(&scripts, app(), &builtin, limits());
+
+    let link = url("https://site.example/v");
+    match alone.run(&cx, &link).await {
+        Err(Failure::Script(fault @ Fault::NoReply(_))) => {
+            assert!(!fault.to_string().contains("k3y"), "{fault}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let result = registry.extract(&cx, &link).await;
+    assert!(is_built_in(&result), "{result:?}");
+
+    // For a link to that host it is the site that can't be reached.
+    let link = url("https://api.site.example/v");
+    let result = registry.extract(&cx, &link).await;
+    assert!(matches!(result, Err(ExtractError::Net(_))), "{result:?}");
 }
 
 /// No globals, no functions of ours: a step knows its input and nothing else.
