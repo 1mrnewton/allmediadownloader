@@ -1,7 +1,10 @@
 //! Reads the `Content-Disposition` header (RFC 6266): whether what the server
 //! sends is a file to save, and what it calls it.
 
+use encoding_rs::{Encoding, WINDOWS_1252};
 use percent_encoding::percent_decode_str;
+
+use crate::charset::by_label;
 
 /// Whether a `Content-Disposition` says that the reply is a file to save and
 /// not something to show: its type is `attachment`, in any case. Some servers
@@ -44,18 +47,23 @@ pub fn disposition_names(header: &[u8]) -> Vec<String> {
 }
 
 /// The text of a name that doesn't say what charset it is in: one in a header
-/// or a link. It is UTF-8 or, on older servers, ISO-8859-1. Text in the latter
+/// or a link. It is UTF-8 or, on older servers, ISO-8859-1 (read as the web
+/// reads it: as windows-1252, which has a few signs more). Text in the latter
 /// is almost never valid UTF-8 by accident.
 pub fn text_of_name(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
-        Err(_) => latin1(bytes),
+        Err(_) => {
+            let (text, _) = WINDOWS_1252.decode_without_bom_handling(bytes);
+            text.into_owned()
+        }
     }
 }
 
-/// Decodes ISO-8859-1, in which every byte is the character of that number.
-fn latin1(bytes: &[u8]) -> String {
-    bytes.iter().copied().map(char::from).collect()
+/// `None` if the bytes mean nothing in this charset.
+fn decode(charset: &'static Encoding, bytes: &[u8]) -> Option<String> {
+    let text = charset.decode_without_bom_handling_and_without_replacement(bytes)?;
+    Some(text.into_owned())
 }
 
 fn says_something(name: &str) -> bool {
@@ -64,20 +72,14 @@ fn says_something(name: &str) -> bool {
 
 /// The name in the value of a `filename*`: a charset, a language and the
 /// percent-encoded name, with a `'` between them (RFC 8187). `None` if it is
-/// anything else, or in a charset other than the two the standards name.
+/// anything else, or not in the charset it says.
 fn extended_name(value: &str) -> Option<String> {
     // Quotes don't belong here, but some servers put them.
     let value = unquote(value);
     let mut parts = value.splitn(3, '\'');
     let (charset, _language, name) = (parts.next()?, parts.next()?, parts.next()?);
-    if charset.eq_ignore_ascii_case("utf-8") {
-        let name = percent_decode_str(name).decode_utf8().ok()?;
-        Some(name.into_owned())
-    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
-        Some(latin1(&percent_decode_str(name).collect::<Vec<u8>>()))
-    } else {
-        None
-    }
+    let name: Vec<u8> = percent_decode_str(name).collect();
+    decode(by_label(charset.as_bytes())?, &name)
 }
 
 /// Splits on `;` outside double quotes.

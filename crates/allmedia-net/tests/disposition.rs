@@ -42,6 +42,9 @@ fn names_that_say_their_charset() {
         ("UTF-8''%E2%82%AC%20rates.mp4", "€ rates.mp4"),
         ("utf-8'en'na%C3%AFve%27s+1.zip", "naïve's+1.zip"),
         ("ISO-8859-1''na%EFve.zip", "naïve.zip"),
+        ("iso-8859-1'en'%93Hi%94%20%A3.zip", "“Hi” £.zip"),
+        ("Shift_JIS'ja'%93%FA%96%7B.zip", "日本.zip"),
+        ("GB2312''%D6%D0%CE%C4.zip", "中文.zip"),
         ("\"UTF-8''a%20b.deb\"", "a b.deb"),
     ] {
         // The better name, wherever it stands.
@@ -64,6 +67,7 @@ fn a_name_that_cannot_be_read_does_not_cost_the_plain_one() {
         "''na%C3%AFve.zip",
         "UTF-8'na%C3%AFve.zip",
         "UTF-8''na%EFve.zip",
+        "Shift_JIS''%93.zip%93",
         "UTF-8''",
         "UTF-8''..",
         "naive.zip",
@@ -81,6 +85,9 @@ fn raw_bytes() {
     assert_eq!(name(utf8).as_deref(), Some("naïve 日本.zip"));
     let latin1 = b"attachment; filename=\"na\xEFve \xA9.zip\"";
     assert_eq!(name(latin1).as_deref(), Some("naïve ©.zip"));
+    // What Windows servers call by that name has a few signs more.
+    let windows = b"attachment; filename=\"It\x92s 5 \x80.zip\"";
+    assert_eq!(name(windows).as_deref(), Some("It’s 5 €.zip"));
     // They don't cost the name that says its charset.
     let both = b"attachment; filename=\"\xDCbung.pdf\"; filename*=UTF-8''%C3%9Cbung.pdf";
     assert_eq!(disposition_names(both), ["Übung.pdf", "Übung.pdf"]);

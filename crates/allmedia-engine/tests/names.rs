@@ -109,8 +109,8 @@ async fn extended_name_in_either_charset_whatever_its_case() {
 #[tokio::test]
 async fn extended_name_that_cannot_be_read_leaves_the_plain_one() {
     for value in [
-        // A charset we don't read, or none, or a name that isn't in it.
-        "Shift_JIS''%93%FA.zip",
+        // An unknown charset, or none, or a name that isn't in it.
+        "x-unheard-of''%93%FA.zip",
         "''na%C3%AFve.zip",
         "naive.zip",
         "UTF-8'na%C3%AFve.zip",
