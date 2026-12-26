@@ -1,0 +1,464 @@
+//! Sessions among peers that lie, say nothing, or want too much.
+
+// Helpers, not only tests, may panic when something cannot be set up.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+#[path = "storage/support.rs"]
+#[allow(dead_code, reason = "each test file uses its own part of this")]
+mod storage_support;
+#[path = "session/stranger.rs"]
+mod stranger;
+#[path = "session/support.rs"]
+#[allow(dead_code, reason = "each test file uses its own part of this")]
+mod support;
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use allmedia_torrent::InfoHash;
+use allmedia_torrent::peer::{Bitfield, Block, Handshake, Message, Reserved};
+use allmedia_torrent::session::{PeerSource, Session, SessionConfig, TorrentRequest, TorrentStats};
+use allmedia_torrent::storage::{CheckProgress, Error, Layout, MemoryStorage, Selection, Storage};
+use storage_support::{Folder, Torrent};
+use stranger::{FAST, Stranger, Strangers, babbles, lies, never_answers};
+use support::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep};
+
+const MIB: usize = 1024 * KIB;
+
+/// Long enough for whatever has to happen soon.
+const SOON: Duration = Duration::from_secs(5);
+
+fn impatient() -> SessionConfig {
+    let mut config = config();
+    config.timing.request = Duration::from_millis(500);
+    config.timing.useless = Duration::from_millis(500);
+    config
+}
+
+/// What the process has in memory, as the system sees it.
+#[cfg(unix)]
+fn resident() -> usize {
+    let id = std::process::id().to_string();
+    let mut ps = std::process::Command::new("ps");
+    let output = ps.args(["-o", "rss=", "-p", &id]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.trim().parse::<usize>().unwrap() * KIB
+}
+
+#[tokio::test]
+async fn a_download_among_bad_peers() {
+    let torrent = Torrent::single("film.mkv", 64 * KIB, 8 * MIB);
+    let info_hash = torrent.info.info_hash();
+    let (giver, _, _folder) = seed(&torrent, |request| request.up = rate(3 * MIB)).await;
+    let liar = Strangers::start(info_hash, lies).await;
+    let silent = Strangers::start(info_hash, never_answers).await;
+    let babbler = Strangers::start(info_hash, babbles).await;
+
+    let folder = Folder::new();
+    let taker = Session::start(impatient()).await.unwrap();
+    let mut request = request(&torrent, &folder);
+    request.peers = vec![
+        liar.address,
+        silent.address,
+        babbler.address,
+        address(&giver),
+    ];
+    let taken = taker.add(request).unwrap();
+
+    // One that opens 200 connections, and does so again when they are closed.
+    let mut crowd = JoinSet::new();
+    let there = address(&taker);
+    for number in 0..200 {
+        crowd.spawn(async move {
+            loop {
+                if let Some(peer) = Stranger::connect(there, info_hash, FAST).await {
+                    match number % 3 {
+                        0 => never_answers(peer).await,
+                        1 => babbles(peer).await,
+                        _ => lies(peer).await,
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+
+    let mut most = (0, 0, 0);
+    loop {
+        let stats = taken.stats();
+        #[cfg(unix)]
+        let resident = resident();
+        #[cfg(not(unix))]
+        let resident = 0;
+        most = (
+            most.0.max(stats.buffered),
+            most.1.max(resident),
+            most.2.max(stats.peers),
+        );
+        if stats.is_complete {
+            break;
+        }
+        let failed = matches!(
+            tokio::time::timeout(Duration::from_millis(50), taken.wait()).await,
+            Ok(Err(_))
+        );
+        assert!(!failed, "{stats:?}");
+    }
+    downloaded(&taken).await;
+    let stats = taken.stats();
+    println!(
+        "{} KiB buffered, {} MiB resident, {} peers at most; {} KiB wasted",
+        most.0 / KIB,
+        most.1 / MIB,
+        most.2,
+        stats.wasted / 1024
+    );
+    assert!(most.0 < 32 * MIB && most.1 < 400 * MIB);
+    // Eight that came from the one address, and those we dialled.
+    assert!(most.2 <= 12, "{}", most.2);
+    // Whoever is found out is not dialled again.
+    assert_eq!((liar.connections(), babbler.connections()), (1, 1));
+    crowd.shutdown().await;
+    drop((liar, silent, babbler));
+    stop([giver, taker]).await;
+    assert_same(&torrent, &folder);
+}
+
+/// A session with a torrent in memory of which it has every piece, or none.
+async fn host(torrent: &Torrent, is_full: bool, config: SessionConfig) -> Session {
+    let storage = MemoryStorage::new(&torrent.info, Selection::all()).unwrap();
+    if is_full {
+        torrent.fetch_wanted(&storage);
+    }
+    let session = Session::start(config).await.unwrap();
+    let request = TorrentRequest::new(metainfo(torrent, &[]), Arc::new(storage));
+    let handle = session.add(request).unwrap();
+    // The door opens after the check.
+    until(&handle, "checked", |stats| stats.bytes_wanted > 0).await;
+    session
+}
+
+fn stats(session: &Session) -> TorrentStats {
+    session.torrents()[0].stats()
+}
+
+#[tokio::test]
+async fn whoever_asks_for_something_else_gets_no_answer() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let session = host(&torrent, true, config()).await;
+    let handshake = Handshake {
+        reserved: Reserved::NONE,
+        info_hash: InfoHash::of(b"unknown"),
+        peer_id: allmedia_torrent::PeerId::random().unwrap(),
+    };
+    let unknown = handshake.to_bytes();
+    let nonsense = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec();
+    // The hash is enough to be turned away.
+    for bytes in [unknown.to_vec(), unknown[..48].to_vec(), nonsense] {
+        let mut socket = TcpStream::connect(address(&session)).await.unwrap();
+        socket.write_all(&bytes).await.unwrap();
+        let mut answer = Vec::new();
+        let end = tokio::time::timeout(SOON, socket.read_to_end(&mut answer)).await;
+        // The end can be a reset: not all that was sent has been read.
+        let _ = end.unwrap();
+        assert!(answer.is_empty());
+    }
+    // A paused torrent is not there for others.
+    let handle = &session.torrents()[0];
+    handle.pause().await.unwrap();
+    let info_hash = torrent.info.info_hash();
+    let there = address(&session);
+    assert!(Stranger::connect(there, info_hash, FAST).await.is_none());
+    handle.resume().await.unwrap();
+    assert!(Stranger::connect(there, info_hash, FAST).await.is_some());
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn those_who_say_nothing_do_not_keep_others_out() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let mut config = config();
+    config.timing.connect = Duration::from_millis(500);
+    let session = host(&torrent, true, config).await;
+    let there = address(&session);
+    let mut silent = Vec::new();
+    for _ in 0..200 {
+        silent.push(TcpStream::connect(there).await.unwrap());
+    }
+    sleep(Duration::from_millis(700)).await;
+    let peer = Stranger::connect(there, torrent.info.info_hash(), FAST).await;
+    assert!(peer.is_some());
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn two_hundred_idle_connections_get_eight_places_and_give_them_up() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let session = host(&torrent, true, impatient()).await;
+    let (there, info_hash) = (address(&session), torrent.info.info_hash());
+    let mut crowd = JoinSet::new();
+    for _ in 0..200 {
+        crowd.spawn(async move {
+            if let Some(peer) = Stranger::connect(there, info_hash, FAST).await {
+                never_answers(peer).await;
+            }
+        });
+    }
+    // They all have everything, as we do. So none of them stays for long.
+    let mut most = 0;
+    while !crowd.is_empty() {
+        most = most.max(stats(&session).peers);
+        while crowd.try_join_next().is_some() {}
+        sleep(Duration::from_millis(1)).await;
+    }
+    assert!(most <= 8, "{most}");
+
+    // These want something, one day, and ask for nothing.
+    let mut idle = Vec::new();
+    for _ in 0..8 {
+        let mut peer = Stranger::connect(there, info_hash, FAST).await.unwrap();
+        peer.say(Message::HaveNone).await;
+        idle.push(peer);
+    }
+    until(&session.torrents()[0], "full", |stats| stats.peers == 8).await;
+    let mut early = Stranger::connect(there, info_hash, FAST).await.unwrap();
+    assert!(early.is_closed_within(Duration::from_millis(300)).await);
+    sleep(Duration::from_millis(500)).await;
+    // The oldest makes room.
+    let mut late = Stranger::connect(there, info_hash, FAST).await.unwrap();
+    assert!(idle[0].is_closed_within(SOON).await);
+    assert!(!late.is_closed_within(Duration::from_millis(200)).await);
+    assert_eq!(stats(&session).peers, 8);
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn breaking_the_protocol_ends_the_connection() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let block = |index, begin, length| Block {
+        index,
+        begin,
+        length,
+    };
+    let bad: Vec<Vec<Message<'static>>> = vec![
+        // Past the end of a piece, of the last piece, and of the torrent.
+        vec![
+            Message::Interested,
+            Message::Request(block(0, 24 * 1024, 16 * 1024)),
+        ],
+        vec![
+            Message::Interested,
+            Message::Request(block(3, 0, 16 * 1024)),
+        ],
+        vec![
+            Message::Interested,
+            Message::Request(block(9, 0, 16 * 1024)),
+        ],
+        // A block nobody asked for.
+        vec![Message::Piece {
+            index: 0,
+            begin: 0,
+            data: &[1; 16 * 1024],
+        }],
+        // Pieces twice, or of another torrent.
+        vec![Message::HaveAll, Message::HaveNone],
+        vec![Message::Bitfield(&[255; 40])],
+        vec![Message::Have(4)],
+    ];
+    for messages in bad {
+        // A new one each time, or the address would be kept out.
+        let session = host(&torrent, true, config()).await;
+        let there = address(&session);
+        let mut peer = Stranger::connect(there, torrent.info.info_hash(), FAST)
+            .await
+            .unwrap();
+        for message in &messages {
+            peer.say(*message).await;
+        }
+        assert!(peer.is_closed_within(SOON).await, "{messages:?}");
+        assert_eq!(stats(&session).uploaded, 0);
+        stop([session]).await;
+    }
+    // A length no message has.
+    let session = host(&torrent, true, config()).await;
+    let mut peer = Stranger::connect(address(&session), torrent.info.info_hash(), FAST)
+        .await
+        .unwrap();
+    peer.socket.write_all(&[255; 64]).await.unwrap();
+    assert!(peer.is_closed_within(SOON).await);
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn an_address_with_too_many_offences_is_kept_out() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let session = host(&torrent, true, config()).await;
+    let (there, info_hash) = (address(&session), torrent.info.info_hash());
+    for _ in 0..3 {
+        let mut peer = Stranger::connect(there, info_hash, FAST).await.unwrap();
+        peer.socket.write_all(&[255; 64]).await.unwrap();
+        assert!(peer.is_closed_within(SOON).await);
+    }
+    // It is answered, because the listener does not know, and cut off.
+    if let Some(mut peer) = Stranger::connect(there, info_hash, FAST).await {
+        assert!(peer.is_closed_within(Duration::from_secs(1)).await);
+    }
+    assert_eq!(stats(&session).peers, 0);
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn one_that_asks_for_everything_and_reads_nothing() {
+    let torrent = Torrent::single("a", 256 * KIB, 16 * MIB);
+    let session = host(&torrent, true, config()).await;
+    let info_hash = torrent.info.info_hash();
+    let mut peers = Vec::new();
+    for _ in 0..6 {
+        let mut peer = Stranger::connect(address(&session), info_hash, FAST)
+            .await
+            .unwrap();
+        peer.say(Message::HaveNone).await;
+        peer.say(Message::Interested).await;
+        peer.hear(|message| matches!(message, Message::Unchoke).then_some(()))
+            .await
+            .unwrap();
+        for index in 0..64 {
+            for number in 0..16 {
+                let length = 16 * 1024;
+                let begin = number * length;
+                let block = Block {
+                    index,
+                    begin,
+                    length,
+                };
+                peer.say(Message::Request(block)).await;
+            }
+        }
+        peers.push(peer);
+        if peers.len() == 5 {
+            // The slots are full: four, and one on trial.
+            break;
+        }
+    }
+    let mut most = 0;
+    for _ in 0..40 {
+        sleep(Duration::from_millis(50)).await;
+        most = most.max(stats(&session).buffered);
+    }
+    println!("{} KiB buffered for {} peers", most / KIB, peers.len());
+    assert!(most < 5 * 512 * KIB, "{most}");
+    // Those who read get what they asked for.
+    let mut last = peers.pop().unwrap();
+    let mut left = 64 * 16;
+    let all = last.hear(|message| match message {
+        Message::Piece { index, begin, data } => {
+            let length = data.len() as u32;
+            let block = Block {
+                index,
+                begin,
+                length,
+            };
+            assert!(data == torrent.data_of(block));
+            left -= 1;
+            (left == 0).then_some(())
+        }
+        Message::Choke | Message::Reject(_) => panic!("{message:?}"),
+        _ => None,
+    });
+    tokio::time::timeout(LIMIT, all).await.unwrap().unwrap();
+    stop([session]).await;
+}
+
+/// A storage that takes its time.
+#[derive(Debug)]
+struct Slow(MemoryStorage);
+
+impl Storage for Slow {
+    fn layout(&self) -> &Layout {
+        self.0.layout()
+    }
+
+    fn have(&self) -> Bitfield {
+        self.0.have()
+    }
+
+    fn wanted(&self) -> Bitfield {
+        self.0.wanted()
+    }
+
+    fn set_selection(&self, selection: Selection) -> Result<(), Error> {
+        self.0.set_selection(selection)
+    }
+
+    fn write_block(&self, block: Block, data: &[u8]) -> Result<(), Error> {
+        std::thread::sleep(Duration::from_millis(4));
+        self.0.write_block(block, data)
+    }
+
+    fn read_block(&self, block: Block) -> Result<Vec<u8>, Error> {
+        self.0.read_block(block)
+    }
+
+    fn verify(&self, piece: u32) -> Result<bool, Error> {
+        self.0.verify(piece)
+    }
+
+    fn check(
+        &self,
+        progress: &mut dyn FnMut(CheckProgress),
+        cancel: &AtomicBool,
+    ) -> Result<Bitfield, Error> {
+        self.0.check(progress, cancel)
+    }
+}
+
+#[tokio::test]
+async fn a_slow_disk_makes_the_peers_wait() {
+    let torrent = Torrent::single("a", 64 * KIB, 12 * MIB);
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    let mut config = config();
+    config.disk_queue = 512 * KIB;
+    let taker = Session::start(config).await.unwrap();
+    let slow: Arc<dyn Storage> = Arc::new(Slow(
+        MemoryStorage::new(&torrent.info, Selection::all()).unwrap(),
+    ));
+    let mut request = TorrentRequest::new(metainfo(&torrent, &[]), slow);
+    request.peers.push(address(&giver));
+    let taken = taker.add(request).unwrap();
+    let mut most = 0;
+    let end = Instant::now() + LIMIT;
+    while !taken.stats().is_complete {
+        most = most.max(taken.stats().buffered);
+        sleep(Duration::from_millis(1)).await;
+        assert!(Instant::now() < end, "{:?}", taken.stats());
+    }
+    println!("{} KiB buffered", most / KIB);
+    // Twice the queue, what one look at the peers brings in, and the rest.
+    assert!(most < 4 * MIB, "{most}");
+    stop([giver, taker]).await;
+}
+
+#[tokio::test]
+async fn a_seed_that_goes_silent_is_replaced() {
+    let torrent = Torrent::single("a", 32 * KIB, MIB);
+    let info_hash = torrent.info.info_hash();
+    let silent = Strangers::start(info_hash, never_answers).await;
+    let taker = host(&torrent, false, impatient()).await;
+    let taken = taker.torrents().remove(0);
+    let first = [silent.address];
+    taken.add_peers(PeerSource::Tracker, first).await.unwrap();
+    until(&taken, "connected", |stats| stats.peers == 1).await;
+    // It has all the requests when the good one comes.
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    let second = [address(&giver)];
+    taken.add_peers(PeerSource::Tracker, second).await.unwrap();
+    downloaded(&taken).await;
+    drop(silent);
+    stop([giver, taker]).await;
+}

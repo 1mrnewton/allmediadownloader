@@ -42,6 +42,10 @@ required-features = ["net"]
 name = "session"
 required-features = ["net"]
 
+[[test]]
+name = "session_hostile"
+required-features = ["net"]
+
 [[example]]
 name = "tracker-announce"
 required-features = ["net"]
