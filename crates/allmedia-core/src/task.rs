@@ -11,7 +11,7 @@ use allmedia_engine::{
     DownloadControl, DownloadRequest, Engine, EngineError, Progress, RangeProgress, Segment,
     Source, SourceRequest, UrlSource,
 };
-use allmedia_extract::{Extractor, Generic, types::Playlist};
+use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use allmedia_net::Url;
 use allmedia_settings::AskQuality;
@@ -390,9 +390,19 @@ impl JobTask {
             Err(e) => return finish(Err(e.into())),
         };
         let ended = match download {
-            Download::File { request, name } => {
+            Download::File {
+                request,
+                name,
+                is_media,
+            } => {
                 let is_seen = was_asked && request.url == self.link.url;
-                self.run_file(request, name, again, is_seen).await
+                let ended = self.run_file(request, name, again, is_seen).await;
+                match ended {
+                    Ok(Some(Ended::Completed { path, bytes })) if is_media => {
+                        self.unless_protected(path, bytes).await.map(Some)
+                    }
+                    ended => ended,
+                }
             }
             Download::Parts {
                 parts,
@@ -566,6 +576,23 @@ impl JobTask {
                 })
             }
         }
+    }
+
+    /// Looks at a video or audio that is a file as it came, for a page need
+    /// not say that it is protected. A media backend looks at everything it
+    /// makes a file of, but this one goes past it. One that is protected is
+    /// deleted: nobody can play it.
+    async fn unless_protected(&self, path: PathBuf, bytes: u64) -> Result<Ended, RunFailure> {
+        let file = path.clone();
+        let look = move || allmedia_media_ffmpeg::protection(&file);
+        let Ok(Some(mark)) = tokio::task::spawn_blocking(look).await else {
+            return Ok(Ended::Completed { path, bytes });
+        };
+        info!(id = %self.id, mark, "the file is protected, so it is deleted");
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            warn!(id = %self.id, "cannot delete {}: {e}", path.display());
+        }
+        Err(Failure::from(ExtractError::Drm).into())
     }
 
     /// Downloads `parts` into the job's work folder and has them made one

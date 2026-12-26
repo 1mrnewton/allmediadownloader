@@ -7,7 +7,9 @@ mod support;
 
 use std::path::PathBuf;
 
-use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle, JobId, JobState, JobView};
+use allmedia_core::{
+    AddRequest, Core, CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView,
+};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::{av::*, *};
 
@@ -296,4 +298,78 @@ async fn a_format_that_changes_its_form_leaves_nothing_of_the_old_one() {
             s.core.shutdown().await.unwrap();
         }
     }
+}
+
+/// The page offers a video as one plain file, and doesn't say that it is
+/// protected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protected_file_from_a_page_is_named_and_not_kept() {
+    let mut s = Setup::new("own-drm", SIZE).await;
+    let site = Site::new(|_| unreachable!());
+    s.cfg.extractors = site.registry();
+    s.restart(&[]).await;
+    let protected = fixture("protected.mp4");
+    let body = s.server.add_body("/v.mp4", protected, "\"v\"");
+    let file = mp4("720", 720, s.server.url_for("/v.mp4"));
+    let offer = file.clone();
+    site.set(move |url| page(url, "Sunset", vec![offer.clone()]));
+    let id = s.add("/watch/1").await;
+    // Once more, as when somebody tries again.
+    for _ in 0..2 {
+        expect_failure(&s.core, id, FailureKind::Drm).await;
+        assert_eq!(s.files(), [""; 0]);
+        s.restart(&[]).await;
+        let failed = job(&s.core, id).await;
+        assert_eq!((failed.downloaded, &*failed.name), (0, "Sunset.mp4"));
+        s.core.resume(id).await.unwrap();
+        wait_for(&s.core, id, "the end", |j| j.state.is_terminal()).await;
+    }
+    s.core.remove(id, true).await.unwrap();
+
+    // One that is not goes through as before.
+    let clear = s.server.add_body("/v.mp4", fixture("av.mp4"), "\"clear\"");
+    let id = s.add("/watch/2").await;
+    let saved = s.completes(id).await;
+    assert_eq!(std::fs::read(saved.dest.unwrap()).unwrap(), *clear);
+    s.core.remove(id, true).await.unwrap();
+
+    // The user's own link to the file, with and without an extractor that
+    // knows it.
+    s.server.add_body("/watch/v.mp4", body.to_vec(), "\"v\"");
+    s.server.add_body("/own.mp4", body.to_vec(), "\"v\"");
+    site.set(move |url| {
+        let mut file = file.clone();
+        file.url = url.clone();
+        page(url, "", vec![file])
+    });
+    for link in ["/watch/v.mp4", "/own.mp4"] {
+        let id = s.add(link).await;
+        let saved = s.completes(id).await;
+        assert_eq!(std::fs::read(saved.dest.unwrap()).unwrap(), *body, "{link}");
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+/// Its link says nothing, and the title is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_without_a_file_is_called_by_its_title() {
+    let mut s = Setup::new("own-title", SIZE).await;
+    let site = Site::new(|_| unreachable!());
+    s.cfg.extractors = site.registry();
+    s.restart(&[]).await;
+    let dead = mp4("720", 720, s.server.url_for("/gone.mp4"));
+    for (title, name) in [("Sun/set\u{1b}", None), ("  ", Some("7f3a"))] {
+        let dead = dead.clone();
+        site.set(move |url| page(url, title, vec![dead.clone()]));
+        let id = s.add("/watch/7f3a").await;
+        let (failed, _) = wait_for_failure(&s.core, id).await;
+        match name {
+            Some(name) => assert_eq!(failed.name, name),
+            None => {
+                assert!(failed.name.starts_with("Sun"), "{failed:?}");
+                assert!(!failed.name.contains(['/', '\u{1b}']), "{failed:?}");
+            }
+        }
+    }
+    s.core.shutdown().await.unwrap();
 }
