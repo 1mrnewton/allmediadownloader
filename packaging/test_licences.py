@@ -5,11 +5,17 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 import licences  # noqa: E402
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def text(*names, by=""):
+    """What licences.py takes for the texts of these licences."""
+    return "\n".join([by, *(word for name in names for word in licences.KNOWN[name])])
 
 
 class Licences(unittest.TestCase):
@@ -44,28 +50,40 @@ class Licences(unittest.TestCase):
     def part(self, *crates):
         return licences.crates_part(crates, "THE APACHE TEXT")
 
-    def test_every_licence_file_of_a_crate_counts(self):
+    def refused(self, crate, why):
+        """That `crate` stops it, by its name and for this reason."""
+        good = self.crate("good")
+        with self.assertRaises(licences.Problem) as raised:
+            self.part(good, crate)
+        said = str(raised.exception)
+        self.assertIn("%(name)s %(version)s " % crate, said)
+        self.assertIn(why, said)
+        self.assertNotIn("good 1.0.0", said)
+
+    def test_every_licence_file_of_a_crate_is_in_it(self):
         files = {
-            "LICENSE-MIT": "one",
+            "LICENSE-MIT": text("MIT", by="one"),
             "COPYING.txt": "two",
             "src/vendored/LICENCE.md": "three",
             "UNLICENSE": "four",
+            "NOTICE": "five",
             # Not built, or not a licence.
             "tests/fonts/LICENSE": "no",
             "src/copying.rs": "no",
             "README.md": "no",
         }
         listed, texts = self.part(self.crate("a", files=files))
-        for text in ("one", "two", "three", "four"):
-            self.assertIn("\n%s" % text, texts)
+        for found in ("one", "two", "three", "four", "five"):
+            self.assertIn("\n%s" % found, texts)
         self.assertNotIn("\nno", texts)
         self.assertIn("a 1.0.0\n    MIT\n    https://crates.io/crates/a/1.0.0\n", listed)
-        self.assertIn("Texts: 1, 2, 3, 4", listed)
+        self.assertIn("Texts: 1, 2, 3, 4, 5", listed)
 
     def test_a_text_that_two_crates_share_is_there_once(self):
+        shared = text("MIT", by="the same words")
         listed, texts = self.part(
-            self.crate("b", files={"LICENSE": "the same\nwords"}),
-            self.crate("a", files={"LICENSE": "the  same words\r\n"}),
+            self.crate("b", files={"LICENSE": shared}),
+            self.crate("a", files={"LICENSE": shared.replace(" ", "\r\n")}),
         )
         self.assertIn("Text 1, of a 1.0.0, b 1.0.0\n", texts)
         self.assertEqual(texts.count("same"), 1)
@@ -81,16 +99,87 @@ class Licences(unittest.TestCase):
         _, texts = self.part(self.crate("c", "Zlib OR Apache-2.0"))
         self.assertIn("THE APACHE TEXT", texts)
 
-    def test_a_crate_without_a_licence_stops_it(self):
-        good = self.crate("good", files={"LICENSE": "fine"})
-        for bad in (
-            self.crate("nothing", None),
-            self.crate("empty", "ISC", files={"LICENSE": " \n"}),
-            # The text of one of the two would not be enough.
-            self.crate("half", "MIT AND ISC"),
+    def test_a_forgotten_text_is_filled_in_beside_a_notice(self):
+        files = {"COPYRIGHT": "Ama and others"}
+        listed, texts = self.part(self.crate("a", "MIT AND Apache-2.0", files=files))
+        self.assertIn("Copyright (c) Ama\n", texts)
+        self.assertIn("THE APACHE TEXT", texts)
+        self.assertIn("Ama and others", texts)
+        self.assertIn("Texts: 1, 2, 3", listed)
+
+    def test_a_crate_that_names_no_licence_stops_it(self):
+        why = "names no licence"
+        self.refused(self.crate("nothing", None), why)
+        self.refused(
+            self.crate("notice", None, files={"COPYRIGHT": "All rights reserved"}), why
+        )
+        self.refused(
+            self.crate("own", None, files={"LICENSE": "No use allowed"}), why
+        )
+        # Not even with a text that we know: nobody has said that it applies.
+        self.refused(self.crate("known", None, files={"LICENSE": text("MIT")}), why)
+
+    def test_a_crate_without_the_text_of_its_licence_stops_it(self):
+        why = "has no licence text (it says: ISC)"
+        self.refused(self.crate("nothing", "ISC"), why)
+        self.refused(self.crate("empty", "ISC", files={"LICENSE": " \n"}), why)
+        # A notice is not the text, and nor is the text of something inside.
+        self.refused(self.crate("notice", "ISC", files={"NOTICE": text("ISC")}), why)
+        self.refused(
+            self.crate("inside", "ISC", files={"src/other/LICENSE": text("ISC")}), why
+        )
+
+    def test_a_text_that_is_not_the_one_named_stops_it(self):
+        none = "its licence files have the text of none that we know"
+        self.refused(
+            self.crate("link", "MIT", files={"LICENSE": "../LICENSE-MIT"}), none
+        )
+        self.refused(
+            self.crate("other", "MIT", files={"LICENSE": "No use allowed"}), none
+        )
+        half = {"LICENSE-MIT": text("MIT")}
+        why = "is under MIT AND ISC, and its licence files have the text of MIT:"
+        self.refused(self.crate("half", "MIT AND ISC", files=half), why)
+        self.refused(self.crate("bare", "MIT AND ISC"), "has no licence text")
+        # The first allows what the second does not.
+        self.refused(
+            self.crate("near", "0BSD", files={"LICENSE": text("ISC")}), "the text of ISC"
+        )
+
+    def test_one_of_the_licences_to_choose_from_is_enough(self):
+        for expression, names in (
+            ("MIT OR Apache-2.0", ["Apache-2.0"]),
+            ("Unlicense/MIT", ["Unlicense"]),
+            ("(MIT OR Apache-2.0) AND Unicode-3.0", ["Unicode-3.0", "Apache-2.0"]),
+            ("Apache-2.0 WITH LLVM-exception OR ISC", ["ISC"]),
         ):
-            with self.assertRaisesRegex(licences.Problem, "%(name)s 1.0.0" % bad):
-                self.part(good, bad)
+            files = {"LICENSE-%s" % name: text(name) for name in names}
+            listed, _ = self.part(self.crate("a", expression, files=files))
+            self.assertIn(expression, listed)
+        self.refused(
+            self.crate(
+                "b", "Apache-2.0 WITH LLVM-exception", files={"LICENSE": text("Apache-2.0")}
+            ),
+            "the text of Apache-2.0:",
+        )
+
+    def test_the_sets_of_licences_that_will_do(self):
+        for expression, enough in (
+            ("MIT", ["MIT"]),
+            ("MIT / Apache-2.0", ["MIT", "Apache-2.0"]),
+            ("MIT OR ISC AND Zlib", ["MIT", "ISC Zlib"]),
+            ("(MIT OR ISC) AND (0BSD OR Zlib)", ["MIT 0BSD", "MIT Zlib", "ISC 0BSD", "ISC Zlib"]),
+        ):  # fmt: skip
+            self.assertEqual(
+                licences.choices(expression), [set(names.split()) for names in enough]
+            )
+        for expression in ("MIT ISC", "MIT OR", "(MIT", "MIT)", "AND ISC", "()"):
+            self.refused(self.crate("a", expression), "is no licence expression")
+
+    def test_the_texts_that_are_filled_in_are_known(self):
+        self.assertEqual(licences.licences_in(licences.MIT), {"MIT"})
+        apache = licences.read(os.path.join(licences.ROOT, "LICENSE-APACHE"))
+        self.assertEqual(licences.licences_in(apache), {"Apache-2.0"})
 
     def test_an_unknown_licence_stops_it_and_all_are_named(self):
         with self.assertRaises(licences.Problem) as raised:
@@ -102,18 +191,24 @@ class Licences(unittest.TestCase):
         said = str(raised.exception)
         self.assertIn("a 1.0.0 is under GPL-3.0-only", said)
         self.assertIn("b 1.0.0 is under SSPL-1.0", said)
-        self.assertIn("c 1.0.0 has no licence text", said)
+        self.assertIn("c 1.0.0 names no licence", said)
 
-    def test_a_crate_can_name_its_own_licence_file(self):
+    def test_a_licence_of_its_own_is_in_it_once_somebody_has_read_it(self):
         crate = self.crate(
             "a", None, files={"legal/terms": "own terms"}, license_file="legal/terms"
         )
-        listed, texts = self.part(crate)
-        self.assertIn("its own licence", listed)
-        self.assertIn("own terms", texts)
+        self.refused(crate, "names no licence")
+        with mock.patch.object(licences, "READ", {("a", "1.0.0")}):
+            listed, texts = self.part(crate)
+            self.assertIn("its own licence", listed)
+            self.assertIn("own terms", texts)
+            # The next version can say something else.
+            self.refused({**crate, "version": "1.0.1"}, "names no licence")
+        with mock.patch.object(licences, "READ", {("b", "1.0.0")}):
+            self.refused(self.crate("b", None), "has no licence file")
 
     def test_a_crate_from_git_uses_the_licence_at_the_top(self):
-        self.write("checkouts/all/rev/LICENSE-MIT", "for all crates")
+        self.write("checkouts/all/rev/LICENSE-MIT", text("MIT", by="for all crates"))
         self.write("checkouts/all/LICENSE", "of something else")
         crate = self.crate(
             "checkouts/all/rev/crates/a", source="git+https://example.org/all#1"

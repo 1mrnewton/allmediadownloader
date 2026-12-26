@@ -9,7 +9,8 @@ that is built into the programs that ship.
 `cargo metadata` alone would not do: it joins the features of the whole
 workspace, so it also names what only the tests use, libgit2 among them.
 
-It stops when a crate has no licence, or one that nobody has looked at.
+It stops when a crate names no licence, or one that nobody has looked at, and
+when the files it brings are not the texts of what it names.
 Needs Python 3.9 and cargo, nothing else.
 """
 
@@ -25,22 +26,63 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The licences that may be in the app, by their SPDX names. All of them allow
 # it to be given away as it is, with their text. MPL-2.0 also wants people to
 # find the source of its files, which the link to each crate is for.
+#
+# After each name, words that only its text has. A licence file that has them
+# all is taken for that text. Case, punctuation and line breaks don't count.
+MIT_GRANT = (
+    "permission is hereby granted free of charge to any person obtaining a copy"
+    " of this software and associated documentation files"
+)
 KNOWN = {
-    "0BSD",
-    "Apache-2.0",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "BSL-1.0",
-    "CC0-1.0",
-    "ISC",
-    "LLVM-exception",
-    "MIT",
-    "MIT-0",
-    "MPL-2.0",
-    "Unicode-3.0",
-    "Unlicense",
-    "Zlib",
+    "0BSD": ["with or without fee is hereby granted the software is provided as is"],
+    "Apache-2.0": [
+        "apache license version 2 0 january 2004",
+        "accepting warranty or additional liability",
+    ],
+    "BSD-2-Clause": [
+        "redistributions of source code must retain",
+        "materials provided with the distribution this software is provided",
+    ],
+    "BSD-3-Clause": [
+        "redistributions of source code must retain",
+        "may be used to endorse or promote products derived from",
+    ],
+    "BSL-1.0": [
+        "boost software license version 1 0",
+        "any person or organization obtaining a copy",
+    ],
+    "CC0-1.0": [
+        "cc0 1 0 universal",
+        "affirmer hereby overtly fully permanently irrevocably and unconditionally waives",
+    ],
+    "ISC": [
+        "with or without fee is hereby granted provided that the above copyright"
+        " notice and this permission notice appear in all copies"
+    ],
+    "LLVM-exception": [
+        "llvm exceptions to the apache 2 0 license",
+        "you may redistribute such embedded portions",
+    ],
+    "MIT": [MIT_GRANT, "the above copyright notice and this permission notice"],
+    "MIT-0": [MIT_GRANT, "is furnished to do so the software is provided as is"],
+    "MPL-2.0": [
+        "mozilla public license version 2 0",
+        "covered software is provided under this license on an as is basis",
+    ],
+    "Unicode-3.0": [
+        "unicode license v3",
+        "any person obtaining a copy of data files and any associated documentation",
+    ],
+    "Unlicense": [
+        "this is free and unencumbered software released into the public domain"
+    ],
+    "Zlib": ["altered source versions must be plainly marked as such"],
 }
+
+# Crates, as (name, version), that name no licence, or bring a text that is not
+# the one they name. Somebody has read the licence files of each, and the app
+# may contain it with them. A new version is read again.
+READ = set()
 
 # What a crate brings along and its licence files don't mention.
 CONTAINS = {
@@ -48,10 +90,10 @@ CONTAINS = {
     "https://sqlite.org/copyright.html",
 }
 
-# A file with a licence: LICENSE, LICENSE-MIT, LICENSE.txt, COPYING, NOTICE…
-LICENCE_FILE = re.compile(
-    r"(un)?licen[cs]e|copying|copyright|notice|patents", re.IGNORECASE
-)
+# A file with a licence: LICENSE, LICENSE-MIT, LICENSE.txt, COPYING, UNLICENSE…
+LICENCE_FILE = re.compile(r"(un)?licen[cs]e|copying", re.IGNORECASE)
+# What goes beside it, and is not a licence by itself.
+NOTICE_FILE = re.compile(r"copyright|notice|patents", re.IGNORECASE)
 # Files of these kinds only talk about licences.
 OTHER_KINDS = (".rs", ".toml", ".py", ".html")
 # Folders of a crate that are not built into anything.
@@ -59,6 +101,10 @@ NOT_BUILT = {"benches", "examples", "fuzz", "scripts", "test", "tests"}
 
 # For crates that name a licence and forget its text.
 MIT = """\
+MIT License
+
+Copyright (c) %s
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -117,76 +163,131 @@ def shipped(packages, target):
     return crates
 
 
-def licence_files(folder):
-    """The files with licences in the crate that lies in `folder`."""
-    found = []
-    for place, folders, files in os.walk(folder):
-        folders[:] = sorted(set(folders) - NOT_BUILT)
-        for name in sorted(files):
-            if LICENCE_FILE.match(name) and not name.lower().endswith(OTHER_KINDS):
-                found.append(os.path.join(place, name))
-    return found
+def files_in(folder, pattern):
+    return [
+        os.path.join(folder, name)
+        for name in sorted(os.listdir(folder))
+        if pattern.match(name)
+        and not name.lower().endswith(OTHER_KINDS)
+        and os.path.isfile(os.path.join(folder, name))
+    ]
 
 
 def files_of(crate):
+    """The licence files of `crate` itself, and what goes beside them: its
+    notices, and the licences of what it has copied into folders of its own."""
     folder = os.path.dirname(crate["manifest_path"])
-    named = crate.get("license_file")
-    found = licence_files(folder)
-    if named and os.path.isfile(os.path.join(folder, named)):
-        named = os.path.normpath(os.path.join(folder, named))
-        found += [named] if named not in found else []
+    own = files_in(folder, LICENCE_FILE)
+    beside = files_in(folder, NOTICE_FILE)
+    for place, folders, _ in os.walk(folder):
+        folders[:] = sorted(set(folders) - NOT_BUILT)
+        if place != folder:
+            beside += files_in(place, LICENCE_FILE) + files_in(place, NOTICE_FILE)
+    if crate.get("license_file"):
+        named = os.path.normpath(os.path.join(folder, crate["license_file"]))
+        if os.path.isfile(named) and named not in own:
+            own.append(named)
+        beside = [path for path in beside if path != named]
     # A crate from a Git repository can have its licence at the top of that.
-    if not found and (crate["source"] or "").startswith("git+"):
-        while not found and os.path.basename(os.path.dirname(folder)) != "checkouts":
+    if not own and (crate["source"] or "").startswith("git+"):
+        while not own and os.path.basename(os.path.dirname(folder)) != "checkouts":
             above = os.path.dirname(folder)
             if above == folder:
                 break
             folder = above
-            found = [
-                os.path.join(folder, name)
-                for name in sorted(os.listdir(folder))
-                if LICENCE_FILE.match(name)
-                and not name.lower().endswith(OTHER_KINDS)
-                and os.path.isfile(os.path.join(folder, name))
-            ]
+            own = files_in(folder, LICENCE_FILE)
+            beside += files_in(folder, NOTICE_FILE)
+    return own, beside
+
+
+def choices(expression):
+    """Every set of licences that will do for an expression. For
+    `(MIT OR Apache-2.0) AND ISC` that is MIT with ISC, and Apache-2.0 with
+    ISC. Older crates write `/` for OR."""
+    words = re.findall(r"[\w.+-]+|\S", expression)
+
+    def next_is(*wanted):
+        return bool(words) and words[0] in wanted and bool(words.pop(0))
+
+    def either():
+        found = both()
+        while next_is("OR", "/"):
+            found += both()
+        return found
+
+    def both():
+        found = one()
+        while next_is("AND", "WITH"):
+            more = one()
+            found = [a | b for a in found for b in more]
+        return found
+
+    def one():
+        if next_is("("):
+            found = either()
+            if next_is(")"):
+                return found
+        elif words and words[0] not in ("AND", "OR", "WITH", "/", ")"):
+            return [{words.pop(0)}]
+        raise Problem("`%s` is no licence expression" % expression)
+
+    found = either()
+    if words:
+        raise Problem("`%s` is no licence expression" % expression)
     return found
 
 
-def names_in(expression):
-    """The licences in an expression like `(MIT OR Apache-2.0) AND ISC`."""
-    words = re.findall(r"[\w.+-]+", expression)
-    return [word for word in words if word not in ("AND", "OR", "WITH")]
+def licences_in(text):
+    """The licences whose text is in `text`."""
+    text = " ".join(re.findall(r"\w+", text.lower()))
+    return {name for name, words in KNOWN.items() if all(w in text for w in words)}
 
 
-def standard_text(crate, apache):
-    """The text of a licence that `crate` names but does not bring."""
-    expression = crate["license"] or ""
-    names = names_in(expression)
-    if " AND " not in expression:
-        if "MIT" in names:
-            by = ", ".join(re.sub(r"\s*<.*?>", "", who) for who in crate["authors"])
-            by = by or "the authors of %s" % crate["name"]
-            return "MIT License\n\nCopyright (c) %s\n\n%s" % (by, MIT)
-        if "Apache-2.0" in names:
-            return apache
-        if "CC0-1.0" in names:
-            return CC0
-    raise Problem(
-        "%s %s has no licence text (it says: %s)"
-        % (crate["name"], crate["version"], expression or "nothing")
-    )
+def standard_texts(crate, apache, enough):
+    """The texts of the licences that `crate` names, when it brings none."""
+    by = ", ".join(re.sub(r"\s*<.*?>", "", who) for who in crate["authors"])
+    standard = {
+        "MIT": MIT % (by or "the authors of %s" % crate["name"]),
+        "Apache-2.0": apache,
+        "CC0-1.0": CC0,
+    }
+    # The one of the MIT licence first, because it can name the authors.
+    for names in sorted(enough, key=lambda names: "MIT" not in names):
+        if names <= standard.keys():
+            return [text for name, text in standard.items() if name in names]
+    raise Problem("has no licence text (it says: %s)" % crate["license"])
 
 
 def texts_of(crate, apache):
-    label = "%s %s" % (crate["name"], crate["version"])
-    unknown = set(names_in(crate["license"] or "")) - KNOWN
+    own, beside = (
+        [text for text in map(read, files) if text.strip()] for files in files_of(crate)
+    )
+    if (crate["name"], crate["version"]) in READ:
+        if not own:
+            raise Problem("is in READ, and has no licence file")
+        return own + beside
+    if not crate["license"]:
+        raise Problem(
+            "names no licence: read its files, and add it to READ if the app may"
+            " contain it"
+        )
+    enough = choices(crate["license"])
+    unknown = set().union(*enough) - KNOWN.keys()
     if unknown:
         raise Problem(
-            "%s is under %s, which is not in KNOWN: read it, and add it there if"
-            " the app may contain it" % (label, ", ".join(sorted(unknown)))
+            "is under %s, which is not in KNOWN: read it, and add it there if"
+            " the app may contain it" % ", ".join(sorted(unknown))
         )
-    texts = [text for text in map(read, files_of(crate)) if text.strip()]
-    return texts or [standard_text(crate, apache)]
+    if not own:
+        return standard_texts(crate, apache, enough) + beside
+    brought = set().union(*map(licences_in, own))
+    if not any(names <= brought for names in enough):
+        raise Problem(
+            "is under %s, and its licence files have the text of %s: read them, and"
+            " add it to READ if the app may contain it"
+            % (crate["license"], " and ".join(sorted(brought)) or "none that we know")
+        )
+    return own + beside
 
 
 def link_to(crate):
@@ -202,7 +303,7 @@ def crates_part(crates, apache):
         try:
             own = texts_of(crate, apache)
         except Problem as problem:
-            problems.append(str(problem))
+            problems.append("%s %s %s" % (crate["name"], crate["version"], problem))
             continue
         numbers = []
         for text in own:

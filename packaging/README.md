@@ -72,10 +72,19 @@ so `icon-16.svg` has the parts moved to whole ones. After a change to either,
 ### Licences
 
 `licences.py` asks `cargo tree` which crates are in the programs, and writes
-one text file with their names, licences, links and texts. It stops when a
-crate has no licence text and names none that we have, or when it is under a
-licence that is not on the list in the script. Then somebody reads it and
-decides.
+one text file with their names, licences, links and texts. It stops, and names
+every crate that is in the way, when one
+
+- names no licence;
+- is under a licence that is not in `KNOWN`, the list in the script;
+- brings licence files, and they are not the texts of what it names: all of
+  them for an `AND`, one of them for an `OR`. A notice is added, and does not
+  count as a text;
+- brings no text at all. The usual one is filled in for MIT, Apache-2.0 and
+  CC0, which many crates name and forget.
+
+Then somebody reads what the crate brings, and adds the licence to `KNOWN` or
+the crate, with its version, to `READ`. In December 2026 `READ` is empty.
 
 ### Reading a crash report
 
