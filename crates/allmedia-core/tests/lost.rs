@@ -95,8 +95,14 @@ impl Setup {
         hold_back(&self.server);
         let link = self.server.url_for(path);
         let id = self.core.add(AddRequest::new(link)).await.unwrap();
-        // More than the sound, which is there in no time.
+        // The sound is there in no time, and must be finished: a folder that
+        // goes while it still gets its name ends the download.
         let sound = fixture("aac.m4a").len() as u64;
+        if path != "/file.bin" {
+            let part = self.downloads().join(format!(".amd-{id}/part-1.media"));
+            let is_whole = || std::fs::metadata(&part).is_ok_and(|file| file.len() == sound);
+            wait_for(&self.core, id, "the sound", |_| is_whole()).await;
+        }
         wait_for(&self.core, id, "some of it", |j| j.downloaded > sound).await;
         id
     }
