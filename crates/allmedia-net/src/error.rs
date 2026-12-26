@@ -43,6 +43,10 @@ pub enum NetError {
     /// The server redirected to a link that is neither `http` nor `https`
     /// (`ftp://`, `magnet:`...). `to` is the full link, so don't log it.
     BadRedirect { to: Url },
+    /// None of the addresses of the link's host is one the caller of
+    /// [`Net::send_once`](crate::Net::send_once) allows. Nothing was sent.
+    /// `url` is the full link, so don't log it.
+    AddressNotAllowed { url: Url },
 }
 
 impl NetError {
@@ -137,6 +141,11 @@ impl fmt::Display for NetError {
                 "network error: the server redirected to a link that can't be fetched ({})",
                 ShortUrl(to)
             ),
+            Self::AddressNotAllowed { url } => write!(
+                f,
+                "not connected: the address of the server is not allowed ({})",
+                ShortUrl(url)
+            ),
         }
     }
 }
@@ -165,6 +174,10 @@ impl fmt::Debug for NetError {
             Self::BadRedirect { to } => f
                 .debug_struct("BadRedirect")
                 .field("to", &ShortUrl(to))
+                .finish(),
+            Self::AddressNotAllowed { url } => f
+                .debug_struct("AddressNotAllowed")
+                .field("url", &ShortUrl(url))
                 .finish(),
         }
     }

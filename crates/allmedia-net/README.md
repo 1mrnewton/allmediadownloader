@@ -58,6 +58,32 @@ if !res.status().is_success() {
 
 Both take one host slot and follow the same retry rules.
 
+## `send_once`, for links you don't trust
+
+A link that a web page names can lead to the user's router, also by a redirect
+or by a host name that stands for `192.168.1.1`. `send_once` asks before it
+connects, and hands a redirect back instead of following it:
+
+```rust
+# use allmedia_net::{Net, NetError, Url};
+# async fn run(net: Net, url: Url) -> Result<(), NetError> {
+let request = net.get(url).build()?;
+let reply = net.send_once(request, |address| !address.is_loopback()).await?;
+if let Some(to) = reply.redirect() {
+    // Ask for `to` in the same way, or don't.
+    # let _ = to;
+}
+# Ok(()) }
+```
+
+- The rule is asked about every address the host's name stands for, at the moment
+  the connection is opened. A name that changes its address after a check gets
+  nowhere. If no address is accepted, nothing is sent and the result is
+  `NetError::AddressNotAllowed`.
+- Through a proxy only an address in the link itself is asked about: the proxy
+  looks names up, in its own network.
+- It takes a host slot like the others, and is never retried.
+
 ## Text
 
 `NetResponse::text`, `text_within` and `decode_text` (for a body you read

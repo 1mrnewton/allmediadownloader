@@ -1,4 +1,4 @@
-use std::{fmt, time::Duration};
+use std::{fmt, net::IpAddr, time::Duration};
 
 use bytes::Bytes;
 use reqwest::{
@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
-    HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy,
+    HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, address,
     charset::decode_text,
     link::{ShortUrl, remove_login},
     proxy::Proxies,
@@ -37,6 +37,7 @@ impl Net {
             // It would be the previous link with its query, which can hold a
             // key, and in place of the one the caller set.
             .referer(false)
+            .dns_resolver(address::Resolver)
             // Per-host limits are enforced by `HostLimiter`; keep enough idle
             // connections around to reuse them all.
             .pool_max_idle_per_host(config.max_connections_per_host);
@@ -184,6 +185,52 @@ impl Net {
         }
     }
 
+    /// Sends `request` once: it is not retried, and a redirect is returned like
+    /// any other reply. [`NetResponse::redirect`] says where it leads.
+    ///
+    /// For links from a source that must not decide where this machine
+    /// connects to. `allowed` is asked about every address before a connection
+    /// to it is opened: the one in the link, or each one that the host's name
+    /// stands for. If it accepts none, nothing is sent and the result is
+    /// [`NetError::AddressNotAllowed`].
+    ///
+    /// Through a proxy, only an address in the link itself is asked about. A
+    /// name is looked up by the proxy, in the proxy's network.
+    pub async fn send_once(
+        &self,
+        mut request: Request,
+        allowed: fn(IpAddr) -> bool,
+    ) -> Result<NetResponse, NetError> {
+        let mut url = request.url().clone();
+        url.set_fragment(None);
+        remove_login(request.url_mut());
+
+        let direct = self.proxies.of(&url).is_none();
+        if !address::is_allowed(&url, direct, allowed).await {
+            return Err(NetError::AddressNotAllowed { url });
+        }
+        let permit = self.limiter.acquire(&url).await?;
+        let reply = redirect::execute(&self.client, request, 0);
+        let reply = if direct {
+            address::guarded(allowed, reply).await
+        } else {
+            // The only address looked up now is the proxy's.
+            reply.await
+        };
+        match reply {
+            Ok(response) => match self.proxy_login_error(&response) {
+                Some(err) => Err(err),
+                None => Ok(NetResponse {
+                    response,
+                    url,
+                    _permit: permit,
+                }),
+            },
+            Err(e) if address::is_refusal(&e) => Err(NetError::AddressNotAllowed { url }),
+            Err(e) => Err(self.transport_error(e)),
+        }
+    }
+
     /// Sends `request` once, and on to wherever redirects lead. Returns the
     /// reply and the link it is from. `followed` counts the redirects, also
     /// when the result is an error.
@@ -261,7 +308,7 @@ fn body_error(e: reqwest::Error, url: &Url) -> NetError {
 }
 
 /// A server's reply: always 2xx from [`Net::send`], any status from
-/// [`Net::send_any`]. Holds its host slot until dropped.
+/// [`Net::send_any`] and [`Net::send_once`]. Holds its host slot until dropped.
 ///
 /// `Debug` names the link as [`shown`](crate::shown) does and leaves out the
 /// headers, which can set cookies.
@@ -293,6 +340,13 @@ impl NetResponse {
     /// (`https://user:password@host/`), it is in here. It was not sent.
     pub fn url(&self) -> &Url {
         &self.url
+    }
+
+    /// The link this reply redirects to, whatever its scheme. `None` if it is
+    /// no redirect or names no link that can be read. Only [`Net::send_once`]
+    /// returns redirects that can be followed.
+    pub fn redirect(&self) -> Option<Url> {
+        redirect::target(&self.response, &self.url)
     }
 
     /// The error [`Net::send`] gives for this reply, or `None` if it is a 2xx.
