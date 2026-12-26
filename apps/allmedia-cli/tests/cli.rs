@@ -1440,8 +1440,8 @@ mod midway {
             .await
             .fails_with(&format!("error: the folder {} is gone\n", out.display()));
         assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
-        let next = "goes on from what it finds there, or starts over.\n";
-        assert!(ran.err.ends_with(next), "{}", ran.err);
+        let next = "\nWhat was downloaded went with it, so the same command starts over. ";
+        assert!(ran.err.contains(next), "{}", ran.err);
         assert!(!goes_on(&sandbox, &server));
     }
 
