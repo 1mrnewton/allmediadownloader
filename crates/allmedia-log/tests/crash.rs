@@ -316,6 +316,24 @@ fn role(name: &str, folder: &Path) {
             let _ = thread::spawn(|| callback()).join();
             println!("goes on");
         }
+        "late and replaced" => {
+            struct MoreFail;
+            impl Drop for MoreFail {
+                fn drop(&mut self) {
+                    fail_downloads(5..8);
+                }
+            }
+            extern "C" fn callback() {
+                // Dropped between the panic and what ends the app.
+                let _more = MoreFail;
+                panic!("the reason");
+            }
+            exit_before_abort();
+            let _installed = start();
+            fail_downloads(0..5);
+            let _ = thread::spawn(|| callback()).join();
+            println!("goes on");
+        }
         "late in hook" => {
             panic::set_hook(Box::new(|info| {
                 if info.to_string().contains("the reason") {
@@ -757,7 +775,7 @@ fn many_panics_make_few_files() {
 fn a_crash_after_many_panics() {
     // Neither is on the main thread: each looks like the ones before it until
     // the process ends.
-    for role in ["late", "late in hook"] {
+    for role in ["late", "late and replaced", "late in hook"] {
         let app = App::new("late");
         let run = app.run(role);
         assert!(run.aborted() && !run.went_on(), "{run}");
@@ -769,6 +787,8 @@ fn a_crash_after_many_panics() {
             "{role}: {}",
             last.text()
         );
+        // It is all there, also where it had to be written a second time.
+        assert!(last.text().contains("\nBacktrace, "), "{role}: {last:?}");
         assert!((2..=3).contains(&reports.len()), "{role}: {reports:?}");
         assert!(!reports.iter().any(Report::ended_the_app));
         assert_eq!(app.last_run(), "Panicked", "{role}");

@@ -159,9 +159,17 @@ struct Written {
     replaceable: bool,
 }
 
+/// The last panic of a thread. All of its report is kept: if it turns out to
+/// end the app, other threads may have replaced the file by then.
+struct Last {
+    /// `None` if it could not be written.
+    report: Option<Written>,
+    start: String,
+    rest: String,
+}
+
 thread_local! {
-    /// The report on this thread's last panic.
-    static LAST: Cell<Option<Written>> = const { Cell::new(None) };
+    static LAST: Cell<Option<Last>> = const { Cell::new(None) };
 }
 
 impl Run {
@@ -214,17 +222,25 @@ impl Run {
         }
     }
 
-    /// The app ends with the panic of this report after all. `false` if the
-    /// report is gone.
-    fn ends_with(&self, report: Written) -> bool {
-        // Another thread may panic right now. It must not replace this one.
-        let newest = &self.kind(report.fatal).newest;
-        let relaxed = Ordering::Relaxed;
-        let kept = !report.replaceable
-            || newest
-                .compare_exchange(report.number, 0, relaxed, relaxed)
-                .is_ok();
-        kept && report::set_ended(&self.path(report.number), true).is_ok()
+    /// The app ends with this panic after all. If its report is gone, it is
+    /// written once more.
+    fn ends_with(&self, last: &Last) {
+        let is_there = last.report.is_some_and(|report| {
+            // Another thread may panic right now. It must not replace this one.
+            let newest = &self.kind(report.fatal).newest;
+            let relaxed = Ordering::Relaxed;
+            let kept = !report.replaceable
+                || newest
+                    .compare_exchange(report.number, 0, relaxed, relaxed)
+                    .is_ok();
+            kept && report::set_ended(&self.path(report.number), true).is_ok()
+        });
+        if !is_there {
+            let number = self.number.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut file) = self.make_file(number, &last.start) {
+                let _ = file.write_all(last.rest.as_bytes());
+            }
+        }
     }
 }
 
@@ -292,10 +308,10 @@ fn on_panic(run: &Run, info: &PanicHookInfo<'_>) -> Option<Written> {
     let last = LAST.try_with(Cell::take).unwrap_or(None);
     if let Some(last) = last
         && is_aftermath(message)
-        && run.ends_with(last)
     {
         // The panic of a moment ago reached a place it cannot pass. Its own
         // report has the reason.
+        run.ends_with(&last);
         return None;
     }
     let fatal = cfg!(panic = "abort")
@@ -303,16 +319,29 @@ fn on_panic(run: &Run, info: &PanicHookInfo<'_>) -> Option<Written> {
         || is_aftermath(message)
         || message.starts_with(UNSAFE);
     let number = run.number.fetch_add(1, Ordering::Relaxed);
-    write_report(run, number, info, message).ok()?;
-    // Only one that is there counts.
-    let count = run.kind(fatal).count.fetch_add(1, Ordering::Relaxed);
-    let report = Written {
-        number,
-        fatal,
-        replaceable: count >= PER_RUN - 1,
+    // First what is known. If the process does not survive what follows, this
+    // much is there.
+    let start = start_of_report(run, info, message);
+    let mut rest = String::new();
+    let report = run.make_file(number, &start).ok().map(|mut file| {
+        rest = rest_of_report(run);
+        // A report without its end is still a report.
+        let _ = file.write_all(rest.as_bytes());
+        // Only one that is there counts.
+        let count = run.kind(fatal).count.fetch_add(1, Ordering::Relaxed);
+        Written {
+            number,
+            fatal,
+            replaceable: count >= PER_RUN - 1,
+        }
+    });
+    let last = Last {
+        report,
+        start,
+        rest,
     };
-    let _ = LAST.try_with(|last| last.set(Some(report)));
-    Some(report)
+    let _ = LAST.try_with(|kept| kept.set(Some(last)));
+    report
 }
 
 fn message<'a>(info: &'a PanicHookInfo<'_>) -> &'a str {
@@ -338,7 +367,8 @@ fn is_aftermath(message: &str) -> bool {
     .contains(&message)
 }
 
-fn write_report(run: &Run, number: u32, info: &PanicHookInfo<'_>, message: &str) -> io::Result<()> {
+/// What is known without looking any further.
+fn start_of_report(run: &Run, info: &PanicHookInfo<'_>, message: &str) -> String {
     let thread = thread::current();
     let mut name = one_line(&clean(thread.name().unwrap_or("unnamed"), &run.home));
     cut(&mut name, MAX_NAME);
@@ -353,11 +383,11 @@ fn write_report(run: &Run, number: u32, info: &PanicHookInfo<'_>, message: &str)
         place: &place,
         message: &message,
     };
+    facts.text()
+}
 
-    // First what is known. If the process does not survive what follows, this
-    // much is there.
-    let mut file = run.make_file(number, &facts.text())?;
-
+/// The backtrace, and the last lines of the log.
+fn rest_of_report(run: &Run) -> String {
     let origin = on_panic as fn(&Run, &PanicHookInfo<'_>) -> Option<Written>;
     let trace = format!("{:#}", Backtrace::force_capture());
     let trace = run.home.hide(&trace::compact(&trace, origin as usize));
@@ -370,9 +400,7 @@ fn write_report(run: &Run, number: u32, info: &PanicHookInfo<'_>, message: &str)
         rest.push_str("\nThe last lines of the log:\n");
         rest.push_str(&end_of_log(log, &run.home));
     }
-    // A report without its end is still a report.
-    let _ = file.write_all(rest.as_bytes());
-    Ok(())
+    rest
 }
 
 /// The start of a text that may be endless. The last word is left out if the
