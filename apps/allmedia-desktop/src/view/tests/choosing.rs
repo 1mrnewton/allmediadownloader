@@ -5,7 +5,7 @@ use std::{
     fs,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -40,8 +40,8 @@ type Answer = Box<dyn Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync
 struct Site {
     answer: Arc<Mutex<Answer>>,
     looks: Arc<AtomicUsize>,
-    /// While it is on, no page answers.
-    silent: Arc<AtomicBool>,
+    /// The pages that don't answer, by how their names begin.
+    silent: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl Site {
@@ -72,6 +72,18 @@ impl Site {
     /// What the pages offer from now on.
     fn offer(&self, formats: Vec<Format>) {
         self.set(move |page| Ok(Extraction::Media(Box::new(media(page, formats.clone())))));
+    }
+
+    /// From now on the pages whose names begin so don't answer, and all the
+    /// others do.
+    fn silence(&self, names: &[&'static str]) {
+        *self.silent.lock().unwrap() = names.to_vec();
+    }
+
+    fn is_silent(&self, page: &Url) -> bool {
+        let silent = self.silent.lock().unwrap();
+        let name = page.path().trim_start_matches("/watch/");
+        silent.iter().any(|begin| name.starts_with(begin))
     }
 
     /// `/watch/list` leads to these links from now on. The other pages offer
@@ -133,7 +145,7 @@ impl Extractor for Site {
     ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
         Box::pin(async move {
             self.looks.fetch_add(1, Ordering::SeqCst);
-            while self.silent.load(Ordering::SeqCst) {
+            while self.is_silent(url) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             (self.answer.lock().unwrap())(url)
@@ -392,10 +404,10 @@ fn a_second_link_does_not_open_a_sheet_over_the_first(cx: &mut TestAppContext) {
 fn no_sheet_opens_under_the_users_hands(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-busy", cx);
     // The next link is being typed as the page arrives.
-    site.silent.store(true, Ordering::SeqCst);
+    site.silence(&[""]);
     screen.paste("typing");
     screen.write("https://exam");
-    site.silent.store(false, Ordering::SeqCst);
+    site.silence(&[]);
     screen.until_waits("typing");
     screen.a_while();
     assert!(!screen.read(|view| view.choosing.is_open()));
@@ -408,10 +420,10 @@ fn no_sheet_opens_under_the_users_hands(cx: &mut TestAppContext) {
     assert!(!screen.read(|view| view.choosing.is_open()));
 
     // Another window is in front.
-    site.silent.store(true, Ordering::SeqCst);
+    site.silence(&[""]);
     screen.paste("behind");
     screen.cx.deactivate_window();
-    site.silent.store(false, Ordering::SeqCst);
+    site.silence(&[]);
     screen.until_waits("behind");
     screen.a_while();
     assert!(!screen.read(|view| view.choosing.is_open()));
@@ -421,11 +433,11 @@ fn no_sheet_opens_under_the_users_hands(cx: &mut TestAppContext) {
     assert_eq!(screen.counted(), Some(2));
 
     // A menu is open.
-    site.silent.store(true, Ordering::SeqCst);
+    site.silence(&[""]);
     screen.paste("menu");
     screen.press("row typing", MouseButton::Right);
     assert!(screen.has_menu());
-    site.silent.store(false, Ordering::SeqCst);
+    site.silence(&[]);
     screen.until_waits("menu");
     screen.a_while();
     assert!(screen.has_menu() && !screen.read(|view| view.choosing.is_open()));
@@ -697,11 +709,11 @@ fn a_list_is_taken_whole_without_a_question(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_video_added_together_with_a_list_is_asked_about(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-list-and-video", cx);
-    // One of the list takes as long as it likes to be read.
     site.list(vec![
-        screen.server.url_for("/watch/talk-of-the-list"),
-        screen.server.url_for("/watch/another-of-the-list"),
+        screen.server.url_for("/watch/its-first"),
+        screen.server.url_for("/watch/its-second"),
     ]);
+    site.silence(&["alone", "its"]);
     let core = screen.read_core();
     let links = ["list", "alone"].map(|video| {
         let link = screen.server.url_for(&format!("/watch/{video}"));
@@ -709,11 +721,15 @@ fn a_video_added_together_with_a_list_is_asked_about(cx: &mut TestAppContext) {
     });
     let refused = wait_for(add_each(&core, links.to_vec()), PATIENCE).unwrap();
     assert!(refused.is_none());
-    screen.until_sheet("alone");
     screen.until("the list's own", |view| view.list.rows().len() == 3);
+    screen.a_while();
+    // It waits for none of them.
+    site.silence(&["its"]);
+    screen.until_sheet("alone");
     screen.keys("escape");
     screen.until("the row to go", |view| view.list.rows().len() == 2);
-    // The list's own videos are nobody's question.
+    // They are nobody's question.
+    site.silence(&[]);
     screen.until("the list to be done", |view| {
         view.list.rows().iter().all(|row| row.is_done())
     });
