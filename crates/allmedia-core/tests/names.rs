@@ -107,6 +107,28 @@ impl Setup {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_title_that_ends_in_a_dot_gives_one_dot() {
+    let (s, site) = Setup::with_parts("names-dots").await;
+    let whole = vec![mp4("one", 360, s.server.url_for("/v.mp4"))];
+    let parts = vec![
+        h264("v", 1080, s.server.url_for("/v.mp4")),
+        aac("a", s.server.url_for("/a.m4a")),
+    ];
+    for (title, formats, name) in [
+        ("One file.", whole.clone(), "One file.mp4"),
+        ("Two parts...", parts.clone(), "Two parts.mp4"),
+        // Nothing is left of the title: the file's own name, the link's end.
+        ("...", whole, "v.mp4"),
+        ("...", parts, "1.mp4"),
+    ] {
+        site.set(move |url| page(url, title, formats.clone()));
+        let id = s.add("/watch/1").await;
+        assert_eq!(s.completes(id).await.name, name, "{title}");
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_apps_that_want_one_name_get_two() {
     let server = serve(ServerConfig::new(KIB)).await;
     let links = ["/a/clip.bin", "/b/clip.bin"];

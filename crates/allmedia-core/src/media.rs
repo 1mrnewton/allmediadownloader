@@ -19,7 +19,7 @@ use crate::{
     CoreError, Failure, FailureKind, FormatPick,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
-    naming::name_from_path,
+    naming::{name_from_path, stem_from_title},
     pick::{Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
 };
@@ -605,7 +605,7 @@ fn download(
     playlists: &Playlists,
     link: &SourceRequest,
 ) -> Download {
-    let title = info.title.trim();
+    let title = stem_from_title(&info.title);
     if let (None, [format]) = (pick.container, pick.formats.as_slice()) {
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
@@ -637,7 +637,7 @@ fn download(
             _ => name,
         }
     } else {
-        title.to_owned()
+        title
     };
     Download::Parts {
         parts: parts.collect(),
