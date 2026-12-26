@@ -15,8 +15,8 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 > progress: links from TikTok, X, Reddit, Pinterest, Instagram and Bluesky are
 > read, and shared files on Google Drive, Dropbox, OneDrive, MediaFire and
 > GitHub or GitLab releases download in the app. A playlist becomes one download
-> per entry; the quality picker is being built. HLS streams, and video and sound
-> that a site serves apart, download as one file (M4). The window has its look in a
+> per entry; the quality picker is being built. HLS and DASH streams, and video
+> and sound that a site serves apart, download as one file (M4). The window has its look in a
 > dark and a light theme. See [ROADMAP.md](ROADMAP.md).
 
 ## Layout

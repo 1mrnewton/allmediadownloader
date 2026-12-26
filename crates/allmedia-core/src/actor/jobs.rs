@@ -342,7 +342,7 @@ pub(super) fn parse_link(text: &str) -> Result<Url, CoreError> {
 }
 
 /// Removes the parts of a download that was to be made of several.
-async fn remove_work_folder(work: PathBuf) {
+pub(super) async fn remove_work_folder(work: PathBuf) {
     let removal = tokio::spawn(async move {
         if let Err(e) = allmedia_assemble::discard(&work).await {
             warn!("couldn't delete {}: {e}", work.display());

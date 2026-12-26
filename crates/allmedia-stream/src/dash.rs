@@ -33,7 +33,7 @@
 //! # Ok(()) }
 //! ```
 
-use std::{path::Path, time::Duration};
+use std::{fmt, path::Path, sync::Arc, time::Duration};
 
 use allmedia_dash::{DashError, Manifest, Protection};
 use allmedia_net::Net;
@@ -67,6 +67,8 @@ pub struct DashPlan {
     /// The stream is still running, or has no known end. [`fetch`] refuses
     /// it.
     pub live: bool,
+    /// How many periods the stream is cut into.
+    pub periods: usize,
     /// The tracks that can be fetched, in the order the manifest lists them.
     ///
     /// Left out are subtitles and pictures for a seek bar, tracks for fast
@@ -117,6 +119,79 @@ pub enum TrackKind {
     Audio,
 }
 
+/// A manifest that has been read.
+///
+/// Pictures and sound are tracks of one manifest. When both are fetched with
+/// the same copy of it ([`fetch_from`]), it is asked for once, and the two
+/// cannot disagree about what the stream is: a server may put other adverts
+/// into every answer. Clones share the copy.
+#[derive(Clone)]
+pub struct DashManifest {
+    url: Url,
+    manifest: Arc<Manifest>,
+}
+
+impl DashManifest {
+    /// Fetches and reads the manifest at `request.url`.
+    ///
+    /// # Errors
+    ///
+    /// [`StreamError::Expired`] when the server refuses with 401, 403 or 410,
+    /// and the errors of fetching and reading a manifest.
+    pub async fn read(
+        net: &Net,
+        request: &StreamRequest,
+        limits: &Limits,
+    ) -> Result<Self, StreamError> {
+        Self::read_with(&Sender::new(net, request)?, request, limits).await
+    }
+
+    async fn read_with(
+        sender: &Sender,
+        request: &StreamRequest,
+        limits: &Limits,
+    ) -> Result<Self, StreamError> {
+        let answer = playlist::read(sender, &request.url, limits).await?;
+        let limits = limits.clone();
+        aside(move |_| {
+            let url = answer.url.clone();
+            let manifest = Arc::new(parse(answer, &limits)?);
+            Ok(Self { url, manifest })
+        })
+        .await
+    }
+
+    /// Says which tracks it has. See [`plan`].
+    ///
+    /// # Errors
+    ///
+    /// [`StreamError::Drm`] when everything in it is protected.
+    pub async fn plan(&self) -> Result<DashPlan, StreamError> {
+        let Self { url, manifest } = self.clone();
+        aside(move |wanted| tracks::plan(&manifest, url, wanted)).await
+    }
+
+    /// Whether [`fetch_from`] would take the track with the id `track`, as
+    /// far as the manifest alone tells.
+    ///
+    /// # Errors
+    ///
+    /// Why it would not: [`StreamError::Drm`], [`StreamError::Live`] or
+    /// [`StreamError::Track`].
+    pub fn check(&self, track: &str) -> Result<(), StreamError> {
+        tracks::select(&self.manifest, track).map(drop)
+    }
+}
+
+/// Leaves out the links, which can be secrets.
+impl fmt::Debug for DashManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DashManifest")
+            .field("periods", &self.manifest.periods.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Fetches the manifest at `request.url` and says which tracks it has.
 ///
 /// # Errors
@@ -130,16 +205,8 @@ pub async fn plan(
     request: &StreamRequest,
     limits: &Limits,
 ) -> Result<DashPlan, StreamError> {
-    let sender = Sender::new(net, request)?;
-    let answer = playlist::read(&sender, &request.url, limits).await?;
-    let limits = limits.clone();
-    aside(move |wanted| {
-        let url = answer.url.clone();
-        let manifest = parse(answer, &limits)?;
-        wanted.check()?;
-        tracks::plan(&manifest, url, wanted)
-    })
-    .await
+    let manifest = DashManifest::read(net, request, limits).await?;
+    manifest.plan().await
 }
 
 /// Downloads every piece of the track with the id `track` into `folder` and
@@ -153,6 +220,8 @@ pub async fn plan(
 /// - The pieces of several periods come one after the other, and the first
 ///   of each later period is in [`Fetched::discontinuities`]. Of a file that
 ///   several periods use, each brings only what plays in it.
+///   [`Fetched::periods`] says when each period plays, so that the times in
+///   the pieces of two tracks can be told to belong together.
 /// - A file with an index in front (`SegmentBase`) is fetched in the pieces
 ///   the index lists, and the index itself is left out. When the index
 ///   cannot be used, the file is fetched whole, as one segment without an
@@ -185,27 +254,64 @@ pub async fn fetch(
     options: &FetchOptions,
 ) -> Result<Fetched, StreamError> {
     let sender = Sender::new(net, request)?;
+    let manifest = tokio::select! {
+        biased;
+        () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
+        read = DashManifest::read_with(&sender, request, &options.limits) => read?,
+    };
+    fetch_with(sender, request, &manifest, track, folder, options).await
+}
+
+/// The same as [`fetch`], from a manifest that has been read already.
+///
+/// `request` is the one the manifest was read with, or one with the same link
+/// and headers. Its credentials go to the host of its link, as always. The
+/// links of the pieces are those in the manifest: after
+/// [`StreamError::Expired`] it has to be read again.
+///
+/// # Errors
+///
+/// Those of [`fetch`], but for the ones about getting the manifest.
+pub async fn fetch_from(
+    net: &Net,
+    request: &StreamRequest,
+    manifest: &DashManifest,
+    track: &str,
+    folder: &Path,
+    options: &FetchOptions,
+) -> Result<Fetched, StreamError> {
+    let sender = Sender::new(net, request)?;
+    fetch_with(sender, request, manifest, track, folder, options).await
+}
+
+async fn fetch_with(
+    sender: Sender,
+    request: &StreamRequest,
+    manifest: &DashManifest,
+    track: &str,
+    folder: &Path,
+    options: &FetchOptions,
+) -> Result<Fetched, StreamError> {
     let layout = tokio::select! {
         biased;
         () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
-        layout = read_manifest(&sender, request, track, folder, options) => layout?,
+        layout = list_pieces(&sender, request, manifest, track, folder, options) => layout?,
     };
     download(sender, layout, folder, options).await
 }
 
-/// Fetches the manifest and lists the pieces of a track.
-async fn read_manifest(
+/// Lists the pieces of a track.
+async fn list_pieces(
     sender: &Sender,
     request: &StreamRequest,
+    manifest: &DashManifest,
     track: &str,
     folder: &Path,
     options: &FetchOptions,
 ) -> Result<Layout, StreamError> {
-    let answer = playlist::read(sender, &request.url, &options.limits).await?;
     let (limits, id) = (options.limits.clone(), track.to_owned());
+    let manifest = Arc::clone(&manifest.manifest);
     let whole = aside(move |wanted| {
-        let manifest = parse(answer, &limits)?;
-        wanted.check()?;
         let parts = tracks::select(&manifest, &id)?;
         layout::sections(&parts, manifest.duration, &limits, wanted)
     })

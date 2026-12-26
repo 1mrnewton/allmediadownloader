@@ -636,6 +636,92 @@ async fn a_section_all_periods_share_is_fetched_once() {
 }
 
 #[tokio::test]
+async fn one_reading_of_a_manifest_serves_the_fetches_of_all_its_tracks() {
+    let (init, segments) = media(41, 4);
+    let mut files = numbered("/v/", &init, &segments);
+    files.extend(numbered("/v/w/", &init, &segments));
+    let second = video("w", &format!("<BaseURL>w/</BaseURL>{BY_NUMBER}"));
+    let manifest = on_demand(
+        16,
+        &format!("<Period>{}{second}</Period>", video("v", BY_NUMBER)),
+    );
+    let server = serve(&manifest, files).await;
+    let request = StreamRequest::new(server.url(MANIFEST)).identity("a job");
+    let read = dash::DashManifest::read(&net(), &request, &Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(read.plan().await.unwrap(), plan(&server).await.unwrap());
+    assert!(read.check("v").is_ok());
+    let missing = read.check("x").unwrap_err();
+    assert!(matches!(missing, StreamError::Track { .. }), "{missing}");
+    let shown = format!("{read:?}");
+    assert!(!shown.contains("127.0.0.1"), "no links: {shown}");
+
+    server.forget();
+    let places = [folder("dash-shared-v"), folder("dash-shared-w")];
+    for (track, place) in ["v", "w"].iter().zip(&places) {
+        let fetched = dash::fetch_from(&net(), &request, &read, track, place, &options())
+            .await
+            .unwrap();
+        assert_eq!(joined(&fetched), [&init[..], &segments.concat()].concat());
+    }
+    assert_eq!(server.hits(MANIFEST), 0);
+
+    // What one way to fetch left, the other goes on from.
+    server.forget();
+    dash::fetch(&net(), &request, "v", &places[0], &options())
+        .await
+        .unwrap();
+    assert_eq!(server.requests().len(), 1);
+    for place in places {
+        std::fs::remove_dir_all(place).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn every_period_says_when_its_segments_play() {
+    let (init, segments) = media(42, 5);
+    let server = serve(
+        &on_demand(24, &{
+            let of = |first: usize, offset: u32, attributes: &str| {
+                let numbers = BY_NUMBER.replace(
+                    "duration='4'",
+                    &format!(
+                        "startNumber='{first}' timescale='10' duration='40' \
+                         presentationTimeOffset='{offset}'"
+                    ),
+                );
+                format!("<Period {attributes}>{}</Period>", video("v", &numbers))
+            };
+            [
+                of(1, 1005, "duration='PT8S'"),
+                of(3, 0, "duration='PT8S'"),
+                of(5, 55, "start='PT20S' duration='PT4S'"),
+            ]
+            .concat()
+        }),
+        numbered("/v/", &init, &segments),
+    )
+    .await;
+    let folder = folder("dash-shifts");
+    let fetched = fetch(&server, "v", &folder).await.unwrap();
+    let periods: Vec<_> = fetched
+        .periods
+        .iter()
+        .map(|period| (period.first, period.start, period.shift))
+        .collect();
+    assert_eq!(
+        periods,
+        [
+            (0, Some(0.0), Some(-100.5)),
+            (2, Some(8.0), Some(8.0)),
+            (4, Some(20.0), Some(14.5))
+        ]
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
 async fn periods_that_start_differently_are_refused() {
     let (init, segments) = media(13, 4);
     // The same length, and another byte at the end.
