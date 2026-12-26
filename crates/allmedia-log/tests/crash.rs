@@ -298,6 +298,9 @@ fn role(name: &str, folder: &Path) {
             };
             let run = move || panic!("unexpected answer to {sent:#?}");
             assert!(thread::spawn(run).join().is_err());
+            // Where the header's name is a word of the message.
+            let run = || assert_eq!(Some("sid=COOKIE"), None, "{LINK} wants no cookie");
+            assert!(thread::spawn(run).join().is_err());
             // As most of them are: a value in its debug form.
             let download = || Err::<(), _>(Box::new((link, PRIVATE, file)));
             download().unwrap();
@@ -752,7 +755,7 @@ fn nothing_private_is_left() {
     let run = app.run("private");
     assert_eq!(run.0.status.code(), Some(101), "{run}");
     let reports = app.reports();
-    assert_eq!(reports.len(), 3);
+    assert_eq!(reports.len(), 4);
     for report in &reports {
         let body = issue(report);
         for text in [report.text(), &body] {
@@ -764,10 +767,11 @@ fn nothing_private_is_left() {
         }
         assert!(report.text().contains("last lines of the log"));
     }
-    let [first, wrapped, last] = [0, 1, 2].map(|n| reports[n].text());
+    let [first, wrapped, compared, last] = [0, 1, 2, 3].map(|n| reports[n].text());
     assert!(first.contains("<link>\n<link>\n"), "{first}");
     assert!(first.contains("can't open ~"), "{first}");
     assert!(wrapped.contains("\n    cookie: …\n"), "{wrapped}");
+    assert!(compared.contains(" wants no cookie\n  …\n"), "{compared}");
     assert!(last.contains("on an `Err` value: (<link>, "), "{last}");
 }
 
