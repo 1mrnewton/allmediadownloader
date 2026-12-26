@@ -11,7 +11,7 @@ use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord};
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, Failure, FailureKind, media::Facts, meta::JobMeta};
+use crate::{CoreError, Failure, FailureFacts, FailureKind, media::Facts, meta::JobMeta};
 
 /// How many lists deep a link is followed: the list behind it, the lists in
 /// that, and the lists in those.
@@ -148,9 +148,7 @@ pub(crate) fn checked(mut chosen: Vec<usize>, count: usize) -> Result<Vec<usize>
             last.saturating_add(1),
             items(count)
         )),
-        Some(_) if chosen.len() > MAX_JOBS => {
-            refuse(format!("choose no more than {MAX_JOBS} items"))
-        }
+        Some(_) if chosen.len() > MAX_JOBS => Err(CoreError::TooManyItems { max: MAX_JOBS }),
         Some(_) => Ok(chosen),
     }
 }
@@ -174,10 +172,16 @@ pub(crate) fn may_expand(
         ));
     }
     if others + adding > MAX_JOBS {
-        return refuse(format!(
+        let words = format!(
             "this list has {}, and one link can't become more than {MAX_JOBS} downloads",
             items(adding)
-        ));
+        );
+        return Err(
+            Failure::new(FailureKind::Unsupported, words).with(FailureFacts {
+                list_too_long: true,
+                ..FailureFacts::default()
+            }),
+        );
     }
     Ok(())
 }
@@ -411,7 +415,10 @@ mod tests {
             };
             assert!(why.contains(words), "{why}");
         }
-        assert!(checked((0..=MAX_JOBS).collect(), MAX_JOBS + 1).is_err());
+        assert!(matches!(
+            checked((0..=MAX_JOBS).collect(), MAX_JOBS + 1),
+            Err(CoreError::TooManyItems { max: MAX_JOBS })
+        ));
         assert!(checked((0..MAX_JOBS).collect(), MAX_JOBS + 1).is_ok());
     }
 
@@ -421,6 +428,7 @@ mod tests {
         assert_eq!(may_expand(page, None, MAX_JOBS, 0), Ok(()));
         let refused = may_expand(page, None, MAX_JOBS + 1, 0).unwrap_err();
         assert_eq!(refused.kind, FailureKind::Unsupported);
+        assert!(refused.facts.list_too_long);
         assert_eq!(
             refused.message,
             "this list has 10001 items, and one link can't become more than 10000 downloads"

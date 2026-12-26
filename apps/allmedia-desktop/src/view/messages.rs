@@ -172,8 +172,8 @@ impl MainView {
     /// so until it is over.
     pub(super) fn note_failure(&mut self, id: JobId, cx: &mut Context<Self>) {
         let of_folder = self.list.get(id).is_some_and(|row: &Row| {
-            let reason = row.failure_detail().unwrap_or_default();
-            failures::is_about_folder(row.job.details.failure, reason)
+            let details = &row.job.details;
+            failures::is_about_folder(details.failure, &details.facts)
         });
         if !of_folder || self.folder_watch.is_some() {
             return;

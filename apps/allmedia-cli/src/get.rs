@@ -557,6 +557,7 @@ mod tests {
                 speed: 0,
                 connections,
                 eta_secs: None,
+                ranges: None,
             };
             started_over(400, &p)
         };

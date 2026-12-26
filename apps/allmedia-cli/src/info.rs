@@ -242,7 +242,7 @@ fn plain_file(url: &Url, name: &str, size: Option<u64>, resumable: bool, last: &
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use allmedia_core::FailureKind;
+    use allmedia_core::{FailureFacts, FailureKind};
     use allmedia_extract::util::{new_format, new_media};
     use allmedia_testkit::{ServerConfig, serve};
 
@@ -273,6 +273,7 @@ mod tests {
         Failure {
             kind: FailureKind::NeedsStreams,
             message: message.to_owned(),
+            facts: FailureFacts::default(),
         }
     }
 
