@@ -657,11 +657,31 @@ impl CoreHandle {
         make: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, CoreError> {
         let answer = self.send(make)?;
+        self.answer(answer, self.no_answer()).await
+    }
+
+    /// Waits for the answer to a command until `too_late`, or until the core
+    /// has ended.
+    ///
+    /// That the sender of the answer is dropped is not enough to tell the
+    /// end by. A command that is sent at the very moment the core ends can
+    /// get into the queue after that was emptied for the last time, and there
+    /// it stays, with the sender, for as long as anybody has a handle.
+    async fn answer<T>(
+        &self,
+        mut answer: oneshot::Receiver<T>,
+        too_late: impl Future<Output = ()>,
+    ) -> Result<T, CoreError> {
         tokio::select! {
             biased;
-            answer = answer => answer.map_err(|_| CoreError::Shutdown),
-            () = self.no_answer() => Err(CoreError::Shutdown),
+            answer = &mut answer => return answer.map_err(|_| CoreError::Shutdown),
+            () = self.tx.closed() => {}
+            () = too_late => {}
         }
+        // Nobody sends one any more: what outlives the core, the looks at
+        // links, gives up when it begins to end. But one may have come since
+        // it was looked for above.
+        answer.try_recv().map_err(|_| CoreError::Shutdown)
     }
 
     fn send<T>(
@@ -968,6 +988,70 @@ impl CoreHandle {
             return self.ask(Command::Shutdown).await?;
         }
         let answer = self.send(Command::Shutdown)?;
-        answer.await.map_err(|_| CoreError::Shutdown)?
+        self.answer(answer, std::future::pending()).await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::pin::pin;
+
+    use super::*;
+
+    /// A handle to a core that is this queue and nothing else.
+    fn handle() -> (CoreHandle, mpsc::UnboundedReceiver<Command>) {
+        let (tx, queue) = mpsc::unbounded_channel();
+        let handle = CoreHandle {
+            tx,
+            events: broadcast::channel(1).0,
+            closing: watch::Sender::new(false),
+            timer: tokio::runtime::Handle::current(),
+            runtime: None,
+        };
+        (handle, queue)
+    }
+
+    /// Long enough for the slowest machine: only a call that never ends
+    /// takes it.
+    async fn ends<T>(call: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, call).await.expect("it ends")
+    }
+
+    /// The command gets into the queue, and nobody takes it out any more.
+    #[tokio::test]
+    async fn a_call_whose_command_stays_in_the_queue_of_a_core_that_ended_ends() {
+        let (core, mut queue) = handle();
+        let (mut list, mut stop) = (pin!(core.list()), pin!(core.shutdown()));
+        tokio::select! {
+            biased;
+            _ = &mut list => panic!("there is no core"),
+            _ = &mut stop => panic!("there is no core"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(queue.len(), 2);
+        queue.close();
+        assert!(matches!(ends(list).await, Err(CoreError::Shutdown)));
+        assert!(matches!(ends(stop).await, Err(CoreError::Shutdown)));
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_came_right_before_the_end_counts() {
+        let (core, mut queue) = handle();
+        let mut call = pin!(core.shutdown());
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("there is no core"),
+            () = std::future::ready(()) => {}
+        }
+        let Some(Command::Shutdown(reply)) = queue.recv().await else {
+            panic!("another command");
+        };
+        reply.send(Ok(())).unwrap();
+        drop(queue);
+        assert!(ends(call).await.is_ok());
     }
 }
