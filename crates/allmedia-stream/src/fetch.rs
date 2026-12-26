@@ -84,8 +84,24 @@ impl Default for FetchOptions {
     }
 }
 
+/// When the segments of one period of a DASH track play.
+///
+/// The times in the segments are on a clock of their own, which may start
+/// again with a period. The manifest says how it stands to the clock of the
+/// whole stream, which all tracks share.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct PeriodTimes {
+    /// The period's first segment, as an index into [`Fetched::segments`].
+    pub first: usize,
+    /// What to add to a time in its segments to get the time in the whole
+    /// stream, in seconds. `None` when the manifest does not say when the
+    /// period starts.
+    pub shift: Option<f64>,
+}
+
 /// A stream's pieces on disk, in playback order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Fetched {
     /// The initialization section, when the stream has one (`EXT-X-MAP`, or
@@ -102,6 +118,9 @@ pub struct Fetched {
     /// `EXT-X-DISCONTINUITY`, or of a later period of a DASH manifest: its
     /// encoding or timestamps do not carry on from the segment before.
     pub discontinuities: Vec<usize>,
+    /// For a track of a DASH manifest the periods that have segments, in
+    /// order. Empty for HLS.
+    pub periods: Vec<PeriodTimes>,
     /// The size of all the pieces together.
     pub bytes: u64,
 }
@@ -217,6 +236,7 @@ pub(crate) async fn download(
         inits,
         mut duration,
         discontinuities,
+        periods,
         last_may_be_missing,
     } = layout;
 
@@ -414,6 +434,7 @@ pub(crate) async fn download(
         segments,
         duration,
         discontinuities,
+        periods,
         bytes: sizes[..spare.start]
             .iter()
             .chain(&sizes[spare.end..])

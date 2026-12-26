@@ -15,7 +15,7 @@ use super::{
     tracks::{Part, container},
 };
 use crate::{
-    Container, Limits, PieceId, StreamError,
+    Container, Limits, PeriodTimes, PieceId, StreamError,
     aside::Wanted,
     pieces::{self, Layout, Piece},
     request::is_http,
@@ -40,6 +40,8 @@ pub(super) struct Section {
     period: Option<Duration>,
     /// Where on the media's own clock the period starts, in seconds.
     pub(super) offset: f64,
+    /// When it starts in the whole stream, in seconds, when that is known.
+    start: Option<f64>,
     /// See [`Layout::last_may_be_missing`].
     last_may_be_missing: Option<Duration>,
     /// The one segment is a complete file, or should be.
@@ -124,6 +126,9 @@ pub(super) fn sections(
         let known = part.period.duration.or(whole.filter(|_| parts.len() == 1));
         let mut section = section(segments, known, false, &mut room, wanted)?;
         section.offset = addressing.time_offset();
+        let start = part.period.start.map(|start| start.as_secs_f64());
+        // The first of all needs no word about it.
+        section.start = start.or(sections.is_empty().then_some(0.0));
         let mime_type = part.representation.mime_type.as_deref();
         section.is_ts = container(mime_type) == Container::MpegTs;
         section.whole = matches!(&section.segments[..], [only] if only.range.is_none())
@@ -234,6 +239,7 @@ fn section(
         duration,
         period: known,
         offset: 0.0,
+        start: None,
         last_may_be_missing: Some(last),
         whole: false,
         is_ts: false,
@@ -301,6 +307,7 @@ pub(super) fn cut(
     }
     section.last_may_be_missing = None;
     section.offset = whole.offset;
+    section.start = whole.start;
     if whole.is_shared {
         section.time_what_plays();
     }
@@ -379,12 +386,17 @@ pub(super) fn layout(
     let inits = pieces.len();
 
     let mut discontinuities = Vec::new();
+    let mut periods = Vec::with_capacity(sections.len());
     let mut duration = Duration::ZERO;
     for section in sections {
         let start = pieces.len() - inits;
         if start > 0 {
             discontinuities.push(start);
         }
+        periods.push(PeriodTimes {
+            first: start,
+            shift: section.start.map(|start| start - section.offset),
+        });
         duration = duration.saturating_add(section.duration);
         for (segment, index) in section.segments.into_iter().zip(start..) {
             let name = format!("seg-{index:06}.{}", pieces::extension(&segment.url));
@@ -398,6 +410,7 @@ pub(super) fn layout(
         inits,
         duration,
         discontinuities,
+        periods,
         last_may_be_missing,
     })
 }
