@@ -37,6 +37,18 @@ pub(crate) enum MenuEntry {
     Label(SharedString),
 }
 
+#[cfg(test)]
+impl MenuEntry {
+    /// What the line says, if it says anything.
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Item(item) => Some(&item.label),
+            Self::Label(label) => Some(label),
+            Self::Separator => None,
+        }
+    }
+}
+
 impl From<MenuItem> for MenuEntry {
     fn from(item: MenuItem) -> Self {
         Self::Item(item)
@@ -85,6 +97,7 @@ impl MenuItem {
         self
     }
 
+    #[allow(dead_code)] // Drawn as §5.9 has it. The row menu leaves such an item out.
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self

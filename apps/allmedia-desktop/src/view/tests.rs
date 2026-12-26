@@ -13,7 +13,7 @@ use gpui::{
 };
 use tokio::runtime::Runtime;
 
-use super::{commands::Command, model::Area, *};
+use super::{model::Area, *};
 mod choosing;
 mod crashed;
 
@@ -443,59 +443,117 @@ fn the_row_menu_acts_on_the_whole_selection(cx: &mut TestAppContext) {
     assert_eq!(screen.selected(), [other]);
 }
 
+/// Section 5.9 of the design: what does not apply is not there, nor is a line
+/// with nothing beside it.
 #[gpui::test]
-fn a_disabled_item_does_nothing(cx: &mut TestAppContext) {
-    let mut screen = open("menu-disabled", cx);
-    let id = screen.show("a.zip", JobState::Paused);
-    for item in [
-        "item Retry",
-        "item Start now",
-        "item Choose quality…",
-        "item Open",
-        "item Copy details",
-        "item Delete file…",
+fn the_row_menu_has_only_what_applies(cx: &mut TestAppContext) {
+    const LAST: &str = " | Remove from list";
+    let mut screen = open("menu-states", cx);
+    let queued = screen.show("queued.zip", JobState::Queued);
+    let finding = screen.show("finding.zip", JobState::Probing);
+    let running = screen.show("running.zip", JobState::Downloading);
+    let paused = screen.show("paused.zip", JobState::Paused);
+    let finishing = screen.show("finishing.zip", JobState::Finalizing);
+    let done = screen.show("done.zip", JobState::Completed);
+    let broken = screen.show("broken.zip", failed());
+    let waiting = screen.show("waiting", JobState::Paused);
+    let mut job = screen.read(|view| view.list.get(waiting).unwrap().job.clone());
+    job.details.awaiting_choice = true;
+    screen.change(CoreEvent::Changed(job));
+    screen.view.update(screen.cx, |view, _| {
+        view.list.leave_to_user(waiting, true);
+        assert!(view.list.waits(waiting));
+    });
+
+    let open_and_link = format!("Open · {} · Copy link", words::SHOW_IN_FOLDER);
+    for (what, ids, items) in [
+        ("queued", vec![queued], "Pause | Copy link"),
+        ("finding media", vec![finding], "Pause | Copy link"),
+        ("downloading", vec![running], "Pause | Copy link"),
+        ("paused", vec![paused], "Resume | Copy link"),
+        ("finishing", vec![finishing], "Copy link"),
+        ("failed", vec![broken], "Retry | Copy link · Copy details"),
+        ("waiting", vec![waiting], "Choose quality… | Copy link"),
+        ("done", vec![done], &open_and_link),
+        // Pause while there is anything to pause, and Retry only for failed
+        // ones alone: Resume tries them again too.
+        (
+            "running and paused",
+            vec![running, paused],
+            "Pause | Copy link",
+        ),
+        (
+            "running and failed",
+            vec![running, broken],
+            "Pause | Copy link · Copy details",
+        ),
+        (
+            "paused and failed",
+            vec![paused, broken],
+            "Resume | Copy link · Copy details",
+        ),
+        (
+            "paused and waiting",
+            vec![paused, waiting],
+            "Resume · Choose quality… | Copy link",
+        ),
+        (
+            "done and failed",
+            vec![done, broken],
+            &format!("Retry | {open_and_link} · Copy details"),
+        ),
+        (
+            "all of them",
+            vec![
+                queued, finding, running, paused, finishing, done, broken, waiting,
+            ],
+            &format!("Pause · Choose quality… | {open_and_link} · Copy details"),
+        ),
     ] {
-        screen.press("row a.zip", MouseButton::Right);
-        screen.click(item);
-        // It is still open and nothing has happened.
-        assert!(screen.has_menu(), "{item}");
-        assert_eq!(screen.asks(), None, "{item}");
-        screen.keys("escape");
+        let entries = screen
+            .view
+            .update(screen.cx, |view, cx| view.row_menu_entries(&ids, cx));
+        let groups = entries.split(|entry| entry.text().is_none());
+        let shown: Vec<String> = groups
+            .map(|group| {
+                let texts: Vec<&str> = group.iter().filter_map(|entry| entry.text()).collect();
+                texts.join(" · ")
+            })
+            .collect();
+        let has_file = ids.contains(&done);
+        let deletes = if has_file { " · Delete file…" } else { "" };
+        assert_eq!(
+            shown.join(" | "),
+            format!("{items}{LAST}{deletes}"),
+            "{what}"
+        );
     }
-    // The keyboard passes them by.
-    screen.keys("alt-enter down");
-    let marked = screen.read(|view| view.list.allows(Command::CopyLink, &[id]));
-    assert!(marked);
-    screen.keys("enter");
+}
+
+#[gpui::test]
+fn the_keyboard_goes_through_the_items_that_are_there(cx: &mut TestAppContext) {
+    let mut screen = open("menu-keys", cx);
+    screen.show("a.zip", JobState::Paused);
+    screen.press("row a.zip", MouseButton::Right);
+    for gone in ["item Start now", "item Choose quality…", "item Open"] {
+        assert!(!screen.has_drawn(gone), "{gone}");
+    }
+    screen.keys("escape alt-enter down enter");
     let copied = screen.cx.read_from_clipboard().and_then(|item| item.text());
     assert!(copied.is_some_and(|link| link.contains("files.test/a.zip")));
 }
 
 #[gpui::test]
-fn a_failed_download_is_offered_retry_once(cx: &mut TestAppContext) {
-    let mut screen = open("menu-retry", cx);
-    let paused = screen.show("a.zip", JobState::Paused);
-    let broken = screen.show("b.zip", failed());
-    let offered = |screen: &mut Screen, ids: &[JobId]| {
-        let [first, ..] = screen.read(|view| commands::groups(view.list.toggle_command(ids)));
-        let allowed = |command: &Command| screen.read(|view| view.list.allows(*command, ids));
-        first.into_iter().filter(allowed).collect::<Vec<_>>()
-    };
-    assert_eq!(offered(&mut screen, &[broken]), [Command::Retry]);
-    assert_eq!(offered(&mut screen, &[paused]), [Command::Resume]);
-    // Resume takes both of them, and Retry the failed one.
-    let both = [Command::Resume, Command::Retry];
-    assert_eq!(offered(&mut screen, &[paused, broken]), both);
-
-    screen.press("row b.zip", MouseButton::Right);
-    screen.place("item Retry");
-    assert!(!screen.has_drawn("item Resume"));
-}
-
-#[gpui::test]
-fn both_menus_have_the_same_items(cx: &mut TestAppContext) {
+fn the_menu_bar_offers_what_the_row_menu_has(cx: &mut TestAppContext) {
     let mut screen = open("menu-same", cx);
-    for state in [JobState::Paused, JobState::Completed, failed()] {
+    for state in [
+        JobState::Queued,
+        JobState::Downloading,
+        JobState::Paused,
+        JobState::Finalizing,
+        JobState::Completed,
+        failed(),
+    ] {
         let id = screen.show("a.zip", state.clone());
         screen.select(&[id]);
         let offers = screen.view.update(screen.cx, |view, _| view.offers());
