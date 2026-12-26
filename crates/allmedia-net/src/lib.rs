@@ -10,12 +10,15 @@
 //!   exponential backoff and honours `Retry-After`.
 //! - [`NetError`] says what went wrong in words for the user, tells a proxy's
 //!   failure from the site's, and never prints the secret parts of a link.
+//! - [`Net::send_once`] is for links from a source that must not decide where
+//!   this machine connects to: it asks before a connection is opened.
 //! - [`decode_text`] reads a page as text in the encoding it is in.
 //!
 //! A [`NetResponse`] keeps its host permit until it is dropped, so a slot stays
 //! taken for the whole time a body is being downloaded, not only while headers
 //! arrive.
 
+mod address;
 mod charset;
 mod client;
 mod config;
