@@ -49,7 +49,7 @@ const NO_ABORT: i32 = 134;
 /// The name of the user, whose home folder has a space in it.
 const USER: &str = "ama owusu";
 
-const CHECKS: [(&str, fn()); 15] = [
+const CHECKS: &[(&str, fn())] = &[
     ("the_arguments_choose_checks", the_arguments_choose_checks),
     ("a_panic_on_the_main_thread", a_panic_on_the_main_thread),
     ("a_panic_on_another_thread", a_panic_on_another_thread),
@@ -66,6 +66,8 @@ const CHECKS: [(&str, fn()); 15] = [
     ("nothing_private_is_left", nothing_private_is_left),
     ("many_panics_make_few_files", many_panics_make_few_files),
     ("a_crash_after_many_panics", a_crash_after_many_panics),
+    #[cfg(unix)]
+    ("a_full_disk_leaves_no_files", a_full_disk_leaves_no_files),
     ("a_folder_that_was_deleted", a_folder_that_was_deleted),
     ("a_folder_that_cannot_be_made", a_folder_that_cannot_be_made),
 ];
@@ -328,6 +330,12 @@ fn role(name: &str, folder: &Path) {
             let _ = thread::spawn(|| panic!("the reason")).join();
             println!("goes on");
         }
+        "many caught" => {
+            let installed = start();
+            fail_downloads(0..50);
+            println!("goes on");
+            installed.ended();
+        }
         "deleted" => {
             let installed = start();
             fs::remove_dir_all(crashes(folder)).unwrap();
@@ -398,7 +406,10 @@ impl App {
     }
 
     fn command(&self, role: &str) -> Command {
-        let mut command = Command::new(env::current_exe().unwrap());
+        self.prepare(Command::new(env::current_exe().unwrap()), role)
+    }
+
+    fn prepare(&self, mut command: Command, role: &str) -> Command {
         command
             .env(ROLE, role)
             .env(FOLDER, &self.0)
@@ -411,6 +422,19 @@ impl App {
 
     fn run(&self, role: &str) -> Run {
         Run(self.command(role).output().unwrap())
+    }
+
+    /// In a process that can make files, and cannot write a byte to them. It
+    /// can still say something, through a pipe.
+    #[cfg(unix)]
+    fn run_on_a_full_disk(&self, role: &str) -> Run {
+        let mut shell = Command::new("/bin/sh");
+        // The signal that comes with the limit would end the process; a full
+        // disk sends none.
+        shell
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\""])
+            .arg(env::current_exe().unwrap());
+        Run(self.prepare(shell, role).output().unwrap())
     }
 
     /// The start after a crash: what does it find?
@@ -749,6 +773,34 @@ fn a_crash_after_many_panics() {
         assert!(!reports.iter().any(Report::ended_the_app));
         assert_eq!(app.last_run(), "Panicked", "{role}");
     }
+}
+
+#[cfg(unix)]
+fn a_full_disk_leaves_no_files() {
+    let app = App::new("full");
+    let texts = || -> Vec<String> {
+        let reports = app.reports().into_iter();
+        reports.map(|r| r.text().to_owned()).collect()
+    };
+    for _ in 0..3 {
+        assert!(app.run("thread").went_on());
+    }
+    let before = texts();
+    assert_eq!(before.len(), 3);
+
+    let run = app.run_on_a_full_disk("many caught");
+    assert!(run.went_on(), "{run}");
+    assert_eq!(fs::read_dir(app.crashes()).unwrap().count(), 3);
+    // The one that ends the app has no more room than the others.
+    let run = app.run_on_a_full_disk("main");
+    assert_eq!(run.0.status.code(), Some(101), "{run}");
+    assert_eq!(fs::read_dir(app.crashes()).unwrap().count(), 3);
+
+    assert_eq!(app.last_run(), "Clean");
+    assert_eq!(texts(), before);
+    // There is room again.
+    assert!(app.run("many caught").went_on());
+    assert_eq!(texts().len(), 6);
 }
 
 fn a_folder_that_was_deleted() {

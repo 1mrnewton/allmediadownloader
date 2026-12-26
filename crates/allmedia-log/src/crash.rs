@@ -28,7 +28,7 @@ mod trace;
 use std::{
     backtrace::Backtrace,
     cell::Cell,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     panic::{self, PanicHookInfo},
     path::{self, Path, PathBuf},
@@ -165,8 +165,34 @@ thread_local! {
 }
 
 impl Run {
-    fn path(&self, report: Written) -> PathBuf {
-        report::path(&self.folder, &self.name, report.number)
+    fn path(&self, number: u32) -> PathBuf {
+        report::path(&self.folder, &self.name, number)
+    }
+
+    /// Makes the file of a report and writes the start of it.
+    fn make_file(&self, number: u32, start: &str) -> io::Result<File> {
+        let path = self.path(number);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let options = for_owner_only(&mut options);
+        let mut file = options.open(&path).or_else(|e| {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+            // Somebody cleaned up while the app was running. Only this folder
+            // is ours to make: the one it is in may be on a disk that was
+            // taken out. Another thread may have made it a moment ago.
+            let _ = fs::create_dir(&self.folder);
+            options.open(&path)
+        })?;
+        if let Err(e) = file.write_all(start.as_bytes()) {
+            // A full disk mostly, which still has room for a name. Without
+            // its start the file is no report, and would only be in the way.
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(file)
     }
 
     fn kind(&self, fatal: bool) -> &Kind {
@@ -177,13 +203,13 @@ impl Run {
     /// it known that the app goes on: a panic in a hook ends the process.
     fn settle(&self, report: Written) {
         if !report.fatal {
-            let _ = report::set_ended(&self.path(report), false);
+            let _ = report::set_ended(&self.path(report.number), false);
         }
         if report.replaceable {
             let newest = &self.kind(report.fatal).newest;
             let number = newest.swap(report.number, Ordering::Relaxed);
             if number > 0 {
-                let _ = fs::remove_file(self.path(Written { number, ..report }));
+                let _ = fs::remove_file(self.path(number));
             }
         }
     }
@@ -198,7 +224,7 @@ impl Run {
             || newest
                 .compare_exchange(report.number, 0, relaxed, relaxed)
                 .is_ok();
-        kept && report::set_ended(&self.path(report), true).is_ok()
+        kept && report::set_ended(&self.path(report.number), true).is_ok()
     }
 }
 
@@ -276,13 +302,15 @@ fn on_panic(run: &Run, info: &PanicHookInfo<'_>) -> Option<Written> {
         || thread::current().id() == run.main
         || is_aftermath(message)
         || message.starts_with(UNSAFE);
+    let number = run.number.fetch_add(1, Ordering::Relaxed);
+    write_report(run, number, info, message).ok()?;
+    // Only one that is there counts.
     let count = run.kind(fatal).count.fetch_add(1, Ordering::Relaxed);
     let report = Written {
-        number: run.number.fetch_add(1, Ordering::Relaxed),
+        number,
         fatal,
         replaceable: count >= PER_RUN - 1,
     };
-    write_report(run, &run.path(report), info, message).ok()?;
     let _ = LAST.try_with(|last| last.set(Some(report)));
     Some(report)
 }
@@ -310,7 +338,7 @@ fn is_aftermath(message: &str) -> bool {
     .contains(&message)
 }
 
-fn write_report(run: &Run, path: &Path, info: &PanicHookInfo<'_>, message: &str) -> io::Result<()> {
+fn write_report(run: &Run, number: u32, info: &PanicHookInfo<'_>, message: &str) -> io::Result<()> {
     let thread = thread::current();
     let mut name = one_line(&clean(thread.name().unwrap_or("unnamed"), &run.home));
     cut(&mut name, MAX_NAME);
@@ -326,21 +354,9 @@ fn write_report(run: &Run, path: &Path, info: &PanicHookInfo<'_>, message: &str)
         message: &message,
     };
 
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    let options = for_owner_only(&mut options);
-    let mut file = options.open(path).or_else(|e| {
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(e);
-        }
-        // Somebody cleaned up while the app was running. Only this folder is
-        // ours to make: the one it is in may be on a disk that was taken out.
-        fs::create_dir(&run.folder)?;
-        options.open(path)
-    })?;
     // First what is known. If the process does not survive what follows, this
     // much is there.
-    file.write_all(facts.text().as_bytes())?;
+    let mut file = run.make_file(number, &facts.text())?;
 
     let origin = on_panic as fn(&Run, &PanicHookInfo<'_>) -> Option<Written>;
     let trace = format!("{:#}", Backtrace::force_capture());
