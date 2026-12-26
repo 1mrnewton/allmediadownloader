@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use allmedia_torrent::dht::Dht;
 use allmedia_torrent::peer::{Message, MetadataMessage};
 use allmedia_torrent::pex::PexMessage;
 use allmedia_torrent::session::{PeerSource, Session, TorrentRequest, TorrentState};
@@ -15,7 +16,7 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::magnets::album;
-use crate::network::{end, name, network, with_dht};
+use crate::network::{end, found, name, network, with_dht};
 use crate::servers::{HttpTracker, ok};
 use crate::storage_support::{Folder, Torrent};
 use crate::stranger::{EXTENDED, FAST, Stranger, Strangers, THEIR_METADATA, lies};
@@ -274,6 +275,14 @@ async fn guest(torrent: &Torrent) -> Strangers {
     .await
 }
 
+/// Makes the DHT say that somebody at this address has the torrent.
+async fn announce(node: &Dht, torrent: &Torrent, address: SocketAddr) {
+    let port = NonZeroU16::new(address.port()).unwrap();
+    let search = node.announce(torrent.info.info_hash(), port).await;
+    let report = search.unwrap().finish().await.unwrap();
+    assert!(report.accepted > 0);
+}
+
 async fn dialled(guest: &Strangers) {
     let end = Instant::now() + LIMIT;
     while guest.connections() == 0 {
@@ -313,15 +322,7 @@ async fn an_address_named_bad_stays_away_whoever_names_it() {
     let peers = [bad.address, guests[0].address];
     let tracker = HttpTracker::start(move |_| answer(&peers)).await;
     for address in [bad.address, guests[1].address] {
-        let port = NonZeroU16::new(address.port()).unwrap();
-        let report = nodes[5]
-            .announce(info_hash, port)
-            .await
-            .unwrap()
-            .finish()
-            .await
-            .unwrap();
-        assert!(report.accepted > 0);
+        announce(&nodes[5], &torrent, address).await;
     }
     let trackers = [tracker.link("/announce")];
     let handle = session
@@ -369,6 +370,47 @@ async fn an_address_named_bad_stays_away_whoever_names_it() {
     drop((gossip, neighbour));
     end(nodes).await;
     session.stop().await;
+}
+
+#[tokio::test]
+async fn an_address_that_is_bad_elsewhere_does_not_end_the_search() {
+    let nodes = network().await;
+    let session = Session::start(with_dht(&name(&nodes[0]), None))
+        .await
+        .unwrap();
+    let (first, second) = (album(), Torrent::single("second", 32 * KIB, 7));
+    let bad = Strangers::start(first.info.info_hash(), FAST, lies).await;
+
+    // Both torrents know the address, and nobody else.
+    let folders = [Folder::new(), Folder::new()];
+    let mut waits = request(&second, &folders[1]);
+    (waits.peers, waits.paused) = (vec![bad.address], true);
+    let waits = session.add(waits).unwrap();
+    let mut finds_out = request(&first, &folders[0]);
+    finds_out.peers = vec![bad.address];
+    let finds_out = session.add(finds_out).unwrap();
+    until(&finds_out, "rid of it", |stats| {
+        stats.wasted > 0 && stats.peers == 0
+    })
+    .await;
+
+    // The first search finds nobody.
+    waits.resume().await.unwrap();
+    let end_of_wait = Instant::now() + LIMIT;
+    while found(&waits).await != Some(0) {
+        assert!(Instant::now() < end_of_wait);
+        sleep(Duration::from_millis(5)).await;
+    }
+    // Somebody comes who is in the DHT, but does not look there itself.
+    let (giver, _, _given) = seed(&second, |_| {}).await;
+    announce(&nodes[5], &second, giver.local_addr()).await;
+    // The next one comes soon, and not after a quarter of an hour.
+    downloaded(&waits).await;
+    assert_same(&second, &folders[1]);
+    assert_eq!(bad.connections(), 1);
+    drop(bad);
+    end(nodes).await;
+    stop([session, giver]).await;
 }
 
 #[tokio::test]

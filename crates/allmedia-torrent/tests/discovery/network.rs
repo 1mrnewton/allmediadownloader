@@ -67,7 +67,7 @@ pub(crate) async fn end(nodes: Vec<Dht>) {
 }
 
 /// How many peers the DHT has given, by the line in the list of trackers.
-async fn found(handle: &allmedia_torrent::session::TorrentHandle) -> Option<usize> {
+pub(crate) async fn found(handle: &allmedia_torrent::session::TorrentHandle) -> Option<usize> {
     let lines = handle.trackers().await.unwrap();
     let [line] = &lines[..] else {
         panic!("{lines:?}");

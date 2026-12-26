@@ -78,6 +78,12 @@ impl Bans {
         self.book().ban(address);
     }
 
+    /// How many addresses were ever banned. Whoever keeps a list of addresses
+    /// can tell by this that it has to be looked through again.
+    pub(super) fn count(&self) -> u64 {
+        self.book().count
+    }
+
     /// True if a bad peer was found at this address.
     pub(super) fn is_banned(&self, address: SocketAddr) -> bool {
         self.book().addresses.contains(&address)
@@ -100,6 +106,8 @@ struct Book {
     addresses: HashSet<SocketAddr>,
     /// The same, the latest one last.
     in_order: VecDeque<SocketAddr>,
+    /// With those that are forgotten.
+    count: u64,
     /// The latest one last.
     peers: VecDeque<(IpAddr, PeerId)>,
     /// How many, and until when the IP address is kept out.
@@ -111,6 +119,7 @@ impl Book {
         if !self.addresses.insert(address) {
             return;
         }
+        self.count += 1;
         self.in_order.push_back(address);
         if self.in_order.len() > MOST_ADDRESSES
             && let Some(oldest) = self.in_order.pop_front()
@@ -172,6 +181,8 @@ mod tests {
         bans.ban(address(1));
         bans.offence(address(1).ip(), bad);
         assert!(bans.is_banned(address(1)) && !bans.is_banned(address(2)));
+        bans.ban(address(1));
+        assert_eq!(bans.count(), 1);
         let elsewhere = IpAddr::from([10, 0, 0, 2]);
         assert!(bans.is_known(address(1).ip(), bad));
         assert!(!bans.is_known(address(1).ip(), good));

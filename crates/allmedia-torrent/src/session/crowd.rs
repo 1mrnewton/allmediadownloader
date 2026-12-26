@@ -138,6 +138,8 @@ pub(super) struct Crowd {
     events: mpsc::Receiver<(PeerKey, FromPeer)>,
     to_events: mpsc::Sender<(PeerKey, FromPeer)>,
     addresses: Addresses,
+    /// So many of the bans of the session are known to `addresses`.
+    bans_noted: u64,
     dials: JoinSet<Dialled>,
     /// All attempts ever.
     dialled: u64,
@@ -209,6 +211,7 @@ impl Crowd {
             events,
             to_events,
             addresses: Addresses::new(shared.timing.redial),
+            bans_noted: 0,
             dials: JoinSet::new(),
             dialled: 0,
             is_dial_due: false,
@@ -375,6 +378,7 @@ impl Crowd {
         while self.wires.try_join_next().is_some() {}
         while self.dht_tasks.try_join_next().is_some() {}
         self.is_dial_due = true;
+        self.note_bans();
         let now = self.now();
         if self.is_open
             && let Some(swarm) = &mut self.swarm
@@ -465,7 +469,20 @@ impl Crowd {
         self.swarm.as_mut()?.exchange.as_mut()
     }
 
+    /// Another torrent may have found out that somebody here is a bad one. As
+    /// long as such an address counts as one that could be dialled, nobody
+    /// looks for better ones.
+    fn note_bans(&mut self) {
+        let bans = &self.shared.bans;
+        let count = bans.count();
+        if self.bans_noted != count {
+            self.bans_noted = count;
+            self.addresses.ban_where(|address| bans.is_banned(address));
+        }
+    }
+
     fn dial(&mut self) {
+        self.note_bans();
         let now = self.now();
         let (true, Some(swarm)) = (self.is_open, &mut self.swarm) else {
             return;
@@ -497,10 +514,6 @@ impl Crowd {
             .min(MOST_DIALS.saturating_sub(self.dials.len()))
             .min(self.shared.connections.available_permits());
         let next = self.addresses.next(room, now, |address, id, is_seed| {
-            // Another torrent may have found out about it meanwhile.
-            if self.shared.bans.is_banned(address) {
-                return false;
-            }
             let others = dials.entry(address.ip()).or_default();
             let may = swarm.may_dial(address, id, is_seed, *others, per_ip);
             *others += usize::from(may);
@@ -555,9 +568,10 @@ impl Crowd {
         let id = handshake.peer_id;
         let source = self.addresses.source(address);
         self.addresses.connected(address, id);
-        if id == self.shared.peer_id || self.shared.bans.is_known(address.ip(), id) {
+        let bans = &self.shared.bans;
+        if id == self.shared.peer_id || bans.is_known(address.ip(), id) || bans.is_banned(address) {
             // That was us, or somebody who has connected to us before and
-            // broke the rules.
+            // broke the rules, or was found out while we dialled.
             self.addresses.ban(address);
             return;
         }

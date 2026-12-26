@@ -125,6 +125,11 @@ impl Entry {
             (self.id, self.is_seed) = (None, false);
         }
     }
+
+    /// True if it can make room for another of the same worth.
+    fn is_spent(&self) -> bool {
+        self.failures > 0 || self.state == State::Banned
+    }
 }
 
 /// All addresses of one torrent.
@@ -179,12 +184,12 @@ impl Addresses {
         }
         let has_place = if self.count_of(source) >= source.share() {
             // At the cost of its own.
-            self.make_room(|entry| entry.source == source && entry.failures > 0)
+            self.make_room(|entry| entry.source == source && entry.is_spent())
         } else if self.entries.len() >= MOST {
             let weight = source.weight();
             self.make_room(|entry| {
                 let other = entry.source.weight();
-                other < weight || other == weight && entry.failures > 0
+                other < weight || other == weight && entry.is_spent()
             })
         } else {
             true
@@ -443,6 +448,15 @@ impl Addresses {
         }
     }
 
+    /// The same for all that somebody else knows to be bad.
+    pub(super) fn ban_where(&mut self, is_bad: impl Fn(SocketAddr) -> bool) {
+        for (address, entry) in &mut self.entries {
+            if is_bad(*address) {
+                entry.state = State::Banned;
+            }
+        }
+    }
+
     /// Never dial a peer again of which only the IP address and the name are
     /// known, because it connected to us. Where it says that it listens
     /// proves nothing, but whoever was found there under this name does.
@@ -577,6 +591,22 @@ mod tests {
         assert!(!addresses.add(address(1), PeerSource::Tracker));
         assert!(addresses.next(9, at(1_000_000), all).is_empty());
         assert_eq!(addresses.count(), 0);
+    }
+
+    #[test]
+    fn banned_addresses_take_no_place() {
+        let mut addresses = Addresses::new(PAUSE);
+        let share = PeerSource::PeerExchange.share() as u16;
+        for port in 1..=share {
+            assert!(addresses.add(address(port), PeerSource::PeerExchange));
+        }
+        assert!(!addresses.add(address(1_000), PeerSource::PeerExchange));
+        addresses.ban_where(|address| address.port() > 1);
+        assert_eq!(addresses.waiting(PeerSource::PeerExchange), 1);
+        assert_eq!(addresses.next(9, at(0), all), [address(1)]);
+        assert!(!addresses.has_ready(at(1_000), all));
+        assert!(addresses.add(address(1_000), PeerSource::PeerExchange));
+        assert!(addresses.has_ready(at(0), all));
     }
 
     #[test]
