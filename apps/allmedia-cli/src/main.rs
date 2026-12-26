@@ -62,11 +62,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     if let Some(words) = stop.words() {
-        let why = log::bare_links(&words.why);
+        let why = ui::printable(&log::bare_links(&words.why));
         log::failed(&why);
         ui::message(format_args!("error: {why}"));
         if let Some(next) = &words.next {
-            ui::message(log::bare_links(next));
+            ui::message(ui::printable(&log::bare_links(next)));
         }
     }
     ExitCode::from(stop.code())

@@ -907,6 +907,12 @@ async fn info_on_a_plain_file() {
         assert!(ran.out.contains(line), "{line:?} in {}", ran.out);
     }
     assert!(!ran.out.contains("final url"), "{}", ran.out);
+    assert!(!ran.out.contains("type"), "it has none: {}", ran.out);
+    let page = Page::new("/login.zip", "text/html; charset=utf-8", "<html>");
+    let link = serve_pages(vec![page]).await + "/login.zip";
+    let ran = sandbox.run(&["info", &link]).ok();
+    let line = "\ntype:        text/html (a web page, and not what the name says)\n";
+    assert!(ran.out.contains(line), "{}", ran.out);
 
     server.state.ranges.store(false, Ordering::SeqCst);
     let mut with_login = server.url();

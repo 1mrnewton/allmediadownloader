@@ -90,6 +90,7 @@ dependencies = [
  "allmedia-core",
  "allmedia-extract",
  "allmedia-log",
+ "allmedia-net",
  "allmedia-testkit",
  "rustix 1.1.6",
  "tokio",

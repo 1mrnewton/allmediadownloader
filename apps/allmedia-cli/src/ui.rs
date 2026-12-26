@@ -36,12 +36,34 @@ pub(crate) fn duration(secs: u64) -> String {
 }
 
 /// Text from a site on one line, without the control characters that could
-/// drive the terminal.
+/// drive the terminal, and without what turns the order of letters around: a
+/// title could make the rest of its line read backwards.
 pub(crate) fn one_line(text: &str) -> String {
-    text.split(|c: char| c.is_whitespace() || c.is_control())
+    text.replace(sets_direction, "")
+        .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Words that may hold some of a site's, without the characters that
+/// [`one_line`] leaves out. The rest stays as it is: a path can have two
+/// spaces in a row.
+pub(crate) fn printable(text: &str) -> String {
+    text.replace(
+        |c: char| sets_direction(c) || (c.is_control() && c != '\n'),
+        "",
+    )
+}
+
+/// The invisible characters that change the direction of the text around them:
+/// marks, embeddings, overrides and isolates. The same ones never get into
+/// the name of a file (`allmedia-engine`).
+fn sets_direction(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// The core's words for a failure as a sentence: they start with a small
@@ -207,6 +229,13 @@ mod tests {
         assert_eq!(waited(Duration::from_secs(119)), "119 s");
         assert_eq!(waited(Duration::from_secs(120)), "2 min");
         assert_eq!(one_line(" a\n b\u{1b}[2J\t"), "a b [2J");
+        assert_eq!(one_line("a\u{202e}4pm.\u{202c}b \u{200f} c"), "a4pm.b c");
+        // What emoji and several scripts are written with stays.
+        assert_eq!(
+            one_line("👩\u{200d}👧 می\u{200c}خواهم"),
+            "👩\u{200d}👧 می\u{200c}خواهم"
+        );
+        assert_eq!(printable("a  \u{1b}[2J\u{202e}b\nc"), "a  [2Jb\nc");
         assert_eq!(sentence("it is a\nstream"), "It is a stream.");
     }
 }

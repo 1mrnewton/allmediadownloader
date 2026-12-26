@@ -56,10 +56,14 @@ type Kind = (&'static str, &'static [&'static str]);
 
 /// The file is a web page, and its name promises something else.
 pub(crate) fn is_page_in_disguise(file: &Path) -> bool {
-    let ext = extension(file);
+    promises_no_page(file) && head(file).is_ok_and(|head| is_page(&head))
+}
+
+/// The name is one of a file that can't be a web page: `album.zip`.
+pub(crate) fn promises_no_page(name: &Path) -> bool {
+    let ext = extension(name);
     // Digits alone are the end of a version, and no extension.
-    let names_a_kind = ext.contains(|c: char| c.is_ascii_alphabetic());
-    names_a_kind && !PAGES.contains(&&*ext) && head(file).is_ok_and(|head| is_page(&head))
+    ext.contains(|c: char| c.is_ascii_alphabetic()) && !PAGES.contains(&&*ext)
 }
 
 /// The name and the usual extension of what `file` is, if it is a kind of
