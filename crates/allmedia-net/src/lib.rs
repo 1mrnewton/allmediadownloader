@@ -17,6 +17,7 @@
 //!   this machine connects to: it asks before a connection is opened.
 //! - [`decode_text`] reads a page as text in the encoding it is in, and
 //!   [`names_encoding`] says whether the `Content-Type` alone tells which.
+//! - [`disposition_names`] reads the names in a `Content-Disposition` header.
 //!
 //! A [`NetResponse`] keeps its host permit until it is dropped, so a slot stays
 //! taken for the whole time a body is being downloaded, not only while headers
@@ -27,6 +28,7 @@ mod charset;
 mod client;
 mod config;
 mod date;
+mod disposition;
 mod error;
 mod limiter;
 mod link;
@@ -40,6 +42,7 @@ mod versions;
 pub use charset::{decode_text, names_encoding};
 pub use client::{Net, NetResponse};
 pub use config::{DEFAULT_USER_AGENT, NetConfig};
+pub use disposition::{disposition_names, text_of_name};
 pub use error::NetError;
 pub use limiter::{HostLimiter, HostPermit};
 pub use link::shown;
