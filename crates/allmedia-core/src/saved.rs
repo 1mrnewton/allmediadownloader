@@ -154,4 +154,22 @@ mod tests {
 
         assert!(Saved::read("{}").is_err());
     }
+
+    /// Every job's record is read when the app starts.
+    #[test]
+    fn a_record_with_numbers_that_cannot_be_is_no_reason_to_crash() {
+        let max = u64::MAX;
+        let file = format!(
+            r#"{{"total":{max},"etag":null,"last_modified":null,"segments":[
+                {{"start":{max},"end":0,"downloaded":{max}}},
+                {{"start":3,"end":{max},"downloaded":{max}}}]}}"#
+        );
+        assert!(Saved::read(&file).unwrap().ranges().is_some());
+        let parts = format!(
+            r#"{{"assembly":{{"version":1,"parts":[
+                {{"saved":{{"file":{file}}},"shape":"file H.264 (MP4)"}},
+                {{"saved":{{"file":{file}}},"shape":"file AAC (M4A)"}}]}}}}"#
+        );
+        assert!(Saved::read(&parts).unwrap().ranges().is_some());
+    }
 }

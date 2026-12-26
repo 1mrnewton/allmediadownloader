@@ -37,7 +37,11 @@
 //! [`JobView::details`] carries what the core has learned about a job: the
 //! title, the site, a thumbnail, the chosen format, its place in the queue,
 //! and for a failed job the [`FailureKind`], which tells a UI what to offer
-//! (sign in, try later, nothing). It is saved with the job.
+//! (sign in, try later, nothing). [`FailureFacts`] beside it have what else
+//! is known, as numbers and not as words. It is saved with the job.
+//!
+//! Which bytes of a file are on disk is in [`JobProgress::ranges`] while the
+//! job runs, and in [`JobDetails::ranges`] while it does not.
 //!
 //! [`CoreHandle::inspect`] looks at a link without downloading it: the
 //! media and its formats, with the one a download would take. The types it

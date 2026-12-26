@@ -52,7 +52,7 @@ pub enum FailureKind {
     /// The server answered with an HTTP error, or broke the protocol.
     Server,
     /// The file could not be written: no space, no permission, no folder. For
-    /// no space, [`crate::JobDetails::disk_full`] has the numbers.
+    /// no space, [`DiskProblem::Full`] has the numbers.
     Disk,
     /// The server now has another file behind the link than the one the
     /// download started with. What there was of the old one is gone; trying

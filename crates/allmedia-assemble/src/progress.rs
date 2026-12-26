@@ -109,7 +109,7 @@ impl PartProgress {
         };
         let held = |ranges: &Vec<RangeProgress>| {
             let held = ranges.iter().map(|range| range.segment.downloaded);
-            held.sum::<u64>()
+            held.fold(0, u64::saturating_add)
         };
         let downloaded = ranges.as_ref().map_or(downloaded, held);
         Self {
@@ -177,14 +177,15 @@ pub(crate) fn end_to_end(parts: &[PartProgress]) -> Option<Vec<RangeProgress>> {
     for part in parts {
         let ranges = part.ranges.as_ref()?;
         all.extend(ranges.iter().map(|range| RangeProgress {
+            // Nobody has checked what a database holds.
             segment: Segment {
-                start: range.segment.start + offset,
-                end: range.segment.end + offset,
+                start: range.segment.start.saturating_add(offset),
+                end: range.segment.end.saturating_add(offset),
                 downloaded: range.segment.downloaded,
             },
             ..*range
         }));
-        offset += part.total?;
+        offset = part.total?.saturating_add(offset);
     }
     Some(all)
 }
