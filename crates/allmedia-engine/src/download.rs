@@ -22,6 +22,7 @@ use crate::{
     EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
     SegmentTable, Source, SourceRequest,
     file::PartFile,
+    packed::Encoding,
     probe::{self, Target, content_range_len, content_range_start, content_range_total},
     room,
     segments::SegmentIdx,
@@ -363,7 +364,7 @@ struct FileMeta {
     last_modified: Option<String>,
     trust: EtagTrust,
     /// See [`ProbeInfo::encoding`].
-    encoding: Option<Packing>,
+    encoding: Option<Encoding>,
 }
 
 /// How far another ETag proves that the file is another one.
@@ -430,7 +431,7 @@ impl FileMeta {
             etag,
             last_modified,
             trust,
-            encoding: info.encoding,
+            encoding: info.encoding.clone(),
         }
     }
 
@@ -1621,7 +1622,7 @@ struct Answer<'a> {
     etag: Option<&'a str>,
     last_modified: Option<&'a str>,
     date: Option<&'a str>,
-    encoding: Option<Packing>,
+    encoding: Option<&'a str>,
 }
 
 impl<'a> Answer<'a> {
@@ -1634,20 +1635,31 @@ impl<'a> Answer<'a> {
             etag: text(header::ETAG),
             last_modified: text(header::LAST_MODIFIED),
             date: text(header::DATE),
-            encoding: text(header::CONTENT_ENCODING).and_then(Packing::named_by),
+            encoding: text(header::CONTENT_ENCODING),
         }
     }
 
     /// Whether the body is the range it says, and not that range packed by
-    /// itself ([`Packing`]). A length that agrees shows it. Without one, it
-    /// takes a `probed` server: one that named the same packing when it was
-    /// asked for a single byte, and sent that.
-    fn is_the_range(&self, probed: Option<Packing>) -> bool {
-        self.encoding.is_none()
-            || match self.content_length {
-                Some(length) => self.content_range.and_then(content_range_len) == Some(length),
-                None => self.encoding == probed,
-            }
+    /// itself ([`Packing`]). A length that agrees shows it, and one that
+    /// doesn't is wrong with or without a packing. Without one, it takes a
+    /// `probed` server: one that named the same packing when it was asked for
+    /// a single byte, and sent that.
+    fn check_length(&self, probed: Option<&Encoding>) -> Result<(), EngineError> {
+        let encoding = self.encoding.and_then(Encoding::named_by);
+        let range = self.content_range.and_then(content_range_len);
+        let agrees = match (self.content_length, range) {
+            (Some(length), Some(range)) => length == range,
+            (Some(_), None) => encoding.is_none(),
+            (None, _) => encoding.is_none() || encoding.as_ref() == probed,
+        };
+        if agrees {
+            return Ok(());
+        }
+        Err(EngineError::protocol(if encoding.is_some() {
+            "it packs each part of the file by itself, so they can't be put together"
+        } else {
+            "it sent a part of the file that isn't as long as it says"
+        }))
     }
 
     /// The validators of this answer; `total` is the size of the whole file
@@ -1708,10 +1720,7 @@ fn check_partial(
         })
         .into());
     }
-    if !answer.is_the_range(meta.encoding) {
-        let what = "it packs each part of the file by itself, so they can't be put together";
-        return Err(EngineError::protocol(what).into());
-    }
+    answer.check_length(meta.encoding.as_ref())?;
     Ok(())
 }
 
@@ -2315,7 +2324,6 @@ mod tests {
 
     #[test]
     fn a_range_that_was_packed_by_itself_is_refused() {
-        let gzip = Some(Packing::Gzip);
         let range = |encoding, content_length| Answer {
             status: StatusCode::PARTIAL_CONTENT,
             content_range: Some("bytes 100-199/1000"),
@@ -2323,20 +2331,30 @@ mod tests {
             encoding,
             ..Answer::default()
         };
+        let (gzip, weird) = (Some("gzip"), Some("weird"));
         for (probed, answer, accepted) in [
             // As many bytes as the range has.
             (gzip, range(gzip, Some(100)), true),
             (None, range(gzip, Some(100)), true),
+            (None, range(weird, Some(100)), true),
             (gzip, range(gzip, Some(61)), false),
             (None, range(gzip, Some(123)), false),
+            // Also where nobody knows the packing, or none is named.
+            (weird, range(weird, Some(61)), false),
+            (None, range(None, Some(61)), false),
             // It doesn't say how many: then the probe has to have seen it.
             (gzip, range(gzip, None), true),
+            (weird, range(weird, None), true),
             (None, range(gzip, None), false),
-            (Some(Packing::Brotli), range(gzip, None), false),
+            (None, range(weird, None), false),
+            (Some("br"), range(gzip, None), false),
+            (weird, range(gzip, None), false),
+            (weird, range(Some("binary"), None), false),
             (None, range(None, None), true),
+            (None, range(Some("identity"), None), true),
         ] {
             let mut meta = FileMeta {
-                encoding: probed,
+                encoding: probed.and_then(Encoding::named_by),
                 ..meta(None, None)
             };
             let checked = check_partial(&answer, 100, &mut meta, false);

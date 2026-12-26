@@ -315,9 +315,11 @@ async fn a_file_the_server_packed_is_saved_under_a_name_that_says_so() {
 }
 
 /// A server that packs every answer of at least `from` bytes anew, also each
-/// range by itself. `Content-Range` counts the bytes of the file, and no answer
-/// says how long it is. Returns the link to its `/table.csv`.
-async fn packing_each_answer(original: Arc<Vec<u8>>, from: usize) -> Url {
+/// range by itself, and calls the packing `name`. `Content-Range` counts the
+/// bytes of the file, and no answer says how long it is. With an empty `name`,
+/// the answers don't tell of the packing, but of their length. Returns the
+/// link to its `/table.csv`.
+async fn packing_each_answer(original: Arc<Vec<u8>>, from: usize, name: &'static str) -> Url {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let link = format!("http://{}/table.csv", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -349,7 +351,10 @@ async fn packing_each_answer(original: Arc<Vec<u8>>, from: usize) -> Url {
                 let mut body = original[first..=last].to_vec();
                 if body.len() >= from {
                     body = gzip(&body);
-                    head.push_str("Content-Encoding: gzip\r\n");
+                    head.push_str(&match name {
+                        "" => format!("Content-Length: {}\r\n", body.len()),
+                        name => format!("Content-Encoding: {name}\r\n"),
+                    });
                 }
                 head.push_str("Content-Type: text/csv\r\nConnection: close\r\n\r\n");
                 // The client may have seen enough.
@@ -365,7 +370,7 @@ async fn packing_each_answer(original: Arc<Vec<u8>>, from: usize) -> Url {
 #[tokio::test]
 async fn a_server_that_packs_each_range_by_itself_damages_no_file() {
     let original = Arc::new(table(900 * KIB));
-    let link = packing_each_answer(original.clone(), 0).await;
+    let link = packing_each_answer(original.clone(), 0, "gzip").await;
     let source = SourceRequest::new(link);
     let info = engine().probe(&UrlSource(source.clone())).await.unwrap();
     assert_eq!((info.ranges, info.total), (false, None));
@@ -376,12 +381,32 @@ async fn a_server_that_packs_each_range_by_itself_damages_no_file() {
     assert_eq!(folder.names(), ["table.csv.gz"]);
     assert!(gunzip(&path) == *original);
 
+    // No ending can say what nobody knows, so what is saved is the file in one
+    // piece, as the server sent it.
+    for name in ["weird", ""] {
+        let link = packing_each_answer(original.clone(), 0, name).await;
+        let source = SourceRequest::new(link);
+        let info = engine().probe(&UrlSource(source.clone())).await.unwrap();
+        assert_eq!((info.ranges, info.packed), (false, None), "{name:?}");
+        let folder = Folder::new();
+        let handle = engine().start(request(source, folder.0.join("table.csv")));
+        let path = saved(handle.wait().await.unwrap());
+        assert_eq!(folder.names(), ["table.csv"]);
+        assert!(gunzip(&path) == *original, "{name:?}");
+    }
+
     // One that sends a single byte as it is shows it only later.
-    let link = packing_each_answer(original, 100).await;
-    let folder = Folder::new();
-    let mut request = request(SourceRequest::new(link), folder.0.join("table.csv"));
-    request.options.max_retries = 1;
-    let error = engine().start(request).wait().await.unwrap_err();
-    assert!(error.to_string().contains("packs each part"), "{error}");
-    assert!(!folder.0.join("table.csv").exists());
+    for (name, why) in [
+        ("gzip", "packs each part"),
+        ("weird", "packs each part"),
+        ("", "isn't as long as it says"),
+    ] {
+        let link = packing_each_answer(original.clone(), 100, name).await;
+        let folder = Folder::new();
+        let mut request = request(SourceRequest::new(link), folder.0.join("table.csv"));
+        request.options.max_retries = 1;
+        let error = engine().start(request).wait().await.unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+        assert!(!folder.0.join("table.csv").exists());
+    }
 }

@@ -24,12 +24,10 @@
 //! There are servers that have the file as it is and pack every answer anew,
 //! each range by itself, while they count the bytes of the file. No range of
 //! theirs is what it says, and put together they are no file. The probe asks
-//! for one byte and sees it by the length of the answer. The file is then
-//! downloaded without ranges.
+//! for one byte and sees it by the length of the answer, whatever name the
+//! packing has. The file is then downloaded without ranges.
 
 use std::path::{Path, PathBuf};
-
-use tracing::warn;
 
 use crate::sanitize_filename;
 
@@ -46,6 +44,43 @@ pub enum Packing {
     Compress,
 }
 
+/// What a `Content-Encoding` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Encoding {
+    Known(Packing),
+    /// One that isn't known, or a text that is no packing: some servers put
+    /// `utf-8` or `binary` there. Whether anything was done to the bytes can
+    /// only be told from how many they are.
+    Other(String),
+}
+
+impl Encoding {
+    /// Of several, the last: it is around the others. `None` if the header
+    /// says that nothing was done.
+    pub(crate) fn named_by(header: &str) -> Option<Self> {
+        let outermost = header
+            .rsplit(',')
+            .map(str::trim)
+            .find(|name| !name.is_empty() && !name.eq_ignore_ascii_case("identity"))?
+            .to_ascii_lowercase();
+        Some(match outermost.as_str() {
+            "gzip" | "x-gzip" => Self::Known(Packing::Gzip),
+            "br" => Self::Known(Packing::Brotli),
+            "zstd" => Self::Known(Packing::Zstd),
+            "deflate" => Self::Known(Packing::Zlib),
+            "compress" | "x-compress" => Self::Known(Packing::Compress),
+            _ => Self::Other(outermost),
+        })
+    }
+
+    pub(crate) fn packing(&self) -> Option<Packing> {
+        match self {
+            Self::Known(packing) => Some(*packing),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 impl Packing {
     /// What a packed file's name ends in, dot included.
     pub fn extension(self) -> &'static str {
@@ -55,29 +90,6 @@ impl Packing {
             Self::Zstd => ".zst",
             Self::Zlib => ".zz",
             Self::Compress => ".Z",
-        }
-    }
-
-    /// The packing a `Content-Encoding` names. Of several, the last: it is
-    /// around the others. `None` also for one that isn't known, and for texts
-    /// some servers put there that are no packing (`utf-8`, `binary`). The log
-    /// tells of those: the file is saved under a name that says nothing of it.
-    pub(crate) fn named_by(encoding: &str) -> Option<Self> {
-        let outermost = encoding
-            .rsplit(',')
-            .map(str::trim)
-            // `identity` says that nothing was done.
-            .find(|name| !name.is_empty() && !name.eq_ignore_ascii_case("identity"))?;
-        match outermost.to_ascii_lowercase().as_str() {
-            "gzip" | "x-gzip" => Some(Self::Gzip),
-            "br" => Some(Self::Brotli),
-            "zstd" => Some(Self::Zstd),
-            "deflate" => Some(Self::Zlib),
-            "compress" | "x-compress" => Some(Self::Compress),
-            unknown => {
-                warn!(encoding = ?unknown, "the server names an encoding that isn't known; the file is saved as it is sent");
-                None
-            }
         }
     }
 
@@ -196,7 +208,7 @@ mod tests {
             ("a.csv", "text/csv", "gzip, lzma", None),
             ("a.csv", "text/csv", "", None),
         ] {
-            let named = Packing::named_by(encoding);
+            let named = Encoding::named_by(encoding).and_then(|e| e.packing());
             assert_eq!(
                 named.filter(|p| p.is_the_servers(name, Some(content_type))),
                 packed,
@@ -204,6 +216,21 @@ mod tests {
             );
         }
         assert!(Gzip.is_the_servers("a.csv", None));
+    }
+
+    #[test]
+    fn an_unknown_encoding_is_not_none() {
+        let other = |name: &str| Some(Encoding::Other(name.to_owned()));
+        for (header, named) in [
+            ("Weird", other("weird")),
+            ("gzip, utf-8 ,", other("utf-8")),
+            ("weird, gzip", Some(Encoding::Known(Packing::Gzip))),
+            ("identity", None),
+            (" , ", None),
+            ("", None),
+        ] {
+            assert_eq!(Encoding::named_by(header), named, "{header:?}");
+        }
     }
 
     #[test]

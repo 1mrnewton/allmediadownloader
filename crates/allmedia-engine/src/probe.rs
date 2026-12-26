@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use allmedia_net::{Net, NetError, NetResponse, SendOptions, StatusCode, Url, header};
 use percent_encoding::percent_decode_str;
-use tracing::debug;
+use tracing::{debug, warn};
 
+use crate::packed::Encoding;
 use crate::{EngineError, Packing, SourceRequest};
 
 /// What the server said about a file before downloading it.
@@ -46,9 +47,10 @@ pub struct ProbeInfo {
     /// are what is downloaded, and [`ProbeInfo::total`] counts them.
     /// `None`: what is sent is the file.
     pub packed: Option<Packing>,
-    /// The packing the answer named, whoever did it. With
-    /// [`ProbeInfo::ranges`], a range is known to be one of the packed bytes.
-    pub(crate) encoding: Option<Packing>,
+    /// The packing the answer named, whoever did it, also one that isn't
+    /// known. With [`ProbeInfo::ranges`], a range is known to be one of the
+    /// packed bytes.
+    pub(crate) encoding: Option<Encoding>,
 }
 
 impl ProbeInfo {
@@ -186,7 +188,9 @@ pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, E
 ///
 /// So does a `206` that brings something else than one byte: a server that
 /// packs each range by itself ([`Packing`]). What the file is without ranges
-/// takes another question.
+/// takes another question. An answer that names no packing has to bring as many
+/// bytes as it says. They may be more than one: some servers send the rest of
+/// the file as well.
 async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     let to = Target {
         url: &req.url,
@@ -199,10 +203,15 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     let res = match send(Some("bytes=0-0")).await {
         Ok(mut res) => {
             let info = info_from_response(&res);
-            if !info.ranges || info.encoding.is_none() || is_one_byte(&mut res).await? {
+            let is_the_range = match info.encoding {
+                _ if !info.ranges => true,
+                Some(_) => is_one_byte(&mut res).await?,
+                None => has_the_stated_length(&res),
+            };
+            if is_the_range {
                 return Ok(info);
             }
-            debug!("server packs each range by itself; going on without ranges");
+            debug!("a range doesn't bring its bytes; going on without ranges");
             drop(res);
             send(None).await?
         }
@@ -232,6 +241,19 @@ async fn is_one_byte(res: &mut NetResponse) -> Result<bool, NetError> {
         }
     }
     Ok(length == 1)
+}
+
+/// Whether the body of a `206` is as long as the range it is said to be.
+/// `true` if the answer doesn't state both.
+fn has_the_stated_length(res: &NetResponse) -> bool {
+    let range = res.headers().get(header::CONTENT_RANGE);
+    let range = range
+        .and_then(|v| v.to_str().ok())
+        .and_then(content_range_len);
+    match (range, res.content_length()) {
+        (Some(range), Some(length)) => range == length,
+        _ => true,
+    }
 }
 
 pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
@@ -265,8 +287,12 @@ pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
         .unwrap_or_else(|| "download".to_owned());
     let content_type = text(header::CONTENT_TYPE);
     let filename = with_extension(filename, content_type.as_deref());
-    let encoding = text(header::CONTENT_ENCODING).and_then(|v| Packing::named_by(&v));
-    let packed = encoding.filter(|p| p.is_the_servers(&filename, content_type.as_deref()));
+    let encoding = text(header::CONTENT_ENCODING).and_then(|v| Encoding::named_by(&v));
+    if let Some(Encoding::Other(name)) = &encoding {
+        warn!(encoding = ?name, "the server names an encoding that isn't known; the file is saved as it is sent");
+    }
+    let packing = encoding.as_ref().and_then(Encoding::packing);
+    let packed = packing.filter(|p| p.is_the_servers(&filename, content_type.as_deref()));
     let filename = match packed {
         Some(packed) => shorten(
             &format!("{filename}{}", packed.extension()),
