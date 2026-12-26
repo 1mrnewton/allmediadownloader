@@ -217,7 +217,7 @@ async fn try_piece(
     disk: &Disk,
 ) -> Result<(), Failure> {
     let connection = job.until_halt(job.options.connection()).await?;
-    let _active = Active::new(&job.active);
+    let active = Active::new(&job.active);
 
     let path = job.part_path(index);
     let failed = |error: io::Error| Failure::Stop(StreamError::io(&path, error));
@@ -292,7 +292,7 @@ async fn try_piece(
     }
     if !is_encrypted {
         // A decryptor may ask the server for the key.
-        drop(connection);
+        drop((active, connection));
     }
     finish(job, index, file, counted, events).await
 }

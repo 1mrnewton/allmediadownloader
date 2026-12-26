@@ -380,13 +380,10 @@ async fn a_paused_stream_goes_on_after_a_restart() {
     s.core.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn what_a_crash_leaves_is_gone_on_with() {
-    let s = Setup::new("dash-crash", |_| {}).await;
-    let id = s.half_way("/film/").await;
-    wait_for(&s.core, id, "some progress", |j| j.downloaded > 0).await;
-    // Progress is saved now and then; what is on disk is what counts.
-    let after = temp_dir("dash-crash-after");
+/// Puts what is on disk at this moment in the place of what the core leaves
+/// when it stops, as a crash does.
+async fn crash(s: &Setup, name: &str) {
+    let after = temp_dir(name);
     copy(&s.dir, &after);
     s.core.shutdown().await.unwrap();
     // The database is closed a moment later, and must not be overwritten
@@ -395,6 +392,15 @@ async fn what_a_crash_leaves_is_gone_on_with() {
     wait_until("the database is closed", || !journal.exists()).await;
     std::fs::remove_dir_all(s.dir.join("downloads")).unwrap();
     copy(&after, &s.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_crash_leaves_is_gone_on_with() {
+    let s = Setup::new("dash-crash", |_| {}).await;
+    let id = s.half_way("/film/").await;
+    wait_for(&s.core, id, "some progress", |j| j.downloaded > 0).await;
+    // Progress is saved now and then; what is on disk is what counts.
+    crash(&s, "dash-crash-after").await;
 
     s.server.set_chunk_delay("/film/0-4.m4s", Duration::ZERO);
     let before = s.requests_in("/film/");
@@ -402,6 +408,42 @@ async fn what_a_crash_leaves_is_gone_on_with() {
         core: Core::spawn(s.cfg.clone()).await.unwrap(),
         ..s
     };
+    s.is_all_there_is(id, 720).await;
+    for ((name, before), (_, now)) in before.into_iter().zip(s.requests_in("/film/")) {
+        assert_eq!(now > before, name == "0-4.m4s", "{name}: {before}, {now}");
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_before_the_first_save_costs_no_piece_that_is_there() {
+    let mut s = Setup::new("dash-unsaved", |cfg| {
+        cfg.save_interval = Duration::from_secs(3600);
+        cfg.resume_on_start = false;
+    })
+    .await;
+    let id = s.half_way("/film/").await;
+    crash(&s, "dash-unsaved-after").await;
+    let store = allmedia_store::Store::open(&s.dir.join("amd.sqlite3")).unwrap();
+    let stored = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!((stored.downloaded, stored.resume), (0, None));
+    drop(store);
+
+    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+    let found = job(&s.core, id).await;
+    let pieces = ["init-0", "0-1", "0-2", "0-3"].iter();
+    let sound = ["init-2", "2-1", "2-2", "2-3", "2-4", "2-5"].iter();
+    let there: usize = (pieces.chain(sound))
+        .map(|name| film(&format!("{name}.m4s")).len())
+        .sum();
+    assert_eq!(
+        (found.state, found.downloaded),
+        (JobState::Paused, there as u64)
+    );
+
+    s.server.set_chunk_delay("/film/0-4.m4s", Duration::ZERO);
+    let before = s.requests_in("/film/");
+    s.core.resume(id).await.unwrap();
     s.is_all_there_is(id, 720).await;
     for ((name, before), (_, now)) in before.into_iter().zip(s.requests_in("/film/")) {
         assert_eq!(now > before, name == "0-4.m4s", "{name}: {before}, {now}");

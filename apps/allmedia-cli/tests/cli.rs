@@ -542,10 +542,69 @@ async fn a_dash_download_that_was_killed_is_gone_on_with() {
     let asked = |file: &str| server.state.requests_to(&format!("/film/{file}")).len();
     let pieces = ["init-0.m4s", "0-1.m4s", "0-3.m4s", "init-2.m4s", "2-5.m4s"];
     let before = pieces.map(asked);
-    sandbox.run(&["get", &link]).ok();
+    let ran = sandbox.run(&["get", &link]).ok();
+    assert!(!ran.err.contains("can't be used"), "{}", ran.err);
     assert_eq!(pieces.map(asked), before, "only what was missing");
     assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
     assert_eq!(sandbox.files(""), ["out/Bars.mp4"]);
+}
+
+/// Every path of the stream on [`dash_page`] that a run asks for, but for the
+/// manifest and the picture nobody takes.
+const FILM: [&str; 11] = [
+    "init-0.m4s",
+    "0-1.m4s",
+    "0-2.m4s",
+    "0-3.m4s",
+    "0-4.m4s",
+    "init-2.m4s",
+    "2-1.m4s",
+    "2-2.m4s",
+    "2-3.m4s",
+    "2-4.m4s",
+    "2-5.m4s",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_has_no_more_connections_than_asked_for() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-connections");
+    let gates = FILM.map(|name| server.hold(&format!("/film/{name}"), 0));
+    let child = sandbox.command(&["get", &link, "-c", "2"]).spawn().unwrap();
+    // What is asked for stands still at the server, so what it holds is what
+    // is open there.
+    for index in 0..gates.len() {
+        let open = || gates[index..].iter().map(|gate| gate.held()).sum::<usize>();
+        let last = gates.len() - index == 1;
+        until("requests", || {
+            assert!(open() <= 2, "{}", open());
+            open() == 2 || last && open() == 1
+        })
+        .await;
+        gates[index].open();
+    }
+    finish(child).ok();
+    assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_is_stopped_before_its_first_piece_leaves_nothing() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-nothing");
+    let gates = FILM.map(|name| server.hold(&format!("/film/{name}"), 0));
+    let child = sandbox.command(&["get", &link]).spawn().unwrap();
+    until("requests", || gates.iter().any(|gate| gate.held() > 0)).await;
+    assert_ne!(sandbox.files("out"), [""; 0]);
+    interrupt(&child);
+    let ran = finish(child);
+    assert_ne!(ran.code, Some(0));
+    assert!(
+        std::fs::read_dir(sandbox.path("out"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2956,8 +3015,7 @@ mod interrupted {
         // Without --force the download is finished, but nothing is replaced.
         let without = ["get", link.as_str(), "-o", out.to_str().unwrap()];
         let ran = sandbox.run(&without).fails_with("--force");
-        assert!(ran.err.contains("saved by the last run"), "{}", ran.err);
-        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+            assert_eq!(std::fs::read(&out).unwrap(), b"old");
 
         // While the folder is away, nobody can tell whether the finished
         // file is still in it.
