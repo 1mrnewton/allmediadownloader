@@ -1,0 +1,405 @@
+//! Repairs for site extractors that come without a release of the app: signed
+//! files with newer values for their constants (`allmedia-patches`) and with
+//! extractors as scripts (`allmedia-scripts`).
+//!
+//! [`Sites`] is what pages are read with. It holds the extractors and their
+//! values as one thing, so that both change together, and whoever has begun to
+//! read a page goes on with what it began with. `look` fetches the files: it
+//! is a task of its own, and nothing but a page that isn't understood ever
+//! waits for it.
+
+mod look;
+
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use allmedia_engine::SourceRequest;
+use allmedia_extract::{ExtractCx, ExtractError, Extraction, Registry};
+use allmedia_net::{NetConfig, NetError, Url, shown};
+pub use allmedia_scripts::PublicKey;
+use tokio::sync::watch;
+use tracing::info;
+
+use look::Fixes;
+
+/// Where repairs for site extractors come from and who may sign them
+/// ([`crate::CoreConfig::live_fixes`]).
+///
+/// What an earlier run left in the folder is used from the start, without the
+/// network. Then the published files are fetched, at once and again every few
+/// hours, and sooner when a site has changed. Nothing waits for that: not the
+/// start, not a download, not the shutdown. Whatever goes wrong with a file,
+/// the extractors go on with what they have, at worst with what is built in,
+/// and the log says why.
+#[derive(Clone)]
+pub struct LiveFixes {
+    /// Whose files are accepted. One key as a rule, and two for as long as one
+    /// takes the place of the other. Without any, nothing is fetched and
+    /// nothing is read from the folder.
+    pub keys: Vec<PublicKey>,
+    pub sources: LiveSources,
+    /// The folder of the cache. Made when there is something to put in it.
+    /// Several programs can share one, also at the same moment.
+    pub folder: PathBuf,
+    /// How long after a look at the sources comes the next one. Up to a sixth
+    /// is added to that, so that not everybody asks at the same moment.
+    pub look_every: Duration,
+    /// A page that an extractor doesn't understand is a reason to look at
+    /// once, and to try that link once more if there is something new. This is
+    /// how old the last look has to be for that.
+    pub look_again_after: Duration,
+}
+
+/// The addresses of the signed files. They have to be `https`; plain `http`
+/// works from a loopback address only, for tests. `None`: that kind of file is
+/// not fetched.
+#[derive(Clone, Default)]
+pub struct LiveSources {
+    /// Newer values for the constants of the extractors.
+    pub patches: Option<Url>,
+    /// Extractors as scripts.
+    pub scripts: Option<Url>,
+}
+
+/// The key and the addresses that are built into the app.
+struct BuiltIn {
+    /// Public halves, as `allmedia-sign public` prints them.
+    keys: &'static [&'static str],
+    patches: &'static str,
+    scripts: &'static str,
+}
+
+/// **The one place for the key and the addresses of the published files.**
+///
+/// There are none yet, so nothing is fetched. How to make the key and what to
+/// publish is in `apps/allmedia-sign/README.md`. It goes here as
+///
+/// ```text
+/// Some(BuiltIn {
+///     keys: &["<the 64 digits of the public half of allmedia-patches.key>"],
+///     patches: "https://<address>/patches.signed",
+///     scripts: "https://<address>/scripts.signed",
+/// })
+/// ```
+///
+/// and each app hands it on, with its data folder, so that they share a cache:
+/// `config.live_fixes = LiveFixes::built_in(&data_folder)`.
+const BUILT_IN: Option<BuiltIn> = None;
+
+impl LiveFixes {
+    /// Looks every six hours, and at a page that isn't understood if the last
+    /// look is five minutes old.
+    pub fn new(keys: Vec<PublicKey>, sources: LiveSources, folder: impl Into<PathBuf>) -> Self {
+        Self {
+            keys,
+            sources,
+            folder: folder.into(),
+            look_every: Duration::from_secs(6 * 60 * 60),
+            look_again_after: Duration::from_secs(5 * 60),
+        }
+    }
+
+    /// What is built into the app, with the cache in `data`, its data folder.
+    /// `None` until the project has a key and an address.
+    pub fn built_in(data: &Path) -> Option<Self> {
+        Self::of(&BUILT_IN?, data)
+    }
+
+    /// `None` if one of the texts can't be read. A test sees to that.
+    fn of(built_in: &BuiltIn, data: &Path) -> Option<Self> {
+        let keys = built_in.keys.iter().map(|key| key.parse().ok());
+        let sources = LiveSources {
+            patches: Some(built_in.patches.parse().ok()?),
+            scripts: Some(built_in.scripts.parse().ok()?),
+        };
+        let folder = data.join("live-fixes");
+        Some(Self::new(keys.collect::<Option<_>>()?, sources, folder))
+    }
+}
+
+// Both by hand, because `Url` prints its query and login.
+impl fmt::Debug for LiveFixes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Taken apart, so that a new field can't be forgotten here.
+        let Self {
+            keys,
+            sources,
+            folder,
+            look_every,
+            look_again_after,
+        } = self;
+        f.debug_struct("LiveFixes")
+            .field("keys", keys)
+            .field("sources", sources)
+            .field("folder", folder)
+            .field("look_every", look_every)
+            .field("look_again_after", look_again_after)
+            .finish()
+    }
+}
+
+impl fmt::Debug for LiveSources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { patches, scripts } = self;
+        f.debug_struct("LiveSources")
+            .field("patches", &patches.as_ref().map(shown))
+            .field("scripts", &scripts.as_ref().map(shown))
+            .finish()
+    }
+}
+
+/// Which repairs for site extractors are in use
+/// ([`crate::CoreHandle::live_fixes`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LiveStatus {
+    /// The number of the file with newer values. `None`: those that are built
+    /// in count.
+    pub patches: Option<u64>,
+    /// The number of the file with scripts. `None`: the extractors that are
+    /// built in do all the work.
+    pub scripts: Option<u64>,
+    /// When the sources were last asked for newer files, in Unix
+    /// milliseconds, whatever came of it. `None` if they were not since the
+    /// core has started.
+    pub looked_at: Option<i64>,
+    /// That look failed, for at least one of the files: the source could not
+    /// be reached, or what it has was refused. The log says why.
+    pub look_failed: bool,
+}
+
+/// What pages are read with. Cheap to clone; clones are the same.
+#[derive(Clone)]
+pub(crate) struct Sites(Arc<Shared>);
+
+struct Shared {
+    /// What counts from now on.
+    current: Mutex<Arc<Reader>>,
+    fixes: Option<Fixes>,
+    last_look: Mutex<LastLook>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LastLook {
+    at: Option<SystemTime>,
+    failed: bool,
+}
+
+/// The extractors and their values. Never changed, only replaced as a whole.
+struct Reader {
+    /// With the values in it.
+    cx: ExtractCx,
+    /// With the scripts in front.
+    registry: Registry,
+    /// The numbers of the files both are from.
+    patches: Option<u64>,
+    scripts: Option<u64>,
+}
+
+impl Reader {
+    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
+        self.registry.extract(&self.cx(link), &link.url).await
+    }
+
+    fn cx(&self, link: &SourceRequest) -> ExtractCx {
+        self.cx.with_link_headers(&link.url, &link.headers)
+    }
+}
+
+impl Sites {
+    /// The extractors as they are, for good.
+    #[cfg(test)]
+    pub(crate) fn fixed(cx: ExtractCx, registry: Registry) -> Self {
+        Self::with(cx, registry, None)
+    }
+
+    /// `registry` are the built-in extractors. With `live`, what is in the
+    /// cache is in use when this returns; [`Sites::keep_fresh`] does the rest.
+    pub(crate) fn load(
+        cx: ExtractCx,
+        registry: Registry,
+        live: Option<&LiveFixes>,
+        net: &NetConfig,
+    ) -> Result<Self, NetError> {
+        let fixes = live.map(|live| Fixes::new(live, &cx, &registry, net));
+        let sites = Self::with(cx, registry, fixes.transpose()?);
+        if let Some(fixes) = &sites.0.fixes {
+            fixes.load_cached();
+            sites.0.take_over(fixes);
+        }
+        Ok(sites)
+    }
+
+    fn with(cx: ExtractCx, registry: Registry, fixes: Option<Fixes>) -> Self {
+        let reader = Reader {
+            cx,
+            registry,
+            patches: None,
+            scripts: None,
+        };
+        Self(Arc::new(Shared {
+            current: Mutex::new(Arc::new(reader)),
+            fixes,
+            last_look: Mutex::default(),
+        }))
+    }
+
+    /// Looks for newer files in a task of its own, now and then until
+    /// `closing` is raised. To be called once.
+    pub(crate) fn keep_fresh(&self, closing: watch::Receiver<bool>) {
+        look::keep_fresh(&self.0, closing);
+    }
+
+    /// What is behind `link`, asked with the headers that came with it. If the
+    /// site seems to have changed, newer files are looked for, and with
+    /// something new the link is tried once more.
+    pub(crate) async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
+        let first = self.0.current();
+        let result = first.extract(link).await;
+        let Some(fixes) = &self.0.fixes else {
+            return result;
+        };
+        if !result.as_ref().is_err_and(has_changed) {
+            return result;
+        }
+        fixes.look_now().await;
+        // They may also have come while the page was read.
+        let now = self.0.current();
+        if Arc::ptr_eq(&first, &now) {
+            return result;
+        }
+        info!(url = shown(&link.url), "trying the page again, repaired");
+        now.extract(link).await
+    }
+
+    /// For another request to `link`, with the headers that came with it.
+    pub(crate) fn cx(&self, link: &SourceRequest) -> ExtractCx {
+        self.0.current().cx(link)
+    }
+
+    pub(crate) fn status(&self) -> LiveStatus {
+        let current = self.0.current();
+        let last = *lock(&self.0.last_look);
+        LiveStatus {
+            patches: current.patches,
+            scripts: current.scripts,
+            looked_at: last.at.map(unix_ms),
+            look_failed: last.failed,
+        }
+    }
+}
+
+impl Shared {
+    fn current(&self) -> Arc<Reader> {
+        lock(&self.current).clone()
+    }
+
+    /// What `fixes` has by now is used by everybody who begins from here on.
+    fn take_over(&self, fixes: &Fixes) {
+        let reader = Arc::new(fixes.reader());
+        *lock(&self.current) = reader;
+    }
+}
+
+impl fmt::Debug for Sites {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let current = self.0.current();
+        f.debug_struct("Sites")
+            .field("registry", &current.registry)
+            .field("patches", &current.patches)
+            .field("scripts", &current.scripts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether the user would read that the site may have changed
+/// ([`crate::FailureFacts::page_not_understood`]).
+fn has_changed(error: &ExtractError) -> bool {
+    matches!(
+        error.reason(),
+        ExtractError::Parse { .. } | ExtractError::RedirectLoop(_)
+    )
+}
+
+fn unix_ms(at: SystemTime) -> i64 {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// What is behind these locks is whole at any time, also after a panic.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Failure;
+
+    #[test]
+    fn a_page_is_tried_again_where_the_user_would_read_that_the_site_changed() {
+        let url = || Url::parse("https://site.example/1").unwrap();
+        let errors = [
+            ExtractError::Unsupported(url()),
+            ExtractError::NoMedia(url()),
+            ExtractError::PlainFile(url()),
+            ExtractError::parse("site", "no player"),
+            ExtractError::NotSupported("photo posts"),
+            ExtractError::LoginRequired,
+            ExtractError::NotFound,
+            ExtractError::GeoBlocked,
+            ExtractError::Drm,
+            ExtractError::RateLimited,
+            ExtractError::Refused("too many downloads".into()),
+            ExtractError::RedirectLoop(url()),
+            ExtractError::Net(NetError::NotHttps { url: url() }),
+        ];
+        let mut changed = 0;
+        for error in errors {
+            let ours = has_changed(&error);
+            changed += usize::from(ours);
+            let words = error.to_string();
+            let told = Failure::from(error).facts.page_not_understood;
+            assert_eq!(ours, told, "{words}");
+        }
+        assert_eq!(changed, 2);
+    }
+
+    #[test]
+    fn what_is_built_in_can_be_read() {
+        let data = Path::new("/data");
+        assert_eq!(LiveFixes::built_in(data).is_some(), BUILT_IN.is_some());
+
+        // The public key of the first test in RFC 8032: nobody's.
+        let example = BuiltIn {
+            keys: &["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"],
+            patches: "https://files.example/patches.signed",
+            scripts: "https://files.example/scripts.signed",
+        };
+        let live = LiveFixes::of(&example, data).unwrap();
+        assert_eq!(live.keys.len(), 1);
+        assert_eq!(live.keys[0].to_string(), example.keys[0]);
+        assert_eq!(live.sources.patches.unwrap().as_str(), example.patches);
+        assert_eq!(live.sources.scripts.unwrap().as_str(), example.scripts);
+        assert_eq!(live.folder, data.join("live-fixes"));
+        for keys in [&["d75a"], &["not hexadecimal"]] {
+            assert!(LiveFixes::of(&BuiltIn { keys, ..example }, data).is_none());
+        }
+    }
+
+    #[test]
+    fn debug_output_shows_no_secrets() {
+        let source = Url::parse("https://me:hunter2@files.example/p?token=hunter2").unwrap();
+        let sources = LiveSources {
+            patches: Some(source.clone()),
+            scripts: Some(source),
+        };
+        let told = format!("{:?}", LiveFixes::new(Vec::new(), sources, "/data"));
+        assert!(told.contains("files.example"), "{told}");
+        assert!(!told.contains("hunter2"), "{told}");
+    }
+}

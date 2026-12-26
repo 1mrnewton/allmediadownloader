@@ -97,6 +97,7 @@ use crate::{
     JobDetails, JobRange, JobView, Offers, PlaylistPlace, TorrentProblem,
     choice::Offer,
     failure::RunFailure,
+    live::Sites,
     media::{Media, link_request, parse_selector},
     meta::JobMeta,
     naming::name_from_url,
@@ -314,12 +315,13 @@ impl Actor {
         // Nobody waits for them here: by the time a page has been read they
         // are there, as a rule.
         tools.look();
-        let media = Media::new(
+        let sites = Sites::load(
             ExtractCx::new(net.clone()),
             config.extractors.clone(),
-            preferences.selector()?,
-            tools,
-        );
+            config.live_fixes.as_ref(),
+            &config.net,
+        )?;
+        let media = Media::new(sites, preferences.selector()?, tools);
         let max_active = preferences.max_active();
 
         let mut order = Vec::new();
@@ -413,6 +415,10 @@ impl Actor {
         self.closing.clone()
     }
 
+    pub(crate) fn sites(&self) -> Sites {
+        self.media.sites().clone()
+    }
+
     pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut progress = interval(self.config.progress_interval);
         progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -420,6 +426,7 @@ impl Actor {
         save.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut commands_open = true;
 
+        self.media.sites().keep_fresh(self.closing.subscribe());
         self.begin_torrents().await;
         self.schedule().await;
         while !self.done {
@@ -1259,6 +1266,7 @@ mod tests {
             tx,
             events: actor.events.clone(),
             closing: actor.closing(),
+            sites: actor.sites(),
             timer: tokio::runtime::Handle::current(),
             runtime: None,
         };
