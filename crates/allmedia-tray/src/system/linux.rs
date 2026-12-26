@@ -220,18 +220,13 @@ fn escape(text: &str) -> String {
     text.replace('_', "__")
 }
 
-/// The alpha comes first here.
 fn to_icons(pictures: &[Picture]) -> Vec<ksni::Icon> {
     let icon = |picture: &Picture| {
-        let mut data = picture.rgba.clone();
-        for pixel in data.as_chunks_mut::<4>().0 {
-            pixel.rotate_right(1);
-        }
         let size = i32::try_from(picture.size).unwrap_or_default();
         ksni::Icon {
             width: size,
             height: size,
-            data,
+            data: picture.argb(),
         }
     };
     pictures.iter().map(icon).collect()
@@ -244,14 +239,5 @@ mod tests {
     #[test]
     fn an_underscore_in_a_name_is_shown() {
         assert_eq!(escape("my_file__1.mp4"), "my__file____1.mp4");
-    }
-
-    #[test]
-    fn the_alpha_comes_first() {
-        let picture = Picture {
-            size: 1,
-            rgba: vec![1, 2, 3, 4],
-        };
-        assert_eq!(to_icons(&[picture])[0].data, [4, 1, 2, 3]);
     }
 }

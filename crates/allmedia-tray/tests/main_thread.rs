@@ -14,11 +14,11 @@ fn main() {
 
     // The right thread, and too early: no application runs here.
     #[cfg(target_os = "macos")]
-    assert_eq!(new(), Err(Error::NoRunLoop));
+    assert_eq!(new(), Err(Error::NotRunning));
 
     // Nor does an error leave the place of the one tray taken.
     #[cfg(target_os = "macos")]
-    assert_eq!(new(), Err(Error::NoRunLoop));
+    assert_eq!(new(), Err(Error::NotRunning));
 
     println!("main_thread: ok");
 }

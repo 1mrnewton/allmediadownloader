@@ -36,7 +36,7 @@
 //! through which macOS and Windows report clicks, and on macOS the application
 //! object has to exist: an icon made before would have AppKit make one that is
 //! not gpui's. Anywhere else it is an error, [`Error::NotMainThread`] or
-//! [`Error::NoRunLoop`]. A [`Tray`] is neither `Send` nor `Sync`, so it cannot
+//! [`Error::NotRunning`]. A [`Tray`] is neither `Send` nor `Sync`, so it cannot
 //! leave the main thread afterwards:
 //!
 //! ```compile_fail,E0277
@@ -68,13 +68,19 @@ use crate::system::Platform;
 ///
 /// Drop it before the process ends: Windows keeps the icon of a process that
 /// is gone until the pointer moves over it.
-#[derive(Debug)]
 pub struct Tray {
     // Dropped in this order: no click comes any more when the way is closed.
     pace: Pace<Platform>,
     _connection: event::Connection,
     /// Keeps it on the thread it was made on, on every system.
     _here: PhantomData<*const ()>,
+}
+
+impl fmt::Debug for Tray {
+    /// On macOS and Windows with the menu as the system has it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Tray").field(&self.pace.system).finish()
+    }
 }
 
 /// What the icon stands on, as far as the app can tell. macOS needs none of
@@ -165,7 +171,7 @@ pub enum Error {
     /// [`Tray::new`] was called on another thread than the main one.
     NotMainThread,
     /// [`Tray::new`] was called before the application runs (macOS).
-    NoRunLoop,
+    NotRunning,
     /// There is a [`Tray`] already.
     AlreadyShown,
     /// This desktop has no tray (Linux). An app without one ends when its
@@ -179,7 +185,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotMainThread => f.write_str("the tray icon has to be made on the main thread"),
-            Self::NoRunLoop => f.write_str("the tray icon was asked for before the app runs"),
+            Self::NotRunning => f.write_str("the tray icon cannot be made before the app runs"),
             Self::AlreadyShown => f.write_str("there is a tray icon already"),
             Self::Unavailable(why) => write!(f, "this desktop has no tray: {why}"),
             Self::System(why) => write!(f, "the system refused the tray icon: {why}"),

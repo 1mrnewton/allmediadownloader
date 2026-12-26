@@ -79,6 +79,18 @@ pub(crate) struct Picture {
     pub(crate) rgba: Vec<u8>,
 }
 
+impl Picture {
+    /// The same with the alpha first, as D-Bus trays want it.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn argb(&self) -> Vec<u8> {
+        let mut bytes = self.rgba.clone();
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel.rotate_right(1);
+        }
+        bytes
+    }
+}
+
 /// Draws the icon `size` pixels a side. The size has to be even, which keeps
 /// the middle line between two pixels; the systems ask for no other.
 fn draw(kind: IconKind, ink: Ink, size: u32) -> Picture {
@@ -384,6 +396,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_alpha_can_come_first() {
+        let picture = Picture {
+            size: 1,
+            rgba: vec![1, 2, 3, 4],
+        };
+        assert_eq!(picture.argb(), [4, 1, 2, 3]);
     }
 
     #[test]

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tray_icon::menu::{
-    CheckMenuItem, IsMenuItem, Menu as NativeMenu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+    CheckMenuItem, IsMenuItem, Menu as NativeMenu, MenuEvent, MenuItem, MenuItemKind,
+    PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -162,11 +163,34 @@ impl Drop for Native {
     }
 }
 
+/// Reads the menu back from the system: what is really there.
 impl std::fmt::Debug for Native {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn lines(items: Vec<MenuItemKind>, depth: usize) -> Vec<String> {
+            let mut out = Vec::new();
+            for item in items {
+                let (text, enabled) = match &item {
+                    MenuItemKind::MenuItem(item) => (item.text(), item.is_enabled()),
+                    MenuItemKind::Submenu(item) => (item.text() + " ▸", item.is_enabled()),
+                    MenuItemKind::Check(item) => {
+                        let tick = if item.is_checked() { "✓ " } else { "" };
+                        (format!("{tick}{}", item.text()), item.is_enabled())
+                    }
+                    MenuItemKind::Predefined(_) | MenuItemKind::Icon(_) => ("—".to_owned(), true),
+                };
+                let text = if enabled { text } else { format!("({text})") };
+                out.push(format!("{}{text}", "  ".repeat(depth)));
+                if let MenuItemKind::Submenu(item) = &item {
+                    out.extend(lines(item.items(), depth + 1));
+                }
+            }
+            out
+        }
+        let menu = lines(self.menu.items(), 0);
         f.debug_struct("Native")
             .field("panel", &self.panel)
-            .finish_non_exhaustive()
+            .field("menu", &menu)
+            .finish()
     }
 }
 
