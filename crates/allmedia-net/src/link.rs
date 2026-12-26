@@ -33,10 +33,25 @@ pub(crate) struct ShortUrl<'a>(pub(crate) &'a Url);
 /// link is a whole file.
 const MAX_OPAQUE: usize = 64;
 
+/// Whether what follows the path of `url` has an `@` in it.
+///
+/// A password with a `#` or a `?` in it, not encoded, ends the part of a link
+/// that names the server: `me:pa#ss@host/f`. What is before that sign is then
+/// not what it is read as, and what is behind it is the rest of the password.
+fn may_hold_a_login(url: &Url) -> bool {
+    let has_at = |part: Option<&str>| part.is_some_and(|part| part.contains('@'));
+    has_at(url.query()) || has_at(url.fragment())
+}
+
 impl fmt::Display for ShortUrl<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self(url) = self;
         if url.cannot_be_a_base() {
+            // What is behind the last `@` may be the host, or part of an
+            // address in the query. Nothing here is sure to be harmless.
+            if url.scheme() != "magnet" && may_hold_a_login(url) {
+                return f.write_str("…");
+            }
             // `me:pass@host/file`, typed without `https://`, is read as a link
             // of the scheme `me`.
             if let Some((_, rest)) = url.path().rsplit_once('@') {
@@ -52,8 +67,13 @@ impl fmt::Display for ShortUrl<'_> {
         if let Some(host) = url.host_str() {
             write!(f, "//{host}")?;
         }
-        if let Some(port) = url.port() {
-            write!(f, ":{port}")?;
+        // `https://me:12#ss@host/` is read as the host `me` and the port 12.
+        // With a path before the `#` it can't be: a `/` ends the server too.
+        let is_cut = url.path() == "/" && may_hold_a_login(url);
+        match url.port() {
+            Some(_) if is_cut => f.write_str(":…")?,
+            Some(port) => write!(f, ":{port}")?,
+            None => {}
         }
         f.write_str(url.path())
     }
@@ -95,6 +115,33 @@ mod tests {
             assert_eq!(short(link), "…@files.example/f");
         }
         assert_eq!(short("files.example:8080/f?k=1"), "files.example:8080/f");
+    }
+
+    #[test]
+    fn a_password_with_a_sign_that_ends_the_host_is_left_out() {
+        for link in [
+            "me:pa#ss@files.example/f",
+            "me:pa?ss@files.example/f?sig=abc",
+            "me:#pass@files.example/f",
+            "me:p@a#ss@files.example/f",
+            "me:pa#s@s?s@files.example/f#t=1",
+        ] {
+            assert_eq!(short(link), "…", "{link}");
+        }
+        for link in ["https://me:12#ss@files.example/", "http://me:12?ss@h/f"] {
+            let shown = short(link);
+            assert!(shown.ends_with("://me:…/"), "{shown}");
+        }
+        // An address in a query is nothing unusual, and the link stays clear.
+        assert_eq!(
+            short("https://files.example:8443/f?for=me@mail.example"),
+            "https://files.example:8443/f"
+        );
+        assert_eq!(
+            short("https://files.example/?for=me@mail.example"),
+            "https://files.example/"
+        );
+        assert_eq!(short("magnet:?xt=urn:btih:1&dn=me@home"), "magnet:");
     }
 
     #[test]
