@@ -131,9 +131,9 @@ impl Default for Cancel {
 /// return. An implementation that shares one budget with other downloads
 /// sleeps in it for as long as the budget asks.
 ///
-/// So at any moment no more is counted than the budget has let through. What
-/// is there beside that is what each connection has received and is waiting to
-/// account for: one read of its socket.
+/// So at any moment no more is counted than the budget has let through. A
+/// fetch that is stopped keeps the 16 KiB each connection is waiting for at
+/// that moment, and that is all it can have beyond the budget.
 pub trait Throttle: Send + Sync + fmt::Debug {
     /// Accounts for `bytes` just received and returns when the download may
     /// go on.

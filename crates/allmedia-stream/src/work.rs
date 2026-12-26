@@ -385,13 +385,11 @@ async fn receive(
         }
         let mut rest = &chunk[..];
         while !rest.is_empty() {
-            let (mut now, later) = rest.split_at(rest.len().min(SLICE));
+            let (now, later) = rest.split_at(rest.len().min(SLICE));
+            // One that is stopped here keeps this much, and lets go of the
+            // rest of what it was handed: that can be some hundred KiB, which
+            // a slow limit has not let through for a long time.
             let paid = job.pay(now.len()).await;
-            if paid.is_err() {
-                // The wait ends at once: the fetch is stopped.
-                let _ = job.pay(later.len()).await;
-                now = rest;
-            }
             let total = counted.add(now.len() as u64);
             if let Some(limit) = job.options.limits.max_total_bytes
                 && total > limit

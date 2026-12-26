@@ -211,6 +211,25 @@ async fn a_stream_that_cannot_fit_is_refused_before_its_first_segment() {
 }
 
 #[tokio::test]
+async fn a_small_sound_does_not_begin_when_its_picture_cannot_fit() {
+    let world = World::new("no-room-pair", 10, Duration::ZERO).await;
+    let part = |bandwidth, holds| {
+        let stream = world.assembler.hls(world.request());
+        Part::stream(
+            Arc::new(stream.with_bandwidth(Some(bandwidth))),
+            vec![holds],
+        )
+    };
+    let large = part(1_000_000_000_000_000, h264());
+    let parts = vec![large, part(1000, aac())];
+    let handle = world.assembler.start(world.merge(parts), None);
+    let error = handle.wait().await.expect_err("no disk has that");
+    assert!(error.to_string().contains("the disk is full"), "{error}");
+    assert_eq!(segments_asked(&world), 0);
+    world.clean_up();
+}
+
+#[tokio::test]
 async fn a_pause_before_the_first_piece_leaves_nothing() {
     let world = World::new("nothing", 10, Duration::ZERO).await;
     let gate = world.server.hold("/hls/init.mp4", 0);

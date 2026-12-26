@@ -7,12 +7,14 @@
 //! of that, before the first piece and again when the estimate grows.
 
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use allmedia_stream::{BoxFuture, NoRoom, Room};
+use tokio::sync::watch;
 
 use crate::{assembly::absolute, folder::blocking, shared::Shared};
 
@@ -33,8 +35,10 @@ pub(crate) struct Space {
     work: PathBuf,
     dest: PathBuf,
     shared: Arc<Shared>,
-    /// Of each stream part, what it said last.
-    streams: Mutex<Vec<Option<Size>>>,
+    /// Of each stream part, how large it said it is.
+    said: Mutex<Vec<Option<u64>>>,
+    /// See [`Space::expect`].
+    unheard: watch::Sender<HashSet<usize>>,
     /// Says how much is free.
     free: fn(&Path) -> io::Result<u64>,
 }
@@ -52,7 +56,8 @@ impl Space {
             work: absolute(work),
             dest: absolute(dest),
             shared,
-            streams: Mutex::new(vec![None; parts]),
+            said: Mutex::new(vec![None; parts]),
+            unheard: watch::Sender::default(),
             free: |path| allmedia_engine::free_space(path),
         })
     }
@@ -64,37 +69,60 @@ impl Space {
         }
     }
 
-    fn sizes(&self, index: usize, said: Size) -> Vec<Size> {
-        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-        streams[index] = Some(said);
-        let known = |(index, stream): (usize, &Option<Size>)| {
-            let other = || {
-                let (total, there, is_stream) = self.shared.size(index)?;
-                Some(Size {
-                    total,
-                    there,
-                    is_stream,
-                })
-            };
-            // A part that has said nothing yet asks when it knows.
-            stream.or_else(other).unwrap_or_default()
+    /// These streams are about to say how large they are, and the first check
+    /// of each waits until all have. Without that the smaller one of two would
+    /// begin while the larger one is still looking at its playlist.
+    pub(crate) fn expect(&self, streams: impl IntoIterator<Item = usize>) {
+        self.unheard.send_modify(|unheard| unheard.extend(streams));
+    }
+
+    /// The stream at `index` has said its size, or that it does not know it,
+    /// or has ended.
+    pub(crate) fn heard(&self, index: usize) {
+        self.unheard
+            .send_if_modified(|unheard| unheard.remove(&index));
+    }
+
+    async fn all_are_heard(&self) {
+        let mut unheard = self.unheard.subscribe();
+        tokio::select! {
+            _ = unheard.wait_for(HashSet::is_empty) => {}
+            // The fetch ends by itself then.
+            () = self.shared.halted() => {}
+        }
+    }
+
+    fn said(&self) -> MutexGuard<'_, Vec<Option<u64>>> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sizes(&self) -> Vec<Size> {
+        let said = self.said();
+        let known = |(index, said): (usize, &Option<u64>)| {
+            let (total, there, is_stream) = self.shared.size(index);
+            Size {
+                // A part that has said nothing yet asks when it knows.
+                total: total.or(*said).unwrap_or(there).max(there),
+                there,
+                is_stream,
+            }
         };
-        streams.iter().enumerate().map(known).collect()
+        said.iter().enumerate().map(known).collect()
     }
 }
 
 impl Room for PartRoom {
     fn check(&self, total: u64, there: u64) -> BoxFuture<'_, Result<(), NoRoom>> {
-        let said = Size {
-            total,
-            there,
-            is_stream: true,
-        };
-        let sizes = self.space.sizes(self.index, said);
         let space = Arc::clone(&self.space);
+        space.said()[self.index] = Some(total.max(there));
+        space.heard(self.index);
         Box::pin(async move {
+            space.all_are_heard().await;
             let look = move || {
                 let same = is_same_disk(&space.work, &space.dest);
+                // The parts first: what arrives in between is then counted
+                // twice and not never.
+                let sizes = space.sizes();
                 fits(&sizes, same, |at| {
                     let path = match at {
                         At::Work => &space.work,

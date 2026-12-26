@@ -217,11 +217,12 @@ impl Shared {
 
     /// The size of a part, the bytes of it that are there, and whether it is
     /// a stream. A stream that is not complete tells its size itself.
-    pub(crate) fn size(&self, index: usize) -> Option<(u64, u64, bool)> {
+    pub(crate) fn size(&self, index: usize) -> (Option<u64>, u64, bool) {
         let part = &self.state().parts[index];
         let now = part.progress();
         let is_known = !part.is_stream || part.saved.is_complete();
-        is_known.then_some((now.total?, now.downloaded, part.is_stream))
+        let total = now.total.filter(|_| is_known);
+        (total, now.downloaded, part.is_stream)
     }
 
     pub(crate) fn record(&self) -> ResumeRecord {

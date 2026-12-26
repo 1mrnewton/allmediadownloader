@@ -129,11 +129,12 @@ impl PartProgress {
     /// A stream that has `active` pieces on their way.
     pub(crate) fn stream(now: StreamProgress, active: usize, estimated: bool) -> Self {
         // The records of older versions do not say how large it is.
+        // Nor does a folder say how many pieces there will be.
         let by_piece = || {
-            let pieces = u64::try_from(now.pieces)
-                .ok()
-                .filter(|pieces| *pieces > 0)?;
-            let all = u128::from(now.bytes) * now.pieces_total as u128 / u128::from(pieces);
+            if now.pieces == 0 || now.pieces > now.pieces_total {
+                return None;
+            }
+            let all = u128::from(now.bytes) * now.pieces_total as u128 / now.pieces as u128;
             u64::try_from(all).ok()
         };
         let total = now.total.or_else(by_piece);
@@ -320,6 +321,7 @@ mod tests {
             Some(2000)
         );
         assert_eq!(PartProgress::stream(at(50, 0, 10), 0, true).total, None);
+        assert_eq!(PartProgress::stream(at(50, 3, 0), 0, true).total, None);
         // A stream has no ranges to show, also when it is complete.
         assert_eq!(PartProgress::complete(9, true).ranges, None);
         let resting = |now| PartProgress::resting(&Saved::Stream(now), true);

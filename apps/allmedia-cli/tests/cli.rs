@@ -3015,7 +3015,8 @@ mod interrupted {
         // Without --force the download is finished, but nothing is replaced.
         let without = ["get", link.as_str(), "-o", out.to_str().unwrap()];
         let ran = sandbox.run(&without).fails_with("--force");
-            assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert!(ran.err.contains("saved by the last run"), "{}", ran.err);
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
 
         // While the folder is away, nobody can tell whether the finished
         // file is still in it.

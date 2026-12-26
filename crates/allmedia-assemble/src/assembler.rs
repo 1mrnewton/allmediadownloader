@@ -407,14 +407,22 @@ async fn download(run: &Arc<Run>, parts: &[Part]) -> Result<(), AssembleError> {
     let mut running = JoinSet::new();
     // Which part a task is for: one that panics can't tell.
     let mut ids = HashMap::new();
-    for index in run.shared.incomplete() {
+    let missing = run.shared.incomplete();
+    let streams = missing.iter().copied();
+    run.space
+        .expect(streams.filter(|index| parts[*index].is_stream()));
+    for index in missing {
         let part = parts[index].clone();
         let id = PartId::of(index, &part);
         let run = Arc::clone(run);
         let task = running.spawn(async move {
             match part {
                 Part::File { source, .. } => run.file(index, source).await,
-                Part::Stream { stream, .. } => run.stream(index, stream).await,
+                Part::Stream { stream, .. } => {
+                    let ended = run.stream(index, stream).await;
+                    run.space.heard(index);
+                    ended
+                }
             }
         });
         ids.insert(task.id(), id);
