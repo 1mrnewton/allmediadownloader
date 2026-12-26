@@ -210,6 +210,8 @@ done
 
 say "Making the disk image"
 
+# macOS 27 calls hdiutil deprecated and names `diskutil image` for the same.
+# It still works, and older systems have it too.
 hdiutil create -quiet -ov -fs HFS+ -format ULMO -volname "$name" -srcfolder "$shown" "$new/$image"
 if [ "$SIGN_IDENTITY" != - ]; then
     # NOT TRIED, as above.
