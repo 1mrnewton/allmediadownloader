@@ -1,0 +1,58 @@
+[package]
+name = "allmedia-tray"
+description = "The icon in the menu bar, the notification area or the tray, and its menu: one interface for three systems."
+version.workspace = true
+edition.workspace = true
+# tray-icon and muda ask for it; the rest of the workspace is content with less.
+rust-version = "1.92"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+# Calls the crate from the main thread, which a test harness keeps for itself:
+# its `main` is the test.
+[[test]]
+name = "main_thread"
+path = "tests/main_thread.rs"
+harness = false
+
+[dependencies]
+# The channel the events go out on. It needs no runtime to be waited on.
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+# The icon and its menu. Without the default features, which are for Linux and
+# bring GTK. Brings `muda` for the menu.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = { version = "0.29.0", default-features = false }
+
+# Both are below tray-icon already. They answer, without `unsafe` of ours,
+# whether this is the main thread and whether its run loop is running.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFRunLoop"] }
+
+# Whether the taskbar is light or dark, which only the registry says. gpui
+# brings the same version.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-registry = "0.5"
+
+# The icon over D-Bus, without GTK. Not 0.4: that is built on zbus 6, and gpui
+# brings zbus 5, so the app would carry two of them. With "async-io", which is
+# how gpui has zbus.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
+
+[dev-dependencies]
+# The window of the example, as the desktop app has it.
+gpui = "0.2.2"
+
+# The example looks at the application's menu bar and its delegate before and
+# after. In the lock file already.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+
+[lints]
+workspace = true
