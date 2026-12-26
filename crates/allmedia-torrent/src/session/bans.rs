@@ -119,13 +119,15 @@ impl Book {
         }
     }
 
+    /// A peer counts once, however many bad pieces of it turn up.
     fn offence(&mut self, ip: IpAddr, id: PeerId, now: Duration) {
-        if !self.is_known(ip, id) {
-            if self.peers.len() >= MOST_OFFENDERS {
-                self.peers.pop_front();
-            }
-            self.peers.push_back((ip, id));
+        if self.is_known(ip, id) {
+            return;
         }
+        if self.peers.len() >= MOST_OFFENDERS {
+            self.peers.pop_front();
+        }
+        self.peers.push_back((ip, id));
         if self.offences.len() >= MOST_OFFENDERS && !self.offences.contains_key(&ip) {
             self.offences.retain(|_, (_, until)| *until > now);
             if self.offences.len() >= MOST_OFFENDERS {
@@ -181,17 +183,19 @@ mod tests {
     #[test]
     fn an_ip_address_with_many_offences_waits_longer_each_time() {
         let ip = address(1).ip();
-        let id = PeerId::new([1; 20]);
+        let id = |number| PeerId::new([number; 20]);
         let mut book = Book::default();
-        book.offence(ip, id, at(0));
-        book.offence(ip, id, at(0));
+        for _ in 0..10 {
+            book.offence(ip, id(1), at(0));
+        }
+        book.offence(ip, id(2), at(0));
         assert!(!book.is_out(ip, at(0)));
-        book.offence(ip, id, at(0));
+        book.offence(ip, id(3), at(0));
         assert!(book.is_out(ip, at(4)) && !book.is_out(ip, at(5)));
-        book.offence(ip, id, at(10));
+        book.offence(ip, id(4), at(10));
         assert!(book.is_out(ip, at(19)) && !book.is_out(ip, at(20)));
-        for _ in 0..100 {
-            book.offence(ip, id, at(20));
+        for number in 100..200 {
+            book.offence(ip, id(number), at(20));
         }
         assert!(book.is_out(ip, at(3_000)) && !book.is_out(ip, at(3_620)));
     }
