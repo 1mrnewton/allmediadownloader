@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
+use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
@@ -853,6 +853,28 @@ async fn message_names_a_reply_that_cannot_be_unpacked() {
         failure(url.clone(), NetConfig::default()).await,
         format!("network error: the server's reply could not be unpacked ({url})")
     );
+}
+
+#[tokio::test]
+async fn a_file_is_handed_over_as_it_was_sent() {
+    // "hello", packed.
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 25\r\n\r\n\
+        \x1f\x8b\x08\0\0\0\0\0\x02\x03\xcb\x48\xcd\xc9\xc9\x07\0\x86\xa6\x10\x36\x05\0\0\0";
+    let net = Net::new(&fast_retry_config()).unwrap();
+    for (options, unpacked) in [
+        (SendOptions::new(), true),
+        (SendOptions::new().file(), false),
+        (SendOptions::new().file_part(), false),
+    ] {
+        let url = Url::parse(&format!("http://{}/f", raw_server(reply).await)).unwrap();
+        let request = net.get(url).build().unwrap();
+        let reply = net.send_with(request, &options).await.unwrap();
+        assert_eq!(reply.headers().contains_key("content-encoding"), !unpacked);
+        assert_eq!(reply.content_length(), (!unpacked).then_some(25));
+        let body = reply.bytes().await.unwrap();
+        assert_eq!(body == "hello", unpacked);
+        assert_eq!(body.starts_with(b"\x1f\x8b"), !unpacked);
+    }
 }
 
 #[tokio::test]
