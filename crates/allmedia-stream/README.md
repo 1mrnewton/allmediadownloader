@@ -338,7 +338,7 @@ letters and digits, so a link that names a host is measured, not guessed.
 fourteen different ways and has each read in a process of its own: measured
 on macOS on 2026-12-25, in debug and release builds, the whole process
 stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
-piece. The test fails at 200 MB.
+piece. The test fails at 220 MB.
 
 For DASH, `max_resolved_bytes` counts twice. First, while a manifest is read:
 its text, whatever is copied out of it, and all that is made from it. Elements
@@ -348,17 +348,20 @@ the worst manifest is one that uses up all three. In another encoding than
 UTF-8 a text can be three times as long as what the server sent. It has to keep
 to `max_playlist_bytes` like any other.
 
-The test reads twenty-eight manifests that use up one of the limits or several
-at once, measured on macOS on 2026-12-26 in debug and release builds. The whole
-process stayed below 120 MB for a plan and below 170 MB for a fetch, with the
-same 200 MB for the test. The most is taken by manifests of the full 16 MiB
-that have as many elements and attributes as the parser reads, 100 000
-segments, and a text that is not in UTF-8: 164 MB with three long timelines
-beside the track, 161 MB when the segments are listed one by one. Two hundred
-more, varied in what fills them and in how long their texts are, stayed at
-164 MB as well. What is refused takes 100 MB at most: that much when the links
-come to too much, 84 MB when the text is too long once it is read, 70 MB with
-too many periods, and 55 MB with nothing but attributes.
+The test reads thirty manifests that use up one of the limits or several at
+once, measured on macOS on 2026-12-26 in debug and release builds. The whole
+process stayed below 130 MB for a plan and below 200 MB for a fetch; the test
+fails at 220 MB. The most is taken by a manifest of the full 16 MiB that also
+has as many elements and attributes as the parser reads, and whose other tracks
+are large as well: they are still there while the 100 000 links of the track
+are written out. With three long timelines beside the track, 7 579 more
+representations with long names and a text that is not in UTF-8 it is 195 MB,
+and 128 MB for the plan. The others take 167 MB at most. A hundred more, varied
+in what fills them and in how long their texts are, stayed at 188 MB. What is
+refused can take as much as a plan, because the refusal may come last: 126 MB
+when the links come to too much, and 131 MB when the last template of such a
+manifest has no `media`. A text that is too long once it is read takes 84 MB,
+too many periods 70 MB, and nothing but attributes 52 MB.
 
 A day in two-second segments has 43 200 entries in a timeline, with two or
 three attributes on each: pictures, sound and a second language use a quarter
