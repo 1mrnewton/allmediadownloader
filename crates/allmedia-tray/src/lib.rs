@@ -1,6 +1,7 @@
 //! The icon in the menu bar and its menu.
 
 mod event;
+mod icon;
 mod menu;
 mod words;
 
