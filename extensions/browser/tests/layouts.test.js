@@ -264,14 +264,16 @@ describe("three videos, one after the other in one player", () => {
     expect(await listed(browser)).toEqual(videos.map(([master]) => master).sort());
   });
 
-  test("feeds without a master, of which the first two came quickly", async () => {
-    for (const ids of [["1001", "2002", "3003", "4004"], ["aB3x9Kd2", "cD4y8Le3", "eF5z7Mf4", "gH6w6Ng5"], ["a81f22c", "b72e11d", "c63d00e", "d54c99f"]]) {
-      for (const folder of ["/hls", "/hd", "/video", "/v2"]) {
-        const urls = ids.map((id) => `${folder}/${id}.m3u8`);
-        for (const count of [3, 4]) expect(await play(urls.slice(0, count), 4000, 60_000, 60_000)).toEqual([count, whole(urls)[count - 1]]);
-      }
+  test.concurrent.each([
+    ["1001", "2002", "3003", "4004"],
+    ["aB3x9Kd2", "cD4y8Le3", "eF5z7Mf4", "gH6w6Ng5"],
+    ["a81f22c", "b72e11d", "c63d00e", "d54c99f"],
+  ])("a feed without a master, of which the first two came quickly: %s, %s, %s, %s", async (...ids) => {
+    for (const folder of ["/hls", "/hd", "/video", "/v2"]) {
+      const urls = ids.map((id) => `${folder}/${id}.m3u8`);
+      for (const count of [3, 4]) expect(await play(urls.slice(0, count), 4000, 60_000, 60_000)).toEqual([count, whole(urls)[count - 1]]);
     }
-  });
+  }, HANGS);
 });
 
 describe("a feed whose numbers get shorter goes on to the next video", () => {
