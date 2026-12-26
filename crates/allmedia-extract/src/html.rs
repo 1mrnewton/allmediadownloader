@@ -338,7 +338,10 @@ mod tests {
             ),
             ("a < b <br/><base href=/d/>", Some("/d/")),
             // Where a page has only text.
-            (r#"<title>The <base href="https://ads.example/"> tag</title>"#, None),
+            (
+                r#"<title>The <base href="https://ads.example/"> tag</title>"#,
+                None,
+            ),
             (
                 r#"<TITLE lang=en>The <base href="/a/"> tag</TITLE ><base href="/d/">"#,
                 Some("/d/"),

@@ -167,9 +167,7 @@ impl Link {
     /// the file as this one or nearer: a player knows it better than the
     /// tags for other sites.
     fn join(&mut self, later: Self) {
-        if later.quality.is_known() {
-            self.quality = later.quality;
-        }
+        self.quality.join(later.quality);
         if self.mime.is_empty() || (names_codecs(&later.mime) && !names_codecs(&self.mime)) {
             self.mime = later.mime;
         }

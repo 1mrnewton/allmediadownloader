@@ -2135,6 +2135,42 @@ mod tests {
     }
 
     #[test]
+    fn a_word_does_not_replace_a_size() {
+        let og = r#"<meta property="og:video" content="/a.mp4">
+            <meta property="og:video:width" content="1920">
+            <meta property="og:video:height" content="1080">"#;
+        let ld = json_ld(
+            r#"{"@type":"VideoObject","name":"A","contentUrl":"/a.mp4",
+                "width":1920,"height":1080}"#,
+        );
+        let full = (Some(1920), Some(1080));
+        for (page, sources, others) in [
+            // The better file is behind the other one in the player.
+            (
+                og,
+                r#"<source src="/b.mp4" label="720p"><source src="/a.mp4" label="HD">"#,
+                vec![("/b.mp4", Some(720))],
+            ),
+            (&ld, r#"<source src="/a.mp4" label="HD">"#, vec![]),
+            // One word against another must not make the best file 720 high.
+            (
+                &ld,
+                r#"<source src="/a.mp4" label="HD"><source src="/b.mp4" label="SD">"#,
+                vec![("/b.mp4", Some(480))],
+            ),
+            (og, r#"<source src="/a.mp4" label="1080p">"#, vec![]),
+        ] {
+            let m = media_of(&format!("{page}<video>{sources}</video>"));
+            let best = default_of(&m);
+            assert_eq!(best.url.path(), "/a.mp4", "{sources}");
+            assert_eq!((best.width, best.height), full, "{sources}");
+            let rest = m.formats.iter().filter(|f| f.url != best.url);
+            let rest: Vec<_> = rest.map(|f| (f.url.path(), f.height)).collect();
+            assert_eq!(rest, others, "{sources}");
+        }
+    }
+
+    #[test]
     fn ogg_by_its_type() {
         for (source, kind, ext) in [
             (r#"src="/a.ogg" type="video/ogg""#, FormatKind::Muxed, "ogg"),

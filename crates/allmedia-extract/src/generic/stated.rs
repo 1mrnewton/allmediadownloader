@@ -78,8 +78,23 @@ impl Quality {
         Self::of_size(side("width"), side("height"))
     }
 
+    /// Puts in what a later place says of the same file, which is as near to
+    /// it as this one or nearer. Unless that says less: `HD` of a file whose
+    /// size is known, or `1080p` of one of 1920x1080.
+    pub(super) fn join(&mut self, later: Self) {
+        let sides = [self.width, self.height];
+        let says_less = match (later.width, later.height) {
+            (None, None) => sides != [None, None] || !later.is_known(),
+            (side, None) | (None, side) => sides.contains(&side),
+            _ => false,
+        };
+        if !says_less {
+            *self = later;
+        }
+    }
+
     /// Whether it says anything.
-    pub(super) fn is_known(self) -> bool {
+    fn is_known(self) -> bool {
         self != Self::default()
     }
 
@@ -339,6 +354,45 @@ mod tests {
         let both = source(r#"data-width="640" label="HD""#);
         assert_eq!(both.about_height(), Some(360));
         assert!(!source(r#"label="High Definition""#).is_known());
+    }
+
+    #[test]
+    fn what_two_places_say_of_one_file() {
+        let full = r#"data-width="1920" data-height="1080""#;
+        for (earlier, later, want) in [
+            // A word says less than a size.
+            (full, r#"label="HD""#, full),
+            (full, r#"label="SD""#, full),
+            (r#"label="1080p""#, r#"label="hd""#, r#"label="1080p""#),
+            (
+                r#"data-width="1920""#,
+                r#"label="HD""#,
+                r#"data-width="1920""#,
+            ),
+            // So does one side of it, in whichever way the picture lies.
+            (full, r#"label="1080p""#, full),
+            (
+                r#"label="1080x1920""#,
+                r#"label="1080p""#,
+                r#"label="1080x1920""#,
+            ),
+            (full, r#"data-width="1920""#, full),
+            (full, "", full),
+            // Otherwise the later one knows it better.
+            (full, r#"label="720p""#, r#"label="720p""#),
+            (full, r#"label="1280x720""#, r#"label="1280x720""#),
+            (full, r#"label="1080x1920""#, r#"label="1080x1920""#),
+            (r#"label="1080p""#, full, full),
+            (r#"label="HD""#, full, full),
+            (r#"label="HD""#, r#"label="SD""#, r#"label="SD""#),
+            (r#"label="HD""#, "", r#"label="HD""#),
+            ("", r#"label="HD""#, r#"label="HD""#),
+            ("", "", ""),
+        ] {
+            let mut quality = source(earlier);
+            quality.join(source(later));
+            assert_eq!(quality, source(want), "{earlier}, then {later}");
+        }
     }
 
     #[test]
