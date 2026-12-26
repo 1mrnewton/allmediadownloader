@@ -353,8 +353,8 @@ fn playlist_partly() -> Offer {
     Offer::from_playlist(&list, &answers())
 }
 
-/// A shared folder. The first links have no names of files, and one name is
-/// too long for its row.
+/// A shared folder. The first links have no names of files, the last ones say
+/// it in their query, and one name is too long for its row.
 fn files() -> Offer {
     let mut list = playlist(0);
     list.title = Some("Conference recordings".into());
@@ -365,6 +365,8 @@ fn files() -> Offer {
         "https://a.example/monday/slides.pdf",
         "https://a.example/tuesday/slides.pdf",
         "https://a.example/keeping-a-queue-fair-when-everybody-is-in-a-hurry-2160p-master.mkv",
+        "https://onedrive.live.com/?cid=0123456789ABCDEF&id=0123456789ABCDEF%21s0000000000000002&redeem=aHR0",
+        "https://onedrive.live.com/?cid=0123456789ABCDEF&id=0123456789ABCDEF%21s0000000000000003&redeem=aHR0",
     ];
     let entries = links.map(|link| PlaylistEntry::Url { url: url(link) });
     list.entries = entries.to_vec();
