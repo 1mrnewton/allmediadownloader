@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use super::error::Error;
 use super::info::Info;
 use crate::InfoHash;
-use crate::bencode::{self, Dict, Value};
+use crate::bencode::{self, Dict, Item, Value};
 use crate::magnet::Magnet;
 
 /// A `.torrent` file.
@@ -52,6 +52,44 @@ impl Metainfo {
             comment: text(dict, "comment", "comment.utf-8"),
             created_by: text(dict, "created by", "created by.utf-8"),
         })
+    }
+
+    /// The bytes of a `.torrent` file that says the same.
+    ///
+    /// The info dictionary is in it byte for byte, so the torrent stays the
+    /// same one. Around it stands what this type knows of; other keys of a
+    /// file that was read are not kept. With this the details that came from
+    /// peers after a magnet link can be saved, and need not be fetched again.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let text = |text: &str| Item::from(text);
+        let texts = |all: &[String]| Item::list(all.iter().map(|one| text(one)));
+        let tiers = || Item::list(self.announce_list.iter().map(|tier| texts(tier)));
+        // The keys have to be in order.
+        let before = [
+            ("announce", self.announce.as_deref().map(text)),
+            (
+                "announce-list",
+                (!self.announce_list.is_empty()).then(tiers),
+            ),
+            ("comment", self.comment.as_deref().map(text)),
+            ("created by", self.created_by.as_deref().map(text)),
+            ("creation date", self.creation_date.map(Item::from)),
+        ];
+        let mut bytes = b"d".to_vec();
+        for (key, value) in before {
+            if let Some(value) = value {
+                Item::from(key).encode_into(&mut bytes);
+                value.encode_into(&mut bytes);
+            }
+        }
+        Item::from("info").encode_into(&mut bytes);
+        bytes.extend_from_slice(self.info.as_bytes());
+        if !self.web_seeds.is_empty() {
+            Item::from("url-list").encode_into(&mut bytes);
+            texts(&self.web_seeds).encode_into(&mut bytes);
+        }
+        bytes.push(b'e');
+        bytes
     }
 
     /// Joins the info dictionary that [`metadata::Fetch`] got from peers with
@@ -196,7 +234,6 @@ fn text(dict: &Dict<'_>, key: &str, utf8_key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bencode::Item;
 
     fn info() -> Item {
         Item::dict([
@@ -448,6 +485,36 @@ mod tests {
 
         let other = Magnet::new(InfoHash::of(b"another torrent"));
         assert_eq!(Metainfo::from_magnet(read(), &other), None);
+    }
+
+    #[test]
+    fn the_bytes_say_the_same_and_keep_the_info_as_it_is() {
+        // A key nobody knows, and keys out of order: another writer would
+        // put them right, and the torrent would be another one.
+        let raw = b"d6:lengthi10e5:zebra1:x4:name1:a12:piece lengthi16384e6:pieces20:01234567890123456789e";
+        let mut bytes = b"d7:comment2:hi4:info".to_vec();
+        bytes.extend(raw);
+        bytes.extend(b"e");
+        let plain = Metainfo::from_bytes(&bytes).unwrap();
+        let magnet = plain
+            .magnet()
+            .with_tracker("http://a/x")
+            .with_tracker("udp://b:1")
+            .with_web_seed("http://c/");
+        let from_magnet = Metainfo::from_magnet(plain.info().clone(), &magnet).unwrap();
+        let all = Metainfo {
+            announce: Some("http://z/".to_owned()),
+            creation_date: Some(-5),
+            comment: Some("hello".to_owned()),
+            created_by: Some("somebody".to_owned()),
+            ..from_magnet.clone()
+        };
+        for torrent in [plain, from_magnet, all] {
+            let bytes = torrent.to_bytes();
+            assert_eq!(Metainfo::from_bytes(&bytes).as_ref(), Ok(&torrent));
+            assert!(bytes.windows(raw.len()).any(|part| part == raw));
+            assert_eq!(Metainfo::from_bytes(&bytes).unwrap().to_bytes(), bytes);
+        }
     }
 
     #[test]

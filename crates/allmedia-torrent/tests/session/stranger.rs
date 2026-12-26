@@ -5,7 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use allmedia_torrent::peer::{Decoder, Handshake, HandshakeReader, Message, Reserved};
+use allmedia_torrent::peer::{
+    Decoder, ExtendedHandshake, Extensions, Handshake, HandshakeReader, Message, MetadataMessage,
+    Reserved,
+};
+use allmedia_torrent::pex::{PexFlags, PexMessage, PexPeer};
 use allmedia_torrent::{InfoHash, PeerId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -17,6 +21,8 @@ pub(crate) const FAST: Reserved = Reserved::NONE.with_fast();
 
 pub(crate) struct Stranger {
     pub(crate) socket: TcpStream,
+    /// What the session says that it can do.
+    pub(crate) theirs: Reserved,
     decoder: Decoder,
     unread: Vec<u8>,
 }
@@ -57,9 +63,11 @@ impl Stranger {
         let mut theirs = [0; Handshake::LEN];
         socket.read_exact(&mut theirs).await.ok()?;
         let theirs = HandshakeReader::new().read(&mut &theirs[..]).unwrap();
-        assert_eq!(theirs.unwrap().info_hash, info_hash);
+        let theirs = theirs.unwrap();
+        assert_eq!(theirs.info_hash, info_hash);
         Some(Self {
             socket,
+            theirs: theirs.reserved,
             decoder: Decoder::new(None),
             unread: Vec::new(),
         })
@@ -102,6 +110,61 @@ impl Stranger {
     /// Waits until the other side closes the connection.
     pub(crate) async fn is_closed_within(&mut self, limit: Duration) -> bool {
         timeout(limit, self.hear(|_| None::<()>)).await.is_ok()
+    }
+}
+
+/// It speaks the extension protocol and has a DHT node.
+pub(crate) const EXTENDED: Reserved = Reserved::NONE.with_extension_protocol().with_dht();
+
+/// The number under which a stranger wants each extension.
+pub(crate) const THEIR_METADATA: u8 = 11;
+pub(crate) const THEIR_PEX: u8 = 12;
+
+impl Stranger {
+    /// Sends an extended handshake with both extensions and says what the
+    /// session's is.
+    pub(crate) async fn introduce(
+        &mut self,
+        port: Option<u16>,
+        metadata_size: Option<u32>,
+    ) -> Option<ExtendedHandshake> {
+        let hello = ExtendedHandshake {
+            extensions: Extensions::from_iter([
+                (MetadataMessage::NAME, THEIR_METADATA),
+                (PexMessage::NAME, THEIR_PEX),
+            ]),
+            port,
+            metadata_size,
+            ..ExtendedHandshake::default()
+        };
+        let payload = hello.to_bytes();
+        let hello = Message::Extended {
+            id: 0,
+            payload: &payload,
+        };
+        self.say(hello).await;
+        self.hear(|message| match message {
+            Message::Extended { id: 0, payload } => {
+                Some(ExtendedHandshake::from_bytes(payload).unwrap())
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    /// Names other peers, if the session speaks that extension under `id`.
+    pub(crate) async fn exchange(&mut self, id: u8, peers: &[SocketAddr]) -> bool {
+        let added = peers.iter().map(|address| PexPeer {
+            address: *address,
+            flags: PexFlags::NONE,
+        });
+        let message = PexMessage {
+            added: added.collect(),
+            dropped: Vec::new(),
+        };
+        let payload = message.to_bytes();
+        let payload = &payload;
+        self.say(Message::Extended { id, payload }).await
     }
 }
 

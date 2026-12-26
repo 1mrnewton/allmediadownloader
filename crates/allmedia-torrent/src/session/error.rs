@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::picker::PickerError;
-use crate::{InfoHash, NoRandomBytes, storage};
+use crate::{InfoHash, NoRandomBytes, metainfo, storage};
 
 /// Why a session cannot do as asked, or why a torrent has failed.
 #[derive(Debug, Clone)]
@@ -25,6 +25,17 @@ pub enum Error {
     Storage(Arc<storage::Error>),
     /// Something broke in the middle of working with the disk.
     Crashed,
+    /// The torrent is private and names no tracker, so nobody could tell us
+    /// of its peers.
+    PrivateWithoutTracker,
+    /// It is not known yet what is in the torrent. It came as a magnet link,
+    /// and no peer has given the details so far.
+    NoDetails,
+    /// It is known where the files go and which are wanted.
+    AlreadyStarted,
+    /// The details are those the magnet link names, but this is no torrent
+    /// that can be downloaded.
+    Details(metainfo::Error),
     /// The system gave no random bytes.
     NoRandomBytes,
 }
@@ -40,6 +51,13 @@ impl fmt::Display for Error {
             Self::Picker(error) => error.fmt(f),
             Self::Storage(error) => error.fmt(f),
             Self::Crashed => f.write_str("reading or writing the files was broken off"),
+            Self::PrivateWithoutTracker => f.write_str(
+                "the torrent is private, so its peers come from its tracker only, \
+                 and it names none",
+            ),
+            Self::NoDetails => f.write_str("it is not known yet what is in the torrent"),
+            Self::AlreadyStarted => f.write_str("the torrent has started already"),
+            Self::Details(error) => write!(f, "the torrent cannot be downloaded: {error}"),
             Self::NoRandomBytes => NoRandomBytes.fmt(f),
         }
     }
@@ -50,6 +68,7 @@ impl std::error::Error for Error {
         match self {
             Self::Picker(error) => Some(error),
             Self::Storage(error) => Some(error),
+            Self::Details(error) => Some(error),
             _ => None,
         }
     }

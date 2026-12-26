@@ -1017,6 +1017,7 @@ fn what_an_honest_peer_sends_second_is_not_asked_for_again() {
     fetch.arrived(2, size);
     let requests = asked(&mut fetch, now, &mut faults);
     assert_eq!(requests, [(1, 0), (2, 1), (1, 1), (2, 0)]);
+    assert_eq!(fetch.progress(), None);
     let mut lie = half(0).to_vec();
     lie[0] ^= 1;
     fetch.piece(1, 0, None, &lie, now);
@@ -1027,6 +1028,7 @@ fn what_an_honest_peer_sends_second_is_not_asked_for_again() {
     assert_eq!(asked(&mut fetch, now, &mut faults), []);
     assert_eq!(faults, [(1, Fault::WrongData)]);
     assert_eq!(fetch.memory(), PIECE);
+    assert_eq!(fetch.progress(), Some((PIECE, size)));
     fetch.piece(2, 1, None, half(1), now);
     assert!(matches!(fetch.poll(now), Some(Action::Done(_))));
 }
