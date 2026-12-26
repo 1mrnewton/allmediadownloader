@@ -445,6 +445,98 @@ async fn streams_that_fail_do_not_hide_the_others_for_good() {
     core.shutdown().await.unwrap();
 }
 
+/// How one playlist fails while the server is well otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fails {
+    /// The connection is closed, and there was no answer.
+    Unanswered,
+    /// It says 200, and the body ends too early.
+    CutShort,
+    /// 503.
+    Unavailable,
+    /// 429.
+    TooMany,
+}
+
+/// Has the playlist at `path` fail from now on. Gives the link for it.
+fn fail(server: &Server, path: &str, how: Fails) -> Url {
+    let state = &server.state;
+    match how {
+        Fails::Unanswered => {
+            let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let to = format!("http://{}/", closing.local_addr().unwrap());
+            std::thread::spawn(move || closing.incoming().for_each(drop));
+            return server.redirect(path, &to);
+        }
+        Fails::CutShort => {
+            *state.valid_path.lock().unwrap() = path.into();
+            state.announced_len.store(1 << 20, Ordering::SeqCst);
+        }
+        Fails::Unavailable => state.expired_status.store(503, Ordering::SeqCst),
+        Fails::TooMany => state.expired_status.store(429, Ordering::SeqCst),
+    }
+    server.url_for(path)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playlist_that_breaks_off_does_not_hide_the_others() {
+    use Fails::{CutShort, TooMany, Unanswered, Unavailable};
+    for how in [Unanswered, CutShort, Unavailable, TooMany] {
+        let server = serve(ServerConfig::new(KIB)).await;
+        let heights = [360, 480, 720, 1080];
+        let mut formats = streams(&server, &heights.map(|height| (height, Served::Mp4)));
+        formats[3].url = fail(&server, "/failing/index.m3u8", how);
+        let dir = temp_dir(&format!("offers-one-fails-{how:?}"));
+        let core = core_for(&dir, None, formats).await;
+
+        // What jobs take that ask nobody.
+        let qualities = [Quality::Best, Quality::UpTo(480), Quality::UpTo(720)];
+        let mut unasked = Vec::new();
+        for quality in &qualities[1..] {
+            let link = format!("{}/watch/1", server.base);
+            let request = AddRequest {
+                format: Some(selector_for(quality)),
+                ..AddRequest::new(link)
+            };
+            let id = core.add(request).await.unwrap();
+            let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+            unasked.push(done.details.format.unwrap());
+            core.remove(id, true).await.unwrap();
+        }
+        assert_eq!(unasked, ["480p mp4", "720p mp4"], "{how:?}");
+
+        // The one that fails is what the first quality takes.
+        let id = waiting(&core, &server).await;
+        for look in 1..=2 {
+            let told = told(&core, id, &qualities).await;
+            let (taken, formats) = told.split_at(qualities.len());
+            assert!(taken[0].1.is_err(), "{how:?}, look {look}");
+            let can: Vec<_> = formats.iter().map(|(_, answer)| answer.is_ok()).collect();
+            let labels = taken[1..].iter().map(|(_, answer)| match answer {
+                Ok(pick) => pick.label.clone(),
+                Err(why) => format!("{:?}", why.kind),
+            });
+            let labels: Vec<_> = labels.collect();
+            if (how, look) == (TooMany, 1) {
+                // Whoever says that it is too much is asked for nothing more.
+                assert_eq!(can, [false, false, false, false, true]);
+                continue;
+            }
+            assert_eq!(labels, unasked, "{how:?}, look {look}");
+            // The first of them was taken by no quality.
+            let is_read = how != TooMany;
+            assert_eq!(can, [is_read, true, true, false, true], "{how:?}, {look}");
+        }
+        if how != TooMany {
+            choices_agree(&core, &server, &qualities).await;
+        }
+        let choice = Choice::Formats(vec!["s480".into()]);
+        core.choose(id, choice).await.unwrap();
+        wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        core.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_video_is_offered_as_it_is() {
     let server = serve(ServerConfig::new(KIB)).await;
