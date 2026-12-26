@@ -882,6 +882,8 @@ fn a_page_with_three_qualities_gives_the_lowest_when_it_is_chosen(cx: &mut TestA
     screen.paste_link(&format!("{base}/talk.html"));
     let sheet = screen.until_sheet("A talk");
     let id = screen.read(|view| view.list.rows()[0].job.id);
+    let name = screen.read(|view| view.list.rows()[0].name().into_owned());
+    assert_eq!(name, "A talk", "not that of the page");
 
     screen.keys("tab space shift-tab");
     screen.keys("down down down down down down down");

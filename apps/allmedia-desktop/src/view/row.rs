@@ -114,7 +114,7 @@ impl MainView {
                     .h(px(BORDER))
                     .bg(t.border_hairline),
             )
-            .child(slot(&row.name(), t))
+            .child(slot(row.kind(), t))
             .child(self.name_column(row, t));
         // Buttons show under the pointer, on a selected row and with the
         // keyboard.
@@ -584,8 +584,7 @@ fn on_hover_unless(shows: bool, part: Div) -> Div {
 
 /// The picture slot. Without a picture it holds the bare type glyph at its
 /// left edge and keeps its width, so names line up.
-fn slot(name: &str, t: &Theme) -> Div {
-    let kind = FileKind::from_name(name);
+fn slot(kind: FileKind, t: &Theme) -> Div {
     div()
         .flex()
         .flex_none()

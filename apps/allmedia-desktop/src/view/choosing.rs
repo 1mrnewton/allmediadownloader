@@ -23,7 +23,7 @@ use super::{
     quality::{self, Found, Refusal},
     questions::{Around, Cancelled, Opened, Questions, Stage},
 };
-use crate::sheet::{Choice, FormatSheet, Message, Options, Preset, SheetEvent};
+use crate::sheet::{Choice, FormatSheet, Message, Offer, Options, Preset, SheetEvent};
 
 /// The sheet of the window and what leads to it.
 pub(super) struct Choosing {
@@ -184,12 +184,24 @@ impl MainView {
         let look = cx.spawn(async move |this, cx| {
             let found = core.choices(id).await;
             let _ = this.update(cx, |this, cx| match found.as_ref().map(quality::found) {
-                Ok(Found::Sheet(_)) => this.leave_to_user(id, cx),
+                Ok(Found::Sheet(offer)) => {
+                    this.note_title(id, &offer, cx);
+                    this.leave_to_user(id, cx);
+                }
                 Ok(Found::Take(answer)) => this.take(id, answer, cx),
                 Err(e) => this.cannot_ask(id, e, cx),
             });
         });
         self.choosing.looks.insert(id, look);
+    }
+
+    /// The core names a download by its link until it begins. The page's own
+    /// title tells those that wait apart.
+    fn note_title(&mut self, id: JobId, offer: &Offer, cx: &mut Context<Self>) {
+        if let Some(title) = quality::title(offer) {
+            self.list.note_title(id, title);
+            cx.notify();
+        }
     }
 
     fn leave_to_user(&mut self, id: JobId, cx: &mut Context<Self>) {
@@ -335,7 +347,10 @@ impl MainView {
             return;
         }
         let offer = match found.as_ref().map(quality::found) {
-            Ok(Found::Sheet(offer)) => *offer,
+            Ok(Found::Sheet(offer)) => {
+                self.note_title(id, &offer, cx);
+                *offer
+            }
             Ok(Found::Take(answer)) => {
                 self.take(id, answer, cx);
                 self.next_sheet(window, cx);

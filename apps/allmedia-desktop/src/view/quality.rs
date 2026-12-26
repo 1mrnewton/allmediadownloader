@@ -11,8 +11,11 @@ use allmedia_core::{
     Inspection, MediaInfo, Preset as CorePreset, Protocol, Selection, Selector,
 };
 
-use super::words;
-use crate::sheet::{Answers, Choice, Contents, Offer, Preset, Reason, Take};
+use super::{model::Title, words};
+use crate::{
+    sheet::{Answers, Choice, Contents, Offer, Preset, Reason, Take},
+    theme::FileKind,
+};
 
 /// The presets, in the order of their rows.
 const PRESETS: [Preset; 4] = [
@@ -46,6 +49,22 @@ pub(super) fn found(found: &Inspection) -> Found {
             None => Found::Take(CoreChoice::Selector(DEFAULT_FORMAT.to_owned())),
         },
     }
+}
+
+/// What the page calls it, as the sheet has it.
+pub(super) fn title(offer: &Offer) -> Option<Title> {
+    let has_picture = match &offer.contents {
+        Contents::One { formats, .. } => formats.iter().any(|format| format.kind.has_video()),
+        Contents::Several(_) => true,
+    };
+    Some(Title {
+        text: offer.title.as_ref()?.to_string(),
+        kind: if has_picture {
+            FileKind::Video
+        } else {
+            FileKind::Audio
+        },
+    })
 }
 
 /// What the sheet offers for one video or sound. `None` for a file.

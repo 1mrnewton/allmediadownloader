@@ -13,8 +13,17 @@ use super::{failures, words};
 use crate::{
     format::{self, Day},
     sheet::media_length,
-    theme::{COL_PROGRESS_NARROW_W, COL_PROGRESS_W, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS},
+    theme::{
+        COL_PROGRESS_NARROW_W, COL_PROGRESS_W, FileKind, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS,
+    },
 };
+
+/// What a page calls its video or sound.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Title {
+    pub(super) text: String,
+    pub(super) kind: FileKind,
+}
 
 /// One line in the list.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +37,9 @@ pub(super) struct Row {
     /// asked about a list: all of it is taken. Until it is known, the media
     /// is still being found.
     unopened: bool,
+    /// Shown in place of the name while the core has none but the link's:
+    /// it names a download once it knows what becomes of it.
+    title: Option<Title>,
     /// The download completed while the window was watching it: its bar
     /// shows the completion step until the view ends it.
     pub(super) completing: bool,
@@ -47,6 +59,7 @@ impl Row {
             eta: None,
             connections: 0,
             unopened: false,
+            title: None,
             completing: false,
             changed: None,
             remove_moved: None,
@@ -72,6 +85,7 @@ impl Row {
         let waited = State::of(&self.job) == State::ChooseQuality;
         self.change(|row| {
             row.unopened = waits && (row.unopened || !waited);
+            row.title.take_if(|_| row.job.name != job.name);
             row.job = job;
         });
     }
@@ -101,7 +115,16 @@ impl Row {
     /// The name to show, in the window and in a report. The core's own can
     /// be a link with a login and a query.
     pub(super) fn name(&self) -> Cow<'_, str> {
-        words::shown_name(&self.job.name, &self.job.url)
+        match &self.title {
+            Some(title) => Cow::Borrowed(&title.text),
+            None => words::shown_name(&self.job.name, &self.job.url),
+        }
+    }
+
+    /// What the file is or will be.
+    pub(super) fn kind(&self) -> FileKind {
+        let named = || FileKind::from_name(&self.name());
+        self.title.as_ref().map_or_else(named, |title| title.kind)
     }
 
     pub(super) fn state(&self) -> State {
@@ -1120,6 +1143,13 @@ impl Downloads {
     pub(super) fn leave_to_user(&mut self, id: JobId, is_users: bool) {
         if let Some(i) = self.position(id) {
             self.rows[i].change(|row| row.unopened = !is_users);
+        }
+    }
+
+    /// Notes what the page calls what the download is about.
+    pub(super) fn note_title(&mut self, id: JobId, title: Title) {
+        if let Some(i) = self.position(id) {
+            self.rows[i].title = Some(title);
         }
     }
 
@@ -2233,6 +2263,35 @@ mod tests {
         let missed = waiting();
         list.reset(vec![old, new, missed.clone()]);
         assert_eq!(list.unopened(), [missed.id]);
+    }
+
+    #[test]
+    fn the_title_stands_for_a_name_until_there_is_one() {
+        let mut list = Downloads::default();
+        let mut page = waiting();
+        page.name = "talk.html".to_owned();
+        list.reset(vec![page.clone()]);
+        let shown = |list: &Downloads| {
+            let row = list.get(page.id).unwrap();
+            (row.name().into_owned(), row.kind())
+        };
+        assert_eq!(shown(&list), ("talk.html".to_owned(), FileKind::Other));
+        let title = Title {
+            text: "A talk, part 1.5".to_owned(),
+            kind: FileKind::Video,
+        };
+        list.note_title(page.id, title.clone());
+        assert_eq!(shown(&list), (title.text.clone(), FileKind::Video));
+        // Chosen, and not begun.
+        let mut next = page.clone();
+        next.state = JobState::Queued;
+        next.details.awaiting_choice = false;
+        list.apply(CoreEvent::Changed(next.clone()));
+        assert_eq!(shown(&list).0, title.text);
+        next.state = JobState::Downloading;
+        next.name = "A talk, part 1.5.mp4".to_owned();
+        list.apply(CoreEvent::Changed(next.clone()));
+        assert_eq!(shown(&list), (next.name, FileKind::Video));
     }
 
     #[test]
