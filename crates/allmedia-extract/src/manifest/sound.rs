@@ -16,6 +16,12 @@ use super::{Candidate, codec_kind, joined_note};
 /// `k` is a picture's width (`4k`) and a larger one the bitrate of a video.
 const RATES: std::ops::RangeInclusive<u32> = 16..=1536;
 
+/// The sampling rates of sound, in Hz. A bare number like these in a link may
+/// be one, and so may a bitrate in bit/s.
+const SAMPLING_RATES: [u32; 8] = [
+    16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000,
+];
+
 /// How a packager names the playlists of its sound tracks: `HLS_AUDIO_128`,
 /// with the kbit/s. The DASH manifest beside them states the same rates.
 const NAMED_BY_RATE: &str = "HLS_AUDIO_";
@@ -64,27 +70,41 @@ fn codec_name(codec: &str) -> String {
 /// The bitrate of a track where its name, its link or the id of its group
 /// states it. In a link that is the number after a codec (`/mp4a/128000/`),
 /// or one with its unit in a name that says it is sound (`audio_128k.m3u8`).
+///
+/// After a codec there may be a sampling rate as well (`/aac/48000/`). A number
+/// that is one counts only if the group is named by it too: groups are there
+/// for the qualities, and all of those mostly have one sampling rate.
 pub(super) fn stated_kbps(name: Option<&str>, url: &Url, group: &str) -> Option<u32> {
     let in_group = || says_sound(group).then(|| with_unit(group)).flatten();
     name.and_then(with_unit)
-        .or_else(|| in_link(url))
+        .or_else(|| in_link(url, group))
         .or_else(in_group)
 }
 
-fn in_link(url: &Url) -> Option<u32> {
+fn in_link(url: &Url, group: &str) -> Option<u32> {
     let parts: Vec<&str> = url.path_segments()?.collect();
     let after_codec = parts.windows(2).find_map(|pair| {
         let bits: u32 = match codec_kind(pair[0]) {
-            Some(FormatKind::AudioOnly) => pair[1].parse().ok()?,
+            Some(FormatKind::AudioOnly) if !is_lossless(pair[0]) => pair[1].parse().ok()?,
             _ => return None,
         };
-        Some(bits / 1000).filter(|kbps| RATES.contains(kbps))
+        let names_group = || words(group).iter().any(|(_, word)| *word == pair[1]);
+        let is_bitrate = !SAMPLING_RATES.contains(&bits) || names_group();
+        Some(bits / 1000).filter(|kbps| is_bitrate && RATES.contains(kbps))
     });
     let last = parts.last()?;
     after_codec.or_else(|| named_by_rate(last)).or_else(|| {
         let mut named = parts.iter().rev().filter(|part| says_sound(part));
         named.find_map(|part| with_unit(part))
     })
+}
+
+/// Whether a codec has no bitrate to choose: a number beside it is something
+/// else.
+fn is_lossless(codec: &str) -> bool {
+    ["flac", "alac"]
+        .iter()
+        .any(|one| codec.eq_ignore_ascii_case(one))
 }
 
 /// `HLS_AUDIO_128.m3u8`, `HLS_AUDIO_160_K_v4.m3u8`.
@@ -308,7 +328,17 @@ mod tests {
     fn bitrates_in_links() {
         for (path, want) in [
             ("/pl/mp4a/128000/token.m3u8", Some(128)),
-            ("/pl/mp4a/32000/token.m3u8", Some(32)),
+            ("/pl/aac/64000/token.m3u8", Some(64)),
+            ("/pl/mp4a/192000/token.m3u8", Some(192)),
+            // Sampling rates, as far as anybody can tell.
+            ("/pl/mp4a/32000/token.m3u8", None),
+            ("/pl/aac/44100/token.m3u8", None),
+            ("/pl/aac/48000/token.m3u8", None),
+            ("/pl/opus/48000/token.m3u8", None),
+            ("/pl/opus/16000/token.m3u8", None),
+            ("/pl/mp3/22050/token.m3u8", None),
+            ("/pl/flac/96000/token.m3u8", None),
+            ("/pl/flac/192000/token.m3u8", None),
             // The part of a video: its start and its end.
             ("/pl/mp4a/0/3000/128000/token.m4s", None),
             ("/pl/avc1/128000/token.m3u8", None),
@@ -337,6 +367,11 @@ mod tests {
         let url = Url::parse("https://cdn.example/a.m3u8").expect("url");
         assert_eq!(stated_kbps(None, &url, "audio-64k"), Some(64));
         assert_eq!(stated_kbps(None, &url, "audio-64"), None);
+        // It says what the number in the link is.
+        let link = Url::parse("https://cdn.example/pl/mp4a/32000/a.m3u8").expect("url");
+        assert_eq!(stated_kbps(None, &link, "audio-32000"), Some(32));
+        assert_eq!(stated_kbps(None, &link, "audio-132000"), None);
+        assert_eq!(stated_kbps(None, &link, "audio-0"), None);
         // A group for videos of this rate.
         assert_eq!(stated_kbps(None, &url, "800k"), None);
         // The name speaks of the track itself.
