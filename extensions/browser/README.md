@@ -258,7 +258,18 @@ One video is listed more than once:
    never known as one on a second server: `//edge/audio-1/720p` is sent. With
    `/v/track-1`, `/v/720p/index`, `/v/track-2/index` the last one is listed as
    the next video. And of `/v/video1`, `/v/hls/video1`, late `/v/hls/video2` the
-   last one is sent.
+   last one is sent. So it is with the tracks of `/v/track-1` where more than
+   the count is in their path: `/v/1/track-1`, `/v/1/track-2`, or
+   `/v/track-1/track-1`, `/v/track-2/track-2`, or `//edge/x/track-1/index`, late
+   `//edge/x/track-2/index`. The same goes for "quality", "rendition", "layer"
+   and the like, for `/v/video1`, `/v/1/video1`, `/v/1/video2`, and for
+   `/v/video2`, `/v/1/video1`, `/v/1/audio1`, where `/v/1/video1` is sent.
+   A folder with a word that nobody knows makes another video of such a name if
+   the path has nothing else, or only a size or one digit behind the name, or a
+   bitrate or a short word before it: `/v/track-1`, `/v/streams/track-1`, or
+   `/v/streams/track-1/720p`, or `/v/streams/lo/track-1`,
+   `/v/streams/hi/track-1`. With `/v/streams/track-1/128` or
+   `/v/streams/720p/track-1` it is one video.
 10. A number may count the qualities or the videos. `/hls/10` beside `/hls/1234`
     is taken for the next video, and only one digit for a quality. `/v/film_2`
     after `/v/film` and `/v/film_2500` is taken for the next film.
@@ -274,7 +285,7 @@ Two videos are listed as one, and the button sends the first:
 14. The second loads no master, and its playlist lies where one more quality of
     the first would: `/v/film`, `/v/720p/index`, late `/v/1080p/index`. Within
     ten seconds any folder below the first is such a place: `/v/film`,
-    `/v/trailer/index`. Not where the names count a series: `/v/720p/film-2` is
+    `/v/trailer/index`, or `/v/film-1`, `/v/cats/film-1`. Not where the names count a series: `/v/720p/film-2` is
     no quality of `/v/film-1`. But a number may count the tracks of a video that
     is called like one: `/v/track-1`, `/v/hls/track-1`, `/v/hls/track-2` are
     taken for one video, and so are such names with "quality", "rendition" or
@@ -289,8 +300,8 @@ Two videos are listed as one, and the button sends the first:
 16. Both are called by a number of one or two digits: `/hls/99`, `/hls/98` within
     ten seconds.
 17. The second has the very name of the first, in a folder below it that is
-    called like a quality, a language or a bitrate: `/v/film`, late
-    `/v/en/film`.
+    called like a quality, a language or a bitrate, or has a word for a quality
+    in its name: `/v/film`, late `/v/en/film` or `/v/cats_720p/film`.
 
 And both are listed, but the button lags:
 
