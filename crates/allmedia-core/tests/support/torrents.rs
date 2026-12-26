@@ -2,7 +2,7 @@
 //! stays on 127.0.0.1, and nobody asks the DHT.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -134,14 +134,11 @@ pub(crate) fn three(name: &str) -> Torrent {
     Torrent::new(name, &files, &[])
 }
 
-/// As [`config`], in a folder of its own in `dir`, with a database.
+/// As [`config`], which stays on 127.0.0.1, in a folder of its own in `dir`, with a database.
 pub(crate) fn torrent_config(dir: &Path) -> CoreConfig {
     std::fs::create_dir_all(dir.join("downloads")).unwrap();
     let mut config = config(dir);
     config.database = Some(dir.join("amd.sqlite3"));
-    config.torrents.ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    config.torrents.port = Some(0);
-    config.torrents.dht = Some(false);
     config
 }
 

@@ -71,11 +71,11 @@ the core from M2, and M6 is independent enough to start any time after M2.
 **Found by the third and fourth end-to-end tests** (2026-12-25):
 - [x] A server that answers `If-Range` with the whole file although nothing changed (GitLab's release files), or that sends another ETag with every reply, can be downloaded from
 - [x] After an expired link is refreshed, the download goes on with all its connections
-- [ ] Every header given with a link stays with the link's own site when a redirect leads elsewhere
-- [ ] Each part of a file travels over a connection of its own, also where the server speaks HTTP/2
+- [x] Every header given with a link stays with the link's own site when a redirect leads elsewhere
+- [x] Each part of a file travels over a connection of its own, also where the server speaks HTTP/2
 
 **Found by the fifth to seventh end-to-end tests** (2026-12-26):
-- [ ] A file that a server keeps packed (`Content-Encoding`) is saved whole and as the server has it
+- [x] A file that a server keeps packed (`Content-Encoding`) is saved whole and as the server has it
 
 ## M2 Core + desktop window ✅
 
@@ -144,7 +144,7 @@ projects are used only as a reference for how a site works.
 - [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
 - [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
-- [x] Playlists / folders expand into one job per entry. Choosing which entries: the core can (done), one sheet for several videos follows; `amd get` takes one file and says so
+- [x] Playlists / folders expand into one job per entry. Choosing which entries: the core can and `amd get --items` does (done); one sheet for several videos in the app follows
 - [x] A page with several videos offers each of them, not one video in several qualities, and downloads each
 - [x] Pages in other encodings than UTF-8 give readable titles
 - [x] A page the server sends as an attachment is saved as the file it is
@@ -173,13 +173,13 @@ and the details pane, settings and tray (M7) are built to the same design.
 
 - [x] Tokens for a dark and a light theme that follow the system setting; the bundled typeface; a test that recomputes every contrast pair
 - [x] The old look is gone everywhere: violet accent, gradients, glow, window blur, cards
-- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built, with the reason of a failure in a row; open are a scrollbar in the list and the real ranges in the segment bar
+- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built, with the reason of a failure in a row; and a scrollbar in the list; open are the real ranges in the segment bar
 - [x] Icons redrawn as one 16 px outline set, plus the 12 px state marks
 - [x] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring, with a gallery (`cargo run -p allmedia-desktop --example widgets`)
-- [ ] Rows can be selected and have a menu (done); removing asks first when it deletes data, in every case
+- [x] Rows can be selected and have a menu; removing asks first when it deletes data, in every case
 - [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar. The list, the sidebar, the toolbar, the dialogs and the menu bar work; the sheets follow
 - [x] Closing the window, quitting and a failed start behave as designed
-- [ ] The core supplies what the rows show. Source host, chosen format, queue position, times and error kinds are there (done); open are the ranges on disk, the free disk space and "no network" for the app as a whole
+- [ ] The core supplies what the rows show. Source host, chosen format, queue position, times, error kinds and the ranges on disk are there (done); open are the free disk space and "no network" for the app as a whole
 
 **Done when:** the reviewer's checklist at the end of the design system
 passes on the running app, in both themes.
@@ -252,8 +252,9 @@ Written from scratch on tokio (§9). Likely split in two:
 
 **M6b: trackerless + extras**
 - [x] DHT (BEP 5); its nodes can be saved and handed back at the next start
-- [ ] Magnet metadata from peers (BEP 9). The library is built; the session uses it next
-- [ ] PEX, web seeds. Peer exchange is built; the session uses it next. Web seeds are open
+- [x] Magnet metadata from peers (BEP 9)
+- [x] Peer exchange (PEX)
+- [ ] Web seeds
 - [ ] Seed ratio / time limits, port setting, per-torrent speed limits. The core has all but the last; the window shows them next
 - [ ] `magnet:` and `.torrent` handlers
 
@@ -266,11 +267,11 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 
 - [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
 - [ ] Settings window (the window and the settings as data are built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions
-- [ ] Tray / menu bar and notifications. The library for notifications and for keeping the computer awake is built; the app uses it next
-- [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. A script builds the macOS bundle and `.dmg`, unsigned (done); Windows and Linux follow
-- [ ] Installers register the native host, `magnet:`, `.torrent` and `amd://`
+- [ ] Tray / menu bar and notifications. The libraries for all three and for keeping the computer awake are built; the app uses them next
+- [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. Scripts build the macOS bundle and `.dmg`, the `.deb` and the AppImage, and the sources of the `.msi` are written, all unsigned. The Linux and Windows ones have not been tried on those systems
+- [ ] Installers register the native host, `magnet:`, `.torrent` and `allmedia:` links
 - [ ] Self-update from GitHub Releases with a signed manifest. The library finds, downloads and checks an update; the app uses it next, and the installers put it in place
-- [ ] Local crash reports → prefilled GitHub issue. Reports are written; the app installs them and shows the dialog next
+- [x] Local crash reports → prefilled GitHub issue
 - [ ] Publish the reusable `allmedia-*` crates to crates.io
 
 **Done when:** a 1.0 release a non-developer can install and use on all three OSes.

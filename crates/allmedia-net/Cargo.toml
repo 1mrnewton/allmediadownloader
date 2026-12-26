@@ -24,6 +24,8 @@ encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc
 http = "1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "http1", "tokio"] }
+# Undoes the %XX in the names servers give to files. In the tree through `url`.
+percent-encoding = "2"
 reqwest.workspace = true
 rustls.workspace = true
 tokio.workspace = true

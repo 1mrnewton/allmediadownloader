@@ -1,5 +1,5 @@
 //! Torrents as downloads, from the link to the end of the sending. Every
-//! core here listens on 127.0.0.1 and has the DHT off: see `torrent_config`.
+//! core here listens on 127.0.0.1 and has the DHT off: see `config`.
 
 #![allow(clippy::unwrap_used)]
 

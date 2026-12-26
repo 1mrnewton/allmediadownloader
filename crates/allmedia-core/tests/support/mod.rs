@@ -8,6 +8,7 @@ pub(crate) mod torrents;
 pub(crate) mod warnings;
 
 use std::{
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -74,6 +75,10 @@ pub(crate) fn config(dir: &Path) -> CoreConfig {
     c.progress_interval = Duration::from_millis(20);
     c.save_interval = Duration::from_millis(50);
     // What a test sees must not depend on an ffmpeg that is installed.
+    // Torrents stay on this machine: no other address, and no DHT.
+    c.torrents.ip = Ipv4Addr::LOCALHOST.into();
+    c.torrents.port = Some(0);
+    c.torrents.dht = Some(false);
     c.media = Some(MediaRouter::new(vec![Arc::new(CutlassBackend::new())]));
     c.net = NetConfig {
         retry: RetryPolicy {
