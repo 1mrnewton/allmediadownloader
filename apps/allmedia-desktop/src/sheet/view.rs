@@ -225,6 +225,12 @@ impl FormatSheet {
         let presets = self.offer.presets.iter();
         presets.map(|preset| preset.facts.to_string()).collect()
     }
+
+    /// What each preset has at its right.
+    pub(crate) fn gives_each(&self) -> Vec<String> {
+        let presets = self.offer.presets.iter().enumerate();
+        presets.map(|(ix, preset)| self.gives(ix, preset)).collect()
+    }
 }
 
 /// Where the focus goes when nothing else has it: the choice, or Cancel when
@@ -919,6 +925,23 @@ impl FormatSheet {
             .children(rows)
     }
 
+    /// What a preset gives, as far as it is known.
+    fn gives(&self, ix: usize, offered: &PresetOffer) -> String {
+        if self.offer.is_several() {
+            // Without all the sizes there is no total worth showing.
+            return match self.chosen.total(&self.offer, ix) {
+                Size::Unknown => String::new(),
+                size => size.text(),
+            };
+        }
+        if offered.facts.is_empty() && offered.size == Size::Unknown {
+            // An unknown size is worth a word beside what is known.
+            return String::new();
+        }
+        let facts = [offered.facts.to_string(), offered.size.text()];
+        words::joined(facts.iter().filter(|fact| !fact.is_empty()))
+    }
+
     fn preset(
         &self,
         ix: usize,
@@ -929,22 +952,6 @@ impl FormatSheet {
     ) -> Stateful<Div> {
         let chosen = self.chosen.row() == Some(Row::Preset(ix));
         let available = offered.reason.is_none();
-        let facts = if self.offer.is_several() {
-            // Without all the sizes there is no total worth showing.
-            match self.chosen.total(&self.offer, ix) {
-                Size::Unknown => String::new(),
-                size => size.text(),
-            }
-        } else if offered.facts.is_empty() && offered.size == Size::Unknown {
-            // An unknown size is worth a word beside what is known.
-            String::new()
-        } else {
-            words::joined(
-                [offered.facts.to_string(), offered.size.text()]
-                    .iter()
-                    .filter(|fact| !fact.is_empty()),
-            )
-        };
         row(
             ("preset", ix),
             PRESET_ROW_H,
@@ -976,7 +983,7 @@ impl FormatSheet {
                 .text(TEXT_SM)
                 .text_color(t.text_secondary)
                 .whitespace_nowrap()
-                .child(facts),
+                .child(self.gives(ix, offered)),
         })
         .when(available, |row| {
             row.on_click(cx.listener(move |sheet, _, window, cx| {

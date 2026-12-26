@@ -184,7 +184,15 @@ impl Choosing {
 
     /// The videos that are ticked: wanted, and there to be had.
     fn taken<'a>(&'a self, offer: &'a Offer) -> impl Iterator<Item = &'a VideoOffer> {
-        let preset = self.preset();
+        self.taken_with(offer, self.preset())
+    }
+
+    /// Those that would be ticked if this preset were chosen.
+    fn taken_with<'a>(
+        &'a self,
+        offer: &'a Offer,
+        preset: Option<usize>,
+    ) -> impl Iterator<Item = &'a VideoOffer> {
         let videos = offer.videos().iter().zip(&self.ticked);
         videos
             .filter(move |(video, ticked)| **ticked && video.why_not(preset).is_none())
@@ -277,8 +285,9 @@ impl Choosing {
         }
     }
 
-    /// What the ticked videos take with the preset in this row. One unknown
-    /// size makes the total unknown: a sum of the others would be too low.
+    /// What the videos take with the preset in this row, whichever is chosen
+    /// now: those that would be ticked with it. One unknown size makes the
+    /// total unknown: a sum of the others would be too low.
     pub(super) fn total(&self, offer: &Offer, preset: usize) -> Size {
         self.ticked_sizes(offer, preset)
             .reduce(Size::plus)
@@ -290,7 +299,7 @@ impl Choosing {
         offer: &'a Offer,
         preset: usize,
     ) -> impl Iterator<Item = Size> + 'a {
-        self.taken(offer)
+        self.taken_with(offer, Some(preset))
             .map(move |video| video.fits.get(preset).map_or(Size::Unknown, |fit| fit.size))
     }
 }

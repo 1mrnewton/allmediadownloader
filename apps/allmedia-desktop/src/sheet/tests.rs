@@ -753,6 +753,30 @@ fn what_a_preset_does_not_give_is_not_ticked_with_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn each_quality_has_the_total_of_what_it_gives(cx: &mut TestAppContext) {
+    let mut offer = several(3);
+    // The second has no sound of its own.
+    videos(&mut offer)[1].fits[3].reason = Some(Reason::not_offered());
+    let mut sheet = open(offer, cx);
+    let totals = |sheet: &mut Harness| {
+        sheet
+            .sheet
+            .read_with(sheet.cx, |sheet, _| sheet.gives_each())
+    };
+    let [three, two] = ["3.00 MB", "2.00 MB"];
+    assert_eq!(totals(&mut sheet), [three, three, three, two]);
+    // Whichever is chosen says nothing about the others.
+    sheet.click("preset 3");
+    assert_eq!(totals(&mut sheet), [three, three, three, two]);
+    // What is not ticked is in none of them.
+    sheet.click("video 0");
+    assert_eq!(totals(&mut sheet), [two, two, two, "1.00 MB"]);
+    sheet.click("preset 0");
+    sheet.click("video 2");
+    assert_eq!(totals(&mut sheet), ["1.00 MB", "1.00 MB", "1.00 MB", ""]);
+}
+
+#[gpui::test]
 fn what_the_list_could_not_hold_is_not_part_of_the_answer(cx: &mut TestAppContext) {
     let mut offer = several(3);
     // The second row is nothing the core has a number for.
