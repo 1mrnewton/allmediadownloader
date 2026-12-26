@@ -8,6 +8,7 @@
 //! - `expand`: a link to several items becomes several jobs
 //! - `schedule`: the queue, and a run from its start to its result
 //! - `progress`: progress events and the periodic save
+//! - `row_facts`: what the rows show beside the jobs, such as their pictures
 //! - `save`: writing jobs to the database, and what did not get there
 //! - `shutdown`: stopping without losing progress
 //!
@@ -58,6 +59,7 @@
 mod expand;
 mod jobs;
 mod progress;
+mod row_facts;
 mod save;
 mod schedule;
 mod shutdown;
@@ -97,6 +99,7 @@ use crate::{
     naming::name_from_url,
     preferences::{Preferences, selector_for},
     ranges::{held, share},
+    row_facts::{OfJob, RowFacts},
     saved::Saved,
     source::raised,
     task::{Internal, RunControl},
@@ -133,6 +136,8 @@ struct Entry {
     told_position: Option<usize>,
     /// The UIs have been told of this job, or could list it from the start.
     is_told: bool,
+    /// What its row shows beside the job.
+    row: OfJob,
 }
 
 impl Entry {
@@ -149,6 +154,7 @@ impl Entry {
             removing: None,
             told_position: None,
             is_told: true,
+            row: OfJob::default(),
         };
         entry.read_ranges();
         entry
@@ -273,6 +279,8 @@ pub(crate) struct Actor {
     shutdown: Option<Closing>,
     /// How long a shutdown waits: [`SHUTDOWN_GRACE`], less in tests.
     grace: Duration,
+    /// What the rows show beside the jobs.
+    row_facts: RowFacts,
     /// What the database lacks because writing it failed.
     unsaved: Unsaved,
     /// Raised when a shutdown is asked for: it ends the looks at links that
@@ -297,6 +305,7 @@ impl Actor {
         let per_host = &mut config.net.max_connections_per_host;
         *per_host = usize::from(preferences.connections()).max(*per_host);
         let net = Net::new(&config.net)?;
+        let row_facts = RowFacts::new(&config, &net);
         let engine = Engine::new(net.clone());
         engine.global_limit().set_rate(preferences.speed_limit());
         let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
@@ -373,6 +382,7 @@ impl Actor {
             irx,
             shutdown: None,
             grace: SHUTDOWN_GRACE,
+            row_facts,
             unsaved,
             closing: watch::Sender::new(false),
             done: false,
@@ -382,6 +392,10 @@ impl Actor {
         actor.complete_placed().await;
         for id in actor.order.clone() {
             actor.drop_work(id).await;
+        }
+        // The newest first: those are looked at.
+        for id in actor.order.clone().into_iter().rev() {
+            actor.find_picture(id, false);
         }
         // The first `list` tells these places; only later moves are news.
         let mut place = 0;
@@ -484,6 +498,7 @@ impl Actor {
                 headers,
                 reply,
             } => self.inspect(&url, &headers, reply),
+            Command::Picture { link, page, reply } => self.picture(&link, &page, reply),
             Command::Choices(id, reply) => self.choices(id, reply),
             Command::Offers(id, qualities, reply) => self.offers(id, &qualities, reply),
             Command::Choose(id, choice, reply) => {
@@ -898,6 +913,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             site: meta.site.clone(),
             host: host_of(&rec.url),
             thumbnail: meta.thumbnail.clone(),
+            picture: entry.row.picture.clone(),
             duration_ms: meta.duration_ms,
             format: meta
                 .format

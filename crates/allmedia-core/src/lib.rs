@@ -110,6 +110,7 @@ mod naming;
 mod pick;
 mod preferences;
 mod ranges;
+mod row_facts;
 mod saved;
 mod source;
 mod task;
@@ -137,6 +138,7 @@ use allmedia_net::NetConfig;
 pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
+pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
 pub use error::CoreError;
 pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
 pub use media::{FormatOffer, Inspection, Offers};
@@ -199,6 +201,11 @@ pub struct CoreConfig {
     /// The media backends to use instead of the app's own: Cutlass, then
     /// ffmpeg. For tests, and for a build with other backends.
     pub media: Option<MediaRouter>,
+    /// Fetch the small picture of each download ([`JobDetails::picture`])
+    /// and keep it in the folder `thumbnails` beside the database. On unless
+    /// it is turned off, for an app that shows none. A core without a
+    /// database has no place for them and fetches none.
+    pub pictures: bool,
 }
 
 /// What [`Quality::Best`], the default quality, takes: the best video with
@@ -236,6 +243,7 @@ impl CoreConfig {
             format: None,
             ffmpeg: None,
             media: None,
+            pictures: true,
         }
     }
 }
@@ -431,6 +439,13 @@ pub struct JobDetails {
     pub host: Option<String>,
     /// Link to the media's largest thumbnail.
     pub thumbnail: Option<String>,
+    /// That thumbnail as a file on this machine, once it has been fetched.
+    /// [`CoreEvent::Changed`] tells when it is there. `None` too when it
+    /// can't be had: a job never fails or waits because of it.
+    ///
+    /// The file can go when room is needed for others, and is fetched again
+    /// at the next start. So a file that isn't there is no picture.
+    pub picture: Option<Picture>,
     /// Length of the media in milliseconds.
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
@@ -548,6 +563,11 @@ pub(crate) enum Command {
         url: String,
         headers: Vec<(String, String)>,
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
+    },
+    Picture {
+        link: String,
+        page: String,
+        reply: oneshot::Sender<Result<Option<Picture>, CoreError>>,
     },
     Choices(JobId, oneshot::Sender<Result<Inspection, CoreError>>),
     Offers(
@@ -750,6 +770,25 @@ impl CoreHandle {
             reply,
         })
         .await?
+    }
+
+    /// The small picture at `link`, which was found on `page`, as a file on
+    /// this machine: for a media that [`CoreHandle::inspect`] has found, or
+    /// an item of a list ([`MediaInfo::best_thumbnail`]). A job has its own
+    /// in [`JobDetails::picture`].
+    ///
+    /// It is fetched if it isn't here yet. If a job in the list has the link
+    /// `page`, its headers are used as they are for its own picture, which is
+    /// for the origin of the page alone. A page on the internet can't have
+    /// anything fetched from this machine or the user's own network.
+    ///
+    /// `None`: there is no picture that can be used, or this core keeps none
+    /// ([`CoreConfig::pictures`]). [`CoreError::Failed`]: its server was not
+    /// reached, or the picture can't be saved, and a later call can work.
+    pub async fn picture(&self, link: &str, page: &str) -> Result<Option<Picture>, CoreError> {
+        let (link, page) = (link.to_owned(), page.to_owned());
+        self.ask(|reply| Command::Picture { link, page, reply })
+            .await?
     }
 
     /// What a job that waits for a choice ([`JobDetails::awaiting_choice`])

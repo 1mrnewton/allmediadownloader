@@ -16,6 +16,7 @@ impl Actor {
         self.emit_progress();
         self.announce_news();
         self.announce_queue();
+        self.look_around();
     }
 
     pub(super) fn emit_progress(&mut self) {

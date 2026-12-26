@@ -104,6 +104,11 @@ impl Failure {
     pub(crate) fn with(self, facts: FailureFacts) -> Self {
         Self { facts, ..self }
     }
+
+    /// Something that went wrong on the way to a server.
+    pub(crate) fn of_net(e: &NetError) -> Self {
+        Self::new(net_kind(e), e.to_string()).with(net_facts(e))
+    }
 }
 
 /// What is known about a failure beside its kind, for a UI that has its own
@@ -498,7 +503,7 @@ fn net_facts(e: &NetError) -> FailureFacts {
 
 impl From<NetError> for Failure {
     fn from(e: NetError) -> Self {
-        Self::new(net_kind(&e), e.to_string()).with(net_facts(&e))
+        Self::of_net(&e)
     }
 }
 

@@ -196,7 +196,9 @@ impl Actor {
         for (rec, meta) in new {
             let mut entry = Entry::new(rec, meta);
             entry.is_told = false;
-            self.jobs.insert(entry.rec.id, entry);
+            let id = entry.rec.id;
+            self.jobs.insert(id, entry);
+            self.find_picture(id, false);
         }
     }
 

@@ -337,13 +337,22 @@ impl Actor {
         meta.site = Some(facts.site);
         // A page that says less than it did last time takes nothing back.
         meta.title = facts.title.or(meta.title.take());
-        meta.thumbnail = facts.thumbnail.or(meta.thumbnail.take());
+        // Many sites make a new link for the same picture each time. The one
+        // whose picture is here stays, or it would not be found again at the
+        // next start.
+        if entry.row.picture.is_none() {
+            meta.thumbnail = facts.thumbnail.or(meta.thumbnail.take());
+        }
         meta.duration_ms = facts.duration_ms.or(meta.duration_ms);
         // The first choice stays for the life of the job; the task was told
         // to take it again, so this is the same format.
         meta.format = facts.format.or(meta.format.take());
-        if *meta != before {
+        let is_new = *meta != before;
+        let has_picture = self.find_picture(id, true);
+        if is_new {
             self.save_meta(id).await;
+        }
+        if is_new || has_picture {
             self.announce(id);
         }
     }
