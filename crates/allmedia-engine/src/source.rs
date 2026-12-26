@@ -1,6 +1,6 @@
 use std::{fmt, future::Future, pin::Pin};
 
-use allmedia_net::{Url, is_credential};
+use allmedia_net::{HopHeaders, Url, is_credential};
 
 use crate::EngineError;
 
@@ -23,12 +23,19 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// are treated the same. They are sent as `Authorization: Basic`. An
 /// `Authorization` header given here takes their place.
 ///
+/// What `each_hop` gives is not bound to that origin. It is asked at every
+/// link the download sends a request to, and what it gives goes to that link
+/// alone.
+///
 /// The `Debug` form hides the password and the values of the headers that
 /// [`is_credential`] recognises, so a request can be logged.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SourceRequest {
     pub url: Url,
     pub headers: Vec<(String, String)>,
+    /// Asked for more headers at each link a request goes to, such as the
+    /// cookies of its site. It is asked nothing by default.
+    pub each_hop: HopHeaders,
 }
 
 const HIDDEN: &str = "***";
@@ -59,11 +66,18 @@ impl SourceRequest {
         Self {
             url,
             headers: Vec::new(),
+            each_hop: HopHeaders::default(),
         }
     }
 
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Sets [`SourceRequest::each_hop`].
+    pub fn each_hop(mut self, headers: HopHeaders) -> Self {
+        self.each_hop = headers;
         self
     }
 }
