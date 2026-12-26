@@ -730,6 +730,41 @@ async fn a_stream_without_a_description_is_what_its_pieces_say() {
     s.core.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transport_stream_becomes_an_mp4_without_ffmpeg() {
+    // Cutlass is all there is.
+    let s = Setup::new("parts-ts", |_| {}).await;
+    let origin = movie(&fixture("ts/h264.mp4"));
+    assert_eq!((origin.video.len(), origin.sound.len()), (1, 1));
+    // Not every site gives its pieces a name that says what they are.
+    for (folder, ext) in [("/named", ".ts"), ("/plain", ""), ("/odd", ".jpg")] {
+        let mut list = "#EXTM3U\n#EXT-X-TARGETDURATION:9\n".to_owned();
+        for n in 0..3 {
+            let path = format!("{folder}/{n}{ext}");
+            let piece = fixture(&format!("ts/h264-{n}.ts"));
+            s.server.add_body(&path, piece, "\"s\"");
+            list += &format!("#EXTINF:1,\n{n}{ext}\n");
+        }
+        let path = format!("{folder}/index.m3u8");
+        let list = list + "#EXT-X-ENDLIST\n";
+        s.server.add_body(&path, list.into(), "\"l\"");
+        let link = s.server.url_for(&path);
+
+        // The bare link, and as the format of a page.
+        let id = s.core.add(AddRequest::new(link.clone())).await.unwrap();
+        let done = s.is_all_there_is(id, &origin).await;
+        assert_eq!(done.name, "index.mp4", "{folder}");
+        s.core.remove(id, true).await.unwrap();
+        s.offer(vec![hls("hls", 720, link)]);
+        let page = format!("{}/watch{folder}", s.server.base);
+        let id = s.core.add(AddRequest::new(page)).await.unwrap();
+        let done = s.is_all_there_is(id, &origin).await;
+        assert_eq!(done.name, "Sunset.mp4", "{folder}");
+        s.core.remove(id, true).await.unwrap();
+    }
+    s.core.shutdown().await.unwrap();
+}
+
 /// Has ffmpeg make a stream, and gives the playlist's text and the segments,
 /// which it names after their numbers.
 fn made_stream(dir: &std::path::Path, args: &[&str], ext: &str) -> (String, Vec<Vec<u8>>) {

@@ -892,19 +892,19 @@ mod tests {
     #[test]
     fn a_stream_chosen_by_its_id_says_why_whatever_else_there_is() {
         let kit = Kit::of_test(false);
-        let ts = Pieces::In(Some(Container::Ts));
+        let webm = Pieces::In(Some(Container::WebM));
         let drm = Pieces::No(ExtractError::Drm.into());
         let live = Pieces::No(Failure::new(FailureKind::Unsupported, "a live stream"));
         let stream = |kind| hls("s", kind, Some(720));
         for (stream, pieces, kind) in [
             (
                 stream(FormatKind::Muxed),
-                Some(&ts),
+                Some(&webm),
                 FailureKind::NeedsFfmpeg,
             ),
             (
                 stream(FormatKind::VideoOnly),
-                Some(&ts),
+                Some(&webm),
                 FailureKind::NeedsFfmpeg,
             ),
             (stream(FormatKind::Muxed), Some(&drm), FailureKind::Drm),
