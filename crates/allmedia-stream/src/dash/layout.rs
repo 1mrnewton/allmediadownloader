@@ -395,6 +395,7 @@ pub(super) fn layout(
         }
         periods.push(PeriodTimes {
             first: start,
+            start: section.start,
             shift: section.start.map(|start| start - section.offset),
         });
         duration = duration.saturating_add(section.duration);

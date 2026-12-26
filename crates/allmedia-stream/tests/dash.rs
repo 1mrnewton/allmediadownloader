@@ -708,11 +708,15 @@ async fn every_period_says_when_its_segments_play() {
     let periods: Vec<_> = fetched
         .periods
         .iter()
-        .map(|period| (period.first, period.shift))
+        .map(|period| (period.first, period.start, period.shift))
         .collect();
     assert_eq!(
         periods,
-        [(0, Some(-100.5)), (2, Some(8.0)), (4, Some(14.5))]
+        [
+            (0, Some(0.0), Some(-100.5)),
+            (2, Some(8.0), Some(8.0)),
+            (4, Some(20.0), Some(14.5))
+        ]
     );
     std::fs::remove_dir_all(folder).unwrap();
 }

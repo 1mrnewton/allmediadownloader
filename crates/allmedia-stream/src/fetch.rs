@@ -94,9 +94,11 @@ impl Default for FetchOptions {
 pub struct PeriodTimes {
     /// The period's first segment, as an index into [`Fetched::segments`].
     pub first: usize,
+    /// When the period starts in the whole stream, in seconds, when the
+    /// manifest says.
+    pub start: Option<f64>,
     /// What to add to a time in its segments to get the time in the whole
-    /// stream, in seconds. `None` when the manifest does not say when the
-    /// period starts.
+    /// stream, in seconds. `None` as for `start`.
     pub shift: Option<f64>,
 }
 
