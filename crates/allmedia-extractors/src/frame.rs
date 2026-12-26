@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use allmedia_extract::{ExtractCx, Url, util::ext_from_mime};
+use allmedia_net::SendOptions;
 use tokio::time::Instant;
 use tracing::debug;
 
@@ -95,8 +96,7 @@ struct Part {
 /// `len` bytes of the file, or what there is.
 ///
 /// [`ExtractCx`] repeats a request that failed, after as long a wait as the
-/// server asks for. So this one goes to the client below it, with a connection
-/// of those that the host may have.
+/// server asks for. So this one goes to the client below it.
 async fn part(
     cx: &ExtractCx,
     url: &Url,
@@ -106,16 +106,16 @@ async fn part(
 ) -> Option<Part> {
     let range = format!("bytes={from}-{}", from.checked_add(len - 1)?);
     let net = cx.net();
-    let _until_it_is_read = net.limiter().acquire(url).await.ok()?;
-    let mut request = net.client().get(url.clone()).header("Range", range);
+    let mut request = net.get(url.clone()).header("Range", range);
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    let response = request.send().await;
-    let mut response = match response.and_then(|response| response.error_for_status()) {
+    let options = SendOptions::new().file().once().each_hop(cx.hop_headers());
+    let response = net.send_with(request.build().ok()?, &options).await;
+    let mut response = match response {
         Ok(response) => response,
         Err(error) => {
-            debug!(error = %error.without_url(), "a file of the post can't be looked at");
+            debug!(%error, "a file of the post can't be looked at");
             return None;
         }
     };
