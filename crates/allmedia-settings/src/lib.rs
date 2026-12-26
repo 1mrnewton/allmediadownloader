@@ -4,4 +4,4 @@
 
 mod schedule;
 
-pub use schedule::{DAY_NAMES, Days, Slot, Time, clash, slot_at};
+pub use schedule::{DAY_NAMES, Days, Moment, Slot, Time, clash, next_change, slot_at};

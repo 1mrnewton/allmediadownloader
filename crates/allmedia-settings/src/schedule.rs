@@ -1,11 +1,14 @@
 //! The times at which downloads may run: days, times of day, and what a list
 //! of them says about a moment of the week.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 const HOUR: u16 = 60;
 const DAY: u16 = 24 * HOUR;
 const WEEK: u16 = 7 * DAY;
+
+/// Seconds in a minute.
+const MINUTE: u32 = 60;
 
 /// The days as they are written, from Monday.
 pub const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -112,6 +115,43 @@ impl fmt::Display for Time {
     }
 }
 
+/// A moment of the week by the clock on the wall: a day, a time of day, and
+/// how many seconds of that minute are gone.
+///
+/// Nothing here reads a clock. The caller does, and says what it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moment {
+    /// The seconds since Monday began, if every day had 24 hours.
+    second: u32,
+}
+
+impl Moment {
+    /// The moment at which this minute begins, with Monday as day 0.
+    pub fn new(day: usize, time: Time) -> Self {
+        let minute = (day % 7) as u32 * u32::from(DAY) + u32::from(time.0);
+        Self {
+            second: minute * MINUTE,
+        }
+    }
+
+    /// What local clocks show at a moment in Unix seconds, if they are
+    /// `offset` seconds ahead of UTC then.
+    pub fn at(unix: i64, offset: i32) -> Self {
+        const DAY: i64 = 24 * 60 * 60;
+        const WEEK: i64 = 7 * DAY;
+        // The first day of 1970 was a Thursday.
+        let second = unix.rem_euclid(WEEK) + i64::from(offset) + 3 * DAY;
+        Self {
+            second: second.rem_euclid(WEEK) as u32,
+        }
+    }
+
+    /// The minute of the week.
+    fn minute(self) -> u16 {
+        (self.second / MINUTE) as u16
+    }
+}
+
 /// One row of the schedule: on these days, from one time to the other,
 /// downloads run, at most this fast.
 ///
@@ -168,10 +208,48 @@ impl Slot {
 }
 
 /// The slot that counts at a moment: the first one that covers it, as with
-/// the categories. `day` is counted from Monday.
-pub fn slot_at(slots: &[Slot], day: usize, time: Time) -> Option<&Slot> {
-    let minute = (day % 7) as u16 * DAY + time.0;
+/// the categories. Without one, nothing downloads.
+pub fn slot_at(slots: &[Slot], now: Moment) -> Option<&Slot> {
+    slot_in(slots, now.minute())
+}
+
+fn slot_in(slots: &[Slot], minute: u16) -> Option<&Slot> {
     slots.iter().find(|slot| slot.covers(minute))
+}
+
+/// How long it is until what counts changes: whether downloads run, or how
+/// fast they may. One slot that takes over from another with the same limit
+/// is no change. `None` if what counts now always does.
+///
+/// It is the time until the clock on the wall shows the next change. So it is
+/// an hour too long or too short if clocks are set to or from summer time
+/// before that, and it knows nothing of a clock that the user sets or of a
+/// computer that sleeps. That does no harm to a caller that does two things:
+///
+/// - When the time is over, it asks [`slot_at`] and this again, and expects
+///   nothing. If it was too early, the answer is what it was, and there is an
+///   hour left to wait.
+/// - It asks again after a few minutes in any case. Then it is never late by
+///   more than those.
+///
+/// An hour that comes twice then has its slots twice, and one that is left
+/// out has none.
+pub fn next_change(slots: &[Slot], now: Moment) -> Option<Duration> {
+    let counts = |minute: u16| slot_in(slots, minute % WEEK).map(|slot| slot.limit);
+    let minute = now.minute();
+    // Nothing changes but where a slot begins or is over.
+    let ends = slots.iter().flat_map(|slot| {
+        let length = slot.length();
+        slot.starts().flat_map(move |start| [start, start + length])
+    });
+    let mut ahead: Vec<u16> = ends.map(|end| (end + WEEK - minute) % WEEK).collect();
+    ahead.sort_unstable();
+    ahead.dedup();
+    let change = ahead
+        .into_iter()
+        .find(|ahead| counts(minute + ahead) != counts(minute))?;
+    let seconds = u32::from(change) * MINUTE - now.second % MINUTE;
+    Some(Duration::from_secs(seconds.into()))
 }
 
 /// The first two slots that overlap and say different things about the speed,
@@ -188,6 +266,10 @@ mod tests {
 
     fn time(text: &str) -> Time {
         Time::parse(text).unwrap_or_else(|| panic!("{text} is a time"))
+    }
+
+    fn moment(day: usize, at: &str) -> Moment {
+        Moment::new(day, time(at))
     }
 
     fn slot(days: Days, start: &str, stop: &str, limit: Option<u32>) -> Slot {
@@ -270,7 +352,7 @@ mod tests {
     #[test]
     fn a_stop_before_the_start_is_on_the_next_day() {
         let night = [slot(Days::WEEKDAYS, "22:00", "07:00", None)];
-        let runs = |day, at| slot_at(&night, day, time(at)).is_some();
+        let runs = |day, at| slot_at(&night, moment(day, at)).is_some();
         assert!(!runs(0, "21:59"));
         assert!(runs(0, "22:00"));
         assert!(runs(1, "06:59"));
@@ -285,7 +367,7 @@ mod tests {
     #[test]
     fn the_same_time_twice_is_a_whole_day() {
         let sunday = [slot(Days::of([6]), "06:00", "06:00", None)];
-        let runs = |day, at| slot_at(&sunday, day, time(at)).is_some();
+        let runs = |day, at| slot_at(&sunday, moment(day, at)).is_some();
         assert!(!runs(6, "05:59"));
         assert!(runs(6, "06:00") && runs(6, "23:59"));
         // Past the end of the week.
@@ -319,7 +401,7 @@ mod tests {
             slot(Days::WEEKENDS, "00:00", "23:59", Some(2048)),
             slot(Days::EVERY, "22:00", "07:00", None),
         ];
-        let limit = |day, at| slot_at(&slots, day, time(at)).map(|slot| slot.limit);
+        let limit = |day, at| slot_at(&slots, moment(day, at)).map(|slot| slot.limit);
         assert_eq!(limit(5, "23:00"), Some(Some(2048)));
         assert_eq!(limit(4, "23:00"), Some(None));
         assert_eq!(limit(4, "12:00"), None);
@@ -340,5 +422,88 @@ mod tests {
         };
         assert_eq!(clash(&[slow, also_slow]), None);
         assert_eq!(clash(&[]), None);
+    }
+
+    #[test]
+    fn a_moment_is_what_local_clocks_show() {
+        // 26 December 2026, 21:30:15 UTC, was a Saturday.
+        let unix = 1_798_320_615;
+        let shown = |offset| {
+            let moment = Moment::at(unix, offset);
+            let minute = moment.minute();
+            let time = Time(minute % DAY).to_string();
+            (
+                DAY_NAMES[usize::from(minute / DAY)],
+                time,
+                moment.second % MINUTE,
+            )
+        };
+        assert_eq!(shown(0), ("Sat", "21:30".into(), 15));
+        assert_eq!(shown(5 * 3600 + 45 * 60), ("Sun", "03:15".into(), 15));
+        assert_eq!(shown(-8 * 3600), ("Sat", "13:30".into(), 15));
+        // Sunday to Monday, and before 1970.
+        assert_eq!(Moment::at(1_798_416_000, 0), moment(0, "00:00"));
+        assert_eq!(Moment::at(-60, 0), moment(2, "23:59"));
+        // Nonsense stays within the week.
+        for unix in [i64::MIN, i64::MAX] {
+            for offset in [i32::MIN, 0, i32::MAX] {
+                assert!(Moment::at(unix, offset).minute() < WEEK);
+            }
+        }
+    }
+
+    fn minutes(minutes: u64) -> Option<Duration> {
+        Some(Duration::from_secs(minutes * 60))
+    }
+
+    #[test]
+    fn the_next_change_is_a_start_or_a_stop() {
+        let night = [slot(Days::WEEKDAYS, "22:00", "07:00", None)];
+        let next = |day, at| next_change(&night, moment(day, at));
+        assert_eq!(next(0, "21:00"), minutes(60));
+        assert_eq!(next(0, "22:00"), minutes(9 * 60));
+        assert_eq!(next(1, "06:59"), minutes(1));
+        // From Saturday morning to Monday evening, past the end of the week.
+        assert_eq!(next(5, "07:00"), minutes((2 * 24 + 15) * 60));
+    }
+
+    #[test]
+    fn the_seconds_of_a_minute_count() {
+        let night = [slot(Days::EVERY, "22:00", "07:00", None)];
+        // A Thursday.
+        let nine: i64 = 21 * 3600;
+        let next = |second| next_change(&night, Moment::at(nine + second, 0));
+        assert_eq!(next(0), Some(Duration::from_secs(3600)));
+        assert_eq!(next(1), Some(Duration::from_secs(3599)));
+        assert_eq!(next(3599), Some(Duration::from_secs(1)));
+        assert_eq!(next(3600), minutes(9 * 60));
+    }
+
+    #[test]
+    fn what_always_counts_never_changes() {
+        let now = moment(3, "12:00");
+        assert_eq!(next_change(&[], now), None);
+        let always = slot(Days::EVERY, "06:00", "06:00", Some(512));
+        assert_eq!(next_change(&[always], now), None);
+        // No day at all.
+        let never = slot(Days::of([]), "06:00", "08:00", None);
+        assert_eq!(next_change(&[never], now), None);
+        // The second one never counts.
+        let hidden = slot(Days::EVERY, "14:00", "15:00", None);
+        assert_eq!(next_change(&[always, hidden], now), None);
+        assert_eq!(next_change(&[hidden, always], now), minutes(2 * 60));
+    }
+
+    #[test]
+    fn a_slot_that_goes_on_with_the_same_limit_is_no_change() {
+        let evening = slot(Days::EVERY, "20:00", "23:00", None);
+        let night = slot(Days::EVERY, "23:00", "02:00", None);
+        let slow = Slot {
+            limit: Some(512),
+            ..night
+        };
+        let now = moment(6, "22:00");
+        assert_eq!(next_change(&[evening, night], now), minutes(4 * 60));
+        assert_eq!(next_change(&[evening, slow], now), minutes(60));
     }
 }
