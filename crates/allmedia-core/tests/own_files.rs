@@ -350,6 +350,43 @@ async fn a_protected_file_from_a_page_is_named_and_not_kept() {
     s.core.shutdown().await.unwrap();
 }
 
+/// The file that a protected one was to replace is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protected_file_replaces_nothing() {
+    let mut s = Setup::new("own-drm-replace", SIZE).await;
+    let site = Site::new(|_| unreachable!());
+    s.cfg.extractors = site.registry();
+    s.restart(&[]).await;
+    let file = mp4("720", 720, s.server.url_for("/v.mp4"));
+    site.set(move |url| page(url, "Sunset", vec![file.clone()]));
+    let request = AddRequest {
+        filename: Some("mine.mp4".into()),
+        replace: true,
+        ..AddRequest::new(s.server.url_for("/watch/1"))
+    };
+    let mine = s.path("mine.mp4");
+    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    std::fs::write(&mine, "mine").unwrap();
+
+    s.server
+        .add_body("/v.mp4", fixture("protected.mp4"), "\"v\"");
+    let id = s.core.add(request.clone()).await.unwrap();
+    expect_failure(&s.core, id, FailureKind::Drm).await;
+    assert_eq!(s.files(), ["mine.mp4"]);
+    assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+    // Nor does it go with the job.
+    s.core.remove(id, true).await.unwrap();
+    assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+
+    // One that is not protected takes its place.
+    let clear = s.server.add_body("/v.mp4", fixture("av.mp4"), "\"clear\"");
+    let id = s.core.add(request).await.unwrap();
+    s.completes(id).await;
+    assert_eq!(s.files(), ["mine.mp4"]);
+    assert_eq!(std::fs::read(&mine).unwrap(), *clear);
+    s.core.shutdown().await.unwrap();
+}
+
 /// Its link says nothing, and the title is known.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_without_a_file_is_called_by_its_title() {

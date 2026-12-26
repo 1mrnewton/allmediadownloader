@@ -80,7 +80,8 @@ mod source;
 mod traffic;
 
 pub use download::{
-    DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, Outcome, ResumeState,
+    DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, FileCheck, Outcome,
+    ResumeState,
 };
 pub use error::{EngineError, ReserveError};
 pub use file::{Reservation, reserve};

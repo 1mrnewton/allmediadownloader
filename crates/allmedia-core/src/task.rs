@@ -8,8 +8,8 @@ use std::{
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, Progress, RangeProgress, Segment,
-    Source, SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, Progress, RangeProgress,
+    Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
@@ -396,13 +396,7 @@ impl JobTask {
                 is_media,
             } => {
                 let is_seen = was_asked && request.url == self.link.url;
-                let ended = self.run_file(request, name, again, is_seen).await;
-                match ended {
-                    Ok(Some(Ended::Completed { path, bytes })) if is_media => {
-                        self.unless_protected(path, bytes).await.map(Some)
-                    }
-                    ended => ended,
-                }
+                self.run_file(request, name, again, is_seen, is_media).await
             }
             Download::Parts {
                 parts,
@@ -518,14 +512,16 @@ impl JobTask {
     }
 
     /// Downloads one file and leaves it as it is. `is_seen`: the look at the
-    /// job's link asked for this file, and got it. `Ok(None)`: the actor has
-    /// already dealt with the job.
+    /// job's link asked for this file, and got it. `is_media`: it is not kept
+    /// if it is protected. `Ok(None)`: the actor has already dealt with the
+    /// job.
     async fn run_file(
         &self,
         request: SourceRequest,
         name: Option<String>,
         again: Option<Plan>,
         is_seen: bool,
+        is_media: bool,
     ) -> Result<Option<Ended>, RunFailure> {
         let (stop, stopped) = watch::channel(false);
         let links = again.map(|plan| self.page_links(plan, vec![request.clone()], stopped));
@@ -548,6 +544,7 @@ impl JobTask {
         request.options.connections = self.connections;
         request.options.part_path = Some(part_path(&dest));
         request.options.replace = replace;
+        request.options.check = is_media.then(|| FileCheck::new(not_protected));
         request.resume = match &self.resume {
             Some(Saved::File(state)) => Some(state.clone()),
             Some(Saved::Parts(_)) | None => None,
@@ -561,6 +558,10 @@ impl JobTask {
             }
             Ok(allmedia_engine::Outcome::Paused(state)) => {
                 Ok(Some(Ended::Paused(state.map(Saved::File))))
+            }
+            Err(EngineError::Rejected(mark)) => {
+                info!(id = %self.id, mark, "the file is protected, so it is not kept");
+                Err(Failure::from(ExtractError::Drm).into())
             }
             Err(e) => {
                 // The engine only says that the link expired; the source
@@ -576,23 +577,6 @@ impl JobTask {
                 })
             }
         }
-    }
-
-    /// Looks at a video or audio that is a file as it came, for a page need
-    /// not say that it is protected. A media backend looks at everything it
-    /// makes a file of, but this one goes past it. One that is protected is
-    /// deleted: nobody can play it.
-    async fn unless_protected(&self, path: PathBuf, bytes: u64) -> Result<Ended, RunFailure> {
-        let file = path.clone();
-        let look = move || allmedia_media_ffmpeg::protection(&file);
-        let Ok(Some(mark)) = tokio::task::spawn_blocking(look).await else {
-            return Ok(Ended::Completed { path, bytes });
-        };
-        info!(id = %self.id, mark, "the file is protected, so it is deleted");
-        if let Err(e) = tokio::fs::remove_file(&path).await {
-            warn!(id = %self.id, "cannot delete {}: {e}", path.display());
-        }
-        Err(Failure::from(ExtractError::Drm).into())
     }
 
     /// Downloads `parts` into the job's work folder and has them made one
@@ -765,6 +749,14 @@ impl JobTask {
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
+}
+
+/// Looks at a video or audio that is a file as it came, for a page need not
+/// say that it is protected. A media backend looks at everything it makes a
+/// file of, but this one goes past it. Nobody can play one that is protected.
+/// The error is the mark it is known by.
+fn not_protected(file: &Path) -> Result<(), String> {
+    allmedia_media_ffmpeg::protection(file).map_or(Ok(()), Err)
 }
 
 /// Whether the folder is there that `work` was made in.

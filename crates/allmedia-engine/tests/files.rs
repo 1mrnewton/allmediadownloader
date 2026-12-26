@@ -13,7 +13,7 @@ use std::{
 };
 
 use allmedia_engine::{
-    DownloadHandle, DownloadRequest, Engine, EngineError, MAX_FILENAME_BYTES, Outcome,
+    DownloadHandle, DownloadRequest, Engine, EngineError, FileCheck, MAX_FILENAME_BYTES, Outcome,
     ReserveError, ResumeState, Segment, UrlSource, reserve,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
@@ -265,6 +265,42 @@ async fn replacing_waits_for_the_complete_file() {
         assert_eq!(std::fs::read(&dest).unwrap(), b"old");
         gate.open();
         assert_eq!(completed(handle.wait().await.unwrap()), dest);
+        assert!(std::fs::read(&dest).unwrap() == *server.body);
+        assert_eq!(dir.names(), ["out.bin"]);
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_is_turned_down_replaces_nothing() {
+    for ranges in [true, false] {
+        let server = serve(ServerConfig {
+            ranges,
+            ..ServerConfig::new(LEN)
+        })
+        .await;
+        let dir = TempDir::new();
+        let dest = dir.path("out.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        let start = |answer: Result<(), &'static str>| {
+            let mut r = request(server.url(), &dest);
+            r.options.replace = true;
+            let body = server.body.clone();
+            r.options.check = Some(FileCheck::new(move |file| {
+                assert!(std::fs::read(file).unwrap() == *body, "it is complete");
+                answer.map_err(str::to_owned)
+            }));
+            engine().start(r).wait()
+        };
+
+        let error = start(Err("not this one")).await.unwrap_err();
+        assert!(
+            matches!(&error, EngineError::Rejected(why) if why == "not this one"),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(dir.names(), ["out.bin", "out.bin.part"]);
+
+        assert_eq!(completed(start(Ok(())).await.unwrap()), dest);
         assert!(std::fs::read(&dest).unwrap() == *server.body);
         assert_eq!(dir.names(), ["out.bin"]);
     }

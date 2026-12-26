@@ -1,5 +1,6 @@
 use std::{
-    path::PathBuf,
+    fmt,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -60,6 +61,31 @@ pub struct DownloadOptions {
     /// [`Outcome::Completed`] tells. On: a file there is replaced, in one
     /// step and only by the complete download.
     pub replace: bool,
+    /// Has the last word on the complete file, before it gets its name and
+    /// replaces anything.
+    pub check: Option<FileCheck>,
+}
+
+/// Looks at a complete file that is still under its partial name, and says
+/// what is wrong with it if it is not to be kept
+/// ([`EngineError::Rejected`]). It runs where it may block.
+#[derive(Clone)]
+pub struct FileCheck(Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>);
+
+impl FileCheck {
+    pub fn new(look: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(look))
+    }
+
+    pub(crate) fn look(&self, file: &Path) -> Result<(), String> {
+        (self.0)(file)
+    }
+}
+
+impl fmt::Debug for FileCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileCheck")
+    }
 }
 
 impl Default for DownloadOptions {
@@ -73,6 +99,7 @@ impl Default for DownloadOptions {
             retry_delay: Duration::from_millis(500),
             part_path: None,
             replace: false,
+            check: None,
         }
     }
 }
@@ -887,14 +914,26 @@ async fn run_segmented(
     drop(workers);
     drop(ctx);
 
-    let (dest, replace) = saved_as(request, info.packed);
-    let path = file
-        .finish(dest, replace)
-        .await
-        // Also a new name takes a little space.
-        .map_err(|e| room::write_error(e, &part_path, 0))?;
+    let path = finish(request, file, info.packed).await?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
+}
+
+/// Gives the complete `file` its name, and returns that.
+async fn finish(
+    request: &DownloadRequest,
+    file: PartFile,
+    packed: Option<Packing>,
+) -> Result<PathBuf, EngineError> {
+    let part_path = file.path().to_owned();
+    let (dest, replace) = saved_as(request, packed);
+    let check = request.options.check.clone();
+    let named = file.finish(dest, replace, check).await;
+    named.map_err(|e| match e {
+        // Also a new name takes a little space.
+        EngineError::Io(e) => room::write_error(e, &part_path, 0),
+        e => e,
+    })
 }
 
 /// Where the file goes, and whether it may replace one there. If the server
@@ -971,7 +1010,7 @@ impl Workers {
 
 /// A resume may only trust its saved segments if the part file they were
 /// written to is still there at its full, preallocated length.
-fn part_file_is_intact(path: &std::path::Path, total: u64) -> bool {
+fn part_file_is_intact(path: &Path, total: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == total)
 }
 
@@ -1826,7 +1865,7 @@ struct Attempt<'a> {
     req: &'a SourceRequest,
     info: &'a ProbeInfo,
     shared: &'a Arc<Shared>,
-    part_path: &'a std::path::Path,
+    part_path: &'a Path,
     seat: &'a Seat,
     /// This download's part of the engine-wide speed limit.
     global: &'a RateShare,
@@ -1948,11 +1987,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         )));
     }
     shared.total.store(offset, Ordering::Relaxed);
-    let (dest, replace) = saved_as(request, packed);
-    let path = file
-        .finish(dest, replace)
-        .await
-        .map_err(|e| room::write_error(e, part_path, 0))?;
+    let path = finish(request, file, packed).await?;
     info!(path = %path.display(), bytes = offset, "download complete");
     Ok(Outcome::Completed {
         path,
