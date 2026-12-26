@@ -247,13 +247,14 @@ Written from scratch on tokio (§9). Likely split in two:
 - [x] Piece picker (rarest first, endgame, sequential); SHA-1 checks and multi-file storage
 - [x] Choking and upload slots
 - [x] A session that downloads and seeds with peers from trackers, resumes, and limits its connections
-- [ ] Torrents as a job kind in the core; file selection in the UI (the sheet is built, not joined to the app yet)
+- [x] Torrents as a job kind in the core: queue, limits, choice of files, seeding, restarts
+- [ ] File selection in the UI (the sheet is built, not joined to the app yet)
 
 **M6b: trackerless + extras**
 - [x] DHT (BEP 5); its nodes can be saved and handed back at the next start
 - [ ] Magnet metadata from peers (BEP 9). The library is built; the session uses it next
 - [ ] PEX, web seeds. Peer exchange is built; the session uses it next. Web seeds are open
-- [ ] Seed ratio / time limits, port setting, per-torrent speed limits. The session has them; the settings and the app use them next
+- [ ] Seed ratio / time limits, port setting, per-torrent speed limits. The core has all but the last; the window shows them next
 - [ ] `magnet:` and `.torrent` handlers
 
 **Done when:** two AMD instances swap a torrent over localhost, and AMD

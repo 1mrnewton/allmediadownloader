@@ -8,9 +8,9 @@ mod support;
 use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
 use allmedia_core::{
-    AddRequest, Ask, Change, Choice, Core, CoreError, CoreEvent, CoreHandle, FailureKind,
-    FilePriority, Inspection, JobId, JobState, SeedLimit, SeedingEnd, TorrentCondition,
-    TorrentFile, TorrentInfo, TorrentStage, TorrentTrouble,
+    AddRequest, Ask, Change, Choice, Core, CoreError, CoreEvent, CoreHandle, FilePriority,
+    Inspection, JobId, JobState, SeedLimit, SeedingEnd, TorrentCondition, TorrentFile, TorrentInfo,
+    TorrentProblem, TorrentStage, TorrentTrouble,
     settings::{Limit, RatioLimit, TimeLimit},
 };
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
@@ -102,8 +102,8 @@ async fn two_files_of_a_magnet_link() {
     seeder.core.shutdown().await.unwrap();
 }
 
-fn kind_of((job, _): &(allmedia_core::JobView, String)) -> FailureKind {
-    job.details.failure.unwrap()
+fn problem(job: &allmedia_core::JobView) -> TorrentProblem {
+    job.details.facts.torrent.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -160,7 +160,7 @@ async fn a_torrent_file_in_memory_on_disk_and_behind_a_link() {
     let link = format!("{base}/a.torrent");
     let twice = core.add(AddRequest::new(&link)).await.unwrap();
     let failed = wait_for_failure(&core, twice).await;
-    assert_eq!(kind_of(&failed), FailureKind::AlreadyInList);
+    assert_eq!(problem(&failed.0), TorrentProblem::AlreadyInList);
     assert_eq!(failed.0.details.same_as, Some(id));
     // Whoever wants the torrent file gets that.
     let request = AddRequest {
@@ -174,13 +174,15 @@ async fn a_torrent_file_in_memory_on_disk_and_behind_a_link() {
     let bad = AddRequest::new(format!("{base}/bad.torrent"));
     let bad = core.add(bad).await.unwrap();
     let failed = wait_for_failure(&core, bad).await;
-    assert_eq!(kind_of(&failed), FailureKind::TorrentUnreadable);
+    assert_eq!(problem(&failed.0), TorrentProblem::Unreadable);
     for bad in [
         TorrentFile::Bytes(b"nonsense".as_slice().into()),
         TorrentFile::Path(dir.join("nowhere.torrent")),
     ] {
         match core.add(AddRequest::torrent(bad)).await {
-            Err(CoreError::Failed(why)) => assert_eq!(why.kind, FailureKind::TorrentUnreadable),
+            Err(CoreError::Failed(why)) => {
+                assert_eq!(why.facts.torrent, Some(TorrentProblem::Unreadable))
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -665,7 +667,7 @@ async fn sending_can_be_paused() {
     std::fs::write(&file, bytes).unwrap();
     let core = Core::spawn(config.clone()).await.unwrap();
     let (failed, _) = wait_for_failure(&core, id).await;
-    assert_eq!(failed.details.failure, Some(FailureKind::DataDamaged));
+    assert_eq!(problem(&failed), TorrentProblem::DataDamaged);
     core.shutdown().await.unwrap();
     drop(core);
 
@@ -720,7 +722,7 @@ async fn nobody_there_is_no_failure() {
     let link = unknown.metainfo.magnet().to_string();
     let id = core.add(AddRequest::new(link)).await.unwrap();
     let (failed, _) = wait_for_failure(&core, id).await;
-    assert_eq!(failed.details.failure, Some(FailureKind::NoTorrentDetails));
+    assert_eq!(problem(&failed), TorrentProblem::NoDetails);
     assert_eq!(failed.name, "Unknown");
     core.shutdown().await.unwrap();
 }

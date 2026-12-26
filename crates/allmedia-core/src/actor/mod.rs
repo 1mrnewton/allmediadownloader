@@ -94,7 +94,7 @@ use torrents::Torrents;
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
-    JobDetails, JobRange, JobView, Offers, PlaylistPlace,
+    JobDetails, JobRange, JobView, Offers, PlaylistPlace, TorrentProblem,
     choice::Offer,
     failure::RunFailure,
     media::{Media, link_request, parse_selector},
@@ -947,9 +947,9 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             }),
             batch: meta.batch,
             completed_at: rec.completed_at,
-            same_as: meta
-                .same_as
-                .filter(|_| has_failed && meta.failure == Some(FailureKind::AlreadyInList)),
+            same_as: meta.same_as.filter(|_| {
+                has_failed && meta.facts.torrent == Some(TorrentProblem::AlreadyInList)
+            }),
             torrent: entry.torrent_facts(),
         },
     }

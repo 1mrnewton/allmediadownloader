@@ -62,7 +62,7 @@ pub struct TorrentConfig {
     /// default is [`BOOTSTRAP`].
     pub bootstrap: Vec<String>,
     /// How long a magnet link may take to get its details from peers, before
-    /// the job fails ([`crate::FailureKind::NoTorrentDetails`]). It counts
+    /// the job fails ([`crate::TorrentProblem::NoDetails`]). It counts
     /// from the last time that something of them has arrived.
     pub details_patience: Duration,
     /// How long a torrent has nobody to talk to before its facts say so

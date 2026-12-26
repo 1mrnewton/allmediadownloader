@@ -195,7 +195,9 @@ mod tests {
     use allmedia_torrent::InfoHash;
 
     use super::*;
-    use crate::{DiskFull, SeedLimit, SeedingEnd, Settings, torrents::record::Seeding};
+    use crate::{
+        DiskFull, SeedLimit, SeedingEnd, Settings, TorrentProblem, torrents::record::Seeding,
+    };
 
     fn read(text: &str) -> JobMeta {
         JobMeta::read(JobId::new(), Some(text))
@@ -223,6 +225,7 @@ mod tests {
                 list_too_long: true,
                 not_handled: Some("Photo posts".into()),
                 instead: Some("open a video".into()),
+                torrent: Some(TorrentProblem::DataDamaged),
             },
             ask: true,
             ask_as_set: true,
@@ -322,6 +325,8 @@ mod tests {
             assert_eq!(meta.facts.disk, Some(problem), "{disk}");
         }
         assert_eq!(read(r#"{"facts":{"disk":null}}"#).facts.disk, None);
+        let later = read(r#"{"facts":{"torrent":"from_later","status":1}}"#);
+        assert_eq!(later.facts.torrent, Some(TorrentProblem::Other));
         let full = read(r#"{"facts":{"disk":{"full":{}}}}"#);
         assert_eq!(full.facts.disk, Some(DiskProblem::Full { room: None }));
     }

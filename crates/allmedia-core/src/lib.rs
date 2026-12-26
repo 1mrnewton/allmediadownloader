@@ -157,7 +157,7 @@ pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
-pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
+pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, TorrentProblem};
 pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
@@ -538,7 +538,7 @@ pub struct JobDetails {
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
     /// The job that has the torrent already, for one that has failed with
-    /// [`FailureKind::AlreadyInList`].
+    /// [`TorrentProblem::AlreadyInList`].
     pub same_as: Option<JobId>,
     /// How the torrent is doing, if the job is one.
     pub torrent: Option<TorrentFacts>,
@@ -749,7 +749,7 @@ impl CoreHandle {
     ///
     /// A torrent that is in the list already is refused with
     /// [`CoreError::SameTorrent`], and a torrent file that can't be read with
-    /// [`CoreError::Failed`] ([`FailureKind::TorrentUnreadable`]).
+    /// [`CoreError::Failed`] ([`TorrentProblem::Unreadable`]).
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
         self.ask(|r| Command::Add(request, r)).await?
     }

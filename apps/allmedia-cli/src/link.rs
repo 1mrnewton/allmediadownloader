@@ -173,7 +173,10 @@ mod tests {
             assert_eq!(next, None, "{text}");
         }
         let (why, _) = refused("magnet:?xt=urn:btih:abc");
-        assert_eq!(why, "magnet links can't be downloaded from the command line yet");
+        assert_eq!(
+            why,
+            "magnet links can't be downloaded from the command line yet"
+        );
         let (why, _) = refused("http://h.test:x/v");
         assert_eq!(why, "the link can't be used: invalid port number");
     }

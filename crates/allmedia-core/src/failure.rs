@@ -63,18 +63,6 @@ pub enum FailureKind {
     LinkExpired,
     /// The format this download started with is no longer offered.
     FormatGone,
-    /// A magnet link, and nobody could be reached who says what is in its
-    /// torrent. Trying again asks once more.
-    NoTorrentDetails,
-    /// A torrent file that is damaged, or none at all.
-    TorrentUnreadable,
-    /// This torrent is in the list already, as the job
-    /// [`crate::JobDetails::same_as`]. Only of a link to a torrent file: one that is
-    /// added as what it is is refused at once ([`crate::CoreError::SameTorrent`]).
-    AlreadyInList,
-    /// The files of a torrent did not pass its check any more. Trying again
-    /// downloads the parts that are damaged.
-    DataDamaged,
     /// The app got something wrong: a crash, or a site whose answer an
     /// extractor no longer understands. The log has the details.
     Internal,
@@ -153,6 +141,10 @@ pub struct FailureFacts {
     /// release and copy the link of a file".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instead: Option<String>,
+    /// What was wrong with a torrent. Its [`FailureKind`] is only the
+    /// nearest of those that count for every download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<TorrentProblem>,
 }
 
 impl FailureFacts {
@@ -217,6 +209,31 @@ pub enum DiskProblem {
     /// The folder is not there: deleted, or on a disk that isn't connected.
     MissingFolder,
     /// Any other, also one from a newer version of the app.
+    #[serde(other)]
+    Other,
+}
+
+/// What can be wrong with a torrent. That nobody is there to download from is
+/// no failure: [`crate::TorrentTrouble`] says so while it goes on looking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TorrentProblem {
+    /// A magnet link, and nobody could be reached who says what is in its
+    /// torrent. Trying again asks once more. With [`FailureKind::Network`].
+    NoDetails,
+    /// A torrent file that is damaged, or none at all. With
+    /// [`FailureKind::Unsupported`].
+    Unreadable,
+    /// This torrent is in the list already, as the job
+    /// [`crate::JobDetails::same_as`]. Only of a link to a torrent file: one
+    /// that is added as what it is is refused at once
+    /// ([`crate::CoreError::SameTorrent`]).
+    AlreadyInList,
+    /// The files did not pass the torrent's check any more. Trying again
+    /// downloads the parts that are damaged.
+    DataDamaged,
+    /// Something else, or a problem that only a newer version knows.
     #[serde(other)]
     Other,
 }

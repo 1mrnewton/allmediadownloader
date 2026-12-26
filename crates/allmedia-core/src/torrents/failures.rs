@@ -7,40 +7,55 @@ use std::{io, path::Path};
 
 use allmedia_torrent::{metainfo, session, storage};
 
-use crate::{Failure, FailureKind, failure::DiskProblem};
+use crate::{
+    Failure, FailureFacts, FailureKind,
+    failure::{DiskProblem, TorrentProblem},
+};
+
+fn failure(kind: FailureKind, problem: TorrentProblem, words: impl Into<String>) -> Failure {
+    let facts = FailureFacts {
+        torrent: Some(problem),
+        ..FailureFacts::default()
+    };
+    Failure::new(kind, words).with(facts)
+}
 
 /// Nobody has said what is behind a magnet link.
 pub(crate) fn no_details() -> Failure {
-    Failure::new(
-        FailureKind::NoTorrentDetails,
+    failure(
+        FailureKind::Network,
+        TorrentProblem::NoDetails,
         "nobody who has this torrent could be reached to ask what is in it; try again later",
     )
 }
 
 pub(crate) fn unreadable(e: &metainfo::Error) -> Failure {
-    Failure::new(
-        FailureKind::TorrentUnreadable,
+    failure(
+        FailureKind::Unsupported,
+        TorrentProblem::Unreadable,
         format!("the torrent file can't be read: {e}"),
     )
 }
 
 pub(crate) fn file_unreadable(path: &Path, e: &io::Error) -> Failure {
-    Failure::new(
-        FailureKind::TorrentUnreadable,
+    failure(
+        FailureKind::Unsupported,
+        TorrentProblem::Unreadable,
         format!("couldn't read {}: {e}", path.display()),
     )
 }
 
 pub(crate) fn too_large() -> Failure {
-    Failure::new(
-        FailureKind::TorrentUnreadable,
+    failure(
+        FailureKind::Unsupported,
+        TorrentProblem::Unreadable,
         "the torrent file can't be read: it is far too large for one",
     )
 }
 
 pub(crate) fn already_in_list() -> Failure {
     let words = "this torrent is in the list already";
-    Failure::new(FailureKind::AlreadyInList, words)
+    failure(FailureKind::Other, TorrentProblem::AlreadyInList, words)
 }
 
 /// The link of a job leads to another torrent than before.
@@ -53,8 +68,9 @@ pub(crate) fn another_torrent() -> Failure {
 
 /// Files that were complete are not any more.
 pub(crate) fn damaged() -> Failure {
-    Failure::new(
-        FailureKind::DataDamaged,
+    failure(
+        FailureKind::Other,
+        TorrentProblem::DataDamaged,
         "the files have changed since they were downloaded; try again to download the damaged \
          parts anew",
     )
