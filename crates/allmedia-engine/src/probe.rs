@@ -379,21 +379,39 @@ pub fn sanitize_filename(name: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
 
-    let stem = trimmed
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    let out = if RESERVED.contains(&stem.as_str()) {
-        format!("_{trimmed}")
+    // Cut first: what is left of a long name can be that of a device.
+    let short = shorten(trimmed, MAX_FILENAME_BYTES);
+    if is_device_name(&short) {
+        shorten(&format!("_{short}"), MAX_FILENAME_BYTES)
     } else {
-        trimmed.to_owned()
+        short
+    }
+}
+
+/// True for the names Windows gives to devices, with or without an extension
+/// and in any letter case: a file can't have them there.
+///
+/// `is_device_name` in `allmedia-torrent` (`metainfo/path.rs`) has the same
+/// rule, for the files of torrents. That crate does without this one, so a
+/// change here has to be made there as well, and in the list of names that the
+/// tests of both have.
+fn is_device_name(name: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if DEVICES.iter().any(|name| stem.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    // COM and LPT with one digit, which may be a superscript.
+    let Some((port, number)) = stem.split_at_checked(3) else {
+        return false;
     };
-    shorten(&out, MAX_FILENAME_BYTES)
+    let mut number = number.chars();
+    let is_port = port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT");
+    is_port
+        && number
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
+        && number.next().is_none()
 }
 
 /// The invisible characters that change the direction of the text around them:
@@ -735,6 +753,51 @@ mod tests {
         assert_eq!(sanitize_filename("  .hidden. "), "hidden");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename("tab\there"), "tab_here");
+    }
+
+    /// Names that Windows gives to devices. The tests of `allmedia-torrent` (`metainfo/path.rs`)
+    /// hold the same list, because the rule is written there once more.
+    const DEVICES: [&str; 30] = [
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+        "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4",
+        "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+    ];
+
+    /// Names that are close to those, and ordinary. The same list as there,
+    /// too.
+    const ORDINARY: [&str; 14] = [
+        "CONSOLE", "CON1", "CONIN", "CONOUT", "null", "COM", "COM10", "COM⁴", "COM¹²", "LPT",
+        "LPTA", "my.nul", "_CON", "a CON",
+    ];
+
+    #[test]
+    fn device_names_get_a_prefix() {
+        for name in DEVICES {
+            for name in [
+                name.to_owned(),
+                name.to_lowercase(),
+                format!("{name}.txt"),
+                format!("{name}.tar.gz"),
+                format!("{name} .txt"),
+            ] {
+                assert_eq!(sanitize_filename(&name), format!("_{name}"));
+            }
+        }
+        for name in ORDINARY {
+            for name in [name.to_owned(), format!("{name}.txt")] {
+                assert_eq!(sanitize_filename(&name), name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_not_cut_down_to_a_device_name() {
+        let name = format!("CON{}x.txt", " ".repeat(300));
+        assert_eq!(sanitize_filename(&name), "_CON.txt");
+        let name = format!("nul.{}", "x".repeat(300));
+        let got = sanitize_filename(&name);
+        assert_eq!(got, format!("_nul.{}", "x".repeat(235)));
+        assert_eq!(got.len(), MAX_FILENAME_BYTES);
     }
 
     #[test]
