@@ -59,11 +59,10 @@ async fn meet(torrent: &Torrent, trackers: &[String]) -> [TorrentHandle; 2] {
     [given, taken]
 }
 
-#[tokio::test]
-async fn over_an_http_tracker() {
-    let torrent = album();
+/// A tracker that knows its members, and nothing else.
+async fn over_http() -> HttpTracker {
     let members = Members::default();
-    let tracker = HttpTracker::start(move |target| {
+    HttpTracker::start(move |target| {
         let port: u16 = parameter(target, "port").unwrap().parse().unwrap();
         let others = members.announce(port, parameter(target, "event").unwrap_or(""));
         let peers = others.iter().flat_map(|address| {
@@ -77,7 +76,13 @@ async fn over_an_http_tracker() {
         ]);
         ok(&reply.encode())
     })
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn over_an_http_tracker() {
+    let torrent = album();
+    let tracker = over_http().await;
     meet(&torrent, &[tracker.link("/announce")]).await;
 
     // Both in turn: ours comes, theirs comes and is complete, theirs goes,
@@ -99,6 +104,46 @@ async fn over_an_http_tracker() {
     assert_eq!(counters(3), [none(), total.clone(), none()]);
     assert_eq!(counters(4), [total, none(), none()]);
     // The server is the test's own.
+    assert_no_tasks(1).await;
+}
+
+#[tokio::test]
+async fn whoever_leaves_at_once_has_completed_all_the_same() {
+    let torrent = album();
+    let tracker = over_http().await;
+    let trackers = [tracker.link("/announce")];
+    let (giver, given, _folder) = seed(&torrent, |_| {}).await;
+    given.stop().await.unwrap();
+    let folder = Folder::new();
+    torrent.save(&folder.root());
+    let given = giver
+        .add(request_with(&torrent, &folder, &trackers))
+        .unwrap();
+    while tracker.asked().is_empty() || given.trackers().await.unwrap().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    for round in 0..5 {
+        let folder = Folder::new();
+        let taker = session().await;
+        let taken = taker
+            .add(request_with(&torrent, &folder, &trackers))
+            .unwrap();
+        downloaded(&taken).await;
+        taker.stop().await;
+        let events = tracker.events();
+        let last = &events[events.len() - 3..];
+        assert_eq!(last, ["started", "completed", "stopped"], "round {round}");
+    }
+    // Another start is a new beginning.
+    given.pause().await.unwrap();
+    given.resume().await.unwrap();
+    while !tracker
+        .events()
+        .ends_with(&["stopped".to_owned(), "started".to_owned()])
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    giver.stop().await;
     assert_no_tasks(1).await;
 }
 

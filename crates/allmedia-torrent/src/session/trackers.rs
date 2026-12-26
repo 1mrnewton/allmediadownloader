@@ -1,10 +1,11 @@
 //! The task that talks to the trackers of a torrent.
 
 use std::collections::BTreeMap;
+use std::pin::pin;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
 use crate::tracker::{Announced, Announcer, Error, Progress, Tiers, TrackerName};
@@ -58,27 +59,38 @@ pub(super) async fn run(
         }
         // Trackers count from `started` on.
         let start = wishes.borrow().progress;
-        announce(&mut announcer, &mut wishes, &reports, start).await;
-        let left = since(wishes.borrow().progress, start);
-        if let Err(error) = announcer.stop(left, goodbye).await {
+        let has_answer = announce(&mut announcer, &mut wishes, &reports, start, goodbye).await;
+        let end = Instant::now() + goodbye * 3 / 4;
+        let progress = since(wishes.borrow().progress, start);
+        if has_answer && progress.left == 0 {
+            // A download that ends as soon as it is complete is one all the
+            // same. If the tracker has heard of it, nothing is sent.
+            let _ = announcer.announce(progress, goodbye / 4).await;
+        }
+        let rest = end.saturating_duration_since(Instant::now());
+        // Also if none has answered: the next start is a new one.
+        if let Err(error) = announcer.stop(progress, rest).await {
             debug!(%error, "a tracker did not hear that we left");
         }
     }
 }
 
-/// Announces until the torrent is no longer active.
+/// Announces until the torrent is no longer active. True if a tracker has
+/// answered.
 async fn announce(
     announcer: &mut Announcer,
     wishes: &mut watch::Receiver<Wish>,
     reports: &mpsc::Sender<Report>,
     start: Progress,
-) {
+    goodbye: Duration,
+) -> bool {
+    let mut has_answer = false;
     let mut knows_complete = false;
     let mut has_failed = false;
     loop {
         let wish = *wishes.borrow_and_update();
         if !wish.active {
-            return;
+            return has_answer;
         }
         let is_complete = wish.progress.left == 0;
         // After a failure the pause has to grow, whoever is hungry.
@@ -93,26 +105,34 @@ async fn announce(
                 () = sleep(wait) => {}
                 changed = wishes.changed() => {
                     if changed.is_err() {
-                        return;
+                        return has_answer;
                     }
                 }
             }
             continue;
         }
         knows_complete = is_complete;
-        let progress = since(wish.progress, start);
-        let result = tokio::select! {
-            result = announcer.announce(progress, ROUND) => result,
-            () = inactive(wishes) => return,
+        let result = {
+            let mut asked = pin!(announcer.announce(since(wish.progress, start), ROUND));
+            tokio::select! {
+                result = &mut asked => result,
+                // A tracker that has heard of us but could not say so would
+                // never hear that we have left.
+                () = inactive(wishes) => match timeout(goodbye / 4, asked).await {
+                    Ok(result) => result,
+                    Err(_) => return has_answer,
+                },
+            }
         };
         if matches!(result, Err(Error::TooSoon(_))) {
             // It was complete from the start, or the tracker knows already.
             continue;
         }
         has_failed = result.is_err();
+        has_answer |= result.is_ok();
         let next = announcer.due_in();
         if reports.send(Report { result, next }).await.is_err() {
-            return;
+            return has_answer;
         }
     }
 }
