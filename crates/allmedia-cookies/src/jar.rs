@@ -123,8 +123,9 @@ impl CookieJar {
             jar.put(cookie, time::to_millis(now), source)?;
         }
         let imported = jar.sites().into_iter().find(|site| site.name == name);
+        let imported = imported.ok_or(Error::NothingForSite)?;
         *self = jar;
-        imported.ok_or(Error::NothingForSite)
+        Ok(imported)
     }
 
     pub(crate) fn put(
