@@ -660,7 +660,7 @@ async fn sending_can_be_paused() {
     core.shutdown().await.unwrap();
     drop(core);
 
-    // Files that have changed meanwhile are not sent, and can be had again.
+    // Files that have changed meanwhile are not sent.
     let file = config.download_dir.join(&torrent.files[0].0);
     let mut bytes = std::fs::read(&file).unwrap();
     bytes[0] ^= 1;
@@ -671,7 +671,8 @@ async fn sending_can_be_paused() {
     core.shutdown().await.unwrap();
     drop(core);
 
-    // And files that are gone are no failure of the download.
+    // Trying again looks at them again. And files that are gone are no failure
+    // of the download.
     torrent.save(&config.download_dir);
     let core = Core::spawn(config.clone()).await.unwrap();
     core.resume(id).await.unwrap();
