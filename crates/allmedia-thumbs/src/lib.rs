@@ -6,6 +6,7 @@ mod folder;
 mod key;
 mod limits;
 mod picture;
+mod slots;
 #[cfg(test)]
 mod testing;
 
