@@ -34,38 +34,66 @@ impl Throttle for SharedLimit {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{future::Future, pin::pin};
 
     use super::*;
 
-    /// The seconds two streams' worth of traffic takes to pass.
-    async fn seconds(global: u64, own: u64, bytes: u64) -> f64 {
-        let global = RateLimiter::new(global);
-        let limit = SharedLimit::new(&global, &RateLimiter::new(own));
-        let start = Instant::now();
-        for _ in 0..10 {
-            limit.consume(bytes / 10).await;
+    /// Bytes per second. What passes under it is measured in days, so a test
+    /// that sees it wait does not depend on the machine's speed.
+    const SLOW: u64 = 1;
+    const MANY: u64 = 1_000_000;
+
+    /// Whether `wait` is over by now.
+    async fn is_over(wait: &mut (impl Future<Output = ()> + Unpin)) -> bool {
+        tokio::select! {
+            biased;
+            () = wait => true,
+            () = std::future::ready(()) => false,
         }
-        start.elapsed().as_secs_f64()
     }
 
     #[tokio::test]
     async fn the_tighter_of_the_two_limits_holds() {
-        // Half a second at 100 kB/s, less the burst that passes at once.
-        assert!(seconds(100_000, 0, 50_000).await > 0.2);
-        assert!(seconds(0, 100_000, 50_000).await > 0.2);
-        assert!(seconds(0, 0, 50_000).await < 0.1);
+        for (global, own) in [(SLOW, 0), (0, SLOW), (SLOW, SLOW)] {
+            let (global, own) = (RateLimiter::new(global), RateLimiter::new(own));
+            let limit = SharedLimit::new(&global, &own);
+            let mut wait = pin!(limit.consume(MANY));
+            assert!(!is_over(&mut wait).await, "{global:?} {own:?}");
+            // It waits for that limit, and for nothing else.
+            for limiter in [&global, &own] {
+                let is_last = global.rate() + own.rate() == limiter.rate();
+                limiter.set_rate(0);
+                assert_eq!(is_over(&mut wait).await, is_last, "{global:?} {own:?}");
+                if is_last {
+                    break;
+                }
+            }
+        }
+        let limit = SharedLimit::new(&RateLimiter::unlimited(), &RateLimiter::unlimited());
+        assert!(is_over(&mut pin!(limit.consume(MANY))).await);
+    }
+
+    /// How many the limit is divided between.
+    fn shares(limiter: &RateLimiter) -> usize {
+        format!("{limiter:?}").matches("Member {").count()
     }
 
     #[tokio::test]
     async fn a_dropped_stream_gives_its_part_back() {
-        let global = RateLimiter::new(100_000);
+        let global = RateLimiter::new(SLOW);
         let gone = SharedLimit::new(&global, &RateLimiter::unlimited());
         let stays = SharedLimit::new(&global, &RateLimiter::unlimited());
+        // One each, whatever number of pieces are on their way.
+        {
+            let mut pieces = [gone.consume(MANY), gone.consume(MANY), stays.consume(MANY)];
+            for piece in &mut pieces {
+                assert!(!is_over(piece).await);
+            }
+            assert_eq!(shares(&global), 2);
+        }
         drop(gone);
-        let start = Instant::now();
-        stays.consume(60_000).await;
-        // On its own it gets all of the limit: 0.6 s, not 1.2.
-        assert!(start.elapsed() < Duration::from_millis(1000));
+        assert_eq!(shares(&global), 1);
+        drop(stays);
+        assert_eq!(shares(&global), 0);
     }
 }
