@@ -258,6 +258,20 @@ def standard_texts(crate, apache, enough):
     raise Problem("has no licence text (it says: %s)" % crate["license"])
 
 
+def allowed(expression):
+    """The sets of `choices` that the app may take: those that lie wholly in
+    KNOWN. `Apache-2.0 OR GPL-2.0-only` is Apache-2.0 for us."""
+    found = choices(expression)
+    good = [names for names in found if names <= KNOWN.keys()]
+    if not good:
+        unknown = set().union(*found) - KNOWN.keys()
+        raise Problem(
+            "is under %s, which is not in KNOWN: read it, and add it there if"
+            " the app may contain it" % ", ".join(sorted(unknown))
+        )
+    return good, len(good) < len(found)
+
+
 def texts_of(crate, apache):
     own, beside = (
         [text for text in map(read, files) if text.strip()] for files in files_of(crate)
@@ -271,13 +285,7 @@ def texts_of(crate, apache):
             "names no licence: read its files, and add it to READ if the app may"
             " contain it"
         )
-    enough = choices(crate["license"])
-    unknown = set().union(*enough) - KNOWN.keys()
-    if unknown:
-        raise Problem(
-            "is under %s, which is not in KNOWN: read it, and add it there if"
-            " the app may contain it" % ", ".join(sorted(unknown))
-        )
+    enough, _ = allowed(crate["license"])
     if not own:
         return standard_texts(crate, apache, enough) + beside
     brought = set().union(*map(licences_in, own))
@@ -288,6 +296,16 @@ def texts_of(crate, apache):
             % (crate["license"], " and ".join(sorted(brought)) or "none that we know")
         )
     return own + beside
+
+
+def taken_under(crate):
+    """What the app takes `crate` under, where that is not all it offers."""
+    if not crate["license"] or (crate["name"], crate["version"]) in READ:
+        return None
+    good, some_left_out = allowed(crate["license"])
+    if not some_left_out:
+        return None
+    return " or ".join(" with ".join(sorted(names)) for names in good)
 
 
 def link_to(crate):
@@ -323,6 +341,9 @@ def crates_part(crates, apache):
             link_to(crate),
             ", ".join(map(str, sorted(numbers))),
         )
+        taken = taken_under(crate)
+        if taken:
+            entry += "\n    In the app under %s" % taken
         if crate["name"] in CONTAINS:
             entry += "\n    " + CONTAINS[crate["name"]]
         listed.append(entry)
@@ -346,7 +367,7 @@ def rust_part(targets):
             ["rustc", "--print", "target-libdir", "--target", target],
             cwd=ROOT, stdout=subprocess.PIPE, encoding="utf-8",
         ).stdout.strip()  # fmt: skip
-        for name in os.listdir(folder):
+        for name in os.listdir(folder) if os.path.isdir(folder) else ():
             found = re.fullmatch(r"lib(\w+)-[0-9a-f]+\.rlib", name)
             if found:
                 crates.add(found.group(1))

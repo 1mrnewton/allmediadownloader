@@ -76,7 +76,9 @@ one text file with their names, licences, links and texts. It stops, and names
 every crate that is in the way, when one
 
 - names no licence;
-- is under a licence that is not in `KNOWN`, the list in the script;
+- is under a licence that is not in `KNOWN`, the list in the script. Where a
+  crate leaves the choice, one choice that lies wholly in `KNOWN` is enough:
+  `Apache-2.0 OR GPL-2.0-only` is Apache-2.0 for us, and the file says so;
 - brings licence files, and they are not the texts of what it names: all of
   them for an `AND`, one of them for an `OR`. A notice is added, and does not
   count as a text;
