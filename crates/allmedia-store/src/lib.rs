@@ -95,7 +95,8 @@ pub struct ProgressUpdate {
 
 /// The database. Cheap to clone; all clones share one connection thread.
 /// Dropping the last clone waits for writes already asked for and closes the
-/// file.
+/// file. [`Store::close`] does the same without blocking the thread, and
+/// whatever other clones there are.
 #[derive(Debug, Clone)]
 pub struct Store {
     db: db::Db,
@@ -107,8 +108,11 @@ impl Store {
     ///
     /// Only one store may have a file open. While another one does, in this
     /// process or any other, this fails with [`StoreError::InUse`]. The file
-    /// is free again when the last clone of that store is dropped, or when
-    /// its process ends in any way.
+    /// is free again when that store is closed ([`Store::close`]), when its
+    /// last clone is dropped, or when its process ends in any way.
+    ///
+    /// One in this process that has begun to close is waited for. That
+    /// blocks the thread, so where it matters, close the old one first.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             db: db::Db::open(Some(path))?,
@@ -120,6 +124,17 @@ impl Store {
         Ok(Self {
             db: db::Db::open(None)?,
         })
+    }
+
+    /// Closes the database, also for every other clone: what they ask from
+    /// now on fails with [`StoreError::Closed`]. Writes asked for before are
+    /// done first. When this returns the file is free, and the next
+    /// [`Store::open`] of it succeeds, here or in another process.
+    ///
+    /// Whoever tells others that it has stopped should close its store before
+    /// it says so: closing syncs the disk, which can take seconds.
+    pub async fn close(&self) {
+        self.db.close().await;
     }
 
     pub async fn insert_job(&self, job: JobRecord) -> Result<(), StoreError> {
