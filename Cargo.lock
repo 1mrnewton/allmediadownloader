@@ -299,6 +299,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-settings"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "allmedia-sign"
 version = "0.1.0"
 dependencies = [
