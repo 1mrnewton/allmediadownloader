@@ -361,6 +361,15 @@ pub(crate) fn may_be_the_version(e: &reqwest::Error) -> bool {
         || refused())
 }
 
+/// Whether a request failed with `e` because the server said that it has none
+/// of the versions of HTTP it was offered.
+pub(crate) fn is_about_the_version(e: &reqwest::Error) -> bool {
+    let alert = rustls::AlertDescription::NoApplicationProtocol;
+    chain(e)
+        .filter_map(|e| e.downcast_ref::<rustls::Error>())
+        .any(|e| *e == rustls::Error::AlertReceived(alert))
+}
+
 /// What was wrong with the secure connection to `peer`.
 fn tls_failure(e: &reqwest::Error, peer: &str) -> Option<String> {
     let tls = chain(e).find_map(|e| e.downcast_ref::<rustls::Error>())?;

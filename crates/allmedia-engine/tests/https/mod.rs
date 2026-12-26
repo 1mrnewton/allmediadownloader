@@ -55,6 +55,8 @@ pub(crate) struct State {
     /// How many are open now, and how many may be. 0: any number.
     open: AtomicUsize,
     pub(crate) most_open: AtomicUsize,
+    /// It hangs up on the one after so many taken ones. 0: on none.
+    pub(crate) hang_up_after: AtomicUsize,
     /// Hung up on at once.
     pub(crate) refused: AtomicUsize,
     pub(crate) asked: Mutex<Vec<Asked>>,
@@ -119,7 +121,13 @@ impl Open {
     /// calls this.
     fn take(state: &Arc<State>) -> Option<Self> {
         let most = state.most_open.load(Ordering::SeqCst);
-        if most > 0 && state.open.load(Ordering::SeqCst) >= most {
+        let is_full = most > 0 && state.open.load(Ordering::SeqCst) >= most;
+        let after = state.hang_up_after.load(Ordering::SeqCst);
+        let is_unlucky = after > 0 && state.connections.load(Ordering::SeqCst) == after;
+        if is_unlucky {
+            state.hang_up_after.store(0, Ordering::SeqCst);
+        }
+        if is_full || is_unlucky {
             state.refused.fetch_add(1, Ordering::SeqCst);
             return None;
         }

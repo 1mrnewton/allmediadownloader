@@ -132,6 +132,35 @@ async fn a_server_with_http2_only_is_downloaded_from() {
     }
 }
 
+/// One connection that fails says nothing about the server, and no download may
+/// pay for it for long.
+#[tokio::test]
+async fn one_dropped_connection_does_not_take_the_others_from_a_server() {
+    let original = Arc::new(body(8 * MIB));
+    // The probe's is the first. Of the parts, the first, one in the middle and
+    // the last are dropped.
+    for after in [1, 4, 8] {
+        let server = serve(Speaks::Both, original.clone()).await;
+        server.state.hang_up_after.store(after, Ordering::SeqCst);
+        let net = net(&server);
+        let options = DownloadOptions {
+            max_retries: 0,
+            ..DownloadOptions::default()
+        };
+        let by_version = async |path: &str| {
+            server.state.asked.lock().unwrap().clear();
+            download_with(&net, options.clone(), &server, path, &original).await;
+            let asked = server.state.asked();
+            let http1 = asked.iter().filter(|r| r.0 == Version::HTTP_11).count();
+            (http1, asked.len() - http1)
+        };
+        // The part it was for came over the connection of the probe.
+        assert_eq!(by_version("/together/8/a").await, (7, 1 + 1));
+        assert_eq!(server.state.refused.load(Ordering::SeqCst), 1);
+        assert_eq!(by_version("/together/8/b").await, (8, 1));
+    }
+}
+
 /// The connection from the first look at a file is the only one there is. It
 /// must be the one that brings the file.
 #[tokio::test]

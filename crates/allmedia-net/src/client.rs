@@ -2,7 +2,7 @@ use std::{
     fmt,
     net::IpAddr,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -11,19 +11,19 @@ use reqwest::{
     Version,
     header::{CONTENT_TYPE, HeaderMap},
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::{
     HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, SendOptions, address,
     charset::decode_text,
-    error::may_be_the_version,
+    error::{is_about_the_version, may_be_the_version},
     link::{ShortUrl, remove_login},
     options::Kind,
     proxy::Proxies,
     redirect::{self, Kept},
     retry::retry_after,
-    versions::Versions,
+    versions::{No, Versions},
 };
 
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
@@ -301,7 +301,8 @@ impl Net {
         // Only `https` leads to HTTP/2, so elsewhere a request has a
         // connection of its own in any case.
         let is_https = request.url().scheme() == "https";
-        if kind == Kind::File || !is_https || !versions.is_worth_insisting(&origin) {
+        if kind == Kind::File || !is_https || !versions.is_worth_insisting(&origin, Instant::now())
+        {
             let reply = send(self.files.whole()?, request).await?;
             if is_https {
                 versions.chose(origin, reply.version());
@@ -312,30 +313,34 @@ impl Net {
         let again = Kept::of(&request);
         let method = request.method().clone();
         let reply = send(self.files.part()?, request).await;
-        let refused = match &reply {
-            Ok(reply) => refuses_the_version(reply.status()),
-            Err(e) => {
-                RetryPolicy::repeats_after_error(&method, e)
-                    && matches!(e, NetError::Transport(e) if may_be_the_version(e))
+        let no = match &reply {
+            Ok(reply) if refuses_the_version(reply.status()) => No::Said,
+            Err(NetError::Transport(e)) if is_about_the_version(e) => No::Said,
+            Err(error @ NetError::Transport(e))
+                if RetryPolicy::repeats_after_error(&method, error) && may_be_the_version(e) =>
+            {
+                No::HungUp
             }
+            Ok(_) => {
+                versions.http1_works(origin);
+                return reply;
+            }
+            Err(_) => return reply,
         };
-        if !refused {
-            if reply.is_ok() {
-                versions.answers_http1(origin, true);
-            }
-            return reply;
-        }
         let Some(request) = again.again() else {
             return reply;
         };
-        // The server may have HTTP/2 only. If the second try fails as well,
-        // that was not the reason, and the first failure is as good.
+        // The server may have HTTP/2 only, or no room for another connection.
+        // If the second try fails as well, that was not the reason, and the
+        // first failure is as good.
         match send(self.files.whole()?, request).await {
             Ok(second) if !refuses_the_version(second.status()) => {
                 versions.chose(origin.clone(), second.version());
-                if second.version() == Version::HTTP_2 {
-                    debug!(url = %ShortUrl(second.url()), "server has HTTP/2 only");
-                    versions.answers_http1(origin, false);
+                if second.version() == Version::HTTP_2
+                    && versions.http1_failed(origin, no, Instant::now())
+                {
+                    let url = ShortUrl(second.url());
+                    info!(%url, ?no, "server refuses HTTP/1.1; parts of files share a connection");
                 }
                 Ok(second)
             }

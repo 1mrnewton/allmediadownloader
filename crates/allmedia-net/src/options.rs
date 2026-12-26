@@ -78,7 +78,8 @@ impl SendOptions {
     /// Over HTTP/2 all requests to a server share one TCP connection, so
     /// parts fetched side by side gain nothing where a server or the way to
     /// it limits the speed of each connection. This asks for HTTP/1.1. A
-    /// server that has only HTTP/2 is asked again with that.
+    /// server that has only HTTP/2, or takes no further connection, is asked
+    /// again with HTTP/2.
     pub fn file_part(mut self) -> Self {
         self.kind = Kind::FilePart;
         self
