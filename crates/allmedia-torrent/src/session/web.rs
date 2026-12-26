@@ -105,43 +105,57 @@ pub enum WebSeedState {
 pub(super) struct Setup {
     pub(super) net: Net,
     pub(super) links: Vec<String>,
-    /// They may be on this machine or in a private network.
-    pub(super) allow_local: bool,
-}
-
-/// True if one of the trackers is on this machine or in a private network, as
-/// far as its link says. Then the whole torrent is at home there.
-pub(super) fn is_at_home(trackers: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
-    trackers.into_iter().any(|link| {
-        let url = Url::parse(link.as_ref()).ok();
-        url.is_some_and(|url| url.host_str().is_some_and(is_local_host))
-    })
+    pub(super) rule: Rule,
 }
 
 /// Where web seeds may be.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Rule {
-    /// Decides by the link alone. That also covers a request through a proxy,
-    /// which looks names up itself.
-    link: fn(&Url) -> bool,
-    /// Decides about every address a connection would go to.
-    address: fn(IpAddr) -> bool,
+    /// Also on this machine and in private networks, wherever that is.
+    allow_local: bool,
+    /// The hosts there at which the torrent has a tracker. Whoever made the
+    /// torrent has named them as well, but they are asked in any case.
+    homes: Arc<[String]>,
 }
 
 impl Rule {
-    fn new(allow_local: bool) -> Self {
-        if allow_local {
-            Self {
-                link: |_| true,
-                address: |_| true,
-            }
-        } else {
-            Self {
-                link: |url| url.host_str().is_some_and(|host| !is_local_host(host)),
-                address: |address| !is_private(address),
-            }
+    /// The rule for a torrent with these trackers.
+    pub(super) fn new(
+        allow_local: bool,
+        trackers: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        let homes = trackers.into_iter().filter_map(|link| {
+            let url = Url::parse(link.as_ref()).ok()?;
+            host(&url).filter(|host| is_local_host(host))
+        });
+        Self {
+            allow_local,
+            homes: homes.collect(),
         }
     }
+
+    /// Whether something may be sent to this link, as far as it says itself
+    /// where it leads. That also covers a request through a proxy, which
+    /// looks names up itself.
+    ///
+    /// If so, this gives what decides about every address that a connection
+    /// would go to.
+    fn addresses(&self, url: &Url) -> Option<fn(IpAddr) -> bool> {
+        let host = host(url)?;
+        if self.allow_local || self.homes.contains(&host) {
+            Some(|_| true)
+        } else if is_local_host(&host) {
+            None
+        } else {
+            Some(|address| !is_private(address))
+        }
+    }
+}
+
+/// The host of a link, always written the same way.
+fn host(url: &Url) -> Option<String> {
+    let host = url.host_str()?.trim_end_matches('.');
+    Some(host.to_ascii_lowercase())
 }
 
 /// One request to a web seed.
@@ -241,7 +255,7 @@ impl WebSeeds {
     /// that lead to where they must not.
     pub(super) fn new<'a>(
         links: impl IntoIterator<Item = &'a String>,
-        rule: Rule,
+        rule: &Rule,
         timing: Timing,
     ) -> Self {
         let mut seeds: Vec<Seed> = Vec::new();
@@ -259,9 +273,9 @@ impl WebSeeds {
             seeds.push(Seed {
                 name: shown(&url),
                 address,
-                state: match (rule.link)(&url) {
-                    true => State::Ready,
-                    false => State::Dropped(Fault::NotAllowed),
+                state: match rule.addresses(&url) {
+                    Some(_) => State::Ready,
+                    None => State::Dropped(Fault::NotAllowed),
                 },
                 key: None,
                 failures: 0,
@@ -628,11 +642,10 @@ impl Loader {
         timing: Timing,
         owner: mpsc::Sender<(PeerKey, FromPeer)>,
     ) -> (Self, WebSeeds) {
-        let rule = Rule::new(setup.allow_local);
-        let seeds = WebSeeds::new(&setup.links, rule, timing);
+        let seeds = WebSeeds::new(&setup.links, &setup.rule, timing);
         let loader = Self {
             net: setup.net,
-            rule,
+            rule: setup.rule,
             limit,
             patience: timing.request,
             owner,
@@ -698,15 +711,13 @@ async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(Fault::BadRedirect.into());
         }
-        if !(rule.link)(&url) {
-            return Err(Fault::NotAllowed.into());
-        }
+        let allowed = rule.addresses(&url).ok_or(Fault::NotAllowed)?;
         let headers = request.headers().clone();
         // The downloads of the app can fill the host up. That is no fault of
         // the server, so its time does not run yet.
         let slot = net.limiter().acquire(&url).await;
         let slot = slot.map_err(|_| Fault::BadRedirect)?;
-        let reply = slot.offer(net.send_once(request, rule.address));
+        let reply = slot.offer(net.send_once(request, allowed));
         let reply = timeout(loader.patience, reply).await;
         let mut reply = reply
             .map_err(|_| Fault::Silent)?
@@ -793,6 +804,11 @@ mod tests {
     const KIB: u64 = 1024;
     const PIECE: u64 = 64 * KIB;
 
+    /// The rule for a torrent without a tracker at home.
+    fn public() -> Rule {
+        Rule::new(false, [""; 0])
+    }
+
     fn ms(milliseconds: u64) -> Duration {
         Duration::from_millis(milliseconds)
     }
@@ -831,7 +847,7 @@ mod tests {
             swarm.set_sequential(true);
             let links: Vec<String> = links.iter().map(|link| (*link).to_owned()).collect();
             Self {
-                seeds: WebSeeds::new(&links, rule, timing),
+                seeds: WebSeeds::new(&links, &rule, timing),
                 swarm,
                 now: Duration::ZERO,
                 keys: 0,
@@ -887,7 +903,7 @@ mod tests {
 
     #[test]
     fn a_request_brings_what_the_server_sends_in_eight_seconds() {
-        let mut stage = Stage::new(2000, &["http://h.example/t"], Rule::new(false));
+        let mut stage = Stage::new(2000, &["http://h.example/t"], public());
         // Nobody knows how fast it is.
         let order = stage.order();
         assert_eq!(bytes(&order), 1024 * KIB);
@@ -906,7 +922,7 @@ mod tests {
     #[test]
     fn one_leaves_something_for_the_others_near_the_end() {
         let links = ["http://a.example/t", "http://b.example/t"];
-        let mut stage = Stage::new(16, &links, Rule::new(false));
+        let mut stage = Stage::new(16, &links, public());
         let orders = stage.settle();
         let lengths: Vec<u64> = orders.iter().map(bytes).collect();
         // Half of what is missing, and the rest: what the first one is asked
@@ -919,7 +935,7 @@ mod tests {
     fn four_are_asked_at_a_time_and_everybody_gets_a_turn() {
         let links: Vec<String> = (0..7).map(|at| format!("http://{at}.example/t")).collect();
         let links: Vec<&str> = links.iter().map(String::as_str).collect();
-        let mut stage = Stage::new(1000, &links, Rule::new(false));
+        let mut stage = Stage::new(1000, &links, public());
         let mut open = stage.settle();
         let mut hosts = Vec::new();
         for _ in 0..14 {
@@ -940,7 +956,7 @@ mod tests {
 
     #[test]
     fn a_rest_doubles_and_ends_when_something_comes() {
-        let mut stage = Stage::new(100, &["http://h.example/t"], Rule::new(false));
+        let mut stage = Stage::new(100, &["http://h.example/t"], public());
         for seconds in [15, 30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
             let order = stage.order();
             stage.say(&order, What::Failed(Fault::Unreachable, None));
@@ -959,7 +975,7 @@ mod tests {
 
     #[test]
     fn a_server_can_ask_for_a_longer_rest_but_not_for_ever() {
-        let mut stage = Stage::new(100, &["http://h.example/t"], Rule::new(false));
+        let mut stage = Stage::new(100, &["http://h.example/t"], public());
         for (asked, rest) in [(1, 15), (100, 100), (1_000_000, 3600)] {
             let order = stage.order();
             let asked = Duration::from_secs(asked);
@@ -979,7 +995,7 @@ mod tests {
             (1800, (busy, ms(1_795_000))),
             (1, (Fault::BadPiece, ms(15_000))),
         ] {
-            let mut stage = Stage::new(100, &["http://h.example/t"], Rule::new(false));
+            let mut stage = Stage::new(100, &["http://h.example/t"], public());
             let order = stage.order();
             stage.say(&order, What::Bytes(vec![0; PIECE as usize]));
             let asked = Duration::from_secs(asked);
@@ -993,7 +1009,7 @@ mod tests {
 
     #[test]
     fn news_of_a_load_that_was_broken_off_do_nothing() {
-        let mut stage = Stage::new(100, &["http://h.example/t"], Rule::new(false));
+        let mut stage = Stage::new(100, &["http://h.example/t"], public());
         let old = stage.order();
         stage.seeds.close(&mut stage.swarm);
         let new = stage.order();
@@ -1006,7 +1022,7 @@ mod tests {
 
     #[test]
     fn a_file_that_peers_have_sent_is_not_loaded_to_the_end() {
-        let mut stage = Stage::new(4, &["http://h.example/t"], Rule::new(false));
+        let mut stage = Stage::new(4, &["http://h.example/t"], public());
         let order = stage.order();
         assert_eq!(bytes(&order), 4 * PIECE);
         for piece in 0..4 {
@@ -1026,29 +1042,47 @@ mod tests {
         let links = ["ftp://h/t", "http://h.example/0", "http://", "nonsense"];
         let links = links.into_iter().chain(many.iter().map(String::as_str));
         let links: Vec<&str> = links.collect();
-        let stage = Stage::new(4, &links, Rule::new(false));
+        let stage = Stage::new(4, &links, public());
         let infos = stage.seeds.infos(stage.now);
         assert_eq!(infos.len(), MOST_SEEDS);
         assert_eq!(infos[0].name, "http://h.example/0");
         assert_eq!(infos[1].name, "http://h.example/1");
     }
 
+    /// Whether the rule lets something be sent there, and if so, whether a
+    /// name may lead to a private address.
+    fn allows(rule: &Rule, link: &str) -> Option<bool> {
+        let url = Url::parse(link).expect("a link");
+        let private = "10.0.0.1".parse().expect("an address");
+        rule.addresses(&url).map(|allowed| allowed(private))
+    }
+
     #[test]
-    fn a_local_tracker_is_known_by_its_link() {
-        for link in [
-            "udp://192.168.1.5:6969/announce",
-            "http://localhost/announce",
-            "https://nas.local:8080/announce?key=1",
-        ] {
-            assert!(is_at_home([link]), "{link}");
-            assert!(is_at_home(["http://t.example/announce", link]), "{link}");
-        }
-        assert!(!is_at_home([
+    fn only_the_host_of_a_local_tracker_is_allowed_with_it() {
+        let trackers = [
             "http://t.example/announce",
-            "udp://1.1.1.1:1",
-            "?"
-        ]));
-        assert!(!is_at_home([""; 0]));
+            "udp://192.168.1.5:6969/announce",
+            "https://NAS.local.:8080/announce?key=1",
+            "udp://[::1]:1/announce",
+            "?",
+        ];
+        let rule = Rule::new(false, trackers);
+        for home in [
+            "http://192.168.1.5/t",
+            "https://192.168.1.5:99/t",
+            "http://nas.local/t",
+            "http://[::1]/t",
+        ] {
+            assert_eq!(allows(&rule, home), Some(true), "{home}");
+            assert_eq!(allows(&public(), home), None, "{home}");
+            assert_eq!(allows(&Rule::new(true, [""; 0]), home), Some(true));
+        }
+        for other in ["http://192.168.1.1/t", "http://localhost/t", "http://nas/t"] {
+            assert_eq!(allows(&rule, other), None, "{other}");
+        }
+        // A public name does not become one of the house by being a tracker.
+        assert_eq!(allows(&rule, "http://t.example/t"), Some(false));
+        assert_eq!(allows(&rule, "http://h.example/t"), Some(false));
     }
 
     #[tokio::test]
@@ -1066,23 +1100,24 @@ mod tests {
                 let head = String::from_utf8(head).expect("text");
                 let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
                 notes.lock().expect("the notes").push(path);
-                let reply = b"HTTP/1.1 302 Found\r\nLocation: /private\r\n\
-                    Content-Length: 0\r\nConnection: close\r\n\r\n";
-                socket.write_all(reply).await.expect("a reply");
+                // It is the same server, but as anybody else would see it.
+                let port = address.port();
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/private\r\n\
+                    Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(reply.as_bytes()).await.expect("a reply");
             }
         });
-        // The path stands for the network, since there is no public server
-        // here.
-        let rule = Rule {
-            link: |url| url.path() != "/private",
-            address: |_| true,
-        };
+        // The first request is allowed, since a tracker is there.
+        let link = format!("http://{address}/t");
+        let rule = Rule::new(false, [&link]);
         let (owner, _news) = mpsc::channel(9);
         let net = Net::new(&NetConfig::default()).expect("a client");
-        let mut stage = Stage::new(4, &[&format!("http://{address}/t")], rule);
+        let mut stage = Stage::new(4, &[&link], rule.clone());
         let order = stage.order();
         let loader = Loader {
-            net,
+            net: net.clone(),
             rule,
             limit: None,
             patience: Duration::from_secs(30),
@@ -1091,13 +1126,16 @@ mod tests {
         let end = fetch(&loader, &order).await;
         assert!(matches!(end, Err(End::Fault(Fault::NotAllowed, None))));
 
-        // And the same by address, for a name that a server has made up.
-        let rule = Rule {
-            link: |_| true,
-            address: |address| !is_private(address),
-        };
-        let end = fetch(&Loader { rule, ..loader }, &order).await;
-        assert!(matches!(end, Err(End::Fault(Fault::NotAllowed, None))));
+        // And by address: a link says itself where it leads, but a name can
+        // lead elsewhere later.
+        let named = format!("http://localhost:{}/t", address.port());
+        for (link, why) in [(link, Fault::NotAllowed), (named, Fault::Unreachable)] {
+            let url = Url::parse(&link).expect("a link");
+            let request = net.get(url).build().expect("a request");
+            let reply = net.send_once(request, |address| !is_private(address));
+            let error = reply.await.err().expect("no reply");
+            assert_eq!(fault(&error), why);
+        }
         assert_eq!(*paths.lock().expect("the notes"), ["/t"]);
         server.abort();
     }

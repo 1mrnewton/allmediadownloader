@@ -183,9 +183,11 @@ Other kinds of address are passed over.
 - **Private addresses.** Anybody can write a torrent, and it must not make the
   app ask things of the router or of a server at home. So a web seed on this
   machine or in a private network is refused, by its link, by the address its
-  name leads to, and after every redirect. It is allowed if a tracker of the
-  torrent is at such an address, by its link. `WebSeedSettings::allow_local`
-  allows it always, for tests.
+  name leads to, and after every redirect. It is allowed at the host of one of
+  the torrent's own trackers, as both links write it, and nowhere else. The
+  torrent decides that itself, for it names its trackers. But a tracker is asked
+  anyway, so this leads to no device that the torrent could not reach without
+  it. `WebSeedSettings::allow_local` allows it always, for tests.
 - **Logins** in an address are sent as a header, to that server only and not
   to one it leads to. `web_seeds` shows addresses without login and query.
 - **Switching them off.** `SessionConfig::web_seeds = None`.

@@ -274,19 +274,25 @@ async fn an_address_in_a_private_network_is_never_asked() {
 }
 
 #[tokio::test]
-async fn a_tracker_in_the_same_network_makes_it_allowed() {
+async fn a_tracker_at_the_same_host_makes_it_allowed() {
     let torrent = Torrent::single("t", 64 * KIB, 320 * KIB);
     let server = WebServer::good(&torrent).await;
     let tracker = HttpTracker::saying(b"d8:intervali60e5:peers0:e").await;
     let folder = Folder::new();
     let session = Session::start(config()).await.unwrap();
     let mut request = web_request(&torrent, &folder, &[]);
-    let metainfo = metainfo_with(&torrent, &[tracker.link("/announce")], &[server.link("/t")]);
+    // Another name for this machine is another host.
+    let other = format!("http://localhost:{}/t", server.address.port());
+    let links = [other, server.link("/t")];
+    let metainfo = metainfo_with(&torrent, &[tracker.link("/announce")], &links);
     request = with_metainfo(request, metainfo);
     let handle = session.add(request).unwrap();
     downloaded(&handle).await;
     assert_same(&torrent, &folder);
-    assert!(!server.asks().is_empty());
+    let web = handle.web_seeds().await.unwrap();
+    let reason = Fault::NotAllowed;
+    assert_eq!(web[0].state, WebSeedState::Dropped { reason });
+    assert_eq!(web[1].downloaded, torrent.data.len() as u64);
     tokio::time::timeout(crate::support::LIMIT, session.stop())
         .await
         .unwrap();

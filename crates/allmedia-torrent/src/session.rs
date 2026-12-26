@@ -115,7 +115,7 @@
 //! or the feature `webseed` is missing. What they send is checked like
 //! everything else. A server that sends bad pieces, or does not have the files
 //! as they should be, is not asked again. One on this machine or in a private
-//! network is asked only if a tracker of the torrent is there as well. The
+//! network is asked only if a tracker of the torrent is at the same host. The
 //! README has the rules.
 //!
 //! # Not here yet
@@ -421,20 +421,22 @@ impl Session {
     #[cfg(feature = "webseed")]
     fn web(&self, source: &TorrentSource) -> Option<web::Setup> {
         let settings = self.web_seeds?;
-        let (links, is_at_home) = match source {
+        let allow_local = settings.allow_local;
+        let (links, rule) = match source {
             TorrentSource::Known { metainfo, .. } => {
                 let tiers = metainfo.tracker_tiers();
                 let trackers = tiers.iter().flatten();
-                (metainfo.web_seeds(), web::is_at_home(trackers))
+                (metainfo.web_seeds(), web::Rule::new(allow_local, trackers))
             }
             TorrentSource::Magnet { link, .. } => {
-                (link.web_seeds(), web::is_at_home(link.trackers()))
+                let trackers = link.trackers();
+                (link.web_seeds(), web::Rule::new(allow_local, trackers))
             }
         };
         (!links.is_empty()).then(|| web::Setup {
             net: self.net.clone(),
             links: links.to_vec(),
-            allow_local: settings.allow_local || is_at_home,
+            rule,
         })
     }
 

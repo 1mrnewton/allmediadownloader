@@ -104,8 +104,8 @@ pub struct DhtSettings {
 #[non_exhaustive]
 pub struct WebSeedSettings {
     /// Also those on this machine and in private networks, whoever made the
-    /// torrent. Only tests on one machine want that. Without it they are used
-    /// only if a tracker of the torrent is at such an address as well.
+    /// torrent. Only tests on one machine want that. Without it one is used
+    /// only if a tracker of the torrent is at the same host.
     pub allow_local: bool,
 }
 
