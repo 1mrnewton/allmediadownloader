@@ -164,6 +164,7 @@ def check_sources(files, names):
     check_files(tree, names)
     check_registry(all_of("RegistryValue"))
     check_components(all_of("Component"), all_of("RemoveFolder"), ids["Directory"])
+    check_browsers(all_of("SetProperty"), all_of("CustomAction"), all_of("Custom"))
 
     version = all_of("Package")[0].get("Version")
     need(re.fullmatch(r"\d+\.\d+\.\d+", version), "%s is not three numbers", version)
@@ -259,6 +260,37 @@ def check_components(components, removed, folders):
         )
     gone = {folder.get("Directory") for folder in removed}
     need(folders <= gone, "%s would stay", sorted(folders - gone))
+
+
+def check_browsers(lines, actions, steps):
+    """That the native host is called for every browser it knows, when the app
+    goes for good. Each call is a line to run, an action that runs it, and the
+    step at which that happens."""
+    host = sources.read(ROOT, "apps/allmedia-native-host/src/manifest.rs")
+    browsers = re.findall(r'"(\w+)" => Self::', host)
+    need(len(browsers) == 4, "the native host knows %d browsers, not 4", len(browsers))
+    run = '"[AppFolder]allmedia-native-host.exe" uninstall --browser '
+    expected = {"Forget" + name.capitalize(): run + name for name in browsers}
+    for kind, names in [
+        ("SetProperty", [line.get("Id") for line in lines]),
+        ("CustomAction", [action.get("Id") for action in actions]),
+        ("Custom", [step.get("Action") for step in steps]),
+    ]:
+        for name in expected:
+            need(names.count(name) == 1, "there has to be one %s %s", kind, name)
+        need(len(names) == len(expected), "a %s is for no browser", kind)
+    for line in lines:
+        name, value = line.get("Id"), line.get("Value")
+        need(value == expected[name], "%s runs %s", name, value)
+        need(line.get("Before") == name, "%s gets its line too late", name)
+    end = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
+    for step in lines + steps:
+        name = step.get("Id") or step.get("Action")
+        need(step.get("Condition") == end, "%s runs at another time", name)
+    for step in steps:
+        # Later there is no program to ask.
+        early = step.get("Before") == "RemoveFiles"
+        need(early, "%s runs too late", step.get("Action"))
 
 
 def pictures(icon):
@@ -435,30 +467,6 @@ class Sources(unittest.TestCase):
         self.assertIn('const APP_ID: &str = "%s";' % told.get("Value"), main)
         # Windows takes up to 128 letters without blanks.
         self.assertRegex(told.get("Value"), r"^\S{1,128}$")
-
-    def test_every_browser_is_left_at_the_end_and_not_for_a_new_version(self):
-        tree = check_sources(self.plain, installed())
-        end = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
-        lines = {
-            e.get("Id"): e.get("Value")
-            for e in tree
-            if e.tag == SPACE + "SetProperty" and e.get("Condition") == end
-        }
-        for step in (e for e in tree if e.tag == SPACE + "Custom"):
-            self.assertEqual(step.get("Condition"), end)
-            # Later there is no program to ask.
-            self.assertEqual(step.get("Before"), "RemoveFiles")
-            self.assertIn(step.get("Action"), lines)
-        host = sources.read(ROOT, "apps/allmedia-native-host/src/manifest.rs")
-        browsers = re.findall(r'"(\w+)" => Self::', host)
-        self.assertEqual(len(browsers), 4)
-        self.assertCountEqual(
-            lines.values(),
-            [
-                '"[AppFolder]allmedia-native-host.exe" uninstall --browser %s' % browser
-                for browser in browsers
-            ],
-        )
 
     def test_the_users_data_is_not_touched(self):
         for text in self.full.values():
@@ -647,6 +655,24 @@ class Broken(unittest.TestCase):
         self.refused("needs one RegistryValue", ' KeyPath="yes"', "")
         gone = 'Folder" Directory="%s"'
         self.refused("would stay", gone % "ProgramsFolder", gone % "AppFolder")
+
+    def test_every_browser_is_left_at_the_end_and_not_for_a_new_version(self):
+        _, plain = sources.sources([])
+        for browser in ("Chrome", "Edge", "Chromium", "Firefox"):
+            name = "Forget" + browser
+            for kind in ("SetProperty", "CustomAction", "Custom"):
+                (whole,) = re.findall(
+                    r'<%s (?:Id|Action)="%s"[^>]*/>' % (kind, name),
+                    plain["allmedia.wxs"],
+                )
+                with self.subTest(browser=browser, without=kind):
+                    self.refused("%s, which is|one %s %s" % (name, kind, name), whole, "")
+        step = '<Custom Action="ForgetEdge" Before="RemoveFiles"'
+        self.refused("ForgetEdge runs too late", step, step.replace("Remove", "Install"))
+        self.refused("runs at another time", " AND NOT UPGRADINGPRODUCTCODE", "")
+        self.refused("ForgetEdge runs", "--browser edge", "--browser chrome")
+        self.refused("ForgetEdge runs", "uninstall --browser edge", "install --browser edge")
+        self.refused("too late", 'Before="ForgetEdge"', 'Before="ForgetChrome"')
 
     def test_icons(self):
         for size in ICON_SIZES:
