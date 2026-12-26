@@ -69,6 +69,16 @@ fn shown(link: &Url) -> String {
     }
 }
 
+/// The link without the name and password that may be in it, to print it.
+/// The user's own can be in every link of a page: relative ones take it over.
+pub(crate) fn without_login(link: &Url) -> Url {
+    let mut link = link.clone();
+    // Only a link without a host refuses this, and that one has no login.
+    let _ = link.set_username("");
+    let _ = link.set_password(None);
+    link
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +131,18 @@ mod tests {
         assert_eq!(why, "only http and https links are supported, not magnet");
         let (why, _) = refused("http://h.test:x/v");
         assert_eq!(why, "the link can't be used: invalid port number");
+    }
+
+    #[test]
+    fn a_login_is_taken_off_and_nothing_else() {
+        for (link, bare) in [
+            ("https://u:p@x.test/a?b=c#d", "https://x.test/a?b=c#d"),
+            ("https://u@x.test:81/@a", "https://x.test:81/@a"),
+            ("https://x.test/a", "https://x.test/a"),
+            ("magnet:?xt=urn:btih:abc", "magnet:?xt=urn:btih:abc"),
+        ] {
+            assert_eq!(without_login(&Url::parse(link).unwrap()).as_str(), bare);
+        }
     }
 
     #[test]

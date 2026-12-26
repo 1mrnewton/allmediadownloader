@@ -1,6 +1,7 @@
 //! `amd info`: what is behind a link, without downloading it.
 //!
-//! Links are printed whole, queries and all: they are what was asked for.
+//! Links are printed with their queries: they are what was asked for. Only a
+//! login is left out.
 
 use std::{fmt::Write, path::PathBuf, time::Duration};
 
@@ -14,6 +15,7 @@ use tokio::time::timeout;
 use crate::{
     Result,
     args::InfoArgs,
+    link::without_login,
     stop::{Stop, interrupts},
     ui::{self, Screen},
     wait::Look,
@@ -182,7 +184,7 @@ fn site_file(f: &FileInfo) -> String {
         ui::one_line(&f.name),
         f.extractor,
         exact_size(f.size),
-        f.url
+        without_login(&f.url)
     )
 }
 
@@ -202,6 +204,7 @@ fn playlist(list: &Playlist) -> String {
             PlaylistEntry::Media(m) => (ui::one_line(&m.title), &m.webpage_url),
             PlaylistEntry::Url { url } => (String::new(), url),
         };
+        let link = without_login(link);
         let gap = if title.is_empty() { "" } else { "  " };
         let _ = writeln!(out, "  {n:>width$}  {title}{gap}{link}");
     }
@@ -226,11 +229,10 @@ fn plain_file(url: &Url, name: &str, size: Option<u64>, resumable: bool, last: &
             "no (single connection)"
         }
     );
-    // A login is sent as a header and is not in the address that answered.
-    let mut asked = url.clone();
-    let _ = asked.set_username("");
-    let _ = asked.set_password(None);
-    if *last != asked {
+    // The user's login is sent as a header and is not in the address that
+    // answered. A redirect can lead to a link that holds another one.
+    let last = without_login(last);
+    if last != without_login(url) {
         let _ = writeln!(out, "final url:   {last}");
     }
     out
@@ -363,7 +365,7 @@ mod tests {
             entries: vec![
                 PlaylistEntry::Media(Box::new(titled)),
                 PlaylistEntry::Url {
-                    url: url("https://x.test/2?key=1"),
+                    url: url("https://u:p@x.test/2?key=1"),
                 },
             ],
         };
@@ -391,6 +393,17 @@ mod tests {
     }
 
     #[test]
+    fn the_file_of_a_site_is_shown_without_the_login() {
+        let link = url("https://u:p@cdn.x.test/a.zip?key=1");
+        let file = FileInfo::new("site", "a.zip", link, url("https://x.test/a"));
+        assert_eq!(
+            site_file(&file),
+            "name:        a.zip\nsite:        site\nsize:        unknown\n\
+             link:        https://cdn.x.test/a.zip?key=1\n"
+        );
+    }
+
+    #[test]
     fn a_plain_file_names_another_address_only_if_there_is_one() {
         let asked = url("https://u:p@x.test/a.zip?key=1");
         let same = url("https://x.test/a.zip?key=1");
@@ -400,7 +413,7 @@ mod tests {
             "name:        a.zip\nsize:        2.0 KiB (2048 bytes)\n\
              resumable:   yes (multi-connection)\n"
         );
-        let moved = url("https://cdn.x.test/a.zip?key=2");
+        let moved = url("https://v:q@cdn.x.test/a.zip?key=2");
         let text = plain_file(&asked, "a.zip", None, true, &moved);
         assert_eq!(
             text,

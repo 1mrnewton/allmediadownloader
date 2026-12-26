@@ -739,13 +739,18 @@ async fn info_on_a_plain_file() {
     assert!(!ran.out.contains("final url"), "{}", ran.out);
 
     server.state.ranges.store(false, Ordering::SeqCst);
-    let moved = server.redirect("/latest", "/file.bin");
-    let ran = sandbox.run(&["info", moved.as_str()]).ok();
-    for line in [
-        "resumable:   no (single connection)".to_owned(),
-        format!("final url:   {}", server.url()),
-    ] {
-        assert!(ran.out.contains(&line), "{line:?} in {}", ran.out);
+    let mut with_login = server.url();
+    with_login.set_username("alice").unwrap();
+    with_login.set_password(Some("hunter2")).unwrap();
+    for to in ["/file.bin", with_login.as_str()] {
+        let moved = server.redirect("/latest", to);
+        let ran = sandbox.run(&["info", moved.as_str()]).ok();
+        for line in [
+            "resumable:   no (single connection)\n".to_owned(),
+            format!("final url:   {}\n", server.url()),
+        ] {
+            assert!(ran.out.contains(&line), "{line:?} in {}", ran.out);
+        }
     }
 }
 
