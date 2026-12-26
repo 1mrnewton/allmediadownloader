@@ -50,7 +50,7 @@ for tool in cargo rustc; do
     command -v "$tool" >/dev/null || fail "$tool is missing: install Rust from https://rustup.rs"
 done
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
 
 rust=$(rustc --version) || fail "rustc does not start; the toolchain is the one in rust-toolchain.toml"
@@ -84,7 +84,8 @@ version=${version##*[#@]}
 identifier=$(sed -n 's/^pub(crate) const APP_ID: &str = "\(.*\)";$/\1/p' apps/allmedia-desktop/src/main.rs)
 [ -n "$identifier" ] || fail "APP_ID is not in apps/allmedia-desktop/src/main.rs any more"
 
-work=$root/target/package
+# test.sh gives it a folder of its own.
+work=${PACKAGE_DIR:-$root/target/package}
 out=$work/$version-$arch
 new=$work/new
 image=$file_name-$version-$arch.dmg
@@ -95,6 +96,52 @@ mount=$work/mount
 shown=$new/shown
 app="$shown/$name.app"
 
+# Runs hdiutil, and shows what it said when it fails. With its own -quiet it
+# would not say why.
+#
+# macOS 27 calls hdiutil deprecated and names `diskutil image` for the same.
+# It still works, and older systems have it too.
+disk_image() {
+    if ! said=$(hdiutil "$@" 2>&1); then
+        printf '%s\n' "$said" >&2
+        return 1
+    fi
+}
+
+# The devices of the images that this script has attached, now or in a run
+# that was killed. An image keeps the path that it was attached by.
+attached() {
+    images=$(hdiutil info -plist) || return 1
+    printf '%s\n' "$images" | python3 -c '
+import plistlib, sys
+
+new, mount = sys.argv[1:]
+for image in plistlib.loads(sys.stdin.buffer.read())["images"]:
+    parts = image.get("system-entities", [])
+    mounts = [part.get("mount-point") for part in parts]
+    if parts and (image["image-path"].startswith(new) or mount in mounts):
+        print(min(part["dev-entry"] for part in parts))
+' "$new/" "$mount"
+}
+
+# Lets go of them. By the device, because two images can be mounted on one
+# folder, and then its path means the wrong one. That also leaves one of them
+# mounted while macOS believes that it is not; only umount helps there.
+let_go() {
+    devices=$(attached) || return 1
+    for device in $devices; do
+        # Something may read it for a moment, a virus scanner for one.
+        for _ in 1 2 3 4 5; do
+            hdiutil detach "$device" >/dev/null 2>&1 && continue 2
+            sleep 1
+        done
+        umount "$device"s* 2>/dev/null && hdiutil detach "$device" >/dev/null 2>&1 && continue
+        printf 'package: something still reads the disk image; letting go of it by force\n' >&2
+        disk_image detach -force "$device" || return 1
+    done
+}
+
+let_go || fail "a disk image of an earlier run is still attached: see \`hdiutil info\`, and detach it"
 rm -rf "$new"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$mount"
 
@@ -210,29 +257,35 @@ done
 
 say "Making the disk image"
 
-# macOS 27 calls hdiutil deprecated and names `diskutil image` for the same.
-# It still works, and older systems have it too.
-hdiutil create -quiet -ov -fs HFS+ -format ULMO -volname "$name" -srcfolder "$shown" "$new/$image"
+disk_image create -ov -fs HFS+ -format ULMO -volname "$name" -srcfolder "$shown" "$new/$image" ||
+    fail "the disk image could not be made"
 if [ "$SIGN_IDENTITY" != - ]; then
     # NOT TRIED, as above.
     codesign --sign "$SIGN_IDENTITY" --timestamp "$new/$image"
 fi
 
 # As a user gets it, but out of sight.
-trap 'hdiutil detach -quiet -force "$mount" || :' EXIT
+trap 'let_go || :' EXIT
 trap 'exit 1' HUP INT TERM
-hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mount" "$new/$image"
+disk_image attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$new/$image" ||
+    fail "the disk image was made and does not open"
 diff -r "$app" "$mount/$name.app" || fail "the app in the image is not the one that was made"
-codesign --verify --deep --strict "$mount/$name.app"
+codesign --verify --deep --strict "$mount/$name.app" ||
+    fail "the signature of the app in the image is not valid"
 [ "$(readlink "$mount/Applications")" = /Applications ] || fail "the image has no link to Applications"
-hdiutil detach -quiet "$mount"
-trap - EXIT
-rmdir "$mount"
 
+# All is checked. It gets its place before the image is let go, so that an
+# image which stays busy costs nobody the result.
 mv "$app" "$new/"
 rm -r "$shown"
 rm -rf "$out"
 mv "$new" "$out"
+if let_go; then
+    rmdir "$mount"
+else
+    printf 'package: the disk image is good, and still attached; the next run lets go of it\n' >&2
+fi
+trap - EXIT
 
 say "Done: $out"
 cd "$out"

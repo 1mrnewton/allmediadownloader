@@ -6,7 +6,7 @@ Windows and Linux have a list of what they will need.
 | File | What it is |
 |---|---|
 | `macos/package.sh` | Makes the app bundle and the disk image |
-| `macos/test.sh` | Tests that `package.sh` stops where it can't work |
+| `macos/test.sh` | Tests that `package.sh` stops where it can't work and lets go of its image, with two small programs in the place of the app |
 | `macos/Info.plist` | What macOS reads about the app |
 | `macos/opens/` | Links and files the app may offer to open, each a part of its own, none in use yet |
 | `macos/icon/` | The icon: two drawings, the PNGs and the `.icns` made from them |
