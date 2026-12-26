@@ -257,9 +257,20 @@ mod tests {
 
     #[test]
     fn facts_from_a_newer_version_load_as_far_as_they_are_known() {
-        let meta = read(r#"{"failure":"disk","facts":{"status":507,"disk":"worn","tries":3}}"#);
-        assert_eq!(meta.facts.status, Some(507));
-        assert_eq!(meta.facts.disk, Some(DiskProblem::Other));
+        let full = DiskProblem::Full { room: None };
+        for (disk, problem) in [
+            (r#""worn""#, DiskProblem::Other),
+            (r#"{"worn":{"x":1}}"#, DiskProblem::Other),
+            ("[1]", DiskProblem::Other),
+            (r#"{"full":{"room":7}}"#, full),
+        ] {
+            let meta = read(&format!(
+                r#"{{"failure":"disk","facts":{{"status":507,"disk":{disk},"tries":3}}}}"#
+            ));
+            assert_eq!(meta.facts.status, Some(507), "{disk}");
+            assert_eq!(meta.facts.disk, Some(problem), "{disk}");
+        }
+        assert_eq!(read(r#"{"facts":{"disk":null}}"#).facts.disk, None);
         let full = read(r#"{"facts":{"disk":{"full":{}}}}"#);
         assert_eq!(full.facts.disk, Some(DiskProblem::Full { room: None }));
     }

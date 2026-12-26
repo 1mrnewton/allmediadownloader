@@ -8,7 +8,7 @@ use allmedia_extract::ExtractError;
 use allmedia_media::MediaError;
 use allmedia_net::{NetError, StatusCode, Url};
 use allmedia_stream::{PieceError, StreamError};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{error, warn};
 
 /// What the user reads when a download crashed. The details are in the log.
@@ -121,7 +121,10 @@ pub struct FailureFacts {
     pub status: Option<u16>,
     /// What was wrong with the disk. Always there with
     /// [`FailureKind::Disk`].
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_other"
+    )]
     pub disk: Option<DiskProblem>,
     /// The page was read, and an extractor did not understand it: the site
     /// has changed, most likely, and an update of the app may help.
@@ -151,6 +154,24 @@ pub enum DiskProblem {
     /// Any other, also one from a newer version of the app.
     #[serde(other)]
     Other,
+}
+
+/// `serde(other)` takes only names it does not know. A problem of a newer
+/// version can have data with its name, and one that is known can have other
+/// data: neither may cost the facts beside it.
+fn known_or_other<'de, D>(from: D) -> Result<Option<DiskProblem>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(saved) = Option::<serde_json::Value>::deserialize(from)? else {
+        return Ok(None);
+    };
+    let is_full = saved.get("full").is_some();
+    let known = serde_json::from_value(saved);
+    Ok(Some(known.unwrap_or(match is_full {
+        true => DiskProblem::Full { room: None },
+        false => DiskProblem::Other,
+    })))
 }
 
 impl DiskProblem {
