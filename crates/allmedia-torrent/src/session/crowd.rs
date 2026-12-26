@@ -146,6 +146,8 @@ pub(super) struct Crowd {
     is_dial_due: bool,
     next_eviction: Duration,
     last_second: Duration,
+    /// When there was last a peer that could help.
+    met: Option<Instant>,
 
     trackers: TrackerList,
     /// The task that talks to them, if there are any.
@@ -217,6 +219,7 @@ impl Crowd {
             is_dial_due: false,
             next_eviction: Duration::ZERO,
             last_second: Duration::ZERO,
+            met: None,
             trackers,
             tracker_task,
             reports,
@@ -397,6 +400,9 @@ impl Crowd {
         if let Some(swarm) = &mut self.swarm {
             swarm.set_disk_busy(is_disk_busy);
             swarm.settle(now);
+            if !swarm.needs_peers() {
+                self.met = Some(Instant::now());
+            }
             let output = std::mem::take(&mut swarm.output);
             let counters = swarm.take_counters();
             self.counters.uploaded += counters.uploaded;
@@ -764,6 +770,7 @@ impl Crowd {
             active: self.is_open || self.is_held,
             hungry: self.is_hungry(),
             lonely: self.is_lonely(),
+            met: self.met,
             progress: Progress {
                 uploaded: self.counters.uploaded,
                 downloaded: self.counters.downloaded,

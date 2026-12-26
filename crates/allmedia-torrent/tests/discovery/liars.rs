@@ -1,12 +1,10 @@
 //! Peers that make things up, and addresses that are named bad.
 
 use std::net::SocketAddr;
-use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use allmedia_torrent::dht::Dht;
 use allmedia_torrent::peer::{Message, MetadataMessage};
 use allmedia_torrent::pex::PexMessage;
 use allmedia_torrent::session::{PeerSource, Session, TorrentRequest, TorrentState};
@@ -16,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::magnets::album;
-use crate::network::{end, found, name, network, with_dht};
+use crate::network::{announce, end, found, name, network, with_dht};
 use crate::servers::{HttpTracker, ok};
 use crate::storage_support::{Folder, Torrent};
 use crate::stranger::{EXTENDED, FAST, Stranger, Strangers, THEIR_METADATA, lies};
@@ -273,14 +271,6 @@ async fn guest(torrent: &Torrent) -> Strangers {
         peer.hear(|_| None::<()>).await;
     })
     .await
-}
-
-/// Makes the DHT say that somebody at this address has the torrent.
-async fn announce(node: &Dht, torrent: &Torrent, address: SocketAddr) {
-    let port = NonZeroU16::new(address.port()).unwrap();
-    let search = node.announce(torrent.info.info_hash(), port).await;
-    let report = search.unwrap().finish().await.unwrap();
-    assert!(report.accepted > 0);
 }
 
 async fn dialled(guest: &Strangers) {

@@ -151,7 +151,8 @@ speaks IPv4 only.
 
 Each torrent that is not private searches at its start, every 15 minutes, and at
 once when it has nobody to talk to. While it stays alone the pauses grow from 10
-seconds to those 15 minutes. Each search also makes us known.
+seconds to those 15 minutes, also when the DHT names peers and none of them is
+there any more. Each search also makes us known.
 
 ### How it is built
 

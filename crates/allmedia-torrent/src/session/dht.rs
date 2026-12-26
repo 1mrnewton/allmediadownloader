@@ -7,7 +7,9 @@
 //!
 //! While a torrent stays without peers the pauses between its searches grow
 //! from [`Timing::dht_retry`] to [`Timing::dht_search`]: one that nobody has
-//! would otherwise keep the network busy for ever.
+//! would otherwise keep the network busy for ever. So would one whose peers
+//! are all gone while the DHT still names them. That is why only a peer that
+//! was there makes the pauses short again, and not an address.
 //!
 //! [`Timing::dht_retry`]: super::Timing::dht_retry
 //! [`Timing::dht_search`]: super::Timing::dht_search
@@ -32,6 +34,9 @@ pub(super) enum Report {
     /// The search has ended. So many nodes have answered, and the next search
     /// comes after this time.
     Ended { answers: usize, next: Duration },
+    /// The torrent is alone, so the next search comes after this time
+    /// already.
+    Sooner { next: Duration },
 }
 
 /// Searches as long as there is somebody who wants it. Nodes cannot be told
@@ -62,7 +67,7 @@ async fn search(
     reports: &mpsc::Sender<Report>,
     timing: Timing,
 ) -> Result<(), Stopped> {
-    let mut pause = timing.dht_retry;
+    let mut pauses = Pauses::new(timing);
     loop {
         let mut search = dht.announce(info_hash, port).await?;
         while let Some(peer) = search.next().await {
@@ -71,30 +76,66 @@ async fn search(
         }
         let answers = search.finish().await?.answers;
         let ended = Instant::now();
-        let last = ended + timing.dht_search.max(pause);
-        let ended_well = answers > 0 && !wishes.borrow_and_update().lonely;
-        let next = if ended_well { last } else { ended + pause };
-        let report = Report::Ended {
-            answers,
-            next: next - ended,
-        };
+        let last = ended + timing.dht_search;
+        let wish = *wishes.borrow_and_update();
+        let mut due = last;
+        if answers == 0 || wish.lonely {
+            // If it is the nodes that are gone, it does not help that there
+            // are peers.
+            due = ended + pauses.next(wish.met.filter(|_| wish.lonely));
+        }
+        let next = due - ended;
+        let report = Report::Ended { answers, next };
         reports.send(report).await.map_err(|_| Stopped)?;
-        if ended_well {
-            pause = timing.dht_retry;
+        if due == last {
             tokio::select! {
                 () = sleep_until(last) => {}
-                gone = async { wishes.wait_for(|wish| wish.lonely).await.is_err() } => {
-                    if gone {
-                        return Err(Stopped);
-                    }
+                lonely = async { wishes.wait_for(|wish| wish.lonely).await.map(|wish| *wish) } => {
                     // Not sooner than that, however often peers come and go.
-                    sleep_until(last.min(ended + pause)).await;
+                    let met = lonely.map_err(|_| Stopped)?.met;
+                    due = last.min(ended + pauses.next(met));
+                    let next = due.saturating_duration_since(Instant::now());
+                    let sooner = reports.send(Report::Sooner { next }).await;
+                    sooner.map_err(|_| Stopped)?;
                 }
             }
-        } else {
-            sleep_until(next).await;
-            pause = (pause * 2).min(timing.dht_search);
         }
+        sleep_until(due).await;
+    }
+}
+
+/// The pauses between the searches for a torrent that is alone.
+///
+/// Addresses that a search gives are no reason to search again soon: often
+/// nobody is there any more. So the pauses only begin anew when there was a
+/// peer.
+#[derive(Debug)]
+struct Pauses {
+    timing: Timing,
+    next: Duration,
+    /// When the last one was asked for.
+    since: Instant,
+}
+
+impl Pauses {
+    fn new(timing: Timing) -> Self {
+        Self {
+            timing,
+            next: timing.dht_retry,
+            since: Instant::now(),
+        }
+    }
+
+    /// The time from the end of a search to the next one. `met` is when there
+    /// was last a peer that could help.
+    fn next(&mut self, met: Option<Instant>) -> Duration {
+        if met.is_some_and(|met| met >= self.since) {
+            self.next = self.timing.dht_retry;
+        }
+        self.since = Instant::now();
+        let pause = self.next.min(self.timing.dht_search);
+        self.next = pause * 2;
+        pause
     }
 }
 
@@ -128,6 +169,11 @@ impl Line {
                 let found = std::mem::take(&mut self.found);
                 self.set(found, *next);
             }
+            Report::Sooner { next } => {
+                if let Some((_, due)) = &mut self.last {
+                    *due = Instant::now() + *next;
+                }
+            }
         }
     }
 
@@ -155,6 +201,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_pauses_grow_until_there_was_a_peer() {
+        let mut pauses = Pauses::new(Timing {
+            dht_retry: Duration::from_secs(10),
+            dht_search: Duration::from_secs(60),
+            ..Timing::default()
+        });
+        let before = pauses.since.checked_sub(Duration::from_secs(1));
+        let mut next = |met| pauses.next(met).as_secs();
+        assert_eq!([None; 5].map(&mut next), [10, 20, 40, 60, 60]);
+        // That was long ago.
+        assert_eq!(next(before), 60);
+        let now = Some(Instant::now());
+        assert_eq!(next(now), 10);
+        // One is not a reason twice.
+        std::thread::sleep(Duration::from_millis(1));
+        assert_eq!([None; 2].map(&mut next), [20, 40]);
+        assert_eq!(next(now), 60);
+    }
+
+    #[test]
     fn the_line_says_how_many_the_last_search_has_found() {
         let peer = || Report::Peer("10.0.0.1:1".parse().unwrap());
         let found = |line: &Line| match line.state() {
@@ -174,6 +240,11 @@ mod tests {
         assert_eq!(found(&line), Some(2));
         line.note(&Report::Ended { answers: 5, next });
         assert_eq!(found(&line), Some(1));
+        let sooner = Duration::from_secs(5);
+        line.note(&Report::Sooner { next: sooner });
+        assert_eq!(found(&line), Some(1));
+        let state = line.state();
+        assert!(matches!(state, TrackerState::Working { next, .. } if next <= sooner));
         line.note(&Report::Ended { answers: 0, next });
         let state = line.state();
         assert!(matches!(state, TrackerState::Failed { next, .. } if next > Duration::ZERO));

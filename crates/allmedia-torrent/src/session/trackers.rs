@@ -23,14 +23,16 @@ pub(super) struct Wish {
     pub(super) hungry: bool,
     /// Peers are needed, and there is nobody at all.
     pub(super) lonely: bool,
+    /// When there was last a peer that could help.
+    pub(super) met: Option<Instant>,
     /// What was sent and received since the torrent was added, and what is
     /// missing.
     pub(super) progress: Progress,
 }
 
 impl Wish {
-    /// True if the task has to hear of `new` at once. The counters alone can
-    /// wait for the next announce.
+    /// True if the task has to hear of `new` at once. The counters and the
+    /// time alone can wait for the next announce.
     pub(super) fn is_news(&self, new: &Self) -> bool {
         self.active != new.active
             || self.hungry != new.hungry
