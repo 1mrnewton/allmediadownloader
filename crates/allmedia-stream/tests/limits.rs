@@ -623,7 +623,7 @@ async fn links_that_come_to_too_much_are_refused_before_parsing() {
             assert_eq!(limit, 64 * 1024 * 1024);
             assert_eq!(
                 error.to_string(),
-                "the playlist's links, written out in full, take more than 67108864 bytes"
+                "the playlist's text and links, written out in full, take more than 67108864 bytes"
             );
         }
         other => panic!("expected the links to be refused, got {other:?}"),

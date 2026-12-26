@@ -97,8 +97,9 @@ pub enum StreamError {
         limit: usize,
     },
     /// The playlist's text and its links, each written out in full, would
-    /// take more memory than [`Limits::max_resolved_bytes`]. The playlist was
-    /// not parsed.
+    /// take more memory than [`Limits::max_resolved_bytes`]. An HLS playlist
+    /// was not parsed. Of a DASH manifest, the reading stopped there, or the
+    /// list of the track's pieces was not made to its end.
     ///
     /// [`Limits::max_resolved_bytes`]: crate::Limits::max_resolved_bytes
     LinksTooLarge {
@@ -339,7 +340,7 @@ impl fmt::Display for StreamError {
             ),
             Self::LinksTooLarge { limit } => write!(
                 f,
-                "the playlist's links, written out in full, take more than {limit} bytes"
+                "the playlist's text and links, written out in full, take more than {limit} bytes"
             ),
             Self::TooManySegments { limit } => {
                 write!(f, "the playlist has more than {limit} segments")

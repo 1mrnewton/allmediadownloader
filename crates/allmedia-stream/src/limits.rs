@@ -29,6 +29,10 @@ pub struct Limits {
     /// segments: at the default, 100 000 with an address of up to about 300
     /// bytes, its query not counted. It is counted from the text, before the
     /// playlist is parsed, and errs upwards.
+    ///
+    /// For a DASH manifest it holds twice: for the text with all that is kept
+    /// of it but its elements and attributes, counted as it is read, and then
+    /// for the links of the track that is fetched, twice their length.
     pub max_resolved_bytes: u64,
     /// The most segments a media playlist may list. The default is 100 000:
     /// almost a week of six-second segments.

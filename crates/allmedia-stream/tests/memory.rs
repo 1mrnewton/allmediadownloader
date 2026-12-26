@@ -386,49 +386,209 @@ fn manifests() -> Vec<(&'static str, usize, String)> {
     ]
 }
 
-/// A manifest of euro signs. Each is one byte in the encoding it declares,
-/// and three in the text made from it.
-fn euros() -> Vec<u8> {
-    let head = "<?xml version='1.0' encoding='windows-1252'?>\
-        <MPD mediaPresentationDuration='PT100000S'><Period>\
-        <AdaptationSet mimeType='video/mp4'><Representation id='v'><x>";
-    let tail = "</x><SegmentTemplate media='$Number%09d$' duration='1'/>\
-        </Representation></AdaptationSet></Period></MPD>";
-    [head.as_bytes(), &[0x80; 16_700_000], tail.as_bytes()].concat()
+/// As many bytes as a manifest may have.
+const LONGEST: usize = 16 * 1024 * 1024;
+
+/// A manifest in windows-1252 with the track `v`: this in front of the track,
+/// and as often as the manifest has room for it. There, a euro sign is one
+/// byte, and three in the text made from it.
+fn euros(head: &str, inside: &[u8], again: &[u8]) -> Vec<u8> {
+    let template = "<SegmentTemplate media='$Number%09d$' duration='1'/>";
+    euros_before(template, head, inside, again)
+}
+
+/// The same with this description of the segments.
+fn euros_before(segments: &str, head: &str, inside: &[u8], again: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "<?xml version='1.0' encoding='windows-1252'?><MPD mediaPresentationDuration='PT100000S'>\
+         <Period>{head}"
+    );
+    let tail = format!(
+        "<AdaptationSet mimeType='video/mp4'><Representation id='v'>{segments}\
+         </Representation></AdaptationSet></Period></MPD>"
+    );
+    let mut body = [head.as_bytes(), inside].concat();
+    let left = LONGEST - body.len() - tail.len();
+    body.extend(again.repeat(left / again.len()));
+    body.extend(tail.as_bytes());
+    body
+}
+
+/// Manifests that take more than one limit at a time, or a part of one in a
+/// way that is not seen from their length. Those that end as `true` says are
+/// read, and the others are refused.
+fn hostile() -> Vec<(&'static str, usize, Vec<u8>, bool)> {
+    let euro = |count: usize| [0x80].repeat(count);
+    let value = |bytes: &[u8]| [b"<x a='&", bytes, b"'/>"].concat();
+    let part = [euro(2000), b"<!---->".to_vec()].concat();
+    let elements = |count: usize| "<x a='&' b='&'/>".repeat(count);
+    let tracks = |count: usize| {
+        let tracks = (0..count).map(|index| {
+            format!("<Representation id='r{index}'><BaseURL>v</BaseURL></Representation>")
+        });
+        format!(
+            "<AdaptationSet mimeType='video/mp4'>{}</AdaptationSet>",
+            tracks.collect::<String>()
+        )
+    };
+    // Each a list of its own, kept beside the text until all is read.
+    let timelines = {
+        let runs = "<S d='1' b='&'/>".repeat(99_900);
+        let track = |index: usize| {
+            format!(
+                "<Representation id='t{index}'><SegmentTemplate media='$Time$'>\
+                 <SegmentTimeline>{runs}</SegmentTimeline></SegmentTemplate></Representation>"
+            )
+        };
+        let tracks: String = (0..3).map(track).collect();
+        format!("<AdaptationSet mimeType='video/mp4'>{tracks}</AdaptationSet>")
+    };
+    let list = "<SegmentURL media='&' mediaRange='1-2'/>".repeat(99_990);
+    let list = format!("<SegmentList>{list}</SegmentList>");
+    let undeclared = |body: Vec<u8>| {
+        let end = body.iter().position(|byte| *byte == b'>').unwrap();
+        let mut body = body[end + 1..].to_vec();
+        body.iter_mut()
+            .filter(|byte| **byte == 0x80)
+            .for_each(|byte| *byte = 0xff);
+        body
+    };
+    let one_text = |count: usize| [b"<x>".to_vec(), euro(count), b"</x>".to_vec()].concat();
+    vec![
+        (
+            "one long text",
+            330,
+            euros("", &one_text(16_770_000), b" "),
+            true,
+        ),
+        (
+            "long values",
+            300,
+            euros("", b"", &value(&euro(21_000))),
+            false,
+        ),
+        ("a text in parts", 300, euros("<x>", b"", &part), false),
+        (
+            "values that are no text",
+            300,
+            undeclared(euros("", b"", &value(&euro(21_000)))),
+            false,
+        ),
+        (
+            "tracks, elements and long values",
+            1_600,
+            euros(
+                &tracks(9_981),
+                elements(200_000).as_bytes(),
+                &value(&euro(21_000)),
+            ),
+            false,
+        ),
+        (
+            "elements and short values",
+            330,
+            euros("", elements(499_900).as_bytes(), b" "),
+            true,
+        ),
+        (
+            "elements and a long text",
+            330,
+            euros(&elements(499_900), &one_text(8_300_000), b" "),
+            true,
+        ),
+        (
+            "elements, timelines and a long text",
+            330,
+            euros(
+                &format!("{timelines}{}", elements(200_000)),
+                &one_text(8_000_000),
+                b" ",
+            ),
+            true,
+        ),
+        (
+            "elements, a list and a long text",
+            330,
+            euros_before(
+                &list,
+                &elements(399_900),
+                &one_text(16_600_000 - 399_900 * 17 - list.len()),
+                b" ",
+            ),
+            true,
+        ),
+        (
+            "elements, a list and timelines",
+            330,
+            euros_before(
+                &list,
+                &format!("{timelines}{}", elements(100_000)),
+                b"",
+                b" ",
+            ),
+            true,
+        ),
+        (
+            "elements and tracks",
+            330,
+            euros(&tracks(9_981), elements(470_000).as_bytes(), b" "),
+            true,
+        ),
+    ]
+}
+
+/// Serves a manifest at an address of this length, and reads it in a process
+/// of its own: once to plan, and once to fetch the track `v`.
+async fn plan_and_fetch(name: &str, address: usize, body: Vec<u8>) -> [(String, u64); 2] {
+    assert!(body.len() <= LONGEST, "{name}: {}", body.len());
+    let server = Server::start(move |request| {
+        if request.path().ends_with(".mpd") {
+            Reply::ok(body.as_slice())
+        } else {
+            Reply::status(403)
+        }
+    })
+    .await;
+    let around = server.url("/").as_str().len() + "/i.mpd".len();
+    let link = server.url(&format!("/{}/i.mpd", "d".repeat(address - around)));
+    let folder = support::folder("memory-dash");
+    let mut measured = Vec::new();
+    for (what, folder) in [("plan", None), ("fetch", Some(folder.clone()))] {
+        let link = link.clone();
+        let one = tokio::task::spawn_blocking(move || measure(&link, folder.as_ref()));
+        let (ended, size) = one.await.unwrap();
+        println!("{name}: {what} {ended}, {} MB", size / MB);
+        assert!(size < MOST, "{name}: a {what} took {size} bytes");
+        measured.push((ended, size));
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    measured.try_into().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dash_manifest_at_the_default_limits_stays_in_bounds() {
-    let manifests = manifests()
-        .into_iter()
-        .map(|(name, address, text)| (name, address, text.into_bytes()))
-        .chain([("another encoding", 300, euros())]);
-    for (name, address, text) in manifests {
-        assert!(text.len() <= 16 * 1024 * 1024, "{name}: {}", text.len());
-        let server = Server::start(move |request| {
-            if request.path().ends_with(".mpd") {
-                Reply::ok(text.as_slice())
+    for (name, address, text) in manifests() {
+        let [planned, fetched] = plan_and_fetch(name, address, text.into_bytes()).await;
+        // Refused at the first piece, with all of the list made.
+        assert_eq!(
+            (planned.0.as_str(), fetched.0.as_str()),
+            ("planned", "expired"),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dash_manifest_that_strains_several_limits_stays_in_bounds() {
+    for (name, address, body, is_read) in hostile() {
+        let [planned, fetched] = plan_and_fetch(name, address, body).await;
+        for ((ended, _), end) in [(planned, "planned"), (fetched, "expired")] {
+            if is_read {
+                assert_eq!(ended, end, "{name}");
             } else {
-                Reply::status(403)
+                assert!(ended.contains("written out"), "{name}: {ended}");
             }
-        })
-        .await;
-        let around = server.url("/").as_str().len() + "/i.mpd".len();
-        let link = server.url(&format!("/{}/i.mpd", "d".repeat(address - around)));
-        let folder = support::folder("memory-dash");
-        for (what, folder, end) in [
-            ("plan", None, "planned"),
-            // Refused at the first piece, with all of the list made.
-            ("fetch", Some(folder.clone()), "expired"),
-        ] {
-            let link = link.clone();
-            let measured = tokio::task::spawn_blocking(move || measure(&link, folder.as_ref()));
-            let (ended, size) = measured.await.unwrap();
-            println!("{name}: {what} {ended}, {} MB", size / MB);
-            assert_eq!(ended, end, "{name}: a {what}");
-            assert!(size < MOST, "{name}: a {what} took {size} bytes");
         }
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
 
@@ -436,14 +596,13 @@ async fn a_dash_manifest_at_the_default_limits_stays_in_bounds() {
 /// attributes, if all of them were kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dash_manifest_full_of_attributes_is_refused_on_the_way() {
-    const LIMIT: usize = 16 * 1024 * 1024;
     let names = "abcdefghijklmnop".chars();
     let attributes: String = names.map(|name| format!(" {name}=''")).collect();
     let element = format!("<x{attributes}/>");
     let (head, tail) = ("<MPD><Period>", "</Period></MPD>");
-    let elements = (LIMIT - head.len() - tail.len()) / element.len();
+    let elements = (LONGEST - head.len() - tail.len()) / element.len();
     let text = format!("{head}{}{tail}", element.repeat(elements));
-    assert!(text.len() <= LIMIT && text.len() + element.len() > LIMIT);
+    assert!(text.len() <= LONGEST && text.len() + element.len() > LONGEST);
 
     let server = Server::start(move |_| Reply::ok(text.as_str())).await;
     let link = server.url("/i.mpd");

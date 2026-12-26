@@ -303,10 +303,10 @@ numbers; these are the defaults.
 | Playlist or manifest text | 16 MiB (`max_playlist_bytes`), counted as it is read, whatever the server declares | `PlaylistTooLarge` |
 | One link: the playlist's address, as given and after redirects, a piece's, and that of a piece's key | 8 KiB (`max_link_bytes`) | `LinkTooLong` |
 | One link as it stands in the playlist's text | the same 8 KiB, before the playlist is parsed | `PlaylistLinkTooLong` |
-| The memory the playlist's text and its links take, each link written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
+| The memory an HLS playlist's text and its links take, each link written out in full | 64 MiB (`max_resolved_bytes`), counted from the text before it is parsed | `LinksTooLarge` |
 | Segments in a media playlist | 100 000 (`max_segments`) | `TooManySegments` |
 | The segments of a DASH track and their links, all periods together | the same `max_segments` and `max_resolved_bytes`; each link counts twice its length | `TooManySegments`, `LinksTooLarge` |
-| Links of all representations in a manifest | `max_resolved_bytes` | `LinksTooLarge` |
+| The memory a manifest takes beside its elements and attributes: its text, what is copied out of it, the links of all representations, lists and timelines | `max_resolved_bytes`, counted as it is read | `LinksTooLarge` |
 | Elements, their attributes, depth and entries of a manifest | the parser's own limits: 500 000, 1 000 000, 64 and 10 000 | `Manifest` |
 | The index of a DASH file | 4 MiB | the file is fetched whole |
 | Entries in a master playlist | 10 000 (the parser's own limit) | `Playlist` |
@@ -332,15 +332,27 @@ on macOS on 2026-12-25, in debug and release builds, the whole process
 stayed below 125 MB for a plan and below 150 MB for a fetch up to its first
 piece. The test fails at 200 MB.
 
-For DASH it does the same with ten manifests, on the same day: the whole
-process stayed below 100 MB for a plan and below 180 MB for a fetch, with the
-same 200 MB for the test. The most is taken by one in another encoding than
-UTF-8, whose text becomes three times as long. One with as many elements and
-attributes as the parser reads, which come to 64 MB by themselves, stayed below
-160 MB. 16 MiB of nothing but attributes are refused part way through, at about
-60 MB. A day in two-second segments has 43 200 entries in a timeline, with two
-or three attributes on each: pictures, sound and a second language use a
-quarter of the elements and at most two fifths of the attributes.
+For DASH, `max_resolved_bytes` counts twice. First, while a manifest is read:
+its text, which can be three times as long as what the server sent when it is
+in another encoding than UTF-8, whatever is copied out of it, and all that is
+made from it. Elements and attributes have limits of their own and come to
+64 MB at most. Then, once text and elements are gone, for the links of the one
+track that is fetched. So the worst manifest is one that uses up all three.
+
+The test reads twenty manifests that use up one of the limits or several at
+once, measured on macOS on 2026-12-26 in debug and release builds. The whole
+process stayed below 140 MB for a plan and below 190 MB for a fetch, with the
+same 200 MB for the test. The most is taken by two with as many elements and
+attributes as the parser reads, 100 000 segments, and a text that grows to
+three times its length: one lists the segments one by one, the other has three
+long timelines beside the track. With the elements and the segments alone it is
+below 145 MB. Manifests that hide a long text in values or cut it up, so that
+it has to be copied, are refused at 120 MB at most, and 16 MiB of nothing but
+attributes at about 60 MB.
+
+A day in two-second segments has 43 200 entries in a timeline, with two or
+three attributes on each: pictures, sound and a second language use a quarter
+of the elements and at most two fifths of the attributes.
 
 A whole-file piece must be answered with status 200 and at least one byte.
 Another status that is no error (204, say) and an empty body are failed
