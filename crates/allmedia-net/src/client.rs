@@ -23,16 +23,18 @@ use crate::{
     proxy::Proxies,
     redirect::{self, Kept},
     retry::retry_after,
+    unpack,
     versions::{No, Versions},
 };
 
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
 #[derive(Debug, Clone)]
 pub struct Net {
+    /// For [`Net::client`].
     client: Client,
     /// For [`Net::send_once`]. Never uses a connection twice.
     once: Client,
-    files: Arc<FileClients>,
+    clients: Arc<Clients>,
     proxies: Proxies,
     limiter: HostLimiter,
     retry: RetryPolicy,
@@ -50,17 +52,18 @@ impl Net {
         Ok(Self {
             client,
             once: build(once)?,
-            files: Arc::new(FileClients::new(config)),
+            clients: Arc::new(Clients::new(config)),
             proxies: Proxies::new(config.proxy.as_ref()),
             limiter: HostLimiter::new(config.max_connections_per_host),
             retry: config.retry,
         })
     }
 
-    /// The underlying client, for building requests.
+    /// A client for building requests.
     ///
     /// One that is also sent with it, and not with [`Net::send`], goes out
-    /// without a host slot and is not retried. A `Referer` it carries then
+    /// without a host slot, over connections that no other request uses, and is
+    /// not retried. A `Referer` it carries then
     /// also goes to other sites it is redirected to.
     pub fn client(&self) -> &Client {
         &self.client
@@ -285,7 +288,7 @@ impl Net {
     /// the reply, also if it is a redirect.
     async fn exchange(
         &self,
-        request: Request,
+        mut request: Request,
         kind: Kind,
         followed: usize,
     ) -> Result<Response, NetError> {
@@ -293,26 +296,31 @@ impl Net {
             let reply = redirect::execute(client, request, followed).await;
             reply.map_err(|e| self.transport_error(e))
         };
-        let versions = &self.files.versions;
-        let origin = match kind {
-            Kind::Page => return send(&self.client, request).await,
-            Kind::File | Kind::FilePart => request.url().origin(),
-        };
+        let versions = &self.clients.versions;
+        let origin = request.url().origin();
         // Only `https` leads to HTTP/2, so elsewhere a request has a
         // connection of its own in any case.
         let is_https = request.url().scheme() == "https";
-        if kind == Kind::File || !is_https || !versions.is_worth_insisting(&origin, Instant::now())
+        if kind != Kind::FilePart
+            || !is_https
+            || !versions.is_worth_insisting(&origin, Instant::now())
         {
-            let reply = send(self.files.whole()?, request).await?;
+            if kind == Kind::Page {
+                unpack::offer(&mut request);
+            }
+            let reply = send(self.clients.shared()?, request).await?;
             if is_https {
                 versions.chose(origin, reply.version());
             }
-            return Ok(reply);
+            return Ok(match kind {
+                Kind::Page => unpack::unpacked(reply).await,
+                Kind::File | Kind::FilePart => reply,
+            });
         }
 
         let again = Kept::of(&request);
         let method = request.method().clone();
-        let reply = send(self.files.part()?, request).await;
+        let reply = send(self.clients.part()?, request).await;
         let no = match &reply {
             Ok(reply) if refuses_the_version(reply.status()) => No::Said,
             Err(NetError::Transport(e)) if is_about_the_version(e) => No::Said,
@@ -333,7 +341,7 @@ impl Net {
         // The server may have HTTP/2 only, or no room for another connection.
         // If the second try fails as well, that was not the reason, and the
         // first failure is as good.
-        match send(self.files.whole()?, request).await {
+        match send(self.clients.shared()?, request).await {
             Ok(second) if !refuses_the_version(second.status()) => {
                 versions.chose(origin.clone(), second.version());
                 if second.version() == Version::HTTP_2
@@ -382,33 +390,35 @@ struct Followed {
     left_origin: bool,
 }
 
-/// The clients for the bytes of files. Each is made when it is first needed:
-/// a program that reads pages has no use for them.
+/// The clients that [`Net::send`] sends with. Each is made when it is first
+/// needed.
 #[derive(Debug)]
-struct FileClients {
+struct Clients {
     config: NetConfig,
-    whole: OnceLock<Client>,
+    shared: OnceLock<Client>,
     part: OnceLock<Client>,
     versions: Versions,
 }
 
-impl FileClients {
+impl Clients {
     fn new(config: &NetConfig) -> Self {
         Self {
             config: config.clone(),
-            whole: OnceLock::new(),
+            shared: OnceLock::new(),
             part: OnceLock::new(),
             versions: Versions::default(),
         }
     }
 
-    /// For [`Kind::File`].
-    fn whole(&self) -> Result<&Client, NetError> {
-        made(&self.whole, || Ok(client_builder(&self.config)?.no_gzip()))
+    /// For everything but a [`Kind::FilePart`] that needs the other. One for
+    /// pages and files, so that a file can come over the connection that
+    /// brought the page. So it is not this that unpacks pages: see
+    /// [`unpack`].
+    fn shared(&self) -> Result<&Client, NetError> {
+        made(&self.shared, || Ok(client_builder(&self.config)?.no_gzip()))
     }
 
-    /// For [`Kind::FilePart`]. Over HTTP/1.1 a connection carries one request
-    /// at a time.
+    /// Over HTTP/1.1 a connection carries one request at a time.
     fn part(&self) -> Result<&Client, NetError> {
         made(&self.part, || {
             Ok(client_builder(&self.config)?.no_gzip().http1_only())

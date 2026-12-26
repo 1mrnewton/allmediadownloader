@@ -161,8 +161,8 @@ async fn one_dropped_connection_does_not_take_the_others_from_a_server() {
     }
 }
 
-/// The connection from the first look at a file is the only one there is. It
-/// must be the one that brings the file.
+/// The connection that brought the page with the link is the only one there is.
+/// It must be the one that brings the file, too.
 #[tokio::test]
 async fn a_server_with_http1_only_that_allows_one_connection_is_downloaded_from() {
     let original = Arc::new(body(8 * MIB));
@@ -173,7 +173,11 @@ async fn a_server_with_http1_only_that_allows_one_connection_is_downloaded_from(
         let request = net.get(server.base.clone());
         request.header("Range", range).build().unwrap()
     };
-    for options in [SendOptions::new().file(), SendOptions::new().file_part()] {
+    for options in [
+        SendOptions::new(),
+        SendOptions::new().file(),
+        SendOptions::new().file_part(),
+    ] {
         let reply = net.send_with(get("bytes=0-0"), &options).await.unwrap();
         assert_eq!(reply.bytes().await.unwrap().len(), 1);
     }

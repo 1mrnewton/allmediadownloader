@@ -33,6 +33,7 @@ mod options;
 mod proxy;
 mod redirect;
 mod retry;
+mod unpack;
 mod versions;
 
 pub use charset::decode_text;
