@@ -2,17 +2,18 @@
 //! help, and what the same command does next.
 //!
 //! The core says what kind of failure it is. Whether there is anything to go
-//! on from is looked up on the disk: a promise that progress was kept must
-//! not be wrong.
+//! on from is looked up on the disk, and it is no use without the record that
+//! says which parts are there: a promise that progress was kept must not be
+//! wrong.
 
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
-use allmedia_core::{FailureKind, JobView};
+use allmedia_core::{CoreError, FailureKind, JobView};
 
-use crate::{stop::Stop, ui};
+use crate::{paths, stop::Stop, ui};
 
 /// What to say about a failure, and whether the next run can use what is
 /// there.
@@ -24,8 +25,15 @@ pub(crate) struct Failed {
 
 /// Explains why `job` failed. `reason` is what the core says, `had_data`
 /// whether there were any bytes at some time, now or from an earlier run,
-/// and `folder` where the file was to go.
-pub(crate) fn explain(job: &JobView, reason: &str, had_data: bool, folder: &Path) -> Failed {
+/// `folder` where the file was to go, and `unsaved` why the progress couldn't
+/// be saved ([`core_words`]).
+pub(crate) fn explain(
+    job: &JobView,
+    reason: &str,
+    had_data: bool,
+    folder: &Path,
+    unsaved: Option<&str>,
+) -> Failed {
     let kind = job.details.failure;
     let failed = |why: String, next: Option<String>, keep| {
         let stop = Stop::failed(why);
@@ -59,17 +67,22 @@ pub(crate) fn explain(job: &JobView, reason: &str, had_data: bool, folder: &Path
         return failed(why, next, false);
     }
     let kept = ui::of_total(job.downloaded, job.total);
-    let next = match kind {
-        Some(FailureKind::FormatGone) => format!(
-            "Progress kept ({kept}), in case the format comes back. To take another \
-             one, choose it with -f; `amd info` lists them."
-        ),
-        Some(FailureKind::LinkExpired) => format!(
+    let mut next = match (unsaved, kind) {
+        (Some(why), _) => {
+            format!("The progress ({kept}) couldn't be saved: {why}. The next run may start over.")
+        }
+        (_, Some(FailureKind::FormatGone)) => {
+            format!("Progress kept ({kept}), in case the format comes back.")
+        }
+        (_, Some(FailureKind::LinkExpired)) => format!(
             "Progress kept ({kept}) for this link. Run the same command to retry; \
              a new link starts over."
         ),
         _ => format!("Progress kept ({kept}). Run the same command to retry."),
     };
+    if kind == Some(FailureKind::FormatGone) {
+        next += " To take another format, choose it with -f; `amd info` lists them.";
+    }
     failed(why, Some(next), true)
 }
 
@@ -84,6 +97,21 @@ pub(crate) fn has_data(job: &JobView) -> bool {
     partial.push(".amdpart");
     let parts = dest.with_file_name(format!(".amd-{}", job.id));
     std::fs::metadata(PathBuf::from(partial)).is_ok_and(|m| m.len() > 0) || parts.is_dir()
+}
+
+/// What went wrong in the core itself, or why it couldn't save everything
+/// when it stopped. It keeps its records in the data folder, which need not
+/// be on the disk of the download.
+pub(crate) fn core_words(e: &CoreError) -> String {
+    let words = match e {
+        CoreError::NotSaved(why) => why.clone(),
+        e => e.to_string(),
+    };
+    // SQLite has the same words for both.
+    if words.contains("database or disk is full") {
+        return format!("the disk with {} is full", paths::data().display());
+    }
+    plain(&words.replace("database error: ", ""))
 }
 
 /// The words of the system or the core without what helps only a programmer.

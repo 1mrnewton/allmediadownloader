@@ -5,7 +5,7 @@
 use allmedia_core::CoreError;
 use tokio::sync::mpsc;
 
-use crate::{Result, failure::plain};
+use crate::{Result, failure::core_words};
 
 /// Why the command ends. Success is not here: it is `Ok`, with the code 0,
 /// and `amd get` answers it only when every file asked for is complete.
@@ -86,7 +86,7 @@ impl From<CoreError> for Stop {
         if e.is_in_use() {
             return Self::failed("this download is already running in another terminal");
         }
-        Self::failed(plain(&e.to_string()))
+        Self::failed(core_words(&e))
     }
 }
 

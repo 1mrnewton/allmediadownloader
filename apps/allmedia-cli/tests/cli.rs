@@ -101,6 +101,17 @@ impl Sandbox {
         files.retain(|f| f.ends_with(".sqlite3"));
         files
     }
+
+    /// Replaces the database of the only unfinished download with an empty
+    /// one that takes a new download but no change to it, as on a disk that
+    /// runs full. Returns what is said about that disk.
+    fn fill_disk(&self) -> String {
+        let database = self.path("data").join(&self.databases()[0]);
+        let full = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/allmedia-core/tests/fixtures/refuses-changes.sqlite3");
+        std::fs::copy(full, database).unwrap();
+        format!("the disk with {} is full", self.path("data").display())
+    }
 }
 
 /// The first words of a command that asks a server, as a line.
@@ -1278,9 +1289,10 @@ mod midway {
         server.set_chunk_delay("/file.bin", Duration::from_millis(20));
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2"];
+        let before = server.state.bytes_served_on("/file.bin");
         let child = sandbox.command(&args).spawn().unwrap();
         until("some data", || {
-            server.state.bytes_served_on("/file.bin") > MIB as u64
+            server.state.bytes_served_on("/file.bin") > before + MIB as u64
         })
         .await;
         then();
@@ -1390,6 +1402,26 @@ mod midway {
         valid("/file.bin");
         assert!(goes_on(&sandbox, &server));
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_server_fails_and_the_progress_cannot_be_saved() {
+        let server = serve(ServerConfig::new(LEN)).await;
+        let sandbox = Sandbox::new("fails-unsaved");
+        let valid = |path: &str| *server.state.valid_path.lock().unwrap() = path.into();
+        let fail = || {
+            valid("/elsewhere");
+            server.cut_connections();
+        };
+        get(&sandbox, &server, fail).await.fails_with("");
+        let full = sandbox.fill_disk();
+        valid("/file.bin");
+        let ran = get(&sandbox, &server, fail).await.fails_with("");
+        assert!(ran.err.contains("\nThe progress ("), "{}", ran.err);
+        let end =
+            format!(" of 16.0 MiB) couldn't be saved: {full}. The next run may start over.\n");
+        assert!(ran.err.ends_with(&end), "{}", ran.err);
+        assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
+    }
 }
 
 /// Ctrl-C can only be sent with the tools at hand on Unix.
@@ -1451,6 +1483,35 @@ mod interrupted {
             std::fs::read(sandbox.path("out/file.bin")).unwrap(),
             *server.body
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_that_cannot_be_saved_promises_nothing() {
+        let server = slow_server(16 * MIB).await;
+        let sandbox = Sandbox::new("pause-unsaved");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        let full = sandbox.fill_disk();
+
+        let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
+        let ran = stop_after(&sandbox, &server, &args, served + 2 * MIB)
+            .await
+            .stopped();
+        assert!(ran.err.contains("\nStopped at "), "{}", ran.err);
+        let end = format!(
+            " of 16.0 MiB, but the progress couldn't be saved: {full}. \
+             The next run may start over.\n"
+        );
+        assert!(ran.err.ends_with(&end), "{}", ran.err);
+        for promise in ["Paused at", "to resume"] {
+            assert!(!ran.err.contains(promise), "{}", ran.err);
+        }
+
+        // As long as there is no room, nothing can start.
+        sandbox.run(&args).fails_with(&format!("error: {full}\n"));
     }
 
     /// As on a disk that is not connected for one run.

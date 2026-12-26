@@ -91,6 +91,7 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     let mut run = Run {
         core,
         stopped: false,
+        unsaved: None,
         events,
         interrupts,
         dest,
@@ -162,6 +163,8 @@ struct Run {
     /// The core has stopped. Nothing may be asked of it from then on: a
     /// question that arrives while it goes away may never be answered.
     stopped: bool,
+    /// Why the core couldn't save the download when it stopped.
+    unsaved: Option<String>,
     events: broadcast::Receiver<CoreEvent>,
     interrupts: mpsc::UnboundedReceiver<()>,
     dest: Dest,
@@ -282,15 +285,17 @@ impl Run {
     async fn stop(&mut self, mut job: JobView) -> End {
         self.screen
             .say("Pausing… (press Ctrl-C again to stop immediately)");
-        tokio::select! {
-            _ = self.core.shutdown() => self.stopped = true,
+        let answer = tokio::select! {
+            answer = self.core.shutdown() => answer,
             Some(()) = self.interrupts.recv() => {
                 self.screen.say(
-                    "Stopped immediately. Run the same command again to resume from the last save.",
+                    "Stopped immediately. The same command goes on from the last save, \
+                     if there is one.",
                 );
                 std::process::exit(130);
             }
-        }
+        };
+        self.has_stopped(answer);
         // The core's last words about the job.
         loop {
             match self.events.try_recv() {
@@ -306,21 +311,26 @@ impl Run {
             }
             _ => {}
         }
-        if job.downloaded > 0 && failure::has_data(&job) {
-            self.screen.say(format_args!(
-                "Paused at {}. Run the same command again to resume.",
-                of_total(&job)
-            ));
-        } else if job.dest.is_none() {
+        if job.dest.is_none() {
             self.screen.say("Cancelled before the download started.");
             return End::Nothing(Err(Stop::Interrupted));
-        } else if job.state == JobState::Downloading {
-            // It didn't stop in time; the core saved what it had.
-            self.screen
-                .say("Paused. Run the same command again to resume.");
-        } else {
-            self.screen
-                .say("Stopped. Nothing could be kept, so the next run starts over.");
+        }
+        let has_data = job.downloaded > 0 && failure::has_data(&job);
+        // It didn't stop in time, so it may have written more than it says.
+        let was_running = job.state == JobState::Downloading;
+        match &self.unsaved {
+            Some(why) if has_data || was_running => self.screen.say(format_args!(
+                "Stopped at {}, but the progress couldn't be saved: {why}. \
+                 The next run may start over.",
+                of_total(&job)
+            )),
+            None if has_data => self.screen.say(format_args!(
+                "Paused at {}. Run the same command again to resume.",
+                of_total(&job)
+            )),
+            _ => self
+                .screen
+                .say("Stopped. Nothing could be kept, so the next run starts over."),
         }
         End::Kept(Err(Stop::Interrupted))
     }
@@ -347,13 +357,37 @@ impl Run {
     }
 
     async fn failed(&mut self, job: &JobView, reason: &str) -> End {
-        let Failed { stop, keep } =
-            failure::explain(job, reason, self.had_data, self.dest.folder());
+        let mut failed = self.explain(job, reason);
+        if failed.keep {
+            // Only a core that has stopped tells whether the progress is
+            // saved.
+            self.shut_down().await;
+            failed = self.explain(job, reason);
+        }
         // Nothing to continue, so nothing to keep. After Ctrl-C the core has
         // stopped and can't take the partial file away; then the record that
         // names it stays too.
-        let keep = keep || !self.forget(job.id).await;
-        End::new(keep, Err(stop))
+        let keep = failed.keep || !self.forget(job.id).await;
+        End::new(keep, Err(failed.stop))
+    }
+
+    fn explain(&self, job: &JobView, reason: &str) -> Failed {
+        let folder = self.dest.folder();
+        failure::explain(job, reason, self.had_data, folder, self.unsaved.as_deref())
+    }
+
+    /// Stops the core, unless it has stopped already.
+    async fn shut_down(&mut self) {
+        if !self.stopped {
+            let answer = self.core.shutdown().await;
+            self.has_stopped(answer);
+        }
+    }
+
+    /// Keeps what the core said when it stopped.
+    fn has_stopped(&mut self, answer: std::result::Result<(), CoreError>) {
+        self.stopped = true;
+        self.unsaved = answer.err().map(|e| failure::core_words(&e));
     }
 
     /// Takes a job off the core's list, and says whether that worked.
@@ -362,16 +396,12 @@ impl Run {
     }
 
     /// Stops the core and waits until it has let go of its database.
-    async fn close(self) {
+    async fn close(mut self) {
+        // What it says now changes nothing: nothing was promised.
+        self.shut_down().await;
         let Self {
-            core,
-            stopped,
-            mut events,
-            ..
+            core, mut events, ..
         } = self;
-        if !stopped {
-            let _ = core.shutdown().await;
-        }
         drop(core);
         // The core holds the other end of the events for as long as it lives.
         let closed = async { while !matches!(events.recv().await, Err(RecvError::Closed)) {} };
