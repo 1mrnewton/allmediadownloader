@@ -81,7 +81,7 @@ fn scripts_go_in_front_and_unknown_ones_are_left_out() {
     // One for a site without an extractor has the id of the fallback.
     assert_eq!(
         with(&two("site", "generic")).ids(),
-        ["generic", "site", "site", "generic"]
+        ["site", "generic", "site", "generic"]
     );
     assert_eq!(with(&json!({"scripts": []})).ids(), builtin.ids());
 
@@ -93,6 +93,41 @@ fn scripts_go_in_front_and_unknown_ones_are_left_out() {
     later["app"] = json!({"from": "0.3.1"});
     assert_eq!(with(&later).ids(), builtin.ids());
     assert!(extractors(&open(&later), app(), &builtin, Limits::default()).is_empty());
+}
+
+/// A link that no built-in extractor of a site takes, on a host that all the
+/// scripts name.
+#[test]
+fn scripts_are_asked_in_the_order_of_the_built_in_extractors() {
+    let mut builtin = builtin("a.example");
+    builtin.add(BuiltIn {
+        id: "other",
+        host: "b.example",
+    });
+    builtin.set_fallback(BuiltIn {
+        id: "generic",
+        host: "new.example",
+    });
+    let script =
+        |id: &str| json!({"id": id, "links": ["new.example"], "requests": [], "source": SOURCE});
+    let link = url("https://new.example/1");
+    for (file, order) in [
+        (
+            vec!["generic", "other", "site"],
+            vec!["site", "other", "generic"],
+        ),
+        (
+            vec!["site", "generic", "other"],
+            vec!["site", "other", "generic"],
+        ),
+        (vec!["generic", "other"], vec!["other", "generic"]),
+    ] {
+        let scripts: Vec<_> = file.iter().map(|id| script(id)).collect();
+        let scripts = open(&json!({ "scripts": scripts }));
+        let registry = with_scripts(&scripts, app(), &builtin, Limits::default());
+        assert_eq!(registry.ids()[..order.len()], order, "{file:?}");
+        assert_eq!(registry.find(&link).unwrap().id(), order[0], "{file:?}");
+    }
 }
 
 /// Whatever hosts a script names: a link to a protected service is not for it.

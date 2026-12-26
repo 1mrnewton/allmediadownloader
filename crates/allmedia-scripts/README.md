@@ -66,6 +66,10 @@ one.
 - `requests`: the hosts it may ask, with their subdomains.
 - `source`: the script.
 
+The order of the scripts means nothing. If two take the same link, it goes to
+the one whose built-in extractor comes first in the app. `generic` is always the
+last, so a script for a named site goes before it.
+
 A file replaces the one before it as a whole. `{"scripts": []}` takes everything
 back.
 

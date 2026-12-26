@@ -23,6 +23,10 @@ pub struct ScriptedExtractor {
 /// The extractors a file has for this version of the app, to be put in front
 /// of those in `builtin`. None, if the file is for other versions.
 ///
+/// They are in the order of the built-in ones they stand in for, which is the
+/// order to ask them in: where two take the same link, the first gets it. So
+/// the one for the fallback comes last, wherever the file has it.
+///
 /// A script stands in for a built-in extractor and has its id. One with an id
 /// that `builtin` does not have is left out: it is for an app that knows the
 /// site. The id of the fallback (`generic`) is for sites without an extractor
@@ -55,12 +59,10 @@ pub fn extractors(
             builtin: builtin.clone(),
         })
     };
-    scripts
-        .payload()
-        .scripts()
-        .iter()
-        .filter_map(known)
-        .collect()
+    let known = scripts.payload().scripts().iter().filter_map(known);
+    let mut known: Vec<_> = known.collect();
+    known.sort_by_key(|script| ids.iter().position(|id| *id == script.id));
+    known
 }
 
 /// `builtin` with the [`extractors`] of a file in front.
@@ -71,7 +73,8 @@ pub fn with_scripts(
     limits: Limits,
 ) -> Registry {
     let mut registry = builtin.clone();
-    for extractor in extractors(scripts, app, builtin, limits) {
+    // Each goes in front of the one before.
+    for extractor in extractors(scripts, app, builtin, limits).into_iter().rev() {
         registry.add_first(extractor);
     }
     registry
