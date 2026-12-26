@@ -8,6 +8,7 @@ use allmedia_core::{
     settings::{AskQuality, Change, Field, Limit, Quality, ThemeChoice as Theming},
 };
 use gpui::{KeyUpEvent, Keystroke, Task};
+use tokio::sync::oneshot;
 
 use super::{
     super::*,
@@ -786,6 +787,65 @@ fn a_sheet_can_send_its_file_to_another_folder(cx: &mut TestAppContext) {
 }
 
 // ---- ffmpeg ---------------------------------------------------------------------
+
+/// The system's picker is a window beside the app's: a sheet can be closed
+/// under it, and the next one opened.
+#[gpui::test]
+fn a_folder_goes_to_the_sheet_that_asked_for_it(cx: &mut TestAppContext) {
+    let ground = Ground::new("set-late");
+    let site = Site::new(&ground.server);
+    let config = site.config(&ground);
+    let mut desk = start(ground, config, cx);
+    // For the sheet to go at once.
+    let core = desk.screen.core();
+    wait(core.change_setting(Change::ReduceMotion(true))).unwrap();
+    desk.until_set("less motion", |now| now.reduce_motion);
+    // Pickers that answer when the test says so.
+    type Answer = oneshot::Sender<PathBuf>;
+    let pickers: Rc<RefCell<Vec<Answer>>> = Rc::default();
+    let pick_path: PickPath = Rc::new({
+        let pickers = pickers.clone();
+        move |_, _, cx| {
+            let (answer, picked) = oneshot::channel();
+            pickers.borrow_mut().push(answer);
+            cx.spawn(async move |_| picked.await.ok())
+        }
+    });
+    let view = desk.screen.view.clone();
+    view.update(desk.screen.cx, |view, _| view.pick_path = pick_path);
+    let data = desk.screen.folders.0.data.clone();
+    let [late, own] = ["late", "own"].map(|name| data.join(name));
+    fs::create_dir_all(&late).unwrap();
+    fs::create_dir_all(&own).unwrap();
+
+    desk.screen.paste("talk");
+    desk.screen.until_sheet("talk");
+    // Twice, and there is one.
+    desk.screen.keys("tab tab tab space space");
+    assert_eq!(pickers.borrow().len(), 1);
+    desk.screen.keys("escape");
+    desk.screen
+        .until("the end of the sheet", |view| !view.choosing.is_open());
+
+    desk.screen.paste("second");
+    desk.screen.until_sheet("second");
+    let second = desk.screen.until_waits("second");
+    // It can ask for its own folder, whatever else is still open.
+    desk.screen.keys("tab tab tab space");
+    assert_eq!(pickers.borrow().len(), 2);
+    let own_picker = pickers.borrow_mut().pop().unwrap();
+    let late_picker = pickers.borrow_mut().pop().unwrap();
+    own_picker.send(own.clone()).unwrap();
+    desk.screen.cx.run_until_parked();
+    // Nobody waits for this one any more.
+    let _ = late_picker.send(late.clone());
+    desk.screen.cx.run_until_parked();
+    desk.screen.keys("shift-tab shift-tab shift-tab enter");
+    desk.screen.file(second);
+    let dest = |view: &MainView| view.list.get(second).unwrap().job.dest.clone();
+    assert_eq!(desk.screen.read(dest).unwrap().parent(), Some(&*own));
+    assert_eq!(fs::read_dir(&late).unwrap().count(), 0);
+}
 
 /// Answers as an ffmpeg does, and writes its own path where the joined file
 /// is to be.

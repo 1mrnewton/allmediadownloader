@@ -77,6 +77,9 @@ struct OpenSheet {
     sheet: Entity<FormatSheet>,
     /// The core's answer to what was pressed last.
     answer: Option<Task<()>>,
+    /// The system's picker, open for a folder for this download. It stays
+    /// open when the sheet closes, and then nobody waits for its answer.
+    picking: Option<Task<()>>,
     _events: [Subscription; 2],
 }
 
@@ -466,6 +469,7 @@ impl MainView {
             id,
             sheet,
             answer: None,
+            picking: None,
             _events: events,
         });
     }
@@ -542,15 +546,33 @@ impl MainView {
                 Cancelled::Remove(id) => self.remove(&[id], false, cx),
                 Cancelled::KeepWaiting => {}
             },
-            SheetEvent::ChangeFolder => {
-                let show = |this: &mut Self, folder, cx: &mut Context<Self>| {
-                    if let Some(sheet) = this.choosing.sheet() {
-                        sheet.update(cx, |sheet, cx| sheet.set_folder(folder, cx));
-                    }
-                };
-                self.pick_folder(show, window, cx);
-            }
+            SheetEvent::ChangeFolder => self.pick_for_sheet(window, cx),
             SheetEvent::OpenSettings => settings_window::open(Some(settings::Row::Ffmpeg), cx),
+        }
+    }
+
+    /// Asks for a folder for the download of the open sheet. While the picker
+    /// is open there is no second one for it.
+    fn pick_for_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_free = |open: &&OpenSheet| open.picking.is_none();
+        if self.choosing.open.as_ref().filter(is_free).is_none() {
+            return;
+        }
+        let picking = self.pick_folder(
+            |this, folder, cx| {
+                let Some(open) = &mut this.choosing.open else {
+                    return;
+                };
+                let (sheet, _ended) = (open.sheet.clone(), open.picking.take());
+                if let Some(folder) = folder {
+                    sheet.update(cx, |sheet, cx| sheet.set_folder(folder, cx));
+                }
+            },
+            window,
+            cx,
+        );
+        if let Some(open) = &mut self.choosing.open {
+            open.picking = Some(picking);
         }
     }
 

@@ -81,9 +81,10 @@ pub(crate) struct MainView {
     /// Whether the last look for ffmpeg found one. It is only known once it
     /// has been asked for.
     has_ffmpeg: bool,
-    /// Asks the user for a folder, one time after the other.
+    /// Asks the user for a folder.
     pick_path: PickPath,
-    is_picking: bool,
+    /// The picker that the banner about the folder has opened.
+    picking: Option<Task<()>>,
     input: Entity<TextInput>,
     /// What the core refused of what was in the field, which is marked for as
     /// long as it holds exactly this.
@@ -237,7 +238,7 @@ impl MainView {
             system_folder: folder.clone(),
             folder,
             pick_path: system_picker(),
-            is_picking: false,
+            picking: None,
             has_ffmpeg: false,
             input,
             not_a_link: None,

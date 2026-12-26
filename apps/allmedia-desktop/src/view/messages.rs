@@ -11,7 +11,7 @@ use std::{
 
 use allmedia_core::{CoreError, FailureKind, JobId};
 use gpui::{
-    Context, DismissEvent, Div, Entity, SharedString, Subscription, Window, div, prelude::*,
+    Context, DismissEvent, Div, Entity, SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use tracing::warn;
 
@@ -227,38 +227,37 @@ impl MainView {
         }));
     }
 
-    /// Asks for a folder with the system's picker, and does `then` with the one
-    /// that was chosen. While the picker is open there is no second one.
+    /// Asks for a folder with the system's picker, and does `then` with the
+    /// answer: `None` if no folder was chosen. The picker is a window of its
+    /// own, and this one can be used while it is open. So the answer can come
+    /// when nobody wants it any more: whoever asks drops the task then.
     pub(super) fn pick_folder(
         &mut self,
-        then: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, Option<PathBuf>, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self.is_picking {
-            return;
-        }
-        self.is_picking = true;
+    ) -> Task<()> {
         let picked = (self.pick_path.clone())(PathKind::Folder, window, cx);
         cx.spawn(async move |this, cx| {
             let picked = picked.await;
-            let _ = this.update(cx, |this, cx| {
-                this.is_picking = false;
-                if let Some(folder) = picked {
-                    then(this, folder, cx);
-                }
-            });
+            let _ = this.update(cx, |this, cx| then(this, picked, cx));
         })
-        .detach();
     }
 
-    /// Has files saved in another folder from now on.
+    /// Has files saved in another folder from now on. While the picker is open
+    /// there is no second one for this.
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking.is_some() {
+            return;
+        }
         let set = |this: &mut Self, folder, cx: &mut Context<Self>| {
-            let change = save_to(folder, &this.system_folder);
-            this.run(cx, async move |core| core.change_setting(change).await);
+            this.picking = None;
+            if let Some(folder) = folder {
+                let change = save_to(folder, &this.system_folder);
+                this.run(cx, async move |core| core.change_setting(change).await);
+            }
         };
-        self.pick_folder(set, window, cx);
+        self.picking = Some(self.pick_folder(set, window, cx));
     }
 
     /// The one lasting matter of the whole app, under the toolbar: a problem
