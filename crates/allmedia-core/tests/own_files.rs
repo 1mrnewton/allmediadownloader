@@ -169,3 +169,131 @@ async fn what_is_no_file_at_all_stays_too() {
     }
     s.core.shutdown().await.unwrap();
 }
+
+const LONG: usize = 9_000_000;
+
+/// What can happen to the partial file of a download that is paused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_file_of_another_length_is_written_anew_under_its_name() {
+    for len in [0, 5_000_000, LONG as u64 + 1] {
+        for since in ["nothing", "a restart", "a failure", "a removal"] {
+            let case = format!("{len} bytes, {since}");
+            let mut s = Setup::new("own-cut", LONG).await;
+            let body = s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+            hold_back(&s.server);
+            let id = s.add("/sh1.bin").await;
+            wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            let_through(&s.server);
+            let part = std::fs::File::options()
+                .write(true)
+                .open(s.path("sh1.bin.amdpart"))
+                .unwrap();
+            part.set_len(len).unwrap();
+            drop(part);
+
+            match since {
+                "a restart" => s.restart(&[]).await,
+                // A try that gets nowhere near the file.
+                "a failure" => {
+                    s.server.expire("/sh1.bin");
+                    s.core.resume(id).await.unwrap();
+                    let (failed, _) = wait_for_failure(&s.core, id).await;
+                    assert_eq!(failed.downloaded, 0, "{case}");
+                    assert_eq!(s.files(), [""; 0], "{case}");
+                    s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+                }
+                "a removal" => {
+                    s.core.remove(id, false).await.unwrap();
+                    assert_eq!(s.files(), [""; 0], "{case}");
+                    s.core.shutdown().await.unwrap();
+                    continue;
+                }
+                _ => {}
+            }
+            s.core.resume(id).await.unwrap();
+            assert_eq!(s.completes(id).await.name, "sh1.bin", "{case}");
+            assert!(std::fs::read(s.path("sh1.bin")).unwrap() == *body, "{case}");
+            assert_eq!(s.files(), ["sh1.bin"], "{case}");
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// The same format id is one file today and a stream tomorrow, or the other
+/// way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_that_changes_its_form_leaves_nothing_of_the_old_one() {
+    for is_file_first in [true, false] {
+        for end in [
+            "goes on",
+            "is removed half-way",
+            "fails first",
+            "is removed",
+        ] {
+            let case = format!("a file first: {is_file_first}, {end}");
+            let mut s = Setup::new("own-form", SIZE).await;
+            let site = Site::new(|_| unreachable!());
+            s.cfg.extractors = site.registry();
+            s.restart(&[]).await;
+            let video = padded(fixture("av.mp4"), LONG);
+            s.server.add_body("/v.mp4", video.clone(), "\"v\"");
+            let stream = serve_stream(&s.server, "/hls/", "");
+            let file = mp4("same", 720, s.server.url_for("/v.mp4"));
+            let stream = hls("same", 720, stream);
+            let offer = |is_file: bool| {
+                let format = if is_file { &file } else { &stream }.clone();
+                site.set(move |url| page(url, "Sunset", vec![format.clone()]));
+            };
+            let has_some = |j: &JobView| j.state == JobState::Downloading && j.downloaded > 0;
+
+            offer(is_file_first);
+            // Each of the two stops in the middle.
+            hold_back(&s.server);
+            let gate = s.server.hold("/hls/seg1.m4s", 0);
+            let id = s.add("/watch/1").await;
+            wait_for(&s.core, id, "some of it", has_some).await;
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            assert!(!s.files().is_empty());
+            offer(!is_file_first);
+
+            match end {
+                "is removed half-way" => {
+                    s.core.resume(id).await.unwrap();
+                    wait_for(&s.core, id, "some of it", has_some).await;
+                    s.core.remove(id, false).await.unwrap();
+                    wait_until("nothing is left", || s.files().is_empty()).await;
+                }
+                "is removed" => {
+                    s.core.remove(id, false).await.unwrap();
+                    assert_eq!(s.files(), [""; 0], "{case}");
+                }
+                _ => {
+                    if end == "fails first" {
+                        s.server.expire("/v.mp4");
+                        s.server.expire("/hls/index.m3u8");
+                        s.core.resume(id).await.unwrap();
+                        wait_for_failure(&s.core, id).await;
+                        s.server.add_body("/v.mp4", video.clone(), "\"v\"");
+                        serve_stream(&s.server, "/hls/", "");
+                    }
+                    let_through(&s.server);
+                    gate.open();
+                    s.core.resume(id).await.unwrap();
+                    let done = s.completes(id).await;
+                    assert_eq!(done.name, "Sunset.mp4", "{case}");
+                    assert_eq!(s.files(), ["Sunset.mp4"], "{case}");
+                    let made = std::fs::read(s.path("Sunset.mp4")).unwrap();
+                    if is_file_first {
+                        assert_eq!(movie(&made), streamed(), "{case}");
+                    } else {
+                        assert!(made == video, "{case}");
+                    }
+                }
+            }
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
