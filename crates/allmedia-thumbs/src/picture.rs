@@ -3,6 +3,10 @@
 //! The file comes from a stranger, and whoever shows it decodes it whole. So
 //! the readers here refuse what they don't understand completely, and look
 //! for every size that a decoder would make room for, not only for the first.
+//!
+//! They also look for the end of the picture. Not every server says how long a
+//! file is, and then one that was cut on the way looks like a whole one. The
+//! window would show half of it or nothing, for as long as the file is kept.
 
 /// The kinds of picture that are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,7 +75,7 @@ pub(crate) struct Header {
 }
 
 /// Reads the headers of a whole file. `None` if it is none of our formats, is
-/// cut off before its size is known, or contradicts itself.
+/// cut off before its end, or contradicts itself.
 pub(crate) fn read(file: &[u8]) -> Option<Header> {
     let format = Format::of(file)?;
     let (size, frames) = match format {
@@ -124,7 +128,8 @@ fn still(size: Size) -> (Size, Frames) {
     (size, frames)
 }
 
-/// The size in the frame header, which comes after any number of segments.
+/// The size in the frame header, which comes after any number of segments, if
+/// the mark for the end follows.
 fn jpeg(file: &[u8]) -> Option<Size> {
     let mut size = None;
     let mut rest = file.get(2..)?;
@@ -137,8 +142,10 @@ fn jpeg(file: &[u8]) -> Option<Size> {
         let marker = rest[at + 1];
         rest = &rest[at + 2..];
         match marker {
-            // The picture itself starts here.
-            0xda => return size,
+            // The picture itself starts here. An FF in it is followed by 00,
+            // so this is the end and nothing else. Some programs write more
+            // behind it.
+            0xda => return size.filter(|_| rest.windows(2).any(|pair| pair == b"\xff\xd9")),
             // Markers without a length have no place in front of it.
             0x01..=0xbf | 0xd0..=0xd9 => return None,
             _ => {}
@@ -160,10 +167,21 @@ fn jpeg(file: &[u8]) -> Option<Size> {
     }
 }
 
-/// The size in `IHDR`, which has to be the first chunk.
+/// The size in `IHDR`, which has to be the first chunk, if the last one is
+/// there as well.
 fn png(file: &[u8]) -> Option<Size> {
     if file.get(8..16)? != b"\0\0\0\x0dIHDR" {
         return None;
+    }
+    let mut rest = &file[8..];
+    loop {
+        // Length, name, that many bytes, and a checksum.
+        let length = usize::try_from(u32::from_be_bytes(array(rest, 0)?)).ok()?;
+        let name: [u8; 4] = array(rest, 4)?;
+        rest = rest.get(8..)?.get(length..)?.get(4..)?;
+        if &name == b"IEND" {
+            break;
+        }
     }
     Some(Size {
         width: u32::from_be_bytes(array(file, 16)?),
@@ -171,7 +189,8 @@ fn png(file: &[u8]) -> Option<Size> {
     })
 }
 
-/// The size of the screen, on which each frame is drawn.
+/// The size of the screen, on which each frame is drawn, if the mark for the
+/// end is there.
 fn gif(file: &[u8]) -> Option<(Size, Frames)> {
     /// The length of the colour table that `flags` announce.
     fn table(flags: u8) -> usize {
@@ -181,14 +200,14 @@ fn gif(file: &[u8]) -> Option<(Size, Frames)> {
         3 << ((flags & 7) + 1)
     }
     /// Where the row of blocks ends that starts at `at`.
-    fn after_blocks(file: &[u8], mut at: usize) -> usize {
-        while let Some(&length) = file.get(at) {
+    fn after_blocks(file: &[u8], mut at: usize) -> Option<usize> {
+        loop {
+            let length = *file.get(at)?;
             at += 1 + usize::from(length);
             if length == 0 {
-                break;
+                return Some(at);
             }
         }
-        at
     }
 
     let screen = Size {
@@ -198,15 +217,13 @@ fn gif(file: &[u8]) -> Option<(Size, Frames)> {
     let mut frames = Frames::default();
     let mut at = 13 + table(*file.get(10)?);
     loop {
-        match file.get(at) {
+        match file.get(at)? {
             // An extension: its kind, then blocks.
-            Some(0x21) => at = after_blocks(file, at + 2),
+            0x21 => at = after_blocks(file, at + 2)?,
             // A frame: place, size and flags, a colour table, the size of the
             // first code, then blocks.
-            Some(0x2c) => {
-                let Some(&flags) = file.get(at + 9) else {
-                    break;
-                };
+            0x2c => {
+                let flags = *file.get(at + 9)?;
                 let frame = Size {
                     width: u16::from_le_bytes(array(file, at + 5)?).into(),
                     height: u16::from_le_bytes(array(file, at + 7)?).into(),
@@ -215,16 +232,22 @@ fn gif(file: &[u8]) -> Option<(Size, Frames)> {
                     width: frame.width.max(screen.width),
                     height: frame.height.max(screen.height),
                 });
-                at = after_blocks(file, at + 10 + table(flags) + 1);
+                at = after_blocks(file, at + 10 + table(flags) + 1)?;
             }
-            // The end, or something a decoder stops at.
-            _ => break,
+            0x3b => break,
+            _ => return None,
         }
     }
     (frames.points > 0).then_some((screen, frames))
 }
 
 fn webp(file: &[u8]) -> Option<(Size, Frames)> {
+    // How long the file is after the first 8 bytes. An odd length is filled
+    // up, except by some programs at the end.
+    let length = usize::try_from(u32::from_le_bytes(array(file, 4)?)).ok()?;
+    if length > file.len() - 8 + 1 {
+        return None;
+    }
     let mut chunks = Chunks::new(file.get(12..)?);
     let (name, data) = chunks.next()?;
     if &name != b"VP8X" {
@@ -541,17 +564,23 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_cut_before_its_size_is_refused() {
-        for (file, needed) in [
-            (PNG, 24),
-            (LOSSY, LOSSY.len()),
-            (LOSSLESS, LOSSLESS.len() - 1),
-            (EXTENDED, EXTENDED.len()),
-            (GIF, find(GIF, b"\x2c\0\0\0\0") + 10),
-            (BASELINE, find(BASELINE, b"\xff\xda") + 2),
-        ] {
-            assert_eq!(read(&file[..needed - 1]), None);
-            assert!(read(&file[..needed]).is_some());
+    fn a_picture_that_is_cut_is_refused() {
+        for file in FILES {
+            // The last byte of this one only fills it up.
+            let whole = file.len() - usize::from(file == LOSSLESS);
+            for end in 0..whole {
+                assert_eq!(read(&file[..end]), None, "{end} of {}", file.len());
+            }
+            assert!(read(&file[..whole]).is_some());
+        }
+    }
+
+    #[test]
+    fn something_behind_the_end_does_no_harm() {
+        for file in FILES {
+            for more in [&b"\0"[..], b"\n", b"\0\0\0\0\0\0\0\0", b"</html>"] {
+                assert_eq!(read(&[file, more].concat()), read(file));
+            }
         }
     }
 
@@ -584,8 +613,12 @@ mod tests {
                 file.extend((0..length).map(|_| numbers.next() as u8));
                 file
             } else {
-                // A picture that is cut, with a few bytes changed.
-                let mut file = start[..=numbers.below(start.len())].to_vec();
+                // A picture with a few bytes changed, and every other one cut.
+                let end = match round % 3 {
+                    1 => numbers.below(start.len()) + 1,
+                    _ => start.len(),
+                };
+                let mut file = start[..end].to_vec();
                 for _ in 0..numbers.below(6) {
                     let at = numbers.below(file.len());
                     file[at] = match numbers.below(3) {
