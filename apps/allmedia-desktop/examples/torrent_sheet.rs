@@ -23,6 +23,9 @@ mod fonts;
 #[allow(dead_code)]
 #[path = "../src/format.rs"]
 mod format;
+#[allow(dead_code)] // For the fields in `ui`, which the sheet has none of.
+#[path = "../src/input.rs"]
+mod input;
 #[allow(dead_code)]
 #[path = "../src/paths.rs"]
 mod paths;
