@@ -591,9 +591,22 @@ fn with_nothing_available_there_is_no_download(cx: &mut TestAppContext) {
     formats(&mut offer)[0].reason = Some(Reason::NeedsFfmpeg);
     let mut sheet = open(offer, cx);
     assert_eq!(sheet.chosen(), None);
+    // With where to go about it.
+    let message = "Every format of this video needs ffmpeg, and it isn’t installed.";
+    assert_eq!(sheet.message().as_deref(), Some(message));
+    assert!(
+        sheet
+            .sheet
+            .read_with(sheet.cx, |sheet, _| sheet.wants_ffmpeg())
+    );
     sheet.click("primary");
     sheet.keys("down enter");
     assert_eq!(sheet.events(), []);
+    // It has come since.
+    sheet.update(|sheet, cx| sheet.set_offer(one(&["a"]), cx));
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::Best)));
+
     // The keyboard is still in the sheet.
     sheet.keys("escape");
     assert_eq!(sheet.events(), [SheetEvent::Cancel]);

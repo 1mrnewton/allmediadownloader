@@ -299,27 +299,29 @@ impl Offer {
         }
     }
 
+    /// Whether there would be more to choose from with ffmpeg.
+    pub(crate) fn wants_ffmpeg(&self) -> bool {
+        self.reasons()
+            .any(|reason| *reason == Some(Reason::NeedsFfmpeg))
+    }
+
     /// Whether nothing at all can be downloaded, and with ffmpeg something
     /// could.
     pub(crate) fn lacks_ffmpeg(&self) -> bool {
-        let presets = self.presets.iter().map(|preset| &preset.reason);
+        self.wants_ffmpeg() && self.reasons().all(Option::is_some)
+    }
+
+    /// Why each thing that could be chosen can't be.
+    fn reasons(&self) -> impl Iterator<Item = &Option<Reason>> {
+        // Of several videos each has its own reason, and the presets none.
+        let is_one = matches!(self.contents, Contents::One { .. });
+        let presets = self.presets.iter().filter(move |_| is_one);
         let formats = self.formats().iter().map(|format| &format.reason);
         let videos = self.videos().iter().map(|video| &video.reason);
-        let mut is_wanted = false;
-        // Of several videos each has its own reason, and the presets none.
-        let mut all_barred = |rows: &mut dyn Iterator<Item = &Option<Reason>>| {
-            let mut all = true;
-            for reason in rows {
-                all &= reason.is_some();
-                is_wanted |= *reason == Some(Reason::NeedsFfmpeg);
-            }
-            all
-        };
-        let all_barred = match &self.contents {
-            Contents::One { .. } => all_barred(&mut presets.chain(formats)),
-            Contents::Several(_) => all_barred(&mut { videos }),
-        };
-        all_barred && is_wanted
+        presets
+            .map(|preset| &preset.reason)
+            .chain(formats)
+            .chain(videos)
     }
 
     /// The offer for the videos of several links that were added together.

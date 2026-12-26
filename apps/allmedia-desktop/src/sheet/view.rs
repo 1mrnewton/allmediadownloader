@@ -315,9 +315,10 @@ impl FormatSheet {
         }
     }
 
-    /// Whether there is nothing to choose for want of ffmpeg.
-    pub(crate) fn lacks_ffmpeg(&self) -> bool {
-        self.offer.lacks_ffmpeg()
+    /// Whether there would be more to choose from with ffmpeg. Not while it
+    /// waits for an answer: that comes first.
+    pub(crate) fn wants_ffmpeg(&self) -> bool {
+        !self.busy && self.offer.wants_ffmpeg()
     }
 
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
