@@ -1189,6 +1189,7 @@ fn the_items_of_a_list_stand_where_its_link_did(cx: &mut TestAppContext) {
             title: None,
             webpage_url: page.clone(),
             entries: links.iter().map(entry).collect(),
+            left_out: vec![],
         }))
     });
     // Its page answers only after another link was added.
