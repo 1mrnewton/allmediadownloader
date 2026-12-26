@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  What the installer does, for WiX 7. sources.py fills in the names after a
+  dollar sign, and package.ps1 puts the files that are named here into one
+  folder.
+
+  Everything goes to places of the user who installs it, so no step asks for
+  an administrator. Never change a GUID after the first release: Windows knows
+  the installed app, and each part of it, by them.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="$(Name)" Manufacturer="1MrNewton" Version="$(Version)"
+           UpgradeCode="50D7EFD5-4CA7-451B-B363-763BCB5D7BE3" Scope="perUser"
+           InstallerVersion="500" Language="1033" Compressed="yes">
+
+    <!-- A new version takes the old one away first, and puts it back if it
+         can't be installed itself. The same number counts as a new version:
+         Windows does not see the "beta.2" of 1.0.0-beta.2. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of $(Name) is installed. To go back to this one, uninstall that first. Your downloads and settings stay." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- What "Installed apps" in the settings of Windows shows. -->
+    <Icon Id="AllMedia.ico" SourceFile="AllMedia.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AllMedia.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="$(Url)" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- %LOCALAPPDATA%\Programs. The app keeps its data in %APPDATA%, which
+         nothing in here touches. AppFolder is no name in capitals, so nobody
+         can move it from the command line: the uninstaller, which would not
+         hear of that, would look in the wrong place. -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="AppFolder" Name="$(Name)" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="$(Name)" Level="1">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="NativeHost" />
+      <ComponentRef Id="Licences" />
+      $(Opens)
+    </Feature>
+
+    <!-- In a user's own folders Windows Installer wants a value in the user's
+         registry to say that a component is there, not the file (ICE38), and
+         each folder named that has to go again (ICE64). A folder with
+         something else in it stays. -->
+    <Component Id="App" Directory="AppFolder" Guid="9BC81260-F20B-4BFD-A78F-A2CC0BB7664A">
+      <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="App"
+                     Type="integer" Value="1" KeyPath="yes" />
+      <File Id="AppProgram" Source="allmedia.exe" />
+      <!-- Windows shows the app's notifications only if a shortcut in the
+           Start menu has the id that the app gives with them. Their name and
+           icon are those of the shortcut. -->
+      <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="$(Name)"
+                Target="[AppFolder]allmedia.exe" WorkingDirectory="AppFolder" Icon="AllMedia.ico">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="$(AppId)" />
+      </Shortcut>
+      <RemoveFolder Id="RemoveAppFolder" Directory="AppFolder" On="uninstall" />
+      <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+    </Component>
+
+    <!-- Started by the browser. It finds the app beside itself. -->
+    <Component Id="NativeHost" Directory="AppFolder" Guid="D81CAA13-F69D-44B1-B79D-2D4A7B556ABD">
+      <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="NativeHost"
+                     Type="integer" Value="1" KeyPath="yes" />
+      <File Id="NativeHostProgram" Source="allmedia-native-host.exe" />
+    </Component>
+
+    <Component Id="Licences" Directory="AppFolder" Guid="AFA0DB3A-52AD-4CBA-8772-AA157310B1E7">
+      <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="Licences"
+                     Type="integer" Value="1" KeyPath="yes" />
+      <File Id="LicencesText" Source="Licences.txt" />
+    </Component>
+
+    <!-- When the app goes for good, and not for a new version, the native host
+         takes its entries out of the browsers, as long as it is still there.
+         It is a console program: WixQuietExec, of WiX's Util extension, runs
+         it without a window. A browser it can't do this for is no reason to
+         keep the app, so its answer only goes to the installer's log. -->
+    <SetProperty Id="ForgetChrome" Before="ForgetChrome" Sequence="execute"
+                 Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
+                 Value='"[AppFolder]allmedia-native-host.exe" uninstall --browser chrome' />
+    <SetProperty Id="ForgetEdge" Before="ForgetEdge" Sequence="execute"
+                 Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
+                 Value='"[AppFolder]allmedia-native-host.exe" uninstall --browser edge' />
+    <SetProperty Id="ForgetChromium" Before="ForgetChromium" Sequence="execute"
+                 Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
+                 Value='"[AppFolder]allmedia-native-host.exe" uninstall --browser chromium' />
+    <SetProperty Id="ForgetFirefox" Before="ForgetFirefox" Sequence="execute"
+                 Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
+                 Value='"[AppFolder]allmedia-native-host.exe" uninstall --browser firefox' />
+    <CustomAction Id="ForgetChrome" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="ForgetEdge" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="ForgetChromium" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="ForgetFirefox" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ForgetChrome" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="ForgetEdge" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="ForgetChromium" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="ForgetFirefox" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
