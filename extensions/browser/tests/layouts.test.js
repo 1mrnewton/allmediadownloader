@@ -425,16 +425,18 @@ describe("a master whose name ends in a number", () => {
   });
 });
 
-test("the next video of a series gets its own qualities, also where they come late", async () => {
-  for (const [one, two] of [["film-1", "film-2"], ["video-1", "video-2"], ["part-10", "part-9"]]) {
+describe("the next video of a series gets its own qualities, also where they come late", () => {
+  test.concurrent.each([["film-1", "film-2"], ["video-1", "video-2"], ["part-10", "part-9"]])("%s and %s", async (one, two) => {
     for (const make of [(n, q) => `/v/hls/${q}/${n}.m3u8`, (n, q) => `/v/${q}/${n}.m3u8`, (n, q) => `/v/${n}/${q}.m3u8`]) {
       const urls = [`/v/${one}.m3u8`, make(one, "2500"), make(one, "auto"), `/v/${two}.m3u8`, make(two, "auto")];
       for (const late of [SOON, 45_000]) expect(await play(urls, SOON, 45_000, 60_000, late)).toEqual([2, `${HOME}/v/${two}.m3u8`]);
     }
-  }
-  // Where the qualities are entries of their own, the button keeps to the next master, too.
-  const elsewhere = ["/v/film-1.m3u8", "/hls/film-1/720p.m3u8", "/hls/film-1/en.m3u8", "/v/film-2.m3u8", "/hls/film-2/1080p.m3u8"];
-  expect((await play(elsewhere, SOON, SOON, 60_000, 45_000))[1]).toBe(`${HOME}/v/film-2.m3u8`);
+  }, HANGS);
+
+  test("and where the qualities are entries of their own, the button keeps to the next master", async () => {
+    const urls = ["/v/film-1.m3u8", "/hls/film-1/720p.m3u8", "/hls/film-1/en.m3u8", "/v/film-2.m3u8", "/hls/film-2/1080p.m3u8"];
+    expect((await play(urls, SOON, SOON, 60_000, 45_000))[1]).toBe(`${HOME}/v/film-2.m3u8`);
+  });
 });
 
 test("a video without a master is none of video-1 or track-1 because of a word nobody knows", async () => {
