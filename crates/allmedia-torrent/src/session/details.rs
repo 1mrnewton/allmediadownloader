@@ -87,8 +87,6 @@ pub(super) struct Seeker {
     /// The caller has asked for a pause and not for the end of it. So the
     /// torrent does not go on when it has all it needs to start.
     is_paused: bool,
-    /// The names of peers in the link, on their way to addresses.
-    names: JoinSet<Vec<SocketAddr>>,
     /// The storage in the folder that the caller named.
     storage: JoinSet<Result<TorrentStorage, Error>>,
 }
@@ -101,7 +99,6 @@ impl Seeker {
             channels,
             phase: Phase::Paused,
             is_paused: false,
-            names: JoinSet::new(),
             storage: JoinSet::new(),
         }
     }
@@ -133,9 +130,6 @@ impl Seeker {
                     None => break Next::Stop(None),
                 },
                 news = self.crowd.next(true) => self.crowd.take(news),
-                Some(peers) = self.names.join_next() => {
-                    self.crowd.add_peers(PeerSource::Caller, peers.unwrap_or_default());
-                }
                 Some(opened) = self.storage.join_next() => {
                     match opened.unwrap_or(Err(Error::Crashed)) {
                         Ok(storage) => {
@@ -176,7 +170,7 @@ impl Seeker {
                 continue;
             }
             let peer = peer.clone();
-            self.names.spawn(async move {
+            self.crowd.look_up(async move {
                 match timeout(RESOLVE, lookup_host(&peer)).await {
                     Ok(Ok(found)) => found.take(4).collect(),
                     _ => {
@@ -392,7 +386,6 @@ impl Seeker {
 
     /// Leaves nothing behind.
     async fn finish(mut self, answer: Option<oneshot::Sender<()>>) {
-        self.names.shutdown().await;
         self.storage.shutdown().await;
         self.leave();
         self.publish();
@@ -406,5 +399,108 @@ impl Seeker {
         if let Some(answer) = answer {
             let _ = answer.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::{Notify, Semaphore, mpsc, watch};
+
+    use super::super::bans::Bans;
+    use super::super::config::{SeedLimit, Timing};
+    use super::super::crowd::{Setup, Shared};
+    use super::super::disk::Places;
+    use super::super::handle::TorrentHandle;
+    use super::super::listener::Torrents;
+    use super::*;
+    use crate::storage::MemoryStorage;
+    use crate::{InfoHash, PeerId};
+
+    const INFO: &[u8] =
+        b"d6:lengthi5e4:name1:a12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
+
+    /// A torrent that knows nobody, and what the caller holds of it.
+    fn seeker(info_hash: InfoHash) -> (Seeker, TorrentHandle) {
+        let shared = Shared {
+            peer_id: PeerId::new([1; 20]),
+            port: 1,
+            connections: Arc::new(Semaphore::new(9)),
+            bans: Arc::new(Bans::new()),
+            disk: Places::new(1),
+            max_peers: 9,
+            max_peers_per_ip: 9,
+            disk_queue: 9,
+            timing: Timing::default(),
+        };
+        let setup = Setup {
+            info_hash,
+            is_private: false,
+            peers: Vec::new(),
+            down: None,
+            up: None,
+            announcer: None,
+            dht: None,
+        };
+        let (to_commands, commands) = mpsc::channel(1);
+        let (to_arrivals, arrivals) = mpsc::channel(1);
+        let stats = watch::Sender::new(TorrentStats::new(TorrentState::Paused, 0));
+        let channels = Channels {
+            commands,
+            stats,
+            last_state: Arc::default(),
+            metainfo: Arc::default(),
+        };
+        let handle = TorrentHandle {
+            info_hash,
+            commands: to_commands,
+            stats: channels.stats.subscribe(),
+            last_state: channels.last_state.clone(),
+            metainfo: channels.metainfo.clone(),
+        };
+        let torrents = Arc::new(Torrents::default());
+        let place = torrents.enter(info_hash, handle.clone(), to_arrivals);
+        let crowd = Crowd::new(setup, shared, place.unwrap(), arrivals);
+        let wanted = Wanted {
+            link: Magnet::new(info_hash),
+            folder: None,
+            files: Vec::new(),
+            resume: Vec::new(),
+            options: Options {
+                is_sequential: false,
+                seed_limit: SeedLimit::NONE,
+                upload_slots: 1,
+            },
+        };
+        (Seeker::new(wanted, crowd, channels), handle)
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_found_after_the_start_still_counts() {
+        let info = Info::from_bytes(INFO).unwrap();
+        let (mut seeker, handle) = seeker(info.info_hash());
+        let answer = Arc::new(Notify::new());
+        let waits = answer.clone();
+        seeker.crowd.look_up(async move {
+            waits.notified().await;
+            vec![SocketAddr::from(([127, 0, 0, 1], 9))]
+        });
+        // The details have come before, and the torrent begins.
+        let storage = Arc::new(MemoryStorage::new(&info, Selection::all()).unwrap());
+        let metainfo = Metainfo::from_magnet(info, &seeker.wanted.link).unwrap();
+        seeker.channels.metainfo.set(metainfo).unwrap();
+        let torrent = seeker.into_torrent(storage.into(), Vec::new()).unwrap();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(torrent.run(true));
+        handle.pause().await.unwrap();
+        assert_eq!(handle.stats().addresses, 0);
+
+        answer.notify_one();
+        let mut stats = handle.stats.clone();
+        let known = stats.wait_for(|stats| stats.addresses == 1);
+        timeout(RESOLVE, known).await.unwrap().unwrap();
+        handle.stop().await.unwrap();
+        tasks.shutdown().await;
     }
 }

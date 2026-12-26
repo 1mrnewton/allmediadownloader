@@ -99,6 +99,8 @@ pub(super) enum News {
     Dialled(Dialled),
     Trackers(Report),
     Dht(dht::Report),
+    /// The addresses of a peer that the caller named by its host.
+    Found(Vec<SocketAddr>),
     /// A task broke off, and there is nothing to be done about it.
     Nothing,
 }
@@ -140,6 +142,8 @@ pub(super) struct Crowd {
     addresses: Addresses,
     /// So many of the bans of the session are known to `addresses`.
     bans_noted: u64,
+    /// Names of peers on their way to addresses.
+    lookups: JoinSet<Vec<SocketAddr>>,
     dials: JoinSet<Dialled>,
     /// All attempts ever.
     dialled: u64,
@@ -214,6 +218,7 @@ impl Crowd {
             to_events,
             addresses: Addresses::new(shared.timing.redial),
             bans_noted: 0,
+            lookups: JoinSet::new(),
             dials: JoinSet::new(),
             dialled: 0,
             is_dial_due: false,
@@ -322,6 +327,7 @@ impl Crowd {
             Some(dialled) = self.dials.join_next() => {
                 dialled.map_or(News::Nothing, News::Dialled)
             }
+            Some(found) = self.lookups.join_next() => News::Found(found.unwrap_or_default()),
             Some(report) = self.reports.recv() => News::Trackers(report),
             Some(report) = self.dht_reports.recv() => News::Dht(report),
             // The owner looks at the time now and then, and asks again.
@@ -357,6 +363,7 @@ impl Crowd {
                     self.add_peer(PeerSource::Dht, peer);
                 }
             }
+            News::Found(peers) => self.add_peers(PeerSource::Caller, peers),
             News::Nothing => {}
         }
     }
@@ -444,6 +451,15 @@ impl Crowd {
         for peer in peers {
             self.add_peer(source, peer);
         }
+    }
+
+    /// Takes the peers that `lookup` gives, whenever that is, as named by the
+    /// caller.
+    pub(super) fn look_up(
+        &mut self,
+        lookup: impl Future<Output = Vec<SocketAddr>> + Send + 'static,
+    ) {
+        self.lookups.spawn(lookup);
     }
 
     /// True if it is a new one that can be dialled.
@@ -817,8 +833,10 @@ impl Crowd {
 
     // The end.
 
-    /// Ends the tasks that move bytes. The crowd is closed already.
+    /// Ends the tasks that move bytes, and those that look for the addresses
+    /// of names. The crowd is closed already.
     pub(super) async fn hang_up(&mut self) {
+        self.lookups.shutdown().await;
         self.wires.shutdown().await;
     }
 
