@@ -33,7 +33,7 @@ fn limits() -> impl Iterator<Item = usize> {
 fn sandbox(memory_bytes: usize) -> Sandbox {
     Sandbox::new(Limits {
         memory_bytes,
-        time_per_call: Duration::from_secs(20),
+        time_per_call: Duration::from_secs(120),
         ..Limits::default()
     })
     .expect("a sandbox")

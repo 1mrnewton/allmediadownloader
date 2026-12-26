@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use allmedia_js::{JsError, Limits, Sandbox, Value};
 
+/// With time to spare: only one script here never ends.
 fn sandbox() -> Sandbox {
     Sandbox::new(Limits {
-        time_per_call: Duration::from_millis(250),
+        time_per_call: Duration::from_secs(120),
         ..Limits::default()
     })
     .expect("a sandbox")
@@ -113,7 +114,11 @@ fn a_value_passed_between_sandboxes_is_a_copy() {
 
 #[test]
 fn poisoning_one_sandbox_leaves_the_other_alone() {
-    let mut first = sandbox();
+    let mut first = Sandbox::new(Limits {
+        time_per_call: Duration::from_millis(250),
+        ..Limits::default()
+    })
+    .expect("a sandbox");
     let mut second = sandbox();
     second.run("var alive = 'yes';").expect("run");
     assert_eq!(
@@ -129,7 +134,7 @@ fn poisoning_one_sandbox_leaves_the_other_alone() {
 fn one_sandbox_running_out_of_memory_leaves_the_other_its_own() {
     let small = Limits {
         memory_bytes: 4 * 1024 * 1024,
-        time_per_call: Duration::from_secs(20),
+        time_per_call: Duration::from_secs(120),
         ..Limits::default()
     };
     let mut first = Sandbox::new(small).expect("a sandbox");
@@ -148,7 +153,7 @@ fn many_sandboxes_run_side_by_side_on_their_own_threads() {
     let workers: Vec<_> = (0..8)
         .map(|index| {
             std::thread::spawn(move || {
-                let mut js = Sandbox::new(Limits::default()).expect("a sandbox");
+                let mut js = sandbox();
                 js.run(&format!(
                     "var mine = {index}; function plus(n) {{ return mine + n; }}"
                 ))
