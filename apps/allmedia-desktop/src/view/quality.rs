@@ -42,7 +42,7 @@ pub(super) fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreE
             info,
             pick: Err(why),
             ..
-        } if is_out_of_reach(&info) => return Err(CoreError::Failed(why)),
+        } if is_out_of_reach(&info, why.kind) => return Err(CoreError::Failed(why)),
         // There is no sheet for several videos yet. So every one of them is
         // taken, as where there is no window.
         Inspection::Playlist(list) => Found::Take(CoreChoice::Items {
@@ -58,13 +58,37 @@ pub(super) fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreE
     })
 }
 
-/// Whether nothing can be had where the core could not pick by itself. It
-/// tries every format that is whole. Only a picture and a sound can still be
-/// taken without each other.
-fn is_out_of_reach(info: &MediaInfo) -> bool {
-    let is_whole = |format: &Format| format.kind == FormatKind::Muxed;
-    let has_no_part = info.formats.iter().all(|f| is_dash(f) || is_whole(f));
-    info.drm || has_no_part
+/// Whether nothing at all can be had where the core could not pick by itself,
+/// for this reason. When that is not certain a sheet opens: a choice too many
+/// is refused in it, but a video that is said to have failed can't be chosen.
+fn is_out_of_reach(info: &MediaInfo, why: FailureKind) -> bool {
+    if info.drm {
+        return true;
+    }
+    let left = || info.formats.iter().filter(|format| !is_dash(format));
+    if left().any(|format| format.protocol == Protocol::Http) {
+        // A file can be had, whatever became of the streams beside it.
+        return false;
+    }
+    if info.is_live {
+        return true;
+    }
+    if is_for_now(why) {
+        // The core went no further than the first stream whose server did not
+        // answer. It has not asked for the others.
+        return left().count() < 2;
+    }
+    // It has tried every stream that is whole. A picture and a sound can still
+    // be taken without each other.
+    left().all(|format| format.kind == FormatKind::Muxed)
+}
+
+/// Whether it can be otherwise in a minute.
+fn is_for_now(why: FailureKind) -> bool {
+    matches!(
+        why,
+        FailureKind::Network | FailureKind::Server | FailureKind::RateLimited
+    )
 }
 
 /// A part of a DASH stream, which the core can't take yet.
@@ -252,6 +276,7 @@ fn reason(kind: FailureKind) -> Reason {
         FailureKind::Drm => Reason::Protected,
         FailureKind::NeedsStreams => Reason::Other("Not supported yet".into()),
         FailureKind::Other => Reason::not_offered(),
+        kind if is_for_now(kind) => Reason::Other("Can’t be reached now".into()),
         _ => Reason::Other("Can’t be downloaded".into()),
     }
 }
@@ -292,6 +317,7 @@ fn pick_another(kind: FailureKind) -> &'static str {
             "This quality is DRM-protected and can’t be downloaded. Pick another one."
         }
         FailureKind::Other => "This quality isn’t offered for this video. Pick another one.",
+        kind if is_for_now(kind) => "This quality can’t be reached right now. Pick another one.",
         _ => "The app can’t download this quality. Pick another one.",
     }
 }
@@ -357,29 +383,76 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nothing_can_be_had_where_no_whole_format_can() {
-        let of = |protocol, kind| Format {
+    /// Formats of these kinds, one of each.
+    fn media_of(formats: &[(Protocol, FormatKind)]) -> MediaInfo {
+        let of = |(at, &(protocol, kind)): (usize, &(Protocol, FormatKind))| Format {
             protocol,
-            ..format("a", kind, None)
+            ..format(&at.to_string(), kind, None)
         };
+        media(formats.iter().enumerate().map(of).collect())
+    }
+
+    #[test]
+    fn nothing_can_be_had_where_no_whole_stream_can() {
         // Streams that only ffmpeg can put together, or that are protected:
         // the core has tried each.
-        let streams = vec![
-            of(Protocol::Hls, FormatKind::Muxed),
-            of(Protocol::Dash, FormatKind::VideoOnly),
-        ];
-        assert!(is_out_of_reach(&media(streams)));
-        assert!(is_out_of_reach(&media(Vec::new())));
-
-        // These two can't be joined, but each is a file.
-        let parts = media(vec![
-            of(Protocol::Http, FormatKind::VideoOnly),
-            of(Protocol::Http, FormatKind::AudioOnly),
+        let streams = media_of(&[
+            (Protocol::Hls, FormatKind::Muxed),
+            (Protocol::Hls, FormatKind::Muxed),
+            (Protocol::Dash, FormatKind::VideoOnly),
         ]);
-        assert!(!is_out_of_reach(&parts));
+        assert!(is_out_of_reach(&streams, FailureKind::NeedsFfmpeg));
+        assert!(is_out_of_reach(&media(Vec::new()), FailureKind::NoMedia));
+        // It joins these no more, but may take one of them.
+        let parts = media_of(&[
+            (Protocol::Hls, FormatKind::VideoOnly),
+            (Protocol::Hls, FormatKind::AudioOnly),
+        ]);
+        assert!(!is_out_of_reach(&parts, FailureKind::NeedsFfmpeg));
+        // Of a live page it takes no stream, whatever is in it.
+        let live = MediaInfo {
+            is_live: true,
+            ..parts
+        };
+        assert!(is_out_of_reach(&live, FailureKind::Unsupported));
+    }
+
+    #[test]
+    fn a_file_can_be_had_whatever_became_of_the_streams() {
+        let mut info = media_of(&[
+            (Protocol::Hls, FormatKind::Muxed),
+            (Protocol::Http, FormatKind::Muxed),
+        ]);
+        for why in [
+            FailureKind::Network,
+            FailureKind::Server,
+            FailureKind::RateLimited,
+            FailureKind::Drm,
+            FailureKind::Other,
+        ] {
+            assert!(!is_out_of_reach(&info, why), "{why:?}");
+        }
+        info.is_live = true;
+        assert!(!is_out_of_reach(&info, FailureKind::Unsupported));
         // Under protection there is nothing, whatever it is.
-        assert!(is_out_of_reach(&MediaInfo { drm: true, ..parts }));
+        info.drm = true;
+        assert!(is_out_of_reach(&info, FailureKind::Drm));
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_says_nothing_of_the_other_streams() {
+        const STREAM: (Protocol, FormatKind) = (Protocol::Hls, FormatKind::Muxed);
+        for why in [
+            FailureKind::Network,
+            FailureKind::Server,
+            FailureKind::RateLimited,
+        ] {
+            assert!(!is_out_of_reach(&media_of(&[STREAM; 2]), why), "{why:?}");
+            assert!(is_out_of_reach(&media_of(&[STREAM]), why), "{why:?}");
+            // The app can't take the other one at all.
+            let dash = (Protocol::Dash, FormatKind::VideoOnly);
+            assert!(is_out_of_reach(&media_of(&[STREAM, dash]), why), "{why:?}");
+        }
     }
 
     /// The ids a preset is sure to take.
@@ -541,6 +614,7 @@ mod tests {
             FailureKind::Drm,
             FailureKind::Other,
             FailureKind::NoMedia,
+            FailureKind::Network,
         ] {
             let text = pick_another(kind);
             assert!(text.ends_with("Pick another one."), "{text}");

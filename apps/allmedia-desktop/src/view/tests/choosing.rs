@@ -3,6 +3,7 @@
 
 use std::{
     fs,
+    net::TcpListener,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -765,6 +766,44 @@ fn no_sheet_opens_for_what_cannot_be_downloaded_at_all(cx: &mut TestAppContext) 
     let sentence = "This video is DRM-protected and can’t be downloaded.";
     assert_eq!(screen.why(id), sentence);
     assert!(!screen.read(|view| view.choosing.is_open()));
+}
+
+#[gpui::test]
+fn a_file_beside_a_stream_on_a_dead_server_can_be_chosen(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-dead-stream");
+    let gone = {
+        // Nobody listens there once this is closed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/high.m3u8", listener.local_addr().unwrap())
+    };
+    let stream = Format {
+        protocol: Protocol::Hls,
+        ..format("high", 1080, &Url::parse(&gone).unwrap())
+    };
+    let low = ground.server.add_file("/low.mp4", 60_000, "\"v1\"");
+    let file = format("low", 360, &ground.server.url_for("/low.mp4"));
+    let site = Site::with(vec![stream, file]);
+    let mut config = site.config(&ground);
+    // What the app itself takes streams with. It asks the server once.
+    config.media = None;
+    config.net.retry.max_attempts = 1;
+    let mut screen = open_on(ground, config, cx);
+
+    screen.paste("talk");
+    let id = screen.until_waits("talk");
+    let sheet = screen.until_sheet("talk");
+    assert_eq!(screen.state(id), Some("Choose quality"));
+    // The best is the stream, so the next preset down is chosen: the file.
+    let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+    assert_eq!(chosen, Some(Choice::Preset(Preset::UpTo(720))));
+    let facts = sheet.read_with(screen.cx, |sheet, _| sheet.facts());
+    assert_eq!(facts[1], "360p · MP4");
+    screen.keys("tab space shift-tab");
+    screen.keys("down down down down down down down");
+    let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+    assert_eq!(chosen, Some(Choice::Format("low".into())));
+    screen.keys("enter");
+    assert!(screen.file(id) == *low);
 }
 
 #[gpui::test]
