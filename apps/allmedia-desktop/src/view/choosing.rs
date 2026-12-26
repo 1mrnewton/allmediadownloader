@@ -12,7 +12,8 @@ use std::{
 };
 
 use allmedia_core::{
-    Choice as CoreChoice, CoreError, CoreEvent, FailureKind, Inspection, JobId, JobState,
+    Choice as CoreChoice, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
+    JobId, JobState,
 };
 use gpui::{
     App, Context, DismissEvent, Entity, FocusHandle, Focusable, Subscription, Task, Window,
@@ -258,7 +259,7 @@ impl MainView {
             let _ = this.update(cx, |this, cx| match e {
                 // The link was a list when it was added, and is a file now.
                 CoreError::NotAllowed(why) => {
-                    this.fail(id, FailureKind::FormatGone, why.to_owned(), cx);
+                    this.fail(id, failure(FailureKind::FormatGone, why.to_owned()), cx);
                 }
                 e => this.cannot_ask(id, &e, cx),
             });
@@ -273,30 +274,36 @@ impl MainView {
     /// list.
     fn cannot_ask(&mut self, id: JobId, error: &CoreError, cx: &mut Context<Self>) {
         match error {
-            CoreError::Failed(why) => self.fail(id, why.kind, why.message.clone(), cx),
-            // More items than the core makes downloads of.
-            CoreError::InvalidItems(why) => {
-                self.fail(id, FailureKind::Unsupported, why.clone(), cx);
+            CoreError::Failed(why) => {
+                self.fail(id, why.clone(), cx);
+            }
+            CoreError::TooManyItems { .. } => {
+                let mut why = failure(FailureKind::Unsupported, error.to_string());
+                why.facts.list_too_long = true;
+                self.fail(id, why, cx);
             }
             // It is gone or settled, or the app is closing. News of that is
             // on its way.
             CoreError::NoSuchJob(_) | CoreError::NotAllowed(_) | CoreError::Shutdown => {
                 self.leave_to_user(id, cx);
             }
-            other => self.fail(id, FailureKind::Other, other.to_string(), cx),
+            other => self.fail(id, failure(FailureKind::Other, other.to_string()), cx),
         }
     }
 
     /// Has the row say that the download failed. The core goes on waiting for
     /// an answer that nobody can give, and has no failure for that.
-    fn fail(&mut self, id: JobId, kind: FailureKind, reason: String, cx: &mut Context<Self>) {
+    fn fail(&mut self, id: JobId, why: Failure, cx: &mut Context<Self>) {
         let row = self.list.get(id);
         let Some(row) = row.filter(|row| row.job.details.awaiting_choice) else {
             return;
         };
         let mut job = row.job.clone();
-        job.state = JobState::Failed { reason };
-        job.details.failure = Some(kind);
+        job.state = JobState::Failed {
+            reason: why.message,
+        };
+        job.details.failure = Some(why.kind);
+        job.details.facts = why.facts;
         self.apply(CoreEvent::Changed(job), cx);
     }
 
@@ -624,5 +631,14 @@ fn stage(state: Option<State>) -> Stage {
         Some(State::FindingMedia) => Stage::Reading,
         Some(State::ChooseQuality) => Stage::Waits,
         _ => Stage::Settled,
+    }
+}
+
+/// A failure of this window's own.
+fn failure(kind: FailureKind, message: String) -> Failure {
+    Failure {
+        kind,
+        message,
+        facts: FailureFacts::default(),
     }
 }
