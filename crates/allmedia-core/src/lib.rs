@@ -308,6 +308,18 @@ impl Default for AddRequest {
     }
 }
 
+/// The downloads that one call of [`CoreHandle::add_many`] has added.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Batch {
+    /// What [`JobDetails::batch`] says for each of them. No two batches in
+    /// the list have the same one, and it is kept across restarts.
+    pub number: u64,
+    /// One for each request, in their order: the job, or why this one was
+    /// not added.
+    pub jobs: Vec<Result<JobId, CoreError>>,
+}
+
 /// Whether the user chooses what to download of a link
 /// ([`AddRequest::ask`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -442,6 +454,11 @@ pub struct JobDetails {
     pub folder: Option<PathBuf>,
     /// The list this job is an item of.
     pub playlist: Option<PlaylistPlace>,
+    /// The number of the links that were added together with this one
+    /// ([`CoreHandle::add_many`]). `None` for a link that was added alone. An
+    /// item of a list has none, for it was not added: what stood in the
+    /// batch was the list.
+    pub batch: Option<u64>,
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
 }
@@ -499,6 +516,7 @@ pub enum CoreEvent {
 
 pub(crate) enum Command {
     Add(AddRequest, oneshot::Sender<Result<JobId, CoreError>>),
+    AddMany(Vec<AddRequest>, oneshot::Sender<Batch>),
     Pause(JobId, oneshot::Sender<Result<(), CoreError>>),
     Resume(JobId, oneshot::Sender<Result<(), CoreError>>),
     Remove {
@@ -637,6 +655,17 @@ impl CoreHandle {
     /// [`AddRequest::format`] that doesn't parse.
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
         self.ask(|r| Command::Add(request, r)).await?
+    }
+
+    /// Adds links that belong together, such as those pasted in one go. They
+    /// are in the list in this order, and none starts before all are added.
+    /// A window can tell by [`JobDetails::batch`] whether all of them have
+    /// been read, before it asks about them together.
+    ///
+    /// One that [`CoreHandle::add`] would refuse doesn't keep the others
+    /// from being added: [`Batch::jobs`] says what became of each.
+    pub async fn add_many(&self, requests: Vec<AddRequest>) -> Result<Batch, CoreError> {
+        self.ask(|r| Command::AddMany(requests, r)).await
     }
 
     /// Pauses a job. Returns once the download has been told; its state

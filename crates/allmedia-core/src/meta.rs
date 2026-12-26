@@ -68,6 +68,9 @@ pub(crate) struct JobMeta {
     /// The user has chosen: `format` or `selector` is what they took.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) chosen: bool,
+    /// The batch it was added with ([`crate::JobDetails::batch`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) batch: Option<u64>,
     /// The list this job is an item of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) member: Option<Member>,
@@ -131,6 +134,7 @@ impl JobMeta {
             ask_as_set: field(id, &mut map, "ask_as_set").unwrap_or_default(),
             awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
             chosen: field(id, &mut map, "chosen").unwrap_or_default(),
+            batch: field(id, &mut map, "batch"),
             member: field(id, &mut map, "member"),
             item: field(id, &mut map, "item"),
             no_expand: field(id, &mut map, "no_expand").unwrap_or_default(),
@@ -200,6 +204,7 @@ mod tests {
             ask_as_set: true,
             awaiting_choice: true,
             chosen: true,
+            batch: Some(7),
             member: Some(Member {
                 parent: JobId::new(),
                 siblings: 2,

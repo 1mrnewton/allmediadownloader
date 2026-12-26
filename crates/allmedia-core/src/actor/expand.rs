@@ -41,7 +41,7 @@ use crate::{
     meta::JobMeta,
 };
 
-/// An event about a replacement that is still to be sent.
+/// An event about one of many jobs that is still to be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum News {
     Added(JobId),
@@ -200,7 +200,7 @@ impl Actor {
         }
     }
 
-    /// Tells the UIs of the next few jobs that took another's place. Runs on
+    /// Tells the UIs of the next few jobs that came with many. Runs on
     /// the progress tick.
     pub(super) fn announce_news(&mut self) {
         if self.news.is_empty() {

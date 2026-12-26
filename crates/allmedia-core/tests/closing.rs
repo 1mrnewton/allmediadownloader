@@ -72,6 +72,13 @@ fn every_call(core: &CoreHandle, id: JobId, link: &str) -> Vec<(&'static str, Ca
             ),
         ),
         (
+            "add_many",
+            call(core, move |core| async move {
+                core.add_many(vec![AddRequest::new("https://site.example/a")])
+                    .await
+            }),
+        ),
+        (
             "set_folder",
             call(core, move |core| async move {
                 core.set_folder(id, "/tmp/elsewhere").await

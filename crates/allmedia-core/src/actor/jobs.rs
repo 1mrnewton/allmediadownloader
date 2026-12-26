@@ -11,9 +11,9 @@ use allmedia_store::{JobId, JobRecord, JobState};
 use tokio::{task::JoinSet, time::Instant};
 use tracing::{info, warn};
 
-use super::{Actor, Entry, Phase, save::Part};
+use super::{Actor, EVENTS_PER_TICK, Entry, Phase, expand::News, save::Part};
 use crate::{
-    AddRequest, Ask, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
+    AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
     choice::{Offer, Offering},
     list::checked,
     media::parse_selector,
@@ -34,8 +34,40 @@ const LOOKS: Duration = Duration::from_secs(5);
 
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
+        let added = self.add_one(req, None, true).await;
+        self.schedule().await;
+        added
+    }
+
+    /// Links that belong together, in one batch.
+    pub(super) async fn add_many(&mut self, requests: Vec<AddRequest>) -> Batch {
+        let number = self.next_batch;
+        // So many events at once would push others out of the channel.
+        let is_few = requests.len() <= EVENTS_PER_TICK;
+        let mut jobs = Vec::with_capacity(requests.len());
+        for request in requests {
+            jobs.push(self.add_one(request, Some(number), is_few).await);
+        }
+        if jobs.iter().any(Result::is_ok) {
+            self.next_batch = number.saturating_add(1);
+        }
+        self.schedule().await;
+        Batch { number, jobs }
+    }
+
+    /// The caller calls `schedule()` when all are added. Unless they are to
+    /// be told `at_once`, the UIs hear of this one when its turn comes.
+    async fn add_one(
+        &mut self,
+        req: AddRequest,
+        batch: Option<u64>,
+        at_once: bool,
+    ) -> Result<JobId, CoreError> {
         let url = parse_link(&req.url)?;
-        let mut meta = JobMeta::default();
+        let mut meta = JobMeta {
+            batch,
+            ..JobMeta::default()
+        };
         if let Some(selector) = req.format.as_deref().map(str::trim)
             && !selector.is_empty()
         {
@@ -68,11 +100,13 @@ impl Actor {
         self.order.push(id);
         let mut entry = Entry::new(rec, meta);
         entry.replace = replace;
+        entry.is_told = at_once;
         self.jobs.insert(id, entry);
-        if let Some(v) = self.view_to_send(id) {
+        if !at_once {
+            self.news.push_back(News::Added(id));
+        } else if let Some(v) = self.view_to_send(id) {
             self.emit(CoreEvent::Added(v));
         }
-        self.schedule().await;
         Ok(id)
     }
 

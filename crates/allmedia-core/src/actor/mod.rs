@@ -48,7 +48,7 @@
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
 //!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait;
 //!    whatever resumes jobs leaves it alone.
-//! 10. Jobs that took the place of another are told to the UIs little by
+//! 10. Jobs that took the place of another, or came by the hundred, are told to the UIs little by
 //!     little (`announce_news`). Until its `Added` was sent (`is_told`), a job
 //!     sends no other event but `Removed`.
 
@@ -102,7 +102,7 @@ use crate::{
 };
 
 /// The most jobs whose new place in the queue is told at one time, and the
-/// most that are told to have taken another's place.
+/// most that are told to be there when many come at once.
 const EVENTS_PER_TICK: usize = 200;
 
 struct Entry {
@@ -252,9 +252,11 @@ pub(crate) struct Actor {
     /// Some jobs' place in the queue may not be the one the UIs were told.
     queue_moved: bool,
     /// What the UIs are still to be told about jobs that took another's
-    /// place, in this order.
+    /// place, or came with many others, in this order.
     news: VecDeque<News>,
     next_generation: u64,
+    /// The number of the next [`crate::Batch`].
+    next_batch: u64,
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
     shutdown: Option<Closing>,
@@ -334,6 +336,8 @@ impl Actor {
             jobs.insert(rec.id, Entry::new(rec, meta));
         }
         info!(jobs = order.len(), "core loaded");
+        let batches = jobs.values().filter_map(|entry: &Entry| entry.meta.batch);
+        let next_batch = batches.max().map_or(1, |last| last.saturating_add(1));
 
         let (itx, irx) = mpsc::unbounded_channel();
         let mut actor = Self {
@@ -349,6 +353,7 @@ impl Actor {
             queue_moved: false,
             news: VecDeque::new(),
             next_generation: 0,
+            next_batch,
             itx,
             irx,
             shutdown: None,
@@ -433,6 +438,9 @@ impl Actor {
         match cmd {
             Command::Add(req, reply) => {
                 let _ = reply.send(self.add(req).await);
+            }
+            Command::AddMany(requests, reply) => {
+                let _ = reply.send(self.add_many(requests).await);
             }
             Command::Pause(id, reply) => {
                 let r = self.pause(id).await;
@@ -846,6 +854,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 index: m.path.last().copied().unwrap_or_default(),
                 count: m.count,
             }),
+            batch: meta.batch,
             completed_at: rec.completed_at,
         },
     }
