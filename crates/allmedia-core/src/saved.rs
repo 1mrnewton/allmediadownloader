@@ -3,11 +3,14 @@
 use std::{io::ErrorKind, path::Path};
 
 use allmedia_assemble::ResumeRecord;
-use allmedia_engine::ResumeState;
+use allmedia_engine::{RangeProgress, ResumeState, Segment};
 use allmedia_store::JobId;
 use serde::{Deserialize, Serialize};
 
-use crate::naming::{is_empty_file, part_path, work_path};
+use crate::{
+    naming::{is_empty_file, part_path, work_path},
+    ranges::{JobRange, job_ranges},
+};
 
 /// How far a download is. The store keeps it as text in its `resume`
 /// column.
@@ -61,6 +64,20 @@ impl Saved {
         match self {
             Self::File(state) => state.downloaded(),
             Self::Parts(record) => record.downloaded(),
+        }
+    }
+
+    /// Which bytes those are. `None` where a part is a stream, or not begun.
+    pub(crate) fn ranges(&self) -> Option<Vec<JobRange>> {
+        match self {
+            Self::File(state) => {
+                let at_rest = |segment: &Segment| RangeProgress {
+                    segment: *segment,
+                    is_receiving: false,
+                };
+                Some(job_ranges(state.segments.iter().map(at_rest)))
+            }
+            Self::Parts(record) => record.ranges().map(job_ranges),
         }
     }
 

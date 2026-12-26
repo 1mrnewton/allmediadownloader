@@ -606,6 +606,7 @@ impl Actor {
             entry.rec.total = update.total;
             entry.rec.downloaded = update.downloaded;
             entry.rec.resume = update.resume;
+            entry.read_ranges();
             // Of parts that were left by an earlier run, when this one ended
             // before it had anything to do with them.
             let useless = entry.rec.dest.clone().filter(|_| data == Data::Useless);

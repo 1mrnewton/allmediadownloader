@@ -60,6 +60,7 @@ mod shutdown;
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -80,13 +81,14 @@ use shutdown::{Closing, SHUTDOWN_GRACE};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
-    JobDetails, JobView, PlaylistPlace, Settings,
+    JobDetails, JobRange, JobView, PlaylistPlace, Settings,
     choice::Offer,
     failure::{DiskProblem, RunFailure},
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
     pick::Playlists,
+    ranges::{held, share},
     saved::Saved,
     source::raised,
     task::{Internal, RunControl},
@@ -105,6 +107,9 @@ struct Entry {
     /// What the core has learned about the job. `rec.meta` is its saved
     /// form.
     meta: JobMeta,
+    /// What `rec.resume` says is on disk. The list of jobs is told often, and
+    /// the text is not read again for it.
+    ranges: Option<Arc<[JobRange]>>,
     /// What there is to choose, while the job waits for that choice.
     offer: Offer,
     run: Option<Run>,
@@ -124,9 +129,10 @@ struct Entry {
 
 impl Entry {
     fn new(rec: JobRecord, meta: JobMeta) -> Self {
-        Self {
+        let mut entry = Self {
             rec,
             meta,
+            ranges: None,
             offer: Offer::default(),
             run: None,
             meter: SpeedMeter::new(),
@@ -134,7 +140,24 @@ impl Entry {
             removing: None,
             told_position: None,
             is_told: true,
-        }
+        };
+        entry.read_ranges();
+        entry
+    }
+
+    /// After every change of `rec.resume`.
+    fn read_ranges(&mut self) {
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok()?.ranges();
+        share(&mut self.ranges, saved());
+    }
+
+    /// See [`JobDetails::ranges`]. What was saved can be away with its disk,
+    /// and then the job has nothing.
+    fn ranges(&self) -> Option<Arc<[JobRange]>> {
+        let ranges = self.ranges.as_ref()?;
+        let is_all = held(ranges) == self.rec.downloaded;
+        let is_complete = self.rec.state == JobState::Completed;
+        (is_all && !is_complete).then(|| ranges.clone())
     }
 
     /// Waiting in the queue for a free slot.
@@ -791,6 +814,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 false => FailureFacts::default(),
             },
             out_of_reach: entry.out_of_reach(),
+            ranges: entry.ranges(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {

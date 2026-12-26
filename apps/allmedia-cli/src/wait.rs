@@ -134,6 +134,7 @@ mod tests {
                     speed,
                     connections: 1,
                     eta_secs: None,
+                    ranges: None,
                 };
                 said = flow.silence(&p, start + Duration::from_secs(secs));
             }

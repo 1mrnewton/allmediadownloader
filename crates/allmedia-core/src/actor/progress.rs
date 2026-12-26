@@ -7,7 +7,7 @@ use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::warn;
 
 use super::{Actor, Phase, Run, save::Part};
-use crate::{CoreEvent, JobProgress, saved::Saved};
+use crate::{CoreEvent, JobProgress, ranges::share, saved::Saved};
 
 impl Actor {
     pub(super) fn emit_progress(&mut self) {
@@ -23,11 +23,11 @@ impl Actor {
             let Some(Run {
                 phase: Phase::Downloading(control),
                 ..
-            }) = &entry.run
+            }) = &mut entry.run
             else {
                 continue;
             };
-            let p = control.progress();
+            let (p, ranges) = control.watch();
             let speed = entry.meter.sample(now, p.downloaded);
             batch.push(JobProgress {
                 id: *id,
@@ -36,6 +36,7 @@ impl Actor {
                 speed,
                 connections: p.connections,
                 eta_secs: entry.meter.eta_secs(&p),
+                ranges,
             });
         }
         if !batch.is_empty() {
@@ -97,6 +98,7 @@ impl Actor {
             entry.rec.total = update.total;
             entry.rec.downloaded = update.downloaded;
             entry.rec.resume.clone_from(&update.resume);
+            share(&mut entry.ranges, saved.and_then(|saved| saved.ranges()));
             updates.push((entry.rec.id, update));
         }
         if updates.is_empty() {

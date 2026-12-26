@@ -75,6 +75,7 @@ mod media;
 mod meta;
 mod naming;
 mod pick;
+mod ranges;
 mod saved;
 mod source;
 mod task;
@@ -100,6 +101,7 @@ pub use error::CoreError;
 pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
 pub use media::Inspection;
 pub use meta::FormatPick;
+pub use ranges::JobRange;
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot},
@@ -347,6 +349,12 @@ pub struct JobDetails {
     /// goes on from there; if not, that starts over. So this is no progress
     /// to promise, and no job to throw away as one that has nothing.
     pub out_of_reach: Option<u64>,
+    /// Which of the [`JobView::downloaded`] bytes are on disk, as they were
+    /// last saved; they add up to that number. For a job that is not
+    /// running: one that runs tells it anew with each
+    /// [`JobProgress::ranges`]. `None` for a stream, whose size is not known
+    /// before its end, for a job that has not begun, and for a complete one.
+    pub ranges: Option<Arc<[JobRange]>>,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
@@ -374,9 +382,11 @@ pub struct PlaylistPlace {
 }
 
 /// Live numbers for one running job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobProgress {
     pub id: JobId,
+    /// 0 with no `connections` and no `ranges` while the server is still to
+    /// answer: a job that goes on has what [`JobView::downloaded`] says.
     pub downloaded: u64,
     /// The size; of a stream an estimate until its last piece has come, so
     /// it can move.
@@ -386,6 +396,13 @@ pub struct JobProgress {
     pub speed: u64,
     pub connections: u16,
     pub eta_secs: Option<u64>,
+    /// Which bytes are on disk and where more are being written, in the
+    /// order of the file. They never overlap and add up to `downloaded`.
+    /// There are 64 at the most: of more, the smallest gaps are closed.
+    ///
+    /// The list is shared, and the same as in the event before while nothing
+    /// has changed. `None` for a stream, and for a file of unknown size.
+    pub ranges: Option<Arc<[JobRange]>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

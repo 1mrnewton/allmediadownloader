@@ -841,6 +841,7 @@ fn the_buttons_over_a_row_hide_all_of_the_time_behind_them(cx: &mut TestAppConte
             speed: 1023 << 20,
             connections: 8,
             eta_secs: Some(eta_secs),
+            ranges: None,
         }]));
         let today = screen.read(|view| view.today);
         let shown = screen.read(|view| view.list.get(id).unwrap().rate_text(today));

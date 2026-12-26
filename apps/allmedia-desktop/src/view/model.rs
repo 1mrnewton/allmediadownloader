@@ -1425,6 +1425,7 @@ mod tests {
             speed: 300,
             connections: 4,
             eta_secs: Some(2),
+            ranges: None,
         }])
     }
 
