@@ -27,7 +27,7 @@ use crate::sheet::{Choice, FormatSheet, Message, Offer, Options, Preset, SheetEv
 
 /// The sheet of the window and what leads to it.
 pub(super) struct Choosing {
-    questions: Questions,
+    pub(super) questions: Questions,
     /// The downloads that the window looks into or answers for. Dropped, a
     /// look is forgotten.
     looks: HashMap<JobId, Task<()>>,

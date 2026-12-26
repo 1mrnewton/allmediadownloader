@@ -238,6 +238,26 @@ impl Screen<'_> {
         wait_for(core.add(request), PATIENCE).unwrap().unwrap()
     }
 
+    /// Adds links of the site as one command line does. No page is read
+    /// before the window knows of all of them. Then all are but the silent.
+    fn add_together(&mut self, site: &Site, videos: &[&str], silent: &[&'static str]) {
+        self.view.update(self.cx, |view, _| {
+            view.choosing.questions.take_all_together();
+        });
+        site.silence(&[""]);
+        let link = |video: &&str| {
+            let link = self.server.url_for(&format!("/watch/{video}"));
+            Link::new(link.to_string())
+        };
+        let links: Vec<Link> = videos.iter().map(link).collect();
+        let core = self.read_core();
+        let refused = wait_for(add_each(&core, links), PATIENCE).unwrap();
+        assert!(refused.is_none());
+        let count = videos.len();
+        self.until("the rows", |view| view.list.rows().len() == count);
+        site.silence(silent);
+    }
+
     /// Writes into the field without adding it.
     fn write(&mut self, text: &str) {
         self.cx
@@ -613,18 +633,8 @@ fn the_banner_goes_through_all_that_wait(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn links_opened_together_are_asked_about_together(cx: &mut TestAppContext) {
-    let (mut screen, _site) = open_site("choose-batch", cx);
-    let core = screen.read_core();
-    let links = ["first", "second"].map(|video| {
-        Link::new(
-            screen
-                .server
-                .url_for(&format!("/watch/{video}"))
-                .to_string(),
-        )
-    });
-    let refused = wait_for(add_each(&core, links.to_vec()), PATIENCE).unwrap();
-    assert!(refused.is_none());
+    let (mut screen, site) = open_site("choose-batch", cx);
+    screen.add_together(&site, &["first", "second"], &[]);
     screen.until_sheet("first");
     screen.keys("escape");
     // That was about the first alone.
@@ -636,14 +646,8 @@ fn links_opened_together_are_asked_about_together(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_double_click_answers_one_sheet_and_not_the_next(cx: &mut TestAppContext) {
-    let (mut screen, _site) = open_site("choose-double-click", cx);
-    let core = screen.read_core();
-    let links = ["first", "second"].map(|video| {
-        let link = screen.server.url_for(&format!("/watch/{video}"));
-        Link::new(link.to_string())
-    });
-    let refused = wait_for(add_each(&core, links.to_vec()), PATIENCE).unwrap();
-    assert!(refused.is_none());
+    let (mut screen, site) = open_site("choose-double-click", cx);
+    screen.add_together(&site, &["first", "second"], &[]);
     screen.until_sheet("first");
     let first = screen.until_waits("first");
     let at = screen.place("primary").center();
@@ -834,14 +838,7 @@ fn a_video_added_together_with_a_list_is_asked_about(cx: &mut TestAppContext) {
         screen.server.url_for("/watch/its-first"),
         screen.server.url_for("/watch/its-second"),
     ]);
-    site.silence(&["alone", "its"]);
-    let core = screen.read_core();
-    let links = ["list", "alone"].map(|video| {
-        let link = screen.server.url_for(&format!("/watch/{video}"));
-        Link::new(link.to_string())
-    });
-    let refused = wait_for(add_each(&core, links.to_vec()), PATIENCE).unwrap();
-    assert!(refused.is_none());
+    screen.add_together(&site, &["list", "alone"], &["alone", "its"]);
     screen.until("the list's own", |view| view.list.rows().len() == 3);
     screen.a_while();
     // It waits for none of them.

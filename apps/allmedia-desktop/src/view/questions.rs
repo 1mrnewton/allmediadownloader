@@ -69,11 +69,24 @@ pub(super) enum Cancelled {
     KeepWaiting,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Questions {
     /// The batches of which something is still to be read.
     batches: Vec<Batch>,
     round: Option<Round>,
+    /// [`TOGETHER_MS`], but for a test that can't tell how long it takes to
+    /// add two links.
+    together_ms: u64,
+}
+
+impl Default for Questions {
+    fn default() -> Self {
+        Self {
+            batches: Vec::new(),
+            round: None,
+            together_ms: TOGETHER_MS,
+        }
+    }
 }
 
 /// Links that were added together, in that order.
@@ -93,11 +106,18 @@ struct Round {
 }
 
 impl Questions {
+    /// From now on every link counts as added together with the one before,
+    /// however long that took.
+    #[cfg(test)]
+    pub(super) fn take_all_together(&mut self) {
+        self.together_ms = u64::MAX;
+    }
+
     /// A link was added, at this time in Unix milliseconds.
     pub(super) fn added(&mut self, id: JobId, at: i64) {
         let link = (id, Stage::Unread);
         match self.batches.last_mut() {
-            Some(batch) if at.abs_diff(batch.last_at) <= TOGETHER_MS => {
+            Some(batch) if at.abs_diff(batch.last_at) <= self.together_ms => {
                 batch.last_at = batch.last_at.max(at);
                 batch.links.push(link);
             }
