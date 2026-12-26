@@ -391,3 +391,25 @@ fn a_download_goes_to_the_folder_of_its_category() {
     assert_eq!(from("www.films.example"), whole("Films"));
     assert_eq!(from("other.example"), chosen);
 }
+
+#[test]
+fn the_value_of_a_setting_is_the_change_that_would_make_it() {
+    let mut other = Settings::default();
+    for new in [
+        Change::Theme(ThemeChoice::Dark),
+        Change::Connections(3),
+        Change::SaveTo(Some(whole("media"))),
+        Change::Times(vec![slot()]),
+        Change::Categories(vec![category("Talks")]),
+    ] {
+        other.apply(new.clone()).unwrap();
+        assert_eq!(other.get(new.field()), new);
+    }
+    let mut settings = Settings::default();
+    for field in Field::ALL {
+        let value = other.get(*field);
+        assert_eq!(value.field(), *field);
+        settings.apply(value).unwrap();
+    }
+    assert_eq!(settings, other);
+}

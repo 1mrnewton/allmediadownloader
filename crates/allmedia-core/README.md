@@ -27,4 +27,6 @@ These are stored, and nothing in the core acts on them:
 | `subtitles` | No subtitles are downloaded. |
 | `limit_upload` | Nothing is uploaded, as there are no torrents yet. |
 | `watch_clipboard`, `notify`, `check_updates` | For the desktop app to act on: the core has no clipboard, no notifications and no updates. |
-| `theme`, `density`, `reduce_motion`, `on_close` | For the desktop app: they are about its window. |
+| `density`, `on_close` | For the desktop app: its list has no compact rows yet, and it has no tray to stay in. |
+
+`theme` and `reduce_motion` are for the desktop app too, which follows them.
