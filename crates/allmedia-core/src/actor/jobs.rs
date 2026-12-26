@@ -14,10 +14,11 @@ use tracing::{info, warn};
 use super::{Actor, Entry, Phase, save::Part};
 use crate::{
     AddRequest, Choice, CoreError, CoreEvent,
-    choice::Offer,
+    choice::{Offer, Offering},
+    list::checked,
     media::parse_selector,
     meta::JobMeta,
-    naming::{part_path, work_path},
+    naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
 };
 
@@ -42,6 +43,7 @@ impl Actor {
             meta.selector = Some(selector.to_owned());
         }
         meta.ask = req.ask;
+        meta.no_expand = !req.expand;
         let mut rec = JobRecord::new(
             url.as_str(),
             req.dir.unwrap_or_else(|| self.config.download_dir.clone()),
@@ -49,8 +51,10 @@ impl Actor {
         rec.headers = req.headers;
         rec.filename = req
             .filename
-            .map(|f| sanitize_filename(&f))
+            .as_deref()
+            .map(sanitize_filename)
             .filter(|f| !f.is_empty());
+        let replace = req.replace && rec.filename.is_some() && rec.filename == req.filename;
         rec.connections = u16::try_from(self.config.connections).unwrap_or(u16::MAX);
         if req.paused {
             rec.state = JobState::Paused;
@@ -60,7 +64,9 @@ impl Actor {
 
         let id = rec.id;
         self.order.push(id);
-        self.jobs.insert(id, Entry::new(rec, meta));
+        let mut entry = Entry::new(rec, meta);
+        entry.replace = replace;
+        self.jobs.insert(id, entry);
         if let Some(v) = self.view_to_send(id) {
             self.emit(CoreEvent::Added(v));
         }
@@ -106,15 +112,17 @@ impl Actor {
             return Ok(());
         }
         if entry.awaits_choice() {
-            return Err(CoreError::NotAllowed(
-                "choose a quality for this download first",
-            ));
+            return Err(CoreError::NotAllowed(match entry.meta.list_len {
+                Some(_) => "choose which items to download first",
+                None => "choose a quality for this download first",
+            }));
         }
         if !entry.rec.state.can_resume() || entry.run.is_some() {
             return Err(CoreError::NotAllowed("this download isn't paused"));
         }
         // A new try: the last failure is history.
         entry.meta.failure = None;
+        entry.meta.disk_full = None;
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
         Ok(())
@@ -129,13 +137,40 @@ impl Actor {
         if !entry.awaits_choice() {
             return Err(NOT_WAITING);
         }
-        // Without either of these the choice is checked when the job runs.
         let seen = entry.offer.last_seen();
-        let offered = seen
-            .as_ref()
-            .zip(tools.kit_now())
-            .map(|((info, playlists), kit)| Offered::new(info, kit, playlists));
+        // The length of the list, if it is one.
+        let list_len = match &seen {
+            Some(Offering::List(list)) => Some(list.entries.len()),
+            Some(Offering::Media { .. }) => None,
+            None => entry.meta.list_len,
+        };
+        // Without either of these the choice is checked when the job runs.
+        let offered = match (&seen, tools.kit_now()) {
+            (Some(Offering::Media { info, playlists }), Some(kit)) => {
+                Some(Offered::new(info, kit, playlists))
+            }
+            _ => None,
+        };
         match choice {
+            Choice::Items { items, selector } => {
+                let Some(count) = list_len else {
+                    return Err(CoreError::NotAllowed("this download isn't a list of items"));
+                };
+                let selector = selector.map(|text| text.trim().to_owned());
+                if let Some(text) = &selector {
+                    parse_selector(text)?;
+                }
+                if let Some(Offering::List(list)) = &seen {
+                    return self.choose_items(id, list, items, selector).await;
+                }
+                entry.meta.items = Some(checked(items, count)?);
+                entry.meta.selector = selector.or(entry.meta.selector.take());
+            }
+            _ if list_len.is_some() => {
+                return Err(CoreError::NotAllowed(
+                    "this is a list: choose which of its items to download",
+                ));
+            }
             Choice::Selector(text) => {
                 let selector = parse_selector(text.trim())?;
                 if let Some(offered) = offered {
@@ -198,7 +233,8 @@ impl Actor {
         self.order.retain(|j| *j != id);
         if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
-            let file = if just_completed || entry.rec.state == JobState::Completed {
+            let is_complete = just_completed || entry.rec.state == JobState::Completed;
+            let file = if is_complete {
                 Some(dest.clone())
             } else {
                 // It may have been finished without anybody hearing of it.
@@ -207,7 +243,11 @@ impl Actor {
                 placed.ok().flatten().map(|(file, _)| file)
             };
             // Partial data is useless without its record, so it always goes.
-            remove_file_quietly(&part_path(dest));
+            // A job that is complete has none.
+            let part = part_path(dest);
+            if !is_complete && entry.owns(&part) {
+                remove_file_quietly(&part);
+            }
             remove_work_folder(work).await;
             if let Some(file) = file.filter(|_| delete_files) {
                 remove_file_quietly(&file);
@@ -243,8 +283,14 @@ impl Actor {
             };
             info!(%id, "it was complete already");
             entry.meta.failure = None;
+            entry.meta.disk_full = None;
             entry.rec.filename = file.file_name().map(|n| n.to_string_lossy().into_owned());
-            entry.rec.dest = Some(file);
+            // It kept the name while there was no file yet.
+            if let Some(dest) = entry.rec.dest.replace(file)
+                && !entry.meta.released
+            {
+                remove_if_empty(&part_path(&dest));
+            }
             entry.rec.total = Some(bytes);
             entry.rec.downloaded = bytes;
             // Says that there is a work folder: see `drop_work`. The app may
@@ -278,16 +324,21 @@ impl Actor {
     }
 }
 
+/// Links that lead to files, only not in a way the app can go yet. Any other
+/// word before a colon is as likely to be the start of a sentence, or of a
+/// password.
+const NOT_YET: [&str; 4] = ["magnet", "ftp", "ftps", "sftp"];
+
 /// A link the core can work with.
 pub(super) fn parse_link(text: &str) -> Result<Url, CoreError> {
     let url = Url::parse(text.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(CoreError::InvalidUrl(format!(
-            "{} links aren't supported yet",
-            url.scheme()
-        )));
+    if matches!(url.scheme(), "http" | "https") {
+        return Ok(url);
     }
-    Ok(url)
+    Err(match NOT_YET.into_iter().find(|s| *s == url.scheme()) {
+        Some(scheme) => CoreError::UnsupportedLink { scheme },
+        None => CoreError::InvalidUrl("it doesn't start with http:// or https://".into()),
+    })
 }
 
 /// Removes the parts of a download that was to be made of several.
@@ -302,7 +353,14 @@ async fn remove_work_folder(work: PathBuf) {
     let _ = tokio::time::timeout(REMOVAL, removal).await;
 }
 
-fn remove_file_quietly(path: &Path) {
+/// Takes back a partial file with nothing in it, which only kept a name.
+pub(super) fn remove_if_empty(path: &Path) {
+    if is_empty_file(path) {
+        remove_file_quietly(path);
+    }
+}
+
+pub(super) fn remove_file_quietly(path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

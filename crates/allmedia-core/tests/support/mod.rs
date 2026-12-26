@@ -17,7 +17,7 @@ use std::{
 use allmedia_core::{CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView, MediaRouter};
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
-    types::{Format, FormatKind, Headers, MediaInfo, Protocol},
+    types::{Format, FormatKind, Headers, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_media_cutlass::CutlassBackend;
 use allmedia_net::{NetConfig, RetryPolicy};
@@ -109,8 +109,42 @@ pub(crate) async fn wait_for(
     }
 }
 
+/// Polls until `f` holds for the list of all jobs, or panics after 20 s.
+pub(crate) async fn wait_for_list(
+    core: &CoreHandle,
+    what: &str,
+    f: impl Fn(&[JobView]) -> bool,
+) -> Vec<JobView> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let jobs = core.list().await.unwrap();
+        if f(&jobs) {
+            return jobs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}: {jobs:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 pub(crate) fn is(state: JobState) -> impl Fn(&JobView) -> bool {
     move |j| j.state == state
+}
+
+/// Copies a folder with everything in it, over what is there.
+pub(crate) fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
 }
 
 /// Polls until `f` holds, or panics after 10 s.
@@ -287,6 +321,31 @@ pub(crate) fn page(
     formats: Vec<Format>,
 ) -> Result<Extraction, ExtractError> {
     Ok(Extraction::Media(Box::new(media(page, title, formats))))
+}
+
+/// A list with these entries, as an extractor's answer.
+pub(crate) fn list(
+    page: &Url,
+    title: Option<&str>,
+    entries: Vec<PlaylistEntry>,
+) -> Result<Extraction, ExtractError> {
+    Ok(Extraction::Playlist(Playlist {
+        extractor: Site::ID.into(),
+        id: "list".into(),
+        title: title.map(str::to_owned),
+        webpage_url: page.clone(),
+        entries,
+    }))
+}
+
+/// An entry of a [`list`] that is a link.
+pub(crate) fn link(url: &Url) -> PlaylistEntry {
+    PlaylistEntry::Url { url: url.clone() }
+}
+
+/// An entry of a [`list`] that comes with its media.
+pub(crate) fn whole(info: MediaInfo) -> PlaylistEntry {
+    PlaylistEntry::Media(Box::new(info))
 }
 
 /// An MP4 file with video and sound, `height` pixels high, at `url`.

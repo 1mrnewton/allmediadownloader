@@ -59,6 +59,7 @@ impl Select {
         self.chosen
     }
 
+    #[allow(dead_code)] // No window has one that can't be used yet.
     pub(crate) fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         self.disabled = disabled;
         cx.notify();

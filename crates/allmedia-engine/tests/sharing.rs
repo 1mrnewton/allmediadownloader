@@ -256,8 +256,9 @@ impl Source for Relinking {
 
 #[tokio::test]
 async fn credentials_in_a_link_go_with_requests_after_a_refresh() {
+    // Slow enough that a busy machine is not done before the link expires.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
+        chunk_delay: Duration::from_millis(40),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
@@ -388,7 +389,8 @@ async fn a_login_named_by_a_redirect_appears_in_no_error_text() {
         .unwrap_err();
     assert!(all_text(&err).contains("403"), "{}", all_text(&err));
     check(all_text(&err), "/nope");
-    assert_eq!(cdn.state.requests_to("/nope").len(), 1);
+    let asked = cdn.state.requests_to("/nope").len();
+    assert_eq!(asked, 4, "a refused probe is repeated three times");
 
     // Never reached: nothing listens on the port.
     let port = {

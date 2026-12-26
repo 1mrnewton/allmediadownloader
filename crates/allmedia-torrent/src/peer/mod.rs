@@ -91,6 +91,7 @@ pub use bitfield::{Bitfield, BitfieldError};
 pub use connection::{Connection, Event, Violation};
 pub use decoder::{DecodeError, Decoder};
 pub use extension::{ExtendedHandshake, ExtensionError, Extensions};
+pub(crate) use extension::{byte_string, for_each_entry};
 pub use handshake::{Handshake, HandshakeError, HandshakeReader, Reserved};
 pub use message::{Block, Message};
 pub use metadata::MetadataMessage;

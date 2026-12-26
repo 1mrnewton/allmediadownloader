@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use tracing::warn;
 
-use crate::FailureKind;
+use crate::{
+    DiskFull, FailureKind,
+    list::{Item, Member},
+};
 
 /// The format a download takes, or the two.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +49,9 @@ pub(crate) struct JobMeta {
     /// Why the job failed. Cleared when it is tried again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<FailureKind>,
+    /// The numbers of a failure for lack of room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) disk_full: Option<DiskFull>,
     /// The user wants to choose the format ([`crate::AddRequest::ask`]) and
     /// has not done so yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -57,6 +63,29 @@ pub(crate) struct JobMeta {
     /// The user has chosen: `format` or `selector` is what they took.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) chosen: bool,
+    /// The list this job is an item of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) member: Option<Member>,
+    /// Which item of the page behind the job's link it downloads. `None`
+    /// where the link is the item's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) item: Option<Item>,
+    /// A list behind the link is a failure ([`crate::AddRequest::expand`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_expand: bool,
+    /// The job waits, or waited, for a choice among this many items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) list_len: Option<usize>,
+    /// The items the user took of them, chosen while the list was not in
+    /// memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) items: Option<Vec<usize>>,
+    /// The job has given its name back: there was nothing in its partial
+    /// file, which is gone. One that is there now is another download's.
+    /// Without this mark the partial file at the job's destination is its
+    /// own, unless its length says otherwise ([`crate::saved::Saved`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) released: bool,
 }
 
 impl JobMeta {
@@ -87,9 +116,16 @@ impl JobMeta {
             format: field(id, &mut map, "format"),
             selector: field(id, &mut map, "selector"),
             failure: field(id, &mut map, "failure"),
+            disk_full: field(id, &mut map, "disk_full"),
             ask: field(id, &mut map, "ask").unwrap_or_default(),
             awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
             chosen: field(id, &mut map, "chosen").unwrap_or_default(),
+            member: field(id, &mut map, "member"),
+            item: field(id, &mut map, "item"),
+            no_expand: field(id, &mut map, "no_expand").unwrap_or_default(),
+            list_len: field(id, &mut map, "list_len"),
+            items: field(id, &mut map, "items"),
+            released: field(id, &mut map, "released").unwrap_or_default(),
         }
     }
 
@@ -136,9 +172,28 @@ mod tests {
             }),
             selector: Some("b[height<=720]".into()),
             failure: Some(FailureKind::FormatGone),
+            disk_full: Some(DiskFull { needed: 2, free: 1 }),
             ask: true,
             awaiting_choice: true,
             chosen: true,
+            member: Some(Member {
+                parent: JobId::new(),
+                siblings: 2,
+                root: JobId::new(),
+                trail: vec!["https://l.example/a".into(), "https://l.example/b".into()],
+                path: vec![7, 1],
+                title: Some("B".into()),
+                count: 3,
+            }),
+            item: Some(Item {
+                id: "x-2".into(),
+                index: 1,
+                unclear_among: Some(3),
+            }),
+            no_expand: true,
+            list_len: Some(3),
+            items: Some(vec![0, 2]),
+            released: true,
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

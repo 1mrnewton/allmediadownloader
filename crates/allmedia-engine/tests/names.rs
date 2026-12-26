@@ -12,9 +12,9 @@ use tokio::{
     net::TcpListener,
 };
 
-/// Probes `path` on a server that answers with this `Content-Disposition`, and
-/// returns the name the file gets.
-async fn name(path: &str, disposition: Option<&[u8]>) -> String {
+/// Probes `path` on a server that answers with these headers besides the ones
+/// a range needs, and returns the name the file gets.
+async fn name(path: &str, headers: &[(&str, &[u8])]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}{path}", listener.local_addr().unwrap());
 
@@ -23,8 +23,9 @@ async fn name(path: &str, disposition: Option<&[u8]>) -> String {
         Content-Length: 1\r\n\
         Connection: close\r\n"
         .to_vec();
-    if let Some(value) = disposition {
-        answer.extend_from_slice(b"Content-Disposition: ");
+    for (name, value) in headers {
+        answer.extend_from_slice(name.as_bytes());
+        answer.extend_from_slice(b": ");
         answer.extend_from_slice(value);
         answer.extend_from_slice(b"\r\n");
     }
@@ -55,12 +56,13 @@ async fn name(path: &str, disposition: Option<&[u8]>) -> String {
 /// The name of a file whose link ends in `from-link.bin` and whose server
 /// sends this header.
 async fn from_header(disposition: impl AsRef<[u8]>) -> String {
-    name("/from-link.bin", Some(disposition.as_ref())).await
+    let header = ("Content-Disposition", disposition.as_ref());
+    name("/from-link.bin", &[header]).await
 }
 
 /// The name in the link of a file whose server sends none.
 async fn from_link(path: &str) -> String {
-    name(path, None).await
+    name(path, &[]).await
 }
 
 #[tokio::test]
@@ -173,7 +175,7 @@ async fn header_without_a_usable_name_leaves_the_one_in_the_link() {
         assert_eq!(from_header(header).await, "from-link.bin", "{header:?}");
         // And only when that has none either.
         for path in ["/", "/%20", "/.%2E."] {
-            let got = name(path, Some(header.as_bytes())).await;
+            let got = name(path, &[("Content-Disposition", header.as_bytes())]).await;
             assert_eq!(got, "download", "{path} {header:?}");
         }
     }
@@ -204,4 +206,26 @@ async fn text_direction_characters_do_not_reach_the_name() {
 #[tokio::test]
 async fn link_with_escapes_in_latin1() {
     assert_eq!(from_link("/na%EFve.zip").await, "naïve.zip");
+}
+
+#[tokio::test]
+async fn a_name_without_an_extension_gets_one_from_the_type() {
+    for (path, content_type, expected) in [
+        ("/watch", "video/mp4", "watch.mp4"),
+        ("/get/1234", "application/pdf; charset=binary", "1234.pdf"),
+        ("/", "image/jpeg", "download.jpg"),
+        ("/clip.webm", "video/mp4", "clip.webm"),
+        ("/watch", "application/octet-stream", "watch"),
+        ("/watch", "text/html; charset=utf-8", "watch"),
+    ] {
+        let headers = [("Content-Type", content_type.as_bytes())];
+        let got = name(path, &headers).await;
+        assert_eq!(got, expected, "{path} as {content_type}");
+    }
+    // A name from the header, too.
+    let headers: [(&str, &[u8]); 2] = [
+        ("Content-Disposition", b"attachment; filename=\"Talk 3\""),
+        ("Content-Type", b"audio/mpeg"),
+    ];
+    assert_eq!(name("/x.php", &headers).await, "Talk 3.mp3");
 }

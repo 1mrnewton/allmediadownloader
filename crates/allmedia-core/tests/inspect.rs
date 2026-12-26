@@ -218,9 +218,28 @@ async fn a_link_that_cannot_be_looked_at_fails_with_its_kind() {
     let crash = core.inspect("http://127.0.0.1:9/watch/crash").await;
     assert_eq!(kind(crash), FailureKind::Internal);
 
-    for bad in ["not a link", "ftp://x.test/a"] {
+    for bad in ["not a link", "note: buy milk", "file:///etc/hosts", ""] {
         let refused = core.inspect(bad).await;
         assert!(matches!(refused, Err(CoreError::InvalidUrl(_))), "{bad}");
+        let refused = core.add(AddRequest::new(bad)).await;
+        assert!(matches!(refused, Err(CoreError::InvalidUrl(_))), "{bad}");
+    }
+    for (link, kind) in [
+        ("magnet:?xt=urn:btih:abc", "magnet"),
+        (" MAGNET:?xt=urn:btih:abc ", "magnet"),
+        ("ftp://x.test/a", "ftp"),
+        ("ftps://bob:hunter2@x.test/a", "ftps"),
+    ] {
+        for refused in [
+            core.inspect(link).await.map(|_| ()),
+            core.add(AddRequest::new(link)).await.map(|_| ()),
+        ] {
+            let Err(e @ CoreError::UnsupportedLink { scheme }) = refused else {
+                panic!("{link}: {refused:?}")
+            };
+            assert_eq!(scheme, kind);
+            assert_eq!(e.to_string(), format!("{kind} links aren't supported yet"));
+        }
     }
     assert!(core.list().await.unwrap().is_empty());
     assert!(events.try_recv().is_err());

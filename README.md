@@ -14,9 +14,9 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 > that survives restarts, on top of the multi-connection accelerator. M3 is in
 > progress: links from TikTok, X, Reddit, Pinterest, Instagram and Bluesky are
 > read, and shared files on Google Drive, Dropbox, OneDrive, MediaFire and
-> GitHub or GitLab releases download in the app; the quality picker and
-> playlists are being built. Media that a site serves only as a stream, or as
-> separate video and sound, waits for M4. The window has its new look in a
+> GitHub or GitLab releases download in the app. A playlist becomes one download
+> per entry; the quality picker is being built. HLS streams, and video and sound
+> that a site serves apart, download as one file (M4). The window has its look in a
 > dark and a light theme. See [ROADMAP.md](ROADMAP.md).
 
 ## Layout
@@ -34,6 +34,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-assemble` | One download made of several parts, put together at the end |
 | `crates/allmedia-signed` | One envelope for signed files, checked with ed25519, no I/O |
 | `crates/allmedia-patches` | Fetches, checks and caches signed values that fix a site without a release |
+| `crates/allmedia-update` | Finds, downloads and checks a new version of the app; installs nothing |
 | `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
 | `crates/allmedia-media-cutlass` | Media backend in pure Rust: MP4 merge, join and audio extraction |
@@ -49,7 +50,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
 | `apps/allmedia-native-host` | The small program a browser starts to hand links to the app |
-| `apps/allmedia-sign` | The maintainer's tool that signs patch files; not shipped |
+| `apps/allmedia-sign` | The maintainer's tool that signs patch files and update manifests; not shipped |
 | `ROADMAP.md` | Milestones and what's next |
 
 More crates arrive milestone by milestone; see [ROADMAP.md](ROADMAP.md).

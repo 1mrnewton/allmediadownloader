@@ -8,6 +8,7 @@ use gpui::SharedString;
 use crate::{
     Spot, ThemeChoice,
     drive::Driver,
+    scrolling::Scrolled,
     theme::{KeyboardNav, MS_PANEL_OUT, ReduceMotion},
 };
 
@@ -27,6 +28,7 @@ pub(crate) async fn run(driver: Driver) {
     check.keyboard_reaches_all().await;
     check.menus_close().await;
     check.typing_selects().await;
+    check.areas_scroll().await;
     for reduced in [false, true] {
         let set = ReduceMotion(reduced);
         check.at.change(|_, _, cx| cx.set_global(set)).await;
@@ -137,6 +139,8 @@ impl Check {
                 "theme" => &["right"],
                 "radio" => &["down"],
                 "select" | "select tall" | "select lost" => &["space", "down", "enter"],
+                "number" | "wrong number" => &["up"],
+                "command" => &["a", "enter"],
                 _ => &["space"],
             };
             self.at.keys(keys).await;
@@ -216,6 +220,19 @@ impl Check {
         self.at.keys(&["space", "0", "3", ":", "3", "enter"]).await;
         let last = self.last();
         self.expect("a value out of sight is found", last == "Select: 7");
+    }
+
+    /// With the mouse this can't be done here: the tests of the scrollbar take
+    /// its thumb.
+    async fn areas_scroll(&mut self) {
+        for which in [Scrolled::Area, Scrolled::List] {
+            for (to, place) in [(0.5, "middle"), (1., "end"), (0., "top")] {
+                self.at.scroll_to(which, to).await;
+                let share = self.at.read(|gallery, _, _| gallery.scrolling.share(which));
+                let there = (share - to).abs() < 0.001;
+                self.expect(&format!("the {which:?} is brought to its {place}"), there);
+            }
+        }
     }
 
     async fn dialogs_hold_the_keyboard(&mut self) {

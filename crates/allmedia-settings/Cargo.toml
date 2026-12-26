@@ -1,0 +1,21 @@
+[package]
+name = "allmedia-settings"
+description = "The app's settings as plain data: values with defaults and limits, categories, the schedule, and their JSON. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# The settings are the app's own.
+publish = false
+
+[dependencies]
+# The settings are saved as JSON. Raw values keep what a newer version wrote
+# exactly as it is, down to numbers that no type of ours could hold.
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[lints]
+workspace = true

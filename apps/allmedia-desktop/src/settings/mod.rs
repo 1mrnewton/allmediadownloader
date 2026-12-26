@@ -15,8 +15,6 @@
 mod categories;
 mod category_table;
 mod dialog;
-mod field;
-mod fitted;
 mod licences;
 mod overlay;
 mod parts;
@@ -24,7 +22,6 @@ mod pick;
 mod reveal;
 mod rows;
 mod schedule;
-mod scrollbar;
 #[cfg(test)]
 mod tests;
 mod times;

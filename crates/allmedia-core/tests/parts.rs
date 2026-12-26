@@ -290,12 +290,12 @@ async fn a_paused_stream_goes_on_under_a_fresh_link() {
         .set_chunk_delay(slow, std::time::Duration::from_millis(100));
     s.offer(vec![hls("hls-720", 720, old)]);
     let id = s.add().await;
-    let done_with: u64 = PIECES[..3]
-        .iter()
-        .map(|piece| fixture(&format!("segments/{piece}")).len() as u64)
-        .sum();
-    wait_for(&s.core, id, "the other pieces", |j| {
-        j.downloaded >= done_with
+    // A piece has its name once it is complete. Bytes would not tell: those
+    // of the slow one count from the start.
+    let pieces = s.dir.join(format!("downloads/.amd-{id}/part-0"));
+    let complete = ["init.mp4", "seg-000000.m4s", "seg-000001.m4s"];
+    wait_until("the other pieces", || {
+        complete.iter().all(|name| pieces.join(name).exists())
     })
     .await;
     s.core.pause(id).await.unwrap();
@@ -711,6 +711,22 @@ async fn a_stream_without_a_description_is_what_its_pieces_say() {
     assert_eq!(s.files(), ["Sunset.mp3"]);
     s.core.remove(id, true).await.unwrap();
     assert_eq!(s.files(), [""; 0]);
+
+    // Leave to replace the M4A that is there is none for an MP3.
+    let downloads = s.dir.join("downloads");
+    for name in ["Sunset.m4a", "Sunset.mp3"] {
+        std::fs::write(downloads.join(name), "mine").unwrap();
+    }
+    let mut request = AddRequest::new(format!("{}/watch/1", s.server.base));
+    request.filename = Some("Sunset.m4a".into());
+    request.replace = true;
+    let id = s.core.add(request).await.unwrap();
+    assert_eq!(s.completes(id).await.name, "Sunset (1).mp3");
+    s.core.remove(id, true).await.unwrap();
+    assert_eq!(s.files(), ["Sunset.m4a", "Sunset.mp3"]);
+    for name in s.files() {
+        assert_eq!(std::fs::read(downloads.join(name)).unwrap(), b"mine");
+    }
     s.core.shutdown().await.unwrap();
 }
 
@@ -923,20 +939,6 @@ async fn a_part_one_backend_calls_damaged_is_left_to_the_next() {
     s.completes(id).await;
     assert_eq!(tape.done().len(), 1);
     s.core.shutdown().await.unwrap();
-}
-
-/// Copies a folder with everything in it, over what is there.
-fn copy(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let to = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy(&entry.path(), &to);
-        } else {
-            std::fs::copy(entry.path(), to).unwrap();
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

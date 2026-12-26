@@ -127,7 +127,7 @@ projects are used only as a reference for how a site works.
 - [x] Pinterest
 - [x] Instagram (public posts; login-gated posts wait for cookie import in M5). The larger encodings are listed; most carry picture and sound apart, so they download once merging works (M4)
 - [x] Cloud links: Google Drive (incl. the virus-scan confirm page), Dropbox, OneDrive, MediaFire, GitHub/GitLab releases
-- [ ] Fixes from the first end-to-end test: a direct `v.redd.it` link says plainly what it can offer (the site does not let us look up its post without signing in); Pinterest lists the size the file really has; an estimated size is marked as one; profiles, listings and dead short links get a message that says what they are; one shared copy of the helpers the sites repeat
+- [x] Fixes from the first end-to-end test: a direct `v.redd.it` link says plainly what it can offer (the site does not let us look up its post without signing in); Pinterest lists the size the file really has; an estimated size is marked as one; profiles, listings and dead short links get a message that says what they are; one shared copy of the helpers the sites repeat
 - [x] A link whose name is clearly a file downloads even when the server calls it a web page
 
 **Core + UI**
@@ -138,15 +138,15 @@ projects are used only as a reference for how a site works.
 - [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
 - [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
-- [ ] Playlists / folders expand into one job per entry
-- [ ] A page with several videos offers each of them, not one video in several qualities. The page is read that way (done); downloading each of them comes with playlists
+- [x] Playlists / folders expand into one job per entry. Choosing which entries comes with the format sheet; `amd get` takes one file and says so
+- [x] A page with several videos offers each of them, not one video in several qualities, and downloads each
 - [x] Pages in other encodings than UTF-8 give readable titles
 - [x] A page the server sends as an attachment is saved as the file it is
 - [x] `amd info <link>` lists formats and marks the default pick
 - [x] `amd get -f <selector>`
 - [x] The headers that came with a link (Referer, cookies) reach the extractor and the download
-- [ ] The best file of a page is the default: sizes, codecs and labels a page states about its files are read, and the first of several equal files wins
-- [ ] A page of a kind that isn't supported (a profile, a tag, a repository), a paid service and a preview clip are named as what they are
+- [x] The best file of a page is the default: sizes, codecs and labels a page states about its files are read; of equal files an MP4 wins, then the first
+- [x] A page of a kind that isn't supported (a profile, a tag, a repository), a paid service and a preview clip are named as what they are
 - [x] A link that expires in the middle of a download is refreshed by extracting again
 - [x] Failures carry a kind (sign-in needed, not found, blocked in this country, DRM, needs M4, no network), not only text
 
@@ -191,7 +191,7 @@ passes on the running app, in both themes.
 - [ ] What the suite found in the Cutlass backend: HEVC named so that Apple's players open it, the shape of the pixels, a picture stored on its side, titles
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
 - [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens. A watch page is read and every refusal is told apart (done). Asking for the video's links is on hold: the site answers with a sign-in demand
-- [ ] Sites from M3 that needed merging or streams switched on
+- [x] Sites from M3 that needed merging or streams switched on: X, Bluesky, Reddit, Pinterest and Instagram offer the qualities inside their streams. A quality only a DASH manifest has waits for DASH in the core
 - [ ] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
 
 **Done when:** YouTube up to 4K and the HLS/DASH sites download and play,
@@ -237,12 +237,13 @@ Written from scratch on tokio (§9). Likely split in two:
 - [x] `bencode` (keeps raw `info` bytes for the infohash), `metainfo`, `magnet`
 - [x] HTTP and UDP trackers
 - [x] Peer wire protocol, extension protocol, fast extension
-- [ ] Piece picker (rarest first, endgame, sequential); SHA-1 checks and multi-file storage (done)
+- [x] Piece picker (rarest first, endgame, sequential); SHA-1 checks and multi-file storage
 - [ ] Choking and upload slots
 - [ ] Torrents as a job kind in the core; file selection in the UI
 
 **M6b: trackerless + extras**
-- [ ] DHT (BEP 5) with a saved node cache, magnet metadata from peers (BEP 9)
+- [x] DHT (BEP 5); its nodes can be saved and handed back at the next start
+- [ ] Magnet metadata from peers (BEP 9)
 - [ ] PEX, web seeds
 - [ ] Seed ratio / time limits, port setting, per-torrent speed limits
 - [ ] `magnet:` and `.torrent` handlers
@@ -259,7 +260,7 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 - [ ] Tray / menu bar and notifications
 - [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`
 - [ ] Installers register the native host, `magnet:`, `.torrent` and `amd://`
-- [ ] Self-update from GitHub Releases with a signed manifest
+- [ ] Self-update from GitHub Releases with a signed manifest. The library finds, downloads and checks an update; the app uses it next, and the installers put it in place
 - [ ] Local crash reports → prefilled GitHub issue. Reports are written; the app installs them and shows the dialog next
 - [ ] Publish the reusable `allmedia-*` crates to crates.io
 

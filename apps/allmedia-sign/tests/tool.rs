@@ -1,82 +1,14 @@
 //! The tool as it is run, with keys made here and thrown away.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, unreachable_pub, dead_code)]
 
-use std::{
-    ffi::OsStr,
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+mod support;
+
+use std::fs;
 
 use allmedia_patches::Payload;
-use allmedia_signed::{Kind, PublicKey, SigningKey, verify};
-
-const PAYLOAD: &str = r#"{"patches": {"x": {"query_id": "abc"}}}"#;
-
-/// A folder in `target`, gone after the test.
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new(name: &str) -> Self {
-        let name = format!("sign-{name}-{}", std::process::id());
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join("payload.json"), PAYLOAD).unwrap();
-        Self(path)
-    }
-
-    /// Runs the tool in this folder. Returns whether it succeeded, and all it
-    /// printed.
-    fn run(&self, line: &str) -> (bool, Vec<u8>) {
-        self.run_args(line.split_whitespace())
-    }
-
-    fn run_args(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> (bool, Vec<u8>) {
-        let output = Command::new(env!("CARGO_BIN_EXE_allmedia-sign"))
-            .args(args)
-            .current_dir(&self.0)
-            .output()
-            .unwrap();
-        let text = [output.stdout, output.stderr].concat();
-        (output.status.success(), text)
-    }
-
-    fn succeeds(&self, line: &str) -> String {
-        let (done, text) = self.run(line);
-        let text = String::from_utf8(text).unwrap();
-        assert!(done, "{line}: {text}");
-        text
-    }
-
-    fn fails(&self, line: &str) -> String {
-        let (done, text) = self.run(line);
-        let text = String::from_utf8(text).unwrap();
-        assert!(!done, "{line}: {text}");
-        text
-    }
-
-    /// Makes the key `test.key`.
-    fn keygen(&self) -> PublicKey {
-        public_key(&self.succeeds("keygen --out test.key"))
-    }
-
-    fn read(&self, name: &str) -> Vec<u8> {
-        fs::read(self.0.join(name)).unwrap()
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn public_key(output: &str) -> PublicKey {
-    let line = output.lines().find_map(|l| l.strip_prefix("public key: "));
-    line.expect("a public key").parse().unwrap()
-}
+use allmedia_signed::{Kind, SigningKey, verify};
+use support::{Folder, PAYLOAD, public_key};
 
 const SIGN: &str =
     "sign --kind patches --serial 7 --key test.key payload.json --out patches.signed";
@@ -196,7 +128,7 @@ fn a_payload_the_app_can_not_read_is_not_signed() {
     }
     fs::write(folder.0.join("payload.json"), vec![b' '; 300 * 1024]).unwrap();
     assert!(folder.fails(SIGN).contains("larger"));
-    // Nobody can read these yet.
+    // Values for the extractors are no update manifest.
     folder.fails(&SIGN.replace("patches ", "update "));
     assert!(!folder.0.join("patches.signed").exists());
 }

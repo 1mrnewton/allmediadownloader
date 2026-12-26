@@ -17,7 +17,7 @@ impl Actor {
             let Some(entry) = self.jobs.get_mut(id) else {
                 continue;
             };
-            if entry.removing.is_some() {
+            if entry.removing.is_some() || !entry.is_told {
                 continue;
             }
             let Some(Run {
@@ -84,11 +84,16 @@ impl Actor {
             else {
                 continue;
             };
-            let Some(saved) = control.saved() else {
+            let saved = control.saved();
+            let progress = control.progress();
+            // Nothing is told yet. Or the server knows no ranges any more and
+            // the file is written anew: then what an earlier run saved about
+            // it is no longer true, and would make it look like another's.
+            if saved.is_none() && (progress.downloaded == 0 || entry.rec.resume.is_none()) {
                 continue;
-            };
-            let total = control.progress().total.or(entry.rec.total);
-            let update = resume_update(total, Some(&saved));
+            }
+            let total = progress.total.or(entry.rec.total);
+            let update = resume_update(total, saved.as_ref());
             entry.rec.total = update.total;
             entry.rec.downloaded = update.downloaded;
             entry.rec.resume.clone_from(&update.resume);

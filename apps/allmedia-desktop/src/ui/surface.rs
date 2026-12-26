@@ -11,7 +11,7 @@ pub(crate) fn floating(radius: f32, t: &Theme) -> Div {
 }
 
 /// Level 2: sheets and dialogs, over the scrim.
-pub(super) fn panel(radius: f32, t: &Theme) -> Div {
+pub(crate) fn panel(radius: f32, t: &Theme) -> Div {
     surface(radius, SHADOW_DIALOG, t.shadow_dialog, t)
 }
 

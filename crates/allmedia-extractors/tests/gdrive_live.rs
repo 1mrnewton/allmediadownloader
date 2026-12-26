@@ -3,7 +3,7 @@
 //! It makes a handful of requests; don't run it in a loop.
 
 use allmedia_extract::{
-    ExtractCx, Extraction, Url,
+    ExtractCx, ExtractError, Extraction, Url,
     types::{FileInfo, PlaylistEntry},
 };
 use allmedia_net::{Net, NetConfig, StatusCode};
@@ -12,14 +12,19 @@ use allmedia_net::{Net, NetConfig, StatusCode};
 const SMALL: &str = "https://drive.google.com/file/d/0B9P1L--7Wd2vU3VUVlFnbTgtS2c/view";
 /// Big Buck Bunny (an open film), too large for the virus scan. Many people
 /// load it: on some days Google answers that its download limit is used up.
+/// Any public file this large can come to that, so the test takes the answer.
 const LARGE: &str = "https://drive.google.com/uc?id=0ByeS4oOUV-49Zzh4R1J6R09zazQ&export=download";
 /// A folder with folders in it, public for tests like this one. Its files are
 /// text of a few bytes.
 const FOLDER: &str = "https://drive.google.com/drive/folders/1oow464Z4Et95RAwtRZn6dLOFb_YYpLwL";
 
-async fn find(cx: &ExtractCx, link: &str) -> FileInfo {
+async fn ask(cx: &ExtractCx, link: &str) -> Result<Extraction, ExtractError> {
     let url = Url::parse(link).expect("url");
-    match allmedia_extractors::registry().extract(cx, &url).await {
+    allmedia_extractors::registry().extract(cx, &url).await
+}
+
+async fn find(cx: &ExtractCx, link: &str) -> FileInfo {
+    match ask(cx, link).await {
         Ok(Extraction::File(file)) => *file,
         other => panic!("{link}: {other:?}"),
     }
@@ -45,7 +50,14 @@ async fn public_files_small_and_large() {
     assert_eq!((small.name.as_str(), small.size), ("spam.txt", Some(5)));
     assert_eq!(start_of(&cx, &small).await.len(), 5);
 
-    let large = find(&cx, LARGE).await;
+    let large = match ask(&cx, LARGE).await {
+        Ok(Extraction::File(file)) => file,
+        Err(ExtractError::Refused(why)) if why.contains("download limit") => {
+            println!("the large file was not checked today: {why}");
+            return;
+        }
+        other => panic!("{LARGE}: {other:?}"),
+    };
     assert_eq!(large.name, "Big Buck Bunny.mp4");
     assert_eq!(large.size, Some(185_972_864));
     assert!(large.url.query().is_some_and(|q| q.contains("confirm=")));
