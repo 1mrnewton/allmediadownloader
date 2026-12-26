@@ -171,46 +171,9 @@ Worth a closer look, because the documentation leaves it open:
 - After a protected video a page that only changes its address stays protected
   while its player keeps the keys, even if the next video is free. Loading the
   page anew clears that.
-- Playlists are not read, only watched. Which one belongs to which master goes
-  by place, name and time (`belongsTo` and `isLike` in `lib/media.js`; the
-  layouts that are known to work are in `tests/layouts.test.js`):
-  - Where place and name don't tell, the first quality has to follow its master
-    within ten seconds. A page that loads the master and lets the player start
-    much later then shows two videos, and the button sends the second. Once
-    one quality is known, the others belong to it at any time.
-  - A site that keeps the qualities of a video in quite another folder of the
-    same server shows one video more than once. The button still sends the
-    master, if the first quality came within ten seconds and the playlists
-    have sizes or bitrates in their names or folders.
-  - A quality with an unusual name shows as a second video, and the button
-    sends it, when it comes more than ten seconds after the master: in
-    `/v/720p/index.m3u8` and `/v/trailer/index.m3u8` nothing tells whether the
-    second is a quality or another video. The same goes for a language or a
-    bare number that comes so late after a size, as `en.m3u8` or `1.m3u8` after
-    `720p.m3u8`. Known are sizes, bitrates and the usual words, such as
-    "source", "original", "auto" and "ultra" (`QUALITY` and `LEVEL` in
-    `lib/media.js`), and numbers where the known quality has one, too.
-  - A sound track or subtitles beside the master, such as `en.m3u8`, can show
-    as an entry of their own. The button still sends the master. Not where the
-    track has an unusual name, as `english.m3u8` has, and the qualities lie in
-    folders below it: then the button sends the track.
-  - Two videos can count as one where their playlists lie beside a playlist
-    called "master", where they come from two servers within ten seconds, or
-    where the second one loads no master and its playlist lies where another
-    quality of the first would: below the same folder, or beside a known one
-    with only another number or token. Not where the qualities are called like
-    their master, as `film1_720p.m3u8` is beside `film1.m3u8`: then
-    `film2_720p.m3u8` is another video, and so is `film-2_720p.m3u8` beside
-    `film-1.m3u8`.
-  - `film-2.m3u8` may be the next video after `film.m3u8`, or its second
-    quality. Within ten seconds it counts as a quality, unless a playlist with
-    a size, such as `film_720p.m3u8`, was seen before: then it is a video.
-    `film-2_720p.m3u8` without such a playlist and without a master of its own
-    counts as a quality at any time.
-  - When a player goes to a second video within ten seconds, and names don't
-    tell that it is one, the button sends the first until a quality of the
-    second was seen. If these videos have no masters, it sends the first until
-    one more comes later or the page is loaded anew. The popup lists all of them.
+- Playlists are not read, only watched, so which one belongs to which master is
+  a guess from place, name and time. The layouts where the guess fails are
+  [listed below](#layouts-that-are-not-told-apart).
 - A tag that plays a manifest fetches the segments itself. Those in another
   place than the playlists are known by their number, so the first two are
   listed until the third comes. And where such a page has three or more files
@@ -239,6 +202,86 @@ Worth a closer look, because the documentation leaves it open:
 - There is no button over a video that fills the screen. The popup lists it.
 - The button on a player comes only with the pointer. The popup has the same
   videos for the keyboard.
+
+## Layouts that are not told apart
+
+Which playlist belongs to which master goes by place, name and time (`belongsTo`
+and `isLike` in `lib/media.js`). The layouts that work are the tables in
+`tests/layouts.test.js`. These are the ones that don't, all of them, and
+`tests/limits.test.js` holds each to what is said here. The addresses are
+without their `.m3u8`, "late" is more than ten seconds after the one before, and
+`//edge` is a second server.
+
+One video is listed more than once:
+
+1. The first quality comes late, and neither place nor name tells: `/v/film`,
+   late `/v/a/index`. On a second server names never tell for that long:
+   `/v/film`, late `//edge/x/film_720p`. The button sends the quality. Once one
+   quality is known, the others belong to its master at any time.
+2. The qualities lie in quite another folder of the same server: `/lists/42`,
+   `/hls/42/720p`, `/hls/42/1080p`. The button sends the master if the first
+   quality is not late and they have sizes or bitrates in their names or
+   folders. With `/hls/42/1` and late `/hls/42/2` it sends the last.
+3. The master lies in the server's root, and playlists of its own name in
+   folders that name no size: `/film`, `/2500/film`, `/5000/film`. The button
+   sends the last.
+4. The same with folders on a second server: `/v/film`, `//edge/2500/film`, and
+   `/v/index`, `//edge/0/index`. The button sends the last.
+5. The qualities lie beside the master and name neither it nor a size: `/v/film`,
+   `/v/0`, `/v/1`, or a language, a number or an id. The button sends the
+   master, but a late one of them is sent itself.
+6. A quality with an unusual name comes late after one with a usual name:
+   `/v/film`, `/v/720p/index`, late `/v/trailer/index`. It may as well be
+   another video, so the button sends it. The same goes for a language or a bare
+   number: `/v/film`, `/v/720p`, late `/v/en`. Known are sizes, bitrates and the
+   words in `QUALITY` and `LEVEL`, and numbers where the known quality has one.
+7. A sound track beside the master has an unusual name, and the qualities lie in
+   folders below it: `/v/film`, `/v/english`, `/v/720p/index`. The button sends
+   the track.
+8. All playlists are called "master" or "manifest", in folders that name no
+   size: `/v/master`, `/v/2500/master`, `/v/5000/master`. The button sends the
+   last.
+9. The video is called like a track. `/v/video-1` is known as a video only by
+   its name in other names or by folders below it, not with `/v/720p` beside it
+   or `//edge/720p/index` elsewhere: then the button sends the quality. And with
+   `/v/track-1`, `/v/720p/index`, `/v/track-2/index` the last one is listed as
+   the next video.
+10. A number may count the qualities or the videos. `/hls/10` beside `/hls/1234`
+    is taken for the next video, and only one digit for a quality. `/v/film_2`
+    after `/v/film` and `/v/film_2500` is taken for the next film.
+11. The page never loads a master: `/hls/720p`, `/hls/1080p`. The button sends
+    the last.
+
+Two videos are listed as one, and the button sends the first:
+
+12. The second lies beside a playlist with a name that says nothing, such as
+    "master" or "stream": `/v/master`, late `/v/film`, and `/v/stream`,
+    `/v/film`.
+13. They come from two servers within ten seconds: `/v/cats`, `//edge/x/dogs`.
+14. The second loads no master, and its playlist lies where one more quality of
+    the first would: `/v/film`, `/v/720p/index`, late `/v/1080p/index`. Within
+    ten seconds any folder below the first is such a place: `/v/film`,
+    `/v/trailer/index`. Not where the names count a series: `/v/720p/film-2` is
+    no quality of `/v/film-1`.
+15. The second is called like the first with a number or a word behind it:
+    `/v/film`, `/v/film-2` or `/v/lesson-1`, `/v/lesson-1-extra` within ten
+    seconds. A number counts the films at once where a quality is known that has
+    a size or a bitrate behind the film's name, as `/v/film_720p` or
+    `/v/film_2500`. But where the qualities are numbered, as `/v/film_1`, late
+    `/v/film-2` is one more of them. And where no quality is known, so is late
+    `/v/film-2_720p` if that film loads no master of its own.
+16. Both are called by a number of one or two digits: `/hls/99`, `/hls/98` within
+    ten seconds.
+17. The second has the very name of the first, in a folder below it that is
+    called like a quality, a language or a bitrate: `/v/film`, late
+    `/v/en/film`.
+
+And both are listed, but the button lags:
+
+18. A player goes to a second video within ten seconds, and the names don't tell
+    that it is one: `/v/cats`, `/v/dogs`. The button sends the first until a
+    quality of the second was seen, or, if they have no masters, until one more
+    comes later or the page is loaded anew.
 
 ## Sources
 
