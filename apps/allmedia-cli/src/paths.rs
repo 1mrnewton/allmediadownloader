@@ -13,6 +13,11 @@ pub(crate) fn data() -> PathBuf {
     var("ALLMEDIA_DATA_DIR").unwrap_or_else(|| data_dir(&home()).join(APP_DIR))
 }
 
+/// The folder in it for the records of unfinished downloads.
+pub(crate) fn records() -> PathBuf {
+    data().join("cli")
+}
+
 /// The download folder the user set with `ALLMEDIA_DOWNLOAD_DIR`, if any.
 pub(crate) fn downloads() -> Option<PathBuf> {
     var("ALLMEDIA_DOWNLOAD_DIR")

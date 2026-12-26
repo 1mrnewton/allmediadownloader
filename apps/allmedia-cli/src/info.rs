@@ -1,26 +1,46 @@
 //! `amd info`: what is behind a link, without downloading it.
 //!
-//! Links are printed whole, queries and all: they are what was asked for.
+//! Links are printed with their queries: they are what was asked for. Only a
+//! login is left out.
 
-use std::{fmt::Write, path::PathBuf};
+use std::{fmt::Write, path::PathBuf, time::Duration};
 
 use allmedia_core::{
-    Core, CoreConfig, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind, Inspection, MediaInfo,
-    Playlist, PlaylistEntry, Protocol, Url,
+    Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind,
+    Inspection, MediaInfo, Playlist, PlaylistEntry, Protocol, Url,
 };
 
-use crate::{Result, parse_url, ui};
+use tokio::time::timeout;
+
+use crate::{
+    Result,
+    args::InfoArgs,
+    link::without_login,
+    stop::{Stop, interrupts},
+    ui::{self, Screen},
+    wait::Look,
+};
 
 /// How many entries of a playlist are printed.
 const MAX_ENTRIES: usize = 20;
 
+/// How long to wait for a size that the site didn't tell.
+const SIZE_WAIT: Duration = Duration::from_secs(10);
+
 /// Looks at the link and returns the text to print.
-pub(crate) async fn info(url: &str) -> Result<String> {
-    let url = parse_url(url)?;
+pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
+    let mut interrupts = interrupts()?;
+    let mut screen = Screen::new(args.verbose);
+    let mut look = Look::start(&mut screen);
     // Everything stays in memory, and the download folder is never used:
     // this core only looks.
     let core = Core::spawn(CoreConfig::new(PathBuf::new())).await?;
-    let found = core.inspect(url.as_str()).await;
+    let answer = look_at(&core, &url, args.headers);
+    let found = tokio::select! {
+        found = look.wait_for(&mut screen, answer) => found,
+        // Nothing is lost, so there is nothing to say.
+        Some(()) = interrupts.recv() => return Err(Stop::Interrupted),
+    };
     // An error means it has stopped already.
     let _ = core.shutdown().await;
     Ok(match found? {
@@ -36,8 +56,47 @@ pub(crate) async fn info(url: &str) -> Result<String> {
             url: last,
             ..
         } => plain_file(&url, &name, size, resumable, &last),
-        _ => return Err("this version of amd can't describe what is behind this link".into()),
+        _ => {
+            let why = "this version of amd can't describe what is behind this link";
+            return Err(Stop::failed(why));
+        }
     })
+}
+
+async fn look_at(
+    core: &CoreHandle,
+    url: &Url,
+    headers: Vec<(String, String)>,
+) -> std::result::Result<Inspection, CoreError> {
+    let mut found = core.inspect_with(url.as_str(), headers.clone()).await?;
+    if let Inspection::File(file) = &mut found
+        && file.size.is_none()
+        // Otherwise it is the site that would be asked again.
+        && file.url != *url
+    {
+        let answer = size_on_server(core, url, headers, file);
+        file.size = timeout(SIZE_WAIT, answer).await.ok().flatten();
+    }
+    Ok(found)
+}
+
+/// Asks the server that has the file for its size. Many a site shows only a
+/// rounded one, or none.
+async fn size_on_server(
+    core: &CoreHandle,
+    url: &Url,
+    headers: Vec<(String, String)>,
+    file: &FileInfo,
+) -> Option<u64> {
+    let mut all: Vec<_> = file.http_headers.clone().into_iter().collect();
+    // What the user gave is for the server in the link, and may be a login.
+    if file.url.origin() == url.origin() {
+        all.extend(headers);
+    }
+    match core.inspect_with(file.url.as_str(), all).await {
+        Ok(Inspection::Plain { size, .. }) => size,
+        _ => None,
+    }
 }
 
 /// `pick` holds the ids of the formats a download takes, or why there is
@@ -125,7 +184,7 @@ fn site_file(f: &FileInfo) -> String {
         ui::one_line(&f.name),
         f.extractor,
         exact_size(f.size),
-        f.url
+        without_login(&f.url)
     )
 }
 
@@ -145,6 +204,7 @@ fn playlist(list: &Playlist) -> String {
             PlaylistEntry::Media(m) => (ui::one_line(&m.title), &m.webpage_url),
             PlaylistEntry::Url { url } => (String::new(), url),
         };
+        let link = without_login(link);
         let gap = if title.is_empty() { "" } else { "  " };
         let _ = writeln!(out, "  {n:>width$}  {title}{gap}{link}");
     }
@@ -169,11 +229,10 @@ fn plain_file(url: &Url, name: &str, size: Option<u64>, resumable: bool, last: &
             "no (single connection)"
         }
     );
-    // A login is sent as a header and is not in the address that answered.
-    let mut asked = url.clone();
-    let _ = asked.set_username("");
-    let _ = asked.set_password(None);
-    if *last != asked {
+    // The user's login is sent as a header and is not in the address that
+    // answered. A redirect can lead to a link that holds another one.
+    let last = without_login(last);
+    if last != without_login(url) {
         let _ = writeln!(out, "final url:   {last}");
     }
     out
@@ -181,8 +240,11 @@ fn plain_file(url: &Url, name: &str, size: Option<u64>, resumable: bool, last: &
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use allmedia_core::FailureKind;
     use allmedia_extract::util::{new_format, new_media};
+    use allmedia_testkit::{ServerConfig, serve};
 
     use super::*;
 
@@ -212,6 +274,34 @@ mod tests {
             kind: FailureKind::NeedsStreams,
             message: message.to_owned(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_server_is_asked_for_the_size_and_told_no_secrets() {
+        let server = serve(ServerConfig::new(1536)).await;
+        let mut file = FileInfo::new("site", "a.bin", server.url(), url("https://x.test/a"));
+        file.http_headers.insert("Referer".into(), "r".into());
+        let core = Core::spawn(CoreConfig::new(PathBuf::new())).await.unwrap();
+        let mine = || vec![("Cookie".to_owned(), "a=b".to_owned())];
+        for (link, cookie) in [
+            (url("https://x.test/a"), None),
+            // The page and the file are on one server.
+            (server.url_for("/page"), Some("a=b")),
+        ] {
+            let before = server.state.requests_to("/file.bin").len();
+            let size = size_on_server(&core, &link, mine(), &file).await;
+            assert_eq!(size, Some(1536));
+            let asked = server.state.requests_to("/file.bin").split_off(before);
+            assert!(!asked.is_empty());
+            for request in asked {
+                assert_eq!(request.header("referer"), Some("r"));
+                assert_eq!(request.header("cookie"), cookie);
+            }
+        }
+        file.url = server.url_for("/nothing");
+        let size = size_on_server(&core, &server.url(), mine(), &file).await;
+        assert_eq!(size, None);
+        core.shutdown().await.unwrap();
     }
 
     #[test]
@@ -275,7 +365,7 @@ mod tests {
             entries: vec![
                 PlaylistEntry::Media(Box::new(titled)),
                 PlaylistEntry::Url {
-                    url: url("https://x.test/2?key=1"),
+                    url: url("https://u:p@x.test/2?key=1"),
                 },
             ],
         };
@@ -303,6 +393,17 @@ mod tests {
     }
 
     #[test]
+    fn the_file_of_a_site_is_shown_without_the_login() {
+        let link = url("https://u:p@cdn.x.test/a.zip?key=1");
+        let file = FileInfo::new("site", "a.zip", link, url("https://x.test/a"));
+        assert_eq!(
+            site_file(&file),
+            "name:        a.zip\nsite:        site\nsize:        unknown\n\
+             link:        https://cdn.x.test/a.zip?key=1\n"
+        );
+    }
+
+    #[test]
     fn a_plain_file_names_another_address_only_if_there_is_one() {
         let asked = url("https://u:p@x.test/a.zip?key=1");
         let same = url("https://x.test/a.zip?key=1");
@@ -312,7 +413,7 @@ mod tests {
             "name:        a.zip\nsize:        2.0 KiB (2048 bytes)\n\
              resumable:   yes (multi-connection)\n"
         );
-        let moved = url("https://cdn.x.test/a.zip?key=2");
+        let moved = url("https://v:q@cdn.x.test/a.zip?key=2");
         let text = plain_file(&asked, "a.zip", None, true, &moved);
         assert_eq!(
             text,
