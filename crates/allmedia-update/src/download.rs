@@ -11,7 +11,6 @@ use allmedia_net::{
     header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE},
     shown,
 };
-use allmedia_signed::Refusal;
 use tracing::{debug, info};
 
 use crate::{
@@ -37,7 +36,12 @@ impl Updates {
     /// the part that arrived stays, and the next call goes on from there. It
     /// is not tried again by itself beyond what `allmedia-net` does before
     /// the first byte. A file that is too long or has the wrong hash is
-    /// deleted.
+    /// deleted, and so is one that was sent from the start, ended too early
+    /// and never said how long it is.
+    ///
+    /// Whether the newest manifest still offers the release is looked at
+    /// before the first byte and again after the last. If not, the error is
+    /// [`Error::Replaced`], and [`Updates::check`] says what is offered now.
     ///
     /// One download into the folder goes on at a time, across all processes.
     /// If the future is dropped, a write that is under way still ends, and
@@ -60,6 +64,7 @@ impl Updates {
             }
             Start::Part(file) => Part {
                 updates: self,
+                useless: false,
                 len: file.len,
                 file: Arc::new(Mutex::new(Some(file))),
                 buffer: Vec::new(),
@@ -73,7 +78,7 @@ impl Updates {
                 .await;
             match received {
                 Ok(()) => {}
-                Err(e @ Error::WrongSize { found: None, .. }) => {
+                Err(e) if part.useless => {
                     part.discard().await?;
                     return Err(e);
                 }
@@ -122,10 +127,12 @@ impl Updates {
         } else if part.len == 0 {
             whole(&reply, package)?;
         }
+        let from_the_start = part.len == 0;
 
         while let Some(chunk) = unless(cancel.as_mut(), reply.chunk()).await?? {
             let missing = package.size - part.len;
             if chunk.len() as u64 > missing {
+                part.useless = true;
                 return Err(Error::WrongSize {
                     expected: package.size,
                     found: None,
@@ -135,10 +142,15 @@ impl Updates {
             progress(part.len);
         }
         if part.len < package.size {
-            // The server never said how much there is, and hung up. Nothing
-            // tells a short file from a lost connection, so it stays.
+            // The server never said how much there is, and hung up. If it
+            // went on with the part, it is this file and the connection was
+            // lost. Otherwise it may be another page in place of the file,
+            // and a part of that would never become right.
+            part.useless = from_the_start;
             let found = Some(part.len);
-            part.flush().await?;
+            if !part.useless {
+                part.flush().await?;
+            }
             return Err(Error::WrongSize {
                 expected: package.size,
                 found,
@@ -228,15 +240,11 @@ impl Inner {
     fn start(&self, release: &Release) -> Result<Start, Error> {
         self.folder.create()?;
         let hold = self.folder.hold_downloads()?.ok_or(Error::Busy)?;
-        let newest = self.newest_known();
-        if release.serial < newest {
+        if !self.still_offers(release) {
             // `ready` would not give it out.
-            return Err(Error::Refused(Refusal::OldSerial {
-                serial: release.serial,
-                min: newest,
-            }));
+            return Err(Error::Replaced);
         }
-        if let Some(ready) = self.find_held(release, true)? {
+        if let Some(ready) = self.find(release)? {
             return Ok(Start::Ready(ready));
         }
         let download = self.folder.download(release.version(), &release.package);
@@ -299,8 +307,9 @@ impl PartFile {
         Ok(())
     }
 
-    /// Puts the file in place if it is the right one, and deletes it if not.
-    fn finish(self, package: &Package, download: &Path) -> Result<(), Error> {
+    /// Puts the file in place if it is the right one and still wanted, and
+    /// deletes it if not.
+    fn finish(self, inner: &Inner, release: &Release, download: &Path) -> Result<(), Error> {
         let Self {
             path,
             file,
@@ -308,10 +317,17 @@ impl PartFile {
             hold,
             ..
         } = self;
-        if hasher.finish() != package.sha256 {
+        let wrong = if hasher.finish() != release.package.sha256 {
+            Some(Error::WrongHash)
+        } else if !inner.still_offers(release) {
+            Some(Error::Replaced)
+        } else {
+            None
+        };
+        if let Some(wrong) = wrong {
             drop(file);
             remove(&path)?;
-            return Err(Error::WrongHash);
+            return Err(wrong);
         }
         file.sync_all().map_err(failed(&path))?;
         drop(file);
@@ -327,6 +343,8 @@ struct Part<'a> {
     /// `None` once it is finished. The disk work has a share of it, so that
     /// it ends properly if the transfer is dropped.
     file: Arc<Mutex<Option<PartFile>>>,
+    /// Nothing can go on from it, so it is to be deleted.
+    useless: bool,
     /// Arrived, and not written yet.
     buffer: Vec<u8>,
     /// How much there is, with the buffer.
@@ -390,12 +408,11 @@ impl Part<'_> {
 
     async fn finish(mut self, release: &Release) -> Result<PathBuf, Error> {
         self.flush().await?;
-        let (file, package) = (self.file, release.package.clone());
-        let version = release.version().clone();
+        let (file, release) = (self.file, release.clone());
         let work = move |inner: &Inner| {
-            let download = inner.folder.download(&version, &package);
+            let download = inner.folder.download(release.version(), &release.package);
             if let Some(file) = take(&file) {
-                file.finish(&package, &download)?;
+                file.finish(inner, &release, &download)?;
             }
             Ok(download)
         };

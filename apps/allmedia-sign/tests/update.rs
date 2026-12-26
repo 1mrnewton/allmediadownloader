@@ -103,6 +103,15 @@ fn what_would_make_a_bad_manifest_is_refused() {
         folder.fails(&good.replacen(from, to, 1));
     }
 
+    // Equal names from two folders: only one of them can be at the address.
+    for (system, content) in [("arm", "abc"), ("x64", "xyz")] {
+        fs::create_dir(folder.0.join(system)).unwrap();
+        fs::write(folder.0.join(system).join("a.dmg"), content).unwrap();
+    }
+    let two = good.replace("a.dmg", "arm/a.dmg --macos-x86_64 x64/a.dmg");
+    let said = folder.fails(&two);
+    assert!(said.contains("one address for two"), "{said}");
+
     // The app would leave this out in silence; a slip of the pen is not signed.
     let slip = json.replace("\"date\"", "\"direct_form\": \"0.1.0\", \"date\"");
     let sign = "sign --kind update --serial 1 --key test.key update.json --out update.signed";

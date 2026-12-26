@@ -4,12 +4,15 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
+
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, Url};
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_scripts::{Failure, Fault, extractors, with_scripts};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
 use serde_json::json;
 use support::{app, builtin, cx, is_built_in, limits, open, payload, registry, script, url};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Asks for `link` and gives back all it is told, as the description.
 fn tells_all(link: &str) -> String {
@@ -180,6 +183,83 @@ async fn an_api_that_gives_no_reply_leaves_the_link_to_the_built_in_extractor() 
     let link = url("https://api.site.example/v");
     let result = registry.extract(&cx, &link).await;
     assert!(matches!(result, Err(ExtractError::Net(_))), "{result:?}");
+}
+
+/// A proxy that writes down who is asked for, and lets nobody through.
+async fn closed_proxy() -> (ExtractCx, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = url(&format!("http://{}", listener.local_addr().unwrap()));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                match socket.read_u8().await {
+                    Ok(byte) => head.push(byte),
+                    Err(_) => break,
+                }
+            }
+            let head = String::from_utf8(head).unwrap();
+            let line = head.lines().next().unwrap_or_default();
+            log.lock().unwrap().push(line.to_owned());
+            let refusal = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+            let _ = socket.write_all(refusal).await;
+        }
+    });
+    let net = Net::new(&NetConfig {
+        proxy: Some(proxy),
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    });
+    (ExtractCx::new(net.unwrap()), asked)
+}
+
+/// The script gets the link over https and asks for nothing else. If the site
+/// can't be reached that way, the built-in extractor gets the link as it was.
+#[tokio::test]
+async fn an_http_link_is_asked_over_https() {
+    let (cx, asked) = closed_proxy().await;
+    let mut payload = payload("function step(i) { return { request: { url: i.url } }; }");
+    payload["scripts"][0]["links"] = json!(["site.example"]);
+    payload["scripts"][0]["requests"] = json!(["site.example"]);
+    let (scripts, builtin) = (open(&payload), builtin("site.example"));
+    let alone = extractors(&scripts, app(), &builtin, limits()).remove(0);
+    let registry = with_scripts(&scripts, app(), &builtin, limits());
+
+    let link = url("http://site.example/v");
+    let result = alone.run(&cx, &link).await;
+    let is_no_reply = matches!(result, Err(Failure::Script(Fault::NoReply(_))));
+    assert!(is_no_reply, "{result:?}");
+    match registry.extract(&cx, &link).await {
+        Ok(Extraction::File(file)) => assert_eq!(file.url, link),
+        other => panic!("{other:?}"),
+    }
+    let asked = std::mem::take(&mut *asked.lock().unwrap());
+    let connect = "CONNECT site.example:443 HTTP/1.1";
+    assert_eq!(asked, [connect, connect]);
+
+    // For an https link, that is the answer.
+    let result = registry.extract(&cx, &url("https://site.example/v")).await;
+    assert!(matches!(result, Err(ExtractError::Net(_))), "{result:?}");
+}
+
+/// It would come back to the script as the link it was given.
+#[tokio::test]
+async fn a_redirect_from_https_to_http_is_no_way_out() {
+    let links = ["http://site.example/v", "https://site.example/v"];
+    for to in ["i.url", "'http://site.example/v'"] {
+        let mut payload = payload(&format!(
+            "function step(i) {{ return {{ redirect: {to} }}; }}"
+        ));
+        payload["scripts"][0]["links"] = json!(["site.example"]);
+        let builtin = builtin("site.example");
+        let registry = with_scripts(&open(&payload), app(), &builtin, limits());
+        for link in links {
+            let result = registry.extract(&cx(), &url(link)).await;
+            assert!(is_built_in(&result), "{link} to {to}: {result:?}");
+        }
+    }
 }
 
 /// No globals, no functions of ours: a step knows its input and nothing else.

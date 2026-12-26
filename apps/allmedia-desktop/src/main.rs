@@ -56,7 +56,15 @@ use crate::{
 actions!(allmedia, [Quit]);
 
 pub(crate) const APP_NAME: &str = "All Media Downloader";
+/// What a system knows the app by. The scripts in `packaging/` read it here.
+#[cfg(not(target_os = "linux"))]
 pub(crate) const APP_ID: &str = "io.github.1mrnewton.allmediadownloader";
+#[cfg(target_os = "linux")]
+pub(crate) const APP_ID: &str = LINUX_ID;
+/// The same with a `_`: no part of a D-Bus name may begin with a digit, and
+/// Apple allows no `_`. The `.desktop` file has this name.
+#[cfg(target_os = "linux")]
+const LINUX_ID: &str = "io.github._1mrnewton.allmediadownloader";
 /// The project's page. Its issues are where problems go.
 pub(crate) const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!-- 16 wide, which is more than 62 %, so that a unit is one pixel. -->
+  <rect fill="#1C1B19" width="24" height="24" rx=".75"/>
+  <path fill="#3A3835" d="M4 11h16v2H4z"/>
+  <path fill="#35C2D6" d="M4 11h6v2H4zM14 11h3v2H14z"/>
+  <path fill="#EDEAE4" d="M10 7h2v10h-2zM17 7h2v10h-2z"/>
+</svg>

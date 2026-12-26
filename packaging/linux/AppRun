@@ -1,0 +1,16 @@
+#!/bin/sh
+# What the AppImage starts. Its runtime tells the name by which it was called
+# in ARGV0, and the place of its file in APPIMAGE.
+programs=$(dirname "$(readlink -f "$0")")/usr/lib/allmediadownloader
+
+# A browser needs one lasting path to start the native host by, and this folder
+# has another name in every run. So a link to the AppImage that is called
+# allmedia-native-host is the native host. It starts the AppImage as the app,
+# and not the program beside it, which goes away with this folder.
+case ${ARGV0-} in
+    allmedia-native-host | */allmedia-native-host)
+        export ALLMEDIA_APP="${ALLMEDIA_APP:-$APPIMAGE}"
+        exec "$programs/allmedia-native-host" "$@"
+        ;;
+esac
+exec "$programs/allmedia" "$@"

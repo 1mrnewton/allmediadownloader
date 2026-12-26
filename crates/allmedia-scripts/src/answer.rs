@@ -16,6 +16,7 @@ use crate::{
     Failure, Fault, Limits,
     fault::cut,
     fields::{Fields, size},
+    hosts::over_https,
     run::without_login,
 };
 
@@ -55,6 +56,7 @@ pub(crate) struct Request {
 #[derive(Clone, Copy)]
 pub(crate) struct Asked<'a> {
     pub(crate) extractor: &'static str,
+    /// The link as the script was given it.
     pub(crate) link: &'a Url,
 }
 
@@ -108,10 +110,10 @@ impl Answer {
     }
 }
 
-/// Whether both links are one request to a site, whoever makes it.
+/// Whether a script would be given the same link for both.
 fn is_same_page(a: &Url, b: &Url) -> bool {
     let page = |url: &Url| {
-        let mut url = without_login(url);
+        let mut url = over_https(&without_login(url));
         url.set_fragment(None);
         url
     };

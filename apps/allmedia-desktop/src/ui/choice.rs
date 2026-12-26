@@ -6,8 +6,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, Hsla, IntoElement, SharedString,
-    Stateful, Window, div, prelude::*, px,
+    App, ClickEvent, Div, ElementId, FocusHandle, Hsla, IntoElement, SharedString, Stateful,
+    Window, div, prelude::*, px,
 };
 
 use super::{
@@ -20,9 +20,11 @@ use crate::theme::{
     SP_8, SP_12, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme,
 };
 
-/// The hover group of a checkbox or radio line: the pointer anywhere on the
-/// line marks the edge of its box.
-const LINE: &str = "choice-line";
+/// The hover group of a checkbox or radio line, and of a [`row`] in a list:
+/// the pointer anywhere on the line marks the edge of its box.
+///
+/// [`row`]: super::rows::row
+pub(super) const LINE: &str = "choice-line";
 /// The same for one segment of a segmented control and its label.
 const SEGMENT: &str = "segment";
 
@@ -103,22 +105,14 @@ impl RenderOnce for Checkbox {
         let t = Theme::of(cx);
         let (check, enabled) = (self.check, !self.disabled);
         let focus = control_focus(&self.id, self.focus, enabled, window, cx);
-        let ink = if enabled {
-            t.text_on_accent
-        } else {
-            t.text_disabled
-        };
-        let sign: Option<AnyElement> = match check {
-            Check::Off => None,
-            Check::On => Some(mark("mark-done", ink).into_any_element()),
-            Check::Mixed => {
-                let (width, height) = CHECK_DASH;
-                Some(div().w(px(width)).h(px(height)).bg(ink).into_any_element())
-            }
-        };
-        let square = choice_box(R_SM, check != Check::Off, enabled, &t)
-            .children(sign)
-            .children(ring(&focus, Ring::Outside, R_SM, BORDER, window, cx));
+        let square = check_box(check, enabled, &t).children(ring(
+            &focus,
+            Ring::Outside,
+            R_SM,
+            BORDER,
+            window,
+            cx,
+        ));
         let press = self.on_change.filter(|_| enabled).map(|change| {
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                 change(&check.pressed(), window, cx);
@@ -162,6 +156,31 @@ fn line(
         )
         // One line of the label is as high as the box's place.
         .child(div().min_w_0().py(px(SP_2)).child(label))
+}
+
+/// The box of a checkbox without its label, for a row that is ticked as a
+/// whole: a [`row`](super::rows::row) of a list. The row has the focus and
+/// takes the press.
+pub(crate) fn check_box(check: Check, enabled: bool, t: &Theme) -> Div {
+    let ink = on_choice(enabled, t);
+    let square = choice_box(R_SM, check != Check::Off, enabled, t);
+    match check {
+        Check::Off => square,
+        Check::On => square.child(mark("mark-done", ink)),
+        Check::Mixed => {
+            let (width, height) = CHECK_DASH;
+            square.child(div().w(px(width)).h(px(height)).bg(ink))
+        }
+    }
+}
+
+/// The colour of the tick, the dash and the dot.
+fn on_choice(enabled: bool, t: &Theme) -> Hsla {
+    if enabled {
+        t.text_on_accent
+    } else {
+        t.text_disabled
+    }
 }
 
 /// The 16 px box or circle.
@@ -243,11 +262,7 @@ impl RenderOnce for RadioGroup {
         let focus = control_focus(&self.id, self.focus, enabled, window, cx);
         let change = self.on_change.filter(|_| enabled).map(Rc::new);
         let ringed = chosen.unwrap_or(0);
-        let ink = if enabled {
-            t.text_on_accent
-        } else {
-            t.text_disabled
-        };
+        let ink = on_choice(enabled, &t);
         // A circle: half its size.
         let radius = CHECKBOX / 2.;
 

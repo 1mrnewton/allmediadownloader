@@ -1,0 +1,9 @@
+{
+  "name": "app.allmedia.host",
+  "description": "Hands links from the browser to All Media Downloader",
+  "path": "/usr/lib/allmediadownloader/allmedia-native-host",
+  "type": "stdio",
+  "allowed_extensions": [
+    "allmedia@1mrnewton.github.io"
+  ]
+}
