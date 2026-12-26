@@ -958,6 +958,50 @@ async fn runs_at_the_same_time_share_the_log() {
     }
 }
 
+/// Splits a file made of fragments into what an HLS playlist calls the map,
+/// and one piece with the rest.
+fn hls_pieces(name: &str) -> [Vec<u8>; 2] {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/allmedia-media-cutlass/tests/fixtures");
+    let mut map = std::fs::read(folder.join(name)).unwrap();
+    // The first fragment starts where the length of its box is.
+    let fragment = map.windows(4).position(|w| w == b"moof").unwrap() - 4;
+    let piece = map.split_off(fragment);
+    [map, piece]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn separate_video_and_sound_become_one_file() {
+    let hls = "application/vnd.apple.mpegurl";
+    let master = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Akan\",DEFAULT=YES,URI=\"/a/list.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=90000,RESOLUTION=64x64,\
+        CODECS=\"avc1.64000a,mp4a.40.2\",AUDIO=\"a\"\n/v/list.m3u8\n";
+    let mut pages = vec![Page::new("/show.m3u8", hls, master)];
+    for (folder, file) in [("v", "h264.frag.mp4"), ("a", "aac.frag.m4a")] {
+        let list = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:9\n\
+            #EXT-X-MAP:URI=\"map.mp4\"\n#EXTINF:9,\npiece.m4s\n#EXT-X-ENDLIST\n";
+        let [map, piece] = hls_pieces(file);
+        pages.push(Page::new(&format!("/{folder}/list.m3u8"), hls, list));
+        pages.push(Page::new(&format!("/{folder}/map.mp4"), "video/mp4", map));
+        pages.push(Page::new(
+            &format!("/{folder}/piece.m4s"),
+            "video/mp4",
+            piece,
+        ));
+    }
+    let link = format!("{}/show.m3u8", serve_pages(pages).await);
+    let sandbox = Sandbox::new("pair");
+    sandbox.run(&["get", &link, "-f", "bv+ba"]).ok();
+    let files = sandbox.files("");
+    assert_eq!(files.len(), 1, "{files:?}");
+    let made = std::fs::read(sandbox.path(&files[0])).unwrap();
+    // The names of the two kinds of track in an MP4 file.
+    for kind in [b"vide", b"soun"] {
+        assert!(made.windows(4).any(|w| w == kind), "{files:?}");
+    }
+}
+
 /// Presses Ctrl-C. That can only be done with the tools at hand on Unix.
 #[cfg(unix)]
 fn interrupt(child: &Child) {
@@ -1155,6 +1199,171 @@ mod waiting {
             }
             assert!(lines.last().unwrap().starts_with("Paused at "), "{lines:?}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_refuses_the_file_is_named() {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let sandbox = Sandbox::new("read-only");
+    let locked = sandbox.path("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let rights = |mode| std::fs::set_permissions(&locked, Permissions::from_mode(mode)).unwrap();
+    rights(0o555);
+    // Root may write anywhere, so there is nothing to see as root.
+    if std::fs::write(locked.join("probe"), "").is_err() {
+        let link = server.url();
+        let shown = locked.display().to_string();
+        let run = |option: &str, path: &Path| {
+            let args = ["get", link.as_str(), option, path.to_str().unwrap()];
+            let ran = sandbox.run(&args).fails_with("");
+            assert!(!ran.err.contains("os error"), "{}", ran.err);
+            assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
+            ran.err.lines().last().unwrap().to_owned()
+        };
+        let words = format!("error: no permission to write in the folder {shown}");
+        assert_eq!(run("-d", &locked), words);
+        assert_eq!(run("-o", &locked.join("a.bin")), words);
+        assert_eq!(
+            run("-d", &locked.join("new")),
+            format!(
+                "error: couldn't make the folder {shown}/new: no permission to write in {shown}"
+            )
+        );
+    }
+    rights(0o755);
+    assert!(sandbox.files("").is_empty());
+}
+
+/// Failures in the middle of a download, and what is said to come next.
+mod midway {
+    use super::*;
+
+    /// Runs `amd get <link> -c 2` until some of the file is there, does
+    /// `then`, and waits for the end.
+    async fn get(sandbox: &Sandbox, server: &Server, then: impl FnOnce()) -> Ran {
+        server.set_chunk_delay("/file.bin", Duration::from_millis(20));
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        let child = sandbox.command(&args).spawn().unwrap();
+        until("some data", || {
+            server.state.bytes_served_on("/file.bin") > MIB as u64
+        })
+        .await;
+        then();
+        let ran = tokio::task::block_in_place(|| finish(child));
+        server.set_chunk_delay("/file.bin", Duration::ZERO);
+        ran
+    }
+
+    /// The same command again, which has to work now.
+    fn again(sandbox: &Sandbox, server: &Server, body: &[u8]) -> Ran {
+        let ran = sandbox.run(&["get", server.url().as_str(), "-c", "2"]).ok();
+        assert_eq!(sandbox.files(""), ["out/file.bin"]);
+        let file = std::fs::read(sandbox.path("out/file.bin")).unwrap();
+        assert!(file == body, "the file is another one");
+        ran
+    }
+
+    /// Runs it again, and says whether it left out what was there already.
+    fn goes_on(sandbox: &Sandbox, server: &Server) -> bool {
+        let served = || server.state.bytes_served_on("/file.bin");
+        let before = served();
+        again(sandbox, server, &server.body);
+        served() - before < server.body.len() as u64
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_terminal_has_the_download() {
+        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let sandbox = Sandbox::new("twice");
+        let ran = get(&sandbox, &server, || {
+            sandbox
+                .run(&["get", server.url().as_str()])
+                .fails_with("error: this download is already running in another terminal\n");
+        })
+        .await;
+        ran.ok();
+        assert_eq!(sandbox.files(""), ["out/file.bin"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_file_changes_on_the_server() {
+        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let sandbox = Sandbox::new("changed");
+        let mut new = None;
+        let ran = get(&sandbox, &server, || {
+            new = Some(server.replace_file(2 * MIB, "\"new\""));
+            server.cut_connections();
+        })
+        .await
+        .fails_with("the file changed on the server");
+        assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
+        let next = "Run the same command to download the new one.\n";
+        assert!(ran.err.ends_with(next), "{}", ran.err);
+        // The useless part is gone.
+        assert!(sandbox.files("").is_empty());
+        let ran = again(&sandbox, &server, &new.unwrap());
+        assert!(!ran.err.contains("saved"), "{}", ran.err);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_folder_goes_away() {
+        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let sandbox = Sandbox::new("folder-gone");
+        let out = sandbox.path("out");
+        let ran = get(&sandbox, &server, || std::fs::remove_dir_all(&out).unwrap())
+            .await
+            .fails_with(&format!("error: the folder {} is gone\n", out.display()));
+        assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
+        let next = "Otherwise the same command starts over.\n";
+        assert!(ran.err.ends_with(next), "{}", ran.err);
+        again(&sandbox, &server, &server.body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_folder_comes_back() {
+        let server = serve(ServerConfig::new(4 * MIB)).await;
+        let sandbox = Sandbox::new("folder-back");
+        let (out, away) = (sandbox.path("out"), sandbox.path("away"));
+        get(&sandbox, &server, || std::fs::rename(&out, &away).unwrap())
+            .await
+            .fails_with(" is gone\n");
+        std::fs::rename(&away, &out).unwrap();
+        assert!(goes_on(&sandbox, &server));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_partial_file_goes_away() {
+        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let sandbox = Sandbox::new("part-gone");
+        let part = sandbox.path("out/file.bin.amdpart");
+        let ran = get(&sandbox, &server, || std::fs::remove_file(&part).unwrap())
+            .await
+            .fails_with("file.bin.amdpart was moved or deleted");
+        assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
+        let next = "\nNothing could be kept, so the same command starts over.\n";
+        assert!(ran.err.ends_with(next), "{}", ran.err);
+        again(&sandbox, &server, &server.body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_server_fails() {
+        let server = serve(ServerConfig::new(3 * MIB)).await;
+        let sandbox = Sandbox::new("server-fails");
+        let valid = |path: &str| *server.state.valid_path.lock().unwrap() = path.into();
+        let ran = get(&sandbox, &server, || {
+            valid("/elsewhere");
+            server.cut_connections();
+        })
+        .await
+        .fails_with("");
+        assert!(ran.err.contains("\nProgress kept ("), "{}", ran.err);
+        valid("/file.bin");
+        assert!(goes_on(&sandbox, &server));
     }
 }
 

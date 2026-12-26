@@ -5,6 +5,7 @@
 
 mod args;
 mod dest;
+mod failure;
 mod get;
 mod info;
 mod link;

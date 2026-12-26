@@ -19,8 +19,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobId,
-    JobProgress, JobState, JobView, Url,
+    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, FailureKind,
+    JobId, JobProgress, JobState, JobView, Url,
 };
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
@@ -31,6 +31,7 @@ use crate::{
     Result,
     args::GetArgs,
     dest::{Dest, options_key},
+    failure::{self, Failed},
     paths,
     stop::{Stop, interrupts},
     ui::{self, Screen},
@@ -97,6 +98,7 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
         screen,
         look,
         flow: Flow::new(limit),
+        had_data: false,
         last_draw: None,
     };
     let mut request = AddRequest::new(url);
@@ -167,6 +169,8 @@ struct Run {
     screen: Screen,
     look: Look,
     flow: Flow,
+    /// Some of the file was there, now or from an earlier run.
+    had_data: bool,
     last_draw: Option<Instant>,
 }
 
@@ -184,10 +188,11 @@ impl Run {
         let (mut job, mut saved) = match old {
             // The last run was cut off just before it tidied up.
             Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
-            Some(job) if same && job.state.can_resume() && job.downloaded > 0 => {
+            Some(job) if same && job.state.can_resume() && can_continue(&job) => {
                 self.core.resume(job.id).await?;
+                self.had_data = true;
                 let saved = job.downloaded;
-                (job, Some(saved))
+                (job, (saved > 0).then_some(saved))
             }
             // Nothing this command can continue, so it starts afresh, with
             // its own options.
@@ -234,6 +239,7 @@ impl Run {
                     let Some(p) = batch.iter().find(|p| p.id == job.id) else {
                         continue;
                     };
+                    self.had_data |= p.downloaded > 0;
                     if let Some(before) = saved
                         && let Some(lost) = started_over(before, p)
                     {
@@ -257,7 +263,6 @@ impl Run {
                 }
                 JobState::Completed => return Ok(self.finish(&job).await),
                 JobState::Failed { reason } => {
-                    let reason = reason.clone();
                     return Ok(self.failed(&job, reason).await);
                 }
                 _ => {}
@@ -297,12 +302,11 @@ impl Run {
         match &job.state {
             JobState::Completed => return self.finish(&job).await,
             JobState::Failed { reason } => {
-                let reason = reason.clone();
                 return self.failed(&job, reason).await;
             }
             _ => {}
         }
-        if job.downloaded > 0 {
+        if job.downloaded > 0 && failure::has_data(&job) {
             self.screen.say(format_args!(
                 "Paused at {}. Run the same command again to resume.",
                 of_total(&job)
@@ -338,24 +342,18 @@ impl Run {
             }
             // The record stays, so the same command (with `--force`, say)
             // finishes the move without downloading again.
-            Err(e) => End::Kept(Err(Stop::failed(e))),
+            Err(e) => End::Kept(Err(Stop::failed(failure::plain(&e)))),
         }
     }
 
-    async fn failed(&mut self, job: &JobView, reason: String) -> End {
-        let keep = if job.downloaded > 0 {
-            self.screen.say(format_args!(
-                "Progress kept ({}). Run the same command to retry.",
-                of_total(job)
-            ));
-            true
-        } else {
-            // Nothing to continue, so nothing to keep. After Ctrl-C the core
-            // has stopped and can't take the partial file away; then the
-            // record that names it stays too.
-            !self.forget(job.id).await
-        };
-        End::new(keep, Err(Stop::failed(reason)))
+    async fn failed(&mut self, job: &JobView, reason: &str) -> End {
+        let Failed { stop, keep } =
+            failure::explain(job, reason, self.had_data, self.dest.folder());
+        // Nothing to continue, so nothing to keep. After Ctrl-C the core has
+        // stopped and can't take the partial file away; then the record that
+        // names it stays too.
+        let keep = keep || !self.forget(job.id).await;
+        End::new(keep, Err(stop))
     }
 
     /// Takes a job off the core's list, and says whether that worked.
@@ -455,12 +453,16 @@ fn is_finished(job: &JobView) -> bool {
     job.state == JobState::Completed && job.dest.as_ref().is_some_and(|d| d.is_file())
 }
 
+/// Whether there is something the core can go on from. After a run that
+/// failed because the folder was away it may say 0, and find the rest all the
+/// same when the folder is back.
+fn can_continue(job: &JobView) -> bool {
+    let was_away = job.details.failure == Some(FailureKind::Disk);
+    job.downloaded > 0 || (was_away && failure::has_data(job))
+}
+
 fn of_total(job: &JobView) -> String {
-    let done = ui::bytes(job.downloaded);
-    match job.total {
-        Some(t) => format!("{done} of {}", ui::bytes(t)),
-        None => done,
-    }
+    ui::of_total(job.downloaded, job.total)
 }
 
 /// Waits until SQLite has removed its write-ahead log, the last step of

@@ -62,6 +62,14 @@ pub(crate) fn waited(time: Duration) -> String {
     }
 }
 
+/// `1.0 MiB of 4.0 MiB`, or only the first when the total is unknown.
+pub(crate) fn of_total(done: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) => format!("{} of {}", bytes(done), bytes(total)),
+        None => bytes(done),
+    }
+}
+
 /// How far a download is, on one line.
 pub(crate) fn status(p: &JobProgress) -> String {
     let eta = p
