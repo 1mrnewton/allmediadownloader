@@ -727,6 +727,18 @@ impl Torrent {
         }
         let source = self.addresses.source(address);
         self.addresses.connected(address, handshake.peer_id);
+        // Others can have connected to us in the meantime. An attempt keeps
+        // none of them out, because most lead nowhere. If it is to the same
+        // peer as another connection, one of the two goes anyway.
+        let is_full = self.swarm.as_mut().is_some_and(|swarm| {
+            swarm.count() >= self.shared.max_peers
+                && !swarm.is_connected_to(handshake.peer_id)
+                && !swarm.evict(None, now)
+        });
+        if is_full {
+            self.addresses.released(address, now);
+            return;
+        }
         let arrival = Arrival {
             socket,
             address,

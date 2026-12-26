@@ -33,7 +33,11 @@ impl Stranger {
     }
 
     /// Shakes hands with whoever is on the other side.
-    async fn greet(mut socket: TcpStream, info_hash: InfoHash, reserved: Reserved) -> Option<Self> {
+    pub(crate) async fn greet(
+        mut socket: TcpStream,
+        info_hash: InfoHash,
+        reserved: Reserved,
+    ) -> Option<Self> {
         let handshake = Handshake {
             reserved,
             info_hash,

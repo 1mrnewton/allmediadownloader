@@ -27,7 +27,7 @@ use storage_support::{Folder, Torrent};
 use stranger::{FAST, Stranger, Strangers, babbles, lies, never_answers};
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -508,6 +508,52 @@ async fn a_peer_that_claims_to_listen_everywhere_keeps_nobody_out() {
     downloaded(&taken).await;
     drop(hostile);
     stop([giver, taker]).await;
+}
+
+#[tokio::test]
+async fn attempts_that_take_long_do_not_break_the_limit() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let info_hash = torrent.info.info_hash();
+    let mut config = config();
+    config.max_peers = 4;
+    config.timing.connect = LIMIT;
+    // Nobody has to make room for others.
+    config.timing.useless = LIMIT * 10;
+    let session = host(&torrent, false, config).await;
+    let handle = session.torrents().remove(0);
+
+    // Four that are dialled and take their time to answer,
+    let mut slow = Vec::new();
+    for _ in 0..4 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = [listener.local_addr().unwrap()];
+        handle.add_peers(PeerSource::Tracker, there).await.unwrap();
+        slow.push(listener.accept().await.unwrap().0);
+    }
+    // and meanwhile as many as may connect to us.
+    let mut quick = Vec::new();
+    for number in 1..=3 {
+        let peer = Stranger::connect(address(&session), info_hash, FAST).await;
+        quick.push(peer.unwrap());
+        until(&handle, "one more", |stats| stats.peers == number).await;
+    }
+    let mut closed = JoinSet::new();
+    for socket in slow {
+        closed.spawn(async move {
+            let mut peer = Stranger::greet(socket, info_hash, FAST).await.unwrap();
+            peer.is_closed_within(LIMIT * 10).await
+        });
+    }
+    // One of them finds a place.
+    for _ in 0..3 {
+        let is_closed = timeout(LIMIT, closed.join_next()).await.unwrap();
+        assert!(is_closed.unwrap().unwrap());
+    }
+    let stats = until(&handle, "full", |stats| stats.peers >= 4).await;
+    assert_eq!((stats.peers, stats.addresses), (4, 4));
+    drop(quick);
+    closed.shutdown().await;
+    stop([session]).await;
 }
 
 /// A storage that looks at its files until nobody wants to know any more.
