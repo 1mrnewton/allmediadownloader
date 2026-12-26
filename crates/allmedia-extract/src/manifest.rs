@@ -478,19 +478,16 @@ fn is_web(url: &Url) -> bool {
 /// A note of several parts, each once. `None` when there is nothing to say.
 ///
 /// The parts are told apart by commas, as [`is_noted`](crate::util::is_noted)
-/// reads them.
-pub fn joined_note<'a>(parts: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
-    let mut note = String::new();
-    for part in parts.into_iter().flatten() {
-        if part.is_empty() || note.split(", ").any(|said| said == part) {
-            continue;
+/// reads them. So a note that is a part of another may have several itself.
+pub fn joined_note<'a>(notes: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    let mut said: Vec<&str> = Vec::new();
+    for part in notes.into_iter().flatten().flat_map(|note| note.split(',')) {
+        let part = part.trim();
+        if !part.is_empty() && !said.contains(&part) {
+            said.push(part);
         }
-        if !note.is_empty() {
-            note += ", ";
-        }
-        note += part;
     }
-    (!note.is_empty()).then_some(note)
+    (!said.is_empty()).then(|| said.join(", "))
 }
 
 /// Whole kbit/s. `None` for less than one: a bitrate of nothing says nothing.
@@ -629,10 +626,14 @@ mod tests {
             note(&[Some("Main"), Some(NO_SOUND), Some(NO_SOUND)]),
             Some("Main, no sound".into())
         );
-        // Several parts at once are read as such.
+        // Several parts at once are read as such, in either order.
         assert_eq!(
             note(&[Some("Main, no sound"), Some(NO_SOUND)]),
             Some("Main, no sound".into())
+        );
+        assert_eq!(
+            note(&[Some(NO_SOUND), Some("Main, no sound"), Some("Main,HD")]),
+            Some("no sound, Main, HD".into())
         );
     }
 

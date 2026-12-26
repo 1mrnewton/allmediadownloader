@@ -238,7 +238,7 @@ async fn beside(
             format.kind = FormatKind::VideoOnly;
         }
         let no_sound = (format.kind == FormatKind::VideoOnly).then_some(NO_SOUND);
-        format.note = joined_note([no_sound, format.note.as_deref(), stream.note.as_deref()]);
+        format.note = joined_note([format.note.as_deref(), no_sound, stream.note.as_deref()]);
     }
     let has_sound = formats.iter().any(|f| f.kind.has_audio());
     // Sites list the best file last.

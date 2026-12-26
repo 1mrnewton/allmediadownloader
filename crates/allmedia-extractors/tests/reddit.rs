@@ -335,6 +335,24 @@ async fn dash_answers_where_hls_does_not() {
     assert_eq!(info.duration_ms, Some(21_000));
 }
 
+/// The manifest may have a name for the pictures, and says itself that they
+/// have no sound. Once is enough.
+#[tokio::test]
+async fn a_named_picture_says_once_that_it_has_no_sound() {
+    let set = "<AdaptationSet segmentAlignment=\"true\">";
+    let label = format!("{set}<Label>Main</Label>");
+    let role = format!("{set}<Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"alternate\"/>");
+    for (named, note) in [(label, "Main, no sound"), (role, "alternate, no sound")] {
+        let pages = vec![
+            manifest(HLS, "").with_status(404),
+            manifest(DASH, MPD.replace(set, &named)),
+        ];
+        let info = media(from_pages("https://v.redd.it/vid0example1", pages).await);
+        assert_eq!(ids(&info), ["dash-4", "dash-5", "dash-7"]);
+        assert_eq!(notes(&info).0, [note]);
+    }
+}
+
 #[tokio::test]
 async fn a_stream_that_cannot_be_read() {
     let crosspost = "https://www.reddit.com/r/otters/comments/1cross1/look_at_this/";
