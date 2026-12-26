@@ -146,16 +146,21 @@ pub(super) fn of_run(folder: &Path, run: &str) -> Vec<Report> {
         .collect()
 }
 
-/// Removes the oldest reports, seen or not. Files that cannot be read as one
-/// are counted by themselves, so that they do not push out any that can. They
-/// may be reports, too: a second copy of the app may be writing one right now.
-pub(super) fn remove_old(folder: &Path) {
+/// Removes the oldest reports, seen or not, but none of the runs in `crashed`:
+/// nobody had a chance to see those yet, and if many threads failed at once,
+/// one of the older ones has the reason.
+///
+/// Files that cannot be read as a report are counted by themselves, so that
+/// they do not push out any that can. They may be reports, too: a second copy
+/// of the app may be writing one right now.
+pub(super) fn remove_old(folder: &Path, crashed: &[String]) {
     let names = list(folder).into_iter();
     let (reports, others): (Vec<Name>, Vec<Name>) =
         names.partition(|name| Report::read(folder, name).is_some());
     for names in [reports, others] {
         let old = names.len().saturating_sub(KEPT);
-        for name in &names[..old] {
+        let old = names[..old].iter();
+        for name in old.filter(|name| !crashed.contains(&name.run)) {
             let _ = fs::remove_file(folder.join(name.file()));
         }
     }
@@ -303,6 +308,11 @@ mod tests {
         facts.text()
     }
 
+    /// The name of a run, by the day it started.
+    fn run(day: u64) -> String {
+        run_name(UNIX_EPOCH + Duration::from_secs(day * 86_400), 7)
+    }
+
     fn texts(reports: &[Report]) -> Vec<&str> {
         reports.iter().map(Report::text).collect()
     }
@@ -405,14 +415,13 @@ mod tests {
         let folder = Folder::new("old");
         let other = folder.path().join("notes.txt");
         fs::write(&other, "").unwrap();
-        let run = |n: u64| run_name(UNIX_EPOCH + Duration::from_secs(n * 86_400), 7);
         for n in 0..15 {
             let new = path(folder.path(), &run(n), 1);
             // Seen or not makes no difference.
             let seen = new.with_file_name(format!("crash-{}-1.txt", run(n)));
             fs::write(if n % 2 == 0 { new } else { seen }, facts("x")).unwrap();
         }
-        remove_old(folder.path());
+        remove_old(folder.path(), &[]);
         let left = list(folder.path());
         assert_eq!(
             left.iter().map(|name| name.run.clone()).collect::<Vec<_>>(),
@@ -422,9 +431,28 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_crashed_keeps_all_of_its_reports() {
+        let folder = Folder::new("crashed");
+        // Two of the runs panicked on many threads at once.
+        for (n, reports) in [(0, 1), (1, 20), (2, 20), (3, 1)] {
+            for number in 1..=reports {
+                fs::write(path(folder.path(), &run(n), number), facts("x")).unwrap();
+            }
+        }
+        let left = || -> Vec<usize> {
+            let of_run = |n| of_run(folder.path(), &run(n)).len();
+            (0..4).map(of_run).collect()
+        };
+        remove_old(folder.path(), &[run(1)]);
+        assert_eq!(left(), [0, 20, 9, 1]);
+        // At the start after that it is a run like the others.
+        remove_old(folder.path(), &[]);
+        assert_eq!(left(), [0, 0, 9, 1]);
+    }
+
+    #[test]
     fn files_that_cannot_be_read_cost_no_report() {
         let folder = Folder::new("litter");
-        let run = |n: u64| run_name(UNIX_EPOCH + Duration::from_secs(n * 86_400), 7);
         for n in 0..3 {
             fs::write(path(folder.path(), &run(n), 1), facts("good")).unwrap();
         }
@@ -432,7 +460,7 @@ mod tests {
         for n in 3..60 {
             fs::write(path(folder.path(), &run(n), 1), "").unwrap();
         }
-        remove_old(folder.path());
+        remove_old(folder.path(), &[]);
         assert_eq!(texts(&unseen(folder.path())), [&facts("good"); 3]);
         // A second copy of the app may be about to write into the newest.
         assert_eq!(list(folder.path()).len(), 3 + KEPT);

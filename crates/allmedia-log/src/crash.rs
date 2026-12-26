@@ -258,8 +258,9 @@ pub fn install(folder: impl Into<PathBuf>, about: About) -> Installed {
     // The app may change its current folder.
     let folder = path::absolute(&folder).unwrap_or(folder);
     let _ = fs::create_dir_all(&folder);
-    let last_run = last_run(&folder);
-    report::remove_old(&folder);
+    let crashed = marker::left_behind(&folder);
+    let last_run = last_run(&folder, &crashed);
+    report::remove_old(&folder, &crashed);
 
     let name = report::run_name(SystemTime::now(), process::id());
     let run = Arc::new(Run {
@@ -286,8 +287,8 @@ pub fn install(folder: impl Into<PathBuf>, about: About) -> Installed {
     Installed { run, last_run }
 }
 
-fn last_run(folder: &Path) -> LastRun {
-    let runs = marker::left_behind(folder);
+/// How the last run ended, given the runs that did not end as they should.
+fn last_run(folder: &Path, runs: &[String]) -> LastRun {
     let how = |run: &String| {
         let reports = report::of_run(folder, run);
         if reports.iter().any(Report::ended_the_app) {

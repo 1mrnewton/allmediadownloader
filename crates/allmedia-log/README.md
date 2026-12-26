@@ -193,13 +193,16 @@ that was marked keeps its file, so `path` still leads there.
   without locks every run counts as one that ended well.
 - One run keeps at most 3 reports of panics that ended the app and 3 of
   others: the first two, and the newest in place of the one before it.
-  `install` keeps the newest 10 of all runs. Files that cannot be read do not
-  count among them.
+  `install` keeps the newest 10 of all runs, and every one of a run that has
+  just crashed: those go at the start after that. Files that cannot be read do
+  not count among the 10.
 - A panic that ends the app keeps its reason, also while other threads panic.
   Whether theirs would have been caught is not known any more, so each report
   that was being written at that moment stays, too, and says that its panic
   ended the app. With 8 threads that panicked without a pause, the reason was
-  there after all of 240 crashes, among up to 9 reports that say so.
+  there after all of 240 crashes, among up to 9 reports that say so. With 16
+  the folder had up to 19 files, and the reason was still there after the next
+  start, in all of 10 runs.
 - On a full disk there are no reports, and no empty files either. If there was
   room for its start, a report without its end is shown as it is.
 - A report is about 50 KiB at most. On Unix only the owner can read it.
