@@ -269,7 +269,11 @@ impl MainView {
         // The one download this is about, if it is about where one is.
         let about = match &event {
             CoreEvent::Added(job) => {
-                self.note_added(job.id, job.created_at);
+                // What a list becomes was never a link of its own. It bears
+                // the time of the list, and there is nothing to ask about it.
+                if job.details.playlist.is_none() {
+                    self.note_added(job.id, job.created_at);
+                }
                 Some(job.id)
             }
             CoreEvent::Changed(job) => Some(job.id),
@@ -438,7 +442,18 @@ impl MainView {
         });
     }
 
-    fn resume_each(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
+    fn resume_each(&mut self, mut ids: Vec<JobId>, cx: &mut Context<Self>) {
+        // The core knows nothing of a failure that is only this window's.
+        ids.retain(|&id| match self.list.let_wait_again(id) {
+            Some(job) => {
+                self.apply(CoreEvent::Changed(job), cx);
+                false
+            }
+            None => true,
+        });
+        if ids.is_empty() {
+            return;
+        }
         self.run(cx, async move |core| {
             each(ids, "resumed", async |id| core.resume(id).await).await
         });

@@ -1,8 +1,16 @@
 //! The format sheet in the window (§5.10): when it opens, what its buttons
 //! do, and which download is next. What may open and in which order is
 //! decided in `questions`, what a sheet offers in `quality`.
+//!
+//! Every link is added so that it waits for an answer. Before anybody is
+//! asked, the window looks at what the link led to, and answers by itself
+//! where there is nothing to ask.
 
-use allmedia_core::{CoreError, Inspection, JobId};
+use std::collections::HashMap;
+
+use allmedia_core::{
+    Choice as CoreChoice, CoreError, CoreEvent, FailureKind, Inspection, JobId, JobState,
+};
 use gpui::{
     App, Context, DismissEvent, Entity, FocusHandle, Focusable, Subscription, Task, Window,
     prelude::*,
@@ -10,17 +18,19 @@ use gpui::{
 use tracing::warn;
 
 use super::{
-    MainView, failures, keys,
+    MainView, keys,
     model::State,
-    quality::{self, Refusal},
+    quality::{self, Found, Refusal},
     questions::{Around, Cancelled, Opened, Questions, Stage},
-    words,
 };
 use crate::sheet::{Choice, FormatSheet, Message, Options, Preset, SheetEvent};
 
 /// The sheet of the window and what leads to it.
 pub(super) struct Choosing {
     questions: Questions,
+    /// The downloads that the window looks into or answers for. Dropped, a
+    /// look is forgotten.
+    looks: HashMap<JobId, Task<()>>,
     reading: Option<Reading>,
     open: Option<OpenSheet>,
     /// What had the focus when the first sheet of a round was asked for.
@@ -51,6 +61,7 @@ impl Choosing {
     pub(super) fn new(cx: &mut App) -> Self {
         Self {
             questions: Questions::default(),
+            looks: HashMap::new(),
             reading: None,
             open: None,
             back: None,
@@ -95,12 +106,24 @@ impl MainView {
 
     /// A download has changed, or is gone.
     pub(super) fn note_stage(&mut self, id: JobId, cx: &mut Context<Self>) {
+        if !self.list.is_unopened(id) {
+            self.choosing.looks.remove(&id);
+        } else if !self.choosing.looks.contains_key(&id) {
+            self.look_into(id, cx);
+        }
         let due = self.choosing.questions.note(id, self.stage_of(id));
         self.look_after_sheets(due, cx);
     }
 
     /// The whole list was read anew.
     pub(super) fn note_all_stages(&mut self, cx: &mut Context<Self>) {
+        let list = &self.list;
+        self.choosing.looks.retain(|id, _| list.is_unopened(*id));
+        for id in self.list.unopened() {
+            if !self.choosing.looks.contains_key(&id) {
+                self.look_into(id, cx);
+            }
+        }
         let list = &self.list;
         self.choosing
             .questions
@@ -150,6 +173,85 @@ impl MainView {
             field_is_empty: text.is_empty() || self.adding.as_deref() == Some(text),
             field_has_changed: !text.is_empty() && typed.is_some_and(|typed| typed != text),
         }
+    }
+
+    // ---- before anybody is asked --------------------------------------------
+
+    /// Finds out whether there is anything to ask about this download. The
+    /// core has just read its page and answers from memory.
+    fn look_into(&mut self, id: JobId, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let look = cx.spawn(async move |this, cx| {
+            let found = core.choices(id).await;
+            let _ = this.update(cx, |this, cx| match found.as_ref().map(quality::found) {
+                Ok(Found::Sheet(_)) => this.leave_to_user(id, cx),
+                Ok(Found::Take(answer)) => this.take(id, answer, cx),
+                Err(e) => this.cannot_ask(id, e, cx),
+            });
+        });
+        self.choosing.looks.insert(id, look);
+    }
+
+    fn leave_to_user(&mut self, id: JobId, cx: &mut Context<Self>) {
+        self.list.leave_to_user(id, true);
+        cx.notify();
+        self.note_stage(id, cx);
+    }
+
+    /// Answers for the user, where there is nothing to ask. Until the core
+    /// has done it, the row says that it is finding the media: a long list
+    /// takes a moment.
+    fn take(&mut self, id: JobId, answer: CoreChoice, cx: &mut Context<Self>) {
+        self.list.leave_to_user(id, false);
+        cx.notify();
+        let core = self.core.clone();
+        let taking = cx.spawn(async move |this, cx| {
+            let Err(e) = core.choose(id, answer).await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match e {
+                // The link was a list when it was added, and is a file now.
+                CoreError::NotAllowed(why) => {
+                    this.fail(id, FailureKind::FormatGone, why.to_owned(), cx);
+                }
+                e => this.cannot_ask(id, &e, cx),
+            });
+        });
+        self.choosing.looks.insert(id, taking);
+        // Links that were added together with it need not wait for it.
+        let due = self.choosing.questions.note(id, Stage::Settled);
+        self.look_after_sheets(due, cx);
+    }
+
+    /// The core could not say what the download offers, or not take all of a
+    /// list.
+    fn cannot_ask(&mut self, id: JobId, error: &CoreError, cx: &mut Context<Self>) {
+        match error {
+            CoreError::Failed(why) => self.fail(id, why.kind, why.message.clone(), cx),
+            // More items than the core makes downloads of.
+            CoreError::InvalidItems(why) => {
+                self.fail(id, FailureKind::Unsupported, why.clone(), cx);
+            }
+            // It is gone or settled, or the app is closing. News of that is
+            // on its way.
+            CoreError::NoSuchJob(_) | CoreError::NotAllowed(_) | CoreError::Shutdown => {
+                self.leave_to_user(id, cx);
+            }
+            other => self.fail(id, FailureKind::Other, other.to_string(), cx),
+        }
+    }
+
+    /// Has the row say that the download failed. The core goes on waiting for
+    /// an answer that nobody can give, and has no failure for that.
+    fn fail(&mut self, id: JobId, kind: FailureKind, reason: String, cx: &mut Context<Self>) {
+        let row = self.list.get(id);
+        let Some(row) = row.filter(|row| row.job.details.awaiting_choice) else {
+            return;
+        };
+        let mut job = row.job.clone();
+        job.state = JobState::Failed { reason };
+        job.details.failure = Some(kind);
+        self.apply(CoreEvent::Changed(job), cx);
     }
 
     // ---- opening ------------------------------------------------------------
@@ -232,18 +334,18 @@ impl MainView {
             self.next_sheet(window, cx);
             return;
         }
-        let offer = match &found {
-            Ok(found) => quality::offer(found),
+        let offer = match found.as_ref().map(quality::found) {
+            Ok(Found::Sheet(offer)) => *offer,
+            Ok(Found::Take(answer)) => {
+                self.take(id, answer, cx);
+                self.next_sheet(window, cx);
+                return;
+            }
             Err(e) => {
-                self.complain_about_choices(id, e, cx);
+                self.cannot_ask(id, e, cx);
                 self.end_round(window, cx);
                 return;
             }
-        };
-        let Some(offer) = offer else {
-            self.complain(words::SEVERAL_VIDEOS, cx);
-            self.end_round(window, cx);
-            return;
         };
         if !opened.may_open(self.around(Some(&reading.typed), window, cx)) {
             self.end_round(window, cx);
@@ -393,15 +495,17 @@ impl MainView {
             cx,
             async move || core.choices(id).await,
             move |this, sheet, found, window, cx| {
-                match found.as_ref().map(quality::offer) {
-                    Ok(Some(offer)) => {
-                        sheet.update(cx, |sheet, cx| sheet.set_offer(offer, cx));
+                match found.as_ref().map(quality::found) {
+                    Ok(Found::Sheet(offer)) => {
+                        sheet.update(cx, |sheet, cx| sheet.set_offer(*offer, cx));
                         return;
                     }
-                    Ok(None) => this.complain(words::SEVERAL_VIDEOS, cx),
-                    Err(e) => this.complain_about_choices(id, e, cx),
+                    Ok(Found::Take(answer)) => this.take(id, answer, cx),
+                    Err(e) => {
+                        this.cannot_ask(id, e, cx);
+                        this.choosing.questions.stop();
+                    }
                 }
-                this.choosing.questions.stop();
                 sheet.update(cx, |sheet, cx| sheet.close(window, cx));
             },
         );
@@ -427,21 +531,6 @@ impl MainView {
         if let Some(open) = &mut self.choosing.open {
             open.answer = Some(task);
         }
-    }
-
-    /// Says why the page could not be read. The download goes on waiting.
-    fn complain_about_choices(&mut self, id: JobId, error: &CoreError, cx: &mut Context<Self>) {
-        warn!("couldn't read what a download offers: {error}");
-        let text = match (error, quality::refusal(error)) {
-            (CoreError::Failed(why), _) => {
-                let row = self.list.get(id);
-                let host = row.and_then(|row| row.job.details.host.as_deref());
-                failures::sentence(Some(why.kind), &why.message, host, &self.folder_name)
-            }
-            (_, Refusal::Over(text)) => text,
-            _ => words::error_text(error),
-        };
-        self.complain(text, cx);
     }
 
     // ---- the banner ---------------------------------------------------------

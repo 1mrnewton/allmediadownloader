@@ -23,6 +23,11 @@ pub(super) struct Row {
     pub(super) speed: u64,
     pub(super) eta: Option<u64>,
     pub(super) connections: u16,
+    /// The core waits for an answer about what is behind the link, and the
+    /// window has not seen yet whether that is the user's to give. Nobody is
+    /// asked about a list: all of it is taken. Until it is known, the media
+    /// is still being found.
+    unopened: bool,
     /// The download completed while the window was watching it: its bar
     /// shows the completion step until the view ends it.
     pub(super) completing: bool,
@@ -41,17 +46,41 @@ impl Row {
             speed: 0,
             eta: None,
             connections: 0,
+            unopened: false,
             completing: false,
             changed: None,
             remove_moved: None,
         }
     }
 
+    /// One the window hears of while it is there to look into it.
+    fn told(job: JobView) -> Self {
+        Self {
+            unopened: State::of(&job) == State::ChooseQuality,
+            ..Self::new(job)
+        }
+    }
+
     /// Takes what the core says of this download now.
-    fn set_job(&mut self, job: JobView) {
+    fn set_job(&mut self, mut job: JobView) {
+        let waits = State::of(&job) == State::ChooseQuality;
+        if waits && self.is_stuck() {
+            // To the core nothing has happened.
+            job.state = self.job.state.clone();
+            job.details.failure = self.job.details.failure;
+        }
+        let waited = State::of(&self.job) == State::ChooseQuality;
+        self.change(|row| {
+            row.unopened = waits && (row.unopened || !waited);
+            row.job = job;
+        });
+    }
+
+    /// Changes the row, and notes the time of what a user sees change.
+    fn change(&mut self, change: impl FnOnce(&mut Self)) {
         let (state, was_last) = (self.state(), self.is_more_last());
         let was_cancel = self.has_cancel();
-        self.job = job;
+        change(self);
         let now = Instant::now();
         if self.state() != state {
             self.changed = Some(now);
@@ -76,7 +105,10 @@ impl Row {
     }
 
     pub(super) fn state(&self) -> State {
-        State::of(&self.job)
+        match State::of(&self.job) {
+            State::ChooseQuality if self.unopened => State::FindingMedia,
+            state => state,
+        }
     }
 
     /// What the bar shows. The core gives one figure per download, so what
@@ -227,6 +259,19 @@ impl Row {
     /// Whether the download waits for the user to pick its quality.
     pub(super) fn waits(&self) -> bool {
         self.state() == State::ChooseQuality
+    }
+
+    /// Whether the window is to look into what the core waits for.
+    pub(super) fn is_unopened(&self) -> bool {
+        self.unopened && State::of(&self.job) == State::ChooseQuality
+    }
+
+    /// Whether the download has failed in this window alone. The core has it
+    /// waiting for an answer that nobody can give: its page can't be read any
+    /// more, or holds more than the core takes. The core has no failure for
+    /// that, and never says of one download that it has failed and waits.
+    pub(super) fn is_stuck(&self) -> bool {
+        self.job.details.awaiting_choice && self.state() == State::Failed
     }
 
     /// Whether the download has been asked for and nothing has come of it
@@ -826,10 +871,26 @@ impl Downloads {
         }
     }
 
-    /// Replaces everything with a fresh list from the core.
+    /// Replaces everything with a fresh list from the core. What waits in
+    /// the first one waits from an earlier run, and starts nothing by itself.
     pub(super) fn reset(&mut self, jobs: Vec<JobView>) {
+        let is_first = !self.is_known();
         self.known = Known::Yes;
-        self.rows = jobs.into_iter().map(Row::new).collect();
+        // What the window knows and the core doesn't stays.
+        let before = std::mem::take(&mut self.rows).into_iter();
+        let mut waited: HashMap<JobId, Row> = before
+            .filter(|row| row.job.details.awaiting_choice)
+            .map(|row| (row.job.id, row))
+            .collect();
+        let row = |job: JobView| match waited.remove(&job.id) {
+            Some(mut row) => {
+                row.set_job(job);
+                row
+            }
+            None if is_first => Row::new(job),
+            None => Row::told(job),
+        };
+        self.rows = jobs.into_iter().map(row).collect();
     }
 
     /// The core could not give its list. Rows from an earlier one go too:
@@ -849,7 +910,7 @@ impl Downloads {
         match event {
             CoreEvent::Added(job) => match self.position(job.id) {
                 Some(i) => self.rows[i].set_job(job),
-                None => self.rows.push(Row::new(job)),
+                None => self.rows.push(Row::told(job)),
             },
             CoreEvent::Changed(job) => {
                 if let Some(i) = self.position(job.id) {
@@ -1021,7 +1082,7 @@ impl Downloads {
     /// first; the oldest is first in the queue. One that waits for its
     /// quality goes on with an answer and not without.
     pub(super) fn resumable(&self, ids: &[JobId]) -> Vec<JobId> {
-        let can = |row: &Row| row.job.state.can_resume() && row.state() != State::ChooseQuality;
+        let can = |row: &Row| matches!(row.state(), State::Paused | State::Failed);
         let resume = self.those(ids, can);
         ids_of(&resume.into_iter().rev().collect::<Vec<_>>())
     }
@@ -1042,6 +1103,36 @@ impl Downloads {
 
     pub(super) fn waits(&self, id: JobId) -> bool {
         self.get(id).is_some_and(Row::waits)
+    }
+
+    /// Those the window is to look into.
+    pub(super) fn unopened(&self) -> Vec<JobId> {
+        let unopened = self.rows.iter().filter(|row| row.is_unopened());
+        unopened.map(|row| row.job.id).collect()
+    }
+
+    pub(super) fn is_unopened(&self, id: JobId) -> bool {
+        self.get(id).is_some_and(Row::is_unopened)
+    }
+
+    /// Notes whether it is for the user to say what becomes of a download
+    /// that waits, or for the window.
+    pub(super) fn leave_to_user(&mut self, id: JobId, is_users: bool) {
+        if let Some(i) = self.position(id) {
+            self.rows[i].change(|row| row.unopened = !is_users);
+        }
+    }
+
+    /// Forgets that the download failed in this window. Returns it as the
+    /// core has it, for the list to take: the window looks into it once more.
+    pub(super) fn let_wait_again(&mut self, id: JobId) -> Option<JobView> {
+        let i = self.position(id)?;
+        let row = self.rows.get_mut(i).filter(|row| row.is_stuck())?;
+        let mut job = row.job.clone();
+        job.state = JobState::Paused;
+        job.details.failure = None;
+        row.job.details.awaiting_choice = false;
+        Some(job)
     }
 
     /// Those of these downloads that are in the list.
@@ -2104,6 +2195,87 @@ mod tests {
         // Chosen: the mark of the choice may outlive the state.
         row.job.state = JobState::Queued;
         assert_eq!(row.state(), State::Queued);
+    }
+
+    #[test]
+    fn the_window_looks_first_into_what_began_to_wait_while_it_ran() {
+        let mut list = Downloads::default();
+        let [old, mut new] = [waiting(), waiting()];
+        new.state = JobState::Probing;
+        new.details.awaiting_choice = false;
+        list.reset(vec![old.clone(), new.clone()]);
+        // From an earlier run: that is for the user.
+        assert!(list.waits(old.id) && list.unopened().is_empty());
+
+        new.state = JobState::Paused;
+        new.details.awaiting_choice = true;
+        let waits = CoreEvent::Changed(new.clone());
+        list.apply(waits.clone());
+        assert_eq!(list.unopened(), [new.id]);
+        let row = list.get(new.id).unwrap();
+        assert_eq!(row.state(), State::FindingMedia);
+        assert_eq!(row.action(), Some(Action::Cancel));
+        // The core takes neither before it has its answer.
+        assert_eq!(list.toggle(&[new.id]), None);
+        assert_eq!(list.waiting(), [old.id]);
+
+        // It stays so, whatever else is said of it.
+        list.apply(waits.clone());
+        list.reset(vec![old.clone(), new.clone()]);
+        assert_eq!(list.unopened(), [new.id]);
+        list.leave_to_user(new.id, true);
+        assert!(list.waits(new.id) && !list.is_unopened(new.id));
+        list.apply(waits);
+        list.reset(vec![old.clone(), new.clone()]);
+        assert_eq!(list.waiting(), [old.id, new.id]);
+
+        // One that the window missed is news as well.
+        let missed = waiting();
+        list.reset(vec![old, new, missed.clone()]);
+        assert_eq!(list.unopened(), [missed.id]);
+    }
+
+    #[test]
+    fn what_failed_in_the_window_alone_stays_so_until_it_is_tried_again() {
+        let mut list = Downloads::default();
+        let waits = waiting();
+        let id = waits.id;
+        list.reset(vec![waits.clone()]);
+        let mut gone = waits.clone();
+        gone.state = failed();
+        gone.details.failure = Some(FailureKind::NotFound);
+        list.apply(CoreEvent::Changed(gone.clone()));
+        let is_stuck = |list: &Downloads| {
+            let row = list.get(id).unwrap();
+            assert_eq!(row.is_stuck(), row.state() == State::Failed);
+            row.is_stuck()
+        };
+        assert!(is_stuck(&list));
+        assert_eq!(list.counts().attention, 1);
+        assert!(list.waiting().is_empty());
+        assert_eq!(list.toggle(&[id]), Some(Toggle::Resume(vec![id])));
+
+        // The core goes on saying that it waits.
+        list.apply(CoreEvent::Changed(waits.clone()));
+        assert!(is_stuck(&list));
+        list.reset(vec![waits.clone()]);
+        assert!(is_stuck(&list));
+        let row = list.get(id).unwrap();
+        assert_eq!(row.job.details.failure, Some(FailureKind::NotFound));
+
+        let again = list.let_wait_again(id).unwrap();
+        assert_eq!(again, waits);
+        list.apply(CoreEvent::Changed(again));
+        assert!(!is_stuck(&list) && list.is_unopened(id));
+        assert_eq!(list.let_wait_again(id), None);
+
+        // Whatever else the core says of it counts.
+        list.apply(CoreEvent::Changed(gone));
+        let mut queued = waits;
+        queued.state = JobState::Queued;
+        queued.details.awaiting_choice = false;
+        list.apply(CoreEvent::Changed(queued));
+        assert_eq!(list.get(id).unwrap().state(), State::Queued);
     }
 
     #[test]

@@ -22,9 +22,34 @@ const PRESETS: [Preset; 4] = [
     Preset::Audio,
 ];
 
-/// What the sheet offers for a download that waits. `None` when that is not
-/// one video or sound: there is no sheet for it yet.
-pub(super) fn offer(found: &Inspection) -> Option<Offer> {
+/// What becomes of a download that waits for an answer.
+#[derive(Debug)]
+pub(super) enum Found {
+    /// It is one video or sound, and a sheet asks for its quality.
+    Sheet(Box<Offer>),
+    /// There is nothing to ask, and this is the answer.
+    Take(CoreChoice),
+}
+
+pub(super) fn found(found: &Inspection) -> Found {
+    match found {
+        // There is no sheet for several videos yet. So every one of them is
+        // taken, as where there is no window.
+        Inspection::Playlist(list) => Found::Take(CoreChoice::Items {
+            items: (0..list.entries.len()).collect(),
+            selector: None,
+        }),
+        // A file is what it is. It only gets here if the link led to
+        // something else before.
+        found => match offer(found) {
+            Some(offer) => Found::Sheet(Box::new(offer)),
+            None => Found::Take(CoreChoice::Selector(DEFAULT_FORMAT.to_owned())),
+        },
+    }
+}
+
+/// What the sheet offers for one video or sound. `None` for a file.
+fn offer(found: &Inspection) -> Option<Offer> {
     let Inspection::Media { info, pick, .. } = found else {
         return None;
     };

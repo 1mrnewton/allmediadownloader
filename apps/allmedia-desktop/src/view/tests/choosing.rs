@@ -9,8 +9,13 @@ use std::{
     },
 };
 
-use allmedia_core::{Format, FormatKind, Headers, MediaInfo, MediaRouter, Protocol, Registry, Url};
-use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic};
+use allmedia_core::{
+    FileInfo, Format, FormatKind, Headers, MediaInfo, MediaRouter, Protocol, Registry, Url,
+};
+use allmedia_extract::{
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic,
+    types::{Playlist, PlaylistEntry},
+};
 use allmedia_testkit::{Page, serve_pages};
 
 use super::*;
@@ -67,6 +72,28 @@ impl Site {
     /// What the pages offer from now on.
     fn offer(&self, formats: Vec<Format>) {
         self.set(move |page| Ok(Extraction::Media(Box::new(media(page, formats.clone())))));
+    }
+
+    /// `/watch/list` leads to these links from now on. The other pages offer
+    /// what they did.
+    fn list(&self, links: Vec<Url>) {
+        let before = std::mem::replace(
+            &mut *self.answer.lock().unwrap(),
+            Box::new(|_| Err(ExtractError::NotFound)),
+        );
+        self.set(move |page| {
+            if page.path() != "/watch/list" {
+                return before(page);
+            }
+            let entry = |url: &Url| PlaylistEntry::Url { url: url.clone() };
+            Ok(Extraction::Playlist(Playlist {
+                extractor: "testsite".into(),
+                id: "list".into(),
+                title: Some("A list".into()),
+                webpage_url: page.clone(),
+                entries: links.iter().map(entry).collect(),
+            }))
+        });
     }
 
     fn set(
@@ -187,6 +214,16 @@ impl Screen<'_> {
         }
     }
 
+    /// Adds a link of the site as the browser does: without the link field.
+    fn hand_over(&mut self, video: &str) -> JobId {
+        let core = self.read_core();
+        let request = AddRequest {
+            ask: true,
+            ..AddRequest::new(self.server.url_for(&format!("/watch/{video}")))
+        };
+        wait_for(core.add(request), PATIENCE).unwrap().unwrap()
+    }
+
     /// Writes into the field without adding it.
     fn write(&mut self, text: &str) {
         self.cx
@@ -223,6 +260,18 @@ impl Screen<'_> {
 
     fn state(&mut self, id: JobId) -> Option<&'static str> {
         self.read(|view| view.list.get(id).map(|row| row.state().word()))
+    }
+
+    fn until_state(&mut self, id: JobId, word: &'static str) {
+        self.until(word, |view| {
+            let row = view.list.get(id);
+            row.is_some_and(|row| row.state().word() == word)
+        });
+    }
+
+    /// What a failed row says.
+    fn why(&mut self, id: JobId) -> String {
+        self.read(|view| view.list.get(id).unwrap().failure_message("~").unwrap())
     }
 
     /// The bytes of the file, once it is complete.
@@ -316,13 +365,7 @@ fn a_second_link_does_not_open_a_sheet_over_the_first(cx: &mut TestAppContext) {
     let first = screen.until_waits("first");
     screen.until_sheet("first");
     // As a link from the browser comes.
-    let core = screen.read_core();
-    let link = screen.server.url_for("/watch/second");
-    let request = AddRequest {
-        ask: true,
-        ..AddRequest::new(link)
-    };
-    wait_for(core.add(request), PATIENCE).unwrap().unwrap();
+    screen.hand_over("second");
     let second = screen.until_waits("second");
     screen.a_while();
     assert_eq!(screen.sheet_title().as_deref(), Some("first"));
@@ -401,12 +444,7 @@ fn cancel_takes_away_only_what_opened_by_itself(cx: &mut TestAppContext) {
 
     // One that was passed by, opened from its row.
     screen.cx.deactivate_window();
-    let core = screen.read_core();
-    let request = AddRequest {
-        ask: true,
-        ..AddRequest::new(screen.server.url_for("/watch/later"))
-    };
-    wait_for(core.add(request), PATIENCE).unwrap().unwrap();
+    screen.hand_over("later");
     let id = screen.until_waits("later");
     screen.cx.update(|window, _| window.activate_window());
     screen.a_while();
@@ -437,12 +475,7 @@ fn cancel_takes_away_only_what_opened_by_itself(cx: &mut TestAppContext) {
 fn a_restart_changes_nothing_for_a_download_that_waits(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-restart", cx);
     screen.write("the next link");
-    let core = screen.read_core();
-    let request = AddRequest {
-        ask: true,
-        ..AddRequest::new(screen.server.url_for("/watch/talk"))
-    };
-    wait_for(core.add(request), PATIENCE).unwrap().unwrap();
+    screen.hand_over("talk");
     let id = screen.until_waits("talk");
     let ground = screen.quit();
 
@@ -485,13 +518,8 @@ fn a_plain_file_downloads_without_a_question(cx: &mut TestAppContext) {
 fn the_banner_goes_through_all_that_wait(cx: &mut TestAppContext) {
     let (mut screen, _site) = open_site("choose-banner", cx);
     screen.write("the next link");
-    let core = screen.read_core();
     for video in ["first", "second", "third"] {
-        let request = AddRequest {
-            ask: true,
-            ..AddRequest::new(screen.server.url_for(&format!("/watch/{video}")))
-        };
-        wait_for(core.add(request), PATIENCE).unwrap().unwrap();
+        screen.hand_over(video);
     }
     let first = screen.until_waits("first");
     let second = screen.until_waits("second");
@@ -615,15 +643,10 @@ fn what_the_core_refuses_is_marked_and_another_is_picked(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn a_page_that_cannot_be_read_leaves_the_row_waiting(cx: &mut TestAppContext) {
+fn a_page_that_cannot_be_read_any_more_fails_in_its_row(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-unread", cx);
     screen.write("the next link");
-    let core = screen.read_core();
-    let request = AddRequest {
-        ask: true,
-        ..AddRequest::new(screen.server.url_for("/watch/talk"))
-    };
-    wait_for(core.add(request), PATIENCE).unwrap().unwrap();
+    screen.hand_over("talk");
     let id = screen.until_waits("talk");
     let ground = screen.quit();
     site.set(|_| Err(ExtractError::NotFound));
@@ -631,11 +654,129 @@ fn a_page_that_cannot_be_read_leaves_the_row_waiting(cx: &mut TestAppContext) {
     let mut screen = open_on(ground, config, cx);
     screen.until_waits("talk");
     screen.click("choose talk");
-    screen.until("an answer", |view| !view.choosing.is_reading(id));
-    screen.a_while();
-    assert_eq!(screen.told(), ["The file isn’t at this link any more."]);
-    assert_eq!(screen.state(id), Some("Choose quality"));
+    screen.until_state(id, "Failed");
+    assert_eq!(screen.why(id), "The file isn’t at this link any more.");
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    assert_eq!(screen.counted(), None);
+    assert!(screen.told().is_empty(), "the row says it");
+
+    // It is there again, and Retry asks the page once more.
+    let whole = screen.server.url_for("/low.mp4");
+    site.offer(vec![format("low", 360, &whole)]);
+    screen.click("retry talk");
+    assert_eq!(screen.until_waits("talk"), id);
     assert_eq!(screen.counted(), Some(1));
+    screen.click("choose talk");
+    screen.until_sheet("talk");
+    screen.keys("enter");
+    let low = screen.server.add_file("/low.mp4", 60_000, "\"v1\"");
+    assert!(screen.file(id) == *low);
+}
+
+#[gpui::test]
+fn a_list_is_taken_whole_without_a_question(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-list", cx);
+    let paths = ["/one.bin", "/two.bin", "/three.bin"];
+    let bodies = paths.map(|path| screen.server.add_file(path, 40_000 + path.len(), "\"v1\""));
+    site.list(paths.map(|path| screen.server.url_for(path)).to_vec());
+
+    // Whatever else the user does: there is nothing to ask.
+    screen.write("the next link");
+    screen.cx.deactivate_window();
+    let list = screen.hand_over("list");
+    screen.until("three downloads", |view| view.list.rows().len() == 3);
+    for (at, body) in bodies.iter().enumerate() {
+        let id = screen.read(|view| view.list.rows()[at].job.id);
+        assert!(id != list && screen.file(id) == **body, "{}", paths[at]);
+    }
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    assert_eq!(screen.counted(), None);
+    assert_eq!(screen.typed(), "the next link");
+}
+
+#[gpui::test]
+fn a_video_added_together_with_a_list_is_asked_about(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-list-and-video", cx);
+    // One of the list takes as long as it likes to be read.
+    site.list(vec![
+        screen.server.url_for("/watch/talk-of-the-list"),
+        screen.server.url_for("/watch/another-of-the-list"),
+    ]);
+    let core = screen.read_core();
+    let links = ["list", "alone"].map(|video| {
+        let link = screen.server.url_for(&format!("/watch/{video}"));
+        Link::new(link.to_string())
+    });
+    let refused = wait_for(add_each(&core, links.to_vec()), PATIENCE).unwrap();
+    assert!(refused.is_none());
+    screen.until_sheet("alone");
+    screen.until("the list's own", |view| view.list.rows().len() == 3);
+    screen.keys("escape");
+    screen.until("the row to go", |view| view.list.rows().len() == 2);
+    // The list's own videos are nobody's question.
+    screen.until("the list to be done", |view| {
+        view.list.rows().iter().all(|row| row.is_done())
+    });
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    assert_eq!(screen.counted(), None);
+}
+
+#[gpui::test]
+fn a_list_that_is_too_long_fails_with_a_sentence(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-too-long", cx);
+    // One more than the core makes downloads of.
+    let link = |n: usize| screen.server.url_for(&format!("/{n}.bin"));
+    site.list((0..10_001).map(link).collect());
+    let id = screen.hand_over("list");
+    screen.until_state(id, "Failed");
+    let sentence = "This list is too long to download at once. Add a shorter one, or links to \
+                    single items.";
+    assert_eq!(screen.why(id), sentence);
+    assert_eq!(
+        screen.read(|view| view.list.counts().attention),
+        1,
+        "among those that need attention"
+    );
+    assert_eq!(screen.counted(), None);
+
+    // It is no shorter for being tried again.
+    screen.click("retry list");
+    screen.until_state(id, "Failed");
+    assert_eq!(screen.why(id), sentence);
+    // By now it is.
+    let body = screen.server.add_file("/one.bin", 40_000, "\"v1\"");
+    let ground = screen.quit();
+    site.list(vec![ground.server.url_for("/one.bin")]);
+    let config = site.config(&ground);
+    let mut screen = open_on(ground, config, cx);
+    screen.until("the row", |view| view.list.waits(id));
+    screen.click("choose list");
+    screen.until("the one of the list", |view| {
+        view.list.rows().len() == 1 && view.list.get(id).is_none()
+    });
+    let one = screen.read(|view| view.list.rows()[0].job.id);
+    assert!(screen.file(one) == *body);
+}
+
+#[gpui::test]
+fn what_led_to_a_video_and_is_a_file_now_just_downloads(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-now-a-file", cx);
+    screen.write("the next link");
+    screen.hand_over("talk");
+    let id = screen.until_waits("talk");
+    let ground = screen.quit();
+    let body = ground.server.add_file("/report.pdf", 50_000, "\"v1\"");
+    let link = ground.server.url_for("/report.pdf");
+    site.set(move |page| {
+        let file = FileInfo::new("testsite", "report.pdf", link.clone(), page.clone());
+        Ok(Extraction::File(Box::new(file)))
+    });
+    let config = site.config(&ground);
+    let mut screen = open_on(ground, config, cx);
+    screen.until_waits("talk");
+    screen.click("choose talk");
+    assert!(screen.file(id) == *body);
+    assert!(!screen.read(|view| view.choosing.is_open()));
 }
 
 #[gpui::test]
@@ -703,16 +844,16 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
 
 /// A real page and the extractor that reads any page, with nothing made up.
 #[gpui::test]
-fn a_page_with_three_files_gives_the_one_that_was_chosen(cx: &mut TestAppContext) {
+fn a_page_with_three_qualities_gives_the_lowest_when_it_is_chosen(cx: &mut TestAppContext) {
     let ground = Ground::new("choose-page");
     let files = QUALITIES.map(|(id, _, len)| {
         let path = format!("/{id}.mp4");
         let body = ground.server.add_file(&path, len, "\"v1\"");
         (path, body)
     });
-    let sources = files.each_ref().map(|(path, _)| {
-        let link = ground.server.url_for(path);
-        format!("<source src=\"{link}\" type=\"video/mp4\">")
+    let sources = QUALITIES.map(|(id, height, _)| {
+        let link = ground.server.url_for(&format!("/{id}.mp4"));
+        format!("<source src=\"{link}\" type=\"video/mp4\" label=\"{height}p\">")
     });
     let page = format!(
         "<html><head><title>A talk</title></head><body><video>{}</video></body></html>",
@@ -731,15 +872,43 @@ fn a_page_with_three_files_gives_the_one_that_was_chosen(cx: &mut TestAppContext
     let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
     assert!(matches!(chosen, Some(Choice::Format(_))), "{chosen:?}");
     screen.keys("enter");
-    let got = screen.file(id);
-    let (path, _) = files
-        .iter()
-        .find(|(_, body)| **body == got)
-        .expect("one of the three");
-    for (other, _) in files.iter().filter(|(other, _)| other != path) {
+    let [(_, low), others @ ..] = files;
+    assert!(screen.file(id) == *low);
+    for (other, _) in others {
         assert!(
-            screen.server.state.requests_to(other).is_empty(),
-            "{other} beside {path}"
+            screen.server.state.requests_to(&other).is_empty(),
+            "{other}"
         );
     }
+}
+
+/// The same with three videos on one page.
+#[gpui::test]
+fn a_page_with_three_videos_becomes_three_downloads(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-page-of-three");
+    let names = ["Morning", "Noon", "Evening"];
+    let files = names.map(|name| {
+        let path = format!("/{name}.mp4");
+        ground.server.add_file(&path, 50_000 + name.len(), "\"v1\"")
+    });
+    let videos = names.map(|name| {
+        let link = ground.server.url_for(&format!("/{name}.mp4"));
+        format!("<h2>{name}</h2><video src=\"{link}\" title=\"{name}\"></video>")
+    });
+    let page = format!(
+        "<html><head><title>A day</title></head><body>{}</body></html>",
+        videos.concat()
+    );
+    let page = Page::new("/day.html", "text/html", page);
+    let base = ground.runtime.block_on(serve_pages(vec![page]));
+    let config = CoreConfig::new(&ground.folders.0.downloads);
+    let mut screen = open_on(ground, config, cx);
+    screen.paste_link(&format!("{base}/day.html"));
+    screen.until("three downloads", |view| view.list.rows().len() == 3);
+    for (at, body) in files.iter().enumerate() {
+        let id = screen.read(|view| view.list.rows()[at].job.id);
+        assert!(screen.file(id) == **body, "{}", names[at]);
+    }
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    assert_eq!(screen.counted(), None);
 }
