@@ -206,7 +206,8 @@ impl TorrentSheet {
         space: Option<DiskSpace>,
         cx: &mut Context<Self>,
     ) {
-        let is_new = std::mem::replace(&mut self.folder, folder) != self.folder;
+        let is_new = self.folder != folder;
+        self.folder = folder;
         self.space = space;
         if matches!(self.message, Some(Message::NoSpace(_))) {
             // That was about the disk before.

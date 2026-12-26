@@ -1,5 +1,4 @@
-//! The pieces of this sheet that no other window has. All the rest is in
-//! [`crate::ui`].
+//! The pieces the sheet is drawn from that `ui` has none of.
 
 use std::{cell::Cell, rc::Rc};
 
