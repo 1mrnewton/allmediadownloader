@@ -426,7 +426,7 @@ fn a_details_report_holds_no_secret(cx: &mut TestAppContext) {
     }
 }
 
-/// The core names it by the whole link, which has no path to name it by.
+/// The link has no path to name it by, and the core names it by the host.
 #[gpui::test]
 fn a_download_named_by_its_link_shows_no_secret(cx: &mut TestAppContext) {
     let mut screen = open("named-by-link", cx);
@@ -440,7 +440,7 @@ fn a_download_named_by_its_link_shows_no_secret(cx: &mut TestAppContext) {
     let id = wait(core.add(request)).unwrap();
     screen.until("the download", |view| view.list.get(id).is_some());
     let mut job = screen.read(|view| view.list.get(id).unwrap().job.clone());
-    assert_eq!(job.name, link);
+    assert_eq!(job.name, "127.0.0.1");
     job.state = failed();
     job.downloaded = 250;
     screen.change(CoreEvent::Changed(job));
@@ -454,7 +454,7 @@ fn a_download_named_by_its_link_shows_no_secret(cx: &mut TestAppContext) {
     screen.click("item Copy details");
     let copied = screen.cx.read_from_clipboard().and_then(|item| item.text());
     for said in [shown, title, copied.unwrap()] {
-        assert!(said.contains("http://127.0.0.1"), "{said}");
+        assert!(said.contains("127.0.0.1"), "{said}");
         for secret in ["bob", "hunter2", "token", "tok3n"] {
             assert!(!said.contains(secret), "{said}");
         }
