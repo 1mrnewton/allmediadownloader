@@ -25,6 +25,7 @@ pub(crate) const LIMIT: Duration = Duration::from_secs(60);
 pub(crate) fn config() -> SessionConfig {
     let mut config = SessionConfig::new(Net::new(&NetConfig::default()).unwrap());
     config.listen = "127.0.0.1:0".parse().unwrap();
+    config.dht = None;
     config.timing.connect = Duration::from_secs(5);
     config.timing.redial = Duration::from_millis(200);
     config

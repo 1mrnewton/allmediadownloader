@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::xml::Node;
+use crate::xml::{Document, Node};
 
 /// A DRM system, named from a `ContentProtection` element.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,4 +87,13 @@ pub(crate) fn inside(node: Node<'_, '_>) -> Protection {
         .fold(Protection::Clear, |found, element| {
             found.or(of_element(element))
         })
+}
+
+/// What all the `ContentProtection` elements of a manifest say, wherever they
+/// stand.
+pub(crate) fn anywhere_in(document: &Document<'_>) -> Protection {
+    document
+        .nodes()
+        .filter(|node| node.is("ContentProtection"))
+        .fold(Protection::Clear, |found, node| found.or(of_element(node)))
 }

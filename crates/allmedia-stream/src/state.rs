@@ -120,6 +120,27 @@ pub(crate) fn start<'a>(
     OpenOptions::new().append(true).open(&path)
 }
 
+/// Removes the state file of `folder` if it lists no piece. True when the
+/// folder is without one now: nothing in it is known to be complete.
+///
+/// A file with another header stays. It may list pieces in a way this
+/// version cannot read.
+///
+/// Blocks.
+pub(crate) fn remove_if_empty(folder: &Path) -> bool {
+    let path = folder.join(FILE_NAME);
+    let empty = format!("{HEADER}\n");
+    match fs::metadata(&path) {
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+        // Its length first: a file with many pieces is not read for this.
+        Ok(file) if file.len() == empty.len() as u64 => {
+            fs::read(&path).is_ok_and(|text| text == empty.as_bytes())
+                && fs::remove_file(&path).is_ok()
+        }
+        Ok(_) => false,
+    }
+}
+
 /// The state file, open for adding lines.
 #[derive(Debug)]
 pub(crate) struct StateFile {
@@ -157,7 +178,7 @@ impl StateFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::FolderLock;
+    use crate::folder::FolderLock;
 
     fn folder(name: &str) -> PathBuf {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -182,8 +203,7 @@ mod tests {
         let folder = folder("round-trip");
         assert!(load(&folder).expect("readable").is_empty());
 
-        let lock = FolderLock::take(&folder).await.expect("a lock file");
-        let (disk, _idle) = Disk::new(lock.expect("free"));
+        let (disk, _idle) = Disk::new(FolderLock::of(&folder).await);
         let file = start(&folder, [("init.mp4", B)].into_iter()).expect("a state file");
         let state = StateFile::new(&folder, file, disk);
         state.record("seg-000000.ts", A).await.expect("a line");
@@ -215,6 +235,24 @@ mod tests {
         assert!(start(&folder, std::iter::empty()).is_err());
         let left: Vec<_> = fs::read_dir(&folder).expect("readable").collect();
         assert_eq!(left.len(), 1);
+        fs::remove_dir_all(&folder).expect("cleaned up");
+    }
+
+    #[test]
+    fn only_a_state_file_that_lists_nothing_is_removed() {
+        let folder = folder("empty");
+        assert!(remove_if_empty(&folder), "there is none");
+        start(&folder, std::iter::empty()).expect("a state file");
+        assert!(remove_if_empty(&folder));
+        assert!(!folder.join(FILE_NAME).exists());
+
+        start(&folder, [("seg-000000.ts", A)].into_iter()).expect("a state file");
+        assert!(!remove_if_empty(&folder));
+        for other in ["", "allmedia-stream 1\n", "allmedia-stream 9\n"] {
+            fs::write(folder.join(FILE_NAME), other).expect("a file");
+            assert!(!remove_if_empty(&folder), "{other:?}");
+            assert!(folder.join(FILE_NAME).exists(), "{other:?}");
+        }
         fs::remove_dir_all(&folder).expect("cleaned up");
     }
 

@@ -103,8 +103,8 @@ impl Listing<'_> {
 /// # Errors
 ///
 /// [`StreamError::Unsupported`] when two periods play different parts of a
-/// segment and do not go on from one to the other, when two periods cut a file up in
-/// different ways, and when nothing is left of a period.
+/// segment and do not go on from one to the other, when two periods cut a
+/// file up in different ways, and when nothing is left of a period.
 pub(super) fn keep_what_plays(sections: &mut [Section]) -> Result<(), StreamError> {
     let dropped = not_played(sections)?;
     for (section, places) in sections.iter_mut().zip(dropped) {

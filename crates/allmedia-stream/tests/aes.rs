@@ -15,15 +15,19 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
+use allmedia_net::{Net, NetConfig, ProxyFailure, RetryPolicy};
 use allmedia_stream::{
     BoxFuture, Cancel, Decryptor, EncryptedPiece, FetchOptions, Fetched, PieceError, PieceId,
     ProgressFn, StreamError, StreamRequest, Url,
     aes::{Aes128, Aes128Error},
     fetch,
 };
+use tokio::sync::Notify;
+
 use support::{Reply, Request, Server, bytes, mp4_box, playlist, segment_index, ts_segment};
 
 const KEY: [u8; 16] = *b"made-up-key-0001";
@@ -381,7 +385,7 @@ struct Noting {
     inner: Aes128,
     pieces: Mutex<Vec<PieceId>>,
     /// Woken when a piece is handed over.
-    started: tokio::sync::Notify,
+    started: Notify,
 }
 
 impl Noting {
@@ -389,7 +393,7 @@ impl Noting {
         Arc::new(Self {
             inner,
             pieces: Mutex::default(),
-            started: tokio::sync::Notify::new(),
+            started: Notify::new(),
         })
     }
 }
@@ -621,7 +625,7 @@ async fn every_fault_of_a_key_has_its_own_sentence_and_shows_no_secret() {
         assert_no_secrets(&text, &OTHER_KEY);
         // Nothing of the piece is left, neither encrypted nor as noise, and
         // a fault that stays is not asked about twice.
-        assert_eq!(names(&folder), ["stream.lock", "stream.state"], "{name}");
+        assert_eq!(names(&folder), [""; 0], "{name}");
         let hits = if name == "file-link" { 0 } else { 1 };
         assert_eq!(server.hits("/v/key.bin?token=SECRET"), hits, "{name}");
         std::fs::remove_dir_all(&folder).unwrap();
@@ -786,11 +790,13 @@ fn text(result: Result<(), Box<dyn Error + Send + Sync>>) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept() {
-    let server = Server::start(|request| match request.nth {
-        // Long enough for all the pieces to get in line, on a busy machine
-        // too.
-        0 => Reply::status(403).delay(Duration::from_secs(1)),
-        _ => Reply::ok(KEY),
+    let in_line = Arc::new(Notify::new());
+    let server = Server::start({
+        let in_line = Arc::clone(&in_line);
+        move |request| match request.nth {
+            0 => Reply::status(403).after(&in_line),
+            _ => Reply::ok(KEY),
+        }
     })
     .await;
     let request = StreamRequest::new(server.url("/index.m3u8"));
@@ -800,6 +806,7 @@ async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept
             .map(|index| Alone::new(&format!("aes-share-{index}"), server.url("/key.bin"), 20))
             .collect(),
     );
+    let waiting = Arc::new(AtomicUsize::new(0));
     // First the server refuses, then it gives the key: one request each.
     for round in 1..=2 {
         for piece in pieces.iter() {
@@ -809,7 +816,21 @@ async fn pieces_that_wait_for_one_key_share_the_answer_and_a_failure_is_not_kept
         for index in 0..pieces.len() {
             // A clone shares the keys.
             let (aes, pieces) = (aes.clone(), Arc::clone(&pieces));
-            tasks.spawn(async move { aes.decrypt(pieces[index].piece()).await });
+            let (waiting, in_line) = (Arc::clone(&waiting), Arc::clone(&in_line));
+            tasks.spawn(async move {
+                let mut work = aes.decrypt(pieces[index].piece());
+                // The key is the first thing a piece waits for, so it is in
+                // line once it was polled. With the last one there the server
+                // may answer.
+                let first = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await;
+                if waiting.fetch_add(1, Ordering::SeqCst) + 1 == pieces.len() {
+                    in_line.notify_one();
+                }
+                match first {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => work.await,
+                }
+            });
         }
         for result in tasks.join_all().await {
             if round == 1 {
@@ -853,9 +874,8 @@ async fn a_piece_that_is_dropped_while_it_asks_for_the_key_leaves_the_others_wai
         }
     };
     // Polled after the first one, so it finds the key asked for already.
-    let waits = tokio::time::timeout(Duration::from_secs(60), aes.decrypt(second.piece()));
-    let ((), waited) = tokio::join!(biased; asks, waits);
-    waited.unwrap().unwrap();
+    let ((), waited) = tokio::join!(biased; asks, aes.decrypt(second.piece()));
+    waited.unwrap();
     assert!(std::fs::read(&second.path).unwrap() == second.plain);
     assert_eq!(server.hits("/key.bin"), 2);
     std::fs::remove_dir_all(&first.folder).unwrap();
@@ -877,6 +897,84 @@ async fn a_passing_fault_of_the_key_server_does_not_end_the_fetch() {
     aes.decrypt(piece.piece()).await.unwrap();
     assert!(std::fs::read(&piece.path).unwrap() == piece.plain);
     assert_eq!(server.hits("/key.bin"), 3);
+    std::fs::remove_dir_all(&piece.folder).unwrap();
+}
+
+/// The whole stream goes through a proxy. That one cannot reach the key's
+/// server twice, and then it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passing_fault_of_the_proxy_does_not_end_the_fetch() {
+    const SITE: &str = "http://media.example";
+    let plain = segments(4);
+    let files = one_key(&plain, 0, Some(IV), "key.bin");
+    let proxy = Server::start(move |request| {
+        // For an `http` link the proxy is sent the request with the whole
+        // link in it. For an `https` link it is asked for a connection first,
+        // and a refusal of that is the proxy's own fault.
+        let Some(path) = request.target.strip_prefix(SITE) else {
+            return Reply::status(403);
+        };
+        if path == "/v/key.bin" && request.nth < 2 {
+            return Reply::redirect("https://media.example/v/key.bin");
+        }
+        let asked = Request {
+            target: path.to_owned(),
+            ..request.clone()
+        };
+        answer(&files, &asked)
+    })
+    .await;
+    let net = Net::new(&NetConfig {
+        proxy: Some(proxy.base.clone()),
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let request = StreamRequest::new(Url::parse(&format!("{SITE}/v/index.m3u8")).unwrap());
+
+    // What the client says about such a try: a fault of the proxy.
+    let link = Url::parse("https://media.example/v/key.bin").unwrap();
+    let fault = net.send_builder(net.get(link)).await.unwrap_err();
+    assert_eq!(fault.proxy_failure(), Some(ProxyFailure::Refused));
+    proxy.forget();
+
+    let options = FetchOptions {
+        decryptor: Some(Arc::new(Aes128::new(net.clone(), &request).unwrap())),
+        ..FetchOptions::default()
+    };
+    let folder = support::folder("aes-proxy");
+    let fetched = fetch(&net, &request, &folder, &options).await.unwrap();
+    for (path, plain) in fetched.segments.iter().zip(&plain) {
+        assert!(std::fs::read(path).unwrap() == *plain);
+    }
+    assert_eq!(fetched.segments.len(), plain.len());
+    assert_eq!(proxy.hits("media.example:443"), 2);
+    assert_eq!(proxy.hits(&format!("{SITE}/v/key.bin")), 3);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_that_wants_a_login_is_asked_for_a_key_once() {
+    let proxy = Server::start(|_| Reply::status(407)).await;
+    let net = Net::new(&NetConfig {
+        proxy: Some(proxy.base.clone()),
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let link = Url::parse("http://media.example/key.bin?token=SECRET").unwrap();
+    let request = StreamRequest::new(link.clone());
+    let aes = Aes128::new(net, &request).unwrap();
+    let piece = Alone::new("aes-proxy-login", link, 20);
+    piece.write();
+    let error = aes.decrypt(piece.piece()).await.unwrap_err();
+    match error.downcast_ref::<Aes128Error>() {
+        Some(Aes128Error::KeyTransport(cause)) => {
+            assert_eq!(cause.proxy_failure(), Some(ProxyFailure::LoginRequired));
+        }
+        other => panic!("expected the proxy's fault, got {other:?}"),
+    }
+    assert_eq!(proxy.requests().len(), 1);
     std::fs::remove_dir_all(&piece.folder).unwrap();
 }
 
@@ -1132,17 +1230,13 @@ async fn a_fetch_dropped_while_it_decrypts_leaves_the_folder_to_the_next_one() {
         } else {
             dropped += 1;
         }
-        let second = options(Aes128::new(support::net(), &request).unwrap());
-        let mut tries = 1;
-        let fetched = loop {
-            match fetch(&net, &request, &folder, &second).await {
-                // The first fetch's last write is still on its way to a disk
-                // that is busy for longer than a fetch waits. Nothing was
-                // touched, and it has to end some time.
-                Err(StreamError::Busy { .. }) if tries < 10 => tries += 1,
-                result => break result.unwrap(),
-            }
+        let second = FetchOptions {
+            // The first fetch's last write may still be on its way to a busy
+            // disk. It has to end some time.
+            folder_wait: Duration::from_secs(3600),
+            ..options(Aes128::new(support::net(), &request).unwrap())
         };
+        let fetched = fetch(&net, &request, &folder, &second).await.unwrap();
         assert_plain(&fetched, &plain);
         assert_no_temporary_files(&folder);
         std::fs::remove_dir_all(&folder).unwrap();

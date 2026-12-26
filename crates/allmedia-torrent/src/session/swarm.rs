@@ -6,7 +6,7 @@
 //! of the torrent, which calls [`Swarm::settle`] after each batch of news.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -17,16 +17,20 @@ use tracing::debug;
 
 use super::addresses::PeerSource;
 use super::config::Timing;
+use super::exchange::Exchange;
 use super::handle::PeerInfo;
-use super::listener::OFFERED;
+use super::listener::offered;
 use super::wire::Packet;
+use crate::metadata::{Action, Fetch, Serve};
+use crate::metainfo;
 use crate::peer::{
-    ALLOWED_FAST_COUNT, Bitfield, Block, Connection, Decoder, Event, ExtendedHandshake, Handshake,
-    Message, allowed_fast_set,
+    ALLOWED_FAST_COUNT, Bitfield, Block, Connection, Decoder, Event, ExtendedHandshake, Extensions,
+    Handshake, Message, MetadataMessage, allowed_fast_set,
 };
+use crate::pex::{self, PexMessage};
 use crate::picker::rate::Rate;
 use crate::picker::{Choker, PeerKey, Picker, PickerError, Priority, Received};
-use crate::{Info, PeerId};
+use crate::{Info, InfoHash, PeerId};
 
 /// The longest extension message we take. Those we know of have 16 KiB and a
 /// little more.
@@ -39,6 +43,22 @@ const SERVED_AT_ONCE: u32 = 256 * 1024;
 /// How many bytes that are not of blocks may wait for a peer. One that does
 /// not even take those is of no use.
 const MOST_CONTROL: usize = 256 * 1024;
+
+/// The numbers under which peers send us the messages of these extensions.
+const OUR_METADATA: u8 = 1;
+const OUR_PEX: u8 = 2;
+
+/// What stands for the info dictionary as long as nobody knows it: a torrent
+/// of one empty file.
+const NO_DETAILS: &[u8] = b"d6:lengthi0e4:name1:-12:piece lengthi16384e6:pieces0:e";
+
+/// How many bytes of details may wait for a peer. What else it has asked for
+/// is answered when those are on their way.
+const DETAILS_AT_ONCE: usize = 32 * 1024;
+
+/// How many requests for details a peer may have waiting. What goes beyond is
+/// refused at once.
+const MOST_DETAILS: usize = 64;
 
 /// How many requests of a peer we say that we keep.
 const REQUEST_QUEUE: u32 = 250;
@@ -108,6 +128,8 @@ pub(super) enum Why {
     Leaving,
     /// There is another connection to the same peer.
     Double,
+    /// It listens where a bad peer was found before.
+    Banned,
 }
 
 impl Why {
@@ -144,6 +166,10 @@ pub(super) struct Output {
     /// Peers that connected to us, are still there, and say at which address
     /// they listen. Each is in here once in its life.
     pub(super) listening: Vec<(PeerKey, SocketAddr, PeerId)>,
+    /// Nodes of the DHT that peers run. Each peer names one in its life.
+    pub(super) nodes: Vec<SocketAddrV4>,
+    /// The details of the torrent, if they were looked for. They come once.
+    pub(super) details: Option<Result<Box<Info>, metainfo::Error>>,
 }
 
 /// Bytes of blocks.
@@ -162,6 +188,8 @@ pub(super) struct Rules {
     pub(super) upload_slots: usize,
     /// The port that peers are told.
     pub(super) port: u16,
+    /// The port of our DHT node, if there is one and the torrent may use it.
+    pub(super) node_port: Option<u16>,
 }
 
 struct Peer {
@@ -192,6 +220,16 @@ struct Peer {
     latest_answered: Duration,
     /// Time limits in a row in which nothing came.
     timeouts: u32,
+    /// Pieces of the details it wants.
+    details: VecDeque<u32>,
+    /// It has named its DHT node. That counts once.
+    has_said_node: bool,
+    /// It says that it has the details.
+    has_details: bool,
+    /// So many pieces of them it was asked for and has not answered.
+    details_owed: u32,
+    /// It gave us details, or took some.
+    has_shared_details: bool,
     /// Blocks it wants and that nobody has begun to read.
     uploads: VecDeque<Block>,
     /// Bytes of blocks that are being read or sent.
@@ -232,12 +270,33 @@ impl Peer {
     }
 }
 
+/// How a search for the details of a torrent is going.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Search {
+    /// How many peers say that they have them.
+    pub(super) sources: usize,
+    /// Nobody is left who can be asked.
+    pub(super) needs_peers: bool,
+    /// How much has arrived.
+    pub(super) percent: u8,
+}
+
 /// See the [module](self).
+///
+/// As long as nobody knows what is in the torrent, this is one without pieces
+/// that asks its peers for the details and for nothing else. No peer can tell
+/// it from one that has just begun.
 pub(super) struct Swarm {
     info: Info,
     rules: Rules,
     picker: Picker,
     choker: Choker,
+    /// Gets the details of the torrent from peers, if they are not known.
+    fetch: Option<Fetch<PeerKey>>,
+    /// Hands them to those who have only a magnet link.
+    serve: Serve<PeerKey>,
+    /// `None` for a private torrent.
+    pub(super) exchange: Option<Exchange>,
     /// Other files are about to be wanted. Until then the picker may want
     /// nothing at all, and that does not make the torrent complete.
     is_changing: bool,
@@ -274,6 +333,9 @@ impl Swarm {
         let is_seeding = picker.is_complete();
         choker.set_seeding(is_seeding);
         Ok(Self {
+            fetch: None,
+            serve: Serve::new(info.as_bytes()),
+            exchange: pex::is_allowed(&info).then(Exchange::default),
             info,
             rules,
             picker,
@@ -293,11 +355,42 @@ impl Swarm {
         })
     }
 
+    /// A swarm for a torrent of which only the name is known.
+    pub(super) fn searching(info_hash: InfoHash, rules: Rules, seed: u64) -> Self {
+        let info = Info::from_bytes(NO_DETAILS).expect("a torrent without a byte is one");
+        let mut swarm = Self::new(info, &Bitfield::none(0), &[Priority::Normal], rules, seed)
+            .expect("it is small enough and has one file");
+        swarm.fetch = Some(Fetch::new(info_hash));
+        swarm.serve = Serve::nothing();
+        swarm.is_seeding = false;
+        swarm.choker.set_seeding(false);
+        swarm
+    }
+
     // What the owner wants to know.
 
     /// True if every wanted piece is there.
     pub(super) fn is_complete(&self) -> bool {
-        !self.is_changing && self.picker.is_complete()
+        self.fetch.is_none() && !self.is_changing && self.picker.is_complete()
+    }
+
+    /// How the search for the details is going, if this is one.
+    pub(super) fn search(&self) -> Option<Search> {
+        let fetch = self.fetch.as_ref()?;
+        let percent = fetch.progress().map_or(0, |(bytes, size)| {
+            // It is there when it is found to be the right one.
+            (bytes as u64 * 100 / u64::from(size.max(1))).min(99) as u8
+        });
+        Some(Search {
+            sources: self.peers.values().filter(|peer| peer.has_details).count(),
+            needs_peers: fetch.needs_peers(),
+            percent,
+        })
+    }
+
+    /// True if none of the peers can help.
+    pub(super) fn needs_peers(&self) -> bool {
+        self.peers.is_empty() || self.fetch.as_ref().is_some_and(Fetch::needs_peers)
     }
 
     pub(super) fn pieces(&self) -> &Bitfield {
@@ -323,7 +416,8 @@ impl Swarm {
     }
 
     pub(super) fn memory(&self) -> usize {
-        self.peers.values().map(Peer::memory).sum()
+        let peers: usize = self.peers.values().map(Peer::memory).sum();
+        peers + self.fetch.as_ref().map_or(0, Fetch::memory)
     }
 
     pub(super) fn is_connected_to(&self, id: PeerId) -> bool {
@@ -390,6 +484,8 @@ impl Swarm {
             link,
         } = newcomer;
         let pieces = self.picker.pieces().pieces();
+        // Peers may name any piece while nobody knows how many there are.
+        let known = self.fetch.is_none().then_some(pieces);
         let peer = Peer {
             address,
             dial: (!is_incoming).then_some(address),
@@ -399,14 +495,23 @@ impl Swarm {
             id: handshake.peer_id,
             client: None,
             link,
-            connection: Connection::new(OFFERED, handshake.reserved, Some(pieces)),
-            decoder: Some(Decoder::new(Some(pieces)).with_extended_limit(EXTENDED_LIMIT)),
+            connection: Connection::new(
+                offered(self.rules.node_port.is_some()),
+                handshake.reserved,
+                known,
+            ),
+            decoder: Some(Decoder::new(known).with_extended_limit(EXTENDED_LIMIT)),
             queue: VecDeque::new(),
             control: 0,
             asked: HashMap::new(),
             taken_back: Vec::new(),
             latest_answered: Duration::ZERO,
             timeouts: 0,
+            details: VecDeque::new(),
+            has_said_node: false,
+            has_details: false,
+            details_owed: 0,
+            has_shared_details: false,
             uploads: VecDeque::new(),
             in_flight: 0,
             joined: now,
@@ -421,12 +526,16 @@ impl Swarm {
         };
         let is_fast = peer.connection.is_fast();
         let is_extended = peer.connection.has_extension_protocol();
+        let has_node = handshake.reserved.has_dht();
+        if let Some(exchange) = &mut self.exchange {
+            exchange.joined(key, address.ip(), (!is_incoming).then(|| address.port()));
+        }
         self.peers.insert(key, peer);
         self.picker.join(key, Bitfield::none(pieces));
         self.choker.join(key, now);
 
         let ours = self.picker.pieces().clone();
-        if is_fast && ours.is_all() {
+        if is_fast && self.fetch.is_none() && ours.is_all() {
             self.say(key, &Message::HaveAll);
         } else if is_fast && ours.is_none() {
             self.say(key, &Message::HaveNone);
@@ -434,12 +543,17 @@ impl Swarm {
             self.say(key, &Message::Bitfield(ours.as_bytes()));
         }
         if is_extended {
+            let mut extensions = Extensions::from_iter([(MetadataMessage::NAME, OUR_METADATA)]);
+            if self.exchange.is_some() {
+                extensions.insert(PexMessage::NAME, OUR_PEX);
+            }
             let hello = ExtendedHandshake {
+                extensions,
+                metadata_size: self.serve.size(),
                 port: Some(self.rules.port),
                 client: Some(concat!("All Media Downloader ", env!("CARGO_PKG_VERSION")).into()),
                 your_ip: Some(address.ip()),
                 request_queue: Some(REQUEST_QUEUE),
-                ..ExtendedHandshake::default()
             };
             let payload = hello.to_bytes();
             self.say(
@@ -450,7 +564,11 @@ impl Swarm {
                 },
             );
         }
+        if has_node && let Some(port) = self.rules.node_port {
+            self.say(key, &Message::Port(port));
+        }
         if is_fast
+            && self.fetch.is_none()
             && self.rules.upload_slots > 0
             && let IpAddr::V4(ip) = address.ip()
         {
@@ -481,6 +599,13 @@ impl Swarm {
         debug!(address = %peer.address, ?why, "a peer is gone");
         self.picker.leave(key);
         self.choker.leave(key);
+        self.serve.left(key);
+        if let Some(fetch) = &mut self.fetch {
+            fetch.left(key);
+        }
+        if let Some(exchange) = &mut self.exchange {
+            exchange.left(key);
+        }
         self.to_ask.remove(&key);
         self.to_flush.remove(&key);
         self.output.listening.retain(|(peer, ..)| *peer != key);
@@ -491,7 +616,7 @@ impl Swarm {
             is_incoming: peer.is_incoming,
             dial: peer.dial,
             why,
-            was_good: peer.downloaded + peer.uploaded > 0,
+            was_good: peer.downloaded + peer.uploaded > 0 || peer.has_shared_details,
             is_seed: peer.is_seed(),
         };
         self.departed.insert(key, gone);
@@ -504,6 +629,21 @@ impl Swarm {
     pub(super) fn close_all(&mut self, why: Why) {
         for key in self.keys() {
             self.close(key, why);
+        }
+    }
+
+    /// Closes what else there is to a peer that has turned out to be a bad
+    /// one: it may have come back before that was known.
+    pub(super) fn close_banned(&mut self, gone: &Gone) {
+        let is_same = |peer: &Peer| {
+            let ip = peer.address.ip();
+            let is_there = !gone.is_incoming && gone.dial.is_some() && peer.dial == gone.dial;
+            is_there || (ip == gone.ip && peer.id == gone.id)
+        };
+        let same = self.peers.iter().filter(|(_, peer)| is_same(peer));
+        let same: Vec<PeerKey> = same.map(|(key, _)| *key).collect();
+        for key in same {
+            self.close(key, Why::Banned);
         }
     }
 
@@ -606,15 +746,28 @@ impl Swarm {
             return;
         };
         match event {
+            Event::Pieces
+            | Event::Have(_)
+            | Event::Choked { .. }
+            | Event::Unchoked
+            | Event::AllowedFast(_)
+            | Event::Suggested(_)
+            | Event::Interested
+            | Event::NotInterested
+                if self.fetch.is_some() =>
+            {
+                // Nothing can be done with that before the details are here.
+                // Then the peer says it again, on a new connection.
+            }
             Event::Pieces => {
                 if let Some(pieces) = peer.connection.peer_pieces() {
                     self.picker.set_pieces(key, pieces.clone());
                 }
-                self.close_if_useless(key);
+                self.note_seed(key);
             }
             Event::Have(piece) => {
                 self.picker.have(key, piece);
-                self.close_if_useless(key);
+                self.note_seed(key);
             }
             Event::Choked { dropped } => {
                 self.picker.choked(key, &dropped);
@@ -655,20 +808,134 @@ impl Swarm {
                 if hello.client.is_some() {
                     peer.client = hello.client;
                 }
+                let speaks = peer.connection.peer_extensions().id(PexMessage::NAME);
+                if let Some(exchange) = &mut self.exchange {
+                    exchange.speaks(key, speaks.is_some());
+                }
+                let has_details = peer.connection.peer_extensions();
+                let has_details = has_details.id(MetadataMessage::NAME).is_some();
+                // Some say 0 when they do not have them either.
+                if let Some(size) = hello.metadata_size.filter(|size| *size > 0)
+                    && let Some(fetch) = &mut self.fetch
+                    && has_details
+                {
+                    peer.has_details = true;
+                    fetch.arrived(key, size);
+                }
                 if let Some(port) = hello.port
                     && peer.is_incoming
                     && !std::mem::replace(&mut peer.has_said_port, true)
                 {
                     let address = SocketAddr::new(peer.address.ip(), port);
                     self.output.listening.push((key, address, peer.id));
+                    if let Some(exchange) = &mut self.exchange {
+                        exchange.listens(key, port);
+                    }
                 }
                 if let Some(requests) = hello.request_queue {
                     self.picker.set_queue_limit(key, requests);
                 }
             }
-            // The port of a DHT node, and extensions we did not offer.
+            Event::Extended { id, payload } => match id {
+                OUR_METADATA => self.metadata(key, payload, now),
+                OUR_PEX => {
+                    if let Some(exchange) = &mut self.exchange {
+                        exchange.received(key, payload, now);
+                    }
+                }
+                // Extensions we did not offer.
+                _ => {}
+            },
+            Event::Port(port) => {
+                if self.rules.node_port.is_some()
+                    && let IpAddr::V4(ip) = peer.address.ip()
+                    && !std::mem::replace(&mut peer.has_said_node, true)
+                {
+                    self.output.nodes.push(SocketAddrV4::new(ip, port));
+                }
+            }
             _ => {}
         }
+    }
+
+    /// A message about the details of the torrent. What makes no sense is
+    /// passed over.
+    fn metadata(&mut self, key: PeerKey, payload: &[u8], now: Duration) {
+        let Some(peer) = self.peers.get_mut(&key) else {
+            return;
+        };
+        match MetadataMessage::from_bytes(payload) {
+            Ok(Some(MetadataMessage::Request { piece })) => {
+                if peer.details.len() < MOST_DETAILS {
+                    peer.details.push_back(piece);
+                    self.give_details(key, now);
+                } else {
+                    self.say_details(key, MetadataMessage::Reject { piece }.to_bytes());
+                }
+            }
+            Ok(Some(answer)) => {
+                let Some(fetch) = &mut self.fetch else {
+                    return;
+                };
+                let is_owed = peer.details_owed > 0;
+                peer.details_owed = peer.details_owed.saturating_sub(1);
+                match answer {
+                    MetadataMessage::Data {
+                        piece,
+                        total_size,
+                        data,
+                    } => {
+                        if is_owed {
+                            peer.last_use = now;
+                            peer.has_shared_details = true;
+                        }
+                        fetch.piece(key, piece, total_size, data, now);
+                    }
+                    MetadataMessage::Reject { piece } => fetch.rejected(key, piece, now),
+                    MetadataMessage::Request { .. } => {}
+                }
+            }
+            Ok(None) => {}
+            Err(error) => debug!(%error, "a message about details without sense"),
+        }
+    }
+
+    /// Answers the requests for details, as many as may wait at a time.
+    fn give_details(&mut self, key: PeerKey, now: Duration) {
+        while let Some(peer) = self.peers.get_mut(&key)
+            && peer.control < DETAILS_AT_ONCE
+            && let Some(piece) = peer.details.pop_front()
+        {
+            let answer = self.serve.answer(key, piece);
+            if matches!(answer, MetadataMessage::Data { .. }) {
+                peer.last_use = now;
+                peer.has_shared_details = true;
+            }
+            let answer = answer.to_bytes();
+            self.say_details(key, answer);
+        }
+    }
+
+    fn say_details(&mut self, key: PeerKey, payload: Vec<u8>) -> bool {
+        self.say_extended(key, MetadataMessage::NAME, &payload)
+    }
+
+    /// Sends the message of an extension. False if the peer does not speak
+    /// it.
+    fn say_extended(&mut self, key: PeerKey, name: &str, payload: &[u8]) -> bool {
+        let peer = self.peers.get(&key);
+        let id = peer.and_then(|peer| peer.connection.peer_extensions().id(name));
+        id.is_some_and(|id| self.say(key, &Message::Extended { id, payload }))
+    }
+
+    /// The pieces of a peer have changed.
+    fn note_seed(&mut self, key: PeerKey) {
+        if let Some(exchange) = &mut self.exchange
+            && self.peers.get(&key).is_some_and(Peer::is_seed)
+        {
+            exchange.is_seed(key);
+        }
+        self.close_if_useless(key);
     }
 
     /// Two that both have everything they want have nothing to say to each
@@ -741,9 +1008,14 @@ impl Swarm {
         self.ask_all = true;
         let failed = self.picker.failed(piece);
         debug!(piece, suspects = failed.suspects.len(), "a piece is bad");
-        let Some(bad) = failed.bad else {
-            return;
-        };
+        if let Some(bad) = failed.bad {
+            self.accuse(bad);
+        }
+    }
+
+    /// Sends a peer away that gave us something false, or says so if it has
+    /// left already.
+    fn accuse(&mut self, bad: PeerKey) {
         if self.peers.contains_key(&bad) {
             self.close(bad, Why::BadPiece);
         } else if let Some(gone) = self.departed.get(&bad) {
@@ -859,6 +1131,9 @@ impl Swarm {
                 self.say(key, &Message::KeepAlive);
             }
         }
+        while let Some((key, message)) = self.exchange.as_mut().and_then(|all| all.next(now)) {
+            self.say_extended(key, PexMessage::NAME, &message.to_bytes());
+        }
         self.to_flush.extend(self.peers.keys());
         self.ask_all = true;
     }
@@ -916,6 +1191,13 @@ impl Swarm {
     /// Does what the news since the last call have led to: asks peers for
     /// blocks, serves others, and sends all of it.
     pub(super) fn settle(&mut self, now: Duration) {
+        if self.fetch.is_some() {
+            self.seek(now);
+            for key in std::mem::take(&mut self.to_flush) {
+                self.flush(key, now);
+            }
+            return;
+        }
         self.unchoke(now);
         let keys = if std::mem::take(&mut self.ask_all) {
             self.to_ask.clear();
@@ -928,6 +1210,30 @@ impl Swarm {
         }
         for key in std::mem::take(&mut self.to_flush) {
             self.flush(key, now);
+        }
+    }
+
+    /// Asks for the details, and takes them when they are complete.
+    fn seek(&mut self, now: Duration) {
+        while let Some(action) = self.fetch.as_mut().and_then(|fetch| fetch.poll(now)) {
+            match action {
+                Action::Ask { peer: key, piece } => {
+                    let request = MetadataMessage::Request { piece };
+                    if self.say_details(key, request.to_bytes()) {
+                        if let Some(peer) = self.peers.get_mut(&key) {
+                            peer.details_owed += 1;
+                        }
+                    } else if let Some(fetch) = &mut self.fetch {
+                        fetch.rejected(key, piece, now);
+                    }
+                }
+                Action::Fault { peer, fault } => {
+                    debug!(%fault, "a peer gave false details");
+                    self.accuse(peer);
+                }
+                Action::Done(info) => self.output.details = Some(Ok(info)),
+                Action::Unusable(error) => self.output.details = Some(Err(error)),
+            }
         }
     }
 
@@ -1101,8 +1407,22 @@ impl Swarm {
 
     /// Hands over to the socket's task what it can take.
     fn flush(&mut self, key: PeerKey, now: Duration) {
+        while self.hand_over(key, now) {
+            self.give_details(key, now);
+        }
+        if self
+            .peers
+            .get(&key)
+            .is_some_and(|peer| peer.control > MOST_CONTROL)
+        {
+            self.close(key, Why::Silent);
+        }
+    }
+
+    /// True if it has taken everything and there is more to be got ready.
+    fn hand_over(&mut self, key: PeerKey, now: Duration) -> bool {
         let Some(peer) = self.peers.get_mut(&key) else {
-            return;
+            return false;
         };
         while let Some(packet) = peer.queue.pop_front() {
             let control = match packet.payload {
@@ -1116,17 +1436,16 @@ impl Swarm {
                 }
                 Err(mpsc::error::TrySendError::Full(packet)) => {
                     peer.queue.push_front(packet);
-                    break;
+                    return false;
                 }
                 // The end is on its way to us.
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     peer.control -= control;
+                    return false;
                 }
             }
         }
-        if peer.control > MOST_CONTROL {
-            self.close(key, Why::Silent);
-        }
+        !peer.details.is_empty()
     }
 }
 
@@ -1136,7 +1455,6 @@ mod tests {
     use tokio::task::JoinSet;
 
     use super::*;
-    use crate::InfoHash;
     use crate::bencode::Item;
     use crate::peer::{BLOCK_SIZE, Reserved};
 
@@ -1157,9 +1475,14 @@ mod tests {
 
     impl Table {
         fn new(have: &Bitfield) -> Self {
+            Self::with(have, None)
+        }
+
+        /// The torrent is private, if anything is to be said about that.
+        fn with(have: &Bitfield, private: Option<bool>) -> Self {
             let length = BLOCK_SIZE as usize * 2;
             let hash = InfoHash::of(&vec![0; length]);
-            let info = Item::dict([
+            let mut info = Item::dict([
                 ("length", Item::from(length as i64 * i64::from(PIECES))),
                 ("name", Item::from("a")),
                 ("piece length", Item::from(length as i64)),
@@ -1168,11 +1491,15 @@ mod tests {
                     Item::from(hash.as_bytes().repeat(PIECES as usize)),
                 ),
             ]);
+            if let (Item::Dict(info), Some(private)) = (&mut info, private) {
+                info.insert(b"private".to_vec(), Item::from(i64::from(private)));
+            }
             let info = Info::from_bytes(&info.encode()).unwrap();
             let rules = Rules {
                 timing: Timing::default(),
                 upload_slots: 2,
                 port: 7,
+                node_port: None,
             };
             let swarm = Swarm::new(info, have, &[Priority::Normal], rules, 1).unwrap();
             Self {
@@ -1216,6 +1543,24 @@ mod tests {
             self.swarm.bytes(key, &bytes, now);
         }
 
+        /// The messages of extensions that the peer gets, and the DHT ports.
+        fn extended(&mut self, key: PeerKey, now: Duration) -> (Vec<(u8, Vec<u8>)>, Vec<u16>) {
+            self.swarm.settle(now);
+            let (mut messages, mut ports) = (Vec::new(), Vec::new());
+            let mut decoder = Decoder::new(Some(PIECES));
+            while let Ok(packet) = self.ends.get_mut(&key).unwrap().try_recv() {
+                let mut input = &packet.bytes[..];
+                while let Some(message) = decoder.decode(&mut input).unwrap() {
+                    match message {
+                        Message::Extended { id, payload } => messages.push((id, payload.to_vec())),
+                        Message::Port(port) => ports.push(port),
+                        _ => {}
+                    }
+                }
+            }
+            (messages, ports)
+        }
+
         /// What the peer gets to hear, one word each, and the blocks we ask
         /// for or take back.
         fn heard(&mut self, key: PeerKey, now: Duration) -> (Vec<String>, Vec<Block>) {
@@ -1246,6 +1591,124 @@ mod tests {
     }
 
     const FAST: Reserved = Reserved::NONE.with_fast();
+    const EXTENDED: Reserved = Reserved::NONE.with_extension_protocol().with_dht();
+
+    /// A handshake of somebody who speaks both extensions, under these
+    /// numbers.
+    fn hello(metadata: u8, pex: u8) -> Vec<u8> {
+        let hello = ExtendedHandshake {
+            extensions: Extensions::from_iter([
+                (MetadataMessage::NAME, metadata),
+                (PexMessage::NAME, pex),
+            ]),
+            ..ExtendedHandshake::default()
+        };
+        hello.to_bytes()
+    }
+
+    #[tokio::test]
+    async fn the_details_are_given_to_those_who_ask() {
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        let key = table.join(1, EXTENDED, seconds(0)).await;
+        let raw = table.swarm.info.as_bytes().to_vec();
+        let (messages, ports) = table.extended(key, seconds(0));
+        let ours = ExtendedHandshake::from_bytes(&messages[0].1).unwrap();
+        assert_eq!(ours.metadata_size, Some(raw.len() as u32));
+        assert_eq!(ours.extensions.id(MetadataMessage::NAME), Some(1));
+        assert_eq!(ours.extensions.id(PexMessage::NAME), Some(2));
+        assert!(ports.is_empty(), "there is no node");
+
+        let request = |piece| MetadataMessage::Request { piece }.to_bytes();
+        let say = |table: &mut Table, id, payload: &[u8]| {
+            table.say(key, &[Message::Extended { id, payload }], seconds(1));
+        };
+        say(&mut table, 0, &hello(9, 0));
+        say(&mut table, 1, &request(0));
+        say(&mut table, 1, &request(7));
+        // Neither of these is worth a word.
+        say(&mut table, 1, b"nonsense");
+        say(&mut table, 77, b"nonsense");
+        let (answers, _) = table.extended(key, seconds(1));
+        let answers: Vec<_> = answers
+            .iter()
+            .map(|(id, payload)| (*id, MetadataMessage::from_bytes(payload).unwrap()))
+            .collect();
+        let data = MetadataMessage::Data {
+            piece: 0,
+            total_size: Some(raw.len() as u32),
+            data: &raw,
+        };
+        let refusal = MetadataMessage::Reject { piece: 7 };
+        assert_eq!(answers, [(9, Some(data)), (9, Some(refusal))]);
+
+        // However many it asks for, there is an end to what it gets and to
+        // what waits, and it is not sent away for it.
+        for _ in 0..10_000 {
+            say(&mut table, 1, &request(0));
+            assert!(table.swarm.peers[&key].details.len() <= MOST_DETAILS);
+        }
+        assert!(table.swarm.output.gone.is_empty());
+        table.swarm.close(key, Why::Ended);
+        assert!(table.swarm.output.gone[0].was_good);
+    }
+
+    #[tokio::test]
+    async fn peers_are_told_of_one_another_unless_the_torrent_is_private() {
+        for private in [false, true] {
+            let mut table = Table::with(&Bitfield::none(PIECES), Some(private));
+            table.swarm.rules.node_port = (!private).then_some(4_000);
+            let first = table.join(1, EXTENDED, seconds(0)).await;
+            let second = table.join(2, EXTENDED, seconds(0)).await;
+            let told = PexMessage {
+                added: vec![crate::pex::PexPeer {
+                    address: SocketAddr::from(([10, 0, 0, 77], 5)),
+                    flags: crate::pex::PexFlags::NONE,
+                }],
+                dropped: Vec::new(),
+            };
+            for key in [first, second] {
+                let hello = hello(3, 4);
+                let messages = [
+                    Message::Extended {
+                        id: 0,
+                        payload: &hello,
+                    },
+                    Message::Extended {
+                        id: OUR_PEX,
+                        payload: &told.to_bytes(),
+                    },
+                    Message::Port(9),
+                    Message::Port(10),
+                ];
+                table.say(key, &messages, seconds(0));
+            }
+            table.swarm.tick(seconds(1));
+            let (messages, ports) = table.extended(first, seconds(1));
+            let ours = ExtendedHandshake::from_bytes(&messages[0].1).unwrap();
+            let sent = messages.iter().filter(|(id, _)| *id == 4);
+            let sent: Vec<_> = sent
+                .map(|(_, payload)| PexMessage::from_bytes(payload).unwrap())
+                .collect();
+            if private {
+                assert_eq!(ours.extensions.id(PexMessage::NAME), None);
+                assert!(sent.is_empty() && ports.is_empty());
+                assert!(table.swarm.exchange.is_none());
+                assert!(table.swarm.output.nodes.is_empty());
+                continue;
+            }
+            assert_eq!(ports, [4_000]);
+            assert_eq!(sent.len(), 1);
+            let second = SocketAddr::from(([10, 0, 0, 2], 1));
+            assert!(sent[0].added.iter().any(|peer| peer.address == second));
+            let exchange = table.swarm.exchange.as_mut().unwrap();
+            let candidates = exchange.candidates(9);
+            let named = SocketAddr::from(([10, 0, 0, 77], 5));
+            assert_eq!(candidates, [(named, IpAddr::from([10, 0, 0, 1]))]);
+            // One node each.
+            let nodes = [1, 2].map(|n| SocketAddrV4::new([10, 0, 0, n].into(), 9));
+            assert_eq!(table.swarm.output.nodes, nodes);
+        }
+    }
 
     #[tokio::test]
     async fn a_refusal_of_what_was_taken_back_is_no_refusal() {

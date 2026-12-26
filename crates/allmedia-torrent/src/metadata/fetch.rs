@@ -613,6 +613,20 @@ impl<K: Copy + Ord> Fetch<K> {
         self.finished
     }
 
+    /// How much of the dictionary is here: the bytes of the copy that has
+    /// come furthest, and the size its peers claim. `None` before the first
+    /// piece. It can go back when somebody turns out to have lied.
+    pub fn progress(&self) -> Option<(usize, u32)> {
+        let shared = self.groups.iter();
+        let shared = shared.map(|(size, group)| (group.shared.bytes(), *size));
+        let own = self
+            .peers
+            .values()
+            .map(|peer| (peer.own.bytes(), peer.size));
+        let copies = shared.chain(own).filter(|(bytes, _)| *bytes > 0);
+        copies.max_by_key(|(bytes, size)| *bytes as u64 * 1_000 / u64::from((*size).max(1)))
+    }
+
     /// How many bytes of pieces are held now.
     pub fn memory(&self) -> usize {
         let shared = self.groups.values().map(|group| group.shared.bytes());

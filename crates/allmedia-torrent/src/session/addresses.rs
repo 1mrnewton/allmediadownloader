@@ -2,9 +2,13 @@
 //!
 //! Plain rules without sockets. Times are counted from the start of the
 //! torrent.
+//!
+//! Each origin has a [share](PeerSource::share) of the list, so that no liar
+//! can fill it, whichever way the lies come in: strangers that connect to us,
+//! nodes of the DHT, and other peers have less than half of it together.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -17,23 +21,13 @@ const MOST: usize = 2_000;
 /// The longest pause before an address is dialled again.
 const LAST_PAUSE: Duration = Duration::from_secs(60 * 60);
 
-/// An address that fails so often in a row is forgotten. Somebody will name
-/// it again if there is still a peer.
+/// An address that somebody trustworthy named is forgotten when it has failed
+/// so often in a row.
 const MOST_FAILURES: u32 = 10;
 
 /// So many addresses that only a peer itself has named are dialled at a time.
 /// Nobody has to be there, and each can keep us waiting for long.
 const MOST_CLAIMED: usize = 5;
-
-/// So many offences of an IP address have no consequences: others may live
-/// behind it as well.
-const FREE_OFFENCES: u32 = 2;
-
-/// The first time an IP address is kept out.
-const FIRST_PENALTY: Duration = Duration::from_secs(5);
-
-/// How many IP addresses with offences are remembered, and how many peers.
-const MOST_OFFENDERS: usize = 1_000;
 
 /// Who named a peer.
 ///
@@ -63,12 +57,40 @@ impl PeerSource {
         !matches!(self, Self::Dht | Self::PeerExchange)
     }
 
+    /// True if its word still holds when a torrent turns out to be private.
+    /// Peers that came by themselves before that can have heard of us
+    /// anywhere.
+    pub(super) fn is_beyond_doubt(self) -> bool {
+        matches!(self, Self::Caller | Self::Tracker)
+    }
+
     /// How much its word counts. More is better.
     fn weight(self) -> u8 {
         match self {
             Self::Incoming => 0,
             Self::Dht | Self::PeerExchange => 1,
             Self::Caller | Self::Tracker => 2,
+        }
+    }
+
+    /// The most addresses it may have in the list.
+    fn share(self) -> usize {
+        match self {
+            Self::Caller | Self::Tracker => MOST,
+            Self::Dht => 400,
+            Self::Incoming => 300,
+            Self::PeerExchange => 200,
+        }
+    }
+
+    /// So many attempts that lead to nothing, one after the other, and an
+    /// address is forgotten. Somebody will name it again if there is still a
+    /// peer. Those that anybody can make up get few.
+    fn most_failures(self) -> u32 {
+        match self {
+            Self::Caller | Self::Tracker | Self::Incoming => MOST_FAILURES,
+            Self::Dht => 3,
+            Self::PeerExchange => 1,
         }
     }
 }
@@ -99,6 +121,8 @@ struct Entry {
     /// nobody has found it there. Never while it is being dialled: whoever
     /// answers will show who is there.
     is_claim: bool,
+    /// The IP address of the peer that named it, until it has been tried.
+    witness: Option<IpAddr>,
 }
 
 impl Entry {
@@ -107,6 +131,11 @@ impl Entry {
         if std::mem::take(&mut self.is_claim) {
             (self.id, self.is_seed) = (None, false);
         }
+    }
+
+    /// True if it can make room for another of the same worth.
+    fn is_spent(&self) -> bool {
+        self.failures > 0 || self.state == State::Banned
     }
 }
 
@@ -160,7 +189,19 @@ impl Addresses {
             }
             return is_free;
         }
-        if self.entries.len() >= MOST && !self.make_room(source) {
+        let has_place = if self.count_of(source) >= source.share() {
+            // At the cost of its own.
+            self.make_room(|entry| entry.source == source && entry.is_spent())
+        } else if self.entries.len() >= MOST {
+            let weight = source.weight();
+            self.make_room(|entry| {
+                let other = entry.source.weight();
+                other < weight || other == weight && entry.is_spent()
+            })
+        } else {
+            true
+        };
+        if !has_place {
             return false;
         }
         self.added += 1;
@@ -173,24 +214,59 @@ impl Addresses {
             id: None,
             is_seed: false,
             is_claim: false,
+            witness: None,
         };
         self.entries.insert(address, entry);
         true
     }
 
-    /// Forgets an address for one that `source` names: one whose own source
-    /// counts less, or else one of the same kind that failed most often.
-    /// False if there is none.
-    fn make_room(&mut self, source: PeerSource) -> bool {
-        let weight = source.weight();
+    /// How many addresses count as named by `source`.
+    fn count_of(&self, source: PeerSource) -> usize {
+        let is_same = |entry: &&Entry| entry.source == source;
+        self.entries.values().filter(is_same).count()
+    }
+
+    /// Forgets the addresses of all other sources.
+    pub(super) fn keep(&mut self, is_welcome: impl Fn(PeerSource) -> bool) {
+        self.entries.retain(|_, entry| is_welcome(entry.source));
+    }
+
+    /// How many of them have not been dialled yet.
+    pub(super) fn waiting(&self, source: PeerSource) -> usize {
+        let is_waiting = |entry: &&Entry| entry.source == source && entry.state == State::Idle;
+        self.entries.values().filter(is_waiting).count()
+    }
+
+    /// Remembers that a peer at this IP address has named an address.
+    pub(super) fn set_witness(&mut self, address: SocketAddr, witness: IpAddr) {
+        if let Some(entry) = self.entries.get_mut(&address) {
+            entry.witness = Some(witness);
+        }
+    }
+
+    /// Who has named an address that was just tried. It is told once.
+    pub(super) fn take_witness(&mut self, address: SocketAddr) -> Option<IpAddr> {
+        self.entries.get_mut(&address)?.witness.take()
+    }
+
+    /// Forgets the addresses that nobody but a peer at this IP address has
+    /// named and that were not tried yet.
+    pub(super) fn disown(&mut self, witness: IpAddr) {
+        self.entries.retain(|_, entry| {
+            entry.source != PeerSource::PeerExchange
+                || entry.witness != Some(witness)
+                || entry.state != State::Idle
+        });
+    }
+
+    /// Forgets one of the addresses that `may_go`: the one whose source
+    /// counts least, and among those the one that failed most often. One that
+    /// is in use stays. False if there is none.
+    fn make_room(&mut self, may_go: impl Fn(&Entry) -> bool) -> bool {
         let useless = self.entries.iter().filter(|(_, entry)| {
-            let is_less = entry.source.weight() < weight;
-            match entry.state {
-                State::Idle => is_less || entry.source.weight() == weight && entry.failures > 0,
-                // Or strangers could fill the book by breaking the rules.
-                State::Banned => is_less,
-                State::Dialling | State::Connected => false,
-            }
+            // Those that are banned go as well, or strangers could fill the
+            // list by breaking the rules.
+            matches!(entry.state, State::Idle | State::Banned) && may_go(entry)
         });
         let worst = useless.max_by_key(|(_, entry)| {
             let is_idle = entry.state == State::Idle;
@@ -225,7 +301,10 @@ impl Addresses {
             .filter(|(_, entry)| entry.state == State::Idle && entry.not_before <= now)
             .map(|(address, entry)| {
                 let weight = Reverse(entry.source.weight());
-                let order = (entry.failures, entry.not_before, entry.number);
+                // One where somebody was found before is better than one
+                // that nobody has tried.
+                let is_unknown = entry.id.is_none();
+                let order = (entry.failures, is_unknown, entry.not_before, entry.number);
                 (weight, order, *address)
             })
             .collect();
@@ -334,7 +413,7 @@ impl Addresses {
         }
         entry.state = State::Idle;
         entry.failures = if was_good { 0 } else { entry.failures + 1 };
-        if entry.failures >= MOST_FAILURES {
+        if entry.failures >= entry.source.most_failures() {
             self.entries.remove(&address);
             return;
         }
@@ -376,6 +455,15 @@ impl Addresses {
         }
     }
 
+    /// The same for all that somebody else knows to be bad.
+    pub(super) fn ban_where(&mut self, is_bad: impl Fn(SocketAddr) -> bool) {
+        for (address, entry) in &mut self.entries {
+            if is_bad(*address) {
+                entry.state = State::Banned;
+            }
+        }
+    }
+
     /// Never dial a peer again of which only the IP address and the name are
     /// known, because it connected to us. Where it says that it listens
     /// proves nothing, but whoever was found there under this name does.
@@ -387,54 +475,6 @@ impl Addresses {
                 entry.state = State::Banned;
             }
         }
-    }
-}
-
-/// Keeps IP addresses out for a while from which bad peers came again and
-/// again. A peer that connects to us has a new port each time, and can give
-/// itself a new name.
-#[derive(Debug, Default)]
-pub(super) struct Offenders {
-    /// How often, and until when it is kept out.
-    offences: BTreeMap<IpAddr, (u32, Duration)>,
-    /// Who it was, the latest ones last.
-    peers: VecDeque<(IpAddr, PeerId)>,
-}
-
-impl Offenders {
-    /// This peer broke the rules.
-    pub(super) fn note(&mut self, ip: IpAddr, id: PeerId, now: Duration) {
-        if !self.is_known(ip, id) {
-            if self.peers.len() >= MOST_OFFENDERS {
-                self.peers.pop_front();
-            }
-            self.peers.push_back((ip, id));
-        }
-        if self.offences.len() >= MOST_OFFENDERS && !self.offences.contains_key(&ip) {
-            self.offences.retain(|_, (_, until)| *until > now);
-            if self.offences.len() >= MOST_OFFENDERS {
-                self.offences.pop_first();
-            }
-        }
-        let (count, until) = self.offences.entry(ip).or_default();
-        *count = count.saturating_add(1);
-        if let Some(times) = count.checked_sub(FREE_OFFENCES + 1) {
-            let penalty = FIRST_PENALTY.saturating_mul(1 << times.min(20));
-            *until = now + penalty.min(LAST_PAUSE);
-        }
-    }
-
-    /// True if the peer broke the rules before. It goes by the IP address as
-    /// well, so that nobody can give a bad name to a peer elsewhere.
-    pub(super) fn is_known(&self, ip: IpAddr, id: PeerId) -> bool {
-        self.peers.contains(&(ip, id))
-    }
-
-    /// True if nobody is let in from there now.
-    pub(super) fn is_out(&self, ip: IpAddr, now: Duration) -> bool {
-        self.offences
-            .get(&ip)
-            .is_some_and(|(_, until)| *until > now)
     }
 }
 
@@ -561,6 +601,22 @@ mod tests {
     }
 
     #[test]
+    fn banned_addresses_take_no_place() {
+        let mut addresses = Addresses::new(PAUSE);
+        let share = PeerSource::PeerExchange.share() as u16;
+        for port in 1..=share {
+            assert!(addresses.add(address(port), PeerSource::PeerExchange));
+        }
+        assert!(!addresses.add(address(1_000), PeerSource::PeerExchange));
+        addresses.ban_where(|address| address.port() > 1);
+        assert_eq!(addresses.waiting(PeerSource::PeerExchange), 1);
+        assert_eq!(addresses.next(9, at(0), all), [address(1)]);
+        assert!(!addresses.has_ready(at(1_000), all));
+        assert!(addresses.add(address(1_000), PeerSource::PeerExchange));
+        assert!(addresses.has_ready(at(0), all));
+    }
+
+    #[test]
     fn a_peer_is_banned_where_it_was_found_and_nowhere_else() {
         let (bad, good) = (PeerId::new([1; 20]), PeerId::new([2; 20]));
         let mut addresses = with(1..=4);
@@ -578,13 +634,7 @@ mod tests {
         addresses.ban_peer(address(1).ip(), bad);
         // Nobody knows who is at the fourth.
         let next = addresses.next(9, at(0), all);
-        assert_eq!(next, [address(2), address(4), elsewhere]);
-
-        let mut offenders = Offenders::default();
-        offenders.note(address(1).ip(), bad, at(0));
-        assert!(offenders.is_known(address(9).ip(), bad));
-        assert!(!offenders.is_known(address(9).ip(), good));
-        assert!(!offenders.is_known(elsewhere.ip(), bad));
+        assert_eq!(next, [address(2), elsewhere, address(4)]);
     }
 
     #[test]
@@ -681,15 +731,20 @@ mod tests {
     #[test]
     fn what_strangers_claim_comes_last_and_makes_room() {
         let mut addresses = Addresses::new(PAUSE);
-        for port in 1..=MOST as u16 {
+        let share = PeerSource::Incoming.share() as u16;
+        for port in 1..=share {
             assert!(addresses.add(address(port), PeerSource::Incoming));
         }
         assert!(!addresses.add(address(50_000), PeerSource::Incoming));
         // Also when they are banned, but those that are connected stay.
         addresses.connected(address(1), PeerId::new([1; 20]));
-        for port in 2..=MOST as u16 {
+        for port in 2..=share {
             addresses.ban(address(port));
         }
+        for port in 10_000..10_000 + MOST as u16 - share {
+            assert!(addresses.add(address(port), PeerSource::Tracker));
+        }
+        assert_eq!(addresses.entries.len(), MOST);
         let better = [PeerSource::PeerExchange, PeerSource::Tracker];
         for (port, source) in (50_001..).zip(better) {
             assert!(addresses.add(address(port), source));
@@ -724,6 +779,74 @@ mod tests {
     }
 
     #[test]
+    fn no_origin_can_fill_the_list() {
+        let origins = [
+            PeerSource::Dht,
+            PeerSource::PeerExchange,
+            PeerSource::Incoming,
+        ];
+        let mut addresses = Addresses::new(PAUSE);
+        for (number, source) in origins.into_iter().enumerate() {
+            let ip = [10, 0, 1, number as u8];
+            let lies = (1..=10_000).map(|port| SocketAddr::from((ip, port)));
+            let taken = lies.filter(|lie| addresses.add(*lie, source)).count();
+            assert_eq!(taken, source.share());
+            assert_eq!(addresses.waiting(source), source.share());
+        }
+        assert!(addresses.count() < MOST / 2);
+        // One that has failed makes room for another of the same origin.
+        let lie = SocketAddr::from(([10, 0, 1, 0], 1));
+        let new = SocketAddr::from(([10, 0, 1, 0], 20_000));
+        addresses.ended(lie, at(0), false);
+        assert!(addresses.add(new, PeerSource::Dht));
+        assert!(!addresses.add(lie, PeerSource::Dht));
+        for port in 1..=1_000 {
+            assert!(addresses.add(address(port), PeerSource::Tracker));
+        }
+
+        // Nor does it get many attempts.
+        for (source, attempts) in origins.into_iter().zip([3, 1, 10]) {
+            let mut addresses = Addresses::new(PAUSE);
+            addresses.add(address(1), source);
+            for attempt in 1..=attempts {
+                assert_eq!(addresses.count(), 1, "{source:?} {attempt}");
+                addresses.ended(address(1), at(0), false);
+            }
+            assert_eq!(addresses.count(), 0, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_liar_has_named_is_forgotten() {
+        let [liar, honest] = [1, 2].map(|last| IpAddr::from([10, 0, 9, last]));
+        let mut addresses = Addresses::new(PAUSE);
+        for port in 1..=5 {
+            assert!(addresses.add(address(port), PeerSource::PeerExchange));
+            addresses.set_witness(address(port), if port == 5 { honest } else { liar });
+        }
+        assert_eq!(addresses.next(2, at(0), all), [address(1), address(2)]);
+        assert_eq!(addresses.take_witness(address(1)), Some(liar));
+        assert_eq!(addresses.take_witness(address(1)), None);
+        // A tracker knows it as well.
+        addresses.add(address(3), PeerSource::Tracker);
+        addresses.disown(liar);
+        // The second is being dialled.
+        assert_eq!(addresses.count(), 4);
+        assert_eq!(addresses.source(address(4)), None);
+        // Whoever dials it later still knows whom to blame.
+        addresses.release_dialled(at(0));
+        assert_eq!(addresses.take_witness(address(2)), Some(liar));
+    }
+
+    #[test]
+    fn whoever_was_there_before_is_dialled_first() {
+        let mut addresses = with([1, 2, 3]);
+        addresses.connected(address(3), PeerId::new([3; 20]));
+        addresses.released(address(3), at(7));
+        assert_eq!(addresses.next(2, at(8), all), [address(3), address(1)]);
+    }
+
+    #[test]
     fn strangers_do_not_push_out_what_others_have_named() {
         let mut addresses = with(1..=MOST as u16);
         addresses.ended(address(7), at(0), false);
@@ -731,29 +854,5 @@ mod tests {
         assert!(!addresses.add(address(50_000), PeerSource::PeerExchange));
         assert!(addresses.add(address(50_000), PeerSource::Caller));
         assert_eq!(addresses.source(address(7)), None);
-    }
-
-    #[test]
-    fn an_ip_address_with_many_offences_waits_longer_each_time() {
-        let ip = address(1).ip();
-        let mut offenders = Offenders::default();
-        let id = PeerId::new([1; 20]);
-        offenders.note(ip, id, at(0));
-        offenders.note(ip, id, at(0));
-        assert!(!offenders.is_out(ip, at(0)));
-        offenders.note(ip, id, at(0));
-        assert!(offenders.is_out(ip, at(4)) && !offenders.is_out(ip, at(5)));
-        offenders.note(ip, id, at(10));
-        assert!(offenders.is_out(ip, at(19)) && !offenders.is_out(ip, at(20)));
-        for _ in 0..100 {
-            offenders.note(ip, id, at(20));
-        }
-        assert!(offenders.is_out(ip, at(3_000)) && !offenders.is_out(ip, at(3_620)));
-
-        for number in 0..5_000_u32 {
-            offenders.note(IpAddr::from(number.to_be_bytes()), id, at(0));
-        }
-        assert!(offenders.offences.len() <= MOST_OFFENDERS);
-        assert!(offenders.peers.len() <= MOST_OFFENDERS);
     }
 }

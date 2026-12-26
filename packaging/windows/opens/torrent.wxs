@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Torrent files (M6). Off until the app takes them from the system. The app is
+  added to "Open with"; what opens a .torrent now goes on doing so.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <ComponentGroup Id="OpensTorrent">
+      <Component Id="OpensTorrent" Directory="AppFolder" Guid="791BDFB6-1D61-4EB9-8655-9FBEE13A9C30">
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.torrent"
+                       Type="string" Value="Torrent file" KeyPath="yes" />
+        <!-- The picture of the files, once the user has chosen the app. It is
+             the program's first icon, which the program has to have by then. -->
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.torrent\DefaultIcon"
+                       Type="string" Value='"[AppFolder]allmedia.exe",0' />
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.torrent\shell\open\command"
+                       Type="string" Value='"[AppFolder]allmedia.exe" "%1"' />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.torrent\OpenWithProgids" Name="AllMediaDownloader.torrent"
+                       Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Capabilities\FileAssociations" Name=".torrent"
+                       Type="string" Value="AllMediaDownloader.torrent" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

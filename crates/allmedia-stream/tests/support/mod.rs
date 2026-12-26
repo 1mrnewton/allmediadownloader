@@ -26,6 +26,7 @@ use allmedia_net::{Net, NetConfig, RetryPolicy};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
     task::JoinHandle,
 };
 use url::Url;
@@ -74,6 +75,11 @@ pub struct Reply {
     pub length: Length,
     /// Close the connection after this many body bytes.
     pub cut_at: Option<usize>,
+    /// Waited after the last byte of the answer, before the connection is
+    /// closed.
+    pub linger: Duration,
+    /// Waited for before the first byte.
+    pub gate: Option<Arc<Notify>>,
 }
 
 /// What `Content-Length` says.
@@ -96,6 +102,8 @@ impl Reply {
             delay: Duration::ZERO,
             length: Length::Auto,
             cut_at: None,
+            linger: Duration::ZERO,
+            gate: None,
         }
     }
 
@@ -142,6 +150,17 @@ impl Reply {
 
     pub fn length(mut self, length: Length) -> Self {
         self.length = length;
+        self
+    }
+
+    /// Holds the answer back until `gate` is notified.
+    pub fn after(mut self, gate: &Arc<Notify>) -> Self {
+        self.gate = Some(Arc::clone(gate));
+        self
+    }
+
+    pub fn linger(mut self, linger: Duration) -> Self {
+        self.linger = linger;
         self
     }
 
@@ -292,6 +311,9 @@ async fn answer(
 
 async fn write(socket: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
     tokio::time::sleep(reply.delay).await;
+    if let Some(gate) = &reply.gate {
+        gate.notified().await;
+    }
     let reason = match reply.status {
         200 => "OK",
         206 => "Partial Content",
@@ -322,7 +344,9 @@ async fn write(socket: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
         None => &reply.body,
     };
     socket.write_all(body).await?;
-    socket.flush().await
+    socket.flush().await?;
+    tokio::time::sleep(reply.linger).await;
+    Ok(())
 }
 
 /// A client that gives up at once instead of retrying by itself, so a test

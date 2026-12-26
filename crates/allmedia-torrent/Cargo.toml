@@ -44,6 +44,10 @@ name = "session"
 required-features = ["net"]
 
 [[test]]
+name = "session_discovery"
+required-features = ["net"]
+
+[[test]]
 name = "session_hostile"
 required-features = ["net"]
 
