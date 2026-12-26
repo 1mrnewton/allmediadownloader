@@ -6,7 +6,7 @@ use std::sync::Arc;
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Registry, Selector,
-    types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry},
+    types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
@@ -288,7 +288,7 @@ impl Media {
         });
         Looked {
             facts: Some(facts),
-            media: Some(info),
+            media: Some(info).filter(|info| !is_the_link(info)),
             list: None,
             download,
             refused: false,
@@ -464,6 +464,15 @@ fn several(list: Playlist) -> Looked {
         list: Some(Box::new(list)),
         refused: false,
     }
+}
+
+/// Whether the link of `info` leads straight to its one file. A video opened
+/// by its own address is an ordinary file to whoever added it.
+fn is_the_link(info: &MediaInfo) -> bool {
+    let [format] = info.formats.as_slice() else {
+        return false;
+    };
+    format.protocol == Protocol::Http && format.url == info.webpage_url
 }
 
 /// A file a site shares on the page at `link`: its own link, headers and
