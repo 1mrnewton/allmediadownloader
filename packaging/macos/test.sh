@@ -208,6 +208,24 @@ OPENS=none
 stops "a part that is not there" "package: opens/none.plist does not exist"
 unset OPENS
 
+for tool in otool vtool dwarfdump strings; do
+    small
+    fake "$tool" 'echo "'$tool': out of order" >&2; exit 1'
+    stops "$tool fails" "$tool: out of order
+package: $tool can't read allmedia"
+done
+small
+fake dwarfdump ''
+stops "a program without a UUID" "package: allmedia has no UUID, so nothing finds its .dSYM"
+small
+fake otool '"$real" "$@"; printf "\t/opt/other/lib/libother.dylib (compatibility version 1.0.0)\n"'
+stops "a library that other Macs don't have" \
+    "package: allmedia needs libraries that other Macs don't have: /opt/other/lib/libother.dylib"
+small
+echo 'const char *from = "'"$HOME"'/a/b.rs"; int main(void) { return !from; }' >"$tests/small.c"
+stops "a path of this machine" \
+    "package: allmedia has paths of this machine in it: $HOME/a/b.rs"
+
 for step in create attach; do
     small
     fake hdiutil 'case $1 in

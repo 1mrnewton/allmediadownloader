@@ -250,19 +250,39 @@ fi
 
 say "Checking the bundle"
 
+# told <tool> <words>: what the tool says about a program. When it can't say,
+# that is the end, and not a check that found nothing. It is kept before it is
+# looked through, because only the last part of a pipeline can stop the script.
+told() {
+    "$@" || fail "$1 can't read $program"
+}
+
 plutil -lint "$plist"
 codesign --verify --deep --strict "$app"
 for program in $programs; do
     file=$app/Contents/MacOS/$program
-    foreign=$(otool -L "$file" | awk '/^\t/ && $1 !~ "^(/usr/lib|/System/Library)/" { print $1 }')
+    libraries=$(told otool -L "$file")
+    foreign=$(printf '%s\n' "$libraries" |
+        awk '/^\t/ && $1 !~ "^(/usr/lib|/System/Library)/" { print $1 }')
     [ -z "$foreign" ] || fail "$program needs libraries that other Macs don't have: $foreign"
-    oldest=$(vtool -show-build "$file" | awk '$1 == "minos" { print $2 }' | sort -u)
+
+    built=$(told vtool -show-build "$file")
+    oldest=$(printf '%s\n' "$built" | awk '$1 == "minos" { print $2 }' | sort -u)
     [ "$oldest" = "$MIN_MACOS" ] || fail "$program was built for macOS $oldest, not $MIN_MACOS"
-    ids=$(dwarfdump --uuid "$file" | awk '{ print $2, $3 }' | sort)
-    [ "$ids" = "$(dwarfdump --uuid "$new/$program.dSYM" | awk '{ print $2, $3 }' | sort)" ] ||
-        fail "$program.dSYM does not belong to $program"
+
+    ids=$(told dwarfdump --uuid "$file")
+    ids=$(printf '%s\n' "$ids" | awk '{ print $2, $3 }' | sort)
+    symbols=$(told dwarfdump --uuid "$new/$program.dSYM")
+    symbols=$(printf '%s\n' "$symbols" | awk '{ print $2, $3 }' | sort)
+    case $ids in
+        *-*) [ "$ids" = "$symbols" ] || fail "$program.dSYM does not belong to $program" ;;
+        *) fail "$program has no UUID, so nothing finds its .dSYM" ;;
+    esac
+
+    words=$(told strings -a "$file")
     # One kind is known: gpui's compiled shaders say how they were made.
-    private=$(strings -a "$file" | grep -F "$HOME/" | grep -v -F -e /shaders.metal -e /shaders.air | head -3) || :
+    private=$(printf '%s\n' "$words" | awk -v home="$HOME/" \
+        'index($0, home) && !/\/shaders\.(metal|air)/ && n++ < 3')
     [ -z "$private" ] || fail "$program has paths of this machine in it: $private"
 done
 
