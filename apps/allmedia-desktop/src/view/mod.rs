@@ -449,7 +449,7 @@ impl MainView {
                         }
                         // Show the new download even if a filter hides it.
                         if this.filter != Filter::All && this.filter != Filter::Active {
-                            this.filter = Filter::All;
+                            this.set_filter(Filter::All, cx);
                         }
                         cx.notify();
                     }
@@ -587,6 +587,8 @@ impl MainView {
         }
     }
 
+    /// Shows another filter. The keyboard goes there too, for the next time
+    /// it comes to the filters.
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
         self.nav_at = filter;

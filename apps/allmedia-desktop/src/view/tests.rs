@@ -1059,6 +1059,37 @@ fn tab_comes_back_to_the_chosen_filter(cx: &mut TestAppContext) {
     assert_eq!(screen.read(|view| view.nav_at), Filter::All);
 }
 
+/// A link that is added comes into view, so the filter that hid it is left.
+#[gpui::test]
+fn the_ring_is_on_all_after_a_link_was_added_under_another_filter(cx: &mut TestAppContext) {
+    let mut screen = open("filter-add", cx);
+    screen.show("a.zip", JobState::Completed);
+    screen.keys("secondary-4");
+    assert_eq!(screen.read(|view| view.filter), Filter::Done);
+    let link = screen.server.url().to_string();
+    screen.cx.simulate_input(&link);
+    screen.keys("enter");
+    screen.until("the link", |view| view.list.order(Filter::All).len() == 2);
+    screen.until("the empty field", |view| view.adding.is_none());
+
+    let before = screen.read(|view| (view.filter, view.nav_at));
+    assert_eq!(before, (Filter::All, Filter::All));
+    // Past the buttons, to the filters.
+    for _ in 0..5 {
+        let view = screen.view.clone();
+        let is_there = screen
+            .cx
+            .update(|window, cx| view.read(cx).nav_focus.is_focused(window));
+        if is_there {
+            break;
+        }
+        assert!(!screen.has_drawn("ring All"));
+        screen.keys("tab");
+    }
+    assert!(screen.has_drawn("ring All") && !screen.has_drawn("ring Done"));
+    assert_eq!(screen.read(|view| view.filter), Filter::All);
+}
+
 // ---- toasts and the banner ---------------------------------------------------
 
 #[gpui::test]
