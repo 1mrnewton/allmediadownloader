@@ -274,19 +274,20 @@ describe("three videos, one after the other in one player", () => {
   });
 });
 
-test("a feed whose numbers get shorter goes on to the next video", async () => {
-  for (const ids of [["105", "99"], ["1234", "99"], ["1001", "998"], ["101", "100", "99"]]) {
-    for (const gap of [SOON, 4000, ...GAPS.slice(1)]) {
-      const bare = ids.map((id) => `/hls/${id}.m3u8`);
-      expect(await play(bare, ...ids.map(() => gap))).toEqual([ids.length, HOME + bare.at(-1)]);
-      // The same with masters, each with a quality in a folder elsewhere or below.
-      for (const folder of ["/hls/", "/m/"]) {
-        const urls = ids.flatMap((id) => [`/m/${id}.m3u8`, `${folder}${id}/720p.m3u8`]);
-        const gaps = ids.flatMap(() => [SOON, gap]);
-        expect((await play(urls, ...gaps))[1]).toBe(HOME + urls.at(-2));
-      }
+describe("a feed whose numbers get shorter goes on to the next video", () => {
+  const feeds = [["105", "99"], ["1234", "99"], ["1001", "998"], ["101", "100", "99"]].flatMap((ids) =>
+    [SOON, 4000, ...GAPS.slice(1)].map((gap) => [ids, gap]),
+  );
+  test.concurrent.each(feeds)("%j, each after %d ms", async (ids, gap) => {
+    const bare = ids.map((id) => `/hls/${id}.m3u8`);
+    expect(await play(bare, ...ids.map(() => gap))).toEqual([ids.length, HOME + bare.at(-1)]);
+    // The same with masters, each with a quality in a folder elsewhere or below.
+    for (const folder of ["/hls/", "/m/"]) {
+      const urls = ids.flatMap((id) => [`/m/${id}.m3u8`, `${folder}${id}/720p.m3u8`]);
+      const gaps = ids.flatMap(() => [SOON, gap]);
+      expect((await play(urls, ...gaps))[1]).toBe(HOME + urls.at(-2));
     }
-  }
+  }, HANGS);
 });
 
 test("a single digit beside a longer number is a quality of it", async () => {
