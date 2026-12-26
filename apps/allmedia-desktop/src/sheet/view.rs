@@ -813,7 +813,8 @@ impl FormatSheet {
 
     fn message(&self, t: &Theme) -> Option<Div> {
         let danger = matches!(self.message, Some(Message::NoSpace { .. }));
-        Some(parts::message(danger, self.message_text()?, t))
+        let message = parts::message(danger, self.message_text()?, t);
+        Some(message.debug_selector(|| "message".into()))
     }
 
     /// What the message says now, if it still applies.
@@ -895,7 +896,7 @@ impl FormatSheet {
         )
         .debug_selector(|| format!("preset {ix}"))
         .gap(px(SP_8))
-        .child(parts::radio(chosen, available, t))
+        .child(parts::radio(chosen, available, t).debug_selector(|| format!("radio preset {ix}")))
         .child(
             div()
                 .flex_1()
@@ -1011,7 +1012,9 @@ impl FormatSheet {
             .debug_selector(|| format!("format {ix}"))
             .text(TEXT_SM)
             .text_color(rest)
-            .child(parts::radio(chosen, available, t))
+            .child(
+                parts::radio(chosen, available, t).debug_selector(|| format!("radio format {ix}")),
+            )
             .child(
                 cell(FMT_COL_QUALITY)
                     .text_color(first)
@@ -1075,7 +1078,10 @@ impl FormatSheet {
         let all = parts::row("all", TABLE_ROW_H, available, ringed, t, cx)
             .debug_selector(|| "all".into())
             .gap(px(SP_12))
-            .child(parts::check_box(self.chosen.all(&self.offer), available, t))
+            .child(
+                parts::check_box(self.chosen.all(&self.offer), available, t)
+                    .debug_selector(|| "check all".into()),
+            )
             .child(
                 div()
                     .text(TEXT_MD)
@@ -1122,7 +1128,7 @@ impl FormatSheet {
         .debug_selector(|| format!("video {ix}"))
         .gap(px(SP_12))
         .text(TEXT_SM)
-        .child(parts::check_box(ticked, available, t))
+        .child(parts::check_box(ticked, available, t).debug_selector(|| format!("check {ix}")))
         .child(
             cell(LIST_COL_NUMBER)
                 .justify_end()

@@ -1,0 +1,146 @@
+== one video
+sheet: 80 48 560 376
+header: 81 49 558 69
+body: 81 118 558 216
+quality: 97 126 526 24
+footer: 81 334 558 89
+remember box: 97 347 243 24
+primary: 526 379 97 32
+preset 0: 97 150 526 36
+radio preset 0: 105 160 16 16
+preset 3: 97 258 526 36
+radio preset 3: 105 268 16 16
+all formats: 97 298 140 24
+== all its formats
+sheet: 80 48 560 456
+header: 81 49 558 69
+body: 81 118 558 296
+quality: 97 126 526 24
+footer: 81 414 558 89
+remember box: 97 427 243 24
+primary: 526 459 97 32
+preset 0: 97 150 526 36
+radio preset 0: 105 160 16 16
+format 0: 97 350 526 28
+radio format 0: 105 356 16 16
+format 1: 97 378 526 28
+radio format 1: 105 384 16 16
+== a format is chosen
+sheet: 80 48 560 456
+header: 81 49 558 69
+body: 81 118 558 296
+quality: 97 126 526 24
+footer: 81 414 558 89
+remember box: 97 427 243 24
+primary: 526 459 97 32
+preset 0: 97 150 526 36
+radio preset 0: 105 160 16 16
+format 0: 97 350 526 28
+radio format 0: 105 356 16 16
+format 1: 97 378 526 28
+radio format 1: 105 384 16 16
+== not all is available
+sheet: 80 48 560 456
+header: 81 49 558 69
+body: 81 118 558 296
+quality: 97 126 526 24
+footer: 81 414 558 89
+remember box: 97 427 243 24
+primary: 526 459 97 32
+preset 0: 97 150 526 36
+radio preset 0: 105 160 16 16
+format 0: 97 350 526 28
+radio format 0: 105 356 16 16
+format 1: 97 378 526 28
+radio format 1: 105 384 16 16
+== not all is available, below
+sheet: 80 48 560 456
+header: 81 49 558 69
+body: 81 118 558 296
+quality: 97 126 526 24
+footer: 81 414 558 89
+remember box: 97 427 243 24
+primary: 526 459 97 32
+preset 3: 97 258 526 36
+radio preset 3: 105 268 16 16
+all formats: 97 298 140 24
+== with a message
+sheet: 80 48 560 420
+header: 81 49 558 69
+body: 81 118 558 260
+message: 97 126 526 36
+quality: 97 170 526 24
+footer: 81 378 558 89
+remember box: 97 391 243 24
+primary: 511 423 112 32
+preset 0: 97 194 526 36
+radio preset 0: 105 204 16 16
+preset 3: 97 302 526 36
+radio preset 3: 105 312 16 16
+all formats: 97 342 140 24
+== several videos
+sheet: 80 48 560 480
+header: 81 49 558 69
+body: 81 118 558 320
+quality: 97 126 526 24
+footer: 81 438 558 89
+remember box: 97 451 243 24
+primary: 511 483 112 32
+preset 0: 97 150 526 36
+radio preset 0: 105 160 16 16
+all: 97 318 526 28
+check all: 105 324 16 16
+video 0: 97 346 526 28
+check 0: 105 352 16 16
+video 1: 97 374 526 28
+check 1: 105 380 16 16
+== one of them is not ticked
+sheet: 80 48 560 480
+header: 81 49 558 69
+body: 81 118 558 320
+quality: 97 126 526 24
+footer: 81 438 558 89
+remember box: 97 451 243 24
+primary: 511 483 112 32
+preset 0: 97 150 526 36
+radio preset 0: 105 160 16 16
+all: 97 318 526 28
+check all: 105 324 16 16
+video 0: 97 346 526 28
+check 0: 105 352 16 16
+video 1: 97 374 526 28
+check 1: 105 380 16 16
+== smallest window, scrolled
+sheet: 80 48 560 384
+header: 81 49 558 69
+body: 81 118 558 224
+quality: 97 116 526 24
+footer: 81 342 558 89
+remember box: 97 355 243 24
+primary: 479 387 144 32
+preset 0: 97 140 526 36
+radio preset 0: 105 150 16 16
+all: 97 308 526 28
+check all: 105 314 16 16
+video 0: 97 336 526 28
+check 0: 105 342 16 16
+== its thumb
+sheet: 80 48 560 384
+header: 81 49 558 69
+body: 81 118 558 224
+quality: 97 116 526 24
+footer: 81 342 558 89
+remember box: 97 355 243 24
+primary: 479 387 144 32
+thumb: 631 118 6 24
+== at its end
+sheet: 80 48 560 384
+header: 81 49 558 69
+body: 81 118 558 224
+quality: 97 -55886 526 24
+footer: 81 342 558 89
+remember box: 97 355 243 24
+primary: 479 387 144 32
+video 1999: 97 306 526 28
+check 1999: 105 312 16 16
+thumb: 631 318 6 24
