@@ -9,7 +9,7 @@ use allmedia_net::{
     header::{CONTENT_RANGE, CONTENT_TYPE},
 };
 
-use crate::{PieceError, PieceId, StreamError};
+use crate::{Cancel, PieceError, PieceId, StreamError};
 
 /// The longest wait before a piece is asked for again.
 const LONGEST_RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -27,10 +27,12 @@ pub(crate) enum Failure {
 
 /// Makes `attempt` until it succeeds, fails for good, or has been repeated
 /// `retries` times. The wait before a repeat starts at `delay` and doubles.
+/// `stop` ends that wait, and only that: an attempt watches it by itself.
 pub(crate) async fn with_retries<T, F>(
     piece: PieceId,
     retries: u32,
     delay: Duration,
+    stop: &Cancel,
     mut attempt: impl FnMut() -> F,
 ) -> Result<T, StreamError>
 where
@@ -53,7 +55,11 @@ where
             }
         }
         let doubled = delay.saturating_mul(2u32.saturating_pow(tries - 1));
-        tokio::time::sleep(doubled.min(LONGEST_RETRY_DELAY)).await;
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(StreamError::Cancelled),
+            () = tokio::time::sleep(doubled.min(LONGEST_RETRY_DELAY)) => {}
+        }
     }
 }
 

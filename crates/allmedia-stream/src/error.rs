@@ -184,6 +184,14 @@ pub enum StreamError {
         /// What the system said.
         source: io::Error,
     },
+    /// The disk has no room for the stream, by what the
+    /// [`Room`](crate::Room) of the fetch says.
+    NoRoom {
+        /// Bytes the rest of the download needs.
+        needed: u64,
+        /// Bytes that are free.
+        free: u64,
+    },
     /// Another fetch is writing into the folder, in this process or in
     /// another one. Nothing was changed.
     Busy {
@@ -394,6 +402,10 @@ impl fmt::Display for StreamError {
                 write!(f, "the stream is larger than {limit} bytes")
             }
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::NoRoom { needed, free } => write!(
+                f,
+                "the disk is full: {needed} bytes are needed and {free} are free"
+            ),
             Self::Busy { folder } => {
                 write!(f, "{}: another download is using it", folder.display())
             }

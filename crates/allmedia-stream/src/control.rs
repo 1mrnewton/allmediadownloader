@@ -24,6 +24,18 @@ pub struct Progress {
     /// their way. A piece that fails and is asked for again gives its bytes
     /// back first, so this can step down.
     pub bytes: u64,
+    /// Of `bytes`, those the next fetch finds in the folder if this one is
+    /// cut off now. While pieces arrive that is the complete ones; the last
+    /// report of a fetch that was stopped has everything it kept.
+    pub kept: u64,
+    /// The size of the whole stream, once there is something to go by: see
+    /// [`Sizes`](crate::Sizes). It can be corrected in both directions while
+    /// it is an estimate, and is never less than `bytes`.
+    pub total: Option<u64>,
+    /// `total` is an estimate: the size of some piece is not known.
+    pub estimated: bool,
+    /// Pieces that are being asked for or arriving.
+    pub active: usize,
 }
 
 /// A function that is told how far a fetch is.
@@ -56,9 +68,11 @@ impl fmt::Debug for ProgressFn {
 ///
 /// A cancelled fetch ends with [`StreamError::Cancelled`] within moments,
 /// also in the middle of a piece. Every complete piece stays in the folder
-/// and in the state file, so the next fetch into that folder carries on. If
-/// there is none, the fetch removes what it made, and the folder is free for
-/// another one. With two exceptions it is then as it was before:
+/// and in the state file, so the next fetch into that folder carries on. So
+/// does the beginning of a piece, if the server can send the rest of it alone.
+/// If nothing of that is there, or no more than a few kilobytes, the fetch
+/// removes what it made, and the folder is free for another one. With two
+/// exceptions it is then as it was before:
 ///
 /// - Of several fetches that start on a missing folder at the same moment and
 ///   are all cancelled, the empty folder may stay.
@@ -111,14 +125,49 @@ impl Default for Cancel {
 
 /// A speed limit the fetch reports to.
 ///
-/// The fetch calls [`Throttle::consume`] for every chunk of a piece it
-/// receives, before the chunk is written, and waits for it to return. An
-/// implementation that shares one budget with other downloads sleeps in it
-/// for as long as the budget asks.
+/// The fetch calls [`Throttle::consume`] for everything it receives, the
+/// playlist and the index of a DASH file included: at most 16 KiB of a piece
+/// at a time, before they are counted or written. It waits for the call to
+/// return. An implementation that shares one budget with other downloads
+/// sleeps in it for as long as the budget asks.
+///
+/// So at any moment no more is counted than the budget has let through. What
+/// is there beside that is what each connection has received and is waiting to
+/// account for: one read of its socket.
 pub trait Throttle: Send + Sync + fmt::Debug {
     /// Accounts for `bytes` just received and returns when the download may
     /// go on.
+    ///
+    /// The bytes count from the first poll on, also when the future is
+    /// dropped before it is ready: a fetch that is stopped keeps what it has.
+    /// With no bytes it returns when everything that was accounted for has
+    /// been waited out. The fetch asks that before each request.
     fn consume(&self, bytes: u64) -> BoxFuture<'_, ()>;
+}
+
+/// Knows whether the disk has room for a stream.
+///
+/// The fetch asks before it asks the server for the first piece, as far as
+/// there is an estimate of the size by then, and again whenever the estimate
+/// has grown.
+pub trait Room: Send + Sync + fmt::Debug {
+    /// Whether a stream of `total` bytes fits, of which `there` are on the
+    /// disk already.
+    ///
+    /// # Errors
+    ///
+    /// What is needed and what there is. The fetch ends with
+    /// [`StreamError::NoRoom`](crate::StreamError::NoRoom).
+    fn check(&self, total: u64, there: u64) -> BoxFuture<'_, Result<(), NoRoom>>;
+}
+
+/// The disk has no room for a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoRoom {
+    /// Bytes the rest of the download needs.
+    pub needed: u64,
+    /// Bytes that are free.
+    pub free: u64,
 }
 
 /// One encrypted piece, handed to a [`Decryptor`].
@@ -211,6 +260,7 @@ mod tests {
             pieces_done: 3,
             pieces_total: 40,
             bytes: 1200,
+            ..Progress::default()
         };
         function.call(progress);
         assert_eq!(*seen.lock().expect("lock"), [progress]);

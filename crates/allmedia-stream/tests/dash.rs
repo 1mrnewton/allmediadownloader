@@ -1502,7 +1502,7 @@ async fn of_several_servers_the_first_is_used() {
 }
 
 #[tokio::test]
-async fn a_speed_limit_holds_for_the_index_too() {
+async fn a_speed_limit_holds_for_the_manifest_and_the_index_too() {
     let media = Indexed::new(19, 2);
     let server = media.serve(media.file()).await;
     #[derive(Debug, Default)]
@@ -1522,6 +1522,8 @@ async fn a_speed_limit_holds_for_the_index_too() {
     let folder = folder("dash-throttle");
     let fetched = dash::fetch(&net(), &request, "v", &folder, &options).await;
     fetched.unwrap();
-    assert_eq!(*counter.0.lock().unwrap(), media.file().len() as u64);
+    let manifest = one(12, &media.description());
+    let all = manifest.len() + media.file().len();
+    assert_eq!(*counter.0.lock().unwrap(), all as u64);
     std::fs::remove_dir_all(folder).unwrap();
 }

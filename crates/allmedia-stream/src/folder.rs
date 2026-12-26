@@ -3,7 +3,7 @@
 //! One fetch at a time writes into a folder. It holds a [`FolderLock`], a
 //! system lock on a file in there, until its last disk work has ended.
 //!
-//! A fetch that gives the folder back before a single piece is complete also
+//! A fetch that gives the folder back with nothing in it worth keeping also
 //! takes back what it made: the state file, the lock file and the folders
 //! that were not there before. That is part of dropping the lock, so it
 //! holds however the fetch ended: with an error, cancelled, or dropped in
@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Cancel, StreamError, state};
+use crate::{Cancel, StreamError, parts, state};
 
 /// The lock file's name inside the folder. The file is empty: [`is_at`]
 /// relies on nothing ever being written to it.
@@ -59,7 +59,7 @@ impl Drop for Held {
         // While the lock is held, so nobody else can be writing the state.
         // A fetch that waits for the lock finds out that its file is gone,
         // and starts over: see `is_at`.
-        if state::remove_if_empty(&self.folder) {
+        if !parts::is_there(&self.folder) && state::remove_if_empty(&self.folder) {
             let _ = fs::remove_file(self.folder.join(LOCK_FILE));
         }
     }

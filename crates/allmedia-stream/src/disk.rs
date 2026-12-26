@@ -17,7 +17,7 @@
 use std::{
     convert::Infallible,
     fs::File,
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     mem,
     path::{Path, PathBuf},
 };
@@ -84,8 +84,8 @@ impl DiskIdle {
 
 /// A piece's file under its temporary name.
 ///
-/// It is removed again if it is dropped before [`PartFile::rename`]: after
-/// a try that failed, and when the fetch is stopped.
+/// It is removed again if it is dropped before [`PartFile::rename`] or
+/// [`PartFile::keep`]: after a try that failed, and when the fetch is dropped.
 #[derive(Debug)]
 pub(crate) struct PartFile {
     path: PathBuf,
@@ -93,7 +93,8 @@ pub(crate) struct PartFile {
     file: Option<File>,
     buffer: Vec<u8>,
     disk: Disk,
-    renamed: bool,
+    /// It has its final name, or is kept as it is.
+    stays: bool,
 }
 
 impl PartFile {
@@ -111,8 +112,42 @@ impl PartFile {
             file: Some(file),
             buffer: Vec::new(),
             disk: disk.clone(),
-            renamed: false,
+            stays: false,
         })
+    }
+
+    /// Opens the file at `path` again, to go on after its first `length`
+    /// bytes. What is behind them goes.
+    pub(crate) async fn reopen(path: PathBuf, length: u64, disk: &Disk) -> io::Result<Self> {
+        let file = disk
+            .run({
+                let path = path.clone();
+                move || {
+                    let mut file = File::options().write(true).open(path)?;
+                    if file.metadata()?.len() < length {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    file.set_len(length)?;
+                    file.seek(SeekFrom::Start(length))?;
+                    Ok(file)
+                }
+            })
+            .await?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            buffer: Vec::new(),
+            disk: disk.clone(),
+            stays: false,
+        })
+    }
+
+    /// Closes the file and leaves it where it is, with everything that was
+    /// written to it on disk.
+    pub(crate) async fn keep(mut self) -> io::Result<()> {
+        self.close().await?;
+        self.stays = true;
+        Ok(())
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -176,14 +211,14 @@ impl PartFile {
                 renamed
             })
             .await;
-        self.renamed = renamed.is_ok();
+        self.stays = renamed.is_ok();
         renamed
     }
 }
 
 impl Drop for PartFile {
     fn drop(&mut self) {
-        if !self.renamed {
+        if !self.stays {
             let _ = std::fs::remove_file(&self.path);
         }
     }

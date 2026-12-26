@@ -1,0 +1,555 @@
+//! The workers of a fetch: one piece after the other, from the request to its
+//! final name.
+//!
+//! A fetch that ends early asks its workers to stop and waits for them. Each
+//! leaves what it has of its piece on disk if the server can send the rest
+//! alone: see [`parts`](crate::parts).
+
+use std::{
+    collections::HashMap,
+    fs as blocking, io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+use allmedia_hls::ByteRange;
+use allmedia_net::{NetError, NetResponse, header::IF_RANGE};
+use tokio::sync::mpsc;
+
+use crate::{
+    Cancel, EncryptedPiece, FetchOptions, PieceError, Sizes, StreamError,
+    answer::{Expected, Failure, expect, is_web_page, refused, transport, with_retries},
+    disk::{Disk, PartFile},
+    parts::{Partial, part_name},
+    pieces::Piece,
+    request::Sender,
+};
+
+/// How much of a piece the speed limit is asked about at a time.
+const SLICE: usize = 16 * 1024;
+
+/// What a worker tells the task that runs the fetch.
+#[derive(Debug)]
+pub(crate) enum Event {
+    /// A piece is complete under its final name, with this size.
+    Done { index: usize, size: u64 },
+    /// The last piece does not exist, and that is no fault: see
+    /// [`Layout::last_may_be_missing`](crate::pieces::Layout::last_may_be_missing).
+    Missing { index: usize },
+    /// The fetch cannot go on.
+    Failed(StreamError),
+}
+
+/// What the workers share.
+#[derive(Debug)]
+pub(crate) struct Job {
+    pub(crate) sender: Sender,
+    pub(crate) folder: PathBuf,
+    pub(crate) pieces: Vec<Piece>,
+    /// Indexes into `pieces` that are not on disk yet, in playback order.
+    pub(crate) todo: Vec<usize>,
+    /// The next entry of `todo` nobody has taken.
+    pub(crate) next: AtomicUsize,
+    /// Set when the fetch ends early: no worker takes another piece, and each
+    /// leaves the one it has.
+    pub(crate) halt: Cancel,
+    /// See [`Progress::bytes`](crate::Progress::bytes).
+    pub(crate) bytes: AtomicU64,
+    /// See [`Progress::active`](crate::Progress::active).
+    pub(crate) active: AtomicUsize,
+    sizes: Mutex<Sizes>,
+    /// By the index of the piece, what is on disk of those that nobody is
+    /// bringing at the moment. `bytes` has it.
+    parts: Mutex<HashMap<usize, Partial>>,
+    pub(crate) options: FetchOptions,
+    pub(crate) last_may_be_missing: bool,
+}
+
+/// What a fetch begins with.
+#[derive(Debug)]
+pub(crate) struct Start {
+    pub(crate) pieces: Vec<Piece>,
+    /// See [`Job::todo`].
+    pub(crate) todo: Vec<usize>,
+    /// The size of the complete pieces.
+    pub(crate) complete: u64,
+    /// The beginnings of others, by their index.
+    pub(crate) parts: HashMap<usize, Partial>,
+    pub(crate) sizes: Sizes,
+    pub(crate) last_may_be_missing: bool,
+}
+
+impl Job {
+    pub(crate) fn new(
+        sender: Sender,
+        folder: PathBuf,
+        options: &FetchOptions,
+        start: Start,
+    ) -> Self {
+        let in_parts: u64 = start.parts.values().map(|part| part.bytes).sum();
+        Self {
+            sender,
+            folder,
+            pieces: start.pieces,
+            todo: start.todo,
+            next: AtomicUsize::new(0),
+            halt: Cancel::new(),
+            bytes: AtomicU64::new(start.complete + in_parts),
+            active: AtomicUsize::new(0),
+            sizes: Mutex::new(start.sizes),
+            parts: Mutex::new(start.parts),
+            options: options.clone(),
+            last_may_be_missing: start.last_may_be_missing,
+        }
+    }
+
+    pub(crate) fn sizes(&self) -> MutexGuard<'_, Sizes> {
+        self.sizes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn parts(&self) -> MutexGuard<'_, HashMap<usize, Partial>> {
+        self.parts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where a piece is written until it is complete.
+    pub(crate) fn part_path(&self, index: usize) -> PathBuf {
+        self.folder.join(part_name(&self.pieces[index].name))
+    }
+
+    /// Gives up what is on disk of a piece. Its file stays for whoever
+    /// writes it anew.
+    pub(crate) fn start_over(&self, index: usize) {
+        if let Some(part) = self.parts().remove(&index) {
+            self.bytes.fetch_sub(part.bytes, Ordering::SeqCst);
+        }
+    }
+
+    /// The result of `work`, unless the fetch ends first.
+    async fn until_halt<T>(&self, work: impl Future<Output = T>) -> Result<T, Failure> {
+        tokio::select! {
+            biased;
+            () = self.halt.cancelled() => Err(Failure::Stop(StreamError::Cancelled)),
+            done = work => Ok(done),
+        }
+    }
+
+    /// Accounts for bytes that arrived, and waits until they are let through.
+    ///
+    /// # Errors
+    ///
+    /// When the fetch ends first. They are accounted for all the same.
+    async fn pay(&self, bytes: usize) -> Result<(), Failure> {
+        tokio::select! {
+            // Polled first, for that is what accounts for them.
+            biased;
+            () = self.options.consume(bytes as u64) => Ok(()),
+            () = self.halt.cancelled() => Err(Failure::Stop(StreamError::Cancelled)),
+        }
+    }
+}
+
+/// One worker: takes the next piece nobody has taken until none is left.
+pub(crate) async fn work(job: Arc<Job>, events: mpsc::UnboundedSender<Event>, disk: Disk) {
+    while !job.halt.is_cancelled() {
+        let taken = job.next.fetch_add(1, Ordering::SeqCst);
+        let Some(&index) = job.todo.get(taken) else {
+            return;
+        };
+        match fetch_piece(&job, index, &events, &disk).await {
+            Ok(()) => {}
+            // Asked to stop.
+            Err(StreamError::Cancelled) => return,
+            Err(error) => {
+                job.halt.cancel();
+                let _ = events.send(Event::Failed(error));
+                return;
+            }
+        }
+    }
+}
+
+/// Brings the piece at `index` to disk under its final name, trying again
+/// as often as the options allow. The piece is announced on `events` the
+/// moment it has its name.
+async fn fetch_piece(
+    job: &Arc<Job>,
+    index: usize,
+    events: &mpsc::UnboundedSender<Event>,
+    disk: &Disk,
+) -> Result<(), StreamError> {
+    let id = job.pieces[index].id;
+    let (retries, delay) = (job.options.piece_retries, job.options.retry_delay);
+    let brought = with_retries(id, retries, delay, &job.halt, || {
+        try_piece(job, index, events, disk)
+    });
+    match brought.await {
+        Err(StreamError::Piece {
+            cause: PieceError::Status(404),
+            ..
+        }) if job.last_may_be_missing && index + 1 == job.pieces.len() => {
+            job.start_over(index);
+            let _ = events.send(Event::Missing { index });
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// An answer that is fit to be written.
+struct Answer {
+    response: NetResponse,
+    expected: Expected,
+    /// The bytes of the piece that are on disk and that it goes on after.
+    from: u64,
+    /// What to note when it is broken off.
+    part: Option<Partial>,
+}
+
+/// One try: the request, the body into the temporary file, the checks, the
+/// rename.
+async fn try_piece(
+    job: &Arc<Job>,
+    index: usize,
+    events: &mpsc::UnboundedSender<Event>,
+    disk: &Disk,
+) -> Result<(), Failure> {
+    let connection = job.until_halt(job.options.connection()).await?;
+    let _active = Active::new(&job.active);
+
+    let path = job.part_path(index);
+    let failed = |error: io::Error| Failure::Stop(StreamError::io(&path, error));
+    let is_encrypted = job.pieces[index].key.is_some();
+
+    let answer = loop {
+        let part = job.parts().get(&index).cloned();
+        if let Some(part) = &part
+            && part.bytes == part.total
+        {
+            // It was stopped after its last byte.
+            let reopened = PartFile::reopen(path.clone(), part.bytes, disk).await;
+            let file = reopened.map_err(failed)?;
+            job.parts().remove(&index);
+            let counted = Counted::resumed(&job.bytes, part.bytes);
+            return finish(job, index, file, counted, events).await;
+        }
+        match ask(job, index, part).await? {
+            Some(answer) => break answer,
+            None => job.start_over(index),
+        }
+    };
+    let Answer {
+        mut response,
+        expected,
+        from,
+        part,
+    } = answer;
+    if let Some(exact) = expected.exact {
+        job.sizes().settle(index, from + exact);
+    }
+
+    let (mut file, mut counted) = if from > 0 {
+        let reopened = PartFile::reopen(path.clone(), from, disk).await;
+        let file = reopened.map_err(failed)?;
+        job.parts().remove(&index);
+        (file, Counted::resumed(&job.bytes, from))
+    } else {
+        job.start_over(index);
+        let created = PartFile::create(path.clone(), disk).await;
+        (created.map_err(failed)?, Counted::new(&job.bytes))
+    };
+    let most = from.saturating_add(expected.most);
+    let received = receive(job, &mut response, &mut file, &mut counted, most).await;
+    // The answer is read as far as it is wanted: the host slot is free for
+    // the next piece while this one is finished on disk.
+    drop(response);
+    let received = received.and_then(|()| match expected.exact {
+        // No piece of a stream is empty. An answer without a byte is a server
+        // that had nothing to give this time, whatever its headers said.
+        _ if counted.bytes == 0 => Err(Failure::Retry(PieceError::Empty)),
+        Some(exact) if counted.bytes != from + exact => Err(Failure::Retry(PieceError::Short {
+            expected: from + exact,
+            received: counted.bytes,
+        })),
+        _ => Ok(()),
+    });
+    if let Err(failure) = received {
+        let is_cut = matches!(
+            failure,
+            Failure::Retry(_) | Failure::Stop(StreamError::Cancelled)
+        );
+        if is_cut
+            && let Some(mut part) = part
+            && counted.bytes > 0
+            && file.keep().await.is_ok()
+        {
+            part.bytes = counted.hand_over();
+            job.parts().insert(index, part);
+        }
+        return Err(failure);
+    }
+    if !is_encrypted {
+        // A decryptor may ask the server for the key.
+        drop(connection);
+    }
+    finish(job, index, file, counted, events).await
+}
+
+/// Asks for a piece, or for what is missing of it when `part` of it is on
+/// disk. `None` when that part is of no use: the file is another one by now, or
+/// the server does not send parts any more. It has to be asked for as a whole
+/// then, which is no new try.
+async fn ask(job: &Job, index: usize, part: Option<Partial>) -> Result<Option<Answer>, Failure> {
+    let piece = &job.pieces[index];
+    // What is left to pay for the bytes of others is paid before more are
+    // asked for.
+    job.until_halt(job.options.consume(0)).await?;
+    let rest = part.as_ref().map(|part| ByteRange {
+        offset: piece.range.map_or(0, |range| range.offset) + part.bytes,
+        length: part.total - part.bytes,
+    });
+    let mut request = job.sender.piece(&piece.url, rest.or(piece.range));
+    if let Some(part) = &part {
+        request = request.header(IF_RANGE, part.validator.as_str());
+    }
+    let response = match job.until_halt(job.sender.send(request)).await? {
+        Ok(response) => response,
+        // 416: the file is shorter than it was.
+        Err(NetError::Status { status, .. }) if part.is_some() && status.as_u16() == 416 => {
+            return Ok(None);
+        }
+        Err(error) => return Err(refused(piece.id, error)),
+    };
+    if piece.refuse_page && is_web_page(&response) {
+        return Err(Failure::Final(PieceError::WebPage));
+    }
+    let most = job.options.limits.max_piece_bytes;
+    let is_rest = response.status().as_u16() == 206;
+    if let (Some(part), Some(rest), true) = (&part, rest, is_rest) {
+        let expected = match expect(Some(rest), &response, most) {
+            Ok(expected) => expected,
+            Err(Failure::Retry(cause)) => return Err(Failure::Retry(cause)),
+            Err(_) => return Ok(None),
+        };
+        let is_other = matches!((part.file, expected.file), (Some(a), Some(b)) if a != b);
+        if is_other || part.validator.is_contradicted_by(&response) {
+            return Ok(None);
+        }
+        return Ok(Some(Answer {
+            response,
+            expected,
+            from: part.bytes,
+            part: Some(part.clone()),
+        }));
+    }
+    let expected = match expect(piece.range, &response, most) {
+        Ok(expected) => expected,
+        // It sent the whole file, and only a part of that is the piece.
+        Err(Failure::Final(PieceError::Range(_))) if part.is_some() => return Ok(None),
+        Err(failure) => return Err(failure),
+    };
+    let part = Partial::begin(piece.identity, expected.exact, expected.file, &response);
+    Ok(Some(Answer {
+        response,
+        expected,
+        from: 0,
+        part,
+    }))
+}
+
+/// Writes the body of an answer to `file`. The piece may have `most` bytes.
+///
+/// Nothing is counted or written before the speed limit has let it through,
+/// with one exception: a fetch that is stopped keeps what it has received.
+async fn receive(
+    job: &Job,
+    response: &mut NetResponse,
+    file: &mut PartFile,
+    counted: &mut Counted<'_>,
+    most: u64,
+) -> Result<(), Failure> {
+    let path = file.path().to_owned();
+    let failed = |error: io::Error| Failure::Stop(StreamError::io(&path, error));
+    loop {
+        let chunk = match job.until_halt(response.chunk()).await? {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(Failure::Retry(transport(error))),
+        };
+        // Checked before the chunk is written: the file never holds more
+        // than the piece may have.
+        if counted.bytes + chunk.len() as u64 > most {
+            return Err(Failure::Final(PieceError::TooLarge { limit: most }));
+        }
+        let mut rest = &chunk[..];
+        while !rest.is_empty() {
+            let (mut now, later) = rest.split_at(rest.len().min(SLICE));
+            let paid = job.pay(now.len()).await;
+            if paid.is_err() {
+                // The wait ends at once: the fetch is stopped.
+                let _ = job.pay(later.len()).await;
+                now = rest;
+            }
+            let total = counted.add(now.len() as u64);
+            if let Some(limit) = job.options.limits.max_total_bytes
+                && total > limit
+            {
+                return Err(Failure::Stop(StreamError::TooLarge { piece: None, limit }));
+            }
+            file.write(now).await.map_err(failed)?;
+            paid?;
+            rest = later;
+        }
+    }
+}
+
+/// Decrypts a piece that is all there, if it has to be, and gives it its
+/// name.
+async fn finish(
+    job: &Arc<Job>,
+    index: usize,
+    mut file: PartFile,
+    counted: Counted<'_>,
+    events: &mpsc::UnboundedSender<Event>,
+) -> Result<(), Failure> {
+    let piece = &job.pieces[index];
+    let path = file.path().to_owned();
+    let failed = |error: io::Error| Failure::Stop(StreamError::io(&path, error));
+    // On disk before the piece gets its final name: a name the state file
+    // lists never stands for bytes that were still on their way.
+    file.close().await.map_err(failed)?;
+
+    let mut size = counted.bytes;
+    if let (Some(key), Some(decryptor)) = (&piece.key, &job.options.decryptor) {
+        let encrypted = EncryptedPiece {
+            piece: piece.id,
+            path: file.path(),
+            key_uri: &key.uri,
+            iv: key.iv,
+            sequence: key.sequence,
+        };
+        job.until_halt(decryptor.decrypt(encrypted))
+            .await?
+            .map_err(|error| Failure::Final(PieceError::Decrypt(error)))?;
+        let there = tokio::fs::metadata(file.path()).await;
+        size = there.map_err(failed)?.len();
+    }
+
+    // The rename, the count and the announcement are one step on the
+    // blocking pool: a fetch that is dropped right here still learns of
+    // the piece if it got its name, and never if it did not.
+    let received = counted.hand_over();
+    let settle = {
+        let job = Arc::clone(job);
+        let events = events.clone();
+        move |renamed: &io::Result<()>| {
+            if renamed.is_ok() {
+                job.bytes.fetch_add(size, Ordering::SeqCst);
+                let _ = events.send(Event::Done { index, size });
+            }
+            job.bytes.fetch_sub(received, Ordering::SeqCst);
+        }
+    };
+    file.rename(job.folder.join(&piece.name), settle)
+        .await
+        .map_err(failed)
+}
+
+/// One more piece that is being brought, for as long as this lives.
+struct Active<'a>(&'a AtomicUsize);
+
+impl<'a> Active<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The bytes of one piece, counted into the fetch's total as they arrive and
+/// taken out again if they are lost.
+struct Counted<'a> {
+    total: &'a AtomicU64,
+    bytes: u64,
+    kept: bool,
+}
+
+impl<'a> Counted<'a> {
+    fn new(total: &'a AtomicU64) -> Self {
+        Self::resumed(total, 0)
+    }
+
+    /// Goes on after `bytes` that are in the total already.
+    fn resumed(total: &'a AtomicU64, bytes: u64) -> Self {
+        Self {
+            total,
+            bytes,
+            kept: false,
+        }
+    }
+
+    /// Counts `bytes` more and returns the fetch's new total.
+    fn add(&mut self, bytes: u64) -> u64 {
+        self.bytes += bytes;
+        self.total.fetch_add(bytes, Ordering::SeqCst) + bytes
+    }
+
+    /// Ends the counting here without taking the bytes out, and returns
+    /// how many there were. Whoever calls this settles the total.
+    fn hand_over(mut self) -> u64 {
+        self.kept = true;
+        self.bytes
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.total.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The size of the file at `path`, if there is a file. Blocks.
+pub(crate) fn file_size(path: &std::path::Path) -> Option<u64> {
+    let metadata = blocking::metadata(path).ok()?;
+    metadata.is_file().then_some(metadata.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_try_gives_its_bytes_back_and_a_complete_one_is_handed_over() {
+        let total = AtomicU64::new(1000);
+        {
+            let mut failed = Counted::new(&total);
+            assert_eq!(failed.add(300), 1300);
+            assert_eq!(failed.add(50), 1350);
+        }
+        assert_eq!(total.load(Ordering::SeqCst), 1000);
+
+        let mut complete = Counted::new(&total);
+        complete.add(320);
+        assert_eq!(complete.hand_over(), 320);
+        // Decrypted on the way: 16 bytes of padding are gone.
+        total.fetch_add(304, Ordering::SeqCst);
+        total.fetch_sub(320, Ordering::SeqCst);
+        assert_eq!(total.load(Ordering::SeqCst), 1304);
+
+        // The beginning was there and is counted once. All of it goes when
+        // the try is lost.
+        let mut more = Counted::resumed(&total, 304);
+        assert_eq!(more.add(6), 1310);
+        drop(more);
+        assert_eq!(total.load(Ordering::SeqCst), 1000);
+    }
+}
