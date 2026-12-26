@@ -1555,6 +1555,84 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
     }
 }
 
+/// The same for a sheet that several links share.
+#[gpui::test]
+fn a_shared_sheet_fits_the_smallest_window_and_needs_no_mouse(cx: &mut TestAppContext) {
+    const NAMES: [&str; 12] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    let (mut screen, site) = open_site("choose-shared-size", cx);
+    let (width, height) = WINDOW_MIN;
+    assert_eq!((width, height), (720., 480.));
+    screen.cx.simulate_resize(size(px(width), px(height)));
+    for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+        screen.cx.update(|window, cx| {
+            cx.set_global(theme.theme(window.appearance()));
+            window.refresh();
+        });
+        screen.add_together(&site, &NAMES, &[]);
+        let (sheet, _) = screen.until_shared(NAMES.len());
+        screen.a_while();
+        let sheet_box = screen.place("sheet");
+        let [header, body, footer] = ["header", "body", "footer"].map(|name| screen.place(name));
+        assert!(sheet_box.top() >= px(0.) && sheet_box.bottom() <= px(height));
+        assert!(header.bottom() <= body.top() && body.bottom() <= footer.top());
+        assert!(footer.bottom() <= sheet_box.bottom());
+        let download = screen.place("primary");
+        assert!(download.top() > footer.top() && download.bottom() < footer.bottom());
+        assert!(screen.place("preset 3").bottom() <= body.bottom());
+
+        // The quality, the videos, Cancel and Download, and round again.
+        let mut stops = vec![screen.focused()];
+        for _ in 1..4 {
+            screen.keys("tab");
+            let now = screen.focused();
+            assert!(!stops.contains(&now), "a new stop each time");
+            stops.push(now);
+        }
+        screen.keys("tab");
+        assert_eq!(screen.focused(), stops[0]);
+        screen.keys("shift-tab");
+        assert_eq!(screen.focused(), stops[3]);
+        screen.keys("tab");
+
+        // Another quality; then every row of the list, one after the other,
+        // each in sight when its turn comes.
+        screen.keys("down");
+        let label = |screen: &mut Screen| {
+            sheet.read_with(screen.cx, |sheet, _| {
+                (sheet.primary_label(), sheet.selected())
+            })
+        };
+        screen.keys("tab space");
+        let none = ("Download".to_owned(), "0 of 12 selected".to_owned());
+        assert_eq!(label(&mut screen), none);
+        let rows = [
+            "video 0", "video 1", "video 2", "video 3", "video 4", "video 5", "video 6", "video 7",
+            "video 8", "video 9", "video 10", "video 11",
+        ];
+        for row in rows {
+            screen.keys("down space");
+            let (body, row) = (screen.place("body"), screen.place(row));
+            assert!(
+                row.top() >= body.top() && row.bottom() <= body.bottom(),
+                "{row:?} in {body:?}"
+            );
+        }
+        let every = ("Download 12".to_owned(), "12 of 12 selected".to_owned());
+        assert_eq!(label(&mut screen), every);
+        let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+        let all = Choice::Items {
+            items: (0..12).collect(),
+            preset: Preset::UpTo(720),
+        };
+        assert_eq!(chosen, Some(all));
+        // Cancel, by its button.
+        screen.keys("tab space");
+        screen.until("the rows to go", |view| {
+            view.list.rows().is_empty() && !view.choosing.is_open()
+        });
+    }
+}
+
 #[gpui::test]
 fn space_presses_the_button_that_has_the_focus(cx: &mut TestAppContext) {
     let (mut screen, _site) = open_site("choose-space", cx);

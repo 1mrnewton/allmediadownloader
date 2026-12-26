@@ -823,6 +823,34 @@ fn only_the_videos_in_sight_are_drawn(cx: &mut TestAppContext) {
     assert_eq!((items.len(), items.last()), (1999, Some(&1998)));
 }
 
+/// However long the list is, the sheet draws what fits into it.
+#[gpui::test]
+fn a_list_of_thousands_draws_a_few_rows(cx: &mut TestAppContext) {
+    const COUNT: usize = 5000;
+    let mut sheet = open(several(COUNT), cx);
+    let names: Vec<&'static str> = (0..COUNT)
+        .map(|ix| &*Box::leak(format!("video {ix}").into_boxed_str()))
+        .collect();
+    // gpui remembers what has ever been drawn.
+    let mut drawn = |sheet: &mut Harness| {
+        let names = names.iter();
+        let drawn = names.filter(|name| sheet.cx.debug_bounds(name).is_some());
+        drawn.count()
+    };
+    let fit = (sheet.bounds("body").size.height / px(TABLE_ROW_H)).ceil() as usize;
+    let first = drawn(&mut sheet);
+    assert!((1..=fit + 1).contains(&first), "{first} of {fit}");
+    // The keyboard goes to the end without what is between.
+    sheet.keys("tab end");
+    assert!(sheet.is_in_sight("video 4999"));
+    let both = drawn(&mut sheet);
+    assert!(both <= 2 * (fit + 1), "{both} of {fit}");
+    // Neither does a press on the box for all need them.
+    sheet.keys("home space");
+    assert_eq!(sheet.chosen(), None);
+    assert!(drawn(&mut sheet) <= 2 * (fit + 1));
+}
+
 #[gpui::test]
 fn the_scrollbar_can_be_dragged_to_the_end(cx: &mut TestAppContext) {
     let mut sheet = open(several(2000), cx);
