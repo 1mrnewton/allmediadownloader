@@ -95,6 +95,8 @@ class Elf:
             kind, _, offset, address, _, length = struct.unpack_from(
                 "<IIQQQQ", self.data, part
             )
+            if kind in (1, 2) and offset + length > len(self.data):
+                raise ValueError
             if kind == 1:  # PT_LOAD
                 self.loaded.append((address, offset, length))
             elif kind == 2:  # PT_DYNAMIC
