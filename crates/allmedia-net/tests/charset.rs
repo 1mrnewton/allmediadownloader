@@ -105,10 +105,12 @@ fn hostile_pages() {
         let bytes = body.len();
         let text = decode_text(body, Some(&html));
         assert!(text.len() <= 3 * bytes, "{} of {bytes}", text.len());
+        // Nor does it hold on to room for a longer one.
         assert!(
-            text.capacity() <= 4 * bytes,
-            "{} of {bytes}",
-            text.capacity()
+            text.capacity() <= bytes.max(text.len() + 64),
+            "{} for {} of {bytes}",
+            text.capacity(),
+            text.len()
         );
         text
     };
