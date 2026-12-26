@@ -1,7 +1,18 @@
-//! Reads the `Content-Disposition` header (RFC 6266): what the server calls
-//! the file it sends.
+//! Reads the `Content-Disposition` header (RFC 6266): whether what the server
+//! sends is a file to save, and what it calls it.
 
 use percent_encoding::percent_decode_str;
+
+/// Whether a `Content-Disposition` says that the reply is a file to save and
+/// not something to show: its type is `attachment`, in any case. Some servers
+/// leave out the `;` after it.
+pub fn is_attachment(header: &[u8]) -> bool {
+    header
+        .trim_ascii()
+        .split(|b| *b == b';' || b.is_ascii_whitespace())
+        .next()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case(b"attachment"))
+}
 
 /// The names in a `Content-Disposition` header, the better one first: that of
 /// `filename*`, which says what charset it is in, then that of the plain

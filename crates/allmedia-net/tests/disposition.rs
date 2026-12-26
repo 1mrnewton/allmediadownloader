@@ -1,6 +1,6 @@
 //! What servers call their files, in every form that is met.
 
-use allmedia_net::disposition_names;
+use allmedia_net::{disposition_names, is_attachment};
 
 /// The name to use: the better one of those in the header.
 fn name(header: impl AsRef<[u8]>) -> Option<String> {
@@ -84,4 +84,27 @@ fn raw_bytes() {
     // They don't cost the name that says its charset.
     let both = b"attachment; filename=\"\xDCbung.pdf\"; filename*=UTF-8''%C3%9Cbung.pdf";
     assert_eq!(disposition_names(both), ["Übung.pdf", "Übung.pdf"]);
+}
+
+#[test]
+fn dispositions_that_say_save_me() {
+    for (header, attachment) in [
+        ("attachment", true),
+        ("attachment; filename=\"report.html\"", true),
+        ("  ATTACHMENT ;filename=report.html", true),
+        ("Attachment\t; filename*=UTF-8''r%C3%A9sum%C3%A9.html", true),
+        ("attachment filename=report.html", true),
+        ("inline", false),
+        ("inline; filename=\"attachment\"", false),
+        ("inline; filename=\"a; attachment\"", false),
+        ("filename=\"attachment\"", false),
+        ("attachments", false),
+        ("form-data; name=attachment", false),
+        ("; attachment", false),
+        ("", false),
+    ] {
+        assert_eq!(is_attachment(header.as_bytes()), attachment, "{header:?}");
+    }
+    // A name that isn't ASCII must not hide the type.
+    assert!(is_attachment(b"attachment; filename=\"r\xe9sum\xe9.html\""));
 }
