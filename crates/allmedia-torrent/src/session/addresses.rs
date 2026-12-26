@@ -95,6 +95,19 @@ struct Entry {
     id: Option<PeerId>,
     /// It had every piece the last time.
     is_seed: bool,
+    /// All that is known here was said by a peer that connected to us, and
+    /// nobody has found it there. Never while it is being dialled: whoever
+    /// answers will show who is there.
+    is_claim: bool,
+}
+
+impl Entry {
+    /// Forgets what a peer has only claimed.
+    fn drop_claim(&mut self) {
+        if std::mem::take(&mut self.is_claim) {
+            (self.id, self.is_seed) = (None, false);
+        }
+    }
 }
 
 /// All addresses of one torrent.
@@ -124,18 +137,28 @@ impl Addresses {
         }
     }
 
-    /// Takes an address. False if it was known, cannot be used, or there are
-    /// too many. A known one counts from now on as named by the better of
-    /// the two sources.
+    /// Takes an address. True if there is a new one to dial; false if it was
+    /// known, cannot be used, or there are too many.
+    ///
+    /// A known one counts from now on as named by the better of the two
+    /// sources. If a peer had only claimed to be there, nothing that peer is
+    /// or did counts any more, and the address is like a new one.
     pub(super) fn add(&mut self, address: SocketAddr, source: PeerSource) -> bool {
         let Some(address) = usable(address) else {
             return false;
         };
         if let Some(entry) = self.entries.get_mut(&address) {
-            if source.weight() > entry.source.weight() {
-                entry.source = source;
+            if source.weight() <= entry.source.weight() {
+                return false;
             }
-            return false;
+            entry.source = source;
+            let is_free = entry.is_claim;
+            if is_free {
+                entry.drop_claim();
+                entry.state = State::Idle;
+                (entry.failures, entry.not_before) = (0, Duration::ZERO);
+            }
+            return is_free;
         }
         if self.entries.len() >= MOST && !self.make_room(source) {
             return false;
@@ -149,6 +172,7 @@ impl Addresses {
             number: self.added,
             id: None,
             is_seed: false,
+            is_claim: false,
         };
         self.entries.insert(address, entry);
         true
@@ -218,6 +242,7 @@ impl Addresses {
             {
                 claimed += usize::from(entry.source == PeerSource::Incoming);
                 entry.state = State::Dialling;
+                entry.drop_claim();
                 next.push(address);
             }
         }
@@ -257,7 +282,27 @@ impl Addresses {
         self.entries.get(&address).map(|entry| entry.source)
     }
 
-    /// Somebody is connected who accepts connections at this address.
+    /// A peer that connected to us says that it accepts connections at this
+    /// address, which nobody else has named. As long as that is so, it is not
+    /// dialled while the peer is there, nor after the peer broke the rules.
+    pub(super) fn claimed(&mut self, address: SocketAddr, id: PeerId) {
+        if let Some(entry) = self.entries.get_mut(&address)
+            && entry.state == State::Idle
+        {
+            entry.state = State::Connected;
+            entry.id = Some(id);
+            entry.is_claim = true;
+        }
+    }
+
+    /// True if all that is known of the address is what a peer has claimed.
+    pub(super) fn is_claim(&self, address: SocketAddr) -> bool {
+        self.entries
+            .get(&address)
+            .is_some_and(|entry| entry.is_claim)
+    }
+
+    /// Somebody was dialled at this address and is connected.
     pub(super) fn connected(&mut self, address: SocketAddr, id: PeerId) {
         if let Some(entry) = self.entries.get_mut(&address)
             && entry.state != State::Banned
@@ -323,9 +368,11 @@ impl Addresses {
     /// Never dial a peer again of which only the IP address and the name are
     /// known, because it connected to us. Where it says that it listens
     /// proves nothing, but whoever was found there under this name does.
+    /// Where an attempt is under way, whoever answers is asked for the name.
     pub(super) fn ban_peer(&mut self, ip: IpAddr, id: PeerId) {
         for (address, entry) in &mut self.entries {
-            if address.ip() == ip && entry.id == Some(id) {
+            let is_there = address.ip() == ip && entry.id == Some(id);
+            if is_there && entry.state != State::Dialling {
                 entry.state = State::Banned;
             }
         }
@@ -510,6 +557,69 @@ mod tests {
         assert!(offenders.is_known(address(9).ip(), bad));
         assert!(!offenders.is_known(address(9).ip(), good));
         assert!(!offenders.is_known(elsewhere.ip(), bad));
+    }
+
+    #[test]
+    fn a_claim_neither_holds_nor_bans_what_others_name() {
+        let (stranger, good) = (PeerId::new([1; 20]), PeerId::new([2; 20]));
+        let there = address(1);
+        let claimed = || {
+            let mut addresses = Addresses::new(PAUSE);
+            assert!(addresses.add(there, PeerSource::Incoming));
+            addresses.claimed(there, stranger);
+            addresses.set_seed(there, true);
+            assert!(addresses.is_claim(there));
+            addresses
+        };
+        let is_unknown =
+            |_: SocketAddr, id: Option<PeerId>, is_seed: bool| id.is_none() && !is_seed;
+        for source in [
+            PeerSource::Caller,
+            PeerSource::Tracker,
+            PeerSource::Dht,
+            PeerSource::PeerExchange,
+        ] {
+            // The stranger is there, or it broke the rules, or it has left.
+            for fate in 0..4 {
+                let mut addresses = claimed();
+                match fate {
+                    0 => {}
+                    1 => addresses.ban(there),
+                    2 => addresses.ban_peer(there.ip(), stranger),
+                    _ => addresses.ended(there, at(0), false),
+                }
+                assert!(!addresses.has_ready(at(0), all));
+                // Another stranger changes nothing.
+                assert!(!addresses.add(there, PeerSource::Incoming));
+                assert!(!addresses.has_ready(at(0), all));
+
+                assert!(addresses.add(there, source), "{source:?} {fate}");
+                assert!(!addresses.is_claim(there));
+                addresses.ban_peer(there.ip(), stranger);
+                assert_eq!(addresses.next(9, at(0), is_unknown), [there]);
+                addresses.connected(there, good);
+                addresses.ban_peer(there.ip(), stranger);
+                // Once is enough, and what was found there counts.
+                assert!(!addresses.add(there, source));
+                assert_eq!(addresses.count(), 1);
+                addresses.ban_peer(there.ip(), good);
+                assert!(!addresses.add(there, source));
+                assert_eq!(addresses.count(), 0);
+            }
+        }
+
+        // Nobody else names it: then it is as the peer says, until somebody
+        // is found there.
+        let mut addresses = claimed();
+        addresses.released(there, at(0));
+        assert!(!addresses.has_ready(at(0), is_unknown));
+        assert_eq!(addresses.next(9, at(0), all), [there]);
+        assert!(!addresses.is_claim(there));
+        // It is dialled already.
+        assert!(!addresses.add(there, PeerSource::Tracker));
+        addresses.ban_peer(there.ip(), stranger);
+        addresses.ended(there, at(0), false);
+        assert!(addresses.has_ready(at(10), is_unknown));
     }
 
     #[test]

@@ -118,11 +118,13 @@ impl Why {
 }
 
 /// A connection that has ended.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Gone {
     pub(super) ip: IpAddr,
     /// The name it gave itself.
     pub(super) id: PeerId,
+    /// It connected to us. So it has only claimed that it is at `dial`.
+    pub(super) is_incoming: bool,
     /// Where the peer can be dialled, if we know.
     pub(super) dial: Option<SocketAddr>,
     pub(super) why: Why,
@@ -241,8 +243,8 @@ pub(super) struct Swarm {
     is_changing: bool,
     is_seeding: bool,
     peers: BTreeMap<PeerKey, Peer>,
-    /// Peers that have left: from where, who, and where they can be dialled.
-    departed: BTreeMap<PeerKey, (IpAddr, PeerId, Option<SocketAddr>)>,
+    /// Peers that have left.
+    departed: BTreeMap<PeerKey, Gone>,
     /// Too much waits for the disk, so nothing new is asked for.
     is_disk_busy: bool,
     /// Whom to ask for blocks in the next [`settle`](Self::settle).
@@ -482,19 +484,20 @@ impl Swarm {
         self.to_flush.remove(&key);
         self.output.listening.retain(|(peer, ..)| *peer != key);
         self.ask_all = true;
-        self.departed
-            .insert(key, (peer.address.ip(), peer.id, peer.dial));
-        if self.departed.len() > MOST_DEPARTED {
-            self.departed.pop_first();
-        }
-        self.output.gone.push(Gone {
+        let gone = Gone {
             ip: peer.address.ip(),
             id: peer.id,
+            is_incoming: peer.is_incoming,
             dial: peer.dial,
             why,
             was_good: peer.downloaded + peer.uploaded > 0,
             is_seed: peer.is_seed(),
-        });
+        };
+        self.departed.insert(key, gone);
+        if self.departed.len() > MOST_DEPARTED {
+            self.departed.pop_first();
+        }
+        self.output.gone.push(gone);
     }
 
     pub(super) fn close_all(&mut self, why: Why) {
@@ -742,14 +745,12 @@ impl Swarm {
         };
         if self.peers.contains_key(&bad) {
             self.close(bad, Why::BadPiece);
-        } else if let Some((ip, id, dial)) = self.departed.get(&bad) {
+        } else if let Some(gone) = self.departed.get(&bad) {
             self.output.gone.push(Gone {
-                ip: *ip,
-                id: *id,
-                dial: *dial,
                 why: Why::BadPiece,
                 was_good: false,
                 is_seed: false,
+                ..*gone
             });
         }
     }

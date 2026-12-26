@@ -724,14 +724,14 @@ impl Torrent {
             }
         };
         let id = handshake.peer_id;
+        let source = self.addresses.source(address);
+        self.addresses.connected(address, id);
         if id == self.shared.peer_id || self.offenders.is_known(address.ip(), id) {
             // That was us, or somebody who has connected to us before and
             // broke the rules.
             self.addresses.ban(address);
             return;
         }
-        let source = self.addresses.source(address);
-        self.addresses.connected(address, id);
         // Others can have connected to us in the meantime. An attempt keeps
         // none of them out, because most lead nowhere. If it is to the same
         // peer as another connection, one of the two goes anyway.
@@ -937,14 +937,16 @@ impl Torrent {
             for (key, address, id) in output.listening {
                 // Only if nobody else has named it: a peer can claim to be at
                 // any port, and must not be able to speak for another one.
-                // What counts as connected here has to be what the swarm
-                // names when the peer goes, or it would never be free again.
+                // If somebody names it later, the claim is forgotten. Until
+                // then, what counts as connected here has to be what the
+                // swarm names when the peer goes, or it would never be free
+                // again.
                 if self.addresses.add(address, PeerSource::Incoming)
                     && let Some(address) = usable(address)
                     && let Some(swarm) = &mut self.swarm
                     && swarm.set_dial(key, address)
                 {
-                    self.addresses.connected(address, id);
+                    self.addresses.claimed(address, id);
                 }
             }
             for gone in output.gone {
@@ -968,6 +970,11 @@ impl Torrent {
         let Some(address) = gone.dial else {
             return;
         };
+        if gone.is_incoming && !self.addresses.is_claim(address) {
+            // Somebody better has named the address since, or it was dialled.
+            // What this peer did says nothing about it.
+            return;
+        }
         self.addresses.set_seed(address, gone.is_seed);
         match gone.why {
             Why::Broke | Why::BadPiece => self.addresses.ban(address),

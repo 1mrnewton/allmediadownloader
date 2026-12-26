@@ -20,7 +20,7 @@ use std::time::Duration;
 use allmedia_torrent::InfoHash;
 use allmedia_torrent::peer::{Bitfield, Block, ExtendedHandshake, Handshake, Message, Reserved};
 use allmedia_torrent::session::{
-    PeerSource, Session, SessionConfig, TorrentRequest, TorrentState, TorrentStats,
+    PeerSource, Session, SessionConfig, TorrentHandle, TorrentRequest, TorrentState, TorrentStats,
 };
 use allmedia_torrent::storage::{CheckProgress, Error, Layout, MemoryStorage, Selection, Storage};
 use storage_support::{Folder, Torrent};
@@ -41,6 +41,11 @@ fn impatient() -> SessionConfig {
     config.timing.request = Duration::from_millis(500);
     config.timing.useless = Duration::from_millis(500);
     config
+}
+
+/// Stops one of several sessions.
+async fn stop_one(session: Session) {
+    timeout(LIMIT, session.stop()).await.unwrap();
 }
 
 /// What the process has in memory, as the system sees it.
@@ -551,6 +556,112 @@ async fn a_peer_that_claims_to_listen_everywhere_keeps_nobody_out() {
     downloaded(&taken).await;
     drop(hostile);
     stop([giver, taker]).await;
+}
+
+/// What somebody does who has claimed to be where a good peer is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fate {
+    Stays,
+    Leaves,
+    BreaksTheRules,
+}
+
+/// Connects, says that it listens at `port`, and waits until that was heard.
+async fn claimant(session: &Session, info_hash: InfoHash, port: u16) -> Stranger {
+    let extended = FAST.with_extension_protocol();
+    let peer = Stranger::connect(address(session), info_hash, extended).await;
+    let mut peer = peer.unwrap();
+    let hello = ExtendedHandshake {
+        port: Some(port),
+        ..ExtendedHandshake::default()
+    };
+    let payload = hello.to_bytes();
+    let hello = Message::Extended {
+        id: 0,
+        payload: &payload,
+    };
+    peer.say(hello).await;
+    peer.say(Message::Interested).await;
+    peer.hear(|message| matches!(message, Message::Unchoke).then_some(()))
+        .await
+        .unwrap();
+    peer
+}
+
+/// Gives the stranger back if it is still there.
+async fn meet(fate: Fate, mut peer: Stranger, taken: &TorrentHandle) -> Option<Stranger> {
+    match fate {
+        Fate::Stays => return Some(peer),
+        Fate::Leaves => drop(peer),
+        Fate::BreaksTheRules => {
+            peer.socket.write_all(&[255; 64]).await.unwrap();
+            assert!(peer.is_closed_within(LIMIT).await);
+        }
+    }
+    until(taken, "alone", |stats| stats.peers == 0).await;
+    None
+}
+
+const FATES: [Fate; 3] = [Fate::Stays, Fate::Leaves, Fate::BreaksTheRules];
+
+#[tokio::test]
+async fn a_claim_that_comes_first_does_not_keep_a_good_peer_out() {
+    let torrent = Torrent::single("a", 32 * KIB, 200 * KIB);
+    let info_hash = torrent.info.info_hash();
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    let there = address(&giver);
+    for source in [PeerSource::Tracker, PeerSource::Caller] {
+        for fate in FATES {
+            let mut config = config();
+            // The good peer has one chance, and no luck later.
+            config.timing.redial = LIMIT * 60;
+            let taker = host(&torrent, false, config).await;
+            let taken = taker.torrents().remove(0);
+            let stranger = claimant(&taker, info_hash, there.port()).await;
+            until(&taken, "claimed", |stats| stats.addresses == 1).await;
+            let stranger = meet(fate, stranger, &taken).await;
+            let known = usize::from(fate != Fate::BreaksTheRules);
+            until(&taken, "settled", |stats| stats.addresses == known).await;
+
+            println!("{source:?}, {fate:?}");
+            taken.add_peers(source, [there]).await.unwrap();
+            downloaded(&taken).await;
+            // Now the stranger can do what it likes.
+            if let Some(stranger) = stranger {
+                meet(Fate::BreaksTheRules, stranger, &taken).await;
+            }
+            assert_eq!(taken.stats().addresses, 1);
+            stop_one(taker).await;
+        }
+    }
+    stop([giver]).await;
+}
+
+#[tokio::test]
+async fn a_claim_that_comes_later_does_not_keep_a_good_peer_out() {
+    let torrent = Torrent::single("a", 32 * KIB, 200 * KIB);
+    let info_hash = torrent.info.info_hash();
+    let (giver, given, _folder) = seed(&torrent, |_| {}).await;
+    let there = address(&giver);
+    for fate in FATES {
+        // The good peer is not there yet when the tracker names it.
+        given.pause().await.unwrap();
+        let taker = host(&torrent, false, config()).await;
+        let taken = taker.torrents().remove(0);
+        let source = PeerSource::Tracker;
+        taken.add_peers(source, [there]).await.unwrap();
+        until(&taken, "known", |stats| stats.addresses == 1).await;
+        let stranger = claimant(&taker, info_hash, there.port()).await;
+        let stranger = meet(fate, stranger, &taken).await;
+        assert_eq!(taken.stats().addresses, 1);
+
+        println!("{fate:?}");
+        given.resume().await.unwrap();
+        downloaded(&taken).await;
+        drop(stranger);
+        stop_one(taker).await;
+    }
+    stop([giver]).await;
 }
 
 #[tokio::test]
