@@ -269,6 +269,9 @@ impl Actor {
         self.store.set_folder(id, folder.clone()).await?;
         let entry = self.visible_mut(id)?;
         entry.rec.dir = folder;
+        // The leave was for a file in the old folder. Nobody has said
+        // anything about one that is in this.
+        entry.replace = false;
         if let Some(old) = entry.rec.dest.take() {
             entry.meta.released = false;
             let had_parts = entry.rec.resume.take().is_some();

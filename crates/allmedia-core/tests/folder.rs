@@ -238,6 +238,33 @@ async fn a_job_that_stopped_with_nothing_moves() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_leave_to_replace_a_file_does_not_go_along() {
+    let s = setup("folder-replace").await;
+    for folder in ["a", "b"] {
+        std::fs::create_dir(s.dir.join(folder)).unwrap();
+        std::fs::write(s.dir.join(folder).join("x.bin"), folder).unwrap();
+    }
+    let request = AddRequest {
+        dir: Some(s.dir.join("a")),
+        filename: Some("x.bin".into()),
+        replace: true,
+        paused: true,
+        ..AddRequest::new(s.server.url())
+    };
+    let moved = s.core.add(request.clone()).await.unwrap();
+    // One that is told the folder it has already keeps its leave.
+    let stays = s.core.add(request).await.unwrap();
+    s.core.set_folder(stays, s.dir.join("a")).await.unwrap();
+    let b = s.moves(moved, "b").await;
+    s.core.resume_all().await.unwrap();
+    is_in(&s.core, moved, b.join("x (1).bin"), &s.server.body).await;
+    assert_eq!(std::fs::read(b.join("x.bin")).unwrap(), b"b");
+    let a = s.dir.join("a").join("x.bin");
+    is_in(&s.core, stays, a, &s.server.body).await;
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_folder_that_cannot_be_made_is_changed_for_one_that_can() {
     let s = setup("folder-failed").await;
     let in_the_way = s.dir.join("a-file");
