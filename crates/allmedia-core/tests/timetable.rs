@@ -5,15 +5,19 @@
 
 mod support;
 
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use allmedia_core::{
     AddRequest, Ask, AskQuality, Change, Choice, Core, CoreConfig, CoreEvent, CoreHandle, JobId,
     JobState, JobView,
-    settings::{Days, Slot, Time},
+    settings::{
+        Category, Days, Slot, Time, WhenAllDone, WhenDone, read_sites, read_types, standard,
+    },
 };
+use allmedia_extract::types::Format;
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::{clock::Fed, *};
+use tokio::sync::broadcast::Receiver;
 
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
@@ -477,4 +481,489 @@ async fn the_user_is_asked_at_any_time_and_nothing_is_saved_before_its_time() {
         wait_for(&core, id, "the end", is(JobState::Completed)).await;
     }
     core.shutdown().await.unwrap();
+}
+
+// ---- categories ---------------------------------------------------------------
+
+fn category(name: &str, types: &str, sites: &str, folder: Option<PathBuf>) -> Category {
+    Category {
+        name: name.into(),
+        types: read_types(types).unwrap(),
+        sites: read_sites(sites).unwrap(),
+        folder,
+        ..Category::default()
+    }
+}
+
+/// The core with a clock that nobody looks at.
+fn at_any_time(dir: &TestDir) -> CoreConfig {
+    by(&Fed::new(MONDAY, berlin), dir)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_goes_to_the_folder_of_its_category() {
+    let dir = temp_dir("categories");
+    let server = serve(ServerConfig {
+        content_disposition: Some("attachment; filename=\"song.mp3\"".into()),
+        ..ServerConfig::new(20 * KIB)
+    })
+    .await;
+    for path in ["/clip.mp4", "/thing.xyz", "/bücher/list.pdf", "/v"] {
+        server.add_file(path, 20 * KIB, "\"f\"");
+    }
+    // A page at any host, whose file is on the server.
+    let file = server.url_for("/v");
+    let site = Site::new(move |url| {
+        let ext = if url.path().ends_with("sound") {
+            "m4a"
+        } else {
+            "mp4"
+        };
+        let format = Format {
+            ext: ext.into(),
+            ..mp4("a", 720, file.clone())
+        };
+        page(url, "Clip 1.5", vec![format])
+    });
+    let mut cfg = at_any_time(&dir);
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    let apart = dir.join("apart").join("books");
+    let mut categories = vec![category("Books", "", "bücher.example", Some(apart.clone()))];
+    categories.extend(standard());
+    change(&core, [Change::Categories(categories)]).await;
+
+    let downloads = dir.join("downloads");
+    let own = dir.join("chosen");
+    let page = |rest: &str| format!("https://{rest}");
+    let at = |path: &str| server.url_for(path).to_string();
+    for (what, link, folder, expected, category, name) in [
+        (
+            "by name",
+            at("/clip.mp4"),
+            None,
+            downloads.join("Video"),
+            Some("Video"),
+            "clip.mp4",
+        ),
+        (
+            "by none",
+            at("/thing.xyz"),
+            None,
+            downloads.clone(),
+            None,
+            "thing.xyz",
+        ),
+        (
+            // Only the server says that it is a song.
+            "by the name after the probe",
+            server.url().to_string(),
+            None,
+            downloads.join("Audio"),
+            Some("Audio"),
+            "song.mp3",
+        ),
+        (
+            "by the media's format",
+            page("site.example/watch/clip"),
+            None,
+            downloads.join("Video"),
+            Some("Video"),
+            "Clip 1.5.mp4",
+        ),
+        (
+            "by another format",
+            page("site.example/watch/sound"),
+            None,
+            downloads.join("Audio"),
+            Some("Audio"),
+            "Clip 1.5.m4a",
+        ),
+        (
+            "by its site as it is typed",
+            page("www.Bücher.example/watch/a"),
+            None,
+            apart.clone(),
+            Some("Books"),
+            "Clip 1.5.mp4",
+        ),
+        (
+            "by its site as it is asked for",
+            page("xn--bcher-kva.example/watch/b"),
+            None,
+            apart.clone(),
+            Some("Books"),
+            "Clip 1.5 (1).mp4",
+        ),
+        (
+            "with a folder",
+            at("/clip.mp4"),
+            Some(own.clone()),
+            own.clone(),
+            Some("Video"),
+            "clip.mp4",
+        ),
+        (
+            "with a folder, by its site",
+            page("bücher.example/watch/c"),
+            Some(own.clone()),
+            own.clone(),
+            Some("Books"),
+            "Clip 1.5.mp4",
+        ),
+        (
+            // Chosen is chosen, also when it is the one for all.
+            "with the download folder",
+            at("/clip.mp4"),
+            Some(downloads.clone()),
+            downloads.clone(),
+            Some("Video"),
+            "clip.mp4",
+        ),
+    ] {
+        let request = AddRequest {
+            dir: folder,
+            ..AddRequest::new(link)
+        };
+        let id = core.add(request).await.unwrap();
+        let done = wait_for(&core, id, what, is(JobState::Completed)).await;
+        assert_eq!(done.dest, Some(expected.join(name)), "{what}");
+        assert!(done.dest.unwrap().is_file(), "{what}");
+        assert_eq!(done.details.folder, Some(expected), "{what}");
+        assert_eq!(done.details.category.as_deref(), category, "{what}");
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_rules_are_for_downloads_without_a_file() {
+    let dir = temp_dir("categories-changed");
+    let server = serve(ServerConfig::new(900 * KIB)).await;
+    for path in [
+        "/done.mp4",
+        "/begun.mp4",
+        "/next.mp4",
+        "/chosen.mp4",
+        "/moved.mp4",
+    ] {
+        server.add_file(path, 900 * KIB, "\"f\"");
+    }
+    let mut cfg = at_any_time(&dir);
+    cfg.max_active = Some(1);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let downloads = dir.join("downloads");
+    let video = downloads.join("Video");
+    let add = async |name: &str, folder: Option<&PathBuf>| {
+        let request = AddRequest {
+            dir: folder.cloned(),
+            ..AddRequest::new(server.url_for(name))
+        };
+        core.add(request).await.unwrap()
+    };
+    let done = add("/done.mp4", None).await;
+    wait_for(&core, done, "the end", is(JobState::Completed)).await;
+    let gate = server.hold("/begun.mp4", 300 * KIB as u64);
+    let begun = add("/begun.mp4", None).await;
+    wait_for(&core, begun, "bytes", |j| j.downloaded > 0).await;
+    let next = add("/next.mp4", None).await;
+    let chosen = add("/chosen.mp4", Some(&video)).await;
+    // Before it begins, the user can put one where it is or somewhere else.
+    let moved = add("/moved.mp4", None).await;
+    core.set_folder(moved, video.clone()).await.unwrap();
+    let folder = async |id| job(&core, id).await.details.folder.unwrap();
+    assert_eq!(folder(next).await, video);
+
+    let films = dir.join("Films");
+    let rules = vec![category("Films", "mp4", "", Some(films.clone()))];
+    let mut events = core.subscribe();
+    change(&core, [Change::Categories(rules)]).await;
+    for (id, expected) in [
+        (done, &video),
+        (begun, &video),
+        (next, &films),
+        (chosen, &video),
+        (moved, &video),
+    ] {
+        assert_eq!(folder(id).await, *expected);
+        // Each is shown in its new category all the same, and that is told.
+        loop {
+            if let CoreEvent::Changed(job) = events.recv().await.unwrap()
+                && job.id == id
+                && job.details.category.as_deref() == Some("Films")
+            {
+                assert_eq!(job.details.folder.as_ref(), Some(expected));
+                break;
+            }
+        }
+    }
+
+    // That survives a restart, with rules that have changed since they were
+    // added.
+    core.shutdown().await.unwrap();
+    let core = Core::spawn(cfg).await.unwrap();
+    gate.open();
+    for (id, place) in [
+        (done, video.join("done.mp4")),
+        (begun, video.join("begun.mp4")),
+        (next, films.join("next.mp4")),
+        (chosen, video.join("chosen.mp4")),
+        (moved, video.join("moved.mp4")),
+    ] {
+        let end = wait_for(&core, id, "the end", is(JobState::Completed)).await;
+        assert_eq!(end.dest.as_ref(), Some(&place));
+        assert!(place.is_file());
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_items_of_a_list_go_to_the_folders_of_their_categories() {
+    let dir = temp_dir("categories-list");
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let [clip, song] = ["/clip.mp4", "/song.mp3"].map(|path| {
+        server.add_file(path, 20 * KIB, "\"f\"");
+        server.url_for(path)
+    });
+    let site = Site::new(move |url| list(url, Some("All"), vec![link(&clip), link(&song)]));
+    let mut cfg = at_any_time(&dir);
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    let request = AddRequest::new("https://site.example/watch/all");
+    core.add(request).await.unwrap();
+    let done = wait_for_list(&core, "both items", |jobs| {
+        jobs.len() == 2 && jobs.iter().all(|j| j.state == JobState::Completed)
+    })
+    .await;
+    let downloads = dir.join("downloads");
+    for (job, place) in done.iter().zip(["Video/clip.mp4", "Audio/song.mp3"]) {
+        assert_eq!(job.dest, Some(downloads.join(place)));
+    }
+    core.shutdown().await.unwrap();
+}
+
+// ---- what follows a download ----------------------------------------------------
+
+/// Everything that this listener has been told of ends, up to now.
+fn told(events: &mut Receiver<CoreEvent>) -> Vec<CoreEvent> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| {
+            matches!(
+                event,
+                CoreEvent::Finished { .. } | CoreEvent::AllFinished(_) | CoreEvent::MoreToDo
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn that_everything_has_finished_is_said_once_until_there_is_more() {
+    let dir = temp_dir("all-finished");
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let file = server.url();
+    let site = Site::new(move |url| page(url, "Clip", vec![mp4("720", 720, file.clone())]));
+    let mut cfg = at_any_time(&dir);
+    cfg.extractors = site.registry();
+    cfg.max_active = Some(2);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let wishes = [
+        Change::WhenDone(WhenDone::Show),
+        Change::WhenAllDone(WhenAllDone::Sleep),
+    ];
+    change(&core, wishes).await;
+    let mut events = core.subscribe();
+
+    // Five, of which one asks. One more is paused, which holds nothing up.
+    let requests = (0..5).map(|i| AddRequest {
+        ask: if i == 1 { Ask::Always } else { Ask::Never },
+        ..AddRequest::new(format!("https://site.example/watch/{i}"))
+    });
+    let added = core.add_many(requests.collect()).await.unwrap();
+    let ids: Vec<_> = added.jobs.into_iter().map(Result::unwrap).collect();
+    let paused = AddRequest {
+        paused: true,
+        ..AddRequest::new("https://site.example/watch/paused")
+    };
+    let paused = core.add(paused).await.unwrap();
+    wait_for_list(&core, "all but one", |jobs| {
+        let done = jobs.iter().filter(|j| j.state == JobState::Completed);
+        done.count() == 4 && jobs[1].details.awaiting_choice
+    })
+    .await;
+    let mut finished = told(&mut events);
+    assert_eq!(finished.len(), 4, "{finished:?}");
+
+    let choice = Choice::Selector("b".into());
+    core.choose(ids[1], choice).await.unwrap();
+    wait_for(&core, ids[1], "the last", is(JobState::Completed)).await;
+    // What it says comes after what it did.
+    core.list().await.unwrap();
+    let last = told(&mut events);
+    assert_eq!(last.len(), 2, "{last:?}");
+    assert_eq!(last[1], CoreEvent::AllFinished(WhenAllDone::Sleep));
+    finished.push(last[0].clone());
+    // Each of them once, with its file.
+    for id in &ids {
+        let done = job(&core, *id).await;
+        let event = CoreEvent::Finished {
+            id: *id,
+            file: done.dest.unwrap(),
+            then: WhenDone::Show,
+        };
+        assert_eq!(finished.iter().filter(|e| **e == event).count(), 1);
+    }
+
+    // Links that are none change nothing, and removing doesn't either.
+    core.add(AddRequest::new("no link")).await.unwrap_err();
+    core.remove(ids[0], true).await.unwrap();
+    assert_eq!(told(&mut events), []);
+    // A new one takes it back at once, and when it has failed for good it is
+    // said again.
+    let gone = AddRequest::new("http://127.0.0.1:9/gone.bin");
+    let gone = core.add(gone).await.unwrap();
+    wait_for_failure(&core, gone).await;
+    core.list().await.unwrap();
+    let again = [
+        CoreEvent::MoreToDo,
+        CoreEvent::AllFinished(WhenAllDone::Sleep),
+    ];
+    assert_eq!(told(&mut events), again);
+    // So does one that is resumed. When it is paused nothing has finished.
+    site.go_silent(true);
+    core.resume(paused).await.unwrap();
+    core.pause(paused).await.unwrap();
+    core.list().await.unwrap();
+    assert_eq!(told(&mut events), [CoreEvent::MoreToDo]);
+
+    // What was complete before the start is no news.
+    core.shutdown().await.unwrap();
+    let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
+    let jobs = core.list().await.unwrap();
+    assert_eq!(jobs[0].state, JobState::Completed);
+    change(&core, [Change::WhenDone(WhenDone::Nothing)]).await;
+    assert_eq!(told(&mut events), []);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_for_its_time_is_not_finished() {
+    let dir = temp_dir("not-finished");
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let clock = Fed::new(MONDAY + 9 * HOUR, berlin);
+    let core = outside_of_the_times(by(&clock, &dir)).await;
+    let mut events = core.subscribe();
+    let now = core.add(AddRequest::new(server.url())).await.unwrap();
+    let later = core.add(AddRequest::new(server.url())).await.unwrap();
+    core.start_now(now).await.unwrap();
+    wait_for(&core, now, "the end", is(JobState::Completed)).await;
+    core.list().await.unwrap();
+    assert!(matches!(told(&mut events)[..], [CoreEvent::Finished { id, .. }] if id == now));
+    clock.pass_to(MONDAY + 20 * HOUR).await;
+    wait_for(&core, later, "the end", is(JobState::Completed)).await;
+    core.list().await.unwrap();
+    let told = told(&mut events);
+    assert!(matches!(
+        told[..],
+        [CoreEvent::Finished { id, .. }, CoreEvent::AllFinished(_)] if id == later
+    ));
+    core.shutdown().await.unwrap();
+}
+
+/// A program with a space in its name. It writes down its arguments, one per
+/// line, and what it is told by its environment, and is over when the test
+/// says so.
+#[cfg(unix)]
+fn stand_in(dir: &TestDir) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let program = dir.join("my tool");
+    let script = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+env > env
+for one in "$@"; do printf '%s\n' "$one"; done > writing
+mv writing args
+tries=0
+while [ ! -e go ] && [ $tries -lt 600 ]; do sleep 0.1; tries=$((tries + 1)); done
+echo done > over
+"#;
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// The text has what a shell would act on. If one ever read it, it would only
+/// touch the two files that are named in it, which are in the test's folder.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_gets_the_file_as_its_last_argument_and_no_shell_reads_it() {
+    let dir = temp_dir("then-run");
+    let program = stand_in(&dir);
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let core = Core::spawn(at_any_time(&dir)).await.unwrap();
+    let [kept, made] = ["kept", "made"].map(|name| dir.join(name));
+    std::fs::write(&kept, "").unwrap();
+    let (keep, make) = (kept.display(), made.display());
+    let typed = format!(
+        r#""{}" --note 'all "done"' "" ; rm "{keep}" ; echo $(touch "{make}") $HOME ~ * && x \"#,
+        program.display()
+    );
+    change(&core, [Change::ThenRun(typed)]).await;
+
+    let folder = dir.join(r#"it's an "odd" one"#);
+    let request = AddRequest {
+        dir: Some(folder.clone()),
+        filename: Some("it's  $(mine); a file.bin".into()),
+        headers: vec![("Cookie".into(), "id=sesame".into())],
+        ..AddRequest::new(server.url())
+    };
+    let id = core.add(request).await.unwrap();
+    let done = wait_for(&core, id, "the end", is(JobState::Completed)).await;
+    // The core is done and gone, and the program still runs.
+    core.shutdown().await.unwrap();
+    wait_until("the arguments", || dir.join("args").exists()).await;
+    assert!(!dir.join("over").exists());
+
+    let args = std::fs::read_to_string(dir.join("args")).unwrap();
+    let args: Vec<_> = args.lines().collect();
+    let file = folder.join("it's  $(mine); a file.bin");
+    assert_eq!(done.dest.as_deref(), Some(&*file));
+    let (keep, make) = (keep.to_string(), format!("{make})"));
+    #[rustfmt::skip]
+    let expected = [
+        "--note", r#"all "done""#, "", ";", "rm", &keep, ";", "echo", "$(touch", &make, "$HOME",
+        "~", "*", "&&", "x", r"\", file.to_str().unwrap(),
+    ];
+    assert_eq!(args, expected);
+    assert!(file.is_file() && kept.exists() && !made.exists());
+    // Neither what was sent to the server nor the link.
+    let env = std::fs::read_to_string(dir.join("env")).unwrap();
+    assert!(!env.contains("sesame") && !env.contains(server.url().as_str()));
+
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_until("the end of the program", || dir.join("over").exists()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_without_a_timetable_does_nothing_by_itself() {
+    let dir = temp_dir("no-timetable");
+    let program = stand_in(&dir);
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    server.add_file("/clip.mp4", 20 * KIB, "\"f\"");
+    let mut cfg = at_any_time(&dir);
+    cfg.timetable = false;
+    let core = outside_of_the_times(cfg).await;
+    let typed = format!("\"{}\"", program.display());
+    change(&core, [Change::ThenRun(typed)]).await;
+    let mut events = core.subscribe();
+    let request = AddRequest::new(server.url_for("/clip.mp4"));
+    let id = core.add(request).await.unwrap();
+    let done = wait_for(&core, id, "the end", is(JobState::Completed)).await;
+    assert_eq!(done.dest, Some(dir.join("downloads").join("clip.mp4")));
+    assert_eq!(done.details.category, None);
+    core.shutdown().await.unwrap();
+    assert_eq!(told(&mut events), []);
+    assert!(!dir.join("env").exists());
 }
