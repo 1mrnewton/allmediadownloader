@@ -1367,6 +1367,39 @@ fn a_page_with_three_qualities_gives_the_lowest_when_it_is_chosen(cx: &mut TestA
     }
 }
 
+/// A page that says nothing of its files, which are called the same.
+#[gpui::test]
+fn a_file_is_chosen_by_its_folder_where_nothing_else_tells(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-folder");
+    let folders = ["one", "two", "three"];
+    let paths = folders.map(|folder| format!("/{folder}/talk.mp4"));
+    let files = paths.each_ref().map(|path| {
+        let len = 50_000 + path.len();
+        ground.server.add_file(path, len, "\"v1\"")
+    });
+    let sources = paths.each_ref().map(|path| {
+        let link = ground.server.url_for(path);
+        format!("<source src=\"{link}\" type=\"video/mp4\">")
+    });
+    let page = format!(
+        "<html><head><title>A talk</title></head><body><video>{}</video></body></html>",
+        sources.concat()
+    );
+    let page = Page::new("/talk.html", "text/html", page);
+    let base = ground.runtime.block_on(serve_pages(vec![page]));
+    let config = CoreConfig::new(&ground.folders.0.downloads);
+    let mut screen = open_on(ground, config, cx);
+    screen.paste_link(&format!("{base}/talk.html"));
+    let sheet = screen.until_sheet("A talk");
+    let id = screen.read(|view| view.list.rows()[0].job.id);
+    let formats = sheet.read_with(screen.cx, |sheet, _| sheet.formats());
+    assert_eq!(formats, ["one/talk.mp4", "two/talk.mp4", "three/talk.mp4"]);
+    screen.keys("tab space");
+    screen.click("format 1");
+    screen.keys("enter");
+    assert!(screen.file(id) == *files[1]);
+}
+
 /// The same with three videos on one page.
 #[gpui::test]
 fn a_page_with_three_videos_becomes_three_downloads(cx: &mut TestAppContext) {

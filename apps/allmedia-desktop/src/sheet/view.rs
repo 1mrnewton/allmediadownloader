@@ -188,6 +188,12 @@ impl FormatSheet {
         free.map(|preset| preset.preset).collect()
     }
 
+    /// What the table says each format is.
+    pub(crate) fn formats(&self) -> Vec<String> {
+        let formats = self.offer.formats().iter();
+        formats.map(|format| format.format.to_string()).collect()
+    }
+
     /// What each preset says it gives.
     pub(crate) fn facts(&self) -> Vec<String> {
         let presets = self.offer.presets.iter();
