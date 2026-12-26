@@ -6,6 +6,7 @@
 //! [`News`] and calls [`Crowd::settle`] after each batch.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -20,13 +21,15 @@ use super::Throttle;
 use super::addresses::{Addresses, PeerSource, usable};
 use super::bans::Bans;
 use super::config::Timing;
+use super::dht;
 use super::disk::Places;
 use super::exchange::Exchange;
 use super::handle::{PeerInfo, TorrentStats};
-use super::listener::{Arrival, OFFERED, Place};
+use super::listener::{Arrival, Place, offered};
 use super::swarm::{Counters, Gone, Link, Newcomer, Swarm, Why};
-use super::trackers::{self, Report, TrackerInfo, TrackerList, Wish};
+use super::trackers::{self, PeerFinder, Report, TrackerInfo, TrackerList, Wish};
 use super::wire::{self, FromPeer, NoPeer};
+use crate::dht::Dht;
 use crate::peer::{Block, Handshake};
 use crate::picker::PeerKey;
 use crate::tracker::{Announcer, Progress};
@@ -79,6 +82,8 @@ pub(super) struct Setup {
     pub(super) down: Option<Arc<dyn Throttle>>,
     pub(super) up: Option<Arc<dyn Throttle>>,
     pub(super) announcer: Option<Announcer>,
+    /// The node of the session. A private torrent does not use it.
+    pub(super) dht: Option<Dht>,
 }
 
 type Dialled = (
@@ -93,6 +98,7 @@ pub(super) enum News {
     Arrived(Arrival),
     Dialled(Dialled),
     Trackers(Report),
+    Dht(dht::Report),
     /// A task broke off, and there is nothing to be done about it.
     Nothing,
 }
@@ -138,6 +144,13 @@ pub(super) struct Crowd {
     reports: mpsc::Receiver<Report>,
     wish: watch::Sender<Wish>,
 
+    /// The node of the session, unless it is off or the torrent private.
+    dht: Option<Dht>,
+    /// The task that looks there, and others that tell the node of nodes.
+    dht_tasks: JoinSet<()>,
+    dht_reports: mpsc::Receiver<dht::Report>,
+    dht_line: dht::Line,
+
     /// Since the torrent was added.
     counters: Counters,
 }
@@ -160,6 +173,18 @@ impl Crowd {
             let goodbye = shared.timing.goodbye;
             tracker_task.spawn(trackers::run(announcer, wishes, to_reports, goodbye));
         }
+        let dht = setup.dht.filter(|_| !setup.is_private);
+        let (to_dht_reports, dht_reports) = mpsc::channel(64);
+        let mut dht_tasks = JoinSet::new();
+        if let Some(dht) = &dht
+            && let Some(port) = NonZeroU16::new(shared.port)
+        {
+            let (dht, timing) = (dht.clone(), shared.timing);
+            let wishes = wish.subscribe();
+            let looker = dht::run(dht, setup.info_hash, port, wishes, to_dht_reports, timing);
+            dht_tasks.spawn(looker);
+        }
+        place.show_dht(dht.is_some());
         let mut crowd = Self {
             info_hash: setup.info_hash,
             is_private: setup.is_private,
@@ -184,6 +209,10 @@ impl Crowd {
             tracker_task,
             reports,
             wish,
+            dht,
+            dht_tasks,
+            dht_reports,
+            dht_line: dht::Line::default(),
             counters: Counters::default(),
             shared,
         };
@@ -194,6 +223,11 @@ impl Crowd {
     /// The time since the torrent was added.
     pub(super) fn now(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// The port of our DHT node, if this torrent may name it.
+    pub(super) fn node_port(&self) -> Option<u16> {
+        self.dht.as_ref().map(|dht| dht.local_addr().port())
     }
 
     pub(super) fn shared(&self) -> &Shared {
@@ -243,6 +277,7 @@ impl Crowd {
                 dialled.map_or(News::Nothing, News::Dialled)
             }
             Some(report) = self.reports.recv() => News::Trackers(report),
+            Some(report) = self.dht_reports.recv() => News::Dht(report),
             // The owner looks at the time now and then, and asks again.
             else => std::future::pending().await,
         }
@@ -270,6 +305,12 @@ impl Crowd {
                     self.add_peers(PeerSource::Tracker, peers);
                 }
             }
+            News::Dht(report) => {
+                self.dht_line.note(&report);
+                if let dht::Report::Peer(peer) = report {
+                    self.add_peer(PeerSource::Dht, peer);
+                }
+            }
             News::Nothing => {}
         }
     }
@@ -293,6 +334,7 @@ impl Crowd {
     pub(super) fn tick(&mut self) {
         // Those that have ended are still in there.
         while self.wires.try_join_next().is_some() {}
+        while self.dht_tasks.try_join_next().is_some() {}
         self.is_dial_due = true;
         let now = self.now();
         if self.is_open
@@ -324,6 +366,13 @@ impl Crowd {
             }
             for gone in output.gone {
                 self.gone(gone, now);
+            }
+            for node in output.nodes {
+                if let Some(dht) = self.dht.clone() {
+                    self.dht_tasks.spawn(async move {
+                        let _ = dht.add_node(node).await;
+                    });
+                }
             }
         }
         self.take_exchanged();
@@ -426,7 +475,7 @@ impl Crowd {
             };
             let limit = self.shared.timing.connect;
             let ours = Handshake {
-                reserved: OFFERED,
+                reserved: offered(self.dht.is_some()),
                 info_hash: self.info_hash,
                 peer_id: self.shared.peer_id,
             };
@@ -630,16 +679,27 @@ impl Crowd {
         let Some(swarm) = &self.swarm else {
             return false;
         };
-        let per_ip = self.shared.max_peers_per_ip;
-        let dials = self.addresses.dials_per_ip();
         !swarm.is_complete()
             && swarm.count() + self.dials.len() < FEW_PEERS.min(self.shared.max_peers)
-            && !self
-                .addresses
-                .has_ready(self.now(), |address, id, is_seed| {
-                    let others = dials.get(&address.ip()).copied().unwrap_or(0);
-                    swarm.may_dial(address, id, is_seed, others, per_ip)
-                })
+            && !self.has_candidate(swarm)
+    }
+
+    /// True if there is nobody at all, now or soon.
+    fn is_lonely(&self) -> bool {
+        self.dials.is_empty()
+            && self.is_hungry()
+            && self.swarm.as_ref().is_some_and(Swarm::is_empty)
+    }
+
+    /// True if there is an address that is worth dialling now.
+    fn has_candidate(&self, swarm: &Swarm) -> bool {
+        let per_ip = self.shared.max_peers_per_ip;
+        let dials = self.addresses.dials_per_ip();
+        self.addresses
+            .has_ready(self.now(), |address, id, is_seed| {
+                let others = dials.get(&address.ip()).copied().unwrap_or(0);
+                swarm.may_dial(address, id, is_seed, others, per_ip)
+            })
     }
 
     /// Lets those who look for peers know how it is going. `left` is what is
@@ -648,6 +708,7 @@ impl Crowd {
         let wish = Wish {
             active: self.is_open,
             hungry: self.is_hungry(),
+            lonely: self.is_lonely(),
             progress: Progress {
                 uploaded: self.counters.uploaded,
                 downloaded: self.counters.downloaded,
@@ -683,7 +744,12 @@ impl Crowd {
     }
 
     pub(super) fn trackers(&self) -> Vec<TrackerInfo> {
-        self.trackers.list()
+        let mut all = self.trackers.list();
+        all.extend(self.dht.iter().map(|_| TrackerInfo {
+            name: PeerFinder::Dht,
+            state: self.dht_line.state(),
+        }));
+        all
     }
 
     // The end.
@@ -693,7 +759,7 @@ impl Crowd {
         self.wires.shutdown().await;
     }
 
-    /// Ends those who look for peers. Trackers get a moment to hear that we
+    /// Ends those who look for peers. The DHT forgets us by itself. Trackers get a moment to hear that we
     /// have left, for as long as the result is waited for.
     pub(super) fn say_goodbye(&mut self) -> impl Future<Output = ()> + 'static {
         // The task ends when there is nobody left to make a wish. It has a
@@ -702,9 +768,12 @@ impl Crowd {
         let limit = self.shared.timing.goodbye + Duration::from_secs(1);
         (self.wish, _) = watch::channel(Wish::default());
         self.reports.close();
+        self.dht_reports.close();
+        let mut dht_tasks = std::mem::take(&mut self.dht_tasks);
         async move {
             let _ = timeout(limit, trackers.join_next()).await;
             trackers.shutdown().await;
+            dht_tasks.shutdown().await;
         }
     }
 }

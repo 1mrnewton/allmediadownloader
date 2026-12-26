@@ -65,6 +65,7 @@ mod addresses;
 mod bans;
 mod config;
 mod crowd;
+mod dht;
 mod disk;
 mod error;
 mod exchange;
@@ -79,7 +80,7 @@ mod trackers;
 mod wire;
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use allmedia_net::Net;
@@ -90,7 +91,7 @@ use tokio::task::JoinSet;
 
 pub use self::addresses::PeerSource;
 use self::bans::Bans;
-pub use self::config::{SeedLimit, SessionConfig, Timing, TorrentRequest};
+pub use self::config::{DhtSettings, SeedLimit, SessionConfig, Timing, TorrentRequest};
 use self::crowd::{Crowd, Setup, Shared};
 use self::disk::Places;
 pub use self::error::Error;
@@ -99,7 +100,8 @@ use self::listener::Torrents;
 pub use self::place::TorrentStorage;
 pub use self::throttle::{Taken, Throttle};
 use self::torrent::{Channels, Options, Torrent, What};
-pub use self::trackers::{TrackerInfo, TrackerState};
+pub use self::trackers::{PeerFinder, TrackerInfo, TrackerState};
+use crate::dht::{Dht, DhtConfig, Stats};
 use crate::picker::PickerError;
 use crate::storage::Layout;
 use crate::tracker::{Announcer, Tiers};
@@ -133,13 +135,64 @@ pub struct Session {
 struct Tasks {
     listener: JoinSet<()>,
     torrents: JoinSet<()>,
+    dht: Option<Dht>,
+}
+
+/// What to keep of a session for the next run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionState {
+    /// The states of the torrents, in no order. Each of them goes into
+    /// [`TorrentRequest::resume`].
+    pub torrents: Vec<(InfoHash, Vec<u8>)>,
+    /// The nodes of the DHT, for [`DhtSettings::saved`]. `None` if it is
+    /// off.
+    pub dht: Option<Vec<u8>>,
+}
+
+/// So many ports are tried if any will do, until one is free for TCP and for
+/// UDP.
+const PORTS: usize = 10;
+
+/// Opens the port for peers, and the same one for the DHT if it is on.
+async fn open(
+    listen: SocketAddr,
+    dht: Option<DhtSettings>,
+) -> io::Result<(TcpListener, Option<Dht>)> {
+    let ip = match listen.ip().to_canonical() {
+        IpAddr::V4(ip) => Some(ip),
+        // Every address there is.
+        IpAddr::V6(ip) if ip.is_unspecified() => Some(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => None,
+    };
+    let (Some(ip), Some(dht)) = (ip, dht) else {
+        return Ok((TcpListener::bind(listen).await?, None));
+    };
+    let node = |port| DhtConfig {
+        bind: SocketAddrV4::new(ip, port),
+        bootstrap: dht.bootstrap.clone(),
+        saved: dht.saved.clone(),
+        rules: dht.rules,
+    };
+    let mut tries = 1;
+    loop {
+        let listener = TcpListener::bind(listen).await?;
+        match Dht::start(node(listener.local_addr()?.port())).await {
+            Ok(dht) => return Ok((listener, Some(dht))),
+            Err(error) if error.kind() != io::ErrorKind::AddrInUse => return Err(error),
+            Err(_) if listen.port() == 0 && tries < PORTS => tries += 1,
+            // Somebody else has it. The node does well with another one,
+            // which peers and other nodes are told.
+            Err(_) => return Ok((listener, Some(Dht::start(node(0)).await?))),
+        }
+    }
 }
 
 impl Session {
     /// Opens the port and waits for torrents. An error says that the port
     /// could not be opened, or that the system gave no random bytes.
     pub async fn start(config: SessionConfig) -> io::Result<Self> {
-        let listener = TcpListener::bind(config.listen).await?;
+        let (listener, dht) = open(config.listen, config.dht).await?;
         let local_addr = listener.local_addr()?;
         let peer_id = match config.peer_id {
             Some(peer_id) => peer_id,
@@ -160,7 +213,10 @@ impl Session {
             timing: config.timing,
         };
         let torrents = Arc::new(Torrents::default());
-        let mut tasks = Tasks::default();
+        let mut tasks = Tasks {
+            dht,
+            ..Tasks::default()
+        };
         tasks.listener.spawn(listener::listen(
             listener,
             torrents.clone(),
@@ -245,6 +301,7 @@ impl Session {
             down: request.down,
             up: request.up,
             announcer,
+            dht: tasks.dht.clone(),
         };
         let what = What {
             info,
@@ -296,25 +353,48 @@ impl Session {
     /// the port. Afterwards no task and no connection is left, and nothing
     /// can be added any more.
     ///
-    /// Gives the states to keep for the next run.
-    pub async fn stop(&self) -> Vec<(InfoHash, Vec<u8>)> {
+    /// Gives what to keep for the next run.
+    pub async fn stop(&self) -> SessionState {
         // If the caller gives up waiting, this drops them all.
         let Some(mut tasks) = self.tasks().take() else {
-            return Vec::new();
+            return SessionState::default();
         };
         tasks.listener.shutdown().await;
         let mut stops = JoinSet::new();
         for torrent in self.torrents() {
             stops.spawn(async move { (torrent.info_hash(), torrent.stop().await) });
         }
-        let mut states = Vec::new();
+        let mut state = SessionState::default();
         while let Some(stopped) = stops.join_next().await {
-            if let Ok((info_hash, Ok(state))) = stopped {
-                states.push((info_hash, state));
+            if let Ok((info_hash, Ok(last))) = stopped {
+                state.torrents.push((info_hash, last));
             }
         }
         while tasks.torrents.join_next().await.is_some() {}
-        states
+        if let Some(dht) = &tasks.dht {
+            state.dht = dht.stop().await.ok();
+        }
+        state
+    }
+
+    /// The nodes of the DHT that are known, for [`DhtSettings::saved`] of
+    /// the next run. Take them now and then, in case there is no
+    /// [`stop`](Self::stop). `None` if the DHT is off or the session has
+    /// ended.
+    pub async fn dht_state(&self) -> Option<Vec<u8>> {
+        let dht = self.dht()?;
+        dht.state().await.ok()
+    }
+
+    /// Counts and sizes of the node of the DHT. `None` as with
+    /// [`dht_state`](Self::dht_state).
+    pub async fn dht_stats(&self) -> Option<Stats> {
+        let dht = self.dht()?;
+        dht.stats().await.ok()
+    }
+
+    fn dht(&self) -> Option<Dht> {
+        self.tasks().as_ref()?.dht.clone()
     }
 
     fn tasks(&self) -> MutexGuard<'_, Option<Tasks>> {

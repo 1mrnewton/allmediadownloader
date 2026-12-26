@@ -1,6 +1,7 @@
 //! The task that talks to the trackers of a torrent.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -20,6 +21,8 @@ pub(super) struct Wish {
     pub(super) active: bool,
     /// More peers are needed than there are.
     pub(super) hungry: bool,
+    /// Peers are needed, and there is nobody at all.
+    pub(super) lonely: bool,
     /// What was sent and received since the torrent was added, and what is
     /// missing.
     pub(super) progress: Progress,
@@ -31,6 +34,7 @@ impl Wish {
     pub(super) fn is_news(&self, new: &Self) -> bool {
         self.active != new.active
             || self.hungry != new.hungry
+            || self.lonely != new.lonely
             || (self.progress.left == 0) != (new.progress.left == 0)
     }
 }
@@ -151,17 +155,37 @@ fn since(now: Progress, start: Progress) -> Progress {
     }
 }
 
-/// A tracker, as the details of a torrent show it.
+/// Somebody who is asked for peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeerFinder {
+    /// A tracker, by its scheme and host. The rest of the link can hold a
+    /// key.
+    Tracker(TrackerName),
+    /// The distributed hash table.
+    Dht,
+}
+
+impl fmt::Display for PeerFinder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tracker(name) => name.fmt(f),
+            Self::Dht => f.write_str("DHT"),
+        }
+    }
+}
+
+/// A tracker or the DHT, as the details of a torrent show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TrackerInfo {
-    /// Its scheme and host. The rest of the link can hold a key.
-    pub name: TrackerName,
+    /// Who it is.
+    pub name: PeerFinder,
     /// How it is going.
     pub state: TrackerState,
 }
 
-/// What a tracker did when it was asked last.
+/// What a tracker or the DHT did when it was asked last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TrackerState {
@@ -188,6 +212,17 @@ pub enum TrackerState {
         /// How long until the trackers are asked again.
         next: Duration,
     },
+}
+
+impl TrackerState {
+    /// The same with another time until the next round.
+    pub(super) fn with_next(&self, until: Duration) -> Self {
+        let mut state = self.clone();
+        if let Self::Working { next, .. } | Self::Failed { next, .. } = &mut state {
+            *next = until;
+        }
+        state
+    }
 }
 
 /// What is known about the trackers of a torrent.
@@ -255,17 +290,12 @@ impl TrackerList {
     /// All of them, in the order of the torrent, with the times as of now.
     pub(super) fn list(&self) -> Vec<TrackerInfo> {
         let info = |(at, name): (usize, &TrackerName)| {
-            let mut state = TrackerState::Waiting;
-            if let Some((known, due)) = self.states.get(&at) {
-                state = known.clone();
-                if let TrackerState::Working { next, .. } | TrackerState::Failed { next, .. } =
-                    &mut state
-                {
-                    *next = due.saturating_duration_since(Instant::now());
-                }
-            }
+            let known = self.states.get(&at);
+            let state = known.map_or(TrackerState::Waiting, |(state, due)| {
+                state.with_next(due.saturating_duration_since(Instant::now()))
+            });
             TrackerInfo {
-                name: name.clone(),
+                name: PeerFinder::Tracker(name.clone()),
                 state,
             }
         };

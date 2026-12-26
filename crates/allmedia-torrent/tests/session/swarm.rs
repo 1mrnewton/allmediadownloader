@@ -202,11 +202,11 @@ async fn a_torrent_is_there_once_and_ends_once() {
     handle.wait().await.unwrap();
     // Its place is free at once.
     let handle = session.add(request(&torrent, &folder)).unwrap();
-    assert_eq!(session.stop().await.len(), 1);
+    assert_eq!(session.stop().await.torrents.len(), 1);
     handle.wait().await.unwrap();
     let late = session.add(request(&torrent, &folder));
     assert!(matches!(late, Err(Error::Stopped)));
-    assert!(session.stop().await.is_empty());
+    assert!(session.stop().await.torrents.is_empty());
     assert_no_tasks(0).await;
 }
 
@@ -301,7 +301,7 @@ async fn several_torrents_share_a_port() {
         downloaded(handle).await;
         assert_eq!(handle.info_hash(), torrent.info.info_hash());
     }
-    assert_eq!(taker.stop().await.len(), 4);
+    assert_eq!(taker.stop().await.torrents.len(), 4);
     stop([giver]).await;
     for torrent in &torrents {
         let path = here.root().join(torrent.info.name());

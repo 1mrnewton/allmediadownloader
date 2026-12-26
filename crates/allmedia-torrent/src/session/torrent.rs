@@ -297,7 +297,7 @@ impl Torrent {
             timing: self.crowd.shared().timing,
             upload_slots: self.upload_slots,
             port: self.crowd.shared().port,
-            node_port: None,
+            node_port: self.crowd.node_port(),
         };
         let swarm = random_bytes().map_err(Error::from).and_then(|seed| {
             let seed = u64::from_be_bytes(seed);

@@ -19,7 +19,7 @@ use super::addresses::PeerSource;
 use super::config::Timing;
 use super::exchange::Exchange;
 use super::handle::PeerInfo;
-use super::listener::OFFERED;
+use super::listener::offered;
 use super::wire::Packet;
 use crate::metadata::Serve;
 use crate::peer::{
@@ -342,6 +342,10 @@ impl Swarm {
         std::mem::take(&mut self.counters)
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
     pub(super) fn count(&self) -> usize {
         self.peers.len()
     }
@@ -432,7 +436,11 @@ impl Swarm {
             id: handshake.peer_id,
             client: None,
             link,
-            connection: Connection::new(OFFERED, handshake.reserved, Some(pieces)),
+            connection: Connection::new(
+                offered(self.rules.node_port.is_some()),
+                handshake.reserved,
+                Some(pieces),
+            ),
             decoder: Some(Decoder::new(Some(pieces)).with_extended_limit(EXTENDED_LIMIT)),
             queue: VecDeque::new(),
             control: 0,

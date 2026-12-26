@@ -7,6 +7,7 @@ use std::time::Duration;
 use allmedia_net::Net;
 
 use super::{Throttle, TorrentStorage};
+use crate::dht::AddressRules;
 use crate::picker::{Choker, Priority};
 use crate::{Metainfo, PeerId};
 
@@ -45,6 +46,10 @@ pub struct SessionConfig {
     /// twice as much waits, nothing is read from them either. The default is
     /// 16 MiB.
     pub disk_queue: usize,
+    /// The node of the distributed hash table (DHT), by which torrents find
+    /// peers without a tracker. `None` switches it off. It uses UDP on the
+    /// port of [`listen`](Self::listen), and IPv4 only.
+    pub dht: Option<DhtSettings>,
     /// How long things may take.
     pub timing: Timing,
 }
@@ -61,9 +66,29 @@ impl SessionConfig {
             max_peers_per_ip: 8,
             disk_jobs: 8,
             disk_queue: 16 * 1024 * 1024,
+            dht: Some(DhtSettings::default()),
             timing: Timing::default(),
         }
     }
+}
+
+/// How the node of the DHT joins the network.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DhtSettings {
+    /// Nodes to join by, as `host:port`. They are asked only while too few
+    /// others are known. The default is none: then the node waits for what
+    /// [`saved`](Self::saved) and the peers of torrents tell it.
+    /// [`WELL_KNOWN_BOOTSTRAP`](crate::dht::WELL_KNOWN_BOOTSTRAP) has some.
+    pub bootstrap: Vec<String>,
+    /// What [`Session::dht_state`](super::Session::dht_state) or
+    /// [`Session::stop`](super::Session::stop) gave in an earlier run. With
+    /// it the network is joined again without the nodes above. If it is
+    /// damaged the node starts afresh.
+    pub saved: Option<Vec<u8>>,
+    /// Which addresses it deals with. Only tests on one machine want another
+    /// than the default.
+    pub rules: AddressRules,
 }
 
 /// How long a session waits for others. The defaults suit the internet;
@@ -89,6 +114,13 @@ pub struct Timing {
     /// A connection that has been of no use for so long makes room for a
     /// new one, if there is none left. 20 seconds.
     pub useless: Duration,
+    /// The time between two searches for peers in the DHT. Nodes forget a
+    /// peer after half an hour. 15 minutes.
+    pub dht_search: Duration,
+    /// The pause before it is searched again for a torrent that has nobody
+    /// to talk to. It doubles each time, up to
+    /// [`dht_search`](Self::dht_search). 10 seconds.
+    pub dht_retry: Duration,
     /// How long trackers get, when a torrent stops, to hear of it. 3
     /// seconds.
     pub goodbye: Duration,
@@ -103,6 +135,8 @@ impl Default for Timing {
             keep_alive: Duration::from_secs(100),
             redial: Duration::from_secs(15),
             useless: Duration::from_secs(20),
+            dht_search: Duration::from_secs(15 * 60),
+            dht_retry: Duration::from_secs(10),
             goodbye: Duration::from_secs(3),
         }
     }
