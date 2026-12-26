@@ -402,6 +402,53 @@ fn without_a_file_there_is_only_the_way_out(cx: &mut TestAppContext) {
     let mut sheet = open(torrent(&[]), cx);
     sheet.keys("space down left enter");
     assert_eq!(sheet.events(), [TorrentEvent::Cancel], "it has the focus");
+
+    // There is nothing to set for no file.
+    let mut sheet = open(torrent(&[]), cx);
+    for name in ["in order", "change", "primary"] {
+        sheet.click(name);
+    }
+    assert_eq!(sheet.events(), []);
+    let in_order = |sheet: &TorrentSheet, _: &gpui::App| sheet.choice().1;
+    assert!(!sheet.sheet.read_with(sheet.cx, in_order));
+}
+
+#[gpui::test]
+fn tab_stays_on_the_only_control_that_can_be_used(cx: &mut TestAppContext) {
+    let mut sheet = open(torrent(&[]), cx);
+    let behind = sheet
+        .host
+        .read_with(sheet.cx, |host, _| host.behind.clone());
+    let only = sheet.focused();
+    assert_ne!(only, Some(behind.clone()));
+    for key in ["tab", "tab", "shift-tab", "shift-tab", "tab"] {
+        sheet.keys(key);
+        assert_eq!(sheet.focused(), only, "{key}");
+    }
+    sheet.keys("escape");
+    assert_eq!(sheet.events(), [TorrentEvent::Cancel]);
+    assert_eq!(sheet.focused(), Some(behind));
+}
+
+#[gpui::test]
+fn tab_goes_on_from_a_button_that_went_dead(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    let list = sheet.focused();
+    sheet.keys("shift-tab enter");
+    // The answer: there is no room for what is ticked.
+    let full = Message::NoSpace(disk(0));
+    sheet.update(|sheet, cx| sheet.set_message(Some(full), cx));
+    let primary = sheet.focused();
+    assert_ne!(primary, list);
+    sheet.keys("enter space");
+    assert_eq!(sheet.events().len(), 1, "only the first Return");
+    sheet.keys("tab");
+    assert_eq!(sheet.focused(), list);
+    // The other way round it is no stop any more: Cancel is.
+    sheet.keys("shift-tab");
+    assert_ne!(sheet.focused(), primary);
+    sheet.keys("space");
+    assert_eq!(sheet.events(), [TorrentEvent::Cancel]);
 }
 
 #[gpui::test]

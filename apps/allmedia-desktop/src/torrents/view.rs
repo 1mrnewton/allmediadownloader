@@ -27,8 +27,8 @@ use crate::{
     },
     ui::{
         Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, Scrollbar, TooltipExt,
-        check_box, cut_text, cycle_focus, icon, message, panel, row, rows, section, shows_ring,
-        tab_direction,
+        check_box, cut_text, cycle_focus, focus_keeper, icon, message, panel, row, rows, section,
+        shows_ring, tab_direction,
     },
 };
 
@@ -685,6 +685,7 @@ impl TorrentSheet {
 
     fn order(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let in_order = Checkbox::new("in-order", words::IN_ORDER, self.in_order)
+            .disabled(self.tree.files() == 0)
             .focus_handle(&self.order)
             .on_change(cx.listener(|sheet, on: &bool, _, cx| {
                 sheet.in_order = *on;
@@ -777,6 +778,7 @@ impl TorrentSheet {
         let change = Button::new("change-folder", "Change…")
             .kind(ButtonKind::Quiet)
             .size(ButtonSize::Small)
+            .disabled(self.tree.files() == 0)
             .on_press(cx.listener(|_, _, _, cx| cx.emit(TorrentEvent::ChangeFolder)));
         div()
             .flex()
@@ -824,7 +826,12 @@ impl Render for TorrentSheet {
             .max_h(tallest)
             .child(self.header(&t))
             .child(self.body(&t, window, cx))
-            .child(self.footer(&t, cx));
+            .child(self.footer(&t, cx))
+            // While it is open, nothing behind it gets the keys.
+            .child(focus_keeper(&self.panel, {
+                let sheet = cx.weak_entity();
+                move |cx| sheet.upgrade().is_some_and(|s| !s.read(cx).closing)
+            }));
 
         // The scrim takes every press, and a press on it does nothing.
         let scrim = div()
