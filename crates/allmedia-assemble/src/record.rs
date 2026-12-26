@@ -174,6 +174,23 @@ mod tests {
         assert_eq!(read.into_parts(&other), None);
     }
 
+    /// Downloads that were begun before there was DASH go on. This is what the
+    /// version before wrote, letter for letter.
+    #[test]
+    fn a_record_from_before_dash_is_still_read() {
+        let text = concat!(
+            r#"{"parts":["#,
+            r#"{"saved":{"file":{"etag":"\"v1\"","last_modified":null,"#,
+            r#""segments":[{"downloaded":300,"end":999,"start":0}],"total":1000}},"#,
+            r#""shape":"file H.264"},"#,
+            r#"{"saved":{"stream":{"bytes":50,"pieces":2,"pieces_total":9}},"#,
+            r#""shape":"stream AAC"},"#,
+            r#"{"saved":{"complete":{"bytes":7}},"shape":"file AAC"}],"version":1}"#,
+        );
+        let read: ResumeRecord = serde_json::from_str(text).expect("a record");
+        assert_eq!(read, record());
+    }
+
     #[test]
     fn a_record_that_cannot_be_used_is_no_error() {
         for text in [

@@ -10,10 +10,13 @@ use allmedia_extract::{
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
-use allmedia_stream::{Limits, StreamError, StreamRequest};
+use allmedia_stream::{
+    Limits, StreamError, StreamRequest,
+    dash::{DashManifest, DashPlan},
+};
 
 use crate::{
-    CoreError, Failure, FormatPick,
+    CoreError, Failure, FailureKind, FormatPick,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
     naming::name_from_url,
@@ -122,6 +125,15 @@ pub(crate) struct Part {
     /// Where its file or its playlist is.
     pub(crate) request: SourceRequest,
     pub(crate) shape: PartShape,
+    /// Set for a format that is a track of the DASH manifest at the request.
+    pub(crate) track: Option<Track>,
+}
+
+/// One track of a DASH manifest.
+pub(crate) struct Track {
+    pub(crate) id: String,
+    /// The manifest, if it was read a moment ago.
+    pub(crate) manifest: Option<DashManifest>,
 }
 
 impl Download {
@@ -313,7 +325,10 @@ impl Media {
     ) -> Result<FormatPick, Failure> {
         let kit = self.tools.kit().await;
         let choose = |offered: &Offered<'_, '_>| offered.pick(selector).map(|pick| pick.summary());
-        settle(kit, info, playlists, link, choose).await
+        let chosen = settle(kit, info, playlists, link, choose).await;
+        // Nothing is downloaded now, and the answer may be kept for long.
+        playlists.drop_manifests();
+        chosen
     }
 
     /// Looks at `link` with the headers that came with it.
@@ -384,8 +399,12 @@ async fn settle(
             return Err(StreamError::Live.into());
         }
         let request = stream_request(format_request(info, format, link));
-        let pieces = read_playlist(kit, request).await?;
-        playlists.add(format, pieces);
+        if format.protocol == Protocol::Dash {
+            read_manifest(kit, info, playlists, request).await?;
+        } else {
+            let pieces = read_playlist(kit, request).await?;
+            playlists.add(format, pieces);
+        }
     }
 }
 
@@ -406,6 +425,65 @@ async fn read_playlist(kit: &Kit, request: StreamRequest) -> Result<Pieces, Stre
         Err(StreamError::Net(e)) if !is_final(&e) => Err(StreamError::Net(e)),
         // The link is a moment old, so a refusal is not about its age.
         Err(e) => Ok(Pieces::No(e.into())),
+    }
+}
+
+/// Reads the DASH manifest at `request`, and notes what it says about each
+/// format of `info` that is in it.
+async fn read_manifest(
+    kit: &Kit,
+    info: &MediaInfo,
+    playlists: &mut Playlists,
+    request: StreamRequest,
+) -> Result<(), StreamError> {
+    let read = match DashManifest::read(&kit.net, &request, &Limits::default()).await {
+        Ok(manifest) => manifest.plan().await.map(|plan| (manifest, plan)),
+        Err(e) => Err(e),
+    };
+    let read = match read {
+        // As for a playlist: this can be otherwise in a minute.
+        Err(StreamError::Net(e)) if !is_final(&e) => return Err(StreamError::Net(e)),
+        Err(e) => Err(Failure::from(e)),
+        Ok(read) => Ok(read),
+    };
+    let tracks = (info.formats.iter())
+        .filter(|f| f.protocol == Protocol::Dash && f.url == request.url)
+        .filter_map(|f| Some((f, f.track.as_deref()?)));
+    for (format, track) in tracks {
+        let pieces = match &read {
+            Ok((manifest, plan)) => pieces_of_track(manifest, plan, track),
+            Err(why) => Pieces::No(why.clone()),
+        };
+        playlists.add(format, pieces);
+    }
+    if let Ok((manifest, _)) = read {
+        playlists.keep(request.url, manifest);
+    }
+    Ok(())
+}
+
+fn pieces_of_track(manifest: &DashManifest, plan: &DashPlan, track: &str) -> Pieces {
+    use allmedia_stream::Container as Of;
+    // Not every page says that it is live.
+    if plan.live {
+        return Pieces::No(StreamError::Live.into());
+    }
+    let Some(found) = plan.tracks.iter().find(|found| found.id == track) else {
+        // The manifest says why it is not there: DRM, mostly.
+        let why = manifest.check(track).err();
+        return Pieces::No(why.map_or_else(unlisted_stream, Failure::from));
+    };
+    match found.container {
+        Of::FragmentedMp4 => Pieces::In(Some(Container::Mp4)),
+        // Only of MP4 can it be told where one period ends and the next
+        // begins, for the picture as for the sound.
+        _ if plan.periods > 1 => Pieces::No(Failure::new(
+            FailureKind::NeedsStreams,
+            "this stream is made of several parts, in a format whose parts can't be joined yet",
+        )),
+        Of::WebM => Pieces::In(Some(Container::WebM)),
+        Of::MpegTs => Pieces::In(Some(Container::Ts)),
+        _ => Pieces::In(None),
     }
 }
 
@@ -542,6 +620,12 @@ fn download(
         format: format.id.clone(),
         request: format_request(info, format, link),
         shape: playlists.shape(format),
+        track: (format.track.clone())
+            .filter(|_| format.protocol == Protocol::Dash)
+            .map(|id| Track {
+                id,
+                manifest: playlists.manifest(&format.url).cloned(),
+            }),
     });
     let container = pick.container.unwrap_or(Container::Mp4);
     // No server names what is made of parts. A page without a title is
