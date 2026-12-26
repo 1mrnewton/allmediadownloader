@@ -2259,6 +2259,47 @@ mod interrupted {
         assert!(sandbox.files("data").is_empty());
     }
 
+    /// For a moment the page has other things than the items that the last run
+    /// has begun. A command that is refused for that changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_that_is_short_for_a_moment_costs_no_progress() {
+        let (media, link, bodies) = five_clips(4 * MIB).await;
+        let clip = |n: usize| media.url_for(&format!("/clip-{n}.mp4"));
+        let short = page(format!("<video src=\"{}\"></video>", clip(1))).await;
+        let two = [1, 2].map(|n| format!("<video src=\"{}\"></video>", clip(n)));
+        let two = page(two.concat()).await;
+        let show = |page: &str| {
+            *media.state.redirects.lock().unwrap() = vec![("/list".into(), page.to_owned())];
+        };
+        show(&link);
+        let list = media.url_for("/list");
+        let sandbox = Sandbox::new("items-short-list");
+        let args = ["get", list.as_str(), "--items", "1-3", "-c", "1"];
+        let ran = stop_at_clip(&sandbox, &media, &args, 2, || {}).await;
+        assert!(ran.err.contains("\nItem 2: stopped at "), "{}", ran.err);
+        // The first has to be chosen again, so the list is looked at.
+        let first = sandbox.files("out");
+        let first = first.iter().find(|file| !file.ends_with(".amdpart"));
+        std::fs::remove_file(sandbox.path("out").join(first.unwrap())).unwrap();
+
+        let left = sandbox.files("");
+        for (page, item, holds) in [(&short, 2, "one item"), (&two, 3, "2 items")] {
+            show(page);
+            let ran = sandbox
+                .run(&args)
+                .refused_with(&format!("there is no item {item}: this link holds {holds}"));
+            assert!(!ran.err.contains("downloaded again"), "{}", ran.err);
+            assert_eq!(sandbox.files(""), left);
+        }
+        show(&link);
+        let served = media.state.bytes_served_on("/clip-2.mp4");
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2, 3]);
+        let rest = media.state.bytes_served_on("/clip-2.mp4") - served;
+        assert!(rest < 4 * MIB as u64, "{rest} is all of it again");
+        assert_eq!(sandbox.files("").len(), 3, "{:?}", sandbox.files(""));
+    }
+
     /// Without ranges a server can't go on in the middle of a file.
     #[tokio::test(flavor = "multi_thread")]
     async fn items_that_have_to_start_over_are_told_so() {

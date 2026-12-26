@@ -263,22 +263,11 @@ impl<'a, 'f> Several<'a, 'f> {
             Inspection::Playlist(list) => list.entries.len(),
             _ => return self.only(job).await,
         };
-        if self.count != 0 && self.count != count {
-            // The numbers may stand for other items now.
-            self.session.say(format_args!(
-                "The list has {} now and had {} at the last run, so all are downloaded again. \
-                 The finished files stay.",
-                items_in_words(count),
-                self.count
-            ));
-            let old: Vec<_> = self.rows.drain(..).map(|row| row.job.id).collect();
-            self.forget(old).await?;
-        }
-        self.count = count;
         // Says what is wrong with the numbers, if something is.
         if let Err(why) = self.items.numbers(count) {
             return self.refuse(root, why).await;
         }
+        self.counted(count).await?;
         let missing = self.missing().unwrap_or_default();
         let choice = Choice::Items {
             items: missing.iter().map(|item| item - 1).collect(),
@@ -303,12 +292,10 @@ impl<'a, 'f> Several<'a, 'f> {
 
     /// Goes on with a link that holds one file, or one video, and no list.
     async fn only(&mut self, job: JobView) -> Answer<Option<End>> {
-        let old: Vec<_> = self.rows.drain(..).map(|row| row.job.id).collect();
-        self.forget(old).await?;
-        self.count = 1;
         if let Err(why) = self.items.numbers(1) {
             return self.refuse(job.id, why).await;
         }
+        self.counted(1).await?;
         if job.details.awaiting_choice {
             let format = Choice::Selector(self.command.format().to_owned());
             match self.session.core.choose(job.id, format).await {
@@ -325,7 +312,25 @@ impl<'a, 'f> Several<'a, 'f> {
         Ok(None)
     }
 
-    /// The command asks for items that the list doesn't have.
+    /// The list has this many items now, and the command goes on with it. If
+    /// it had another number, the numbers may stand for other items.
+    async fn counted(&mut self, count: usize) -> Answer<()> {
+        if self.count != 0 && self.count != count {
+            self.session.say(format_args!(
+                "The list has {} now and had {} at the last run, so all are downloaded again. \
+                 The finished files stay.",
+                items_in_words(count),
+                self.count
+            ));
+            let old: Vec<_> = self.rows.drain(..).map(|row| row.job.id).collect();
+            self.forget(old).await?;
+        }
+        self.count = count;
+        Ok(())
+    }
+
+    /// The command asks for items that the list doesn't have. What the last
+    /// run left is not touched: the next look may bring the right list again.
     async fn refuse(&mut self, root: JobId, why: String) -> Answer<Option<End>> {
         self.forget([root]).await?;
         let stop = Stop::usage(why).with_next("`amd info <link>` lists what the link holds.");
