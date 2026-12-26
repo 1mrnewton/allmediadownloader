@@ -13,39 +13,32 @@ use std::{borrow::Cow, collections::HashMap};
 
 use url::{Position, Url, form_urlencoded::byte_serialize};
 
-/// Parameters that let a visitor in. Written like [`plain`] has them, as all
-/// the names here.
+/// Parameters that let a visitor in, whatever they hold. Written like
+/// [`plain`] has them, as all the names here.
 const SIGNATURES: &[&str] = &[
     "accesstoken",
-    "auth",
     "authkey",
-    "gda",
     "googleaccessid",
-    "hdnea",
-    "hdntl",
-    "hdnts",
     "hmac",
+    "jsessionid",
     "jwt",
     "keypairid",
-    "policy",
-    "sessionid",
-    "jsessionid",
     "phpsessid",
     "sig",
-    "sign",
     "signature",
     "token",
     "txsecret",
-    "verify",
     "xsignature",
 ];
+/// The same if their value is a key made by a machine. Otherwise these are
+/// words like any other: `sign=aries`.
+const WORDS: &[&str] = &["auth", "policy", "sign", "verify"];
+/// Those that hold the time as well until which they are good.
+const WITH_EXPIRY: &[&str] = &["gda", "hdnea", "hdntl", "hdnts"];
 /// How those of cloud storage start.
 const STORAGE: &[&str] = &["xamz", "xgoog"];
-/// How long they do.
-const EXPIRIES: &[&str] = &["exp", "expire", "expires", "expiry", "txtime", "xexpires"];
-/// The same if their value is a time, as in `e=1766700000`. In `s=2&e=5` it is
-/// an episode.
-const TIMED: &[&str] = &["e", "se", "st"];
+/// How long they are good.
+const EXPIRIES: &[&str] = &["expire", "expires", "expiry", "txtime", "xexpires"];
 /// What keeps an old copy from being shown.
 const NEW_EACH_TIME: &[&str] = &[
     "cachebuster",
@@ -56,14 +49,6 @@ const NEW_EACH_TIME: &[&str] = &[
     "random",
     "rnd",
 ];
-/// A time in one of these is when the link was signed, if it was. Otherwise it
-/// may be that of a recording.
-const SIGNED_AT: &[&str] = &["t", "time", "timestamp", "ts"];
-/// Who asks, if it is long enough to be a secret. Else a talk of a conference.
-const VISITORS: &[&str] = &["session", "sid"];
-/// The signature of a link that expires, in the links that a common web server
-/// checks by itself. Beside another signature it may be that of the file.
-const DIGESTS: &[&str] = &["md5", "st"];
 
 /// Names for servers of which a site has several, with a number each.
 const SERVERS: &[&str] = &[
@@ -173,45 +158,85 @@ fn link_in(url: &Url, value: &str) -> Option<Url> {
 }
 
 /// Tells the passes among the parameters of a link.
+///
+/// Some are known by their names. A short name may mean anything, so it counts
+/// only with the others that make up a pass in one of the common forms, and
+/// only if its value fits:
+///
+/// - `st=<digest>&e=<time>` and `md5=<digest>&expires=<time>`, which a common
+///   web server checks by itself. Beside another signature, a digest may be
+///   that of the file.
+/// - `sig=..&e=<time>`, if nothing else says when the link expires.
+/// - `sv=<version>&st=<time>&se=<time>&sig=..` of a cloud storage.
+///
+/// What is never taken for one, though it often is: who asks (`sid`,
+/// `session`), which may be a talk of a conference, and when the link was
+/// signed (`t`, `ts`), which may be the time of a recording. A video of such a
+/// link is not found again.
+#[derive(Default)]
 struct Passes {
     is_signed: bool,
+    /// It is said when the link expires, by another one than `e`.
     expires: bool,
+    /// There is an `e` with a time.
+    has_e: bool,
+    /// There is an `st` or an `md5` with a digest.
+    has_digest: bool,
+    /// There is an `sv` with a date.
+    has_version: bool,
 }
 
 impl Passes {
     fn of(url: &Url) -> Self {
-        let mut found = Self {
-            is_signed: false,
-            expires: false,
-        };
+        let mut found = Self::default();
         for (name, value) in url.query_pairs() {
-            let name = plain(&name);
-            found.is_signed |= is_signature(&name);
-            found.expires |= is_expiry(&name, &value);
+            let name = &plain(&name);
+            found.is_signed |= is_signature(name, &value);
+            found.expires |= is_expiry(name, &value) || has_expiry(name);
+            match name.as_str() {
+                "e" => found.has_e |= is_time(&value),
+                "md5" => found.has_digest |= is_secret(&value),
+                "st" => found.has_digest |= is_digest(&value),
+                "se" => found.expires |= is_date(&value),
+                "sv" => found.has_version |= is_date(&value),
+                _ => {}
+            }
         }
         found
     }
 
     fn has(&self, name: &str, value: &str) -> bool {
+        // Counts the players of a page, or the visits.
+        if name == "_" {
+            return true;
+        }
         let name = &plain(name);
-        let is_in = |names: &[&str]| names.contains(&name.as_str());
-        // `_`, which counts the players of a page or the visits.
-        name.is_empty()
-            || is_signature(name)
+        let is_storage = self.is_signed && self.has_version;
+        is_signature(name, value)
             || is_expiry(name, value)
-            || is_in(NEW_EACH_TIME)
-            || (is_in(SIGNED_AT) && (self.is_signed || self.expires) && is_time(value))
-            || (is_in(VISITORS) && is_secret(value))
-            || (is_in(DIGESTS) && self.expires && !self.is_signed && is_secret(value))
+            || NEW_EACH_TIME.contains(&name.as_str())
+            || match name.as_str() {
+                "e" => is_time(value) && !self.expires && (self.is_signed || self.has_digest),
+                "md5" => is_secret(value) && (self.expires || self.has_e) && !self.is_signed,
+                "st" | "se" | "skt" | "ske" if is_storage => is_date(value),
+                "st" => is_digest(value) && self.has_e && !self.is_signed,
+                _ => false,
+            }
     }
 }
 
-fn is_signature(name: &str) -> bool {
-    SIGNATURES.contains(&name) || STORAGE.iter().any(|start| name.starts_with(start))
+fn is_signature(name: &str, value: &str) -> bool {
+    SIGNATURES.contains(&name) || has_expiry(name) || (WORDS.contains(&name) && is_secret(value))
+}
+
+/// Whether a signature by this name says itself when it expires, or has a
+/// parameter of its own kind for that.
+fn has_expiry(name: &str) -> bool {
+    WITH_EXPIRY.contains(&name) || STORAGE.iter().any(|start| name.starts_with(start))
 }
 
 fn is_expiry(name: &str, value: &str) -> bool {
-    EXPIRIES.contains(&name) || (TIMED.contains(&name) && is_time(value))
+    EXPIRIES.contains(&name) || (name == "exp" && is_time(value))
 }
 
 /// The name of a parameter in one of its spellings: `video_id`, `videoId`.
@@ -220,21 +245,42 @@ fn plain(name: &str) -> String {
     letters.flat_map(char::to_lowercase).collect()
 }
 
-/// Whether a value can be a time of these years: in seconds or less, or as in
-/// `2026-12-26T10:00:00Z`.
+/// Whether a value can be when a link of these years expires: in seconds from
+/// 2025 to 2038, where 32 bits end, or in parts of a second. An id is mostly
+/// longer or shorter.
 fn is_time(value: &str) -> bool {
-    let is_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    let is_date = || {
-        let (date, _) = value.split_once('T')?;
-        Some(date.len() == 10 && date.split('-').all(is_number))
+    const SECONDS: std::ops::RangeInclusive<u64> = 1_735_689_600..=2_147_483_647;
+    let is_number = value.bytes().all(|b| b.is_ascii_digit());
+    let number = value.parse::<u64>().ok().filter(|_| is_number);
+    let is_in_range = |number: u64| {
+        let mut parts = [1, 1_000, 1_000_000].iter();
+        parts.any(|part| SECONDS.contains(&(number / part)))
     };
-    value.len() >= 10 && (is_number(value) || is_date().unwrap_or(false))
+    number.is_some_and(is_in_range)
+}
+
+/// Whether a value is like `2026-12-26` or `2026-12-26T10:00:00Z`.
+fn is_date(value: &str) -> bool {
+    let date = value.split('T').next().unwrap_or_default();
+    let shape = date
+        .bytes()
+        .map(|b| if b.is_ascii_digit() { b'0' } else { b });
+    shape.eq(*b"0000-00-00")
 }
 
 /// Whether a value is as long and as plain as a key made by a machine.
 fn is_secret(value: &str) -> bool {
-    let is_plain = |b: u8| b.is_ascii_alphanumeric() || b"-_=+/.".contains(&b);
+    // A `+` that was not escaped reads as a space.
+    let is_plain = |b: u8| b.is_ascii_alphanumeric() || b"-_=+/.~ ".contains(&b);
     value.len() >= 16 && value.bytes().all(is_plain)
+}
+
+/// Whether a value is an MD5 digest, in base64 or in hex.
+fn is_digest(value: &str) -> bool {
+    let bare = value.trim_end_matches('=');
+    let is_mixed = bare.contains(|c: char| c.is_ascii_digit())
+        && bare.contains(|c: char| c.is_ascii_alphabetic());
+    [22, 32].contains(&bare.len()) && is_mixed && is_secret(bare)
 }
 
 #[cfg(test)]
@@ -267,7 +313,16 @@ mod tests {
             ("/video.mp4?rnd=1&VideoID=ab_c", "/video.mp4?VideoID=ab_c"),
             ("/get.php?token=x&clip=7", "/get.php?clip=7"),
             ("/get.php?n=7&X-Amz-Signature=x", "/get.php?n=7"),
-            ("/get.php?n=7&_=12&e=1766700000", "/get.php?n=7"),
+            ("/get.php?n=7&_=12&e=1766700000&sig=x", "/get.php?n=7"),
+            ("/get.php?n=7&e=1766700000123&sig=x", "/get.php?n=7"),
+            ("/get.php?n=7&exp=1766700000", "/get.php?n=7"),
+            ("/get.php?exp=7", "/get.php?exp=7"),
+            // Nothing says that this is when a link expires.
+            ("/get.php?e=1766700000", "/get.php?e=1766700000"),
+            (
+                "/get.php?e=1766700000&token=x&expires=1766700000",
+                "/get.php?e=1766700000",
+            ),
             ("/get.php?s=2&e=5", "/get.php?e=5&s=2"),
             ("/get?b=2&a=1", "/get?a=1&b=2"),
             ("/get?b=2&b=1&a", "/get?a&b=2&b=1"),
@@ -275,15 +330,21 @@ mod tests {
             ("/play", "/play"),
             // A time says when the link was signed, or what was recorded.
             ("/cam.mp4?t=1766700000", "/cam.mp4?t=1766700000"),
-            ("/a.mp4?ts=1766700000&sign=8f3a", "/a.mp4"),
-            ("/a.mp4?t=90&sign=8f3a", "/a.mp4?t=90"),
+            ("/a.mp4?ts=1766700000&sig=x", "/a.mp4?ts=1766700000"),
+            ("/a.mp4?st=1766700000&sig=x", "/a.mp4?st=1766700000"),
+            // A key, or a word.
+            ("/a.mp4?sign=0a1b2c3d4e5f6a7b8c9d", "/a.mp4"),
+            ("/a.mp4?sign=aries", "/a.mp4?sign=aries"),
             (
                 "/a.mp4?hash=0a1b2c3d4e5f6a7b8c9d&expires=1766700000",
                 "/a.mp4?hash=0a1b2c3d4e5f6a7b8c9d",
             ),
             // A visitor, or a talk.
-            ("/a.mp4?sid=0a1b2c3d4e5f6a7b8c9d", "/a.mp4"),
-            ("/a.mp4?session=12", "/a.mp4?session=12"),
+            (
+                "/a.mp4?sid=0a1b2c3d4e5f6a7b8c9d",
+                "/a.mp4?sid=0a1b2c3d4e5f6a7b8c9d",
+            ),
+            ("/a.mp4?PHPSESSID=0a1b2c3d4e5f6a7b8c9d", "/a.mp4"),
             // The signature of an expiry, or the name of a file.
             (
                 "/a.mp4?md5=_e4Nc3iduzkWRm01TBBNYw&expires=2147483647",
@@ -299,11 +360,75 @@ mod tests {
                 "/a.mp4?md5=0a1b2c3d4e5f6a7b8c9d",
             ),
             (
-                "/a.mp4?sv=2024-11-04&st=2026-12-26T10:00:00Z&se=2026-12-27T10:00:00Z&sr=b&sig=x",
+                "/a.mp4?sv=2024-11-04&st=2026-12-26T10:00:00Z&se=2026-12-27&sr=b&sig=x",
                 "/a.mp4?sr=b&sv=2024-11-04",
             ),
+            ("/a.mp4?md5=_e4Nc3iduzkWRm01TBBNYw&e=2147483647", "/a.mp4"),
         ] {
             assert_eq!(id(link), want, "{link}");
+        }
+    }
+
+    /// Two links on one page at two times. A job for the first must not take
+    /// the second.
+    #[test]
+    fn links_to_two_videos() {
+        let talk = "0b9f6c1e-5a43-4c1d-9d0e-6f2f1c7a8b01";
+        let other = "7d1c2a90-31be-4f7e-8a55-c0de12345678";
+        let (hex, next) = ("65f1a2b3c4d5e6f708192a3b", "65f1a2b3c4d5e6f708192a3c");
+        let (long, longer) = ("7000000000000000001", "7000000000000000002");
+        let (day, later) = ("1766700000", "1766786400");
+        for names in [
+            "sid session sessionId session_id",
+            "e st se t ts time timestamp",
+            "id guid hash key start s",
+        ] {
+            for name in names.split(' ') {
+                for (one, two) in [(talk, other), (hex, next), (long, longer), (day, later)] {
+                    for pass in ["", "&token=", "&expires=1766700000&token=", "&hdnts="] {
+                        // Signed, this is when it expires.
+                        if name == "e" && one == day && pass == "&token=" {
+                            continue;
+                        }
+                        let link = |value, n| match pass {
+                            "" => format!("/play.mp4?{name}={value}"),
+                            _ => format!("/play.mp4?{name}={value}{pass}{n}"),
+                        };
+                        let (one, two) = (link(one, 1), link(two, 2));
+                        assert_ne!(id(&one), id(&two), "{one}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn times_of_these_years() {
+        for (value, want) in [
+            ("1766700000", true),
+            ("2147483647", true),
+            ("1766700000123", true),
+            ("1766700000123456", true),
+            // Before there were such links, and ids of several lengths.
+            ("1000000001", false),
+            ("4000000001", false),
+            ("20261226", false),
+            ("176670000012", false),
+            ("7000000000000000001", false),
+            ("99999999999999999999999", false),
+            ("+1766700000", false),
+            ("", false),
+        ] {
+            assert_eq!(is_time(value), want, "{value}");
+        }
+        for (value, want) in [
+            ("2026-12-26", true),
+            ("2026-12-26T10:00:00Z", true),
+            ("2026-12-26 10:00", false),
+            ("26-12-2026", false),
+            ("T", false),
+        ] {
+            assert_eq!(is_date(value), want, "{value}");
         }
     }
 

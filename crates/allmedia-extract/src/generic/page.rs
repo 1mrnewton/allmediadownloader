@@ -991,14 +991,18 @@ mod tests {
         servers: [String; 2],
         params: [String; 2],
         names: [String; 3],
-        /// How its links are signed.
+        /// How its links are signed. See [`signed`].
         pass: usize,
     }
+
+    /// The signature that comes with the time at which it was made.
+    const SIGNED_AT: usize = 5;
 
     impl Site {
         fn some(dice: &mut Dice) -> Self {
             let params = "guid v key hash uuid contentId slug code pid entryId streamid stream \
-                          channel ep part id file n s t hx";
+                          channel ep part id file n s hx \
+                          e st se t ts time timestamp sid session sessionId start";
             let params: Vec<_> = params.split_whitespace().collect();
             let servers = [
                 "",
@@ -1015,12 +1019,28 @@ mod tests {
                 "2",
                 "0a1b2c3d4e5f6a7b8c9d",
                 "ffffffffffffffffffff",
+                // Like the secret of a visitor, and like times.
+                "0b9f6c1e-5a43-4c1d-9d0e-6f2f1c7a8b01",
+                "7d1c2a90-31be-4f7e-8a55-c0de12345678",
+                "65f1a2b3c4d5e6f708192a3b",
+                "65f1a2b3c4d5e6f708192a3c",
+                "7000000000000000001",
+                "7000000000000000002",
+                "1766700000",
+                "1766786400",
             ];
+            let params = [(); 2].map(|()| dice.pick(&params));
+            // The last kind of pass has an `e` of its own.
+            let passes = if params.iter().any(|name| name == "e") {
+                8
+            } else {
+                9
+            };
             Self {
                 servers: [(); 2].map(|()| dice.pick(&servers)),
-                params: [(); 2].map(|()| dice.pick(&params)),
+                params,
                 names: [(); 3].map(|()| dice.pick(&names)),
-                pass: dice.below(7),
+                pass: dice.below(passes),
             }
         }
     }
@@ -1051,8 +1071,13 @@ mod tests {
             2 => format!("&md5={secret}&expires={time}"),
             3 => format!("&Expires={time}&Signature={secret}&Key-Pair-Id=K1"),
             4 => format!("&X-Amz-Date=20261226T1{time}Z&X-Amz-Signature={secret}"),
-            5 => format!("&ts={time}&sign={secret}"),
-            _ => format!("&hdnts=exp={time}~hmac={secret}"),
+            SIGNED_AT => format!("&ts={time}&sign={secret}"),
+            6 => format!("&hdnts=exp={time}~hmac={secret}"),
+            7 => {
+                let hour = dice.below(24);
+                format!("&sv=2024-11-04&st=2026-12-26T{hour}:00:00Z&se=2026-12-28&sig={secret}")
+            }
+            _ => format!("&st=Ab{secret}&e={time}"),
         };
         let server = dice.below(9).to_string();
         video.replace('#', &server) + &pass
@@ -1090,7 +1115,7 @@ mod tests {
         }
 
         let dice = &mut Dice(0x5eed);
-        let (mut stayed, mut left) = (0, 0);
+        let (mut stayed, mut lost, mut left) = (0, 0, 0);
         for _ in 0..1500 {
             let site = Site::some(dice);
             let mut videos: Vec<String> = Vec::new();
@@ -1106,17 +1131,20 @@ mod tests {
             videos[2..].rotate_left(turned);
             let after = read(&videos[2..], &site, dice);
             for (id, video) in &before {
-                let found: Vec<_> = after.iter().filter(|(now, _)| now == id).collect();
-                if after.iter().any(|(_, now)| now == video) {
-                    assert_eq!(found, [&(id.clone(), video.clone())]);
-                    stayed += 1;
-                } else {
-                    assert_eq!(found, Vec::<&(String, String)>::new(), "{video}");
-                    left += 1;
+                let found = after.iter().filter(|(now, _)| now == id);
+                let found: Vec<_> = found.map(|(_, video)| video).collect();
+                let is_there = after.iter().any(|(_, now)| now == video);
+                match found.as_slice() {
+                    [now] if *now == video => stayed += 1,
+                    [] if !is_there => left += 1,
+                    // It may be when something was recorded.
+                    [] if site.pass == SIGNED_AT => lost += 1,
+                    _ => panic!("{video} has the id {id}, and so has {found:?}"),
                 }
             }
         }
-        assert_eq!((stayed, left), (3000, 3000));
+        assert_eq!((stayed + lost, left), (3000, 3000));
+        assert!(lost < 500, "{lost}");
     }
 
     #[test]
