@@ -261,8 +261,9 @@ One video is listed more than once:
    last one is sent. So it is with the tracks of `/v/track-1` where more than
    the count is in their path: `/v/1/track-1`, `/v/1/track-2`, or
    `/v/track-1/track-1`, `/v/track-2/track-2`, or `//edge/x/track-1/index`, late
-   `//edge/x/track-2/index`. The same goes for "quality", "rendition", "layer"
-   and the like, for `/v/video1`, `/v/1/video1`, `/v/1/video2`, and for
+   `//edge/x/track-2/index`. Of `/v/track-1-master`, `/v/1/track-1`,
+   `/v/1/track-2` the master is sent, but the last one is listed as well. The
+   same goes for "quality", "rendition", "layer" and the like, for `/v/video1`, `/v/1/video1`, `/v/1/video2`, and for
    `/v/video2`, `/v/1/video1`, `/v/1/audio1`, where `/v/1/video1` is sent.
    A folder with a word that nobody knows makes another video of such a name if
    the path has nothing else, or only a size or one digit behind the name, or a
