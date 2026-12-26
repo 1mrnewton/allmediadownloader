@@ -13,6 +13,9 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+# Asks the three systems to stay awake; without it, `unsafe` calls of ours on
+# macOS and Windows. The library alone: its `bin` feature is a program.
+keepawake = "0.6.1"
 # Says in the log that notifications are not shown.
 tracing.workspace = true
 
