@@ -1,7 +1,12 @@
 //! The sheet as a person uses it: with keys and a mouse, in a window that is
 //! never on screen.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use allmedia_core::FormatKind;
 use gpui::{
@@ -82,6 +87,7 @@ fn open_as<'a>(
         preset,
         can_remember: true,
         can_change_folder: true,
+        is_sudden: false,
     };
     change(&mut options);
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -304,6 +310,30 @@ fn escape_cancels_and_gives_the_focus_back(cx: &mut TestAppContext) {
     sheet.keys("escape escape");
     assert_eq!(sheet.events(), [SheetEvent::Cancel]);
     assert_eq!(sheet.focused(), Some(behind));
+}
+
+#[gpui::test]
+fn a_sheet_that_comes_up_suddenly_waits_to_be_seen(cx: &mut TestAppContext) {
+    let mut sheet = open(one(&["a"]), cx);
+    let came_up = |sheet: &mut Harness, at| {
+        sheet.sheet.update(sheet.cx, |sheet, _| sheet.came_up(at));
+    };
+    // Only just, however long this test takes to press a key.
+    let now = Instant::now() + Duration::from_secs(3600);
+    came_up(&mut sheet, now);
+    sheet.keys("enter escape");
+    sheet.click("primary");
+    assert_eq!(sheet.events(), []);
+    // The choice is no answer, and free.
+    sheet.keys("down");
+    let second = Some(Choice::Preset(Preset::UpTo(720)));
+    let chosen = sheet.sheet.read_with(sheet.cx, |sheet, _| sheet.chosen());
+    assert_eq!(chosen, second);
+
+    let long_ago = Instant::now() - Duration::from_secs(1);
+    came_up(&mut sheet, long_ago);
+    sheet.keys("enter");
+    assert!(matches!(sheet.events()[..], [SheetEvent::Download { .. }]));
 }
 
 #[gpui::test]

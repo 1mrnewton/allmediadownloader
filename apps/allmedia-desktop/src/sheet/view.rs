@@ -1,12 +1,17 @@
 //! The sheet on screen: a header and a footer that stay, and between them a
 //! body that scrolls.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, DismissEvent, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle, SharedString,
-    Stateful, Window, canvas, div, ease_out_quint, point, prelude::*, px, quadratic,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, DismissEvent, Div, Entity,
+    EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle,
+    SharedString, Stateful, Window, canvas, div, ease_out_quint, point, prelude::*, px, quadratic,
 };
 
 use super::{
@@ -35,6 +40,11 @@ const NO_VALUE: &str = "–";
 const TITLE_LINES: usize = 2;
 /// The button over the formats table, with room for its focus ring.
 const TABLE_BUTTON_ROW_H: f32 = CONTROL_SM + 2. * SP_4;
+
+/// How long a sheet that comes up suddenly takes no answer. What is pressed
+/// in that time was meant for what stood there before: the second half of a
+/// double click comes no later.
+const UNSEEN: Duration = Duration::from_millis(500);
 
 /// What the user did.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +98,9 @@ pub(crate) struct Options {
     /// Whether the download can go to another folder. If not, the folder is
     /// only shown.
     pub(crate) can_change_folder: bool,
+    /// It comes up without having been asked for just now: by itself, or in
+    /// the place of the sheet before.
+    pub(crate) is_sudden: bool,
 }
 
 /// The top of a group of rows in the body, as if the body were not scrolled.
@@ -107,6 +120,8 @@ pub(crate) struct FormatSheet {
     refused: bool,
     busy: bool,
     closing: bool,
+    /// When it came up, if it did so suddenly.
+    sudden: Option<Instant>,
     sound: Option<Entity<Select>>,
     subtitles: Option<Entity<Select>>,
 
@@ -157,6 +172,11 @@ impl FormatSheet {
         self.chosen.choice(&self.offer)
     }
 
+    /// It came up suddenly, at this time.
+    pub(crate) fn came_up(&mut self, at: Instant) {
+        self.sudden = Some(at);
+    }
+
     /// What each preset says it gives.
     pub(crate) fn facts(&self) -> Vec<String> {
         let presets = self.offer.presets.iter();
@@ -191,6 +211,7 @@ impl FormatSheet {
             refused: false,
             busy: false,
             closing: false,
+            sudden: options.is_sudden.then(Instant::now),
             sound: None,
             subtitles: None,
             panel: cx.focus_handle(),
@@ -405,6 +426,18 @@ impl FormatSheet {
         cx.notify();
     }
 
+    /// Whether an answer can be about this sheet: somebody has had the time to
+    /// see it.
+    pub(crate) fn is_seen(&self) -> bool {
+        self.sudden.is_none_or(|since| since.elapsed() >= UNSEEN)
+    }
+
+    /// Whether a press of Download or Cancel was meant for this sheet. Both
+    /// stand where those of the sheet before stood.
+    fn is_meant(&self, click: &ClickEvent) -> bool {
+        self.is_seen() && click.click_count() < 2
+    }
+
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.closing {
             cx.emit(SheetEvent::Cancel);
@@ -526,13 +559,15 @@ impl FormatSheet {
             "enter" => {
                 cx.stop_propagation();
                 // Held down since before the sheet opened, it is no answer.
-                if !event.is_held {
+                if !event.is_held && self.is_seen() {
                     self.act(cx);
                 }
             }
             "escape" => {
                 cx.stop_propagation();
-                self.cancel(window, cx);
+                if !event.is_held && self.is_seen() {
+                    self.cancel(window, cx);
+                }
             }
             _ => {}
         }
@@ -1095,7 +1130,11 @@ impl FormatSheet {
             .size(ButtonSize::Large)
             .min_width(BUTTON_MIN_W)
             .focus_handle(&self.cancel)
-            .on_press(cx.listener(|sheet, _, window, cx| sheet.cancel(window, cx)));
+            .on_press(cx.listener(|sheet, click, window, cx| {
+                if sheet.is_meant(click) {
+                    sheet.cancel(window, cx);
+                }
+            }));
         let settings = (self.message == Some(Message::NeedsFfmpeg)).then(|| {
             Button::new("settings", "Settings…")
                 .size(ButtonSize::Large)
@@ -1192,7 +1231,11 @@ impl FormatSheet {
             .disabled(!expired && self.ready().is_none())
             // While it fades out it looks as it was pressed.
             .busy(self.busy && !self.closing)
-            .on_press(cx.listener(|sheet, _, _, cx| sheet.act(cx)));
+            .on_press(cx.listener(|sheet, click, _, cx| {
+                if sheet.is_meant(click) {
+                    sheet.act(cx);
+                }
+            }));
         div().debug_selector(|| "primary".into()).child(button)
     }
 

@@ -17,6 +17,7 @@ use allmedia_extract::{
     types::{Playlist, PlaylistEntry},
 };
 use allmedia_testkit::{Page, serve_pages};
+use gpui::{MouseDownEvent, MouseUpEvent, Point};
 
 use super::*;
 use crate::{
@@ -257,7 +258,12 @@ impl Screen<'_> {
     fn until_sheet(&mut self, video: &str) -> Entity<FormatSheet> {
         self.until("the sheet", |view| view.choosing.is_open());
         assert_eq!(self.sheet_title().as_deref(), Some(video));
-        self.read(|view| view.choosing.sheet().unwrap())
+        let sheet = self.read(|view| view.choosing.sheet().unwrap());
+        // It takes no answer before anybody can have seen it.
+        while !sheet.read_with(self.cx, |sheet, _| sheet.is_seen()) {
+            self.a_while();
+        }
+        sheet
     }
 
     fn sheet_title(&mut self) -> Option<String> {
@@ -301,6 +307,26 @@ impl Screen<'_> {
         let at = point(banner.right() - px(48.), banner.center().y);
         self.cx.simulate_mouse_move(at, None, Modifiers::default());
         self.cx.simulate_click(at, Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    /// One click of several in a row, as the system counts them.
+    fn click_at(&mut self, position: Point<Pixels>, click_count: usize) {
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        self.cx.simulate_mouse_move(position, None, modifiers);
+        self.cx.simulate_event(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        });
+        self.cx.simulate_event(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+        });
         self.cx.run_until_parked();
     }
 
@@ -601,6 +627,34 @@ fn links_opened_together_are_asked_about_together(cx: &mut TestAppContext) {
         view.list.rows().len() == 1 && view.choosing.is_open()
     });
     screen.until_sheet("second");
+}
+
+#[gpui::test]
+fn a_double_click_answers_one_sheet_and_not_the_next(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_site("choose-double-click", cx);
+    let core = screen.read_core();
+    let links = ["first", "second"].map(|video| {
+        let link = screen.server.url_for(&format!("/watch/{video}"));
+        Link::new(link.to_string())
+    });
+    let refused = wait_for(add_each(&core, links.to_vec()), PATIENCE).unwrap();
+    assert!(refused.is_none());
+    screen.until_sheet("first");
+    let first = screen.until_waits("first");
+    let at = screen.place("primary").center();
+    screen.click_at(at, 1);
+    screen.until("the next sheet", |view| {
+        !view.list.waits(first) && view.choosing.is_open()
+    });
+    // Its Download stands where that of the first stood.
+    screen.click_at(at, 2);
+    let second = screen.until_waits("second");
+    screen.until_sheet("second");
+    screen.a_while();
+    assert_eq!(screen.state(second), Some("Choose quality"));
+    // The next press is about this one.
+    screen.click_at(at, 1);
+    screen.file(second);
 }
 
 #[gpui::test]
