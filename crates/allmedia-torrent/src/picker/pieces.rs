@@ -254,6 +254,8 @@ pub struct Picker {
     /// Requests that were closed and have not been cancelled yet.
     closed: Vec<(PeerKey, Block)>,
     looked: u64,
+    /// What [`next`](Self::next) went through apart from pieces.
+    other_steps: u64,
 }
 
 impl Picker {
@@ -311,6 +313,7 @@ impl Picker {
             banned: BTreeSet::new(),
             closed: Vec::new(),
             looked: 0,
+            other_steps: 0,
         };
         picker.apply_files();
         Ok(picker)
@@ -622,6 +625,7 @@ impl Picker {
             (true, true) => Fit::NotNow,
             (true, false) => Fit::Yes,
         };
+        self.other_steps += walk.catch_up(&self.order, |index| pieces.get(index));
         let best = walk.find(&self.order, Some(Stage::Asked), looked, fit)?;
         if table.mode == Mode::Sequential {
             return Some(best.index);
@@ -759,6 +763,9 @@ impl Picker {
             return None;
         }
         let mut walk = std::mem::replace(&mut known.walk, Walk::new());
+        if !known.choking {
+            self.other_steps += walk.catch_up(&self.order, |index| known.pieces.get(index));
+        }
         let mut looked = 0;
         let found = self.find_again(peer, now, &mut walk, &mut looked);
         self.looked += looked;
@@ -1163,6 +1170,14 @@ impl Picker {
         self.looked
     }
 
+    /// Everything that all calls of [`next`](Self::next) have gone through so
+    /// far, one by one: the pieces [looked at](Self::looked_at), and the
+    /// changes among them since the peer was asked last. For watching what
+    /// they cost.
+    pub fn steps(&self) -> u64 {
+        self.looked + self.other_steps
+    }
+
     // Keeping the parts in step.
 
     fn piece_count(&self) -> u32 {
@@ -1235,15 +1250,6 @@ impl Picker {
         }
         if let Some(after) = after {
             self.order.insert(after);
-        }
-        let holders = self.peers.values_mut();
-        for peer in holders.filter(|peer| peer.pieces.get(index)) {
-            if let Some(before) = &before {
-                peer.walk.withdraw(before);
-            }
-            if let Some(after) = after {
-                peer.walk.offer(after);
-            }
         }
     }
 

@@ -1,7 +1,7 @@
 //! The pieces that can be asked for, best first, and how each peer walks
 //! through them without looking at the same ones again and again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How far a piece has come, in the order the picker prefers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,39 +49,49 @@ impl Key {
 /// Every piece of which a block can be asked for.
 #[derive(Debug, Default)]
 pub(super) struct Order {
-    keys: BTreeSet<Key>,
+    /// Each with the number it was put there with, 0 if that was with all.
+    keys: BTreeMap<Key, u64>,
+    /// Those that were put there one by one, by that number.
+    recent: BTreeMap<u64, Key>,
+    /// The last number that was given to one.
+    latest: u64,
     /// Changes when the whole order is made anew.
     edition: u64,
 }
 
 impl Order {
     pub(super) fn insert(&mut self, key: Key) {
-        self.keys.insert(key);
+        self.remove(&key);
+        self.latest += 1;
+        self.keys.insert(key, self.latest);
+        self.recent.insert(self.latest, key);
     }
 
     pub(super) fn remove(&mut self, key: &Key) {
-        self.keys.remove(key);
+        if let Some(number) = self.keys.remove(key) {
+            self.recent.remove(&number);
+        }
     }
 
     /// Puts `keys` in place of all there were. Every [`Walk`] starts over.
     pub(super) fn replace(&mut self, keys: impl Iterator<Item = Key>) {
-        self.keys = keys.collect();
+        self.keys = keys.map(|key| (key, 0)).collect();
+        self.recent.clear();
         self.edition += 1;
     }
 
     /// True if a block is free in one of the pieces.
     pub(super) fn has_free(&self) -> bool {
-        self.keys
-            .first()
-            .is_some_and(|key| key.stage < Stage::Asked)
+        let first = self.keys.first_key_value();
+        first.is_some_and(|(key, _)| key.stage < Stage::Asked)
     }
 
     /// The pieces in `stage`, best first.
     pub(super) fn in_stage(&self, stage: Stage) -> impl Iterator<Item = Key> {
         self.keys
             .range(Key::start_of(stage)..)
+            .map(|(key, _)| *key)
             .take_while(move |key| key.stage == stage)
-            .copied()
     }
 }
 
@@ -107,13 +117,19 @@ const BEHIND_LIMIT: usize = 1024;
 /// peers have only the common ones. So the walk stays where it is between
 /// calls: a piece that was passed over is not looked at again.
 ///
-/// This holds between two calls: every piece in the order that the peer has
-/// is at `from` or after it, or in `behind`.
+/// Nobody tells the walk when a piece moves in the order, because there is one
+/// walk for each peer, and most of the peers may not be asked for anything in a
+/// long time. It [catches up](Self::catch_up) when it is needed.
+///
+/// This holds after that: every piece in the order that the peer has is at
+/// `from` or after it, or in `behind`.
 #[derive(Debug)]
 pub(super) struct Walk {
     edition: u64,
+    /// The last number in the order that the walk has caught up with.
+    seen: u64,
     from: Key,
-    /// The pieces before `from` that the peer has.
+    /// The pieces before `from` that the peer has. Some may have moved since.
     behind: BTreeSet<Key>,
     /// The walk leaves out pieces that others have begun.
     alone: bool,
@@ -123,6 +139,7 @@ impl Walk {
     pub(super) fn new() -> Self {
         Self {
             edition: 0,
+            seen: 0,
             from: Self::start(false),
             behind: BTreeSet::new(),
             alone: false,
@@ -145,6 +162,54 @@ impl Walk {
         self.behind.clear();
     }
 
+    /// Starts over if the whole order was made anew.
+    fn renew(&mut self, order: &Order) {
+        if self.edition != order.edition {
+            self.edition = order.edition;
+            self.restart(self.alone);
+        }
+    }
+
+    /// Takes note of the pieces that have moved in the order since the last
+    /// time, if the peer `has` them. Returns how many there were to go
+    /// through.
+    pub(super) fn catch_up(&mut self, order: &Order, has: impl Fn(u32) -> bool) -> u64 {
+        self.renew(order);
+        let mut steps = 0;
+        // One that is at the start has everything ahead of it.
+        if self.from > Self::start(self.alone) {
+            for (_, key) in order.recent.range(self.seen + 1..) {
+                steps += 1;
+                if *key < self.from && has(key.index) {
+                    if self.behind.len() >= BEHIND_LIMIT {
+                        steps += self.behind.len() as u64;
+                        self.tidy(order);
+                    }
+                    self.offer(*key);
+                }
+            }
+        }
+        self.seen = order.latest;
+        steps
+    }
+
+    /// Makes room in `behind`. If much of it is still where it was, the walk
+    /// goes back, or it would have to do this again soon.
+    fn tidy(&mut self, order: &Order) {
+        self.behind.retain(|key| order.keys.contains_key(key));
+        if self.behind.len() > BEHIND_LIMIT / 2 {
+            self.go_back();
+        }
+    }
+
+    /// Goes back to the first of the pieces in `behind`.
+    fn go_back(&mut self) {
+        if let Some(first) = self.behind.first() {
+            self.from = *first;
+        }
+        self.behind.clear();
+    }
+
     /// Takes note that the piece at `key`, which the peer has, is new there.
     pub(super) fn offer(&mut self, key: Key) {
         if key >= self.from || key < Self::start(self.alone) {
@@ -152,16 +217,13 @@ impl Walk {
         }
         self.behind.insert(key);
         if self.behind.len() > BEHIND_LIMIT {
-            if let Some(first) = self.behind.first() {
-                self.from = *first;
-            }
-            self.behind.clear();
+            self.go_back();
         }
     }
 
     /// Takes note that the piece at `key`, which the peer has, is no longer
     /// there.
-    pub(super) fn withdraw(&mut self, key: &Key) {
+    fn withdraw(&mut self, key: &Key) {
         if *key < self.from {
             self.behind.remove(key);
         }
@@ -169,7 +231,8 @@ impl Walk {
 
     /// The first piece in a stage before `end`, or in any stage without it,
     /// for which `fit` says yes. Counts in `looked` how many pieces it had to
-    /// look at.
+    /// look at. Without [`catch_up`](Self::catch_up) before it, it may pass
+    /// over some that have moved.
     pub(super) fn find(
         &mut self,
         order: &Order,
@@ -177,19 +240,27 @@ impl Walk {
         looked: &mut u64,
         mut fit: impl FnMut(u32) -> Fit,
     ) -> Option<Key> {
-        if self.edition != order.edition {
-            self.edition = order.edition;
-            self.restart(self.alone);
-        }
+        self.renew(order);
         let before_end = |key: &Key| end.is_none_or(|end| key.stage < end);
 
+        let mut moved = Vec::new();
+        let mut found = None;
         for key in self.behind.iter().take_while(|key| before_end(key)) {
             *looked += 1;
-            if fit(key.index) == Fit::Yes {
-                return Some(*key);
+            if !order.keys.contains_key(key) {
+                moved.push(*key);
+            } else if fit(key.index) == Fit::Yes {
+                found = Some(*key);
+                break;
             }
         }
-        for key in order.keys.range(self.from..) {
+        for key in &moved {
+            self.withdraw(key);
+        }
+        if found.is_some() {
+            return found;
+        }
+        for (key, _) in order.keys.range(self.from..) {
             if !before_end(key) {
                 self.from = *key;
                 return None;
@@ -206,7 +277,7 @@ impl Walk {
                 }
             }
         }
-        // Past the last one. Whatever is put there later comes as an offer.
+        // Past the last one. The walk catches up with what is put there later.
         self.from = Key {
             stage: Stage::Asked,
             urgency: u8::MAX,
@@ -320,6 +391,101 @@ mod tests {
         walk.restart(false);
         let found = walk.find(&order, None, &mut looked, |_| Fit::Yes);
         assert_eq!(found.map(|key| key.index), Some(9));
+    }
+
+    #[test]
+    fn the_walk_catches_up_with_what_has_moved() {
+        let mut order = untouched(100);
+        let mut walk = Walk::new();
+        let mut looked = 0;
+        walk.catch_up(&order, |_| true);
+        let has = |index| if index >= 50 { Fit::Yes } else { Fit::Lacks };
+        let found = walk.find(&order, None, &mut looked, has);
+        assert_eq!(found.map(|key| key.index), Some(50));
+
+        // Three move to the front, one of them twice, and one goes away.
+        for (index, stage) in [(60, Stage::Begun), (10, Stage::Begun), (61, Stage::Begun)] {
+            order.remove(&key(Stage::Untouched, 1, index));
+            order.insert(key(stage, 9, index));
+        }
+        order.remove(&key(Stage::Begun, 9, 60));
+        order.insert(key(Stage::Begun, 5, 60));
+        order.remove(&key(Stage::Begun, 9, 61));
+        looked = 0;
+        assert_eq!(walk.catch_up(&order, |index| index >= 50), 2);
+        assert_eq!(walk.behind.len(), 1);
+        let found = walk.find(&order, None, &mut looked, has);
+        assert_eq!((found, looked), (Some(key(Stage::Begun, 5, 60)), 1));
+
+        // It moves on without being asked for, and nobody says so.
+        order.remove(&key(Stage::Begun, 5, 60));
+        order.insert(key(Stage::Asked, 1, 60));
+        looked = 0;
+        assert_eq!(walk.catch_up(&order, |_| true), 1);
+        let found = walk.find(&order, None, &mut looked, has);
+        // The place that is empty now, and the piece after it.
+        assert_eq!((found.map(|key| key.index), looked), (Some(50), 2));
+        assert!(walk.behind.is_empty());
+        assert_eq!(walk.catch_up(&order, |_| true), 0);
+    }
+
+    #[test]
+    fn a_walk_that_starts_over_has_nothing_to_catch_up_with() {
+        let mut order = untouched(100);
+        let mut walk = Walk::new();
+        let mut looked = 0;
+        walk.catch_up(&order, |_| true);
+        walk.find(&order, None, &mut looked, |_| Fit::Lacks);
+        for index in 0..50 {
+            order.remove(&key(Stage::Untouched, 1, index));
+            order.insert(key(Stage::Begun, 1, index));
+        }
+        walk.restart(true);
+        assert_eq!(walk.catch_up(&order, |_| true), 0);
+        let found = walk.find(&order, None, &mut looked, |_| Fit::Yes);
+        assert_eq!(found.map(|key| key.index), Some(50));
+        order.replace((0..100).map(|index| key(Stage::Untouched, 1, index)));
+        assert_eq!(walk.catch_up(&order, |_| true), 0);
+        let found = walk.find(&order, None, &mut looked, |_| Fit::Yes);
+        assert_eq!(found.map(|key| key.index), Some(0));
+    }
+
+    #[test]
+    fn places_that_are_empty_do_not_send_the_walk_back() {
+        let mut order = untouched(5000);
+        let mut walk = Walk::new();
+        let mut looked = 0;
+        walk.catch_up(&order, |_| true);
+        walk.find(&order, None, &mut looked, |_| Fit::Lacks);
+        // Each piece is begun and done, one after the other.
+        for index in 0..5000 {
+            order.remove(&key(Stage::Untouched, 1, index));
+            order.insert(key(Stage::Begun, 1, index));
+            walk.catch_up(&order, |_| true);
+            order.remove(&key(Stage::Begun, 1, index));
+        }
+        let end = walk.from;
+        assert_eq!(end.stage, Stage::Asked);
+        assert!(walk.behind.len() <= BEHIND_LIMIT);
+        looked = 0;
+        assert_eq!(walk.find(&order, None, &mut looked, |_| Fit::Yes), None);
+        assert!(looked <= BEHIND_LIMIT as u64 && walk.behind.is_empty());
+
+        // As many as are there do.
+        order.replace((0..5000).map(|index| key(Stage::Untouched, 1, index)));
+        walk.catch_up(&order, |_| true);
+        walk.find(&order, None, &mut looked, |_| Fit::Lacks);
+        for index in 0..2000 {
+            order.remove(&key(Stage::Untouched, 1, index));
+            order.insert(key(Stage::Begun, 1, index));
+        }
+        walk.catch_up(&order, |_| true);
+        assert!(walk.from < end && walk.behind.len() <= BEHIND_LIMIT);
+        for index in 0..2000 {
+            let found = walk.find(&order, None, &mut looked, |_| Fit::Yes);
+            assert_eq!(found.map(|key| key.index), Some(index));
+            order.remove(&key(Stage::Begun, 1, index));
+        }
     }
 
     #[test]
