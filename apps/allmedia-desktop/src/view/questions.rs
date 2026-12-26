@@ -213,13 +213,13 @@ impl Questions {
         let mut next = VecDeque::from(ids);
         self.round = next.pop_front().map(|now| Round { now, next, opened });
         let (id, _) = self.now()?;
-        self.is_asked(id);
+        self.take_out_of_batch(id);
         Some(id)
     }
 
     /// Somebody has a sheet for it before the rest of its batch was read. So
     /// none opens by itself for it any more.
-    fn is_asked(&mut self, id: JobId) {
+    fn take_out_of_batch(&mut self, id: JobId) {
         for batch in &mut self.batches {
             batch.links.retain(|link| link.0 != id);
         }
@@ -238,7 +238,7 @@ impl Questions {
             if waits(id) {
                 round.now = id;
                 self.round = Some(round);
-                self.is_asked(id);
+                self.take_out_of_batch(id);
                 return self.now();
             }
         }
