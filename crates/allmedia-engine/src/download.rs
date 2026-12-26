@@ -9,7 +9,10 @@ use std::{
 
 use allmedia_net::{HostLimiter, HostPermit, Net, NetResponse, StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -19,7 +22,7 @@ use crate::{
     probe::{self, content_range_start, content_range_total},
     room,
     segments::SegmentIdx,
-    traffic::{Refusal, Refused, Traffic},
+    traffic::{Doubt, MAX_REPEATS, Refusal, Refused, Traffic},
 };
 
 /// Tuning for one download.
@@ -84,6 +87,11 @@ pub struct ResumeState {
     /// ones on resume, the file changed and the download starts over.
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// The server sends another ETag with every reply, so `etag` is `None`
+    /// and says nothing. The file is then known by its size and date alone,
+    /// and without a date the download starts over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub etag_varies: bool,
     pub segments: Vec<Segment>,
 }
 
@@ -94,6 +102,12 @@ impl ResumeState {
 
     /// Same file on the server as when this state was saved?
     fn matches(&self, info: &ProbeInfo) -> bool {
+        if self.etag_varies {
+            let dated = self.last_modified.is_some();
+            return info.total == Some(self.total)
+                && dated
+                && self.last_modified == info.last_modified;
+        }
         let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
             (Some(a), Some(b)) => a == b,
             _ => true, // a server that never sent one can't contradict us
@@ -114,8 +128,10 @@ pub enum Outcome {
         path: PathBuf,
         bytes: u64,
     },
-    /// Stopped by [`DownloadHandle::pause`]. `None` means the server doesn't
-    /// support ranges, so the next attempt starts from zero.
+    /// Stopped by [`DownloadHandle::pause`]. `None` means the next attempt
+    /// starts from zero: the server doesn't support ranges, or the pause came
+    /// before anything was known about the file. A pause that early returns
+    /// the state the download was to resume from, if it was given one.
     Paused(Option<ResumeState>),
 }
 
@@ -188,6 +204,15 @@ impl Engine {
     }
 
     /// Size, range support and filename, without downloading the file.
+    ///
+    /// If the server refuses with a 403 it is asked again after 0.5, 1 and 2
+    /// seconds, because it may allow one connection only and still count the
+    /// last one. So a link that is really dead takes 3.5 seconds. A 429 or
+    /// 503 is repeated by [`Net`] as its [`RetryPolicy`] says: by default
+    /// with the same waits, or those the server asks for in `Retry-After`, up
+    /// to 30 seconds each. Drop the future to stop waiting.
+    ///
+    /// [`RetryPolicy`]: allmedia_net::RetryPolicy
     pub async fn probe(&self, source: &dyn Source) -> Result<ProbeInfo, EngineError> {
         let req = source.request().await?;
         probe::probe(&self.net, &req).await
@@ -317,11 +342,44 @@ enum Signal {
 #[derive(Debug, Clone)]
 struct FileMeta {
     total: u64,
+    /// `None` also if it turned out to be [`EtagTrust::Useless`].
     etag: Option<String>,
     last_modified: Option<String>,
+    trust: EtagTrust,
 }
 
-/// The validators of one response, for [`FileMeta::difference`].
+/// How far another ETag proves that the file is another one.
+///
+/// Most servers send one ETag for one file. Some make up a new one for every
+/// reply, and there it proves nothing. The two are told apart by the first
+/// answers of a download. As soon as one repeats the known ETag, the server
+/// is of the first kind for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EtagTrust {
+    /// Only one answer has named the ETag so far. `other` is one that a
+    /// later answer named instead.
+    New { other: Option<String> },
+    /// Two answers agreed on it, or there are bytes of the file it names
+    /// from before a pause. Another one means another file.
+    Proven,
+    /// The server sends another one with every reply.
+    Useless,
+}
+
+/// What [`FileMeta::compare`] finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Compared {
+    /// Nothing says that it is another file.
+    Same,
+    /// The server has another file now; the text says what differs.
+    Changed(String),
+    /// Another ETag, and it can't be told yet whether that means anything.
+    /// The next answer decides: if it has the other ETag again, the file
+    /// changed, which the text says.
+    Unsure(String),
+}
+
+/// The validators of one response, for [`FileMeta::compare`].
 #[derive(Debug, Default, Clone, Copy)]
 struct Seen<'a> {
     total: Option<u64>,
@@ -333,14 +391,38 @@ struct Seen<'a> {
 }
 
 impl FileMeta {
-    /// Compares a range response with the file this download started with.
-    /// `Some(what differs)` means the server now has another file. Only what
-    /// both sides sent is compared: a missing header proves nothing.
-    fn difference(&self, seen: Seen<'_>) -> Option<String> {
+    /// The file as the probe saw it. With `resumed`, there are bytes of it
+    /// from before a pause: a validator the server didn't repeat this time
+    /// is kept, for the checks below and for the next pause.
+    fn new(total: u64, info: &ProbeInfo, resumed: Option<&ResumeState>) -> Self {
+        let saved =
+            |pick: fn(&ResumeState) -> &Option<String>| resumed.and_then(|r| pick(r).clone());
+        let last_modified = info
+            .last_modified
+            .clone()
+            .or_else(|| saved(|r| &r.last_modified));
+        let etag = info.etag.clone().or_else(|| saved(|r| &r.etag));
+        let (etag, trust) = match resumed {
+            Some(r) if r.etag_varies => (None, EtagTrust::Useless),
+            Some(r) if r.etag.is_some() => (etag, EtagTrust::Proven),
+            _ => (etag, EtagTrust::New { other: None }),
+        };
+        Self {
+            total,
+            etag,
+            last_modified,
+            trust,
+        }
+    }
+
+    /// Compares a range response with the file this download started with,
+    /// and learns from it what the server's ETags are worth. Only what both
+    /// sides sent is compared: a missing header proves nothing.
+    fn compare(&mut self, seen: Seen<'_>) -> Compared {
         if let Some(total) = seen.total
             && total != self.total
         {
-            return Some(format!(
+            return Compared::Changed(format!(
                 "its size was {} bytes and is now {total}",
                 self.total
             ));
@@ -349,8 +431,30 @@ impl FileMeta {
             // The ETag is the better validator: when it's there it decides,
             // and the date isn't looked at (mirrors of one file often
             // agree on the ETag but not on the date).
-            return (!same_etag(ours, theirs))
-                .then(|| format!("its ETag was {ours} and is now {theirs}"));
+            if same_etag(ours, theirs) {
+                self.trust = EtagTrust::Proven;
+                return Compared::Same;
+            }
+            let what = format!("its ETag was {ours} and is now {theirs}");
+            let EtagTrust::New { other } = &mut self.trust else {
+                return Compared::Changed(what);
+            };
+            match self.last_modified.as_deref() {
+                // A date from before this answer that stayed the same: it is
+                // the ETag that means nothing.
+                Some(date) if seen.last_modified == Some(date) && seen.date != Some(date) => {}
+                _ => match other {
+                    // Three answers, three ETags.
+                    Some(other) if !same_etag(other, theirs) => {}
+                    _ => {
+                        *other = Some(theirs.to_owned());
+                        return Compared::Unsure(what);
+                    }
+                },
+            }
+            info!("server sends another ETag with every reply; going by size and date");
+            self.etag = None;
+            self.trust = EtagTrust::Useless;
         }
         if let (Some(ours), Some(theirs)) = (self.last_modified.as_deref(), seen.last_modified)
             && ours != theirs
@@ -358,11 +462,11 @@ impl FileMeta {
             // date says nothing about the file, so it can't condemn it.
             && seen.date != Some(theirs)
         {
-            return Some(format!(
+            return Compared::Changed(format!(
                 "it was last modified {ours} and is now dated {theirs}"
             ));
         }
-        None
+        Compared::Same
     }
 }
 
@@ -385,7 +489,8 @@ fn same_etag(a: &str, b: &str) -> bool {
 #[derive(Debug)]
 struct Shared {
     table: Mutex<Option<SegmentTable>>,
-    /// Size and validators from the probe, for building a `ResumeState`.
+    /// The file as the probe saw it, and what range responses have shown
+    /// about it since. Each of them is checked against this.
     meta: Mutex<Option<FileMeta>>,
     /// Bytes written to disk.
     downloaded: AtomicU64,
@@ -423,14 +528,31 @@ impl Shared {
             total,
             etag,
             last_modified,
+            trust,
         } = meta?;
         let segments = self.table().as_ref()?.segments();
         Some(ResumeState {
             total,
             etag,
             last_modified,
+            etag_varies: trust == EtagTrust::Useless,
             segments,
         })
+    }
+
+    /// Whether an answer comes from the file this download started with
+    /// ([`check_partial`]).
+    fn check(
+        &self,
+        answer: &Answer<'_>,
+        expected_start: u64,
+        sent_if_range: bool,
+    ) -> Result<(), FetchError> {
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = meta
+            .as_mut()
+            .expect("the file is known before workers start");
+        check_partial(answer, expected_start, meta, sent_if_range)
     }
 
     fn signal(&self) -> Signal {
@@ -500,10 +622,20 @@ async fn run(
     request: DownloadRequest,
     shared: Arc<Shared>,
 ) -> Result<Outcome, EngineError> {
-    let req = request.source.request().await?;
-    let info = match request.probe.clone() {
-        Some(info) => info,
-        None => probe::probe(&engine.net, &req).await?,
+    let look = async {
+        let req = request.source.request().await?;
+        let info = match request.probe.clone() {
+            Some(info) => info,
+            None => probe::probe(&engine.net, &req).await?,
+        };
+        Ok::<_, EngineError>((req, info))
+    };
+    let mut signal = shared.signal.subscribe();
+    let (req, info) = tokio::select! {
+        biased;
+        // Nothing was done yet: what there was to resume is still there.
+        _ = stopped(&mut signal) => return Ok(Outcome::Paused(request.resume)),
+        found = look => found?,
     };
     if let Some(total) = info.total {
         shared.total.store(total, Ordering::Relaxed);
@@ -538,15 +670,15 @@ struct Ctx {
     /// they wait where the download is then: a fresh link can be on another
     /// host.
     refreshing: watch::Sender<bool>,
+    /// The generation of the link in use, for [`Workers`].
+    generation: watch::Sender<u64>,
     file: PartFile,
     shared: Arc<Shared>,
     options: DownloadOptions,
     /// This download's part of the engine-wide speed limit.
     global: RateShare,
-    /// The file as the probe saw it (on a resume, with the validators saved
-    /// at the pause where the probe had none). Every range response is
-    /// checked against it.
-    meta: FileMeta,
+    /// The size of the file.
+    total: u64,
 }
 
 /// The request connections use now. `generation` goes up on each refresh,
@@ -569,12 +701,6 @@ struct Current {
 
 const MAX_REFRESHES: u32 = 3;
 
-/// How often a refused request is repeated when it is not clear that the
-/// link has expired ([`Refusal::Doubtful`]). A server that caps connections
-/// takes a moment to notice that one was closed, and until then refuses the
-/// one that follows it.
-const MAX_DOUBTS: u32 = 3;
-
 enum SegmentEnd {
     /// This segment has nothing left (finished, or its end moved by a steal).
     Done,
@@ -582,8 +708,12 @@ enum SegmentEnd {
     Stopped,
     /// The server refused another connection (429, 503, or 403 for the link
     /// the others use) while others are still downloading. This connection
-    /// steps aside for good; the rest carry on and take over its range.
-    Yield,
+    /// steps aside for as long as the link lasts; the rest carry on and take
+    /// over its range.
+    Yield {
+        /// The link that was refused.
+        generation: u64,
+    },
     /// The connection was given to another download on the same host, which
     /// was waiting for its share. The range stays claimable; this
     /// connection comes back when the host has a slot for it again.
@@ -598,11 +728,14 @@ enum FetchError {
     },
     /// The server answered 403: an expired link, or one connection too many.
     Refused(Refused),
-    /// The server answered `If-Range` with the whole file, but named no
-    /// ETag and nothing else that differs from our file: it has no ETag for
-    /// it, so it couldn't confirm ours. Not a changed file; ask again
-    /// without `If-Range`.
+    /// The server answered `If-Range` with the whole file, but nothing it
+    /// said about that file differs from ours: it has no ETag for it, or it
+    /// doesn't compare. Not a changed file; ask again without `If-Range`.
     Unconfirmed,
+    /// The answer has another ETag than the first one, and nothing shows yet
+    /// whether the file changed or the server sends another one every time.
+    /// Asking again tells ([`Compared::Unsure`]).
+    AnotherEtag(String),
     Other(EngineError),
 }
 
@@ -670,18 +803,9 @@ async fn run_segmented(
         .downloaded
         .store(table.downloaded(), Ordering::Relaxed);
     *shared.table() = Some(table);
-    // A resumed download keeps a validator the server didn't repeat this
-    // time, so it isn't lost for the checks below or for the next pause.
-    let saved = |pick: fn(&ResumeState) -> &Option<String>| resumed.and_then(|r| pick(r).clone());
-    let meta = FileMeta {
-        total,
-        etag: info.etag.clone().or_else(|| saved(|r| &r.etag)),
-        last_modified: info
-            .last_modified
-            .clone()
-            .or_else(|| saved(|r| &r.last_modified)),
-    };
-    *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta.clone());
+    let meta = FileMeta::new(total, info, resumed);
+    let etag_varies = meta.trust == EtagTrust::Useless;
+    *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
 
     let ctx = Arc::new(Ctx {
         engine: engine.clone(),
@@ -694,21 +818,28 @@ async fn run_segmented(
             if_range: info
                 .etag
                 .as_deref()
+                .filter(|_| !etag_varies)
                 .and_then(strong_etag)
                 .map(str::to_owned),
             seat: Arc::new(Seat::take(&engine.net, &info.url)?),
         }),
         refreshing: watch::Sender::new(false),
+        generation: watch::Sender::new(0),
         file: file.clone(),
         shared: shared.clone(),
         options: opts.clone(),
         global: engine.global_limit.share(),
-        meta,
+        total,
     });
 
+    let mut workers = Workers {
+        ctx: ctx.clone(),
+        running: JoinSet::new(),
+        next_id: 0,
+    };
     let mut connections = opts.connections.max(1);
     loop {
-        run_workers(&ctx, connections).await?;
+        workers.run(connections).await?;
         if shared.with_table(|t| t.is_complete()) {
             break;
         }
@@ -723,6 +854,7 @@ async fn run_segmented(
         debug!("no connection left before the last byte; going on with one");
         connections = 1;
     }
+    drop(workers);
     drop(ctx);
 
     let path = file
@@ -734,22 +866,64 @@ async fn run_segmented(
     Ok(Outcome::Completed { path, bytes: total })
 }
 
-/// Runs `connections` workers until all have stopped. The first error in
-/// their order is the download's.
-async fn run_workers(ctx: &Arc<Ctx>, connections: usize) -> Result<(), EngineError> {
-    let workers: Vec<_> = (0..connections)
-        .map(|id| tokio::spawn(worker(ctx.clone(), id)))
-        .collect();
-    let mut first_error = None;
-    for w in workers {
-        let result = w
-            .await
-            .unwrap_or_else(|e| Err(EngineError::Io(std::io::Error::other(e))));
-        if let Err(e) = result {
-            first_error.get_or_insert(e);
+/// The connections of a download.
+struct Workers {
+    ctx: Arc<Ctx>,
+    running: JoinSet<Result<Left, EngineError>>,
+    /// No two workers ever have the same number: a range belongs to one, and
+    /// so does the right to ask while the others wait.
+    next_id: usize,
+}
+
+/// A worker has stopped, and nothing failed.
+struct Left {
+    /// The link it had to do with last.
+    generation: u64,
+}
+
+impl Workers {
+    fn spawn(&mut self) {
+        self.running.spawn(worker(self.ctx.clone(), self.next_id));
+        self.next_id += 1;
+    }
+
+    /// Starts so many workers and returns when all have stopped. The first
+    /// error is the download's.
+    ///
+    /// Workers leave when the server wants fewer connections. When there is
+    /// a fresh link all of them come back: a link that expired while old
+    /// connections still delivered looked like such a server, and a server
+    /// that really is one says it again.
+    async fn run(&mut self, connections: usize) -> Result<(), EngineError> {
+        let all = self.ctx.options.connections.max(1);
+        let mut fresh = self.ctx.generation.subscribe();
+        for _ in 0..connections {
+            self.spawn();
+        }
+        let mut failed = None;
+        loop {
+            let left = tokio::select! {
+                Ok(()) = fresh.changed() => {
+                    for _ in self.running.len()..all {
+                        self.spawn();
+                    }
+                    continue;
+                }
+                left = self.running.join_next() => match left {
+                    Some(left) => left,
+                    None => return failed.map_or(Ok(()), Err),
+                },
+            };
+            match left.unwrap_or_else(|e| Err(EngineError::Io(std::io::Error::other(e)))) {
+                // It was still counted as running when the fresh link came.
+                Ok(left) if left.generation < *self.ctx.generation.borrow() => self.spawn(),
+                Ok(_) => {}
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
     }
-    first_error.map_or(Ok(()), Err)
 }
 
 /// A resume may only trust its saved segments if the part file they were
@@ -758,18 +932,33 @@ fn part_file_is_intact(path: &std::path::Path, total: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == total)
 }
 
-async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
+/// Hands over what a worker has to itself when it stops, however it does.
+struct LetGo<'a>(&'a Traffic, usize);
+
+impl Drop for LetGo<'_> {
+    fn drop(&mut self) {
+        self.0.let_go(self.1);
+    }
+}
+
+async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
+    let _let_go = LetGo(&ctx.shared.traffic, id);
+    let left = || {
+        Ok(Left {
+            generation: *ctx.generation.borrow(),
+        })
+    };
     let mut signal = ctx.shared.signal.subscribe();
     let mut claimable = ctx.shared.claimable.subscribe();
     loop {
         if ctx.shared.signal() != Signal::Run {
-            return Ok(());
+            return left();
         }
         // A connection is asked for only when there is a range to use it
         // on: a download that waits for a slot makes the others on its host
         // give one up.
         if !ctx.shared.with_table(|t| t.claimable()) {
-            return Ok(()); // nothing left worth taking
+            return left(); // nothing left worth taking
         }
         // The slot comes before the range: while this connection waits for
         // its turn on the host, the others can still take every range.
@@ -780,36 +969,37 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
             // must not wait for a slot it has no use for, and nobody
             // should give a connection up for it.
             _ = nothing_to_claim(&mut claimable) => continue,
-            slot = connection(&ctx, &mut signal) => slot,
+            slot = connection(&ctx, id, &mut signal) => slot,
         };
         let slot = match slot {
             Ok(Some(slot)) => slot,
-            Ok(None) => return Ok(()), // paused or aborted
+            Ok(None) => return left(), // paused or aborted
             Err(e) => {
                 ctx.shared.signal.send_replace(Signal::Abort);
                 return Err(e);
             }
         };
         let Some(idx) = ctx.shared.with_table(|t| t.claim(id)) else {
-            return Ok(()); // the others took it meanwhile
+            return left(); // the others took it meanwhile
         };
-        let result = drive_segment(&ctx, idx, slot).await;
+        let result = drive_segment(&ctx, id, idx, slot).await;
         ctx.shared.with_table(|t| t.release(idx));
+        ctx.shared.traffic.let_go(id);
         match result {
             Ok(SegmentEnd::Done) => {}
-            Ok(SegmentEnd::Stopped) => return Ok(()),
+            Ok(SegmentEnd::Stopped) => return left(),
             Ok(SegmentEnd::Shared) => {
                 debug!(
                     worker = id,
                     "gave a connection to another download on this host"
                 );
             }
-            Ok(SegmentEnd::Yield) => {
+            Ok(SegmentEnd::Yield { generation }) => {
                 info!(
                     worker = id,
                     "server limits connections; continuing with fewer"
                 );
-                return Ok(());
+                return Ok(Left { generation });
             }
             Err(e) => {
                 ctx.shared.signal.send_replace(Signal::Abort);
@@ -819,15 +1009,24 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<(), EngineError> {
     }
 }
 
-/// Waits for a connection slot on the host the download fetches from. When a
-/// fresh link is asked for meanwhile, it leaves that host's queue, and waits
-/// again on the host of the new link. `None`: paused or aborted.
+/// Waits until `worker` may send a request ([`Traffic::turn`]), and then for a
+/// connection slot on the host the download fetches from. When a fresh link
+/// is asked for meanwhile, it leaves that host's queue, and waits again on
+/// the host of the new link. `None`: paused or aborted.
 async fn connection(
     ctx: &Ctx,
+    worker: usize,
     signal: &mut watch::Receiver<Signal>,
 ) -> Result<Option<Slot>, EngineError> {
     let mut refreshing = ctx.refreshing.subscribe();
     loop {
+        // Before the slot, not with it in hand: the one whose turn it is may
+        // need it.
+        tokio::select! {
+            biased;
+            _ = stopped(signal) => return Ok(None),
+            _ = ctx.shared.traffic.turn(worker) => {}
+        }
         // Marked as seen before the seat is read: a refresh that starts
         // after this point ends the wait below, even if it is over by then.
         refreshing.borrow_and_update();
@@ -853,7 +1052,12 @@ async fn connection(
 /// Downloads one segment to the end, retrying transient failures and
 /// refreshing an expired link. `slot` is the host slot for the first
 /// request; a retry waits for one of its own.
-async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<SegmentEnd, EngineError> {
+async fn drive_segment(
+    ctx: &Ctx,
+    worker: usize,
+    idx: SegmentIdx,
+    slot: Slot,
+) -> Result<SegmentEnd, EngineError> {
     let mut slot = Some(slot);
     let cursor = || ctx.shared.with_table(|t| t.segment(idx).cursor());
     // Failures in a row. A failure after the segment moved forward is a
@@ -861,12 +1065,11 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
     // still gets the whole file, however long it is.
     let mut failures = 0;
     let mut cursor_at_failure = cursor();
-    // Refusals in a row that may or may not mean that the link has expired.
-    let mut doubts = 0;
-    let mut cursor_at_doubt = cursor();
     let mut signal = ctx.shared.signal.subscribe();
+    let mut asked_about_etag = false;
     loop {
-        let expired = match fetch_segment(ctx, idx, slot.take()).await {
+        let generation = *ctx.generation.borrow();
+        let expired = match fetch_segment(ctx, worker, idx, slot.take()).await {
             Ok(end) => return Ok(end),
             Err(FetchError::Expired { generation }) => generation,
             Err(FetchError::Refused(refused)) => {
@@ -877,32 +1080,44 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
                     _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
                     refusal = ctx.shared.traffic.judge(refused) => refusal,
                 };
-                if cursor() > cursor_at_doubt {
-                    doubts = 0;
-                    cursor_at_doubt = cursor();
-                }
-                match refusal {
-                    Refusal::Cap => return Ok(SegmentEnd::Yield),
-                    Refusal::Doubtful if doubts < MAX_DOUBTS => {
-                        doubts += 1;
-                        debug!(segment = idx, doubts, "refused with nobody else at work");
-                        let wait = retry_wait(ctx.options.retry_delay, doubts);
-                        if wait_or_stop(ctx, wait).await {
+                let Refused { generation, .. } = refused;
+                let repeats = match refusal {
+                    Refusal::Cap => return Ok(SegmentEnd::Yield { generation }),
+                    Refusal::Doubtful { repeats } => repeats,
+                };
+                match ctx.shared.traffic.doubt(worker, generation, repeats) {
+                    Doubt::Repeat(n) => {
+                        debug!(segment = idx, n, "refused with nobody else at work");
+                        let wait = retry_wait(ctx.options.retry_delay, n);
+                        if wait_or_stop(&ctx.shared, wait).await {
                             return Ok(SegmentEnd::Stopped);
                         }
                         continue;
                     }
-                    Refusal::Doubtful | Refusal::Expired => {
-                        doubts = 0;
-                        refused.generation
-                    }
+                    // The next request waits for its turn.
+                    Doubt::Wait => continue,
+                    Doubt::Over => generation,
                 }
             }
             // Can't loop: the next request goes out without `If-Range`, and
             // only an answer to that header ends here.
             Err(FetchError::Unconfirmed) => {
-                info!("server has no ETag for the file; range requests go on without If-Range");
-                ctx.current.lock().await.if_range = None;
+                info!("server can't confirm the ETag; range requests go on without If-Range");
+                if without_if_range(ctx, &mut signal).await {
+                    return Ok(SegmentEnd::Stopped);
+                }
+                continue;
+            }
+            // Not again: two answers with the other ETag are what a changed
+            // file looks like.
+            Err(FetchError::AnotherEtag(what)) if asked_about_etag => {
+                return Err(EngineError::file_changed(what));
+            }
+            Err(FetchError::AnotherEtag(_)) => {
+                asked_about_etag = true;
+                if without_if_range(ctx, &mut signal).await {
+                    return Ok(SegmentEnd::Stopped);
+                }
                 continue;
             }
             Err(FetchError::Other(e)) if e.is_transient() => {
@@ -916,7 +1131,7 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
                         others = ctx.shared.traffic.others_receive() => others,
                     };
                     if others {
-                        return Ok(SegmentEnd::Yield);
+                        return Ok(SegmentEnd::Yield { generation });
                     }
                 }
                 let now = cursor();
@@ -930,7 +1145,7 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
                 failures += 1;
                 let wait = retry_wait(ctx.options.retry_delay, failures);
                 warn!(segment = idx, error = %e, failures, "connection failed, retrying");
-                if wait_or_stop(ctx, wait).await {
+                if wait_or_stop(&ctx.shared, wait).await {
                     return Ok(SegmentEnd::Stopped);
                 }
                 continue;
@@ -941,7 +1156,21 @@ async fn drive_segment(ctx: &Ctx, idx: SegmentIdx, slot: Slot) -> Result<Segment
         tokio::select! {
             biased;
             _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
-            refreshed = refresh(ctx, expired) => refreshed?,
+            refreshed = refresh(ctx, worker, expired) => refreshed?,
+        }
+    }
+}
+
+/// Leaves `If-Range` out of the requests from now on. Returns `true` if the
+/// download was stopped first: another connection can hold the lock for as
+/// long as the source takes to find a fresh link.
+async fn without_if_range(ctx: &Ctx, signal: &mut watch::Receiver<Signal>) -> bool {
+    tokio::select! {
+        biased;
+        _ = stopped(signal) => true,
+        mut current = ctx.current.lock() => {
+            current.if_range = None;
+            false
         }
     }
 }
@@ -984,8 +1213,8 @@ async fn asking_for_a_link(rx: &mut watch::Receiver<bool>) {
 }
 
 /// Sleeps, but wakes early on pause/abort. Returns `true` if stopped.
-async fn wait_or_stop(ctx: &Ctx, wait: Duration) -> bool {
-    let mut rx = ctx.shared.signal.subscribe();
+async fn wait_or_stop(shared: &Shared, wait: Duration) -> bool {
+    let mut rx = shared.signal.subscribe();
     tokio::select! {
         _ = tokio::time::sleep(wait) => false,
         _ = stopped(&mut rx) => true,
@@ -1008,7 +1237,7 @@ impl Drop for RefreshGuard<'_> {
     }
 }
 
-async fn refresh(ctx: &Ctx, seen: u64) -> Result<(), EngineError> {
+async fn refresh(ctx: &Ctx, worker: usize, seen: u64) -> Result<(), EngineError> {
     let mut cur = ctx.current.lock().await;
     if cur.generation != seen {
         return Ok(()); // another connection already refreshed it
@@ -1028,11 +1257,15 @@ async fn refresh(ctx: &Ctx, seen: u64) -> Result<(), EngineError> {
     cur.req = fresh;
     cur.generation += 1;
     cur.refreshes += 1;
+    // Before the lock is dropped, so nobody uses the new link out of turn.
+    ctx.shared.traffic.refreshed(worker, cur.generation);
+    ctx.generation.send_replace(cur.generation);
     Ok(())
 }
 
 async fn fetch_segment(
     ctx: &Ctx,
+    worker: usize,
     idx: SegmentIdx,
     mut slot: Option<Slot>,
 ) -> Result<SegmentEnd, FetchError> {
@@ -1049,12 +1282,12 @@ async fn fetch_segment(
     // between the grant and here) is given back, and the wait starts again
     // where the download is now. Otherwise the request would take a slot
     // of the new host that isn't counted as this download's.
-    let (req, url, generation, if_range, Slot { seat, permit }) = loop {
+    let (req, url, generation, if_range, mut connection, Slot { seat, permit }) = loop {
         // From here to the end of the round the slot is held; a round that
         // doesn't end in a request gives it back.
         let held = match slot.take() {
             Some(held) => held,
-            None => match connection(ctx, &mut signal).await? {
+            None => match connection(ctx, worker, &mut signal).await? {
                 Some(slot) => slot,
                 None => return Ok(SegmentEnd::Stopped),
             },
@@ -1088,12 +1321,18 @@ async fn fetch_segment(
             // them all, the two would wait for each other for ever.
             _ = asking_for_a_link(&mut refreshing) => continue,
         };
-        if Arc::ptr_eq(&held.seat, &cur.seat) {
+        if !Arc::ptr_eq(&held.seat, &cur.seat) {
+            continue;
+        }
+        // Counted from here on. If it is another one's turn by now, the slot
+        // is given back as well.
+        if let Some(connection) = ctx.shared.traffic.ask(cur.generation, worker) {
             break (
                 cur.req.clone(),
                 cur.url.clone(),
                 cur.generation,
                 cur.if_range.clone(),
+                connection,
                 held,
             );
         }
@@ -1116,7 +1355,6 @@ async fn fetch_segment(
     }
     // Connecting, TLS and the HTTP layer's own retries can take a while, so
     // pause must be able to interrupt them, not only the body transfer.
-    let mut connection = ctx.shared.traffic.ask(generation);
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
@@ -1132,7 +1370,8 @@ async fn fetch_segment(
     };
     // Before a single byte of the body is read: is this still our file?
     let answer = Answer::of(&res);
-    check_partial(&answer, seg.cursor(), &ctx.meta, if_range.is_some())?;
+    ctx.shared
+        .check(&answer, seg.cursor(), if_range.is_some())?;
     debug!(segment = idx, %range, "connection open");
 
     let mut buf = Vec::with_capacity(ctx.options.write_buffer);
@@ -1272,7 +1511,7 @@ async fn flush(ctx: &Ctx, idx: SegmentIdx, buf: &mut Vec<u8>) -> Result<bool, En
         if let Err(e) = ctx.file.write_at(offset, data).await {
             ctx.shared.with_table(|t| t.release(idx));
             let written = ctx.shared.downloaded.load(Ordering::Relaxed);
-            let missing = ctx.meta.total.saturating_sub(written);
+            let missing = ctx.total.saturating_sub(written);
             return Err(room::write_error(e, ctx.file.path(), missing));
         }
         ctx.shared.with_table(|t| t.commit(idx, len));
@@ -1324,24 +1563,26 @@ impl<'a> Answer<'a> {
 fn check_partial(
     answer: &Answer<'_>,
     expected_start: u64,
-    meta: &FileMeta,
+    meta: &mut FileMeta,
     sent_if_range: bool,
 ) -> Result<(), FetchError> {
+    let mut same_file = |total| match meta.compare(answer.seen(total)) {
+        Compared::Same => Ok(()),
+        Compared::Changed(what) => Err(EngineError::file_changed(what).into()),
+        Compared::Unsure(what) => Err(FetchError::AnotherEtag(what)),
+    };
     if answer.status != StatusCode::PARTIAL_CONTENT {
         if sent_if_range && answer.status == StatusCode::OK {
-            // A 200 to a request with `If-Range` is the server saying "I
-            // can't confirm that version, here is the file I have". The
-            // whole file is in the body, so its length is the file's size.
-            if let Some(what) = meta.difference(answer.seen(answer.content_length)) {
-                return Err(EngineError::file_changed(what).into());
-            }
-            // Nothing it sent differs from our file. With no ETag in the
-            // answer, the server has none for this file and could not have
-            // matched ours whatever it holds. (With our ETag in the answer
-            // it simply ignored the range: the error below.)
-            if answer.etag.is_none() {
-                return Err(FetchError::Unconfirmed);
-            }
+            // A 200 to a request with `If-Range` should be the server saying
+            // "I have another version, here it is". The whole file is in the
+            // body, so its length is the file's size.
+            same_file(answer.content_length)?;
+            // Nothing it sent differs from our file, so the header is of no
+            // use here. With no ETag in the answer the server has none for
+            // this file, and could not have matched ours. With our own ETag
+            // in it, the server doesn't compare: some caches answer every
+            // `If-Range` with what they hold.
+            return Err(FetchError::Unconfirmed);
         }
         return Err(EngineError::protocol(format!(
             "expected 206 Partial Content for a range request, got {}",
@@ -1350,9 +1591,7 @@ fn check_partial(
         .into());
     }
     let total = answer.content_range.and_then(content_range_total);
-    if let Some(what) = meta.difference(answer.seen(total)) {
-        return Err(EngineError::file_changed(what).into());
-    }
+    same_file(total)?;
     let start = answer.content_range.and_then(content_range_start);
     if start != Some(expected_start) {
         return Err(EngineError::protocol(match start {
@@ -1391,6 +1630,12 @@ async fn run_single(
     // Every failure here counts, also one after many bytes: without ranges
     // a retry starts from zero, so no attempt builds on the one before.
     let mut failures = 0;
+    // Refusals in a row, which are no failures yet: the server may still be
+    // counting the connection of the probe, or the one that broke.
+    let mut refusals = 0;
+    // The partial file of the last attempt. What is in it is of no use to
+    // the next one, which starts from zero.
+    let mut written = None;
     loop {
         let attempt = Attempt {
             engine,
@@ -1399,21 +1644,61 @@ async fn run_single(
             info,
             shared,
             part_path: &part_path,
-            reserved,
             seat: &seat,
             global: &global,
+            written: &mut written,
         };
-        match single_attempt(attempt).await {
-            Ok(outcome) => return Ok(outcome),
-            Err(e) if e.is_transient() && failures < opts.max_retries => {
-                // No ranges: the only way to retry is from the start.
-                failures += 1;
-                warn!(error = %e, failures, "download failed, restarting from zero");
-                shared.downloaded.store(0, Ordering::Relaxed);
-                tokio::time::sleep(retry_wait(opts.retry_delay, failures)).await;
+        let error = match single_attempt(attempt).await {
+            Ok(outcome) => {
+                // Wherever the pause met the attempt, also before it had an
+                // answer: what an earlier one left can't be resumed.
+                if matches!(outcome, Outcome::Paused(_)) {
+                    discard(written, reserved);
+                }
+                return Ok(outcome);
             }
-            Err(e) => return Err(e),
+            Err(e) => e,
+        };
+        let refused = matches!(
+            &error,
+            EngineError::Net(e) if e.status() == Some(StatusCode::FORBIDDEN)
+        );
+        if refused {
+            if refusals == MAX_REPEATS {
+                return Err(EngineError::LinkExpired);
+            }
+            refusals += 1;
+            debug!(refusals, "refused with nobody else at work");
+            if wait_or_stop(shared, retry_wait(opts.retry_delay, refusals)).await {
+                discard(written, reserved);
+                return Ok(Outcome::Paused(None));
+            }
+            continue;
         }
+        refusals = 0;
+        if matches!(error, EngineError::DiskFull { .. }) {
+            // It can't be resumed, and the disk needs the room.
+            discard(written, reserved);
+            return Err(error);
+        }
+        if !error.is_transient() || failures >= opts.max_retries {
+            return Err(error);
+        }
+        // No ranges: the only way to retry is from the start.
+        failures += 1;
+        warn!(%error, failures, "download failed, restarting from zero");
+        shared.downloaded.store(0, Ordering::Relaxed);
+        if wait_or_stop(shared, retry_wait(opts.retry_delay, failures)).await {
+            discard(written, reserved);
+            return Ok(Outcome::Paused(None));
+        }
+    }
+}
+
+/// See [`PartFile::discard`].
+fn discard(file: Option<PartFile>, reserved: bool) {
+    if let Some(file) = file {
+        file.discard(reserved);
     }
 }
 
@@ -1425,12 +1710,12 @@ struct Attempt<'a> {
     info: &'a ProbeInfo,
     shared: &'a Arc<Shared>,
     part_path: &'a std::path::Path,
-    /// The partial file was there when the download started: a pause
-    /// empties it instead of deleting it.
-    reserved: bool,
     seat: &'a Seat,
     /// This download's part of the engine-wide speed limit.
     global: &'a RateShare,
+    /// Gets the partial file as soon as it is open. The caller discards it
+    /// when the attempt ends with a pause.
+    written: &'a mut Option<PartFile>,
 }
 
 async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
@@ -1441,9 +1726,9 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         info,
         shared,
         part_path,
-        reserved,
         seat,
         global,
+        written,
     } = attempt;
     let net = &engine.net;
     let mut signal = shared.signal.subscribe();
@@ -1453,7 +1738,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         permit = seat.connection() => permit?,
     };
     let builder = probe::build(net, req, &info.url, None);
-    let mut connection = shared.traffic.ask(0);
+    let mut connection = (shared.traffic.ask(0, 0)).expect("it has nobody to wait for");
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
@@ -1461,8 +1746,9 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     };
     let mut res = sent.map_err(|e| {
         // No `Source::refresh` here: without ranges there's nothing to
-        // continue, so an expired link just fails this attempt.
-        if e.is_link_expired() {
+        // continue, so an expired link just fails this attempt. Whether a
+        // 403 is one takes another look.
+        if e.is_link_expired() && e.status() != Some(StatusCode::FORBIDDEN) {
             EngineError::LinkExpired
         } else {
             EngineError::from(e)
@@ -1477,6 +1763,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         room::check(part_path.to_owned(), expected, expected).await?;
     }
     let file = PartFile::open(part_path, true)?;
+    *written = Some(file.clone());
     let write = async |offset: u64, data: Vec<u8>| {
         let end = offset + data.len() as u64;
         let missing = match expected {
@@ -1493,10 +1780,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     loop {
         let chunk = tokio::select! {
             biased;
-            _ = stopped(&mut signal) => {
-                file.discard(reserved);
-                return Ok(Outcome::Paused(None));
-            }
+            _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
             chunk = res.chunk() => chunk.map_err(EngineError::from)?,
         };
         match chunk {
@@ -1510,10 +1794,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
                         async { tokio::join!(global.consume(n), request.options.limit.consume(n)) };
                     tokio::select! {
                         biased;
-                        _ = stopped(&mut signal) => {
-                            file.discard(reserved);
-                            return Ok(Outcome::Paused(None));
-                        }
+                        _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
                         _ = limits => {}
                     }
                     if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY
@@ -1559,11 +1840,30 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
 mod tests {
     use super::*;
 
+    /// A file whose ETag has been seen twice.
     fn meta(etag: Option<&str>, last_modified: Option<&str>) -> FileMeta {
         FileMeta {
             total: 1000,
             etag: etag.map(str::to_owned),
             last_modified: last_modified.map(str::to_owned),
+            trust: EtagTrust::Proven,
+        }
+    }
+
+    /// The same, as it is right after the probe.
+    fn probed(etag: Option<&str>, last_modified: Option<&str>) -> FileMeta {
+        FileMeta {
+            trust: EtagTrust::New { other: None },
+            ..meta(etag, last_modified)
+        }
+    }
+
+    /// What condemns the file in this answer.
+    fn difference(m: &FileMeta, seen: Seen<'_>) -> Option<String> {
+        match m.clone().compare(seen) {
+            Compared::Same => None,
+            Compared::Changed(what) => Some(what),
+            Compared::Unsure(what) => panic!("undecided: {what}"),
         }
     }
 
@@ -1579,10 +1879,10 @@ mod tests {
             last_modified: Some(OLD),
             date: Some(NEW),
         };
-        assert_eq!(m.difference(seen), None);
+        assert_eq!(difference(&m, seen), None);
         // A server that sends nothing to compare can't contradict us.
-        assert_eq!(m.difference(Seen::default()), None);
-        assert_eq!(meta(None, None).difference(seen), None);
+        assert_eq!(difference(&m, Seen::default()), None);
+        assert_eq!(difference(&meta(None, None), seen), None);
     }
 
     #[test]
@@ -1592,7 +1892,7 @@ mod tests {
             etag: Some("\"a\""),
             ..Seen::default()
         };
-        let what = meta(Some("\"a\""), None).difference(seen).unwrap();
+        let what = difference(&meta(Some("\"a\""), None), seen).unwrap();
         assert!(what.contains("1000") && what.contains("1001"), "{what}");
     }
 
@@ -1605,10 +1905,13 @@ mod tests {
             last_modified: Some(OLD),
             date: None,
         };
-        assert!(m.difference(seen("\"b\"")).is_some());
+        assert!(difference(&m, seen("\"b\"")).is_some());
         // Weak and strong forms of one tag name the same bytes.
-        assert_eq!(m.difference(seen("W/\"a\"")), None);
-        assert_eq!(meta(Some("W/\"a\""), None).difference(seen("\"a\"")), None);
+        assert_eq!(difference(&m, seen("W/\"a\"")), None);
+        assert_eq!(
+            difference(&meta(Some("W/\"a\""), None), seen("\"a\"")),
+            None
+        );
     }
 
     #[test]
@@ -1618,7 +1921,7 @@ mod tests {
             last_modified: Some(NEW),
             ..Seen::default()
         };
-        assert_eq!(meta(Some("\"a\""), Some(OLD)).difference(seen), None);
+        assert_eq!(difference(&meta(Some("\"a\""), Some(OLD)), seen), None);
     }
 
     #[test]
@@ -1629,13 +1932,13 @@ mod tests {
             date: Some("Fri, 23 Oct 2015 10:00:00 GMT"),
             ..Seen::default()
         };
-        assert!(m.difference(seen).is_some());
+        assert!(difference(&m, seen).is_some());
         // Only one side has an ETag: the dates still decide.
         let with_etag = Seen {
             etag: Some("\"a\""),
             ..seen
         };
-        assert!(m.difference(with_etag).is_some());
+        assert!(difference(&m, with_etag).is_some());
     }
 
     #[test]
@@ -1645,7 +1948,122 @@ mod tests {
             date: Some(NEW),
             ..Seen::default()
         };
-        assert_eq!(meta(None, Some(OLD)).difference(seen), None);
+        assert_eq!(difference(&meta(None, Some(OLD)), seen), None);
+    }
+
+    /// An answer with this ETag, at some later time.
+    fn named<'a>(etag: &'a str, last_modified: Option<&'a str>) -> Seen<'a> {
+        Seen {
+            total: Some(1000),
+            etag: Some(etag),
+            last_modified,
+            date: Some("Fri, 23 Oct 2015 10:00:00 GMT"),
+        }
+    }
+
+    #[test]
+    fn three_etags_in_three_answers_mean_nothing() {
+        let mut m = probed(Some("\"a\""), None);
+        assert!(matches!(
+            m.compare(named("\"b\"", None)),
+            Compared::Unsure(_)
+        ));
+        assert_eq!(m.compare(named("\"c\"", None)), Compared::Same);
+        assert_eq!(
+            (m.trust.clone(), m.etag.clone()),
+            (EtagTrust::Useless, None)
+        );
+        // From now on the size and the date decide.
+        assert_eq!(m.compare(named("\"d\"", None)), Compared::Same);
+        let longer = Seen {
+            total: Some(1001),
+            ..named("\"e\"", None)
+        };
+        assert!(matches!(m.compare(longer), Compared::Changed(_)));
+    }
+
+    #[test]
+    fn the_same_other_etag_twice_stays_undecided_until_it_is_asked_again() {
+        // Two connections that start together both meet the new file. What
+        // makes it a changed one is the second answer to one of them.
+        let mut m = probed(Some("\"a\""), None);
+        for _ in 0..2 {
+            assert!(matches!(
+                m.compare(named("\"b\"", None)),
+                Compared::Unsure(_)
+            ));
+        }
+        assert_eq!(m.etag.as_deref(), Some("\"a\""));
+    }
+
+    #[test]
+    fn a_date_that_stays_the_same_outvotes_an_etag_seen_once() {
+        let mut m = probed(Some("\"a\""), Some(OLD));
+        assert_eq!(m.compare(named("\"b\"", Some(OLD))), Compared::Same);
+        assert_eq!(m.trust, EtagTrust::Useless);
+        // Another date is still another file.
+        assert!(matches!(
+            m.compare(named("\"c\"", Some(NEW))),
+            Compared::Changed(_)
+        ));
+        // The time of the answer is no such date.
+        let mut m = probed(Some("\"a\""), Some(OLD));
+        let now = Seen {
+            date: Some(OLD),
+            ..named("\"b\"", Some(OLD))
+        };
+        assert!(matches!(m.compare(now), Compared::Unsure(_)));
+    }
+
+    #[test]
+    fn an_etag_seen_twice_is_believed_for_good() {
+        let mut m = probed(Some("\"a\""), Some(OLD));
+        assert_eq!(m.compare(named("\"a\"", Some(OLD))), Compared::Same);
+        assert!(matches!(
+            m.compare(named("\"b\"", Some(OLD))),
+            Compared::Changed(_)
+        ));
+    }
+
+    #[test]
+    fn a_resume_goes_by_the_date_where_the_etag_varies() {
+        let state = |etag: Option<&str>, last_modified: Option<&str>, etag_varies| ResumeState {
+            total: 1000,
+            etag: etag.map(str::to_owned),
+            last_modified: last_modified.map(str::to_owned),
+            etag_varies,
+            segments: Vec::new(),
+        };
+        let info = |last_modified: Option<&str>| ProbeInfo {
+            url: Url::parse("http://site.example/f").unwrap(),
+            total: Some(1000),
+            ranges: true,
+            etag: Some("\"new\"".into()),
+            last_modified: last_modified.map(str::to_owned),
+            filename: "f".into(),
+        };
+        let varying = state(None, Some(OLD), true);
+        assert!(varying.matches(&info(Some(OLD))));
+        assert!(!varying.matches(&info(Some(NEW))));
+        assert!(!varying.matches(&info(None)));
+        assert!(!state(None, None, true).matches(&info(None)), "no evidence");
+        // A server that never sent an ETag is trusted as before.
+        assert!(state(None, None, false).matches(&info(None)));
+
+        // The new ETag is not taken up again, and the note is kept.
+        let meta = FileMeta::new(1000, &info(Some(OLD)), Some(&varying));
+        assert_eq!((meta.etag, meta.trust), (None, EtagTrust::Useless));
+        // Bytes from before a pause make the saved ETag binding.
+        let saved = state(Some("\"new\""), None, false);
+        let meta = FileMeta::new(1000, &info(None), Some(&saved));
+        assert_eq!(meta.trust, EtagTrust::Proven);
+
+        // Records from before there was a note can still be read.
+        let old = r#"{"total":1,"etag":null,"last_modified":null,"segments":[]}"#;
+        let old: ResumeState = serde_json::from_str(old).unwrap();
+        assert!(!old.etag_varies);
+        assert!(!serde_json::to_string(&old).unwrap().contains("varies"));
+        assert!(serde_json::to_string(&varying).unwrap().contains("varies"));
     }
 
     /// A `200` with the whole 1000-byte file, as a server sends when it
@@ -1659,13 +2077,14 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_file_without_an_etag_does_not_condemn_ours() {
-        // The server has no ETag for the file: it could not have matched
-        // ours. Asking again without If-Range is the way on.
+    fn a_whole_file_that_does_not_differ_does_not_condemn_ours() {
+        // The server has no ETag for the file, so it could not have matched
+        // ours, or it doesn't compare. Asking again without If-Range is the
+        // way on.
         let m = meta(Some("\"a\""), Some(OLD));
         let unconfirmed = |answer| {
             matches!(
-                check_partial(&answer, 0, &m, true),
+                check_partial(&answer, 0, &mut m.clone(), true),
                 Err(FetchError::Unconfirmed)
             )
         };
@@ -1676,6 +2095,13 @@ mod tests {
             last_modified: Some(OLD),
             ..whole_file()
         }));
+        // Our own ETag, also as a weak one.
+        for etag in ["\"a\"", "W/\"a\""] {
+            assert!(unconfirmed(Answer {
+                etag: Some(etag),
+                ..whole_file()
+            }));
+        }
     }
 
     #[test]
@@ -1683,7 +2109,7 @@ mod tests {
         let m = meta(Some("\"a\""), Some(OLD));
         let changed = |answer| {
             matches!(
-                check_partial(&answer, 0, &m, true),
+                check_partial(&answer, 0, &mut m.clone(), true),
                 Err(FetchError::Other(EngineError::FileChanged(_)))
             )
         };
@@ -1706,17 +2132,16 @@ mod tests {
         let m = meta(Some("\"a\""), None);
         let refused = |answer, sent_if_range| {
             matches!(
-                check_partial(&answer, 0, &m, sent_if_range),
+                check_partial(&answer, 0, &mut m.clone(), sent_if_range),
                 Err(FetchError::Other(EngineError::Protocol(_)))
             )
         };
-        // Our ETag came back: the server just doesn't do ranges here.
+        // No If-Range was sent, so a 200 is no answer to it: the server just
+        // doesn't do ranges here.
         let ours = Answer {
             etag: Some("\"a\""),
             ..whole_file()
         };
-        assert!(refused(ours, true));
-        // No If-Range was sent, so a 200 is no answer to it.
         assert!(refused(whole_file(), false));
         assert!(refused(ours, false));
     }
@@ -1731,19 +2156,19 @@ mod tests {
             etag: Some("\"a\""),
             ..Answer::default()
         };
-        assert!(check_partial(&range, 100, &m, true).is_ok());
+        assert!(check_partial(&range, 100, &mut m.clone(), true).is_ok());
         // A server without an ETag can't contradict us.
         let bare = Answer {
             etag: None,
             ..range
         };
-        assert!(check_partial(&bare, 100, &m, false).is_ok());
+        assert!(check_partial(&bare, 100, &mut m.clone(), false).is_ok());
         assert!(matches!(
-            check_partial(&range, 200, &m, true),
+            check_partial(&range, 200, &mut m.clone(), true),
             Err(FetchError::Other(EngineError::Protocol(_)))
         ));
         // The words are read by users.
-        let words = |answer: Answer<'_>| match check_partial(&answer, 200, &m, true) {
+        let words = |answer: Answer<'_>| match check_partial(&answer, 200, &mut m.clone(), true) {
             Err(FetchError::Other(e)) => e.to_string(),
             other => panic!("expected an error, got {other:?}"),
         };
@@ -1764,7 +2189,7 @@ mod tests {
             ..range
         };
         assert!(matches!(
-            check_partial(&other, 100, &m, true),
+            check_partial(&other, 100, &mut m.clone(), true),
             Err(FetchError::Other(EngineError::FileChanged(_)))
         ));
     }

@@ -337,6 +337,12 @@ impl<T: Styled> FeaturesExt for T {}
 pub(crate) fn features_ui() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1), ("cv05".into(), 1)]))
 }
+/// File names, media titles, and sentences that contain one: without the
+/// tabular figures, which make the hyphen as wide as a figure, so that
+/// `a-b-c.zip` looks as if it had spaces in it.
+pub(crate) fn features_name() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("cv05".into(), 1)]))
+}
 /// Machine strings (links, paths, hashes): tabular figures and the
 /// disambiguation set with the slashed zero.
 pub(crate) fn features_data() -> FontFeatures {

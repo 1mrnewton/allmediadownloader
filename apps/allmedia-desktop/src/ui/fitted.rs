@@ -10,13 +10,13 @@ use gpui::{
     Window, div, prelude::*, px, size,
 };
 
-use super::categories::{Category, matches_line};
-use crate::{format, paths, theme::TEXT_FIT_SLACK, ui::TooltipExt};
+use super::tooltip::TooltipExt;
+use crate::{format, paths, theme::TEXT_FIT_SLACK};
 
 /// Says whether a line fits.
-type Fits<'a> = &'a dyn Fn(&str) -> bool;
+pub(crate) type Fits<'a> = &'a dyn Fn(&str) -> bool;
 
-pub(super) struct Fitted {
+pub(crate) struct Fitted {
     id: &'static str,
     /// For the tooltip.
     whole: SharedString,
@@ -27,31 +27,31 @@ pub(super) struct Fitted {
     tip: Option<AnyElement>,
 }
 
-/// A path, shortened in the middle.
-pub(super) fn path_line(id: &'static str, path: &Path) -> Fitted {
-    let whole = paths::shown(path);
+/// A line about `whole`. With all the room it can use it says `longest`, and
+/// in less what `best` makes of it.
+pub(crate) fn fitted_line(
+    id: &'static str,
+    whole: impl Into<SharedString>,
+    longest: impl Into<SharedString>,
+    best: impl Fn(Fits) -> String + 'static,
+) -> Fitted {
     Fitted {
         id,
-        longest: format::middle(&whole).into(),
-        whole: whole.clone().into(),
-        best: Box::new(move |fits| short_path(&whole, fits)),
+        whole: whole.into(),
+        longest: longest.into(),
+        best: Box::new(best),
         line: None,
         tip: None,
     }
 }
 
-/// What a category matches, and how much more.
-pub(super) fn rules_line(id: &'static str, category: &Category) -> Fitted {
-    let rules: Vec<_> = category.rules().map(str::to_owned).collect();
-    let whole = SharedString::from(rules.join(" "));
-    Fitted {
-        id,
-        longest: whole.clone(),
-        whole,
-        best: Box::new(move |fits| matches_line(rules.iter().map(String::as_str), fits)),
-        line: None,
-        tip: None,
-    }
+/// A path, shortened in the middle.
+pub(crate) fn path_line(id: &'static str, path: &Path) -> Fitted {
+    let whole = paths::shown(path);
+    let longest = format::middle(&whole);
+    fitted_line(id, whole.clone(), longest, move |fits| {
+        short_path(&whole, fits)
+    })
 }
 
 /// A path as everywhere in the app, and where that is too long only its last

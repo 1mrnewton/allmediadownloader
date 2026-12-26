@@ -4,17 +4,26 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use allmedia_signed::{Kind, PublicKey};
+use allmedia_update::{System, Version};
+use url::Url;
 
 pub(crate) const USAGE: &str = "\
-allmedia-sign: makes the signing key of All Media Downloader and signs files
+allmedia-sign: makes the signing keys of All Media Downloader and signs files
 
 USAGE:
     allmedia-sign keygen --out <KEYFILE>
         Make a new key. Prints the public half and its id.
     allmedia-sign public <KEYFILE>
         Print the public half of a key and its id.
-    allmedia-sign sign --kind patches --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
-        Check the payload and sign it. N is higher than in any file before.
+    allmedia-sign manifest --version <VERSION> --date <DAY> --notes <URL> --base <URL>
+                  [--direct-from <VERSION>] --<SYSTEM> <FILE>...
+        Print the update manifest for these files, with their sizes and
+        hashes. A file is published at the base address plus its name. DAY is
+        like 2026-12-25. SYSTEM is one or more of macos-aarch64, macos-x86_64,
+        windows-x86_64, linux-x86_64 and linux-aarch64.
+    allmedia-sign sign --kind <KIND> --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
+        Check the payload and sign it. KIND is patches or update. N is higher
+        than in any file of that kind before.
     allmedia-sign verify --public <KEY> <FILE>
         Check a signed file as the app does. KEY is the public half: 64
         hexadecimal digits.
@@ -29,6 +38,7 @@ pub(crate) enum Command {
     Public {
         key: PathBuf,
     },
+    Manifest(Box<Manifest>),
     Sign {
         kind: Kind,
         serial: u64,
@@ -43,6 +53,27 @@ pub(crate) enum Command {
     Help,
 }
 
+/// What an update manifest is made of.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Manifest {
+    pub(crate) version: Version,
+    pub(crate) date: String,
+    pub(crate) notes: Url,
+    /// Ends with a slash.
+    pub(crate) base: Url,
+    pub(crate) direct_from: Option<Version>,
+    pub(crate) files: Vec<(System, PathBuf)>,
+}
+
+/// The options with a file for each system.
+const FILES: [(&str, System); 5] = [
+    ("--macos-aarch64", System::MacosAarch64),
+    ("--macos-x86_64", System::MacosX86_64),
+    ("--windows-x86_64", System::WindowsX86_64),
+    ("--linux-x86_64", System::LinuxX86_64),
+    ("--linux-aarch64", System::LinuxAarch64),
+];
+
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
     let Some(command) = args.next() else {
@@ -52,6 +83,18 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         Some("help" | "--help" | "-h") => return Ok(Command::Help),
         Some("keygen") => &["--out"],
         Some("public") => &[],
+        Some("manifest") => &[
+            "--version",
+            "--date",
+            "--notes",
+            "--base",
+            "--direct-from",
+            FILES[0].0,
+            FILES[1].0,
+            FILES[2].0,
+            FILES[3].0,
+            FILES[4].0,
+        ],
         Some("sign") => &["--kind", "--serial", "--key", "--out"],
         Some("verify") => &["--public"],
         _ => return Err("unknown command".into()),
@@ -67,6 +110,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         Some("public") => Command::Public {
             key: given.file("the key file")?,
         },
+        Some("manifest") => Command::Manifest(Box::new(manifest(&mut given)?)),
         Some("sign") => Command::Sign {
             kind: kind(&given.option("--kind")?)?,
             serial: serial(&given.option("--serial")?)?,
@@ -121,15 +165,56 @@ impl Given {
     }
 
     fn option(&mut self, name: &str) -> Result<OsString, String> {
-        let place = self.options.iter().position(|(given, _)| *given == name);
-        let place = place.ok_or(format!("`{name}` is missing"))?;
-        Ok(self.options.swap_remove(place).1)
+        let given = self.optional(name);
+        given.ok_or(format!("`{name}` is missing"))
+    }
+
+    fn optional(&mut self, name: &str) -> Option<OsString> {
+        let place = self.options.iter().position(|(given, _)| *given == name)?;
+        Some(self.options.swap_remove(place).1)
     }
 
     fn file(&mut self, what: &str) -> Result<PathBuf, String> {
         let file = self.file.take().ok_or(format!("{what} is missing"))?;
         Ok(file.into())
     }
+}
+
+fn manifest(given: &mut Given) -> Result<Manifest, String> {
+    let version = |name: &str, text: &OsString| {
+        let version = text.to_str().unwrap_or_default().parse::<Version>();
+        version.map_err(|e| format!("`{name}` is {e}"))
+    };
+    let link = |name: &str, text: &OsString| {
+        let link = text.to_str().and_then(|text| Url::parse(text).ok());
+        link.ok_or(format!("`{name}` is not an address"))
+    };
+    let base = link("--base", &given.option("--base")?)?;
+    // Without the slash, the last part would be replaced and not added to.
+    if !base.path().ends_with('/') || base.query().is_some() || base.fragment().is_some() {
+        return Err("`--base` does not end with a slash".into());
+    }
+    let files: Vec<_> = FILES
+        .into_iter()
+        .filter_map(|(name, system)| Some((system, given.optional(name)?.into())))
+        .collect();
+    if files.is_empty() {
+        return Err("there is no file, such as `--macos-aarch64 <FILE>`".into());
+    }
+    Ok(Manifest {
+        version: version("--version", &given.option("--version")?)?,
+        date: given
+            .option("--date")?
+            .into_string()
+            .map_err(|_| "`--date` is not a day such as 2026-12-25")?,
+        notes: link("--notes", &given.option("--notes")?)?,
+        base,
+        direct_from: match given.optional("--direct-from") {
+            Some(from) => Some(version("--direct-from", &from)?),
+            None => None,
+        },
+        files,
+    })
 }
 
 fn kind(text: &OsString) -> Result<Kind, String> {
@@ -183,8 +268,41 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_is_put_together_from_options() {
+        let line = "manifest --version 0.2.0 --date 2026-12-25 --notes https://a.example/n \
+                    --base https://a.example/v/ --linux-x86_64 a.AppImage --macos-aarch64 a.dmg";
+        let Ok(Command::Manifest(read)) = read(line) else {
+            panic!("{line}");
+        };
+        assert_eq!(read.version.to_string(), "0.2.0");
+        assert_eq!(read.direct_from, None);
+        let files = [
+            (System::MacosAarch64, "a.dmg".into()),
+            (System::LinuxX86_64, "a.AppImage".into()),
+        ];
+        assert_eq!(read.files, files);
+        // There is an option for every system.
+        assert_eq!(FILES.map(|(_, system)| system), System::ALL);
+        for (name, system) in FILES {
+            assert_eq!(name, format!("--{system}"));
+            assert!(USAGE.contains(system.name()));
+        }
+    }
+
+    #[test]
     fn mistakes_are_refused_without_repeating_them() {
+        let manifest = "manifest --date 2026-12-25 --notes https://a.example/n";
         for line in [
+            &format!("{manifest} --version hunter2 --base https://a.example/ --macos-aarch64 f"),
+            &format!("{manifest} --version 1.0.0 --base hunter2 --macos-aarch64 f"),
+            &format!(
+                "{manifest} --version 1.0.0 --base https://a.example/hunter2 --macos-aarch64 f"
+            ),
+            &format!("{manifest} --version 1.0.0 --base https://a.example/"),
+            &format!("{manifest} --version 1.0.0 --macos-aarch64 f"),
+            &format!(
+                "{manifest} --version 1.0.0 --base https://a.example/ --macos-aarch64 f hunter2"
+            ),
             "hunter2",
             "keygen",
             "keygen hunter2",

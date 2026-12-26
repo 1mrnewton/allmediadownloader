@@ -110,6 +110,17 @@ async fn wait_for_bytes(handle: &allmedia_engine::DownloadHandle, bytes: u64) {
     }
 }
 
+/// Waits until the server has sent so many bytes. Unlike the progress of the
+/// download, this doesn't lag behind when the disk is busy: the link has to
+/// expire while there is something left to ask for.
+async fn wait_for_sent(server: &allmedia_testkit::Server, bytes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.state.bytes_served.load(Ordering::SeqCst) < bytes {
+        assert!(Instant::now() < deadline, "the server sends nothing");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn multi_connection_download_is_byte_exact() {
     let server = serve(ServerConfig::new(5 * MIB + 321)).await;
@@ -453,8 +464,9 @@ async fn connection_cap_reduces_connections_instead_of_failing() {
 
 #[tokio::test]
 async fn resume_restarts_when_the_file_changed() {
+    // Slow enough that a busy machine is not done before the change below.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
+        chunk_delay: Duration::from_millis(40),
         ..ServerConfig::new(2 * MIB)
     })
     .await;
@@ -623,8 +635,9 @@ impl Source for RotatingSource {
 
 #[tokio::test]
 async fn expired_link_is_refreshed_mid_download() {
+    // Slow enough that a busy machine is not done before the change below.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
+        chunk_delay: Duration::from_millis(40),
         ..ServerConfig::new(3 * MIB)
     })
     .await;
@@ -639,7 +652,7 @@ async fn expired_link_is_refreshed_mid_download() {
     req.options = options();
 
     let handle = engine().start(req);
-    wait_for_bytes(&handle, 512 * KIB as u64).await;
+    wait_for_sent(&server, 512 * KIB as u64).await;
     // The old link dies: open connections are cut, new ones get 403.
     *server.state.valid_path.lock().unwrap() = "/file.bin?sig=fresh".into();
     server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
@@ -671,7 +684,7 @@ async fn refresh_to_a_server_without_an_etag_continues() {
     req.options = options();
 
     let handle = engine().start(req);
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    wait_for_sent(&server, 256 * KIB as u64).await;
     // The old link dies, and the fresh one is answered by a server that has
     // no ETag for the file. It can't confirm the tag from the probe, so it
     // answers `If-Range` with the whole file: that is not a changed file.
@@ -710,7 +723,7 @@ async fn refresh_to_another_file(name: &str, ignore_if_range: bool) {
     req.options = options();
 
     let handle = engine().start(req);
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    wait_for_sent(&server, 256 * KIB as u64).await;
     *server.state.valid_path.lock().unwrap() = "/gone".into();
     server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
 
@@ -753,7 +766,7 @@ async fn replaced_mid_download(name: &str, ignore_if_range: bool) {
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    wait_for_sent(&server, 256 * KIB as u64).await;
     server.replace_file(3 * MIB, "\"v2\"");
     server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
 
@@ -789,7 +802,7 @@ async fn file_with_a_new_date_mid_download_fails() {
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    wait_for_sent(&server, 256 * KIB as u64).await;
     *server.state.last_modified.lock().unwrap() = "Thu, 22 Oct 2015 09:00:00 GMT".into();
     server.cut_connections();
     server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
@@ -843,8 +856,9 @@ async fn weak_etag_is_not_sent_as_if_range() {
 
 #[tokio::test]
 async fn expired_link_without_refresh_fails_cleanly() {
+    // Slow enough that a busy machine is not done before the change below.
     let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(3),
+        chunk_delay: Duration::from_millis(40),
         ..ServerConfig::new(2 * MIB)
     })
     .await;
@@ -852,7 +866,7 @@ async fn expired_link_without_refresh_fails_cleanly() {
     let dest = dir.path("out.bin");
 
     let handle = engine().start(request(server.url(), &dest));
-    wait_for_bytes(&handle, 256 * KIB as u64).await;
+    wait_for_sent(&server, 256 * KIB as u64).await;
     *server.state.valid_path.lock().unwrap() = "/elsewhere".into();
 
     let err = handle.wait().await.unwrap_err();

@@ -9,7 +9,7 @@ in".
 
 | Site | Extractor | What works | What is refused or not there yet |
 |---|---|---|---|
-| Bluesky | `bluesky` | Posts: videos (also the uploaded file), pictures, links to other sites, media in a quoted post | Posts of authors who only want signed-in viewers |
+| Bluesky | `bluesky` | Posts: videos (also the uploaded file), pictures, links to other sites, media in a quoted post | Profiles, feeds and lists, not yet; posts of authors who only want signed-in viewers |
 | Dropbox | `dropbox` | Shared files; shared folders, as one zip | Links with a password; links switched off for too much traffic |
 | Google Drive | `gdrive` | Shared files, also large ones behind the "can't scan for viruses" page; shared folders | Google documents, sheets and slides, which are no files; private files and folders; files over their download limit |
 | GitHub | `github` | Release files, whole releases, source archives | Private repositories; repositories, lists of releases, folders, file pages and issues, which are named as such |
@@ -41,10 +41,26 @@ shared, and after opening 200 folders. Where that leaves something out, or a
 folder inside is closed, or something in it is no file, the title of the list
 says so: "Recordings (first 1000 files)".
 
+## Streams
+
+A video on Bluesky, Pinterest, Reddit or X can be a stream, a plain file, or
+both. The stream's manifest is read, and each quality in it is a format of its
+own beside the files, with its size, codecs and bitrate. A quality is left out
+where a file has it in the same size and with its sound, because a file
+downloads better.
+
+Sites don't always say how big the picture in a file is. The best file is then
+asked itself: a small part of an MP4 tells. A file whose size stays unknown
+hides no quality, and is not the default beside one whose size is known.
+
 ## Protected media
 
 Protected media is never downloaded. Where a site or a stream says that it is
 under DRM, that is the answer.
+
+In a post with several items, a protected video is left out, and so is one that
+the site doesn't give. The title of the list says so: "Paper boat (without 1
+protected video)".
 
 ## Use
 

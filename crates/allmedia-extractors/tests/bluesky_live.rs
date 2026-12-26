@@ -2,7 +2,7 @@
 //! `cargo test -p allmedia-extractors --test bluesky_live -- --ignored`.
 //! A handful of requests; don't run it in a loop.
 
-use allmedia_extract::{ExtractCx, Extraction, Selection, Selector, Url};
+use allmedia_extract::{ExtractCx, Extraction, Selection, Selector, Url, types::Protocol};
 use allmedia_net::{Net, NetConfig};
 
 /// A release video by the site's own account.
@@ -20,7 +20,15 @@ async fn public_video_and_its_original_file() {
         panic!("expected media");
     };
     assert_eq!(info.id, "3n4dlnvtgi22g");
-    assert!(info.formats.iter().any(|f| f.id == "hls"));
+    let streams = info.formats.iter().filter(|f| f.protocol == Protocol::Hls);
+    let sizes: Vec<_> = streams.map(|f| (f.width, f.height)).collect();
+    // Smaller than the upload, which is 1080 by 1620.
+    assert_eq!(
+        sizes,
+        [(Some(360), Some(540)), (Some(720), Some(1080))],
+        "{:?}",
+        info.formats
+    );
 
     let Some(Selection::Single(best)) = Selector::parse("b")
         .expect("selector")

@@ -11,6 +11,7 @@ use std::{
 use crate::{
     MAX_FILENAME_BYTES,
     error::{PartFileGone, ReserveError},
+    probe::split_extension,
 };
 
 /// A file opened once and shared by all connections. Writes go to explicit
@@ -63,12 +64,17 @@ impl PartFile {
 
     /// Drops what was written: a paused download that can't be resumed has
     /// no use for it. A `reserved` file stays, empty, because it is what
-    /// keeps the path for this download.
+    /// keeps the path for this download. If ours was deleted and another
+    /// file has the path by now, that one is left alone.
     pub(crate) fn discard(self, reserved: bool) {
-        // If this fails, a few bytes stay on disk until the next run
-        // truncates the file. No reason to fail the pause.
+        // If this fails, what was written stays on disk until the next run
+        // truncates the file. No reason to fail the pause. It does fail on
+        // a full APFS disk, which has no room to note the new length. Only
+        // deleting works there, but that would give a reserved path away.
         let _ = if reserved {
             self.file.set_len(0)
+        } else if is_another_file(&self.file, &self.path) {
+            Ok(())
         } else {
             drop(self.file);
             std::fs::remove_file(&self.path)
@@ -113,7 +119,7 @@ fn gone_or(e: io::Error, path: &Path) -> io::Error {
 
 /// Whether the file at `path` is not the open one: ours was deleted, and
 /// something else (another download's partial file) has its name now. That
-/// must not become the finished file.
+/// must neither become the finished file nor be deleted as ours.
 #[cfg(unix)]
 fn is_another_file(open: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -302,25 +308,6 @@ fn numbered(name: &str, n: u32) -> String {
     format!("{}{tail}", stem[..end].trim_end())
 }
 
-/// Stem and extension (with its dot), by the rule `sanitize_filename`
-/// shortens names with: only something short made of letters and digits is
-/// an extension, not the end of a sentence with a dot in it.
-fn split_extension(name: &str) -> (&str, &str) {
-    let ext = |dot: usize| &name[dot + 1..];
-    match name.rfind('.') {
-        Some(dot)
-            if dot > 0
-                && (1..=16).contains(&ext(dot).len())
-                && ext(dot)
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-') =>
-        {
-            name.split_at(dot)
-        }
-        _ => (name, ""),
-    }
-}
-
 #[cfg(unix)]
 fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
@@ -367,7 +354,7 @@ mod tests {
     fn the_counter_goes_before_the_extension() {
         assert_eq!(numbered("a.zip", 1), "a (1).zip");
         assert_eq!(numbered("a.zip", 12), "a (12).zip");
-        assert_eq!(numbered("a.tar.gz", 2), "a.tar (2).gz");
+        assert_eq!(numbered("a.tar.gz", 2), "a (2).tar.gz");
         assert_eq!(numbered("README", 1), "README (1)");
         assert_eq!(numbered(".profile", 1), ".profile (1)");
         assert_eq!(

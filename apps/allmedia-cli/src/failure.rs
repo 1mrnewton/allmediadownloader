@@ -1,8 +1,8 @@
 //! What a failed download means for the user: what is wrong, in words that
 //! help, and what the same command does next.
 //!
-//! The core says what kind of failure it is. Whether there is anything to go
-//! on from is looked up on the disk, and it is no use without the record that
+//! The core says what kind of failure it is, and what was saved. Whether that
+//! is there is looked up on the disk, and it is no use without the record that
 //! says which parts are there: a promise that progress was kept must not be
 //! wrong.
 
@@ -21,6 +21,56 @@ use crate::{paths, stop::Stop, ui};
 pub(crate) struct Failed {
     pub(crate) stop: Stop,
     pub(crate) keep: bool,
+}
+
+/// What there is of a download that has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Left {
+    Nothing,
+    /// What was saved is there.
+    There,
+    /// Something was saved, and its folder isn't there now. Nobody can tell
+    /// whether it was deleted or is on a disk that is not connected.
+    Away,
+}
+
+impl Left {
+    /// `folder` is where the file of `job` goes.
+    pub(crate) fn of(job: &JobView, folder: &Path) -> Self {
+        if saved(job) == 0 {
+            Self::Nothing
+        } else if !folder.is_dir() {
+            Self::Away
+        } else if has_data(job) {
+            Self::There
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// The bytes a stopped job has, or had when its folder was last there.
+pub(crate) fn saved(job: &JobView) -> u64 {
+    match job.downloaded {
+        0 => job.details.out_of_reach.unwrap_or(0),
+        bytes => bytes,
+    }
+}
+
+/// What becomes of the saved part of `job` when it is [`Left::Away`]. Goes
+/// behind words that name the folder.
+pub(crate) fn away(job: &JobView, unsaved: Option<&str>) -> String {
+    let saved = ui::of_total(saved(job), job.total);
+    match unsaved {
+        None => format!(
+            "The saved part ({saved}) was in it. If the folder comes back, \
+             the same command goes on from there."
+        ),
+        Some(why) => format!(
+            "The saved part ({saved}) was in it, and the progress couldn't be saved: {why}. \
+             The next run may start over."
+        ),
+    }
 }
 
 /// Explains why `job` failed. `reason` is what the core says, `had_data`
@@ -43,14 +93,17 @@ pub(crate) fn explain(
         };
         Failed { stop, keep }
     };
+    let left = Left::of(job, folder);
+    let shown = folder.display();
     if kind == Some(FailureKind::Disk) && had_data && !folder.is_dir() {
-        // The record stays, as the core may find the rest when the disk is
-        // back. It decides that, so this doesn't promise it.
-        let next = "What was downloaded went with it. If the folder is on a disk that is \
-                    not connected, connect that first. The same command goes on from \
-                    what it finds there, or starts over.";
-        let why = format!("the folder {} is gone", folder.display());
-        return failed(why, Some(next.into()), true);
+        let next = match left {
+            Left::Away => away(job, unsaved),
+            _ => "What was downloaded went with it. If the folder is on a disk that is \
+                  not connected, connect that first. The same command goes on from \
+                  what it finds there, or starts over."
+                .into(),
+        };
+        return failed(format!("the folder {shown} is gone"), Some(next), true);
     }
     let why = match kind {
         Some(FailureKind::Disk) => disk(reason, folder),
@@ -61,12 +114,20 @@ pub(crate) fn explain(
                     Run the same command to download the new one.";
         return failed(why, Some(next.into()), false);
     }
-    if job.downloaded == 0 || !has_data(job) {
-        let next =
-            had_data.then(|| "Nothing could be kept, so the same command starts over.".to_owned());
-        return failed(why, next, false);
+    match left {
+        Left::There => {}
+        Left::Away => {
+            let next = away(job, unsaved);
+            let next = format!("The folder {shown} isn't there now. {next}");
+            return failed(why, Some(next), true);
+        }
+        Left::Nothing => {
+            let next = had_data
+                .then(|| "Nothing could be kept, so the same command starts over.".to_owned());
+            return failed(why, next, false);
+        }
     }
-    let kept = ui::of_total(job.downloaded, job.total);
+    let kept = ui::of_total(saved(job), job.total);
     let mut next = match (unsaved, kind) {
         (Some(why), _) => {
             format!("The progress ({kept}) couldn't be saved: {why}. The next run may start over.")
@@ -89,7 +150,7 @@ pub(crate) fn explain(
 /// Whether anything that was downloaded for the job is on the disk: the
 /// partial file, or the folder with the parts of a file that is made of
 /// several. The core names both after the job's file.
-pub(crate) fn has_data(job: &JobView) -> bool {
+fn has_data(job: &JobView) -> bool {
     let Some(dest) = &job.dest else {
         return false;
     };

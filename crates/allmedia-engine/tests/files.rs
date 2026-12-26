@@ -274,6 +274,7 @@ async fn a_crash_at_the_very_end_loses_nothing() {
         total: LEN as u64,
         etag: Some("\"v1\"".into()),
         last_modified: None,
+        etag_varies: false,
         segments: vec![Segment {
             start: 0,
             end: LEN as u64 - 1,
@@ -445,4 +446,23 @@ async fn a_pause_without_ranges_leaves_no_partial_file_behind() {
     handle.pause();
     assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
     assert_eq!(dir.names(), [""; 0]);
+}
+
+/// The partial file was deleted, and another caller has the path by the time
+/// the first download is paused.
+#[tokio::test]
+async fn a_pause_leaves_a_path_that_somebody_else_has_reserved_meanwhile() {
+    let server = slow_server(false).await;
+    let dir = TempDir::new();
+    let part = dir.path("out.bin.part");
+    let handle = engine().start(request(server.url(), &dir.path("out.bin")));
+    running(&handle).await;
+    std::fs::remove_file(&part).unwrap();
+    let theirs = reserve(&part).unwrap().keep();
+
+    handle.pause();
+    assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+
+    assert!(theirs.exists(), "their reservation still holds");
+    assert!(matches!(reserve(&part), Err(ReserveError::Taken)));
 }

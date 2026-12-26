@@ -10,6 +10,8 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
+use crate::streams;
+
 const ID: &str = "x";
 
 /// Defaults for values kept in the [`PatchSet`].
@@ -176,7 +178,7 @@ impl Extractor for X {
             match classify(url) {
                 Some(Link::Post { id, item }) => {
                     let reply = fetch(cx, &id).await?;
-                    from_json(&reply, item, cx.patches())
+                    streams::open(cx, from_json(&reply, item, cx.patches())?).await
                 }
                 Some(Link::Live) => Err(ExtractError::NotSupported(LIVE_KINDS)),
                 Some(Link::Profile) => Err(ExtractError::NotSupported(PROFILES)),
@@ -632,9 +634,8 @@ fn card_videos(post: &Value) -> Vec<Value> {
     videos.into_iter().map(|(_, media)| media.clone()).collect()
 }
 
-/// The formats of one video or GIF attachment, worst to best: the streams
-/// first (their quality is not known until the playlist is read), then the
-/// MP4 files by bitrate.
+/// The formats of one video or GIF attachment: the streams, which are opened
+/// later, then the MP4 files by bitrate.
 fn formats(item: &Value) -> Vec<Format> {
     // A GIF is delivered as an MP4 without sound.
     let kind = if item["type"].as_str() == Some("animated_gif") {

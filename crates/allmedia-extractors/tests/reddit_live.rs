@@ -4,7 +4,7 @@
 
 use allmedia_extract::{
     ExtractCx, Extraction, Selection, Selector, Url,
-    types::{MediaInfo, PlaylistEntry},
+    types::{FormatKind, MediaInfo, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig, StatusCode};
 
@@ -17,6 +17,20 @@ const GALLERY: &str = "https://www.reddit.com/gallery/hrrh23";
 
 fn ids(info: &MediaInfo) -> Vec<&str> {
     info.formats.iter().map(|f| f.id.as_str()).collect()
+}
+
+/// The sound of this video is apart, and its best picture is in the stream.
+fn check_stream(info: &MediaInfo) {
+    let selector = Selector::parse("bv*+ba").expect("selector");
+    let Some(Selection::Merge { video, audio }) = selector.select(&info.formats, info.duration_ms)
+    else {
+        panic!("no picture and sound: {:?}", info.formats);
+    };
+    assert_eq!((video.width, video.height), (Some(352), Some(640)));
+    assert_eq!(audio.kind, FormatKind::AudioOnly);
+    for format in [video, audio] {
+        assert_eq!(format.protocol, Protocol::Hls, "{}", format.id);
+    }
 }
 
 #[tokio::test]
@@ -32,9 +46,7 @@ async fn public_video_and_gallery() {
     assert_eq!(info.id, "6rrwyj");
     assert_eq!(info.title, "That small heart attack.");
     assert!(info.duration_ms.is_some_and(|d| d > 0));
-    for id in ["hls", "dash"] {
-        assert!(info.formats.iter().any(|f| f.id == id), "no {id}");
-    }
+    check_stream(&info);
     let has_file = ids(&info).iter().any(|id| id.starts_with("mp4-"));
     assert!(has_file, "no mp4 file: {:?}", ids(&info));
     let Some(Selection::Single(best)) = Selector::parse("b[protocol=http]")
@@ -63,11 +75,10 @@ async fn public_video_and_gallery() {
         assert_eq!(direct.id, "zv89llsvexdz");
         assert_eq!(direct.title, "Reddit video zv89llsvexdz");
     }
-    for id in ["hls", "dash"] {
-        let format = direct.formats.iter().find(|f| f.id == id);
-        let note = format.unwrap_or_else(|| panic!("no {id}")).note.as_deref();
-        let expected = (!found_post).then_some("the post's own link offers files with sound");
-        assert_eq!(note, expected, "{id}");
+    check_stream(&direct);
+    let expected = (!found_post).then_some("the post's own link offers files with sound");
+    for format in direct.formats.iter().filter(|f| f.kind.has_video()) {
+        assert_eq!(format.note.as_deref(), expected, "{}", format.id);
     }
 
     let url = Url::parse(GALLERY).expect("url");

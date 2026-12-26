@@ -1,8 +1,11 @@
 //! The first request of every download: how big is it, can it be split into
 //! ranges, what is it called, and has it changed since last time.
 
+use std::time::Duration;
+
 use allmedia_net::{Net, NetError, NetResponse, StatusCode, Url, header};
 use percent_encoding::percent_decode_str;
+use tracing::debug;
 
 use crate::{EngineError, SourceRequest, source::is_credential};
 
@@ -29,7 +32,9 @@ pub struct ProbeInfo {
     pub ranges: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
-    /// A safe filename from `Content-Disposition` or the URL.
+    /// A safe filename from `Content-Disposition` or the URL. If that has no
+    /// extension, it gets the one of the `Content-Type`, for a few types
+    /// that leave no doubt.
     pub filename: String,
 }
 
@@ -126,9 +131,37 @@ fn same_host(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// How long to wait before a refused probe is repeated.
+const PROBE_WAITS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Finds out what a file is ([`ask`]). A server that turns the request away
+/// with a `403` is asked again up to three times: one that allows a single
+/// connection may still count the one that has just ended, from a look at the
+/// link or from the download before this one.
+///
+/// Others say `429` or `503` to that. Those have been repeated already when
+/// they get here, by `allmedia-net` and with the same waits by default
+/// ([`allmedia_net::RetryPolicy`]). Repeats on top would multiply.
+pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
+    for wait in PROBE_WAITS {
+        match ask(net, req).await {
+            Err(EngineError::Net(e)) if e.status() == Some(StatusCode::FORBIDDEN) => {
+                debug!(error = %e, ?wait, "refused at first sight; asking again");
+                tokio::time::sleep(wait).await;
+            }
+            result => return result,
+        }
+    }
+    ask(net, req).await
+}
+
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
 /// support and the full size in one round trip; a `200` means no ranges.
-pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
+async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     let res = match net
         .send_builder(build(net, req, &req.url, Some("bytes=0-0")))
         .await
@@ -175,6 +208,7 @@ fn info_from_response(res: &NetResponse) -> ProbeInfo {
         .map(|n| sanitize_filename(&n))
         .find(|n| !n.is_empty())
         .unwrap_or_else(|| "download".to_owned());
+    let filename = with_extension(filename, text(header::CONTENT_TYPE).as_deref());
 
     ProbeInfo {
         url: res.url().clone(),
@@ -397,11 +431,76 @@ fn shorten(name: &str, max: usize) -> String {
     format!("{stem}{ext}")
 }
 
-/// Splits `name` into its stem and its extension with the dot (`"a.tar.gz"`
-/// gives `("a.tar", ".gz")`). What follows the last dot only counts as an
-/// extension if it is short and made of letters and digits; otherwise the
-/// extension is empty.
-fn split_extension(name: &str) -> (&str, &str) {
+/// The types a name without an extension gets one from. Only types that say
+/// what the file is, and have one usual extension. Not in it, on purpose:
+/// `application/octet-stream` says nothing, `text/html` is as often an error
+/// page as a file, and with `text/plain` a `README` is right as it is.
+const EXTENSIONS: [(&str, &str); 24] = [
+    ("video/mp4", ".mp4"),
+    ("video/webm", ".webm"),
+    ("video/x-matroska", ".mkv"),
+    ("video/quicktime", ".mov"),
+    ("audio/mpeg", ".mp3"),
+    ("audio/mp4", ".m4a"),
+    ("audio/ogg", ".ogg"),
+    ("audio/flac", ".flac"),
+    ("audio/x-flac", ".flac"),
+    ("audio/wav", ".wav"),
+    ("audio/x-wav", ".wav"),
+    ("image/jpeg", ".jpg"),
+    ("image/png", ".png"),
+    ("image/gif", ".gif"),
+    ("image/webp", ".webp"),
+    ("application/pdf", ".pdf"),
+    ("application/epub+zip", ".epub"),
+    ("application/zip", ".zip"),
+    ("application/x-zip-compressed", ".zip"),
+    ("application/gzip", ".gz"),
+    ("application/x-7z-compressed", ".7z"),
+    ("application/vnd.rar", ".rar"),
+    ("application/x-rar-compressed", ".rar"),
+    ("application/x-tar", ".tar"),
+];
+
+/// `name`, with the extension that belongs to the `Content-Type` if it has
+/// none and the type is one of [`EXTENSIONS`]. Never changes an extension
+/// that is there: the name says more than the type does.
+fn with_extension(name: String, content_type: Option<&str>) -> String {
+    if !split_extension(&name).1.is_empty() {
+        return name;
+    }
+    // What may follow is a parameter: `video/mp4; codecs="avc1"`.
+    let essence = content_type.and_then(|t| t.split(';').next());
+    let known = essence.and_then(|essence| {
+        EXTENSIONS
+            .iter()
+            .find(|(t, _)| t.eq_ignore_ascii_case(essence.trim()))
+    });
+    match known {
+        Some((_, ext)) => shorten(&format!("{name}{ext}"), MAX_FILENAME_BYTES),
+        None => name,
+    }
+}
+
+/// What is packed with `tar` and then compressed. Without the `.tar`, a
+/// program that opens the file by its name would stop half way.
+const TWO_PART_EXTENSIONS: [&str; 4] = [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"];
+
+/// Splits `name` into its stem and its extension with the dot (`"a.mp4"`
+/// gives `("a", ".mp4")`, `"a.tar.gz"` gives `("a", ".tar.gz")`). What
+/// follows the last dot only counts as an extension if it is short and made
+/// of letters and digits; otherwise the extension is empty.
+pub(crate) fn split_extension(name: &str) -> (&str, &str) {
+    for ext in TWO_PART_EXTENSIONS {
+        let at = name.len().saturating_sub(ext.len());
+        if at > 0
+            && name
+                .get(at..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(ext))
+        {
+            return name.split_at(at);
+        }
+    }
     let Some(dot) = name.rfind('.').filter(|&i| i > 0) else {
         return (name, "");
     };
@@ -694,6 +793,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_name_keeps_both_parts_of_a_packed_archive() {
+        for ext in [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".TAR.GZ"] {
+            let out = shortened(&format!("{}{ext}", "a".repeat(300)), ext);
+            assert_eq!(out, format!("{}{ext}", "a".repeat(240 - ext.len())));
+            // Also where the cut lands right behind a dot.
+            let dotted = format!("{}.{}{ext}", "a".repeat(239 - ext.len()), "b".repeat(50));
+            assert_eq!(
+                sanitize_filename(&dotted),
+                format!("{}{ext}", "a".repeat(239 - ext.len()))
+            );
+        }
+    }
+
+    #[test]
     fn long_names_are_never_cut_inside_a_character() {
         // Two bytes each: 235 bytes are free for the stem, 117 whole letters fit.
         let out = shortened(&format!("{}.webm", "é".repeat(200)), ".webm");
@@ -749,9 +862,47 @@ mod tests {
     }
 
     #[test]
+    fn a_name_without_an_extension_gets_that_of_a_clear_type() {
+        for (name, content_type, expected) in [
+            ("clip", Some("video/mp4"), "clip.mp4"),
+            ("clip", Some("Video/MP4 ; codecs=\"avc1\""), "clip.mp4"),
+            ("download", Some("application/pdf"), "download.pdf"),
+            ("v1.0 final cut", Some("audio/mpeg"), "v1.0 final cut.mp3"),
+            ("_CON", Some("image/png"), "_CON.png"),
+            // The name has one, right or wrong.
+            ("clip.webm", Some("video/mp4"), "clip.webm"),
+            ("a.tar.gz", Some("application/gzip"), "a.tar.gz"),
+            ("report.2024", Some("application/pdf"), "report.2024"),
+            // Types that don't say what the file is.
+            ("setup", Some("application/octet-stream"), "setup"),
+            ("page", Some("text/html; charset=utf-8"), "page"),
+            ("README", Some("text/plain"), "README"),
+            ("thing", Some("application/x-unheard-of"), "thing"),
+            ("thing", Some(""), "thing"),
+            ("thing", None, "thing"),
+        ] {
+            let got = with_extension(name.to_owned(), content_type);
+            assert_eq!(got, expected, "{name:?} as {content_type:?}");
+        }
+    }
+
+    #[test]
+    fn an_added_extension_stays_within_the_limit() {
+        let long = sanitize_filename(&"a".repeat(300));
+        let got = with_extension(long, Some("video/webm"));
+        assert_eq!(got, format!("{}.webm", "a".repeat(235)));
+    }
+
+    #[test]
     fn extensions() {
         assert_eq!(split_extension("a.mp4"), ("a", ".mp4"));
-        assert_eq!(split_extension("a.tar.gz"), ("a.tar", ".gz"));
+        assert_eq!(split_extension("a.tar.gz"), ("a", ".tar.gz"));
+        assert_eq!(split_extension("a.b.TAR.Xz"), ("a.b", ".TAR.Xz"));
+        assert_eq!(split_extension("a.tar.lz"), ("a.tar", ".lz"));
+        assert_eq!(split_extension("tar.gz"), ("tar", ".gz"));
+        assert_eq!(split_extension(".tar.gz"), (".tar", ".gz"));
+        assert_eq!(split_extension("star.gz"), ("star", ".gz"));
+        assert_eq!(split_extension("\u{1F3B5}tar.gz"), ("\u{1F3B5}tar", ".gz"));
         assert_eq!(split_extension("a.7z"), ("a", ".7z"));
         assert_eq!(split_extension("no extension"), ("no extension", ""));
         assert_eq!(split_extension("ends with dot."), ("ends with dot.", ""));

@@ -1,17 +1,23 @@
-//! A field with something to type in (§5.8): text, a number with its unit,
-//! or a time.
+//! The fields of §5.8. A [`Field`] has something to type in: text, a number
+//! with its unit, or a time. A [`path_field`] shows a path that is chosen and
+//! not typed.
 //!
-//! It holds what is being typed and knows nothing of values. When the user is
-//! done it says so with a [`FieldEvent`]; whoever owns the field reads the
-//! text and answers with [`Field::set_text`] or [`Field::set_error`].
+//! A field holds what is being typed and knows nothing of values. When the
+//! user is done it says so with a [`FieldEvent`]; whoever owns the field reads
+//! the text and answers with [`Field::set_text`] or [`Field::set_error`].
+
+use std::path::Path;
 
 use gpui::{
-    AnyElement, App, Context, Element, ElementId, Entity, EntityInputHandler, EventEmitter,
+    AnyElement, App, Context, Div, Element, ElementId, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent,
     LayoutId, Pixels, Render, SharedString, Style, Window, div, prelude::*, px, relative,
 };
 
-use super::{fitted::text_width, parts::is_keyboard_nav};
+use super::{
+    fitted::{path_line, text_width},
+    focus::is_keyboard_nav,
+};
 use crate::{
     input::{SelectAll, Submit, TextInput},
     theme::{
@@ -22,7 +28,7 @@ use crate::{
 
 /// What the user did in the field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FieldEvent {
+pub(crate) enum FieldEvent {
     /// The focus has gone to something else.
     Left,
     /// Return.
@@ -34,21 +40,21 @@ pub(super) enum FieldEvent {
 
 /// How a field looks.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Look {
+pub(crate) struct FieldLook {
     /// `None` fills the room there is.
-    pub(super) width: Option<f32>,
+    pub(crate) width: Option<f32>,
     /// Stands inside the right edge, and the text beside it.
-    pub(super) unit: Option<&'static str>,
+    pub(crate) unit: Option<&'static str>,
     /// The field holds a number that Up and Down change.
-    pub(super) steps: bool,
+    pub(crate) steps: bool,
     /// A path or a command: the zero is slashed.
-    pub(super) data: bool,
+    pub(crate) data: bool,
 }
 
-pub(super) struct Field {
+pub(crate) struct Field {
     /// For the tests to find it.
     name: &'static str,
-    look: Look,
+    look: FieldLook,
     input: Entity<TextInput>,
     /// The text when it was looked at last.
     seen: SharedString,
@@ -67,9 +73,9 @@ impl Focusable for Field {
 }
 
 impl Field {
-    pub(super) fn new(
+    pub(crate) fn new(
         name: &'static str,
-        look: Look,
+        look: FieldLook,
         placeholder: &'static str,
         text: &str,
         window: &mut Window,
@@ -111,13 +117,13 @@ impl Field {
         field
     }
 
-    pub(super) fn text<'a>(&self, cx: &'a App) -> &'a str {
+    pub(crate) fn text<'a>(&self, cx: &'a App) -> &'a str {
         self.input.read(cx).text()
     }
 
     /// The text of the value that is in force, in place of whatever was
     /// typed.
-    pub(super) fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         self.settled = text.to_owned().into();
         self.seen = self.settled.clone();
@@ -130,7 +136,7 @@ impl Field {
     /// Another value has come into force. If the user is typing the next one
     /// just now, that stays, to be looked at when they are done. Says whether
     /// it is so; if not, nothing has changed.
-    pub(super) fn settle_behind(&mut self, text: &str, window: &Window, cx: &App) -> bool {
+    pub(crate) fn settle_behind(&mut self, text: &str, window: &Window, cx: &App) -> bool {
         let is_typing = self.is_edited(cx) && self.focus_handle(cx).is_focused(window);
         if is_typing {
             self.settled = text.to_owned().into();
@@ -146,26 +152,26 @@ impl Field {
     }
 
     /// Says what is wrong with the text, until it is changed.
-    pub(super) fn set_error(&mut self, error: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub(crate) fn set_error(&mut self, error: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.error = Some(error.into());
         cx.notify();
     }
 
     /// The text of the value in force.
-    pub(super) fn settled(&self) -> &str {
+    pub(crate) fn settled(&self) -> &str {
         &self.settled
     }
 
     /// Whether it says something else than the value in force.
-    pub(super) fn is_edited(&self, cx: &App) -> bool {
+    pub(crate) fn is_edited(&self, cx: &App) -> bool {
         self.text(cx) != self.settled.as_ref()
     }
 
-    pub(super) fn error(&self) -> Option<&SharedString> {
+    pub(crate) fn error(&self) -> Option<&SharedString> {
         self.error.as_ref()
     }
 
-    pub(super) fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled != disabled {
             self.disabled = disabled;
             cx.notify();
@@ -208,7 +214,7 @@ impl Field {
 impl Render for Field {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
-        let Look {
+        let FieldLook {
             width,
             unit,
             steps,
@@ -248,13 +254,17 @@ impl Render for Field {
                 .children(unit(t.text_disabled));
         }
         let strong = t.border_strong;
-        // The input's own handle, once more around it: the padding is part of
-        // the field as well, and Tab stops here. Not while the field has the
-        // focus, or Shift-Tab would come back to it.
-        let stop = !focus.is_focused(window);
         let input = self.input.clone().into_any_element();
         field
-            .track_focus(&focus.tab_stop(stop))
+            // The padding is part of the field as well. It does not track the
+            // input's handle: gpui knows only the last place of a handle, and
+            // from there Shift-Tab would find the first and never get past.
+            .on_any_mouse_down(move |_, window, _| {
+                if !window.default_prevented() {
+                    window.focus(&focus);
+                    window.prevent_default();
+                }
+            })
             .cursor_text()
             .on_key_down(cx.listener(Self::on_key))
             .bg(t.bg_field)
@@ -352,5 +362,133 @@ impl Element for Snug {
         cx: &mut App,
     ) {
         self.input.paint(window, cx);
+    }
+}
+
+/// A path that is not typed but chosen (§5.8): shortened in the middle, and
+/// 8 px after it the button that opens the system's picker. Without a path,
+/// `none` says why.
+pub(crate) fn path_field(
+    path: Option<&Path>,
+    none: &'static str,
+    choose: impl IntoElement,
+    t: &Theme,
+) -> Div {
+    let text = match path {
+        Some(path) => div()
+            .min_w_0()
+            .features(features_data())
+            .text_color(t.text_secondary)
+            .child(path_line("path", path)),
+        None => div()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_color(t.text_tertiary)
+            .child(none),
+    };
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .h(px(CONTROL_MD))
+        .gap(px(SP_8))
+        .text(TEXT_MD)
+        .child(text)
+        .child(div().flex_none().child(choose))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point};
+
+    use super::*;
+    use crate::ui::cycle_focus;
+
+    /// A control, a field, and a panel with two controls that keeps Tab.
+    struct Page {
+        before: FocusHandle,
+        field: Entity<Field>,
+        panel: FocusHandle,
+        inside: [FocusHandle; 2],
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let stop = |focus: &FocusHandle| {
+                div()
+                    .size(px(CONTROL_MD))
+                    .track_focus(&focus.clone().tab_stop(true))
+            };
+            div()
+                .size_full()
+                .child(stop(&self.before))
+                .child(self.field.clone())
+                .child(
+                    div()
+                        .track_focus(&self.panel)
+                        .children(self.inside.iter().map(stop)),
+                )
+        }
+    }
+
+    fn page(cx: &mut TestAppContext) -> (Entity<Page>, &mut VisualTestContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (page, cx) = cx.add_window_view(|window, cx| {
+            let look = FieldLook {
+                width: Some(120.),
+                ..FieldLook::default()
+            };
+            Page {
+                before: cx.focus_handle(),
+                field: cx.new(|cx| Field::new("field", look, "", "text", window, cx)),
+                panel: cx.focus_handle(),
+                inside: [(); 2].map(|()| cx.focus_handle()),
+            }
+        });
+        cx.run_until_parked();
+        (page, cx)
+    }
+
+    /// Before the window is drawn again: a dialog passes what is behind it
+    /// that way.
+    #[gpui::test]
+    fn a_field_is_one_stop_in_both_directions(cx: &mut TestAppContext) {
+        let (page, cx) = page(cx);
+        cx.update(|window, cx| {
+            let page = page.read(cx);
+            let field = page.field.focus_handle(cx);
+            let [first, last] = &page.inside;
+            let round = [&page.before, &field, first, last];
+
+            window.focus(last);
+            for stop in round {
+                window.focus_next();
+                assert_eq!(window.focused(cx).as_ref(), Some(stop));
+            }
+            for stop in round.into_iter().rev().skip(1) {
+                window.focus_prev();
+                assert_eq!(window.focused(cx).as_ref(), Some(stop));
+            }
+
+            window.focus(first);
+            cycle_focus(&page.panel, true, window, cx);
+            assert!(last.is_focused(window));
+            cycle_focus(&page.panel, false, window, cx);
+            assert!(first.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn a_press_on_the_edge_of_a_field_is_in_the_field(cx: &mut TestAppContext) {
+        let (page, cx) = page(cx);
+        let field = cx.debug_bounds("field").expect("the field is drawn");
+        let edge = point(field.left() + px(SP_12 / 2.), field.center().y);
+        cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(edge, MouseButton::Left, Modifiers::default());
+        let focus = page.read_with(cx, |page, cx| page.field.focus_handle(cx));
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+        cx.simulate_input("more ");
+        let text = page.read_with(cx, |page, cx| page.field.read(cx).text(cx).to_owned());
+        assert!(text.contains("more"), "{text}");
     }
 }

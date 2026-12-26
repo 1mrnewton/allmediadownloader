@@ -1606,45 +1606,6 @@ mod interrupted {
         sandbox.run(&args).fails_with(&format!("error: {full}\n"));
     }
 
-    /// As on a disk that is not connected for one run.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_folder_that_is_away_when_the_command_starts() {
-        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
-
-        let server = slow_server(8 * MIB).await;
-        let sandbox = Sandbox::new("disk-away");
-        let (disk, away) = (sandbox.path("disk"), sandbox.path("away"));
-        let folder = disk.join("out");
-        std::fs::create_dir_all(&folder).unwrap();
-        let link = server.url();
-        let shown = folder.to_str().unwrap();
-        let args = ["get", link.as_str(), "-c", "2", "-d", shown];
-        stop_after(&sandbox, &server, &args, 2 * MIB)
-            .await
-            .stopped();
-
-        std::fs::rename(&folder, &away).unwrap();
-        let rights = |mode| std::fs::set_permissions(&disk, Permissions::from_mode(mode)).unwrap();
-        rights(0o555);
-        // Root may write anywhere, so for root the folder is made again.
-        if std::fs::write(disk.join("probe"), "").is_err() {
-            let ran = sandbox
-                .run(&args)
-                .fails_with(&format!("error: the folder {shown} is gone\n"));
-            assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
-        }
-        rights(0o755);
-        let _ = std::fs::remove_file(disk.join("probe"));
-        std::fs::rename(&away, &folder).unwrap();
-
-        let from = server.state.range_log.lock().unwrap().len();
-        sandbox.run(&args).ok();
-        assert!(!range_starts(&server, from).contains(&0), "it started over");
-        assert_eq!(sandbox.files(""), ["disk/out/file.bin"]);
-        let file = std::fs::read(folder.join("file.bin")).unwrap();
-        assert!(file == *server.body);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_saved_part_that_is_gone_is_not_called_resuming() {
         let server = slow_server(4 * MIB).await;
@@ -1669,13 +1630,16 @@ mod interrupted {
     async fn a_small_saved_part_that_is_gone_is_not_claimed_to_be_used() {
         // The new run is fast enough to pass the saved amount before the
         // first progress report.
-        let server = serve(ServerConfig::new(64 * MIB)).await;
+        // The old one gets its data bit by bit: all at once, it could lie in
+        // the sockets when the run is stopped, and then nothing is saved.
+        let server = slow_server(64 * MIB).await;
         let sandbox = Sandbox::new("small-start-over");
         let link = server.url();
         let slow = ["get", link.as_str(), "-c", "2", "-l", "300K"];
         stop_after(&sandbox, &server, &slow, 600 * KIB)
             .await
             .stopped();
+        server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
         std::fs::remove_file(sandbox.path("out/file.bin.amdpart")).unwrap();
 
         let ran = sandbox.run(&slow[..4]).ok();
@@ -1795,6 +1759,94 @@ mod interrupted {
         assert!(ran.err.contains("Progress kept ("), "{}", ran.err);
         assert!(!ran.err.contains("saved by the last run"), "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);
+    }
+
+    /// As with a disk that is unplugged and comes back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_is_away_for_a_while_costs_no_progress() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("away");
+        let link = server.url();
+        let (disk, folder) = (sandbox.path("disk"), sandbox.path("disk/videos"));
+        std::fs::create_dir(&disk).unwrap();
+        let shown = folder.to_str().unwrap();
+        let args = ["get", link.as_str(), "-c", "2", "-d", shown];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        let away = sandbox.path("away");
+        std::fs::rename(&folder, &away).unwrap();
+
+        // Whatever happens meanwhile, it is said where the saved part is.
+        let not_there = format!("The folder {shown} isn't there now. ");
+        let is_kept = |ran: &Ran, before: &str| {
+            let (_, words) = ran.err.split_once(before).expect(&ran.err);
+            assert!(words.starts_with("The saved part ("), "{}", ran.err);
+            let next = " of 4.0 MiB) was in it. If the folder comes back, \
+                        the same command goes on from there.\n";
+            assert!(words.ends_with(next), "{}", ran.err);
+            assert_eq!(sandbox.databases().len(), 1);
+        };
+        // A try that is stopped before it gets anywhere.
+        let stopped = async || {
+            let requests = || server.state.requests.load(Ordering::SeqCst);
+            let before = requests();
+            server.state.header_delay_ms.store(60_000, Ordering::SeqCst);
+            let child = sandbox.command(&args).spawn().unwrap();
+            until("a request", || requests() > before).await;
+            interrupt(&child);
+            let ran = finish(child).stopped();
+            is_kept(&ran, &format!("\nStopped. {not_there}"));
+            server.state.header_delay_ms.store(0, Ordering::SeqCst);
+        };
+        // The core has not looked for the folder yet, and then it has.
+        stopped().await;
+        *server.state.valid_path.lock().unwrap() = "/elsewhere".into();
+        let ran = sandbox.run(&args).fails_with("403");
+        is_kept(&ran, &format!("\n{not_there}"));
+        *server.state.valid_path.lock().unwrap() = "/file.bin".into();
+        stopped().await;
+        let rights = |mode| std::fs::set_permissions(&disk, Permissions::from_mode(mode)).unwrap();
+        rights(0o555);
+        // Root may write anywhere, so for root the folder is made again.
+        if std::fs::write(disk.join("probe"), "").is_err() {
+            let gone = format!("error: the folder {shown} is gone\n");
+            is_kept(&sandbox.run(&args).fails_with(&gone), &gone);
+        }
+        rights(0o755);
+        let _ = std::fs::remove_file(disk.join("probe"));
+
+        std::fs::rename(&away, &folder).unwrap();
+        let from = server.state.range_log.lock().unwrap().len();
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains(" saved by the last run)"), "{}", ran.err);
+        assert!(!range_starts(&server, from).contains(&0));
+        assert_eq!(sandbox.files(""), ["disk/videos/file.bin"]);
+        let made = std::fs::read(folder.join("file.bin")).unwrap();
+        assert!(made == *server.body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_was_deleted_is_a_new_start() {
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("away-for-good");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        std::fs::remove_dir_all(sandbox.path("out")).unwrap();
+        *server.state.valid_path.lock().unwrap() = "/elsewhere".into();
+        let ran = sandbox.run(&args).fails_with("403");
+        assert!(ran.err.contains(" isn't there now. "), "{}", ran.err);
+
+        *server.state.valid_path.lock().unwrap() = "/file.bin".into();
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains("starting over"), "{}", ran.err);
+        assert_eq!(sandbox.files(""), ["out/file.bin"]);
+        assert!(std::fs::read(sandbox.path("out/file.bin")).unwrap() == *server.body);
     }
 
     #[tokio::test(flavor = "multi_thread")]

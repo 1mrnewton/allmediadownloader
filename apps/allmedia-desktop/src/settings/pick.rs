@@ -2,25 +2,23 @@
 //! stay open while things are ticked in it. [`crate::ui::Select`] has a
 //! least width and closes with the first choice.
 
-use std::{
-    cell::Cell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Context, Corner, Div, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, Keystroke, MouseDownEvent, Pixels, Render, SharedString, Window,
-    anchored, canvas, deferred, div, point, prelude::*, px,
+    IntoElement, KeyDownEvent, MouseDownEvent, Pixels, Render, SharedString, Window, anchored,
+    canvas, deferred, div, point, prelude::*, px,
 };
 
-use super::parts::{MENU, floating, is_keyboard_nav, is_press, shows_ring};
 use crate::{
     theme::{
-        BORDER, CONTROL_MD, MENU_GUTTER, MENU_ITEM_H, MENU_MAX_W, MENU_MIN_W, MS_TYPE_SELECT, R_LG,
-        R_MD, Ring, SP_4, SP_8, SP_12, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme, focus_ring,
+        BORDER, CONTROL_MD, MENU_GUTTER, MENU_ITEM_H, MENU_MAX_W, MENU_MIN_W, R_LG, R_MD, Ring,
+        SP_4, SP_8, SP_12, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme, focus_ring,
     },
-    ui::{cut_text, mark},
+    ui::{
+        MENU, Typed, cut_text, floating, is_keyboard_nav, is_press, mark, named_item, next_item,
+        shows_ring, typed_letter,
+    },
 };
 
 /// A line of the menu was chosen: its place among the lines.
@@ -39,8 +37,12 @@ pub(super) enum Line {
 }
 
 impl Line {
-    fn is_item(&self) -> bool {
-        matches!(self, Self::Item { .. })
+    /// A separator has none.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Item { label, .. } => Some(label),
+            Self::Separator => None,
+        }
     }
 
     fn height(&self) -> f32 {
@@ -55,38 +57,6 @@ struct Open {
     focus: FocusHandle,
     highlight: Option<usize>,
     typed: Typed,
-}
-
-/// The letters typed one soon after another, which are the beginning of a
-/// name (§5.9). It is told the time.
-#[derive(Debug, Default)]
-struct Typed {
-    text: String,
-    last: Option<Instant>,
-}
-
-impl Typed {
-    /// What is typed when this comes after it. After a pause it is the first.
-    fn with(&self, letter: &str, now: Instant) -> String {
-        let pause = Duration::from_millis(MS_TYPE_SELECT);
-        let goes_on = self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < pause);
-        let before = if goes_on { &self.text } else { "" };
-        format!("{before}{}", letter.to_lowercase())
-    }
-
-    fn set(&mut self, text: String, now: Instant) {
-        (self.text, self.last) = (text, Some(now));
-    }
-}
-
-/// The text a key types, if it types any and is no shortcut.
-fn letter(stroke: &Keystroke) -> Option<&str> {
-    let m = &stroke.modifiers;
-    let text = stroke.key_char.as_deref()?;
-    let is_text = !text.is_empty() && !text.contains(char::is_control);
-    (is_text && !m.control && !m.platform && !m.function).then_some(text)
 }
 
 /// Shows a value and opens a menu. It keeps neither: it emits [`Picked`], and
@@ -194,12 +164,12 @@ impl Pick {
             return;
         };
         let (stroke, now) = (&event.keystroke, Instant::now());
-        if let Some(letter) = letter(stroke) {
+        if let Some(letter) = typed_letter(stroke) {
             let typed = open.typed.with(letter, now);
-            let found = begins_with(&self.lines, open.highlight, &typed);
+            let found = named_item(&self.lines, open.highlight, &typed, Line::name);
             // Space is a press, unless a name goes on with it: "5 MB/s".
-            if letter != " " || (typed != " " && found.is_some()) {
-                open.typed.set(typed, now);
+            if letter != " " || (open.typed.goes_on(now) && found.is_some()) {
+                open.typed.add(letter, now);
                 open.highlight = found.or(open.highlight);
                 cx.notify();
                 return;
@@ -210,8 +180,10 @@ impl Pick {
             return;
         }
         match stroke.key.as_str() {
-            "up" => open.highlight = step(&self.lines, open.highlight, false),
-            "down" => open.highlight = step(&self.lines, open.highlight, true),
+            key @ ("up" | "down") => {
+                let is_item = |line: &Line| line.name().is_some();
+                open.highlight = next_item(&self.lines, open.highlight, key == "down", is_item);
+            }
             "escape" | "left" => return self.close(window, cx),
             // The press that opened the menu may still be held.
             "enter" | "space" if event.is_held => {}
@@ -399,46 +371,6 @@ fn measure(at: Rc<Cell<Bounds<Pixels>>>) -> Div {
         .child(canvas(move |bounds, _, _| at.set(bounds), |_, (), _, _| ()).size_full())
 }
 
-/// The next item, round the end.
-fn step(lines: &[Line], from: Option<usize>, forward: bool) -> Option<usize> {
-    let count = lines.len();
-    let from = from.unwrap_or(if forward { count.wrapping_sub(1) } else { 0 });
-    (1..=count)
-        .map(|on| {
-            if forward {
-                (from + on) % count
-            } else {
-                (from + count - on) % count
-            }
-        })
-        .find(|ix| lines[*ix].is_item())
-}
-
-/// The next item whose name begins with `typed`. One letter, typed once or
-/// again and again, goes on through the items that begin with it.
-fn begins_with(lines: &[Line], from: Option<usize>, typed: &str) -> Option<usize> {
-    let count = lines.len();
-    let first = typed.chars().next()?;
-    let is_one = typed.chars().all(|letter| letter == first);
-    let name = if is_one {
-        &typed[..first.len_utf8()]
-    } else {
-        typed
-    };
-    let start = match from {
-        Some(from) if is_one => from + 1,
-        // The item the letters have led to so far may still be the one.
-        Some(from) => from,
-        None => 0,
-    };
-    (0..count)
-        .map(|on| (start + on) % count)
-        .find(|ix| match &lines[*ix] {
-            Line::Item { label, .. } => label.to_lowercase().starts_with(name),
-            Line::Separator => false,
-        })
-}
-
 impl Render for Pick {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
@@ -451,72 +383,5 @@ impl Render for Pick {
             .w_full()
             .child(self.button(&t, window, cx))
             .children(menu)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn lines(names: &[&'static str]) -> Vec<Line> {
-        names
-            .iter()
-            .map(|name| match *name {
-                "-" => Line::Separator,
-                name => Line::Item {
-                    label: name.into(),
-                    ticked: false,
-                    stays: false,
-                },
-            })
-            .collect()
-    }
-
-    #[test]
-    fn the_arrows_pass_separators_and_go_round() {
-        let menu = lines(&["Every day", "-", "Mon", "Tue"]);
-        assert_eq!(step(&menu, None, true), Some(0));
-        assert_eq!(step(&menu, Some(0), true), Some(2));
-        assert_eq!(step(&menu, Some(3), true), Some(0));
-        assert_eq!(step(&menu, Some(2), false), Some(0));
-        assert_eq!(step(&menu, Some(0), false), Some(3));
-        assert_eq!(step(&menu, None, false), Some(3));
-        assert_eq!(step(&[], None, true), None);
-    }
-
-    #[test]
-    fn a_letter_goes_on_through_the_names() {
-        let menu = lines(&["Sat", "-", "Mon", "Sun"]);
-        assert_eq!(begins_with(&menu, None, "s"), Some(0));
-        assert_eq!(begins_with(&menu, Some(0), "s"), Some(3));
-        assert_eq!(begins_with(&menu, Some(3), "s"), Some(0));
-        assert_eq!(begins_with(&menu, Some(3), "x"), None);
-        assert_eq!(begins_with(&menu, Some(0), "ss"), Some(3));
-        assert_eq!(begins_with(&[], None, "s"), None);
-    }
-
-    #[test]
-    fn more_letters_say_more_of_the_name() {
-        let menu = lines(&["Mon", "Tue", "Thu", "Sat", "Sun"]);
-        // "t" has led to Tue, "s" to Sat.
-        assert_eq!(begins_with(&menu, Some(1), "th"), Some(2));
-        assert_eq!(begins_with(&menu, Some(3), "su"), Some(4));
-        // It is there already.
-        assert_eq!(begins_with(&menu, Some(1), "tu"), Some(1));
-        assert_eq!(begins_with(&menu, Some(2), "tu"), Some(1));
-        assert_eq!(begins_with(&menu, Some(1), "tx"), None);
-    }
-
-    #[test]
-    fn letters_after_a_pause_begin_a_new_word() {
-        let (mut typed, start) = (Typed::default(), Instant::now());
-        let at = |millis| start + Duration::from_millis(millis);
-        assert_eq!(typed.with("T", start), "t");
-        typed.set("t".into(), start);
-        assert_eq!(typed.with("h", at(MS_TYPE_SELECT - 1)), "th");
-        assert_eq!(typed.with("s", at(MS_TYPE_SELECT)), "s");
-        // The time counts from the last letter.
-        typed.set("th".into(), at(MS_TYPE_SELECT - 1));
-        assert_eq!(typed.with("u", at(MS_TYPE_SELECT + 1)), "thu");
     }
 }

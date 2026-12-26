@@ -6,8 +6,7 @@ use std::path::PathBuf;
 use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use super::{
-    fitted::path_line,
-    parts::{is_narrow, note, path_field},
+    parts::{is_narrow, note},
     values::{Change, Limit, Row},
     view::{Ffmpeg, PathKind, SettingsEvent, SettingsView, Update},
     words::{Choices, System},
@@ -17,7 +16,10 @@ use crate::{
         CONTROL_MD, CONTROL_SM, FeaturesExt, SETTINGS_HELP_W, SETTINGS_LABEL_W, SP_2, SP_4, SP_8,
         SP_12, TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
     },
-    ui::{Button, ButtonKind, ButtonSize, Checkbox, IconButton, Segmented, mark},
+    ui::{
+        Button, ButtonKind, ButtonSize, Checkbox, IconButton, Segmented, mark, path_field,
+        path_line,
+    },
 };
 
 /// A row of the form.

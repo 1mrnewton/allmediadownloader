@@ -19,8 +19,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, FailureKind,
-    JobId, JobProgress, JobState, JobView, Url,
+    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobId,
+    JobProgress, JobState, JobView, Url,
 };
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
@@ -31,7 +31,7 @@ use crate::{
     Result,
     args::GetArgs,
     dest::{Dest, options_key},
-    failure::{self, Failed},
+    failure::{self, Failed, Left},
     paths,
     stop::{Stop, interrupts},
     ui::{self, Screen},
@@ -106,6 +106,7 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     request.headers = args.headers;
     request.dir = Some(run.dest.folder().to_owned());
     request.filename = run.dest.filename();
+    request.replace = args.force;
     // This follows one job. A list fails and says how many items it has.
     request.expand = false;
     let end = run.drive(request, limit).await;
@@ -191,21 +192,22 @@ impl Run {
         let (mut job, mut saved) = match old {
             // The last run was cut off just before it tidied up.
             Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
-            Some(job) if same && job.state.can_resume() && can_continue(&job) => {
+            // Also what was out of reach last time: its folder may be back.
+            Some(job) if same && job.state.can_resume() && failure::saved(&job) > 0 => {
                 self.core.resume(job.id).await?;
                 self.had_data = true;
-                let saved = job.downloaded;
-                (job, (saved > 0).then_some(saved))
+                let saved = failure::saved(&job);
+                (job, Some(saved))
             }
             // Nothing this command can continue, so it starts afresh, with
             // its own options.
             old => {
                 if let Err(e) = self.dest.check_free() {
-                    let nothing = old.is_none_or(|job| job.downloaded == 0);
+                    let nothing = old.is_none_or(|job| failure::saved(&job) == 0);
                     return Ok(End::new(!nothing, Err(Stop::failed(e))));
                 }
                 if let Some(job) = old {
-                    if !same && job.downloaded > 0 && !is_finished(&job) {
+                    if !same && failure::saved(&job) > 0 && !is_finished(&job) {
                         self.screen.say(format_args!(
                             "The last run used other headers or another format; \
                              its partial download ({}) is replaced.",
@@ -315,16 +317,24 @@ impl Run {
             self.screen.say("Cancelled before the download started.");
             return End::Nothing(Err(Stop::Interrupted));
         }
-        let has_data = job.downloaded > 0 && failure::has_data(&job);
+        // A run that is stopped before it gets to its file doesn't look for it.
+        let left = Left::of(&job, self.dest.folder());
         // It didn't stop in time, so it may have written more than it says.
         let was_running = job.state == JobState::Downloading;
         match &self.unsaved {
-            Some(why) if has_data || was_running => self.screen.say(format_args!(
+            unsaved if left == Left::Away => {
+                let next = failure::away(&job, unsaved.as_deref());
+                let folder = self.dest.folder().display();
+                self.screen.say(format_args!(
+                    "Stopped. The folder {folder} isn't there now. {next}"
+                ));
+            }
+            Some(why) if left == Left::There || was_running => self.screen.say(format_args!(
                 "Stopped at {}, but the progress couldn't be saved: {why}. \
                  The next run may start over.",
                 of_total(&job)
             )),
-            None if has_data => self.screen.say(format_args!(
+            None if left == Left::There => self.screen.say(format_args!(
                 "Paused at {}. Run the same command again to resume.",
                 of_total(&job)
             )),
@@ -483,16 +493,8 @@ fn is_finished(job: &JobView) -> bool {
     job.state == JobState::Completed && job.dest.as_ref().is_some_and(|d| d.is_file())
 }
 
-/// Whether there is something the core can go on from. After a run that
-/// failed because the folder was away it may say 0, and find the rest all the
-/// same when the folder is back.
-fn can_continue(job: &JobView) -> bool {
-    let was_away = job.details.failure == Some(FailureKind::Disk);
-    job.downloaded > 0 || (was_away && failure::has_data(job))
-}
-
 fn of_total(job: &JobView) -> String {
-    ui::of_total(job.downloaded, job.total)
+    ui::of_total(failure::saved(job), job.total)
 }
 
 /// Waits until SQLite has removed its write-ahead log, the last step of

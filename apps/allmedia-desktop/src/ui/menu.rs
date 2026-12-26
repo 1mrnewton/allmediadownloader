@@ -5,29 +5,25 @@
 //! to where it was. Whoever opened it draws it with [`menu_below`] or
 //! [`menu_at`].
 
-use std::{
-    collections::HashMap,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, rc::Rc, time::Instant};
 
 use gpui::{
     App, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    IntoElement, KeyDownEvent, Keystroke, Pixels, Point, Render, ScrollHandle, SharedString,
-    Stateful, WeakEntity, Window, WindowId, div, point, prelude::*, px,
+    IntoElement, KeyDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Stateful,
+    WeakEntity, Window, WindowId, div, point, prelude::*, px,
 };
 
 use super::{
-    choice::step,
-    focus::{FocusBack, MENU, keyboard_nav},
+    focus::{FocusBack, MENU, is_keyboard_nav},
+    highlight::{Typed, named_item, next_item, typed_letter},
     mark,
     popup::{Place, Popup, tallest},
     surface::floating,
     tooltip::cut_text,
 };
 use crate::theme::{
-    BORDER, GROUP_LABEL_H, MARK, MENU_GUTTER, MENU_ITEM_H, MENU_MAX_W, MENU_MIN_W, MS_TYPE_SELECT,
-    R_LG, R_MD, SP_4, SP_8, SP_16, TEXT_MD, TEXT_SM, TextExt, Theme,
+    BORDER, GROUP_LABEL_H, MARK, MENU_GUTTER, MENU_ITEM_H, MENU_MAX_W, MENU_MIN_W, R_LG, R_MD,
+    SP_4, SP_8, SP_16, TEXT_MD, TEXT_SM, TextExt, Theme,
 };
 
 type Choose = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -37,7 +33,7 @@ pub(crate) enum MenuEntry {
     Item(MenuItem),
     Separator,
     /// A heading over the items that follow.
-    #[allow(dead_code)] // For the settings: the limits of the meter's menu.
+    #[allow(dead_code)] // Drawn as §5.9 has it. No menu of the app has headings yet.
     Label(SharedString),
 }
 
@@ -84,7 +80,6 @@ impl MenuItem {
     }
 
     /// A tick in the gutter.
-    #[allow(dead_code)] // For the settings: the limit that is on.
     pub(crate) fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
         self
@@ -102,7 +97,7 @@ impl MenuItem {
     }
 
     /// Opens another menu beside this item instead of doing something.
-    #[allow(dead_code)] // For the details pane's torrents: a limit of their own.
+    #[allow(dead_code)] // For "Limit speed" and "Move to queue" in the row menu.
     pub(crate) fn submenu(mut self, entries: Vec<MenuEntry>) -> Self {
         self.submenu = entries;
         self
@@ -185,44 +180,17 @@ impl Highlight {
 
     /// To the next item that can be chosen, round the end.
     fn move_on(&mut self, root: &[MenuEntry], forward: bool) {
-        let entries = self.entries(root);
-        let mut at = self.0.last().copied().flatten();
-        for _ in 0..entries.len() {
-            at = step(at, entries.len(), forward, true);
-            if at.is_some_and(|ix| can_choose(&entries[ix])) {
-                self.set(at);
-                return;
-            }
+        let at = self.0.last().copied().flatten();
+        if let Some(next) = next_item(self.entries(root), at, forward, can_choose) {
+            self.set(Some(next));
         }
     }
 
-    /// To the next item whose name begins with `typed`. One letter, typed
-    /// once or again and again, goes on through the items that begin with it.
+    /// To the next item whose name begins with `typed`.
     fn type_to(&mut self, typed: &str, root: &[MenuEntry]) {
-        let entries = self.entries(root);
         let at = self.0.last().copied().flatten();
-        let mut letters = typed.chars();
-        let one = letters
-            .next()
-            .filter(|first| letters.all(|letter| letter == *first))
-            .map(String::from);
-        let from = match at {
-            Some(at) if one.is_some() => at + 1,
-            // The item it has led to so far may still be the one.
-            Some(at) => at,
-            None => 0,
-        };
-        let name = one.as_deref().unwrap_or(typed);
-        let found = (0..entries.len())
-            .map(|on| (from + on) % entries.len())
-            .find(|ix| match &entries[*ix] {
-                MenuEntry::Item(item) if !item.disabled => {
-                    item.label.to_lowercase().starts_with(name)
-                }
-                _ => false,
-            });
-        if found.is_some() {
-            self.set(found);
+        if let Some(found) = named_item(self.entries(root), at, typed, name_to_choose) {
+            self.set(Some(found));
         }
     }
 
@@ -269,43 +237,17 @@ impl Highlight {
     }
 }
 
-/// The letters typed one soon after another. It is told the time.
-#[derive(Debug, Default)]
-struct Typed {
-    text: String,
-    last: Option<Instant>,
-}
-
-impl Typed {
-    /// Whether a letter typed now belongs to the ones before it.
-    fn goes_on(&self, now: Instant) -> bool {
-        let pause = Duration::from_millis(MS_TYPE_SELECT);
-        self.last
-            .is_some_and(|last| now.saturating_duration_since(last) < pause)
-    }
-
-    fn add(&mut self, letter: &str, now: Instant) -> &str {
-        if !self.goes_on(now) {
-            self.text.clear();
-        }
-        self.text.push_str(&letter.to_lowercase());
-        self.last = Some(now);
-        &self.text
+/// What can be chosen has a name. A heading, a line and a disabled item have
+/// none.
+fn name_to_choose(entry: &MenuEntry) -> Option<&str> {
+    match entry {
+        MenuEntry::Item(item) if !item.disabled => Some(&item.label),
+        _ => None,
     }
 }
 
 fn can_choose(entry: &MenuEntry) -> bool {
-    matches!(entry, MenuEntry::Item(item) if !item.disabled)
-}
-
-/// The text a key types, if it types any and is no shortcut.
-fn letter(stroke: &Keystroke) -> Option<&str> {
-    let m = &stroke.modifiers;
-    stroke
-        .key_char
-        .as_deref()
-        .filter(|text| !text.is_empty() && !text.contains(char::is_control))
-        .filter(|_| !m.control && !m.platform && !m.function)
+    name_to_choose(entry).is_some()
 }
 
 fn first_choice(entries: &[MenuEntry]) -> Option<usize> {
@@ -389,7 +331,7 @@ impl Menu {
     /// Opens a menu and gives it the keyboard. Opened with the keyboard, its
     /// first item is highlighted.
     pub(crate) fn open(entries: Vec<MenuEntry>, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        let first = first_choice(&entries).filter(|_| keyboard_nav(cx));
+        let first = first_choice(&entries).filter(|_| is_keyboard_nav(cx));
         Self::open_on(entries, first, window, cx)
     }
 
@@ -495,7 +437,7 @@ impl Menu {
         let (stroke, now) = (&event.keystroke, Instant::now());
         let before = self.highlight.clone();
         // A space can be in a name, not at its start.
-        let letter = letter(stroke).filter(|l| *l != " " || self.typed.goes_on(now));
+        let letter = typed_letter(stroke).filter(|l| *l != " " || self.typed.goes_on(now));
         if let Some(letter) = letter {
             let typed = self.typed.add(letter, now);
             self.highlight.type_to(typed, &self.entries);
@@ -879,18 +821,6 @@ mod tests {
     }
 
     #[test]
-    fn letters_after_a_pause_begin_a_new_word() {
-        let (mut typed, start) = (Typed::default(), Instant::now());
-        let at = |millis| start + Duration::from_millis(millis);
-        assert!(!typed.goes_on(start));
-        assert_eq!(typed.add("S", start), "s");
-        assert_eq!(typed.add("h", at(MS_TYPE_SELECT - 1)), "sh");
-        // The time counts from the last letter.
-        assert!(typed.goes_on(at(2 * MS_TYPE_SELECT - 2)));
-        assert_eq!(typed.add("o", at(2 * MS_TYPE_SELECT - 1)), "o");
-    }
-
-    #[test]
     fn a_tall_menu_scrolls_as_little_as_it_must() {
         let menu: Vec<_> = (0..20).map(|_| item("Item")).collect();
         let room = 10. * MENU_ITEM_H;
@@ -906,21 +836,6 @@ mod tests {
         // An entry that is not there moves nothing.
         assert_eq!(scrolled(SP_4, &menu, 3, room), SP_4);
         assert_eq!(scrolled(0., &[], 0, room), 0.);
-    }
-
-    #[test]
-    fn only_keys_that_type_are_letters() {
-        let key = |source: &str, typed: Option<&str>| {
-            let mut stroke = Keystroke::parse(source).expect("a keystroke");
-            stroke.key_char = typed.map(str::to_owned);
-            letter(&stroke).map(str::to_owned)
-        };
-        assert_eq!(key("a", Some("a")).as_deref(), Some("a"));
-        assert_eq!(key("shift-a", Some("A")).as_deref(), Some("A"));
-        assert_eq!(key("cmd-a", Some("a")), None);
-        assert_eq!(key("enter", Some("\n")), None);
-        assert_eq!(key("tab", Some("\t")), None);
-        assert_eq!(key("down", None), None);
     }
 
     #[test]

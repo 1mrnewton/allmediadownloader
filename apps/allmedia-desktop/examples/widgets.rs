@@ -6,7 +6,9 @@
 //! changes the theme as well.
 //!
 //! After `--` it takes keys and then stays open, so that a state can be looked
-//! at without a hand on the keyboard: `-- tab tab space down`.
+//! at without a hand on the keyboard: `-- tab tab space down`. Among them,
+//! `list:0.5` scrolls the long list to its middle, and `area:1` the scrolling
+//! area beside it to its end.
 //!
 //! `-- --check` goes through the window by itself, like a user with the
 //! keyboard, and says what does not behave. Leave the mouse alone while it
@@ -24,8 +26,21 @@ mod assets;
 mod check;
 #[path = "widgets/drive.rs"]
 mod drive;
+#[path = "widgets/fields.rs"]
+mod fields;
 #[path = "../src/fonts.rs"]
 mod fonts;
+#[allow(dead_code)] // The path line needs two of these.
+#[path = "../src/format.rs"]
+mod format;
+#[allow(dead_code)] // The fields use the input of the window, but not all of it.
+#[path = "../src/input.rs"]
+mod input;
+#[allow(dead_code)] // As above.
+#[path = "../src/paths.rs"]
+mod paths;
+#[path = "widgets/scrolling.rs"]
+mod scrolling;
 #[path = "../src/theme.rs"]
 mod theme;
 // The gallery shows the controls, not everything the window draws with.
@@ -34,6 +49,8 @@ mod theme;
 mod ui;
 
 use drive::{Driver, named};
+use fields::Fields;
+use scrolling::Scrolling;
 use theme::{
     BORDER, BUTTON_MIN_W, FeaturesExt, ROW_H, ROW_H_COMPACT, ReduceMotion, SIDEBAR_W, SP_4, SP_8,
     SP_12, SP_16, SP_24, SP_32, STATUS_BAR_H, TEXT_MD, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
@@ -85,6 +102,8 @@ struct Gallery {
     select_empty: Entity<Select>,
     /// Its menu is taller than the window. The check drops it while it is open.
     select_tall: Option<Entity<Select>>,
+    fields: Fields,
+    scrolling: Scrolling,
     menu: Option<(Entity<Menu>, Spot, Subscription)>,
     dialog: Option<(Entity<Dialog>, [Subscription; 2])>,
     toasts: Entity<Toasts>,
@@ -135,6 +154,8 @@ impl Gallery {
             select_lost,
             select_empty: cx.new(|cx| Select::new([""; 0], 0, cx)),
             select_tall: Some(select_tall),
+            fields: Fields::new(window, cx),
+            scrolling: Scrolling::new(cx),
             menu: None,
             dialog: None,
             toasts: cx.new(|cx| Toasts::new(window, cx)),
@@ -296,12 +317,18 @@ impl Gallery {
                 this.toggled = !toggled;
                 this.say("Details", cx);
             }));
+        // As in a row of a list, which has a key for it.
+        let passed = IconButton::new("passed", "more", "More")
+            .tab_stop(false)
+            .on_press(cx.listener(|this, _, _, cx| this.say("More", cx)));
         let retry = IconButton::new("retry", "retry", "Retry").disabled(true);
-        group("Icon buttons: default, small, toggled, disabled", t).child(
+        let title = "Icon buttons: default, small, toggled, passed by Tab, disabled";
+        group(title, t).child(
             line()
                 .child(named("pause", 1, pause, cx))
                 .child(named("close", 1, close, cx))
                 .child(named("info", 1, info, cx))
+                .child(named("passed", 0, passed, cx))
                 .child(named("retry", 0, retry, cx)),
         )
     }
@@ -505,6 +532,19 @@ impl Gallery {
                 .on_press(cx.listener(move |this, _, _, cx| this.say(id, cx)));
             named(id, 1, button, cx)
         };
+        let area = div()
+            .id("scroll")
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(SP_12))
+            // Room for the ring: the area cuts off what is outside.
+            .p(px(SP_4))
+            .h(px(ROW_H + ROW_H_COMPACT))
+            .bg(t.bg_field)
+            .child(edge("edge 1", ButtonKind::Secondary, cx))
+            .child(edge("edge 2", ButtonKind::Primary, cx))
+            .child(LONG);
         group("Rows, and the edge of a scrolling area", t)
             .child(
                 div()
@@ -514,22 +554,7 @@ impl Gallery {
                     .child(row("Compact row", ROW_H_COMPACT, cx))
                     .child(row("Compact row below", ROW_H_COMPACT, cx)),
             )
-            .child(
-                div()
-                    .id("scroll")
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(SP_12))
-                    // Room for the ring: the area cuts off what is outside.
-                    .p(px(SP_4))
-                    .h(px(ROW_H + ROW_H_COMPACT))
-                    .bg(t.bg_field)
-                    .overflow_y_scroll()
-                    .child(edge("edge 1", ButtonKind::Secondary, cx))
-                    .child(edge("edge 2", ButtonKind::Primary, cx))
-                    .child(LONG),
-            )
+            .child(self.scrolling.area(area))
     }
 }
 
@@ -596,9 +621,20 @@ impl Render for Gallery {
                 column()
                     .flex_none()
                     .child(self.buttons(&t, cx))
-                    .child(self.icon_buttons(&t, cx))
-                    .child(self.looks(&t, cx))
-                    .child(self.popups(&t, cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(SP_24))
+                            .child(
+                                column()
+                                    .flex_none()
+                                    .child(self.icon_buttons(&t, cx))
+                                    .child(self.looks(&t, cx))
+                                    .child(self.popups(&t, cx)),
+                            )
+                            .child(self.scrolling.long_list(&t).flex_1().min_w_0()),
+                    )
+                    .child(self.fields.draw(&t, cx)),
             )
             .child(
                 column()
@@ -658,6 +694,7 @@ fn main() {
         .run(|cx: &mut App| {
             cx.on_window_closed(|cx| cx.quit()).detach();
             let font = fonts::register(cx);
+            input::bind_keys(cx);
 
             let (width, height) = WINDOW_DEFAULT;
             // Wider than the app's own window by a sidebar and one more button:
@@ -689,7 +726,9 @@ fn main() {
                         return;
                     }
                     for key in &keys {
-                        driver.key(key).await;
+                        if !driver.scroll(key).await {
+                            driver.key(key).await;
+                        }
                     }
                 })
                 .detach();

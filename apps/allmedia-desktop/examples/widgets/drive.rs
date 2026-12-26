@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::{
     Gallery,
+    scrolling::Scrolled,
     theme::MS_PANEL_OUT,
     ui::{Menu, MenuItem},
 };
@@ -159,6 +160,27 @@ impl Driver {
         for source in sources {
             self.key(source).await;
         }
+    }
+
+    /// Does what a word like `list:0.5` says. Says whether it is one.
+    pub(crate) async fn scroll(&mut self, word: &str) -> bool {
+        let Some((name, share)) = word.split_once(':') else {
+            return false;
+        };
+        let (Some(which), Ok(share)) = (Scrolled::named(name), share.parse()) else {
+            return false;
+        };
+        self.scroll_to(which, share).await;
+        true
+    }
+
+    /// Scrolls `which` until it is `share` of the way down.
+    pub(crate) async fn scroll_to(&mut self, which: Scrolled, share: f32) {
+        self.change(|gallery, _, cx| {
+            gallery.scrolling.go(which, share, cx);
+            cx.notify();
+        })
+        .await;
     }
 
     /// Opens a menu in another window, which never comes on screen, and

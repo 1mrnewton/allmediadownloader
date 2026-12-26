@@ -1,0 +1,309 @@
+//! Not a site: the size of the picture in an MP4 file, for a file whose site
+//! doesn't state it. The file's index does, and a small part of the file is
+//! enough to read it.
+
+use allmedia_extract::{ExtractCx, Url};
+use tracing::debug;
+
+/// How much of a file is asked for. The index says how big the picture is
+/// before it lists where everything is, which is the long part of it.
+const PART: u64 = 64 * 1024;
+
+/// The size of the picture in the file at `url`, as it is shown. `None` if the
+/// file can't be had or is no MP4.
+///
+/// Takes one request for a file made for the web, which starts with its index.
+/// One as a camera writes it has the index at its end and takes two.
+pub(crate) async fn of_file(
+    cx: &ExtractCx,
+    url: &Url,
+    headers: &[(String, String)],
+) -> Option<(u32, u32)> {
+    let start = part(cx, url, headers, 0).await?;
+    if start.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    match index(&start)? {
+        Index::Here(index) => in_index(index),
+        Index::At(at) => match index(&part(cx, url, headers, at).await?)? {
+            Index::Here(index) => in_index(index),
+            Index::At(_) => None,
+        },
+    }
+}
+
+/// [`PART`] bytes of the file, or what there is.
+async fn part(
+    cx: &ExtractCx,
+    url: &Url,
+    headers: &[(String, String)],
+    from: u64,
+) -> Option<Vec<u8>> {
+    let range = format!("bytes={from}-{}", from.checked_add(PART - 1)?);
+    let mut all: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (&**k, &**v)).collect();
+    all.push(("Range", &range));
+    let mut response = match cx.get(url, &all).await {
+        Ok(response) => response,
+        Err(error) => {
+            debug!(%error, "size of the picture not read");
+            return None;
+        }
+    };
+    // A server without ranges sends the file from its start.
+    if from > 0 && response.status().as_u16() != 206 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while (bytes.len() as u64) < PART {
+        // Of a file that breaks off, the start may do.
+        let Ok(Some(chunk)) = response.chunk().await else {
+            break;
+        };
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
+}
+
+/// One of the boxes that an MP4 file is made of.
+struct Boxed<'a> {
+    kind: &'a [u8],
+    /// What there is of its content.
+    body: &'a [u8],
+    /// Where the next one starts, perhaps behind the bytes at hand.
+    end: u64,
+}
+
+fn boxes(bytes: &[u8]) -> impl Iterator<Item = Boxed<'_>> {
+    let mut at = 0_u64;
+    std::iter::from_fn(move || {
+        let rest = bytes.get(usize::try_from(at).ok()?..)?;
+        let (header, size) = match u32::from_be_bytes(field(rest, 0)?) {
+            // It goes on to the end of the file.
+            0 => (8, u64::MAX - at),
+            1 => (16, u64::from_be_bytes(field(rest, 8)?)),
+            size => (8, size.into()),
+        };
+        at = at.checked_add(size)?;
+        let there = usize::try_from(size).map_or(rest.len(), |size| size.min(rest.len()));
+        Some(Boxed {
+            kind: rest.get(4..8)?,
+            body: rest.get(header..there)?,
+            end: at,
+        })
+    })
+}
+
+fn field<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at + N)?.try_into().ok()
+}
+
+enum Index<'a> {
+    /// The index, or its start.
+    Here(&'a [u8]),
+    /// It can only be behind the bytes at hand, from here on.
+    At(u64),
+}
+
+/// Looks for the index among the outermost boxes.
+fn index(bytes: &[u8]) -> Option<Index<'_>> {
+    let mut end = 0;
+    for found in boxes(bytes) {
+        if found.kind == b"moov" {
+            return Some(Index::Here(found.body));
+        }
+        end = found.end;
+    }
+    (end >= bytes.len() as u64).then_some(Index::At(end))
+}
+
+/// The size of the first track that has a picture.
+fn in_index(index: &[u8]) -> Option<(u32, u32)> {
+    boxes(index)
+        .filter(|found| found.kind == b"trak")
+        .find_map(|track| {
+            let header = boxes(track.body).find(|found| found.kind == b"tkhd")?;
+            in_track_header(header.body)
+        })
+}
+
+/// A track of sound is 0 by 0.
+fn in_track_header(header: &[u8]) -> Option<(u32, u32)> {
+    // Version 1 has 64 bits for each of three times, not 32.
+    let turn = if *header.first()? == 1 { 52 } else { 40 };
+    let number = |at: usize| Some(u32::from_be_bytes(field(header, turn + at)?));
+    // With 16 bits after the point.
+    let (width, height) = (number(36)? >> 16, number(40)? >> 16);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    // A phone held upright records a picture that lies on its side and says
+    // by how much to turn it.
+    let is_on_its_side = number(0)? == 0 && number(16)? == 0;
+    Some(if is_on_its_side {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allmedia_net::{Net, NetConfig, RetryPolicy};
+    use allmedia_testkit::{Page, ServerConfig, serve, serve_pages_logged};
+
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(body.len() + 8).expect("size");
+        [&size.to_be_bytes(), &kind[..], body].concat()
+    }
+
+    /// A track as wide and high as this, turned by a quarter or not.
+    fn track(version: u8, (width, height): (u32, u32), is_turned: bool) -> Vec<u8> {
+        let one = 1_u32 << 16;
+        let turn = if is_turned {
+            [0, one, 0, one.wrapping_neg(), 0, 0, 0, 0, 1 << 30]
+        } else {
+            [one, 0, 0, 0, one, 0, 0, 0, 1 << 30]
+        };
+        let mut header = vec![0; if version == 1 { 52 } else { 40 }];
+        header[0] = version;
+        for number in turn.into_iter().chain([width << 16, height << 16]) {
+            header.extend(number.to_be_bytes());
+        }
+        boxed(
+            b"trak",
+            &[boxed(b"edts", &[0; 9]), boxed(b"tkhd", &header)].concat(),
+        )
+    }
+
+    fn moov(tracks: &[Vec<u8>]) -> Vec<u8> {
+        boxed(
+            b"moov",
+            &[boxed(b"mvhd", &[0; 100]), tracks.concat()].concat(),
+        )
+    }
+
+    fn head() -> Vec<u8> {
+        boxed(b"ftyp", b"isom\0\0\x02\0isommp41")
+    }
+
+    /// The size, where the index is in the bytes at hand.
+    fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+        match index(bytes)? {
+            Index::Here(index) => in_index(index),
+            Index::At(_) => None,
+        }
+    }
+
+    #[test]
+    fn the_first_track_with_a_picture_counts() {
+        let sound = || track(0, (0, 0), false);
+        for (tracks, want) in [
+            (vec![track(0, (720, 1280), false)], Some((720, 1280))),
+            (vec![sound(), track(1, (736, 414), false)], Some((736, 414))),
+            (vec![track(0, (1920, 1080), true)], Some((1080, 1920))),
+            (vec![sound()], None),
+            (Vec::new(), None),
+        ] {
+            assert_eq!(size(&[head(), moov(&tracks)].concat()), want);
+        }
+    }
+
+    #[test]
+    fn an_index_that_is_cut_short() {
+        let picture = moov(&[track(0, (720, 1280), false), boxed(b"trak", &[0; 500])]);
+        let whole = [head(), picture].concat();
+        assert_eq!(size(&whole[..whole.len() - 400]), Some((720, 1280)));
+        // However it is cut, or whatever stands in a place, there is an end.
+        for end in 0..whole.len() {
+            size(&whole[..end]);
+            for byte in [0, 1, 0xff] {
+                let mut broken = whole.clone();
+                broken[end] = byte;
+                size(&broken);
+            }
+        }
+    }
+
+    #[test]
+    fn where_the_index_can_only_be_behind() {
+        let at = |bytes: &[u8]| match index(bytes) {
+            Some(Index::At(at)) => Some(at),
+            _ => None,
+        };
+        let start = head();
+        let pictures = |size: &[u8]| [&start, size].concat();
+        let after = start.len() as u64;
+        assert_eq!(at(&pictures(b"\0\x10\0\0mdat")), Some(after + (1 << 20)));
+        assert_eq!(
+            at(&pictures(b"\0\0\0\x01mdat\0\0\0\x02\0\0\0\0")),
+            Some(after + (2 << 32))
+        );
+        // Nothing comes after one without an end.
+        assert_eq!(at(&pictures(b"\0\0\0\0mdat")), Some(u64::MAX));
+        assert_eq!(
+            at(&pictures(b"\0\0\0\x01mdat\xff\xff\xff\xff\xff\xff\xff\xff")),
+            None
+        );
+        // No box is smaller than its own header.
+        assert_eq!(at(&pictures(b"\0\0\0\x07mdat")), None);
+    }
+
+    fn cx() -> ExtractCx {
+        let config = NetConfig {
+            retry: RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            },
+            ..NetConfig::default()
+        };
+        ExtractCx::new(Net::new(&config).expect("net"))
+    }
+
+    #[tokio::test]
+    async fn an_index_at_the_end_takes_a_second_request() {
+        let server = serve(ServerConfig::new(0)).await;
+        let picture = moov(&[track(0, (1080, 1620), false)]);
+        let pictures = boxed(b"mdat", &vec![7; 1 << 20]);
+        let front = [head(), picture.clone(), pictures.clone()].concat();
+        let back = [head(), pictures, picture].concat();
+        server.add_body("/front.mp4", front, "a");
+        server.add_body("/back.mp4", back, "b");
+        for (path, requests) in [("/front.mp4", 1), ("/back.mp4", 2)] {
+            let size = of_file(&cx(), &server.url_for(path), &[]).await;
+            assert_eq!(size, Some((1080, 1620)), "{path}");
+            assert_eq!(server.state.requests_to(path).len(), requests, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn files_that_do_not_tell() {
+        let pictures = [head(), boxed(b"mdat", &vec![7; 1 << 20])].concat();
+        let front = [head(), moov(&[track(0, (720, 1280), false)])].concat();
+        let server = serve_pages_logged(vec![
+            // This server knows no ranges, so the end can't be asked for.
+            Page::new("/back", "video/mp4", pictures),
+            Page::new("/page", "text/html", "<html><body>Sorry</body></html>"),
+            Page::new("/empty", "video/mp4", ""),
+            Page::new("/refused", "video/mp4", "").with_status(403),
+            // But the start comes first anyway.
+            Page::new("/front", "video/mp4", front),
+        ])
+        .await;
+        for (path, want, requests) in [
+            ("/back", None, 2),
+            ("/page", None, 1),
+            ("/empty", None, 1),
+            ("/refused", None, 1),
+            ("/front", Some((720, 1280)), 1),
+        ] {
+            let url = Url::parse(&format!("{}{path}", server.base)).expect("url");
+            let agent = [("User-Agent".to_owned(), "patched/1".to_owned())];
+            assert_eq!(of_file(&cx(), &url, &agent).await, want, "{path}");
+            let asked = server.requests_to(path);
+            assert_eq!(asked.len(), requests, "{path}");
+            assert_eq!(asked[0].header("range"), Some("bytes=0-65535"));
+            assert_eq!(asked[0].header("user-agent"), Some("patched/1"));
+        }
+    }
+}

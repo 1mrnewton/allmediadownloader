@@ -10,6 +10,8 @@ use allmedia_extract::{
 };
 use serde_json::{Value, json};
 
+use crate::streams;
+
 const ID: &str = "pinterest";
 
 /// Defaults for values kept in the [`PatchSet`].
@@ -28,6 +30,70 @@ pub struct Pinterest;
 /// The pin exists, so "not found" would be wrong.
 const VEILED: ExtractError =
     ExtractError::NotSupported("Pinterest links with an id that starts with e1_");
+const PROFILES: ExtractError = ExtractError::NotSupported("Pinterest profiles");
+const BOARDS: ExtractError = ExtractError::NotSupported("Pinterest boards");
+
+/// First parts of a path that could be the name of an account, and are pages
+/// of the site itself.
+const SITE_PAGES: &[&str] = &[
+    "about",
+    "addboard",
+    "admin",
+    "amp",
+    "autocomplete",
+    "board",
+    "bookmarklet",
+    "business",
+    "categories",
+    "communities",
+    "community",
+    "connect",
+    "conversation",
+    "conversations",
+    "create_pin",
+    "creator_hub",
+    "discover",
+    "edit",
+    "editorial",
+    "email",
+    "engagement",
+    "explore",
+    "facebook",
+    "homefeed",
+    "ideas",
+    "invite",
+    "invited",
+    "join",
+    "login",
+    "logout",
+    "news_hub",
+    "notifications",
+    "oauth",
+    "offsite",
+    "password",
+    "pin",
+    "place",
+    "prefs",
+    "quiz",
+    "register",
+    "resource",
+    "search",
+    "secure",
+    "settings",
+    "shop_pins",
+    "signup",
+    "socialmanager",
+    "source",
+    "sso",
+    "story_feed",
+    "story_pins",
+    "theme",
+    "today",
+    "topics",
+    "unlink",
+    "website",
+    "welcome",
+];
 
 /// What a Pinterest link points at.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +105,10 @@ enum Link {
     Veiled,
     /// A `pin.it` link, which redirects to a pin (or to something else).
     Short,
+    /// The page of an account: its boards and pins.
+    Profile,
+    /// A board of an account, or a section of one.
+    Board,
 }
 
 fn classify(url: &Url) -> Option<Link> {
@@ -60,8 +130,33 @@ fn classify(url: &Url) -> Option<Link> {
     match parts.as_slice() {
         ["pin", name, ..] if name.starts_with("e1_") => Some(Link::Veiled),
         ["pin", name, ..] => pin_id(name).map(Link::Pin),
+        [name, page @ ..] if is_main_site(host) && is_account(name) => match page {
+            [] | ["pins" | "boards"] => Some(Link::Profile),
+            // The tabs of a profile: `_created`, `_saved`.
+            [tab] if tab.starts_with('_') => Some(Link::Profile),
+            [_] | [_, _] => Some(Link::Board),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// Whether accounts have their pages on this host: the bare domain, `www.` or
+/// a country's `de.`, but not `help.` or `business.`.
+fn is_main_site(host: &str) -> bool {
+    let Some((sub, _)) = host.split_once("pinterest.") else {
+        return false;
+    };
+    let sub = sub.trim_end_matches('.');
+    matches!(sub, "" | "www") || (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+/// Whether this can be the name of an account: 3 to 30 letters, digits and
+/// underscores.
+fn is_account(name: &str) -> bool {
+    (3..=30).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !SITE_PAGES.contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// The id in `<id>` or `<words-of-the-title>--<id>`.
@@ -106,12 +201,14 @@ impl Extractor for Pinterest {
                     behind_short_link(response.url())?
                 }
                 Some(Link::Veiled) => return Err(VEILED),
+                Some(Link::Profile) => return Err(PROFILES),
+                Some(Link::Board) => return Err(BOARDS),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let request = pin_request(&id, cx.patches())?;
             let headers = [(HANDLER_HEADER, cx.patches().str(ID, "handler", HANDLER))];
             let reply: Value = cx.get_json(ID, &request, &headers).await.map_err(explain)?;
-            from_reply(&reply, &id)
+            streams::open(cx, from_reply(&reply, &id)?).await
         })
     }
 }
@@ -122,6 +219,8 @@ fn behind_short_link(target: &Url) -> Result<String, ExtractError> {
     match classify(target) {
         Some(Link::Pin(id)) => Ok(id),
         Some(Link::Veiled) => Err(VEILED),
+        Some(Link::Profile) => Err(PROFILES),
+        Some(Link::Board) => Err(BOARDS),
         _ if target.path().len() > 1 => {
             Err(ExtractError::NotSupported("Pinterest boards and profiles"))
         }
@@ -309,36 +408,42 @@ fn video(list: &Value) -> Option<Video> {
         )
     });
 
+    // Of several streams, the one listed first is opened.
+    let streams = variants.partition_point(|(key, _, url)| is_stream(key, url));
+    variants[..streams].reverse();
+
     let mut formats: Vec<Format> = Vec::new();
     for (key, v, url) in &variants {
-        // Two names for one file: keep the later, better one.
-        formats.retain(|f| f.url != *url);
         let id = key.to_ascii_lowercase();
-        formats.push(if is_stream(key, url) {
-            // The stream's own ladder has the sizes; the ones stated here are
+        if is_stream(key, url) {
+            // Its qualities have sizes of their own; the ones stated here are
             // those of the upload.
-            Format {
-                ext: "mp4".into(),
+            if formats.iter().any(|f| f.url == *url) {
+                continue;
+            }
+            formats.push(Format {
                 protocol: if ext_from_url(url).as_deref() == Some("mpd") {
                     Protocol::Dash
                 } else {
                     Protocol::Hls
                 },
                 ..new_format(id, url.clone(), "mp4")
-            }
+            });
         } else {
+            // Two names for one file: keep the later, better one.
+            formats.retain(|f| f.url != *url);
             let ext = ext_from_url(url).unwrap_or_else(|| "mp4".into());
             // The size stated is that of the upload, not of this file.
             let (width, height) = size(&v["width"])
                 .zip(size(&v["height"]))
                 .and_then(|upload| file_size(url, upload))
                 .unzip();
-            Format {
+            formats.push(Format {
                 width,
                 height,
                 ..new_format(id, url.clone(), &ext)
-            }
-        });
+            });
+        }
     }
     (!formats.is_empty()).then(|| Video {
         formats,
@@ -360,7 +465,8 @@ fn video(list: &Value) -> Option<Video> {
 /// as an even whole number: otherwise the site picks another size nearby, as
 /// 736 by 414 for a `_720w` copy of 1920 by 1080. Files under `/mc/720p/` come
 /// in the upload's size, scaled to 720, or smaller still, and nothing in the
-/// reply tells which. A wrong size is worse than none, so these get none.
+/// reply tells which. A wrong size is worse than none, so these get none here;
+/// beside a stream, the best file is asked for its own.
 fn file_size(url: &Url, upload: (u32, u32)) -> Option<(u32, u32)> {
     let (width, height) = upload;
     let to = width_in_name(url).or_else(|| {
@@ -517,8 +623,31 @@ mod tests {
             ("https://pin.it/", None),
             ("https://pin.it/a/b", None),
             ("https://www.pinterest.com/", None),
-            ("https://www.pinterest.com/sample/", None),
-            ("https://www.pinterest.com/sample/a-board/", None),
+            ("https://www.pinterest.com/sample/", Some(Link::Profile)),
+            ("https://pinterest.de/Sample_1", Some(Link::Profile)),
+            (
+                "https://br.pinterest.com/sample/_saved/",
+                Some(Link::Profile),
+            ),
+            (
+                "https://www.pinterest.com/sample/pins/",
+                Some(Link::Profile),
+            ),
+            (
+                "https://www.pinterest.com/sample/a-board/",
+                Some(Link::Board),
+            ),
+            (
+                "https://www.pinterest.co.uk/sample/a-board/a-section/",
+                Some(Link::Board),
+            ),
+            ("https://www.pinterest.com/sample/a/b/c/", None),
+            ("https://help.pinterest.com/sample/", None),
+            ("https://business.pinterest.com/insights/", None),
+            ("https://www.pinterest.com/ideas/", None),
+            ("https://www.pinterest.com/ideas/art/961238559656/", None),
+            ("https://www.pinterest.com/robots.txt", None),
+            ("https://www.pinterest.com/ab/", None),
             ("https://www.pinterest.com/search/pins/?q=sea", None),
             ("https://www.pinterest.com/pin/create/button/", None),
             ("https://pinterest.com.example/pin/1/", None),
@@ -563,10 +692,16 @@ mod tests {
             behind("https://www.pinterest.com/"),
             Err(ExtractError::NotFound)
         ));
-        assert!(matches!(
-            behind("https://www.pinterest.com/sample/a-board/"),
-            Err(ExtractError::NotSupported(_))
-        ));
+        for (link, want) in [
+            ("https://www.pinterest.com/sample/a-board/", "boards"),
+            ("https://www.pinterest.com/sample/", "Pinterest profiles"),
+            ("https://www.pinterest.com/ideas/", "boards and profiles"),
+        ] {
+            assert!(matches!(
+                behind(link),
+                Err(ExtractError::NotSupported(what)) if what.contains(want)
+            ));
+        }
         assert!(matches!(
             behind("https://www.pinterest.com/pin/e1_AbC/"),
             Err(ExtractError::NotSupported(what)) if what.contains("e1_")
@@ -673,6 +808,27 @@ mod tests {
             file_size(&widest, (u32::MAX, u32::MAX - 1)),
             Some((u32::MAX, u32::MAX - 1))
         );
+    }
+
+    #[test]
+    fn the_newest_stream_comes_first() {
+        let list = |newest: &str| {
+            json!({
+                "V_720P": { "url": "https://v1.pinimg.com/a.mp4" },
+                "V_HLSV3_MOBILE": { "url": "https://v1.pinimg.com/a.m3u8" },
+                "V_HLSV4": { "url": newest },
+            })
+        };
+        let ids = |list: &Value| {
+            let video = video(list).expect("video");
+            let ids = video.formats.into_iter().map(|f| f.id);
+            ids.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            ids(&list("https://v1.pinimg.com/b.m3u8")),
+            "v_hlsv4 v_hlsv3_mobile v_720p"
+        );
+        assert_eq!(ids(&list("https://v1.pinimg.com/a.m3u8")), "v_hlsv4 v_720p");
     }
 
     #[test]
