@@ -105,7 +105,7 @@ impl Row {
     }
 
     /// What the page calls it, as long as that is all there is to tell it by:
-    /// the core names a download by its link until it has a file for it.
+    /// the core has no name for the file yet.
     fn page_title(&self) -> Option<&str> {
         let title = self.job.details.title.as_deref()?;
         self.job.dest.is_none().then_some(title)

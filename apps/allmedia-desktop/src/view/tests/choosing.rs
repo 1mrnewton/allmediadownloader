@@ -1268,7 +1268,7 @@ fn a_list_that_is_too_long_fails_with_a_sentence(cx: &mut TestAppContext) {
     assert_eq!(screen.counted(), None);
 
     // It is no shorter for being tried again.
-    screen.click("retry list");
+    screen.click("retry A list");
     screen.until_state(id, "Failed");
     assert_eq!(screen.why(id), sentence);
     // By now it is.
@@ -1278,7 +1278,7 @@ fn a_list_that_is_too_long_fails_with_a_sentence(cx: &mut TestAppContext) {
     let config = site.config(&ground);
     let mut screen = open_on(ground, config, cx);
     screen.until("the row", |view| view.list.waits(id));
-    screen.click("choose list");
+    screen.click("choose A list");
     screen.until("the one of the list", |view| {
         view.list.rows().len() == 1 && view.list.get(id).is_none()
     });
