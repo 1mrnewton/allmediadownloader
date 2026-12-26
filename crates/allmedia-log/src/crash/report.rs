@@ -139,16 +139,22 @@ fn list(folder: &Path) -> Vec<Name> {
 pub(super) fn of_run(folder: &Path, run: &str) -> Vec<Report> {
     let names = list(folder).into_iter().filter(|name| name.run == run);
     names
-        .filter_map(|name| Report::read(folder, name))
+        .filter_map(|name| Report::read(folder, &name))
         .collect()
 }
 
-/// Removes the oldest reports, seen or not.
+/// Removes the oldest reports, seen or not. Files that cannot be read as one
+/// are counted by themselves, so that they do not push out any that can. They
+/// may be reports, too: a second copy of the app may be writing one right now.
 pub(super) fn remove_old(folder: &Path) {
-    let names = list(folder);
-    let old = names.len().saturating_sub(KEPT);
-    for name in &names[..old] {
-        let _ = fs::remove_file(folder.join(name.file()));
+    let names = list(folder).into_iter();
+    let (reports, others): (Vec<Name>, Vec<Name>) =
+        names.partition(|name| Report::read(folder, name).is_some());
+    for names in [reports, others] {
+        let old = names.len().saturating_sub(KEPT);
+        for name in &names[..old] {
+            let _ = fs::remove_file(folder.join(name.file()));
+        }
     }
 }
 
@@ -160,7 +166,7 @@ pub(super) fn remove_old(folder: &Path) {
 pub fn unseen(folder: impl AsRef<Path>) -> Vec<Report> {
     let folder = folder.as_ref();
     let new = list(folder).into_iter().filter(|name| name.new);
-    new.filter_map(|name| Report::read(folder, name)).collect()
+    new.filter_map(|name| Report::read(folder, &name)).collect()
 }
 
 /// A panic that was written down.
@@ -172,16 +178,18 @@ pub struct Report {
 }
 
 impl Report {
-    fn read(folder: &Path, name: Name) -> Option<Self> {
+    fn read(folder: &Path, name: &Name) -> Option<Self> {
         let path = folder.join(name.file());
         // Only a real file: opening a pipe would wait for its other end.
         let about = fs::symlink_metadata(&path).ok()?;
         if !about.is_file() || about.len() > MAX_SIZE {
             return None;
         }
-        let mut text = String::new();
+        let mut text = Vec::new();
         let file = File::open(&path).ok()?;
-        file.take(MAX_SIZE).read_to_string(&mut text).ok()?;
+        file.take(MAX_SIZE).read_to_end(&mut text).ok()?;
+        // A full disk may have cut its end, in the middle of a character.
+        let text = String::from_utf8_lossy(&text).into_owned();
         let after = |mark: &str| text.split_once(mark).map(|(_, after)| after);
         let is_ours = text.lines().next()?.ends_with(FIRST_LINE);
         let ended_the_app = match after(ENDED)?.lines().next()?.trim_end() {
@@ -402,6 +410,35 @@ mod tests {
             (5..15).map(run).collect::<Vec<_>>()
         );
         assert!(other.exists());
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_cost_no_report() {
+        let folder = Folder::new("litter");
+        let run = |n: u64| run_name(UNIX_EPOCH + Duration::from_secs(n * 86_400), 7);
+        for n in 0..3 {
+            fs::write(path(folder.path(), &run(n), 1), facts("good")).unwrap();
+        }
+        // Newer, and more than are kept.
+        for n in 3..60 {
+            fs::write(path(folder.path(), &run(n), 1), "").unwrap();
+        }
+        remove_old(folder.path());
+        assert_eq!(texts(&unseen(folder.path())), [&facts("good"); 3]);
+        // A second copy of the app may be about to write into the newest.
+        assert_eq!(list(folder.path()).len(), 3 + KEPT);
+        assert!(path(folder.path(), &run(59), 1).exists());
+    }
+
+    /// Of a report that did not get all of its room on the disk.
+    #[test]
+    fn an_end_that_is_cut_inside_a_character_costs_no_report() {
+        let folder = Folder::new("torn-report");
+        let text = format!("{}\nThe last lines of the log:\né", facts("x"));
+        let torn = &text.as_bytes()[..text.len() - 1];
+        fs::write(path(folder.path(), RUN, 1), torn).unwrap();
+        let read = unseen(folder.path()).remove(0);
+        assert!(read.text().starts_with(&facts("x")), "{}", read.text());
     }
 
     #[test]
