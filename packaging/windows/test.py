@@ -105,13 +105,23 @@ def need(right, sentence, *words):
         raise Wrong(sentence % words)
 
 
+def listed(name, script):
+    """The names in one of the lists of package.ps1."""
+    found = re.findall(r"^\$%s = @\((.*?)\)$" % name, script, re.M | re.S)
+    need(len(found) == 1, "package.ps1 has no list $%s", name)
+    return re.findall(r"'([^']+)'", found[0])
+
+
 def installed():
     """The files that package.ps1 puts into the installer."""
-    found = re.findall(
-        r"^\$Installed = @\((.*?)^\)", sources.read(HERE, "package.ps1"), re.M | re.S
-    )
-    need(len(found) == 1, "package.ps1 has no list $Installed")
-    return re.findall(r"'(.+)'", found[0])
+    return listed("Installed", script())
+
+
+def programs_of(package):
+    """The programs that cargo builds from one of the apps."""
+    manifest = sources.read(ROOT, "apps", package, "Cargo.toml")
+    named = re.findall(r'^\[\[bin\]\]\nname = "(.+)"$', manifest, re.M)
+    return named or re.findall(r'^\[package\]\nname = "(.+)"$', manifest, re.M)
 
 
 def check_sources(files, names):
@@ -423,6 +433,20 @@ def check_script(script):
     for name in names:
         need(lower.count(name.lower()) == 1, "$%s is written in two ways", name)
 
+    # The programs are those that the packages it builds are known to have, and
+    # all of them go into the installer.
+    programs = listed("Programs", script)
+    packages = re.findall(r" -p ([\w-]+)", script)
+    built = [name for package in packages for name in programs_of(package)]
+    need(sorted(built) == sorted(programs), "cargo builds %s, not %s", built, programs)
+    taken = [name for name in listed("Installed", script) if name.endswith(".exe")]
+    need(
+        sorted(taken) == sorted(name + ".exe" for name in programs),
+        "the installer takes %s, and the programs are %s",
+        taken,
+        programs,
+    )
+
     # What it names in the repository is there.
     paths = set(re.findall(r"packaging\\[\w.\\-]+\w", script))
     need(len(paths) > 3, "no paths were found in the script")
@@ -717,6 +741,9 @@ class Broken(unittest.TestCase):
             ("not plain ASCII", "NOT TRIED. ", "NOT TRIED \u2013 "),
             ("there is no packaging", "icon\\AllMedia.ico", "icon\\Mark.ico"),
             ("behind a variable", "${wix}:", "$wix:"),
+            ("cargo builds", "@('allmedia', ", "@('allmedia-desktop', "),
+            ("cargo builds", " -p allmedia-native-host", ""),
+            ("installer takes", "    'allmedia.exe'\n", ""),
             ("closes nothing", "exit 1\n}", "exit 1\n}}"),
             ("is missing at the end", "exit 1\n}", "exit 1\n"),
             ("has no end", 'Write-Step "Done: $out"', 'Write-Step "Done: $out'),
