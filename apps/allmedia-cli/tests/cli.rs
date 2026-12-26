@@ -623,6 +623,25 @@ async fn destinations_that_cannot_work_fail_before_anything_is_written() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_too_long_is_refused_before_any_request() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let sandbox = Sandbox::new("long-name");
+    let get = |name: String| {
+        let out = sandbox.path("out").join(name);
+        sandbox.run(&["get", server.url().as_str(), "-o", out.to_str().unwrap()])
+    };
+    let ran = get("n".repeat(260) + ".bin").fails_with("` is too long: 264 ");
+    assert!(ran.err.contains(", and 255 is the most\n"), "{}", ran.err);
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
+    assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
+
+    // The longest one works, also where the core itself takes a shorter one.
+    let longest = "n".repeat(251) + ".bin";
+    get(longest.clone()).ok();
+    assert_eq!(sandbox.files(""), [format!("out/{longest}")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_folder_overrides_are_honoured() {
     let server = serve(ServerConfig::new(20 * KIB)).await;
     let sandbox = Sandbox::new("folders");

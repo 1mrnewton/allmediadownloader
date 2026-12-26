@@ -1,7 +1,11 @@
 //! Where one `amd get` saves its file, checked before anything is
 //! downloaded, and the name of the database that remembers its progress.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use crate::args::GetArgs;
 
@@ -22,6 +26,7 @@ impl Dest {
             let dir = args.dir.as_deref().unwrap_or(default);
             let dir = absolute(dir)?;
             check_folder(&dir)?;
+            check_names(&dir)?;
             return Ok(Self::Folder(dir));
         };
         let path = absolute(output)?;
@@ -35,6 +40,7 @@ impl Dest {
         if let Some(parent) = path.parent() {
             check_folder(parent)?;
         }
+        check_names(&path)?;
         Ok(Self::File {
             path,
             force: args.force,
@@ -157,6 +163,51 @@ fn check_folder(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The longest name a file or a folder can have, in [`length`], on the disks
+/// of every system this runs on. A few kinds of disk take less.
+const LONGEST: usize = 255;
+
+/// Refuses names that are too long for the disk, which would only show when
+/// the download is complete: until then the core uses a shorter one. The disk
+/// is asked, as it knows best. That needs a folder on it, so the names of
+/// folders that don't exist yet are looked for in the one that does.
+fn check_names(path: &Path) -> Result<(), String> {
+    let Some(there) = path.ancestors().find(|p| p.is_dir()) else {
+        return Ok(());
+    };
+    for name in path.strip_prefix(there).unwrap_or(Path::new("")) {
+        match there.join(name).symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::InvalidFilename => {}
+            _ => continue,
+        }
+        let (n, unit) = length(name);
+        let shown = shortened(&name.to_string_lossy());
+        return Err(if n > LONGEST {
+            format!("the name `{shown}` is too long: {n} {unit}, and {LONGEST} is the most")
+        } else {
+            format!("the disk doesn't take the name `{shown}`")
+        });
+    }
+    Ok(())
+}
+
+/// The length of a name as the system counts it.
+fn length(name: &OsStr) -> (usize, &'static str) {
+    if cfg!(any(windows, target_os = "macos")) {
+        (name.to_string_lossy().encode_utf16().count(), "characters")
+    } else {
+        (name.len(), "bytes")
+    }
+}
+
+/// The start of a long name, and an ellipsis.
+fn shortened(name: &str) -> String {
+    match name.char_indices().nth(40) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    }
+}
+
 /// One spelling for one folder, whichever way the user wrote it (`..`,
 /// symbolic links) and whether or not it exists yet: the part that exists is
 /// resolved, the rest is kept.
@@ -261,6 +312,30 @@ mod tests {
             assert!(new(&folder(dir.join("a/b"))).is_ok(), "created later");
             assert!(new(&output(dir.join("a/b.bin"), false)).is_ok());
             assert!(!dir.join("a").exists(), "checking writes nothing");
+        });
+    }
+
+    #[test]
+    fn a_name_that_is_too_long_is_refused_with_the_limit() {
+        with_dir("long", |dir| {
+            let check = |path: PathBuf| Dest::new(&output(path, false), dir).map(|_| ());
+            let name = |n: usize| "n".repeat(n - 4) + ".mp4";
+            assert_eq!(check(dir.join(name(255))), Ok(()));
+            let shown = format!("the name `{}…` is too long: ", "n".repeat(40));
+            let too_long = |n| format!("{n} {}, and 255 is the most", length(OsStr::new("")).1);
+            for n in [256, 264, 5000] {
+                let want = Err(shown.clone() + &too_long(n));
+                assert_eq!(check(dir.join(name(n))), want);
+                // In a folder that is made later, and as the name of one.
+                assert_eq!(check(dir.join("new/er").join(name(n))), want);
+                assert_eq!(check(dir.join(name(n)).join("a.mp4")), want);
+                let folder = folder(dir.join(name(n)));
+                assert_eq!(Dest::new(&folder, dir).map(|_| ()), want);
+            }
+            // What the system counts, and not letters.
+            let (n, _) = length(OsStr::new("é"));
+            assert!(check(dir.join("é".repeat(255 / n))).is_ok());
+            assert!(check(dir.join("é".repeat(255 / n + 1))).is_err());
         });
     }
 
