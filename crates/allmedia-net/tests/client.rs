@@ -684,6 +684,59 @@ async fn message_names_a_refused_connection() {
     );
 }
 
+/// What an error says about whether the server was there: the link it was not
+/// reached at, and whether the connection was refused.
+#[tokio::test]
+async fn an_error_tells_whether_the_server_was_reached() {
+    let net = Net::new(&NetConfig {
+        retry: RetryPolicy::NONE,
+        read_timeout: Duration::from_millis(100),
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let failed = async |url: &Url| match net.send_builder(net.get(url.clone())).await {
+        Ok(res) => res.bytes().await.unwrap_err(),
+        Err(err) => err,
+    };
+
+    // Port 1 is reserved and unused.
+    let mut url = Url::parse("http://someone@127.0.0.1:1/f?sig=s3cr3t").unwrap();
+    let err = failed(&url).await;
+    assert_eq!(err.unreached().unwrap().origin(), url.origin());
+    assert!(err.is_refused_connection());
+    url.set_scheme("https").unwrap();
+    assert!(failed(&url).await.unreached().is_some());
+
+    let unknown = Url::parse("https://no-such-host.invalid/f").unwrap();
+    let err = failed(&unknown).await;
+    assert_eq!(err.unreached(), Some(&unknown));
+    assert!(!err.is_refused_connection());
+
+    // Somebody is there: no secure connection, two ways, a hung-up one, half
+    // an answer, none in time, and one that is an error.
+    let no_tls = raw_server(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+    let closes = raw_server(b"").await;
+    let half = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf").await;
+    let slow = Reply {
+        delay: Duration::from_secs(5),
+        ..Reply::ok("late")
+    };
+    let (slow, _) = serve(vec![slow]).await;
+    let (gone, _) = serve(vec![Reply::status("404 Not Found")]).await;
+    for url in [
+        format!("https://{no_tls}/f"),
+        format!("https://{closes}/f"),
+        format!("http://{closes}/f"),
+        format!("http://{half}/f"),
+        slow.into(),
+        gone.into(),
+    ] {
+        let err = failed(&Url::parse(&url).unwrap()).await;
+        assert_eq!(err.unreached(), None, "{url}: {err}");
+        assert!(!err.is_refused_connection(), "{url}: {err}");
+    }
+}
+
 #[tokio::test]
 async fn message_names_a_timeout() {
     let config = NetConfig {
