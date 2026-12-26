@@ -108,6 +108,8 @@ pub(super) enum Why {
     Leaving,
     /// There is another connection to the same peer.
     Double,
+    /// It listens where a bad peer was found before.
+    Banned,
 }
 
 impl Why {
@@ -504,6 +506,21 @@ impl Swarm {
     pub(super) fn close_all(&mut self, why: Why) {
         for key in self.keys() {
             self.close(key, why);
+        }
+    }
+
+    /// Closes what else there is to a peer that has turned out to be a bad
+    /// one: it may have come back before that was known.
+    pub(super) fn close_banned(&mut self, gone: &Gone) {
+        let is_same = |peer: &Peer| {
+            let ip = peer.address.ip();
+            let is_there = !gone.is_incoming && gone.dial.is_some() && peer.dial == gone.dial;
+            is_there || (ip == gone.ip && peer.id == gone.id)
+        };
+        let same = self.peers.iter().filter(|(_, peer)| is_same(peer));
+        let same: Vec<PeerKey> = same.map(|(key, _)| *key).collect();
+        for key in same {
+            self.close(key, Why::Banned);
         }
     }
 

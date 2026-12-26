@@ -62,6 +62,7 @@
 //! session. Connections are not encrypted, and only TCP is spoken.
 
 mod addresses;
+mod bans;
 mod config;
 mod disk;
 mod error;
@@ -86,6 +87,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
 pub use self::addresses::PeerSource;
+use self::bans::Bans;
 pub use self::config::{SeedLimit, SessionConfig, Timing, TorrentRequest};
 use self::disk::Places;
 pub use self::error::Error;
@@ -147,6 +149,7 @@ impl Session {
             connections: Arc::new(Semaphore::new(
                 config.max_connections.clamp(1, Semaphore::MAX_PERMITS),
             )),
+            bans: Arc::new(Bans::new()),
             disk: Places::new(config.disk_jobs),
             max_peers: config.max_peers.max(1),
             max_peers_per_ip: config.max_peers_per_ip.max(1),

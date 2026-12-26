@@ -13,7 +13,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use tracing::debug;
 
-use super::addresses::{Addresses, Offenders, PeerSource, usable};
+use super::addresses::{Addresses, PeerSource, usable};
+use super::bans::Bans;
 use super::config::{SeedLimit, Timing, TorrentRequest};
 use super::disk::{Disk, Done, Interest, Places};
 use super::handle::{Command, TorrentState, TorrentStats};
@@ -59,6 +60,7 @@ pub(super) struct Shared {
     pub(super) peer_id: PeerId,
     pub(super) port: u16,
     pub(super) connections: Arc<Semaphore>,
+    pub(super) bans: Arc<Bans>,
     pub(super) disk: Places,
     pub(super) max_peers: usize,
     pub(super) max_peers_per_ip: usize,
@@ -169,7 +171,6 @@ pub(super) struct Torrent {
     events: mpsc::Receiver<(PeerKey, FromPeer)>,
     to_events: mpsc::Sender<(PeerKey, FromPeer)>,
     addresses: Addresses,
-    offenders: Offenders,
     dials: JoinSet<Dialled>,
     is_dial_due: bool,
     next_eviction: Duration,
@@ -247,7 +248,6 @@ impl Torrent {
             events,
             to_events,
             addresses,
-            offenders: Offenders::default(),
             dials: JoinSet::new(),
             is_dial_due: false,
             next_eviction: Duration::ZERO,
@@ -644,7 +644,11 @@ impl Torrent {
             return;
         }
         for peer in peers {
-            self.is_dial_due |= self.addresses.add(peer, source);
+            if let Some(peer) = usable(peer)
+                && !self.shared.bans.is_banned(peer)
+            {
+                self.is_dial_due |= self.addresses.add(peer, source);
+            }
         }
     }
 
@@ -680,6 +684,10 @@ impl Torrent {
             .min(MOST_DIALS.saturating_sub(self.dials.len()))
             .min(self.shared.connections.available_permits());
         let next = self.addresses.next(room, now, |address, id, is_seed| {
+            // Another torrent may have found out about it meanwhile.
+            if self.shared.bans.is_banned(address) {
+                return false;
+            }
             let others = dials.entry(address.ip()).or_default();
             let may = swarm.may_dial(address, id, is_seed, *others, per_ip);
             *others += usize::from(may);
@@ -726,7 +734,7 @@ impl Torrent {
         let id = handshake.peer_id;
         let source = self.addresses.source(address);
         self.addresses.connected(address, id);
-        if id == self.shared.peer_id || self.offenders.is_known(address.ip(), id) {
+        if id == self.shared.peer_id || self.shared.bans.is_known(address.ip(), id) {
             // That was us, or somebody who has connected to us before and
             // broke the rules.
             self.addresses.ban(address);
@@ -760,7 +768,8 @@ impl Torrent {
     fn arrived(&mut self, arrival: Arrival) {
         let now = self.now();
         let ip = arrival.address.ip();
-        if self.offenders.is_out(ip, now) {
+        let bans = &self.shared.bans;
+        if bans.is_out(ip) || bans.is_known(ip, arrival.handshake.peer_id) {
             return;
         }
         let (Phase::Active, Some(swarm)) = (&self.phase, &mut self.swarm) else {
@@ -935,6 +944,13 @@ impl Torrent {
                 self.disk.read(peer, blocks);
             }
             for (key, address, id) in output.listening {
+                if self.shared.bans.is_banned(address) {
+                    // A bad one is back, with another name.
+                    if let Some(swarm) = &mut self.swarm {
+                        swarm.close(key, Why::Banned);
+                    }
+                    continue;
+                }
                 // Only if nobody else has named it: a peer can claim to be at
                 // any port, and must not be able to speak for another one.
                 // If somebody names it later, the claim is forgotten. Until
@@ -964,8 +980,11 @@ impl Torrent {
     fn gone(&mut self, gone: Gone, now: Duration) {
         self.is_dial_due = true;
         if gone.why.is_offence() {
-            self.offenders.note(gone.ip, gone.id, now);
+            self.shared.bans.offence(gone.ip, gone.id);
             self.addresses.ban_peer(gone.ip, gone.id);
+            if let Some(swarm) = &mut self.swarm {
+                swarm.close_banned(&gone);
+            }
         }
         let Some(address) = gone.dial else {
             return;
@@ -976,6 +995,9 @@ impl Torrent {
             return;
         }
         self.addresses.set_seed(address, gone.is_seed);
+        if gone.why.is_offence() && !gone.is_incoming {
+            self.shared.bans.ban(address);
+        }
         match gone.why {
             Why::Broke | Why::BadPiece => self.addresses.ban(address),
             Why::Leaving => self.addresses.released(address, now),
