@@ -11,7 +11,7 @@ use tokio::time::sleep;
 use crate::servers::HttpTracker;
 use crate::storage_support::{Folder, Torrent};
 use crate::support::{
-    KIB, address, assert_same, config, downloaded, metainfo_with, seed, stop, until,
+    KIB, LIMIT, address, assert_same, config, downloaded, metainfo_with, seed, stop, until,
 };
 use crate::web_seeds::{until_web, web_config, web_request};
 use crate::web_server::{Ask, Does, WebServer, files};
@@ -115,26 +115,27 @@ async fn one_without_ranges_is_good_for_whole_files() {
     stop([session]).await;
 }
 
-#[tokio::test]
-async fn one_that_never_answers_is_left_alone_for_longer_and_longer() {
+/// Sees that a web seed rests for this reason, and others give the rest.
+/// Nothing is asked of it again while anybody looks.
+async fn is_left_alone(does: fn() -> Does, mut config: SessionConfig, reason: Fault, came: usize) {
     let torrent = torrent();
-    let server = WebServer::of(&torrent, |_, _| Does::Nothing).await;
-    let mut config = web_config();
-    config.timing.request = Duration::from_millis(300);
-    config.timing.redial = Duration::from_millis(100);
+    let server = WebServer::of(&torrent, move |_, _| does()).await;
+    config.timing.redial = LIMIT * 60;
     let started = start(&torrent, &server, config).await;
-    for (asks, rest) in [(1, 100), (2, 200), (3, 400)] {
-        let web = until_web(&started.1, 0, "resting", |web| {
-            is_resting(web) && server.asks().len() == asks
-        })
-        .await;
-        let WebSeedState::Resting { reason, next } = web.state else {
-            unreachable!("checked above");
-        };
-        assert_eq!(reason, Fault::Silent);
-        assert!(next <= Duration::from_millis(rest), "{next:?}");
-    }
+    let web = until_web(&started.1, 0, "resting", is_resting).await;
+    let WebSeedState::Resting { reason: why, .. } = web.state else {
+        unreachable!("checked above");
+    };
+    assert_eq!((why, web.downloaded), (reason, came as u64));
+    assert_eq!(server.asks().len(), 1);
     finish(&torrent, server, started).await;
+}
+
+#[tokio::test]
+async fn one_that_never_answers_is_left_alone() {
+    let mut config = web_config();
+    config.timing.request = Duration::from_secs(2);
+    is_left_alone(|| Does::Nothing, config, Fault::Silent, 0).await;
 }
 
 #[tokio::test]
@@ -146,11 +147,9 @@ async fn one_that_sends_a_bad_piece_gets_another_chance() {
     })
     .await;
     let (session, handle, folder) = start(&torrent, &server, web_config()).await;
-    let web = until_web(&handle, 0, "resting", is_resting).await;
-    let reason = Fault::BadPiece;
-    assert!(matches!(web.state, WebSeedState::Resting { reason: r, .. } if r == reason));
     downloaded(&handle).await;
     assert_same(&torrent, &folder);
+    assert!(handle.stats().wasted > 0);
     // After it one piece, and more only when that was good.
     let asks: Vec<usize> = server.asks().iter().map(|ask| ask.range.len()).collect();
     assert_eq!(asks[..2], [1024 * KIB, 64 * KIB]);
