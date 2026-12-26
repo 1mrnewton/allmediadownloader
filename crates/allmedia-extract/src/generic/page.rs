@@ -153,7 +153,8 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
     let ids = ids::of_files(&Vec::from_iter(found.iter().map(Found::own_file)));
     let videos = (1..)
         .zip(found.into_iter().zip(ids))
-        .map(|(number, (found, id))| {
+        .map(|(number, (mut found, id))| {
+            let is_protected = found.leave_out_clips();
             let (formats, embed, about) = found.into_formats();
             Video {
                 number,
@@ -163,7 +164,7 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
                 formats,
                 duration_ms: None,
                 is_live: false,
-                refusal: None,
+                refusal: is_protected.then_some(ExtractError::Drm),
             }
         })
         .collect();
@@ -1908,6 +1909,52 @@ mod tests {
         for og_type in ["music.radio_station", "website", "article", ""] {
             let m = media_of(&page(og_type, ""));
             assert_eq!(paths(&m), "/clip.mp3", "{og_type}");
+        }
+    }
+
+    #[test]
+    fn a_clip_from_apples_shop_is_not_the_song() {
+        let clip = "https://audio-ssl.itunes.apple.com/itunes-assets/AudioPreview126/v4/ab/cd/\
+                    mzaf_1000000000000000001.plus.aac.ep.m4a";
+        let object = |name: &str, link: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"MusicRecording","name":"{name}","audio":{{
+                    "@type":"AudioObject","name":"{name}","contentUrl":"{link}",
+                    "duration":"PT3M34S"}}}}"#
+            ))
+        };
+        let song = object("Song", clip);
+        let player = format!(r#"<audio src="{clip}"></audio>"#);
+        let og = format!(r#"<meta property="og:audio" content="{clip}">"#);
+        let album = object("One", clip) + &object("Two", &clip.replace("0001", "0002"));
+        for page in [
+            &song,
+            &player,
+            &og,
+            &[&*og, &player, &song].concat(),
+            &album,
+        ] {
+            let got = from_page(&page_url(), page);
+            assert!(matches!(got, Err(ExtractError::Drm)), "{page}: {got:?}");
+        }
+        // What else the page has is offered.
+        let m = media_of(&[&*song, r#"<audio src="/song.mp3"></audio>"#].concat());
+        assert_eq!((m.title.as_str(), paths(&m)), ("Song", "/song.mp3".into()));
+        let m = media_of(&(album + r#"<video src="/interview.mp4" title="Talk"></video>"#));
+        assert_eq!(
+            (m.title.as_str(), paths(&m)),
+            ("Talk", "/interview.mp4".into())
+        );
+        // Files of others that are called like it.
+        for link in [
+            "https://cdn.example/AudioPreview126/a.m4a",
+            "https://itunes.apple.com.example/AudioPreview126/a.m4a",
+            "https://audio-ssl.itunes.apple.com/itunes-assets/Podcasts126/a.m4a",
+        ] {
+            assert_eq!(
+                media_of(&object("Song", link)).formats[0].url.as_str(),
+                link
+            );
         }
     }
 

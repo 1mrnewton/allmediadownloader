@@ -31,7 +31,7 @@ use super::{
     ext_from_type, format, media_ext, names_a_file,
     stated::{Quality, names_codecs},
 };
-use crate::{html, util::protocol_from_ext};
+use crate::{host_matches, html, util::protocol_from_ext};
 
 /// Where a page is, and what its relative links start from.
 #[derive(Debug, Clone)]
@@ -179,6 +179,17 @@ impl Link {
     }
 }
 
+/// Whether a link is to the half minute of a song that Apple lets people hear
+/// before they buy or subscribe. The pages of Apple Music give it as the file
+/// of the song, with the length of the song.
+fn is_song_clip(url: &Url) -> bool {
+    let is_clip = |part: &str| part.starts_with("AudioPreview");
+    host_matches(url, "itunes.apple.com")
+        && url
+            .path_segments()
+            .is_some_and(|mut parts| parts.any(is_clip))
+}
+
 fn is_same_page(a: &Url, b: &Url) -> bool {
     let without_fragment = |url: &Url| {
         let mut url = url.clone();
@@ -244,6 +255,14 @@ impl Found {
             Source::Loose => 3,
         });
         own.map(|link| &link.url)
+    }
+
+    /// Takes out the clips of songs in Apple's shop. Says whether there is
+    /// nothing else: the song itself is protected then.
+    pub(super) fn leave_out_clips(&mut self) -> bool {
+        let all = self.links.len();
+        self.links.retain(|link| !is_song_clip(&link.url));
+        all > 0 && self.links.is_empty()
     }
 
     /// A video, whether or not there is a link to it.

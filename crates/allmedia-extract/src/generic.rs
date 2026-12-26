@@ -401,7 +401,8 @@ impl Listing {
         video.formats = self.take_formats();
         video.duration_ms = self.duration_ms;
         video.is_live = !self.any_recorded;
-        video.refusal = self.refusal;
+        // One left out before had no streams to read.
+        video.refusal = self.refusal.or(video.refusal.take());
     }
 
     fn into_media(mut self, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
