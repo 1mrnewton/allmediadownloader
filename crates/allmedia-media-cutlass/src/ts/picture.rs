@@ -354,9 +354,9 @@ impl Picture {
             .unwrap_or(usual)
     }
 
-    /// Has a picture that is decoded at this time say what it can of those
-    /// that wait, and gives out the ones that don't any longer.
-    fn pass(&mut self, decode: i64, out: &mut Vec<Frame>) {
+    /// Has a picture that is decoded at this time, and is in this file, say what
+    /// it can of those that wait, and gives out the ones that don't any longer.
+    fn pass(&mut self, decode: i64, file: usize, out: &mut Vec<Frame>) {
         let near = self.delay.unwrap_or(0).saturating_add(ROUNDING);
         for at in 0..self.held.len() {
             let held = &mut self.held[at];
@@ -366,7 +366,10 @@ impl Picture {
             *passed += 1;
             let is_reached = held.frame.packet.pts.saturating_sub(near) <= decode;
             if is_reached || *passed >= DEPTH {
-                self.decide(at, is_reached);
+                // In another file the clock may have started anew without a step
+                // that shows it.
+                let may_be_right = held.frame.file != file && !self.is_flipped(at);
+                self.decide(at, is_reached || may_be_right);
             }
         }
         if self.held_bytes() > HELD {
@@ -431,7 +434,7 @@ impl Picture {
                 self.shown = None;
                 self.opened = None;
             }
-            self.pass(decode, out);
+            self.pass(decode, file, out);
         }
         let (show, passed) = match show {
             Show::At(show) => {
