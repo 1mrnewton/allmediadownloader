@@ -321,9 +321,10 @@ fn push_link(link: &str, keep: Keep, out: &mut String) {
 
 /// Whether this can be `host` or `host:port`. Anything else after a colon is
 /// a password with a `/`, `?` or `#` in it that cut the link short. With a `%`
-/// it is a link that was encoded as a whole, its login and query too.
+/// it is a link that was encoded as a whole, its login and query too. With a
+/// `…` its end was taken out before, which may have been that of a login.
 fn is_host(text: &str) -> bool {
-    if text.contains('%') {
+    if text.contains(['%', '…']) {
         return false;
     }
     match text.rsplit_once(':') {
@@ -479,6 +480,9 @@ mod tests {
                 "https://u%3Apass%40a.test%2Fv%3Ft=1 n=1",
                 "https://<link> n=1",
             ),
+            // The end of it was a header's value.
+            ("https://u_cookie… n=1", "https://<link> n=1"),
+            ("https://a.test/u_cookie… n=1", "https://a.test n=1"),
             (
                 "magnet:?xt=urn:btih:ab&tr=http://t.test/key n=1",
                 "magnet: n=1",
