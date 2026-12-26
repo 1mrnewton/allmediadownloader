@@ -26,7 +26,10 @@ mod tooltip;
 pub(crate) use {
     badge::{TagKind, tag},
     banner::{Banner, BannerKind},
-    bar::{BarFill, mark_bar, segment_bar, working_bar},
+    bar::{
+        BarFill, BarRange, RangeTip, Work, details_bar, details_working_bar, mark_bar, segment_bar,
+        working_bar,
+    },
     button::{Button, ButtonKind, ButtonSize, IconButton, hover_label, primary_button},
     choice::{Check, Checkbox, Segmented},
     dialog::{Dialog, DialogEvent, DialogText},
