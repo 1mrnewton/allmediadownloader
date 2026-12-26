@@ -36,7 +36,11 @@
 //!    another one, and loses `rec.dest` with that (`set_folder`).
 //!    What keeps the name from other processes is the partial file: it is
 //!    there from the moment the name is chosen, also for a download made of
-//!    parts, and no run goes without it. A job that stops with nothing in
+//!    parts, and no run goes without it. `meta.part` tells it from every
+//!    other file, whatever its length (`Entry::owns`): one that is damaged,
+//!    or that parts take the place of, is emptied and used again. While its
+//!    folder is not there, everything stays as it is, for the folder may
+//!    come back. A job that stops with nothing in
 //!    it gives the name back (`release`); its partial file is then not the
 //!    job's to touch until the name is reserved again.
 //! 7. A job with `removing` set is gone as far as the user knows: use
@@ -204,6 +208,12 @@ impl Entry {
     fn owns(&self, part: &Path) -> bool {
         let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
         !self.meta.released && is_own_part(self.meta.part, saved().as_ref(), part)
+    }
+
+    /// Whether the file at `part` is the very one that was made for this job.
+    fn has_made(&self, part: &Path) -> bool {
+        let made = self.meta.part.filter(|_| !self.meta.released);
+        made.is_some_and(|made| made.is_at(part))
     }
 
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept

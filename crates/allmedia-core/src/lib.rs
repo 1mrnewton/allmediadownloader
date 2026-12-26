@@ -412,11 +412,11 @@ pub struct JobView {
     /// that a try begins at the start. A failure that costs what was
     /// downloaded sets it to 0, whatever it was: the server has another file
     /// by now ([`FailureKind::FileChanged`]), or the partial file was
-    /// deleted, alone or with its folder.
+    /// deleted or cut short.
     ///
-    /// It is 0 too after a try that failed while the folder was not there,
-    /// but then the job may not have lost anything: see
-    /// [`JobDetails::out_of_reach`].
+    /// It is 0 too after a try that ended while the folder was not there,
+    /// also if the folder went away in the middle of it. But then the job may
+    /// not have lost anything: see [`JobDetails::out_of_reach`].
     pub downloaded: u64,
     /// Unix milliseconds.
     pub created_at: i64,
@@ -453,8 +453,8 @@ pub struct JobDetails {
     /// the disk and how much to free on it. Empty for a job that has not
     /// failed.
     pub facts: FailureFacts,
-    /// What an earlier try has saved, in bytes, if the folder it is in was
-    /// not there at the last try. [`JobView::downloaded`] is 0 then.
+    /// What was saved of the download, in bytes, if the folder it is in was
+    /// not there when the last try ended. [`JobView::downloaded`] is 0 then.
     ///
     /// Nobody can tell whether the folder was deleted, or is on a disk that
     /// is not connected. If it comes back with what was in it, the next try

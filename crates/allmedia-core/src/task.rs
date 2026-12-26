@@ -1,7 +1,10 @@
 //! One run of one job, in its own task, and the messages it sends back to the
 //! actor. The task never touches job state or the database itself.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
@@ -80,6 +83,9 @@ pub(crate) enum Internal {
         generation: u64,
         /// The size, if it is known already.
         total: Option<u64>,
+        /// The data goes into a work folder, and the partial file only keeps
+        /// the name.
+        has_parts: bool,
         /// Filenames for it, the best first.
         names: Vec<String>,
         reply: oneshot::Sender<Option<Place>>,
@@ -446,12 +452,18 @@ impl JobTask {
     /// Asks the actor where the file goes. `None`: the actor has already
     /// dealt with this job (paused, removed, failed to create the folder,
     /// shutting down).
-    async fn destination(&self, names: Vec<String>, total: Option<u64>) -> Option<Place> {
+    async fn destination(
+        &self,
+        names: Vec<String>,
+        total: Option<u64>,
+        has_parts: bool,
+    ) -> Option<Place> {
         let (reply, answer) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
             id: self.id,
             generation: self.generation,
             total,
+            has_parts,
             names,
             reply,
         });
@@ -517,7 +529,8 @@ impl JobTask {
             Err(e) => return Err(e.into()),
         };
         let names = name.into_iter().chain([probe.filename.clone()]).collect();
-        let Some(Place { dest, replace }) = self.destination(names, probe.total).await else {
+        let Some(Place { dest, replace }) = self.destination(names, probe.total, false).await
+        else {
             return Ok(None);
         };
 
@@ -564,7 +577,7 @@ impl JobTask {
         name: String,
         again: Option<Plan>,
     ) -> Result<Option<Ended>, RunFailure> {
-        let Some(Place { dest, replace }) = self.destination(vec![name], None).await else {
+        let Some(Place { dest, replace }) = self.destination(vec![name], None, true).await else {
             return Ok(None);
         };
         let kit = self.media.tools().kit().await;
@@ -648,6 +661,11 @@ impl JobTask {
         if let Some(why) = why {
             failed = failed.because(why);
         }
+        if !dest_folder_is_there(&work) {
+            // On a disk that was pulled out, maybe, with all that is in it.
+            // The actor keeps the record for when it is back.
+            return Err(failed);
+        }
         if failed.data == Data::Kept && !work.exists() {
             failed.data = Data::Gone;
         }
@@ -720,6 +738,11 @@ impl JobTask {
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
+}
+
+/// Whether the folder is there that `work` was made in.
+fn dest_folder_is_there(work: &Path) -> bool {
+    work.parent().is_some_and(Path::is_dir)
 }
 
 /// Whether a tool that knows more formats could do something with the part

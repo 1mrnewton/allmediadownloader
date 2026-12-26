@@ -55,11 +55,17 @@ impl Setup {
         files_in(&self.downloads())
     }
 
+    /// As when its disk is pulled out: it is somewhere, with all that is in
+    /// it.
+    fn take_folder(&self) -> PathBuf {
+        let away = self.dir.join("away");
+        std::fs::rename(self.downloads(), &away).unwrap();
+        away
+    }
+
     /// In one step, because the download goes on writing.
     fn delete_folder(&self) {
-        let deleted = self.dir.join("deleted");
-        std::fs::rename(self.downloads(), &deleted).unwrap();
-        std::fs::remove_dir_all(deleted).unwrap();
+        std::fs::remove_dir_all(self.take_folder()).unwrap();
     }
 
     /// From now on every link of [`Setup::half_way`] is refused, and the page
@@ -121,6 +127,19 @@ impl Setup {
         }
     }
 
+    /// The job has stopped, and its folder was not there. Nobody can tell
+    /// whether it was deleted: so the job has nothing, and says how much it
+    /// had.
+    async fn is_out_of_reach(&mut self, id: JobId) {
+        for _ in 0..2 {
+            let stopped = job(&self.core, id).await;
+            assert_eq!(stopped.downloaded, 0, "{stopped:?}");
+            assert!(stopped.details.out_of_reach > Some(0), "{stopped:?}");
+            assert_eq!(self.files(), [""; 0]);
+            self.restart().await;
+        }
+    }
+
     async fn completes(&self, id: JobId) -> Vec<u8> {
         self.core.resume(id).await.unwrap();
         let done = wait_for(&self.core, id, "completion", is(JobState::Completed)).await;
@@ -146,7 +165,8 @@ async fn a_folder_that_was_deleted() {
     let id = s.half_way("/file.bin").await;
     s.delete_folder();
     let_through(&s.server);
-    s.has_nothing(id, FailureKind::Disk).await;
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    s.is_out_of_reach(id).await;
     assert!(s.completes(id).await == *s.server.body);
     assert_eq!(s.files(), ["file.bin"]);
     s.core.shutdown().await.unwrap();
@@ -168,13 +188,7 @@ async fn a_folder_that_was_deleted_before_a_download_stopped_for_another_reason(
                 s.links_die();
                 wait_for_failure(&s.core, id).await;
             }
-            for _ in 0..2 {
-                let stopped = job(&s.core, id).await;
-                assert_eq!(stopped.downloaded, 0, "{path}: {stopped:?}");
-                assert_eq!(stopped.details.out_of_reach, None);
-                assert_eq!(s.files(), [""; 0]);
-                s.restart().await;
-            }
+            s.is_out_of_reach(id).await;
             s.links_live();
             let_through(&s.server);
             let made = s.completes(id).await;
@@ -189,6 +203,95 @@ async fn a_folder_that_was_deleted_before_a_download_stopped_for_another_reason(
     }
 }
 
+/// A disk that is pulled out while a download runs, and connected again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_goes_away_in_the_middle_of_a_download_and_comes_back() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        /// It gets everything, and has no place to put it.
+        Whole,
+        Pause,
+        DeadLink,
+        /// The app is quit.
+        Shutdown,
+        /// The folder is back before the download has noticed.
+        None,
+    }
+    for path in ["/file.bin", "/watch/1"] {
+        for end in [
+            End::Whole,
+            End::Pause,
+            End::DeadLink,
+            End::Shutdown,
+            End::None,
+        ] {
+            let case = format!("{path}, {end:?}");
+            let mut s = Setup::new("lost-comes-back").await;
+            let id = s.half_way(path).await;
+            let away = s.take_folder();
+            match end {
+                End::Whole => {
+                    let_through(&s.server);
+                    expect_failure(&s.core, id, FailureKind::Disk).await;
+                }
+                End::Pause => {
+                    s.core.pause(id).await.unwrap();
+                    wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+                }
+                End::DeadLink => {
+                    s.links_die();
+                    wait_for_failure(&s.core, id).await;
+                    s.links_live();
+                }
+                End::Shutdown => s.restart().await,
+                End::None => {}
+            }
+            if end != End::None {
+                s.is_out_of_reach(id).await;
+            }
+            std::fs::rename(&away, s.downloads()).unwrap();
+            let_through(&s.server);
+
+            let from = s.server.state.range_log.lock().unwrap().len();
+            let made = if end == End::None {
+                let done = wait_for(&s.core, id, "completion", is(JobState::Completed)).await;
+                std::fs::read(done.dest.unwrap()).unwrap()
+            } else {
+                s.completes(id).await
+            };
+            if path == "/file.bin" {
+                assert!(made == *s.server.body, "{case}");
+                assert_eq!(s.files(), ["file.bin"], "{case}");
+                let asked = ranges_since(&s.server, from);
+                assert!(
+                    asked.iter().all(|r| range_start(r) > 0),
+                    "{case}: {asked:?}"
+                );
+            } else {
+                assert_eq!(movie(&made), joined(), "{case}");
+                assert_eq!(s.files(), ["Sunset.mp4"], "{case}");
+            }
+            assert_eq!(job(&s.core, id).await.details.out_of_reach, None);
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// The same, and the page or the server has something else by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_comes_back_with_a_file_that_is_no_use_any_more() {
+    let s = Setup::new("lost-back-changed").await;
+    let id = s.half_way("/file.bin").await;
+    let away = s.take_folder();
+    let_through(&s.server);
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    std::fs::rename(&away, s.downloads()).unwrap();
+    let new = s.server.replace_file(SIZE, "\"v2\"");
+    assert!(s.completes(id).await == *new);
+    assert_eq!(s.files(), ["file.bin"]);
+    s.core.shutdown().await.unwrap();
+}
+
 /// Deleted while it is paused, or on a disk that is not connected: nobody can
 /// tell which. So no progress is claimed, nothing is thrown away, and the job
 /// says so.
@@ -199,8 +302,7 @@ async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
         let id = s.half_way(path).await;
         let had = s.pauses(id).await.downloaded;
         let_through(&s.server);
-        let away = s.dir.join("away");
-        std::fs::rename(s.downloads(), &away).unwrap();
+        let away = s.take_folder();
 
         // The link is dead, or the folder can't be made again.
         for is_dead in [true, false] {
@@ -322,7 +424,8 @@ async fn the_same_for_a_download_made_of_parts() {
     let id = s.half_way("/watch/1").await;
     s.delete_folder();
     let_through(&s.server);
-    s.has_nothing(id, FailureKind::Disk).await;
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    s.is_out_of_reach(id).await;
     assert_eq!(movie(&s.completes(id).await), joined());
     s.core.shutdown().await.unwrap();
 }

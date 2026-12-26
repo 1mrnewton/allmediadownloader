@@ -61,6 +61,11 @@ impl FileId {
         }
     }
 
+    /// Whether this is the file at `path`.
+    pub(crate) fn is_at(self, path: &Path) -> bool {
+        Self::at(path).is_some_and(|found| self.is(found))
+    }
+
     /// The time counts where it is known, and not the number: one that is
     /// free again goes to the next new file on some file systems (ext4), and
     /// on others the number of a file changes when it gets its first bytes or
