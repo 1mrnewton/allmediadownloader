@@ -10,10 +10,11 @@ use allmedia_core::JobProgress;
 
 /// `1536` → `1.5 KiB`.
 pub(crate) fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let mut v = n as f64;
     let mut unit = 0;
-    while v >= 1024.0 && unit < UNITS.len() - 1 {
+    // What would be written as "1024.0" belongs to the next unit.
+    while v >= 1023.95 && unit < UNITS.len() - 1 {
         v /= 1024.0;
         unit += 1;
     }
@@ -194,8 +195,12 @@ mod tests {
     fn formatting() {
         assert_eq!(bytes(0), "0 B");
         assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(1024), "1.0 KiB");
         assert_eq!(bytes(1536), "1.5 KiB");
+        assert_eq!(bytes(1024 * 1024 - 1), "1.0 MiB");
         assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+        assert_eq!(bytes(5 << 50), "5.0 PiB");
+        assert_eq!(bytes(u64::MAX), "16.0 EiB");
         assert_eq!(duration(75), "1:15");
         assert_eq!(duration(3725), "1:02:05");
         assert_eq!(waited(Duration::from_millis(11_900)), "11 s");

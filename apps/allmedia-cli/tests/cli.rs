@@ -660,6 +660,20 @@ async fn a_failure_with_nothing_saved_leaves_nothing_and_can_be_retried() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_does_not_fit_is_told_in_one_kind_of_unit() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    // More than any disk has: 4 PiB.
+    server.state.announced_len.store(4 << 50, Ordering::SeqCst);
+    let sandbox = Sandbox::new("no-room");
+    let ran = sandbox.run(&["get", server.url().as_str()]);
+    let err = ran.fails_with("not enough space on the disk: 4.").err;
+    assert!(err.contains(" PiB needed, "), "{err}");
+    let decimal = |word: &str| ["KB", "MB", "GB", "TB", "PB"].contains(&word);
+    let mut words = err.split(|c: char| !c.is_ascii_alphanumeric());
+    assert!(!words.any(decimal), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_script_can_go_by_the_exit_code() {
     let server = serve(ServerConfig::new(20 * KIB)).await;
     let nothing = serve_pages(Vec::new()).await;

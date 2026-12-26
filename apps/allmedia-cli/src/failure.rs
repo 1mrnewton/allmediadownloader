@@ -213,7 +213,7 @@ fn disk(reason: &str, folder: &Path) -> String {
     let reason = plain(reason);
     // About the disk as a whole, and it says what to do.
     if reason.starts_with("not enough space") || reason.starts_with("the disk ") {
-        return reason;
+        return with_our_units(&reason);
     }
     let shown = folder.display();
     match trouble(folder) {
@@ -221,6 +221,21 @@ fn disk(reason: &str, folder: &Path) -> String {
         None if reason.contains(&*folder.to_string_lossy()) => reason,
         None => format!("couldn't write in the folder {shown}: {reason}"),
     }
+}
+
+/// The core counts in units of 1024 too, and writes `KB` for what
+/// [`ui::bytes`] writes as `KiB`. One message must not have both.
+fn with_our_units(words: &str) -> String {
+    let word = |word: &str| {
+        let unit = word.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        match unit {
+            "KB" | "MB" | "GB" | "TB" | "PB" | "EB" => {
+                format!("{}iB{}", &unit[..1], &word[unit.len()..])
+            }
+            _ => word.to_owned(),
+        }
+    };
+    words.split(' ').map(word).collect::<Vec<_>>().join(" ")
 }
 
 /// What keeps files out of `folder`, if trying shows it. A folder that isn't
@@ -362,7 +377,24 @@ mod tests {
 
     #[test]
     fn a_lack_of_room_is_said_as_it_is() {
-        let words = "not enough space on the disk: 2.0 GB needed, 1.0 GB free";
-        assert_eq!(disk(words, Path::new("/x")), words);
+        // The units are the ones that this tool writes everywhere.
+        for (words, want) in [
+            (
+                "not enough space on the disk: 4.6 TB needed, 1.0 GB free; \
+                 free up 4.6 TB and try again",
+                "not enough space on the disk: 4.6 TiB needed, 1.0 GiB free; \
+                 free up 4.6 TiB and try again",
+            ),
+            (
+                "the disk was full for a moment; 9.0 MB are free now, so try again",
+                "the disk was full for a moment; 9.0 MiB are free now, so try again",
+            ),
+            (
+                "not enough space on the disk: 1.5 KB needed, 7 B free",
+                "not enough space on the disk: 1.5 KiB needed, 7 B free",
+            ),
+        ] {
+            assert_eq!(disk(words, Path::new("/x")), want);
+        }
     }
 }
