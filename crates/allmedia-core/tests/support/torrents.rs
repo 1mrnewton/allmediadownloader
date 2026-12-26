@@ -97,6 +97,16 @@ impl Torrent {
         }
     }
 
+    /// Which of its files are in `folder` and right. Others may be there in
+    /// part.
+    pub(crate) fn found_in_part(&self, folder: &Path) -> Vec<usize> {
+        let files = self.files.iter().enumerate();
+        let right = files.filter(|(_, (path, content))| {
+            std::fs::read(folder.join(path)).is_ok_and(|bytes| bytes == *content)
+        });
+        right.map(|(at, _)| at).collect()
+    }
+
     /// Which of its files are in `folder` and right, byte for byte. One that
     /// is there and wrong ends the test.
     pub(crate) fn found_in(&self, folder: &Path) -> Vec<usize> {

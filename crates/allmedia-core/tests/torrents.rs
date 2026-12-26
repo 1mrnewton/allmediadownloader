@@ -493,3 +493,290 @@ async fn removal_takes_what_the_torrent_has_made() {
     seeder.core.shutdown().await.unwrap();
     assert_eq!(torrent.found_in(&dir.join("seeder/downloads")), [0, 1, 2]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_waits_for_its_answer_over_a_restart() {
+    let dir = temp_dir("torrent-question");
+    let tracker = Tracker::new().await;
+    let names = [("a", 100_000), ("b", 100_000)];
+    let torrent = Torrent::new("Asked", &names, &[&tracker.link]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    tracker.names(seeder.address);
+    let config = torrent_config(&dir.join("other"));
+    let core = Core::spawn(config.clone()).await.unwrap();
+    let id = core
+        .add(asking(torrent.metainfo.magnet().to_string()))
+        .await
+        .unwrap();
+    let info = offered(&core, id).await;
+    // Without the part that may say who somebody is.
+    let site = tracker.link.strip_suffix("/announce").unwrap();
+    assert_eq!(info.trackers, [site]);
+    let refused = core.resume(id).await;
+    assert!(matches!(refused, Err(CoreError::NotAllowed(_))));
+    let refused = core.set_files(id, vec![(0, FilePriority::Skip)]).await;
+    assert!(matches!(refused, Err(CoreError::NotAllowed(_))));
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    let core = Core::spawn(config.clone()).await.unwrap();
+    assert_eq!(offered(&core, id).await, info);
+    // A folder of its own choice, and whatever is best, as one that knows
+    // nothing of torrents answers.
+    let elsewhere = dir.join("elsewhere");
+    core.set_folder(id, elsewhere.clone()).await.unwrap();
+    let best = Choice::Selector("b".into());
+    core.choose(id, best).await.unwrap();
+    completed(&core, id).await;
+    assert_eq!(torrent.found_in(&elsewhere), [0, 1]);
+    assert_eq!(files_in(&config.download_dir), [""; 0]);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_can_be_chosen_again_while_it_runs_and_after() {
+    let dir = temp_dir("torrent-files");
+    let names = [("a", 400_000), ("b", 900_000), ("c", 300_000)];
+    let torrent = Torrent::new("Again", &names, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let mut config = torrent_config(&dir.join("other"));
+    config.speed_limit = Some(400 * 1024);
+    let downloads = config.download_dir.clone();
+    let core = Core::spawn(config).await.unwrap();
+    let id = core
+        .add(asking(torrent.magnet(seeder.address)))
+        .await
+        .unwrap();
+    offered(&core, id).await;
+    core.choose(id, files(&[0, 1])).await.unwrap();
+    wait_for(&core, id, "some of it", |j| j.downloaded > 0).await;
+
+    let changes = vec![(1, FilePriority::Skip), (0, FilePriority::High)];
+    core.set_files(id, changes).await.unwrap();
+    let details = core.torrent(id).await.unwrap();
+    assert_eq!(details.info.name, "Again");
+    assert_eq!(details.length, torrent.length());
+    let priorities: Vec<_> = details.files.iter().map(|f| f.priority).collect();
+    use FilePriority::{High, Skip};
+    assert_eq!(priorities, [High, Skip, Skip]);
+    let peers: Vec<_> = details
+        .peers
+        .iter()
+        .map(|p| (p.address, p.percent))
+        .collect();
+    assert_eq!(peers, [(seeder.address, 100)]);
+    for wrong in [vec![(0, Skip)], vec![(3, High)]] {
+        let refused = core.set_files(id, wrong).await;
+        assert!(matches!(refused, Err(CoreError::InvalidItems(_))));
+    }
+    core.set_sequential(id, true).await.unwrap();
+    core.change_setting(Change::LimitDownload(Limit {
+        on: false,
+        kbs: 400,
+    }))
+    .await
+    .unwrap();
+    let done = completed(&core, id).await;
+    assert_eq!((done.total, done.downloaded), (Some(400_000), 400_000));
+    assert_eq!(facts(&done).files, Some((1, 3)));
+    assert!(torrent.found_in_part(&downloads).contains(&0));
+
+    // One more, after it was complete.
+    let normal = FilePriority::Normal;
+    core.set_files(id, vec![(2, normal)]).await.unwrap();
+    assert_ne!(job(&core, id).await.state, JobState::Completed);
+    let done = completed(&core, id).await;
+    assert_eq!((done.total, done.downloaded), (Some(700_000), 700_000));
+    assert_eq!(torrent.found_in_part(&downloads), [0, 2]);
+    let details = core.torrent(id).await.unwrap();
+    let has: Vec<u64> = details.files.iter().map(|f| f.has).collect();
+    assert_eq!((has[0], has[2]), (400_000, 300_000));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_can_be_paused() {
+    let dir = temp_dir("torrent-seeding");
+    let torrent = three("Sent");
+    let mut seeder = Seeder::new(&dir, &torrent).await;
+    let (core, id) = (seeder.core.clone(), seeder.id);
+    let idle = |j: &allmedia_core::JobView| facts(j).stage == TorrentStage::Idle;
+    let sends = |j: &allmedia_core::JobView| facts(j).is_seeding();
+
+    core.pause(id).await.unwrap();
+    let paused = wait_for(&core, id, "the pause", idle).await;
+    assert_eq!(paused.state, JobState::Completed);
+    assert!(facts(&paused).is_seeding_paused);
+    assert!(matches!(
+        core.pause(id).await,
+        Err(CoreError::NotAllowed(_))
+    ));
+    core.resume(id).await.unwrap();
+    let again = wait_for(&core, id, "it to go on", sends).await;
+    assert!(!facts(&again).is_seeding_paused);
+    let refused = core.resume(id).await;
+    assert!(matches!(refused, Err(CoreError::NotAllowed(_))));
+    core.pause_all().await.unwrap();
+    wait_for(&core, id, "the pause of all", idle).await;
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // It is still paused after a restart, and sends when all go on.
+    let mut config = torrent_config(&dir.join("seeder"));
+    config.torrents.port = Some(seeder.address.port());
+    let core = Core::spawn(config.clone()).await.unwrap();
+    assert!(facts(&job(&core, id).await).is_seeding_paused);
+    core.resume_all().await.unwrap();
+    wait_for(&core, id, "it to go on", sends).await;
+    seeder.core = core.clone();
+    let other = Core::spawn(torrent_config(&dir.join("other")))
+        .await
+        .unwrap();
+    let got = AddRequest::new(torrent.magnet(seeder.address));
+    let got = other.add(got).await.unwrap();
+    completed(&other, got).await;
+    other.shutdown().await.unwrap();
+    let sent = seeder.uploaded().await;
+    assert_eq!(sent, torrent.length());
+
+    // The limits in the settings count at once, and what was sent before a
+    // restart counts too.
+    core.shutdown().await.unwrap();
+    drop((core, seeder));
+    let core = Core::spawn(config.clone()).await.unwrap();
+    wait_for(&core, id, "it to send by itself", sends).await;
+    assert_eq!(facts(&job(&core, id).await).uploaded, sent);
+    let half = RatioLimit {
+        on: true,
+        tenths: 5,
+    };
+    core.change_setting(Change::SeedRatio(half)).await.unwrap();
+    let over = wait_for(&core, id, "enough", |j| facts(j).seeding_end.is_some()).await;
+    assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
+    core.resume(id).await.unwrap();
+    wait_for(&core, id, "it to go on", sends).await;
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // Files that have changed meanwhile are not sent, and can be had again.
+    let file = config.download_dir.join(&torrent.files[0].0);
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    let core = Core::spawn(config.clone()).await.unwrap();
+    let (failed, _) = wait_for_failure(&core, id).await;
+    assert_eq!(failed.details.failure, Some(FailureKind::DataDamaged));
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // And files that are gone are no failure of the download.
+    torrent.save(&config.download_dir);
+    let core = Core::spawn(config.clone()).await.unwrap();
+    core.resume(id).await.unwrap();
+    completed(&core, id).await;
+    wait_for(&core, id, "it to send", sends).await;
+    core.shutdown().await.unwrap();
+    drop(core);
+    std::fs::remove_dir_all(config.download_dir.join("Sent")).unwrap();
+    let core = Core::spawn(config).await.unwrap();
+    let over = wait_for(&core, id, "the end", |j| facts(j).seeding_end.is_some()).await;
+    assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::FilesGone));
+    assert_eq!(over.state, JobState::Completed);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_there_is_no_failure() {
+    let dir = temp_dir("torrent-nobody");
+    let (silent, refusing) = (Tracker::new().await, Tracker::new().await);
+    refusing.refuses();
+    let alone = Torrent::new("Alone", &[("a", 70_000)], &[&silent.link]);
+    let refused = Torrent::new("Refused", &[("b", 70_000)], &[&refusing.link]);
+    let mut config = torrent_config(&dir);
+    config.torrents.no_peers_after = Duration::from_millis(100);
+    config.torrents.details_patience = Duration::from_millis(300);
+    let core = Core::spawn(config).await.unwrap();
+    let add = async |torrent: &Torrent| {
+        let request = AddRequest::torrent(torrent.bytes());
+        core.add(request).await.unwrap()
+    };
+    let (alone, refused) = (add(&alone).await, add(&refused).await);
+    for (id, trouble) in [
+        (alone, TorrentTrouble::NoPeers),
+        (refused, TorrentTrouble::TrackersRefused),
+    ] {
+        let says = |j: &allmedia_core::JobView| facts(j).trouble == Some(trouble);
+        let job = wait_for(&core, id, "the trouble", says).await;
+        assert_eq!(job.state, JobState::Downloading);
+    }
+    let details = core.torrent(refused).await.unwrap();
+    let TorrentCondition::Refused(why) = &details.trackers[0].condition else {
+        panic!("{:?}", details.trackers)
+    };
+    assert!(why.contains("not yours"), "{why}");
+
+    // Only a link that nobody can explain comes to an end.
+    let unknown = Torrent::new("Unknown", &[("c", 70_000)], &[]);
+    let link = unknown.metainfo.magnet().to_string();
+    let id = core.add(AddRequest::new(link)).await.unwrap();
+    let (failed, _) = wait_for_failure(&core, id).await;
+    assert_eq!(failed.details.failure, Some(FailureKind::NoTorrentDetails));
+    assert_eq!(failed.name, "Unknown");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_port_is_chosen_once() {
+    let dir = temp_dir("torrent-port");
+    let torrent = three("Port");
+    let mut config = torrent_config(&dir);
+    config.torrents.port = None;
+    let core = Core::spawn(config.clone()).await.unwrap();
+    assert_eq!(core.settings().await.unwrap().torrent_port, None);
+    let id = core
+        .add(AddRequest::torrent(torrent.bytes()))
+        .await
+        .unwrap();
+    let runs = |j: &allmedia_core::JobView| j.state == JobState::Downloading;
+    wait_for(&core, id, "it to run", runs).await;
+    let port = core.settings().await.unwrap().torrent_port.unwrap();
+    let address = core.torrent(id).await.unwrap().listens_at.unwrap();
+    assert_eq!((address.port(), address.ip().is_loopback()), (port, true));
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // Somebody else has it now: any other does for this run.
+    let taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let core = Core::spawn(config).await.unwrap();
+    wait_for(&core, id, "it to run", runs).await;
+    assert_eq!(core.settings().await.unwrap().torrent_port, Some(port));
+    let address = core.torrent(id).await.unwrap().listens_at.unwrap();
+    assert_ne!(address.port(), port);
+    core.shutdown().await.unwrap();
+    drop(taken);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_are_there_are_not_written_over() {
+    let dir = temp_dir("torrent-there");
+    let torrent = three("There");
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let config = torrent_config(&dir.join("other"));
+    let downloads = config.download_dir.clone();
+    let mine = downloads.join("There/one.bin");
+    std::fs::create_dir_all(downloads.join("There")).unwrap();
+    std::fs::write(&mine, "mine").unwrap();
+    let core = Core::spawn(config).await.unwrap();
+    let id = core
+        .add(AddRequest::new(torrent.magnet(seeder.address)))
+        .await
+        .unwrap();
+    completed(&core, id).await;
+    assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+    assert_eq!(torrent.found_in(&downloads.join("There (1)")), [0, 1, 2]);
+    core.remove(id, true).await.unwrap();
+    let gone = || !downloads.join("There (1)").exists();
+    wait_until("the removal", gone).await;
+    assert_eq!(files_in(&downloads), ["There/one.bin"]);
+    core.shutdown().await.unwrap();
+}

@@ -100,3 +100,38 @@ pub(crate) fn of_storage(e: &storage::Error) -> Failure {
 pub(crate) fn is_files_gone(e: &session::Error) -> bool {
     matches!(e, session::Error::Storage(e) if matches!(**e, storage::Error::Missing(_)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_that_does_not_do_its_part_is_the_same_failure_as_elsewhere() {
+        let full = || io::Error::from(io::ErrorKind::StorageFull);
+        for (error, problem) in [
+            (
+                storage::Error::DiskFull("a".into()),
+                DiskProblem::Full { room: None },
+            ),
+            (
+                storage::Error::NoPermission("a".into()),
+                DiskProblem::NoPermission,
+            ),
+            (
+                storage::Error::Missing("a".into()),
+                DiskProblem::MissingFolder,
+            ),
+            (
+                storage::Error::Io {
+                    path: "a".into(),
+                    source: full(),
+                },
+                DiskProblem::Full { room: None },
+            ),
+        ] {
+            let failure = of_storage(&error);
+            assert_eq!(failure.kind, FailureKind::Disk, "{error}");
+            assert_eq!(failure.facts.disk, Some(problem), "{error}");
+        }
+    }
+}

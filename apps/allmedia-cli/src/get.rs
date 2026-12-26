@@ -124,6 +124,8 @@ impl Command {
         request.dir = Some(self.dest.folder().to_owned());
         request.filename = self.dest.filename();
         request.replace = self.args.force;
+        // The torrent file itself: this tool doesn't download torrents yet.
+        request.open_torrent = false;
         request
     }
 

@@ -28,6 +28,9 @@ pub(crate) fn parse(text: &str, command: &str, has_options: bool) -> Result<Url>
         return Err(Stop::usage("`https://` is missing in front of the link").with_next(next));
     }
     match parsed {
+        Ok(url) if url.scheme() == "magnet" => Err(Stop::usage(
+            "magnet links can't be downloaded from the command line yet",
+        )),
         // In `name:password@host` the scheme is the name.
         Ok(url) if !text.contains('@') && !text.contains("%40") => Err(Stop::usage(format!(
             "only http and https links are supported, not {}",
@@ -170,7 +173,7 @@ mod tests {
             assert_eq!(next, None, "{text}");
         }
         let (why, _) = refused("magnet:?xt=urn:btih:abc");
-        assert_eq!(why, "only http and https links are supported, not magnet");
+        assert_eq!(why, "magnet links can't be downloaded from the command line yet");
         let (why, _) = refused("http://h.test:x/v");
         assert_eq!(why, "the link can't be used: invalid port number");
     }
