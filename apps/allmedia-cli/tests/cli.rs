@@ -1277,25 +1277,42 @@ async fn a_web_page_in_place_of_the_file_is_told_and_kept() {
         let disposition = format!("attachment; filename=\"{name}\"");
         Page::new(path, "text/html", login).with_header("Content-Disposition", &disposition)
     };
+    let html = |path, body: &str| Page::new(path, "text/html", body);
     let base = serve_pages(vec![
-        Page::new("/login.zip", "text/html", login),
+        html("/login.zip", login),
         page("/video", "clip.mp4"),
         page("/page", "page.html"),
+        html("/text.zip", "File not found."),
+        html(
+            "/meta.zip",
+            "<meta http-equiv=\"refresh\" content=\"0; /login\">",
+        ),
+        html("/center.zip", "<center><h1>403 Forbidden</h1></center>"),
+        html("/h2.mp4", "<h2>Your link has expired</h2>"),
+        html("/form.mp4", "<form action=/login method=post></form>"),
         // Some servers call every file a web page.
-        Page::new("/real.zip", "text/html", "PK\u{3}\u{4} and more"),
+        html("/real.zip", "PK\u{3}\u{4} and more"),
     ])
     .await;
     let sandbox = Sandbox::new("login");
-    for (path, name, is_told) in [
-        ("login.zip", "login.zip", true),
-        ("video", "clip.mp4", true),
-        ("page", "page.html", false),
-        ("real.zip", "real.zip", false),
+    for (path, name, is) in [
+        ("login.zip", "login.zip", Some("a web page")),
+        ("video", "clip.mp4", Some("a web page")),
+        ("page", "page.html", None),
+        ("text.zip", "text.zip", Some("text")),
+        ("meta.zip", "meta.zip", Some("a web page")),
+        ("center.zip", "center.zip", Some("a web page")),
+        ("h2.mp4", "h2.mp4", Some("a web page")),
+        ("form.mp4", "form.mp4", Some("a web page")),
+        ("real.zip", "real.zip", None),
     ] {
         let ran = sandbox.run(&["get", &format!("{base}/{path}")]).ok();
-        let warning = format!("\nWarning: {name} is a web page and not what its name says. ");
-        assert_eq!(ran.err.contains(&warning), is_told, "{}", ran.err);
-        assert_eq!(ran.err.contains("Warning"), is_told, "{}", ran.err);
+        if let Some(is) = is {
+            let warning = format!("\nWarning: {name} is {is} and not what its name says. ");
+            assert!(ran.err.contains(&warning), "{}", ran.err);
+        }
+        let warnings = ran.err.matches("Warning").count();
+        assert_eq!(warnings, usize::from(is.is_some()), "{}", ran.err);
         assert!(sandbox.path("out").join(name).exists(), "it is kept");
     }
 }

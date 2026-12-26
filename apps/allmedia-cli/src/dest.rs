@@ -7,7 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{args::GetArgs, items::Items, kind};
+use crate::{
+    args::GetArgs,
+    items::Items,
+    kind::{self, Disguise},
+};
 
 /// The place the user asked for. Paths are absolute.
 #[derive(Debug, PartialEq, Eq)]
@@ -104,10 +108,14 @@ impl Dest {
     /// what its name says.
     pub(crate) fn remark(&self, file: &Path) -> Option<String> {
         let name = file.file_name()?.to_string_lossy();
-        if kind::is_page_in_disguise(file) {
+        if let Some(disguise) = kind::disguise(file) {
+            let (is, why) = match disguise {
+                Disguise::Page => ("a web page", "The site may want a login first"),
+                Disguise::Text => ("text", "The site may have sent a message in its place"),
+            };
             return Some(format!(
-                "Warning: {name} is a web page and not what its name says. \
-                 The site may want a login first; the link in a browser shows it."
+                "Warning: {name} is {is} and not what its name says. \
+                 {why}; the link in a browser shows it."
             ));
         }
         // The core gives a file the extension of its kind. Another one is of

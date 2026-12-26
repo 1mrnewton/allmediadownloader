@@ -3,7 +3,9 @@
 //! under the `clip.mp4` of an `--output`.
 //!
 //! The bytes and not the server's `Content-Type`: there are servers that call
-//! every file a web page.
+//! every file a web page, and the core doesn't tell what this one said. A page
+//! need not begin with a tag, so under the name of a kind that is never text,
+//! all text is told.
 
 use std::{
     fs::File,
@@ -21,9 +23,10 @@ const PAGES: [&str; 28] = [
     "eml", "mht", "mhtml",
 ];
 
-/// What a page can begin with, by the "MIME Sniffing" standard of the WHATWG
-/// (7.1). Behind it comes a space or the end of the tag.
-const TAGS: [&str; 16] = [
+/// What a page can begin with: the tags of the "MIME Sniffing" standard of the
+/// WHATWG (7.1), and behind them others that the messages of servers begin
+/// with. After the tag comes a space or its end.
+const TAGS: [&str; 21] = [
     "<!doctype html",
     "<html",
     "<head",
@@ -40,6 +43,21 @@ const TAGS: [&str; 16] = [
     "<body",
     "<br",
     "<p",
+    "<meta",
+    "<center",
+    "<h2",
+    "<h3",
+    "<form",
+];
+
+/// Extensions of files that are never text, beside those of video and sound.
+/// Not `doc` and `xls`, which sites give to tables of text too, and not `bin`,
+/// which can be a script with a program behind it.
+const NEVER_TEXT: [&str; 43] = [
+    "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "zst", "tar", "cab", "jar", "apk", "ipa", "exe",
+    "msi", "dll", "dmg", "deb", "rpm", "iso", "img", "jpg", "jpeg", "png", "gif", "webp", "avif",
+    "heic", "bmp", "tif", "tiff", "ico", "psd", "pdf", "docx", "xlsx", "pptx", "odt", "ods",
+    "epub", "mobi", "ttf", "otf",
 ];
 
 /// Containers of video and sound: what a file of the kind is called, and the
@@ -60,9 +78,27 @@ const OTHER_MEDIA: [&str; 17] = [
     "mpeg", "vob", "ts", "m2ts",
 ];
 
-/// The file is a web page, and its name promises something else.
-pub(crate) fn is_page_in_disguise(file: &Path) -> bool {
-    promises_no_page(file) && head(file).is_ok_and(|head| is_page(&head))
+/// What a file is whose name promises something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Disguise {
+    Page,
+    /// Text of any kind, where there is never any.
+    Text,
+}
+
+/// Whether the file is what a site sent in place of the one it is named after.
+pub(crate) fn disguise(file: &Path) -> Option<Disguise> {
+    if !promises_no_page(file) {
+        return None;
+    }
+    let (ext, head) = (extension(file), head(file).ok()?);
+    // Of the media, `ts` is code as well.
+    let is_never_text = NEVER_TEXT.contains(&&*ext) || (is_media(&ext) && ext != "ts");
+    if is_page(&head) {
+        Some(Disguise::Page)
+    } else {
+        (is_never_text && is_text(&head)).then_some(Disguise::Text)
+    }
 }
 
 /// The name is one of a file that can't be a web page: `album.zip`.
@@ -76,11 +112,14 @@ pub(crate) fn promises_no_page(name: &Path) -> bool {
 /// kind of video or sound than its name says.
 pub(crate) fn misnamed_media(file: &Path) -> Option<(&'static str, &'static str)> {
     let ext = extension(file);
-    let is_media = [MP4.1, WEBM.1, MATROSKA.1, OGG.1, &OTHER_MEDIA]
-        .iter()
-        .any(|exts| exts.contains(&&*ext));
-    let (name, exts) = is_media.then(|| container(&head(file).ok()?))??;
+    let (name, exts) = is_media(&ext).then(|| container(&head(file).ok()?))??;
     (!exts.contains(&&*ext)).then_some((name, exts[0]))
+}
+
+fn is_media(ext: &str) -> bool {
+    [MP4.1, WEBM.1, MATROSKA.1, OGG.1, &OTHER_MEDIA]
+        .iter()
+        .any(|exts| exts.contains(&ext))
 }
 
 fn extension(file: &Path) -> String {
@@ -118,13 +157,29 @@ fn is_page(head: &[u8]) -> bool {
     })
 }
 
+/// Whether the file begins with text and nothing else. Every other file has
+/// one of the bytes that the standard above calls binary, most of them soon.
+fn is_text(head: &[u8]) -> bool {
+    let is_utf8 = match std::str::from_utf8(head) {
+        Ok(_) => true,
+        // Only the last letter is cut off.
+        Err(e) => e.error_len().is_none(),
+    };
+    let is_binary = |b: &u8| matches!(b, 0..=8 | 0x0b | 0x0e..=0x1a | 0x1c..=0x1f);
+    // A PDF can be written in letters alone.
+    !head.is_empty() && is_utf8 && !head.iter().any(is_binary) && !has(head, b"%PDF-")
+}
+
+fn has(head: &[u8], text: &[u8]) -> bool {
+    head.windows(text.len()).any(|w| w == text)
+}
+
 fn container(head: &[u8]) -> Option<Kind> {
-    let has = |text: &[u8]| head.windows(text.len()).any(|w| w == text);
     match head {
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => Some(MP4),
         // An EBML header, which names what it is the header of.
-        [0x1a, 0x45, 0xdf, 0xa3, ..] if has(b"webm") => Some(WEBM),
-        [0x1a, 0x45, 0xdf, 0xa3, ..] if has(b"matroska") => Some(MATROSKA),
+        [0x1a, 0x45, 0xdf, 0xa3, ..] if has(head, b"webm") => Some(WEBM),
+        [0x1a, 0x45, 0xdf, 0xa3, ..] if has(head, b"matroska") => Some(MATROSKA),
         [b'O', b'g', b'g', b'S', ..] => Some(OGG),
         _ => None,
     }
@@ -136,6 +191,15 @@ mod tests {
 
     use super::*;
 
+    /// A folder of the test's own inside the build's output.
+    fn with_folder(name: &str, test: impl FnOnce(&Path)) {
+        let exe = std::env::current_exe().unwrap();
+        let folder = exe.with_file_name(format!("amd-kind-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        test(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn a_page_is_known_by_its_first_tag() {
         for (page, text) in [
@@ -144,6 +208,10 @@ mod tests {
             (true, "<!-- (c) --> <!-- x -->\n<Html>"),
             (true, "<?xml version=\"1.0\"?>\n<!DOCTYPE html PUBLIC"),
             (true, "<p>Not found"),
+            (true, "<meta http-equiv=\"refresh\" content=\"0\">"),
+            (true, "<center><h1>403 Forbidden</h1></center>"),
+            (true, "<h2>Your link has expired</h2>"),
+            (true, "<form action=/login method=post>"),
             (false, ""),
             (false, "<"),
             (false, "<htm"),
@@ -156,6 +224,49 @@ mod tests {
         ] {
             assert_eq!(is_page(text.as_bytes()), page, "{text:?}");
         }
+    }
+
+    #[test]
+    fn text_is_told_where_there_is_never_any() {
+        let (page, text) = (Some(Disguise::Page), Some(Disguise::Text));
+        let long = [b"Not here. ".repeat(500), b"\0".into()].concat();
+        // The last letter that is read is cut in half.
+        let cut = [vec![b'x'; HEAD as usize - 1], "é".into()].concat();
+        with_folder("text", |folder| {
+            for (name, body, want) in [
+                ("a.zip", b"File not found.".as_slice(), text),
+                ("a.ZIP", b"\xef\xbb\xbfNicht gefunden: \xc3\xbc\r\n", text),
+                ("a.zip", b"<?xml version=\"1.0\"?><Error>", text),
+                ("a.zip", b"{\"error\":\"expired\"}", text),
+                ("a.mp4", b"File not found.", text),
+                ("a.mp3", b"File not found.", text),
+                ("a.pdf", b"File not found.", text),
+                ("a.jpg", &long, text),
+                ("a.jpg", &cut, text),
+                ("a.zip", b"<h2>Your link has expired</h2>", page),
+                ("a.csv", b"<h2>Your link has expired</h2>", page),
+                ("a.html", b"<h2>Your link has expired</h2>", None),
+                // Text can be right here.
+                ("a.csv", b"a,b", None),
+                ("a.bin", b"#!/bin/sh", None),
+                ("a.ts", b"export {}", None),
+                ("a.srt", b"1", None),
+                ("a", b"File not found.", None),
+                ("v1.2", b"File not found.", None),
+                // These are what they say.
+                ("a.zip", b"", None),
+                ("a.zip", b"PK\x03\x04", None),
+                ("a.bz2", b"BZh91AY&SY\xe3\xd1", None),
+                ("a.mp3", b"\xff\xfb\x90d", None),
+                ("a.pdf", b"%PDF-1.4\n1 0 obj", None),
+                ("a.mp4", b"\0\0\0\x20ftypisom", None),
+            ] {
+                let file = folder.join(name);
+                std::fs::write(&file, body).unwrap();
+                assert_eq!(disguise(&file), want, "{name} {body:?}");
+            }
+            assert_eq!(disguise(&folder.join("none.zip")), None, "no such file");
+        });
     }
 
     #[test]
@@ -175,33 +286,35 @@ mod tests {
             assert_eq!(container(head), kind, "{head:?}");
         }
         // Only the names of video and sound say what to compare that with.
-        let exe = std::env::current_exe().unwrap();
-        let folder = exe.with_file_name(format!("amd-kind-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        for (name, head, want) in [
-            ("a.mp4", webm, Some(("a WebM file", "webm"))),
-            ("a.MP4", mkv, Some(("a Matroska (MKV) file", "mkv"))),
-            ("a.webm", mp4, Some(("an MP4 file", "mp4"))),
-            ("a.webm", mkv, Some(("a Matroska (MKV) file", "mkv"))),
-            ("a.mp4", b"OggS\0", Some(("an Ogg file", "ogg"))),
-            // The kind of the name is one that isn't looked for.
-            ("a.mp3", mp4, Some(("an MP4 file", "mp4"))),
-            ("a.flac", webm, Some(("a WebM file", "webm"))),
-            ("a.ts", mp4, Some(("an MP4 file", "mp4"))),
-            ("a.mp3", b"ID3\x03\0", None),
-            // A WebM is a Matroska file too.
-            ("a.mkv", webm, None),
-            ("a.m4a", mp4, None),
-            ("a.mp4", mp4, None),
-            ("a.mp4", b"?", None),
-            ("a.bin", webm, None),
-            ("a", webm, None),
-        ] {
-            let file = folder.join(name);
-            std::fs::write(&file, head).unwrap();
-            assert_eq!(misnamed_media(&file), want, "{name}");
-        }
-        std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(misnamed_media(&folder.join("a.mp4")), None, "no such file");
+        with_folder("media", |folder| {
+            for (name, head, want) in [
+                ("a.mp4", webm, Some(("a WebM file", "webm"))),
+                ("a.MP4", mkv, Some(("a Matroska (MKV) file", "mkv"))),
+                ("a.webm", mp4, Some(("an MP4 file", "mp4"))),
+                ("a.webm", mkv, Some(("a Matroska (MKV) file", "mkv"))),
+                ("a.mp4", b"OggS\0", Some(("an Ogg file", "ogg"))),
+                // The kind of the name is one that isn't looked for.
+                ("a.mp3", mp4, Some(("an MP4 file", "mp4"))),
+                ("a.flac", webm, Some(("a WebM file", "webm"))),
+                ("a.ts", mp4, Some(("an MP4 file", "mp4"))),
+                ("a.mp3", b"ID3\x03\0", None),
+                // A WebM is a Matroska file too.
+                ("a.mkv", webm, None),
+                ("a.m4a", mp4, None),
+                ("a.mp4", mp4, None),
+                ("a.mp4", b"?", None),
+                ("a.bin", webm, None),
+                ("a", webm, None),
+            ] {
+                let file = folder.join(name);
+                std::fs::write(&file, head).unwrap();
+                assert_eq!(misnamed_media(&file), want, "{name}");
+            }
+            assert_eq!(
+                misnamed_media(&folder.join("none.mp4")),
+                None,
+                "no such file"
+            );
+        });
     }
 }
