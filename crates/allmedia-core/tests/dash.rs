@@ -227,9 +227,11 @@ impl Setup {
             let list = std::fs::read_to_string(work.join(part).join("stream.state"));
             list.map_or(0, |list| list.matches(".m4s ").count())
         };
-        // Each with its initialization section.
+        // Each with its initialization section. The note about the sound is
+        // the last thing that is written for it.
         wait_until("the other pieces", || {
-            (complete("part-0"), complete("part-1")) == (4, 6)
+            work.join("part-1.pieces").exists()
+                && (complete("part-0"), complete("part-1")) == (4, 6)
         })
         .await;
         id
@@ -387,6 +389,10 @@ async fn what_a_crash_leaves_is_gone_on_with() {
     let after = temp_dir("dash-crash-after");
     copy(&s.dir, &after);
     s.core.shutdown().await.unwrap();
+    // The database is closed a moment later, and must not be overwritten
+    // before that.
+    let journal = s.dir.join("amd.sqlite3-wal");
+    wait_until("the database is closed", || !journal.exists()).await;
     std::fs::remove_dir_all(s.dir.join("downloads")).unwrap();
     copy(&after, &s.dir);
 
@@ -538,6 +544,15 @@ async fn a_protected_stream_is_refused_as_such_and_leaves_nothing() {
     s.core.resume(id).await.unwrap();
     expect_failure(&s.core, id, FailureKind::Drm).await;
     s.core.remove(id, true).await.unwrap();
+    assert_eq!(s.files(), [""; 0]);
+
+    // Or in the middle of the download, when the fresh link is read.
+    let id = s.half_way("/old/").await;
+    s.offer("/new/", &protected());
+    for name in FILES.iter().chain(&["film.mpd"]) {
+        s.server.expire(&format!("/old/{name}"));
+    }
+    expect_failure(&s.core, id, FailureKind::Drm).await;
     assert_eq!(s.files(), [""; 0]);
     s.core.shutdown().await.unwrap();
 }

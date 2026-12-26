@@ -448,9 +448,8 @@ async fn finish(
     };
     let ended = if ready.iter().any(is_timed) {
         match lay_out(run, assembly, ready).await {
-            Ok(ready) => {
-                let out = note.temporary();
-                put_together(run, router, assembly, ready, out, LAID_OUT).await
+            Ok((ready, done)) => {
+                put_together(run, router, assembly, ready, note.temporary(), done).await
             }
             Err(error) => Err(error),
         }
@@ -507,12 +506,12 @@ async fn finish(
 const LAID_OUT: f32 = 0.5;
 
 /// Puts the tracks of a DASH stream on the clock they share; see
-/// [`timeline`].
+/// [`timeline`]. Returns them with the share of the finish that is behind.
 async fn lay_out(
     run: &Arc<Run>,
     assembly: &Assembly,
     parts: Vec<Ready>,
-) -> Result<Vec<Ready>, AssembleError> {
+) -> Result<(Vec<Ready>, f32), AssembleError> {
     let ids: Vec<PartId> = (assembly.parts.iter().enumerate())
         .map(|(index, part)| PartId::of(index, part))
         .collect();
@@ -521,21 +520,24 @@ async fn lay_out(
         .map(|index| run.folder.stream(index))
         .collect();
     files(&assembly.work, move || {
+        let mut behind = 0.0;
         let laid = timeline::lay_out(parts, |done| {
-            run.shared.finishing(Some(done * LAID_OUT));
+            behind = done * LAID_OUT;
+            run.shared.finishing(Some(behind));
             !run.shared.is_paused()
         });
-        laid.map_err(|refused| match refused {
-            Refused::OutOfStep(index) => AssembleError::OutOfStep { part: ids[index] },
-            Refused::Stopped => AssembleError::Finish {
-                part: None,
-                cause: Box::new(MediaError::Cancelled),
-            },
-            Refused::Io(index, error) => AssembleError::Finish {
-                part: Some(ids[index]),
-                cause: Box::new(MediaError::input(&paths[index], &error)),
-            },
-        })
+        laid.map(|parts| (parts, behind))
+            .map_err(|refused| match refused {
+                Refused::OutOfStep(index) => AssembleError::OutOfStep { part: ids[index] },
+                Refused::Stopped => AssembleError::Finish {
+                    part: None,
+                    cause: Box::new(MediaError::Cancelled),
+                },
+                Refused::Io(index, error) => AssembleError::Finish {
+                    part: Some(ids[index]),
+                    cause: Box::new(MediaError::input(&paths[index], &error)),
+                },
+            })
     })
     .await
 }

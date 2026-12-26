@@ -209,6 +209,12 @@ impl From<AssembleError> for RunFailure {
         };
         let disk_full = of_a_file.and_then(no_room);
         let data = match &e {
+            // What there is of it is of no use without the rest.
+            AssembleError::Part { cause, .. }
+                if matches!(**cause, PartError::Stream(StreamError::Drm { .. })) =>
+            {
+                Data::Useless
+            }
             AssembleError::Part { .. } => of_a_file.map_or(Data::Kept, Data::after),
             // Every new try would end the same way.
             AssembleError::Finish { cause, .. }

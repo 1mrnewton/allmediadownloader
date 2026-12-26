@@ -88,7 +88,14 @@ pub(crate) fn lay_out(
 
     let mut timed = Vec::new();
     for (index, part) in parts.iter().enumerate() {
-        let Some(times) = Times::of(part).map_err(|error| Refused::Io(index, error))? else {
+        let times = match Times::of(part) {
+            // A media backend may still make something of it.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData && !several => {
+                return Ok(parts);
+            }
+            times => times.map_err(|error| Refused::Io(index, error))?,
+        };
+        let Some(times) = times else {
             // It starts at zero, as every file and joined stream does.
             if several {
                 return Err(Refused::OutOfStep(index));
@@ -696,6 +703,8 @@ mod tests {
             ],
             vec![segment(1, 5000, true), segment(1, 1000, true)],
             vec![no_time],
+            // No boxes at all: a backend may know what it is.
+            vec![b"not an MP4 file".to_vec()],
             // On another clock altogether.
             vec![segment(1, 1_700_000_000, true)],
         ] {
