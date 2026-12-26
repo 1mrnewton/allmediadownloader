@@ -6,19 +6,26 @@ use allmedia_log::bare_link;
 use crate::{Result, stop::Stop};
 
 /// The link the user typed behind `amd <command>`, if this tool can open it.
+/// `has_options` says whether there was more: a header is not repeated, and a
+/// command without the options would do something else.
 ///
 /// What it says about another is on the screen and in the log, so it repeats
 /// no login and no query. Nor does it repeat a text that is no link: that can
 /// be the rest of a header without quotes.
-pub(crate) fn parse(text: &str, command: &str) -> Result<Url> {
+pub(crate) fn parse(text: &str, command: &str, has_options: bool) -> Result<Url> {
     let text = text.trim();
     let parsed = match Url::parse(text) {
         Ok(url) if matches!(url.scheme(), "http" | "https") => return Ok(url),
         other => other,
     };
     if let Some(link) = without_scheme(text) {
-        return Err(Stop::usage("`https://` is missing in front of the link")
-            .with_next(format!("Try: amd {command} {}", shown(&link))));
+        let link = shown(&link);
+        let next = if has_options {
+            format!("Try the same command with {link}")
+        } else {
+            format!("Try: amd {command} {link}")
+        };
+        return Err(Stop::usage("`https://` is missing in front of the link").with_next(next));
     }
     match parsed {
         // In `name:password@host` the scheme is the name.
@@ -61,11 +68,13 @@ fn shown(link: &Url) -> String {
     }
     let is_cut = bare.len() < link.as_str().len();
     let bare = if is_cut { bare + "…" } else { bare };
-    // What a `Url` leaves as it is in a path, and a shell does not.
-    if bare.contains(['(', ')', '&', ';', '$', '*', '!', '|', '\'', '`']) {
-        format!("'{}'", bare.replace('\'', "%27"))
-    } else {
+    // A `Url` leaves more than this as it is, and to some shell each of the
+    // others means something: `[1]` is a pattern to zsh.
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "-._/:%+,=@…".contains(c);
+    if bare.chars().all(is_plain) {
         bare
+    } else {
+        format!("'{}'", bare.replace('\'', "%27"))
     }
 }
 
@@ -84,7 +93,7 @@ mod tests {
     use super::*;
 
     fn refused(text: &str) -> (String, Option<String>) {
-        let stop = parse(text, "get").unwrap_err();
+        let stop = parse(text, "get", false).unwrap_err();
         assert_eq!(stop.code(), 2, "{text}");
         let words = stop.words().unwrap();
         (words.why.clone(), words.next.clone())
@@ -100,6 +109,9 @@ mod tests {
             ("127.0.0.1:8080/a", "https://127.0.0.1:8080/a"),
             ("//cdn.example.com/a", "https://cdn.example.com/a"),
             ("x.test/a (1).zip", "'https://x.test/a%20(1).zip'"),
+            ("x.test/a[1].zip", "'https://x.test/a[1].zip'"),
+            ("x.test/it's", "'https://x.test/it%27s'"),
+            ("x.test/a-b_c+d,e=1%20@f", "https://x.test/a-b_c+d,e=1%20@f"),
             // A query can be a token.
             ("x.test/watch?v=t0psecret", "https://x.test/watch…"),
             ("alice:hunter2@x.test/v", "https://…"),
@@ -108,6 +120,18 @@ mod tests {
             let (why, next) = refused(text);
             assert_eq!(why, "`https://` is missing in front of the link");
             assert_eq!(next.unwrap(), format!("Try: amd get {link}"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_command_with_options_is_not_shown_without_them() {
+        for (text, link) in [
+            ("x.test/a.zip", "https://x.test/a.zip"),
+            ("x.test/a[1].zip", "'https://x.test/a[1].zip'"),
+        ] {
+            let stop = parse(text, "get", true).unwrap_err();
+            let next = stop.words().unwrap().next.clone();
+            assert_eq!(next.unwrap(), format!("Try the same command with {link}"));
         }
     }
 
@@ -148,7 +172,7 @@ mod tests {
     #[test]
     fn a_link_is_taken_as_it_is() {
         for text in ["https://u:p@x.test/a?b=c#d", "HTTP://x.test/"] {
-            let link = parse(text, "info").unwrap();
+            let link = parse(text, "info", false).unwrap();
             assert_eq!(link, Url::parse(text).unwrap());
         }
     }

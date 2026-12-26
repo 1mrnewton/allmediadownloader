@@ -27,7 +27,10 @@ use stop::Stop;
 type Result<T> = std::result::Result<T, Stop>;
 
 fn main() -> ExitCode {
-    let command = match args::readable(std::env::args_os().skip(1)).and_then(args::parse) {
+    let typed = args::readable(std::env::args_os().skip(1));
+    // More than `amd get <link>`.
+    let has_options = typed.as_ref().is_ok_and(|args| args.len() > 2);
+    let command = match typed.and_then(args::parse) {
         Ok(c) => c,
         Err(e) => {
             ui::message(format_args!("error: {e}\n\nRun `amd --help` for usage."));
@@ -42,12 +45,12 @@ fn main() -> ExitCode {
         )),
         Command::Version => print(&format!("amd {}\n", env!("CARGO_PKG_VERSION"))),
         Command::Info(i) => {
-            let url = link::parse(&i.url, "info");
+            let url = link::parse(&i.url, "info", has_options);
             log::start("info", url.as_ref().ok(), i.verbose);
             url.and_then(|url| run(async { print(&info::info(url, i).await?) }))
         }
         Command::Get(g) => {
-            let url = link::parse(&g.url, "get");
+            let url = link::parse(&g.url, "get", has_options);
             log::start("get", url.as_ref().ok(), g.verbose);
             url.and_then(|url| run(get::get(url, g)))
         }

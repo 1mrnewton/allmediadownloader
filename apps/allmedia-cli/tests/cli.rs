@@ -592,6 +592,14 @@ async fn a_link_without_https_is_shown_with_it() {
         let fixed = format!("\nTry: amd {command} https://www.example.com/a.zip\n");
         assert!(ran.err.ends_with(&fixed), "{}", ran.err);
     }
+    // The header is a secret, and without the rest it is another command.
+    let args = ["-o", "x.zip", "-c", "4", "-H", "Cookie: s=t0psecret"];
+    let ran = sandbox
+        .run(&[&["get", "www.example.com/a.zip"], &args[..]].concat())
+        .refused_with("`https://` is missing in front of the link\n");
+    let fixed = "\nTry the same command with https://www.example.com/a.zip\n";
+    assert!(ran.err.ends_with(fixed), "{}", ran.err);
+    assert!(!ran.err.contains("t0psecret"), "{}", ran.err);
     assert!(sandbox.files("").is_empty());
 }
 
