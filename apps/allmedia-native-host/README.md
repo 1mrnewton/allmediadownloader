@@ -53,7 +53,9 @@ To the extension:
   longer message is refused before any memory is set aside, and passed over.
 - Of the headers only `Referer`, `Origin`, `Cookie`, `Authorization`,
   `User-Agent`, `Accept` and `Accept-Language` go on to the app. The others
-  are dropped without a word.
+  are dropped without a word, and so is one of these that has no text for its
+  `value`: the browser gives a header a `binaryValue` instead if it is not
+  UTF-8. A list of headers can go in as the browser gives it.
 - `page_title` and `file_name` only help, and never cost the link. In both,
   half of a surrogate pair (`"\ud83d"`, which JavaScript has where a script cut
   an emoji in two) becomes U+FFFD, and so does a NUL in a title and any control

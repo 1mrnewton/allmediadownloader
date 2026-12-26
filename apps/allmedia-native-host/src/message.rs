@@ -62,7 +62,8 @@ struct Found<'a> {
     page_title: Option<&'a RawValue>,
     #[serde(borrow)]
     file_name: Option<&'a RawValue>,
-    headers: Option<Vec<Header>>,
+    #[serde(borrow)]
+    headers: Option<&'a RawValue>,
 }
 
 /// Reads a message. No text that comes back repeats what is in it.
@@ -112,10 +113,18 @@ fn link(found: Found) -> Link {
     link.page_url = found.page_url;
     link.page_title = title(found.page_title);
     link.file_name = file_name(found.file_name);
-    link.headers = found.headers.unwrap_or_default();
-    link.headers
-        .retain(|header| HEADERS.iter().any(|h| h.eq_ignore_ascii_case(&header.name)));
+    link.headers = headers(found.headers);
     link
+}
+
+/// Those of the list that a download can need. One without a text for its
+/// value is left out, whatever its name: the browser has some.
+fn headers(list: Option<&RawValue>) -> Vec<Header> {
+    let list: Vec<&RawValue> = parse(list).unwrap_or_default();
+    list.into_iter()
+        .filter_map(|header| parse::<Header>(Some(header)))
+        .filter(|header| HEADERS.iter().any(|h| h.eq_ignore_ascii_case(&header.name)))
+        .collect()
 }
 
 /// The title of the page. Some have a whole post in it, which is cut.
@@ -352,6 +361,44 @@ mod tests {
             assert_eq!(one_link("page_title", json).page_title, None, "{json}");
             assert_eq!(one_link("file_name", json).file_name, None, "{json}");
         }
+    }
+
+    /// The browser gives a header with bytes that are no text a `binaryValue`
+    /// and no `value`.
+    #[test]
+    fn a_header_that_cannot_be_read_does_not_cost_the_link() {
+        let referer = r#"{"name":"Referer","value":"https://a.example/"}"#;
+        for broken in [
+            r#"{"name":"X-A","binaryValue":[1]}"#,
+            r#"{"name":"X-A","value":null}"#,
+            r#"{"name":"X-A","value":"\ud83d"}"#,
+            r#"{"name":"X-A\u0000","value":"\u0000"}"#,
+            r#"{"name":"Cookie","binaryValue":[115,51,99]}"#,
+            r#"{"name":"Cookie","value":null,"binaryValue":[1]}"#,
+            // Repaired, it would be another cookie.
+            r#"{"name":"Cookie","value":"a=\ud83d"}"#,
+            r#"{"name":"Cookie","value":5}"#,
+            r#"{"name":"Cookie","value":["a=1"]}"#,
+            r#"{"name":"Cookie"}"#,
+            r#"{"name":"Cookie\ud83d","value":"a=1"}"#,
+            r#"{"name":null,"value":"a=1"}"#,
+            r#"{"value":"a=1"}"#,
+            "{}",
+            "[]",
+            "null",
+            r#""Cookie: a=1""#,
+        ] {
+            let found = one_link("headers", &format!("[{broken},{referer},{broken}]"));
+            let kept = [Header::new("Referer", "https://a.example/")];
+            assert_eq!(found.headers, kept, "{broken}");
+        }
+        for none in ["null", "[]", "{}", "5", r#""Cookie: a=1""#] {
+            assert_eq!(one_link("headers", none).headers, [], "{none}");
+        }
+        // More is known about it than is asked for.
+        let more = r#"[{"name":"Cookie","value":"a=1","binaryValue":null,"new":[{}]}]"#;
+        let kept = [Header::new("Cookie", "a=1")];
+        assert_eq!(one_link("headers", more).headers, kept);
     }
 
     #[test]
