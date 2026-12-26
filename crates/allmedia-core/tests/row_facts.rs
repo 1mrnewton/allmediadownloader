@@ -1,5 +1,5 @@
 //! What the rows of a list show beside the downloads: their small pictures,
-//! and the room on the disks.
+//! the room on the disks, and that there is no network.
 
 #![allow(clippy::unwrap_used)]
 
@@ -8,19 +8,27 @@ mod support;
 use std::{
     collections::HashMap,
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
 use allmedia_core::{
     AddRequest, Ask, Change, Conditions, Core, CoreConfig, CoreError, CoreEvent, DiskLook,
-    DiskProblem, FailureKind, JobState, LookAtDisk, Url,
+    DiskProblem, FailureKind, JobState, JobView, LookAtDisk, Url,
 };
 use allmedia_extract::{ExtractError, Extraction, types::Thumbnail};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::*;
-use tokio::sync::broadcast::Receiver;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::broadcast::Receiver,
+};
 
 const PNG: &[u8] = include_bytes!("../../allmedia-thumbs/tests/pictures/plain.png");
 
@@ -124,7 +132,7 @@ async fn a_page_with_a_new_link_for_its_picture_keeps_the_one_that_is_here() {
     let gate = server.hold("/file.bin", 0);
     let core = Core::spawn(cfg.clone()).await.unwrap();
     let id = core.add(page_of(&server)).await.unwrap();
-    let has_picture = |j: &allmedia_core::JobView| j.details.picture.is_some();
+    let has_picture = |j: &JobView| j.details.picture.is_some();
     let first = wait_for(&core, id, "the picture", has_picture).await;
 
     core.pause(id).await.unwrap();
@@ -285,10 +293,7 @@ async fn a_picture_can_be_had_without_a_job() {
     assert_eq!(server.state.requests_to("/other.png").len(), 0);
     let gone = server.url_for("/gone.png");
     assert_eq!(core.picture(gone.as_str(), &page).await.unwrap(), None);
-    // Nothing listens at the port of a listener that is gone.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let nobody = format!("http://{}/t.png", closed.local_addr().unwrap());
-    drop(closed);
+    let nobody = format!("{}/t.png", Dead::new().base);
     let Err(CoreError::Failed(failure)) = core.picture(&nobody, &page).await else {
         panic!("a picture from nowhere");
     };
@@ -541,7 +546,7 @@ async fn a_job_whose_disk_was_full_says_when_there_is_room() {
     assert_eq!(job(&core, id).await, full);
 
     disks.set(&dir, room.needed);
-    let has_room = |j: &allmedia_core::JobView| j.details.has_room;
+    let has_room = |j: &JobView| j.details.has_room;
     let ready = wait_for(&core, id, "room", has_room).await;
     // It says so and does no more.
     disks.two_more_looks_at(&downloads).await;
@@ -565,5 +570,374 @@ async fn a_job_whose_disk_was_full_says_when_there_is_room() {
     core.resume(id).await.unwrap();
     let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
     assert!(!done.details.has_room);
+    core.shutdown().await.unwrap();
+}
+
+// ---- network ----------------------------------------------------------------
+
+/// A server that is not running: its port refuses connections.
+struct Dead {
+    address: SocketAddr,
+    base: String,
+}
+
+/// The heads of the requests a server got.
+#[derive(Clone, Default)]
+struct Heads(Arc<Mutex<Vec<String>>>);
+
+impl Heads {
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Dead {
+    /// The port is one that no system hands out by itself, for it is to stay
+    /// free until the server runs again. (One that is only taken and not
+    /// listened at refuses nothing on macOS: it says nothing.)
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let next = std::process::id() * 40 + NEXT.fetch_add(1, Ordering::SeqCst);
+            let port = 20_000 + u16::try_from(next % 10_000).unwrap();
+            let address = SocketAddr::from(([127, 0, 0, 1], port));
+            if std::net::TcpListener::bind(address).is_ok() {
+                let base = format!("http://{address}");
+                return Self { address, base };
+            }
+        }
+    }
+
+    fn several<const N: usize>() -> [Self; N] {
+        std::array::from_fn(|_| Self::new())
+    }
+
+    fn file(&self) -> AddRequest {
+        AddRequest::new(format!("{}/file.bin", self.base))
+    }
+
+    /// It runs again, and has the same small file behind every link.
+    async fn revive(self) -> Heads {
+        let heads = Heads::default();
+        let log = heads.clone();
+        let listener = TcpListener::bind(self.address).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match socket.read_u8().await {
+                        Ok(byte) => head.push(byte),
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8(head).unwrap();
+                let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec();
+                if !head.starts_with("HEAD ") {
+                    answer.extend(b"files");
+                }
+                log.0.lock().unwrap().push(head);
+                let _ = socket.write_all(&answer).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        heads
+    }
+}
+
+/// With looks for the network that follow each other quickly.
+fn without_network(dir: &Path) -> CoreConfig {
+    let mut cfg = config(dir);
+    cfg.watch.network_first_pause = Duration::from_millis(20);
+    cfg.watch.network_longest_pause = Duration::from_millis(100);
+    cfg
+}
+
+/// With none that a test could live to see.
+fn without_looks(dir: &Path) -> CoreConfig {
+    let mut cfg = config(dir);
+    cfg.watch.network_first_pause = Duration::from_secs(3600);
+    cfg.watch.network_longest_pause = Duration::from_secs(3600);
+    cfg
+}
+
+fn waits(j: &JobView) -> bool {
+    matches!(j.state, JobState::Failed { .. }) && j.details.waits_for_network
+}
+
+fn has_failed_alone(j: &JobView) -> bool {
+    matches!(j.state, JobState::Failed { .. }) && !j.details.waits_for_network
+}
+
+/// What was told about the network so far, each change once.
+fn network_news(events: &mut Receiver<CoreEvent>) -> Vec<bool> {
+    let mut news = vec![false];
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Conditions(now) = event {
+            news.push(now.no_network);
+        }
+    }
+    news.dedup();
+    news
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_network_the_jobs_wait_and_then_go_on_by_themselves() {
+    let alive = serve(ServerConfig::new(300 * KIB)).await;
+    let dir = temp_dir("network");
+    let core = Core::spawn(without_network(&dir)).await.unwrap();
+    let mut events = core.subscribe();
+    let done = core.add(AddRequest::new(alive.url())).await.unwrap();
+    wait_for(&core, done, "completion", is(JobState::Completed)).await;
+    let asked = alive.state.requests.load(Ordering::SeqCst);
+
+    let [a, b, c, d, e] = Dead::several();
+    let mut request = d.file();
+    request.paused = true;
+    let paused = core.add(request).await.unwrap();
+    let mut request = a.file();
+    request.headers = vec![("Cookie".into(), "k=1".into())];
+    let first = core.add(request).await.unwrap();
+    let second = core.add(b.file()).await.unwrap();
+    let third = core.add(c.file()).await.unwrap();
+    for id in [first, second, third] {
+        let job = wait_for(&core, id, "the wait", waits).await;
+        assert_eq!(job.details.failure, Some(FailureKind::Network));
+        let unreached = job.details.facts.unreached.unwrap();
+        assert!(job.url.starts_with(&format!("{}/", unreached.server)));
+        assert!(unreached.refused && !unreached.is_proxy);
+    }
+    assert!(core.conditions().await.unwrap().no_network);
+    // There is one that a paused job needs. Nobody asks it.
+    let of_paused = d.revive().await;
+    // What is added now is not even tried, and what is paused stays so.
+    let late = core.add(e.file()).await.unwrap();
+    core.pause(second).await.unwrap();
+    let second_now = job(&core, second).await;
+    assert_eq!(second_now.state, JobState::Paused);
+    assert!(!second_now.details.waits_for_network);
+    assert_eq!(second_now.details.failure, None);
+    // For several looks.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(job(&core, late).await.state, JobState::Queued);
+    assert!(waits(&job(&core, first).await));
+
+    let heads = a.revive().await;
+    wait_for(&core, first, "completion", is(JobState::Completed)).await;
+    // The others are tried too. That they are gone is their own fault now.
+    wait_for(&core, third, "a failure", has_failed_alone).await;
+    wait_for(&core, late, "a failure", has_failed_alone).await;
+    for id in [paused, second] {
+        assert_eq!(job(&core, id).await.state, JobState::Paused);
+    }
+    assert!(!core.conditions().await.unwrap().no_network);
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false, true, false]);
+
+    // One look has found it, with nothing of the user's in it.
+    let heads = heads.all();
+    let looks = heads.iter().filter(|head| head.starts_with("HEAD "));
+    assert_eq!(looks.count(), 1, "{heads:#?}");
+    assert!(heads[0].starts_with("HEAD / HTTP/1.1\r\n"));
+    assert!(!heads[0].contains("k=1") && heads[1].contains("k=1"));
+    // Nobody waited for these, so they were not asked.
+    assert_eq!(of_paused.all(), [""; 0]);
+    assert_eq!(alive.state.requests.load(Ordering::SeqCst), asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_dead_host_among_three_is_not_the_network() {
+    let (one, two) = (
+        serve(ServerConfig::new(300 * KIB)).await,
+        serve(ServerConfig::new(300 * KIB)).await,
+    );
+    let gates = [one.hold("/file.bin", 0), two.hold("/file.bin", 0)];
+    let dir = temp_dir("network-one-dead");
+    let mut cfg = without_network(&dir);
+    cfg.max_active = Some(8);
+    let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
+    let mut good = Vec::new();
+    for server in [&one, &two] {
+        good.push(core.add(AddRequest::new(server.url())).await.unwrap());
+    }
+    // However often it is tried.
+    let dead = Dead::new();
+    for _ in 0..4 {
+        let id = core.add(dead.file()).await.unwrap();
+        wait_for(&core, id, "a failure", has_failed_alone).await;
+    }
+    for gate in &gates {
+        gate.open();
+    }
+    for id in good {
+        wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    }
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_an_error_is_an_answer() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    let dir = temp_dir("network-error");
+    let core = Core::spawn(without_network(&dir)).await.unwrap();
+    let mut events = core.subscribe();
+    let dead: [Dead; 6] = Dead::several();
+    for two in dead.chunks(2) {
+        for server in two {
+            let id = core.add(server.file()).await.unwrap();
+            wait_for(&core, id, "a failure", has_failed_alone).await;
+        }
+        let gone = AddRequest::new(server.url_for("/gone.bin"));
+        let id = core.add(gone).await.unwrap();
+        let gone = wait_for(&core, id, "a failure", has_failed_alone).await;
+        assert!(gone.details.facts.status.is_some(), "{gone:?}");
+        assert_eq!(gone.details.facts.unreached, None);
+    }
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bytes_of_a_download_show_that_there_is_a_network() {
+    let server = serve(ServerConfig::new(3000 * KIB)).await;
+    let gate = server.hold("/file.bin", 100 * KIB as u64);
+    let dir = temp_dir("network-bytes");
+    let mut cfg = without_looks(&dir);
+    cfg.max_active = Some(8);
+    let core = Core::spawn(cfg).await.unwrap();
+    let id = core.add(AddRequest::new(server.url())).await.unwrap();
+    gate.holds(1).await;
+    let dead: [Dead; 3] = Dead::several();
+    let mut waiting = Vec::new();
+    for server in &dead {
+        waiting.push(core.add(server.file()).await.unwrap());
+    }
+    for id in &waiting {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    gate.open();
+    wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    for id in &waiting {
+        wait_for(&core, *id, "a failure", has_failed_alone).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_looks_for_the_network_at_once() {
+    let dir = temp_dir("network-retry");
+    let core = Core::spawn(without_looks(&dir)).await.unwrap();
+    let [a, b, c] = Dead::several();
+    let mut ids = Vec::new();
+    for server in [&a, &b, &c] {
+        ids.push(core.add(server.file()).await.unwrap());
+    }
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    let (first, second) = (a.revive().await, b.revive().await);
+    core.resume(ids[1]).await.unwrap();
+    // It has found the network for the others too.
+    for id in &ids[..2] {
+        wait_for(&core, *id, "completion", is(JobState::Completed)).await;
+    }
+    wait_for(&core, ids[2], "a failure", has_failed_alone).await;
+    core.shutdown().await.unwrap();
+    assert!(second.all()[0].starts_with("HEAD / "));
+    assert!(first.all()[0].starts_with("GET /file.bin "));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_nobody_waits_nothing_is_said_about_the_network() {
+    let dir = temp_dir("network-nobody");
+    let core = Core::spawn(without_looks(&dir)).await.unwrap();
+    let mut events = core.subscribe();
+    let dead: [Dead; 3] = Dead::several();
+    let mut ids = Vec::new();
+    for server in &dead {
+        ids.push(core.add(server.file()).await.unwrap());
+    }
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    core.remove(ids[0], true).await.unwrap();
+    wait_for_conditions(&mut events, |c| c.no_network).await;
+    core.pause_all().await.unwrap();
+    wait_for_conditions(&mut events, |c| !c.no_network).await;
+    for id in &ids[1..] {
+        assert_eq!(job(&core, *id).await.state, JobState::Paused);
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_does_not_wait_sees_every_job_fail() {
+    let dir = temp_dir("network-off");
+    let mut cfg = without_looks(&dir);
+    cfg.wait_for_network = false;
+    cfg.max_active = Some(1);
+    let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
+    let dead: [Dead; 5] = Dead::several();
+    let mut ids = Vec::new();
+    for server in &dead {
+        ids.push(core.add(server.file()).await.unwrap());
+    }
+    for id in ids {
+        wait_for(&core, id, "a failure", has_failed_alone).await;
+    }
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_waits_for_the_network_goes_on_after_a_restart() {
+    let dir = temp_dir("network-restart");
+    let mut cfg = without_looks(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let [a, b, c] = Dead::several();
+    let mut ids = Vec::new();
+    for server in [&a, &b, &c] {
+        ids.push(core.add(server.file()).await.unwrap());
+    }
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // Still none: they are tried, and wait again.
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // Told to start nothing by itself, the core pauses them.
+    cfg.resume_on_start = false;
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    for job in core.list().await.unwrap() {
+        assert_eq!(job.state, JobState::Paused);
+        assert_eq!(job.details.failure, None);
+    }
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    cfg.resume_on_start = true;
+    let core = Core::spawn(cfg).await.unwrap();
+    for job in core.list().await.unwrap() {
+        assert_eq!(job.state, JobState::Paused, "that was the user's choice");
+    }
+    for server in [a, b, c] {
+        server.revive().await;
+    }
+    core.resume_all().await.unwrap();
+    for id in ids {
+        wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    }
     core.shutdown().await.unwrap();
 }

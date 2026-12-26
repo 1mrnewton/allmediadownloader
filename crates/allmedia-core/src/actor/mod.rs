@@ -227,6 +227,11 @@ impl Entry {
         Some(saved.downloaded()).filter(|bytes| *bytes > 0)
     }
 
+    /// It has failed for want of a network, and goes on when that is back.
+    fn waits_for_network(&self) -> bool {
+        self.meta.waits_for_network && matches!(self.rec.state, JobState::Failed { .. })
+    }
+
     /// It has failed because its disk was full.
     fn lacked_room(&self) -> bool {
         matches!(self.rec.state, JobState::Failed { .. })
@@ -399,6 +404,14 @@ impl Actor {
         for id in actor.order.clone() {
             actor.drop_work(id).await;
         }
+        // Whether there is a network now is for a try to say.
+        let next = match actor.config.resume_on_start {
+            true => JobState::Queued,
+            false => JobState::Paused,
+        };
+        for id in actor.visible_where(Entry::waits_for_network) {
+            actor.end_wait(id, next.clone()).await;
+        }
         // The newest first: those are looked at.
         for id in actor.order.clone().into_iter().rev() {
             actor.find_picture(id, false);
@@ -533,7 +546,8 @@ impl Actor {
                 // it can be paused at this moment: one that can't is told
                 // to the caller, not skipped.
                 let ids = self.visible_where(|e| {
-                    !e.rec.state.is_terminal() && e.rec.state != JobState::Paused
+                    (!e.rec.state.is_terminal() && e.rec.state != JobState::Paused)
+                        || e.waits_for_network()
                 });
                 let mut refused = 0;
                 for id in &ids {
@@ -840,12 +854,13 @@ impl Actor {
     /// Ends a job as failed: the kind goes into its details, the words into
     /// its state.
     async fn fail(&mut self, id: JobId, failure: impl Into<RunFailure>) {
-        let RunFailure { failure, .. } = failure.into();
+        let failure = *failure.into().failure;
         if let Some(entry) = self.jobs.get_mut(&id) {
             let mut facts = failure.facts;
             facts.disk = facts.disk.map(|problem| problem.of_folder(entry.folder()));
             entry.meta.failure = Some(failure.kind);
             entry.meta.facts = facts;
+            entry.meta.waits_for_network = std::mem::take(&mut entry.row.is_to_wait);
             entry.row.has_room = false;
         }
         self.save_meta(id).await;
@@ -937,6 +952,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 false => FailureFacts::default(),
             },
             has_room: entry.row.has_room && entry.lacked_room(),
+            waits_for_network: entry.waits_for_network(),
             out_of_reach: entry.out_of_reach(),
             ranges: entry.ranges(),
             queue_position,

@@ -2,21 +2,25 @@
 //!
 //! - `pictures`: the small picture of each, as a file on this machine
 //! - `disks`: how much room there is where they go, and whether that is enough
+//! - `network`: whether there is one
 //!
 //! What is here knows no job but by its id, asks nobody for the time and
 //! writes nothing to the database. The actor owns it, looks after it on its
 //! progress tick and tells the UIs what has changed: see `actor::row_facts`.
 
 mod disks;
+mod network;
 mod pictures;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
 use allmedia_net::Net;
 use allmedia_thumbs::Thumb;
+use tokio::task::JoinSet;
 
 pub use disks::{DiskLook, DiskSpace, LookAtDisk};
 pub(crate) use disks::{Disks, Place, SPARE, Written, is_news, to_store};
+pub(crate) use network::{Miss, Network, is_same_host, is_there};
 pub(crate) use pictures::{Fetched, Pictures, picture_failure, picture_request};
 
 use crate::CoreConfig;
@@ -27,6 +31,15 @@ use crate::CoreConfig;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Conditions {
+    /// There is no network: several servers of different sites could not be
+    /// reached one after the other, and none has answered since. One dead
+    /// server is never that.
+    ///
+    /// Nothing starts meanwhile. Downloads that fail for this reason are
+    /// marked ([`crate::JobDetails::waits_for_network`]). Now and then a
+    /// server that one of the waiting jobs needs is asked whether it is there,
+    /// and when anything has answered, they all go on by themselves.
+    pub no_network: bool,
     /// The disks the downloads go to. First the one of the folder for new
     /// downloads, once it is known: see [`DiskSpace::is_for_new`]. A disk that
     /// doesn't answer is as it was told last, or missing.
@@ -54,6 +67,11 @@ pub struct Watch {
     /// a download has ended or a folder has changed, but not ten times as
     /// often as this.
     pub disk_every: Duration,
+    /// The pause before the first look for the network after it has gone. It
+    /// doubles with each look.
+    pub network_first_pause: Duration,
+    /// The longest pause between two looks for the network.
+    pub network_longest_pause: Duration,
 }
 
 impl Default for Watch {
@@ -61,6 +79,8 @@ impl Default for Watch {
         Self {
             disk: LookAtDisk::default(),
             disk_every: disks::LOOK_EVERY,
+            network_first_pause: network::FIRST_PAUSE,
+            network_longest_pause: network::LONGEST_PAUSE,
         }
     }
 }
@@ -70,6 +90,11 @@ impl Default for Watch {
 pub(crate) struct RowFacts {
     pub(crate) pictures: Pictures,
     pub(crate) disks: Disks,
+    pub(crate) network: Network,
+    /// Asks the server that [`Network::whom_to_ask`] names, and gives its name
+    /// back if it is there. At most one is in here.
+    pub(crate) look: JoinSet<Option<String>>,
+    pub(crate) net: Net,
     /// As the UIs were told.
     pub(crate) conditions: Arc<Conditions>,
 }
@@ -77,9 +102,17 @@ pub(crate) struct RowFacts {
 impl RowFacts {
     /// Waits for the disk while it reads which pictures there are.
     pub(crate) fn new(config: &CoreConfig, net: &Net) -> Self {
+        let watch = &config.watch;
         Self {
             pictures: Pictures::open(config, net),
-            disks: Disks::new(config.watch.disk.clone(), config.watch.disk_every),
+            disks: Disks::new(watch.disk.clone(), watch.disk_every),
+            network: Network::new(
+                config.wait_for_network,
+                watch.network_first_pause,
+                watch.network_longest_pause,
+            ),
+            look: JoinSet::new(),
+            net: net.clone(),
             conditions: Arc::default(),
         }
     }
@@ -92,4 +125,50 @@ pub(crate) struct OfJob {
     pub(crate) picture: Option<Thumb>,
     /// See [`crate::JobDetails::has_room`].
     pub(crate) has_room: bool,
+    /// It has just failed because there is no network, and is to wait for it.
+    pub(crate) is_to_wait: bool,
+    /// It was sent on because the network is back, and its server has not said
+    /// anything yet. See [`Miss::is_doubtful`].
+    pub(crate) was_sent_on: bool,
+    /// The bytes that were there when its run began.
+    begun_at: u64,
+    /// The bytes that were there when somebody looked last.
+    seen: u64,
+}
+
+impl OfJob {
+    /// Its download begins, with so many bytes from earlier.
+    pub(crate) fn begins(&mut self, downloaded: u64) {
+        self.begun_at = downloaded;
+        self.seen = downloaded;
+    }
+
+    /// Notes how far the download has come. Returns whether bytes have come in
+    /// since the last look.
+    pub(crate) fn has_grown(&mut self, downloaded: u64) -> bool {
+        let before = std::mem::replace(&mut self.seen, downloaded);
+        // It can take a moment until what was there from earlier is counted.
+        let is_from_earlier = before == 0 && downloaded == self.begun_at;
+        downloaded > before && !is_from_earlier
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bytes_that_come_in_count() {
+        let mut job = OfJob::default();
+        job.begins(70);
+        let grown = [0, 0, 70, 70, 71, 71, 100, 0, 30].map(|bytes| job.has_grown(bytes));
+        let new = [false, false, false, false, true, false, true, false, true];
+        assert_eq!(grown, new);
+        job.begins(0);
+        assert!(!job.has_grown(0));
+        assert!(job.has_grown(1));
+        // All of it at once.
+        job.begins(5);
+        assert!(job.has_grown(6));
+    }
 }

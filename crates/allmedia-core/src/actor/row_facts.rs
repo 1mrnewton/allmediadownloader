@@ -5,30 +5,40 @@
 //! What takes time runs in tasks or threads of its own, and the tick picks up
 //! what they have found. Nothing here is waited for.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
-use allmedia_store::JobId;
+use allmedia_store::{JobId, JobState};
 use allmedia_thumbs::{Thumb, ThumbRequest};
 use tokio::sync::oneshot;
+use tracing::debug;
 
-use super::{Actor, Entry, Phase, jobs::parse_link};
+use super::{Actor, Entry, Phase, Run, jobs::parse_link};
 use crate::{
-    Conditions, CoreError, CoreEvent, DiskProblem,
+    Conditions, CoreError, CoreEvent, DiskProblem, FailureFacts,
+    failure::RunFailure,
     naming::{part_path, work_path},
     row_facts::{
-        Fetched, Place, SPARE, Written, is_news, picture_failure, picture_request, to_store,
+        Fetched, Miss, Place, SPARE, Written, is_news, is_same_host, is_there, picture_failure,
+        picture_request, to_store,
     },
+    task::Ended,
 };
 
 impl Actor {
     /// Runs on the progress tick.
-    pub(super) fn look_around(&mut self) {
+    pub(super) async fn look_around(&mut self) {
         if self.shutdown.is_some() {
             return;
         }
         let now = Instant::now();
         self.fetch_pictures(now);
         self.watch_disks(now);
+        self.watch_network(now).await;
     }
 
     fn tell_conditions(&mut self, change: impl FnOnce(&mut Conditions)) {
@@ -39,6 +49,154 @@ impl Actor {
             let conditions = self.row_facts.conditions.clone();
             self.emit(CoreEvent::Conditions(conditions));
         }
+    }
+
+    // ---- network ------------------------------------------------------------
+
+    /// A server that a job needs has said something.
+    pub(super) fn has_answered(&mut self, id: JobId) {
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.row.was_sent_on = false;
+        }
+        self.row_facts.network.answered();
+    }
+
+    /// What the end of a run says about the network. Asked before the job
+    /// gets its next state.
+    pub(super) fn judge_end(&mut self, id: JobId, result: &Result<Ended, RunFailure>) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let is_to_stop =
+            entry.removing.is_some() || (entry.run.as_ref()).is_some_and(|run| run.pause_requested);
+        match result {
+            Err(RunFailure { failure, .. }) => {
+                if failure.is_an_answer() {
+                    self.has_answered(id);
+                } else if let Some(server) = &failure.facts.unreached {
+                    let network = &mut self.row_facts.network;
+                    let miss = Miss {
+                        server,
+                        job: (!is_to_stop).then_some(id),
+                        is_doubtful: std::mem::take(&mut entry.row.was_sent_on),
+                    };
+                    network.missed(Instant::now(), miss);
+                    entry.row.is_to_wait = !is_to_stop && network.is_down();
+                }
+            }
+            // A small file can come in between two ticks. What is made of
+            // parts that are all there needs no network.
+            Ok(Ended::Completed { bytes, .. }) => {
+                let has_parts = matches!(
+                    &entry.run,
+                    Some(Run { phase: Phase::Downloading(control), .. }) if control.has_parts()
+                );
+                if !has_parts && entry.row.has_grown(*bytes) {
+                    self.has_answered(id);
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+
+    /// While there is no network, asks for it now and then. Tells when it goes
+    /// and when it comes, and sends on what has waited for it.
+    async fn watch_network(&mut self, now: Instant) {
+        let mut found = None;
+        while let Some(answer) = self.row_facts.look.try_join_next() {
+            found = answer.ok().flatten();
+            self.row_facts.network.looked(now, found.is_some());
+        }
+        if self.row_facts.network.is_down() {
+            let servers = self.servers_waited_for();
+            if servers.is_empty() && self.jobs.values().all(|entry| entry.run.is_none()) {
+                // Nobody needs it, and nobody could be asked for it.
+                self.row_facts.network.answered();
+            } else if let Some(server) = self.row_facts.network.whom_to_ask(now, &servers) {
+                debug!(server, "looking for the network");
+                let net = self.row_facts.net.clone();
+                let ask = async move { is_there(net, &server).await.then_some(server) };
+                self.row_facts.look.spawn(ask);
+            }
+        }
+
+        let is_down = self.row_facts.network.is_down();
+        let was_down = self.row_facts.conditions.no_network;
+        if is_down != was_down {
+            self.tell_conditions(|conditions| conditions.no_network = is_down);
+        }
+        for id in self.row_facts.network.take_waiting() {
+            self.begin_wait(id).await;
+        }
+        if was_down && !is_down {
+            self.network_is_back(found).await;
+        }
+    }
+
+    /// Where the jobs that wait for the network want to go, in list order.
+    fn servers_waited_for(&self) -> Vec<String> {
+        let jobs = self.order.iter().filter_map(|id| self.jobs.get(id));
+        let waiting = jobs.filter(|entry| {
+            let is_next = entry.rec.state == JobState::Queued && entry.run.is_none();
+            entry.removing.is_none() && (is_next || entry.waits_for_network())
+        });
+        let mut known = HashSet::new();
+        waiting
+            .filter_map(server_of)
+            .filter(|server| known.insert(server.clone()))
+            .collect()
+    }
+
+    /// The user wants this job to run, so if there is no network, its server
+    /// is asked now and not after the pause.
+    pub(super) fn look_for_network_of(&mut self, id: JobId) {
+        let job = self.jobs.get(&id);
+        let queued = job.filter(|entry| entry.rec.state == JobState::Queued);
+        if self.row_facts.network.is_down()
+            && let Some(server) = queued.and_then(server_of)
+        {
+            self.row_facts.network.hurry(Instant::now(), server);
+        }
+    }
+
+    /// Marks a job that had failed before it was clear that it was for want of
+    /// a network.
+    async fn begin_wait(&mut self, id: JobId) {
+        let Ok(entry) = self.visible_mut(id) else {
+            return;
+        };
+        let has_failed = matches!(entry.rec.state, JobState::Failed { .. });
+        if has_failed && entry.meta.facts.unreached.is_some() && !entry.meta.waits_for_network {
+            entry.meta.waits_for_network = true;
+            self.save_meta(id).await;
+            self.announce(id);
+        }
+    }
+
+    /// A job that waits for the network does so no more. The failure is
+    /// history: it was not the job's.
+    pub(super) async fn end_wait(&mut self, id: JobId, next: JobState) {
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.meta.waits_for_network = false;
+            entry.meta.failure = None;
+            entry.meta.facts = FailureFacts::default();
+            self.save_meta(id).await;
+            self.set_state(id, next).await;
+        }
+    }
+
+    /// Sends on all that has waited. `found` is the server that has answered,
+    /// if it was asked for this.
+    async fn network_is_back(&mut self, found: Option<String>) {
+        for id in self.visible_where(Entry::waits_for_network) {
+            if let Some(entry) = self.jobs.get_mut(&id) {
+                let is_its = |found| server_of(entry).is_some_and(|own| is_same_host(&own, found));
+                entry.row.was_sent_on = !found.as_deref().is_some_and(is_its);
+            }
+            self.end_wait(id, JobState::Queued).await;
+        }
+        self.row_facts.pictures.try_again();
+        self.schedule().await;
     }
 
     // ---- disks --------------------------------------------------------------
@@ -155,11 +313,15 @@ impl Actor {
             return;
         }
         let jobs = &self.jobs;
-        let come = (self.row_facts.pictures).step(now, true, |id| wanted_picture(jobs.get(&id)?));
+        // Without a network it would only be tried for nothing.
+        let may_ask = !self.row_facts.network.is_down();
+        let request_of = |id| wanted_picture(jobs.get(&id)?);
+        let come = (self.row_facts.pictures).step(now, may_ask, request_of);
         for Fetched { id, link, picture } in come {
             let Ok(Some(picture)) = picture else {
                 continue;
             };
+            self.row_facts.network.answered();
             let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
             // Its page may have told another link in the meantime.
             if let Some(entry) = entry
@@ -197,6 +359,18 @@ impl Actor {
             }
         }
     }
+}
+
+/// The server a job needs first: the one it could not reach, or else that of
+/// its link.
+fn server_of(entry: &Entry) -> Option<String> {
+    let unreached = entry.meta.facts.unreached.as_ref();
+    if let Some(unreached) = unreached.filter(|unreached| !unreached.is_proxy) {
+        return Some(unreached.server.clone());
+    }
+    let link = parse_link(&entry.rec.url).ok()?;
+    let is_web = matches!(link.scheme(), "http" | "https");
+    is_web.then(|| link.origin().ascii_serialization())
 }
 
 /// What a job that runs writes to.

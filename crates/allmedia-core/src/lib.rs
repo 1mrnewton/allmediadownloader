@@ -62,6 +62,12 @@
 //! ([`DiskSpace::is_low`]). A job that failed because its disk was full says
 //! when there is room for it again ([`JobDetails::has_room`]).
 //!
+//! It also has whether there is no network at all
+//! ([`Conditions::no_network`]). Jobs that fail for that reason are marked
+//! ([`JobDetails::waits_for_network`]), the queue stands still, and all of
+//! them go on by themselves when the network is back. A paused job stays
+//! paused.
+//!
 //! ## Letting the user choose
 //!
 //! A job added with [`AddRequest::ask`] is read first and then, if the user
@@ -153,7 +159,7 @@ pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Setting
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
 pub use error::CoreError;
-pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
+pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, Unreached};
 pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
@@ -220,7 +226,11 @@ pub struct CoreConfig {
     /// it is turned off, for an app that shows none. A core without a
     /// database has no place for them and fetches none.
     pub pictures: bool,
-    /// How the core looks at the disks.
+    /// When there is no network, downloads wait for it and then go on by
+    /// themselves ([`Conditions::no_network`]). Off for a program that is to
+    /// end when nothing more can be done: there each of them just fails.
+    pub wait_for_network: bool,
+    /// How the core looks at the disks and for the network.
     pub watch: Watch,
 }
 
@@ -260,6 +270,7 @@ impl CoreConfig {
             ffmpeg: None,
             media: None,
             pictures: true,
+            wait_for_network: true,
             watch: Watch::default(),
         }
     }
@@ -481,6 +492,11 @@ pub struct JobDetails {
     /// This is looked at as [`Conditions::disks`] are. It goes back to `false`
     /// if the room is gone again.
     pub has_room: bool,
+    /// The job has failed because there is no network
+    /// ([`Conditions::no_network`]). It goes on by itself when that is back,
+    /// also after a restart. Until then it can be paused, and
+    /// [`CoreHandle::resume`] has its server looked at right away.
+    pub waits_for_network: bool,
     /// What an earlier try has saved, in bytes, if the folder it is in was
     /// not there at the last try. [`JobView::downloaded`] is 0 then.
     ///

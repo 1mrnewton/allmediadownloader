@@ -106,6 +106,21 @@ impl Failure {
     }
 
     /// Something that went wrong on the way to a server.
+    /// Whether a site has said this, so that there was somebody. Only what is
+    /// sure: a connection that broke off can be the network's fault too.
+    pub(crate) fn is_an_answer(&self) -> bool {
+        use FailureKind as K;
+        let site_says = [
+            K::SignInNeeded,
+            K::NotFound,
+            K::GeoBlocked,
+            K::RateLimited,
+            K::Refused,
+            K::NoMedia,
+        ];
+        self.facts.status.is_some() || site_says.contains(&self.kind)
+    }
+
     pub(crate) fn of_net(e: &NetError) -> Self {
         Self::new(net_kind(e), e.to_string()).with(net_facts(e))
     }
@@ -146,6 +161,41 @@ pub struct FailureFacts {
     /// release and copy the link of a file".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instead: Option<String>,
+    /// The server that no connection could be made to, if that is what went
+    /// wrong ([`FailureKind::Network`] can also be one that broke off). Boxed
+    /// to keep a [`Failure`] small, and with it every `Result` around it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreached: Option<Box<Unreached>>,
+}
+
+/// A server that could not be reached: its name was not found, or no
+/// connection to it was made.
+///
+/// Built outside this crate only through [`Default`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Unreached {
+    /// Its scheme, host and port, such as `https://files.example`. Never more
+    /// of a link.
+    pub server: String,
+    /// The connection was refused. Most often the machine is there then, and
+    /// the server is not running.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// It is the proxy on the way to the site.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_proxy: bool,
+}
+
+impl Unreached {
+    fn of(e: &NetError) -> Option<Self> {
+        Some(Self {
+            server: e.unreached()?.origin().ascii_serialization(),
+            refused: e.is_refused_connection(),
+            is_proxy: e.proxy_failure().is_some(),
+        })
+    }
 }
 
 impl FailureFacts {
@@ -335,8 +385,8 @@ fn size(bytes: u64, up: bool) -> String {
 /// What a run that failed tells the actor.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RunFailure {
-    /// For the user.
-    pub(crate) failure: Failure,
+    /// For the user. Boxed to keep every `Result` of a run small.
+    pub(crate) failure: Box<Failure>,
     pub(crate) data: Data,
 }
 
@@ -360,7 +410,10 @@ impl RunFailure {
             Data::Kept if failure.kind == FailureKind::Drm => Data::Useless,
             data => data,
         };
-        Self { failure, data }
+        Self {
+            failure: Box::new(failure),
+            data,
+        }
     }
 
     /// The same with a better reason.
@@ -497,6 +550,7 @@ fn net_kind(e: &NetError) -> FailureKind {
 fn net_facts(e: &NetError) -> FailureFacts {
     FailureFacts {
         status: e.status().map(|status| status.as_u16()),
+        unreached: Unreached::of(e).map(Box::new),
         ..FailureFacts::default()
     }
 }

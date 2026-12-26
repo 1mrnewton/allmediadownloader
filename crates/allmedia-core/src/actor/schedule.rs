@@ -101,6 +101,12 @@ impl Actor {
         if self.shutdown.is_some() {
             return;
         }
+        // Without a network one after the other would only fail. They go on
+        // when it is back.
+        if self.row_facts.network.is_down() {
+            self.queue_moved = true;
+            return;
+        }
         let mut running = self.jobs.values().filter(|e| e.run.is_some()).count();
         for id in self.order.clone() {
             if running >= self.max_active {
@@ -224,6 +230,7 @@ impl Actor {
                 facts,
             } => {
                 if self.run_mut(id, generation).is_some() {
+                    self.has_answered(id);
                     self.learned(id, facts).await;
                 }
             }
@@ -263,6 +270,9 @@ impl Actor {
                 names,
                 reply,
             } => {
+                if total.is_some() && self.run_mut(id, generation).is_some() {
+                    self.has_answered(id);
+                }
                 let dest = self.assign_dest(id, generation, total, names).await;
                 let _ = reply.send(dest);
             }
@@ -291,6 +301,9 @@ impl Actor {
                     control.pause();
                 }
                 run.phase = Phase::Downloading(control);
+                if let Some(entry) = self.jobs.get_mut(&id) {
+                    entry.row.begins(entry.rec.downloaded);
+                }
                 // From now on it is known how much room it wants.
                 self.row_facts.disks.look_soon();
             }
@@ -560,6 +573,7 @@ impl Actor {
 
     pub(super) async fn finished(&mut self, id: JobId, result: Result<Ended, RunFailure>) {
         self.row_facts.disks.look_soon();
+        self.judge_end(id, &result);
         if let Ok(Ended::Completed { path, .. }) = &result
             && let Some(entry) = self.jobs.get(&id)
             && let Some(dest) = entry.rec.dest.clone()
