@@ -359,6 +359,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-thumbs"
+version = "0.1.0"
+dependencies = [
+ "allmedia-net",
+ "allmedia-testkit",
+ "ring",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "allmedia-torrent"
 version = "0.1.0"
 dependencies = [
