@@ -1053,7 +1053,8 @@ mod tests {
         let formats: Vec<Format> = (1..=20)
             .map(|n| hls(&n.to_string(), FormatKind::Muxed, Some(n * 10)))
             .collect();
-        let ts = Pieces::In(Some(Container::Ts));
+        // What only ffmpeg takes.
+        let webm = Pieces::In(Some(Container::WebM));
         let mp4 = Pieces::In(Some(Container::Mp4));
         let protected = Pieces::No(ExtractError::Drm.into());
         let read = |pieces: &[&Pieces]| {
@@ -1064,15 +1065,15 @@ mod tests {
             playlists
         };
         for (pieces, guess) in [
-            (vec![&ts, &ts], None),
-            (vec![&ts, &ts, &ts], Some(Some(Container::Ts))),
-            (vec![&mp4, &ts, &ts, &ts], None),
-            (vec![&ts, &ts, &ts, &protected], None),
+            (vec![&webm, &webm], None),
+            (vec![&webm, &webm, &webm], Some(Some(Container::WebM))),
+            (vec![&mp4, &webm, &webm, &webm], None),
+            (vec![&webm, &webm, &webm, &protected], None),
             (vec![&protected, &protected, &protected], None),
         ] {
             assert_eq!(read(&pieces).guess(&formats[19]), guess, "{pieces:?}");
         }
-        let playlists = read(&[&ts, &ts, &ts]);
+        let playlists = read(&[&webm, &webm, &webm]);
         // Of the sound they tell nothing, and it has not been read itself.
         let audio = hls("a", FormatKind::AudioOnly, None);
         assert_eq!(playlists.guess(&audio), None);

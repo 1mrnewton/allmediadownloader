@@ -294,16 +294,18 @@ async fn a_server_that_does_not_answer_is_no_reason_for_good() {
     core.shutdown().await.unwrap();
 }
 
-/// The playlist of a transport stream, which only ffmpeg makes a file of.
-const TRANSPORT_STREAM: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n\
-                                #EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:0.4,\nseg0.ts\n\
+/// A playlist whose pieces are named as sound without a container. That is not
+/// known to be anything that is taken without ffmpeg.
+const BARE_SOUND: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n\
+                                #EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:0.4,\nseg0.aac\n\
                                 #EXT-X-ENDLIST\n";
 
 /// How the stream at `/<height>/` is served in a test.
 #[derive(Clone, Copy)]
 enum Served {
     Mp4,
-    Ts,
+    /// Only ffmpeg makes a file of it.
+    Bare,
     /// Something that is no playlist.
     Broken,
     /// The server refuses it for good (403).
@@ -323,7 +325,7 @@ fn streams(server: &Server, kinds: &[(u32, Served)]) -> Vec<Format> {
                 Served::Mp4 => {
                     serve_stream(server, &folder, "");
                 }
-                Served::Ts => serve(TRANSPORT_STREAM),
+                Served::Bare => serve(BARE_SOUND),
                 Served::Broken => serve("<html>"),
                 Served::Refused => {}
             }
@@ -337,28 +339,34 @@ fn streams(server: &Server, kinds: &[(u32, Served)]) -> Vec<Format> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_stream_is_refused_for_what_the_others_are() {
-    use Served::{Broken, Mp4, Refused, Ts};
+    use Served::{Bare, Broken, Mp4, Refused};
     let (ok, needs, other) = ("ok", "NeedsFfmpeg", "no");
     for (at, (kinds, expected, best)) in [
         // The good one is the best, then the least of all.
         (
-            vec![(360, Ts), (480, Ts), (540, Ts), (1080, Mp4)],
+            vec![(360, Bare), (480, Bare), (540, Bare), (1080, Mp4)],
             vec![needs, needs, needs, ok],
             "s1080 = 1080p mp4",
         ),
         (
-            vec![(1080, Ts), (720, Ts), (540, Ts), (480, Ts), (360, Mp4)],
+            vec![
+                (1080, Bare),
+                (720, Bare),
+                (540, Bare),
+                (480, Bare),
+                (360, Mp4),
+            ],
             vec![needs, needs, needs, needs, ok],
             "s360 = 360p mp4",
         ),
         (
-            vec![(360, Broken), (480, Refused), (540, Ts), (1080, Mp4)],
+            vec![(360, Broken), (480, Refused), (540, Bare), (1080, Mp4)],
             vec![other, other, needs, ok],
             "s1080 = 1080p mp4",
         ),
         // Those that can be had say nothing about one that can't.
         (
-            vec![(360, Mp4), (480, Mp4), (540, Mp4), (1080, Ts)],
+            vec![(360, Mp4), (480, Mp4), (540, Mp4), (1080, Bare)],
             vec![ok, ok, ok, needs],
             "s540 = 540p mp4",
         ),
@@ -399,7 +407,7 @@ async fn no_stream_is_refused_for_what_the_others_are() {
 #[tokio::test(flavor = "multi_thread")]
 async fn of_many_streams_that_can_be_had_only_a_few_are_read() {
     let server = serve(ServerConfig::new(KIB)).await;
-    let kinds: Vec<_> = (1..=10).map(|n| (n * 100, Served::Ts)).collect();
+    let kinds: Vec<_> = (1..=10).map(|n| (n * 100, Served::Bare)).collect();
     let dir = temp_dir("offers-many");
     let media = Some(Tape::default().behind_cutlass());
     let core = core_for(&dir, media, streams(&server, &kinds)).await;
