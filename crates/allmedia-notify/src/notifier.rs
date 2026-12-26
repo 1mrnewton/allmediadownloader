@@ -116,7 +116,8 @@ impl Notifier {
     }
 
     /// Why the last notification was not shown. `None` if it was, and as long
-    /// as there was none.
+    /// as the system has not answered: on macOS that takes until the user has
+    /// said whether the app may show any.
     pub fn unavailable(&self) -> Option<Unavailable> {
         self.shared.lock().unavailable.clone()
     }
