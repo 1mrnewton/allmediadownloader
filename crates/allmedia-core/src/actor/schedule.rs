@@ -291,6 +291,8 @@ impl Actor {
                     control.pause();
                 }
                 run.phase = Phase::Downloading(control);
+                // From now on it is known how much room it wants.
+                self.row_facts.disks.look_soon();
             }
             Internal::Finished {
                 id,
@@ -369,6 +371,8 @@ impl Actor {
         entry.meta.awaiting_choice = true;
         // An earlier run may have picked one, when nobody was to be asked.
         entry.meta.format = None;
+        // Whoever chooses wants to know whether it fits.
+        self.row_facts.disks.look_soon();
         // The mark first: a job that is saved as under way with the mark on
         // it loads as waiting.
         self.save_meta(id).await;
@@ -555,6 +559,7 @@ impl Actor {
     }
 
     pub(super) async fn finished(&mut self, id: JobId, result: Result<Ended, RunFailure>) {
+        self.row_facts.disks.look_soon();
         if let Ok(Ended::Completed { path, .. }) = &result
             && let Some(entry) = self.jobs.get(&id)
             && let Some(dest) = entry.rec.dest.clone()

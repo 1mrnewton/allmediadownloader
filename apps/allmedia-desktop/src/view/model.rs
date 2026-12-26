@@ -1009,6 +1009,8 @@ impl Downloads {
                 }
             }
             CoreEvent::Settings(settings) => return self.set_settings(&settings),
+            // Nothing on screen says any of it yet.
+            CoreEvent::Conditions(_) => return false,
         }
         true
     }

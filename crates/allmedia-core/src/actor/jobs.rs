@@ -270,6 +270,7 @@ impl Actor {
         // The number it has here says nothing about the other folder.
         let name = (entry.meta.wanted_name.clone()).or(entry.rec.filename.clone());
         (self.store.set_folder(id, folder.clone(), name.clone())).await?;
+        self.row_facts.disks.look_soon();
         let entry = self.visible_mut(id)?;
         entry.rec.dir = folder;
         entry.rec.filename = name;

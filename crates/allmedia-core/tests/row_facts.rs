@@ -1,17 +1,26 @@
-//! What the rows of a list show beside the downloads: their small pictures.
+//! What the rows of a list show beside the downloads: their small pictures,
+//! and the room on the disks.
 
 #![allow(clippy::unwrap_used)]
 
 mod support;
 
-use std::{fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    time::Duration,
+};
 
 use allmedia_core::{
-    AddRequest, Ask, Core, CoreConfig, CoreError, CoreEvent, FailureKind, JobState, Url,
+    AddRequest, Ask, Change, Conditions, Core, CoreConfig, CoreError, CoreEvent, DiskLook,
+    DiskProblem, FailureKind, JobState, LookAtDisk, Url,
 };
 use allmedia_extract::{ExtractError, Extraction, types::Thumbnail};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::*;
+use tokio::sync::broadcast::Receiver;
 
 const PNG: &[u8] = include_bytes!("../../allmedia-thumbs/tests/pictures/plain.png");
 
@@ -302,4 +311,259 @@ async fn a_picture_can_be_had_without_a_job() {
         core.shutdown().await.unwrap();
     }
     assert_eq!(server.state.requests_to("/t.png").len(), 1);
+}
+
+// ---- disks ------------------------------------------------------------------
+
+/// Disks that are as full as a test says.
+#[derive(Clone, Default)]
+struct Disks(Arc<(Mutex<Looks>, Condvar)>);
+
+#[derive(Default)]
+struct Looks {
+    /// Free bytes of the disk that has this folder. `None`: it hangs.
+    free: Vec<(PathBuf, Option<u64>)>,
+    begun: HashMap<PathBuf, usize>,
+}
+
+impl Disks {
+    fn set(&self, folder: &Path, free: impl Into<Option<u64>>) {
+        let (looks, changed) = &*self.0;
+        let mut looks = looks.lock().unwrap();
+        looks.free.retain(|(f, _)| f != folder);
+        looks.free.push((folder.to_owned(), free.into()));
+        changed.notify_all();
+    }
+
+    /// How many looks have begun at the disk of this folder.
+    fn looks_at(&self, folder: &Path) -> usize {
+        let looks = self.0.0.lock().unwrap();
+        looks.begun.get(folder).copied().unwrap_or_default()
+    }
+
+    async fn two_more_looks_at(&self, folder: &Path) {
+        // Two, for the first of them may have found what was there before.
+        let enough = self.looks_at(folder) + 3;
+        wait_until("looks at the disk", || self.looks_at(folder) >= enough).await;
+    }
+
+    fn look(&self, folder: &Path) -> DiskLook {
+        let (looks, changed) = &*self.0;
+        let mut looks = looks.lock().unwrap();
+        *looks.begun.entry(folder.to_owned()).or_default() += 1;
+        loop {
+            let of = |(disk, free): &(PathBuf, _)| Some((disk.clone(), *free));
+            let disk = looks.free.iter().find(|(d, _)| folder.starts_with(d));
+            if let Some((disk, Some(free))) = disk.and_then(of) {
+                return DiskLook {
+                    id: disk.display().to_string(),
+                    name: disk.file_name().map(|n| n.to_string_lossy().into()),
+                    free,
+                };
+            }
+            looks = changed.wait(looks).unwrap();
+        }
+    }
+
+    fn config(&self, dir: &Path) -> CoreConfig {
+        let mut cfg = config(dir);
+        let disks = self.clone();
+        cfg.watch.disk = LookAtDisk::new(move |folder| Ok(disks.look(folder)));
+        cfg.watch.disk_every = Duration::from_millis(50);
+        cfg
+    }
+}
+
+/// The next conditions that are told.
+async fn told(events: &mut Receiver<CoreEvent>) -> Arc<Conditions> {
+    let next = async {
+        loop {
+            if let CoreEvent::Conditions(now) = events.recv().await.unwrap() {
+                return now;
+            }
+        }
+    };
+    let next = tokio::time::timeout(Duration::from_secs(30), next).await;
+    next.expect("nothing was told")
+}
+
+/// Waits until conditions are told that are like this.
+async fn wait_for_conditions(
+    events: &mut Receiver<CoreEvent>,
+    f: impl Fn(&Conditions) -> bool,
+) -> Arc<Conditions> {
+    loop {
+        let now = told(events).await;
+        if f(&now) {
+            return now;
+        }
+    }
+}
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_room_on_the_disk_is_told_when_it_changes() {
+    let dir = temp_dir("disk-told");
+    let disks = Disks::default();
+    disks.set(&dir, 100 * GIB);
+    let core = Core::spawn(disks.config(&dir)).await.unwrap();
+    let downloads = dir.join("downloads");
+    // Nobody listens and nothing runs. Only a look too many could be seen
+    // here, so a slow machine finds nothing wrong.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(disks.looks_at(&downloads), 0);
+    assert_eq!(*core.conditions().await.unwrap(), Conditions::default());
+
+    let mut events = core.subscribe();
+    let first = told(&mut events).await;
+    assert_eq!(first.disks.len(), 1);
+    let disk = &first.disks[0];
+    assert_eq!(disk.name.as_deref(), dir.file_name().unwrap().to_str());
+    assert_eq!(disk.folders, std::slice::from_ref(&downloads));
+    assert_eq!((disk.free, disk.missing), (100 * GIB, 0));
+    assert!(disk.is_for_new && !disk.is_low());
+    assert_eq!(core.conditions().await.unwrap(), first);
+    assert_eq!(first.disk_of(&downloads), Some(disk));
+    assert_eq!(first.disk_of(&dir), None);
+
+    // The same again and again, and a little less, is no news.
+    disks.two_more_looks_at(&downloads).await;
+    disks.set(&dir, 100 * GIB - 1);
+    disks.two_more_looks_at(&downloads).await;
+    disks.set(&dir, 60 * GIB);
+    assert_eq!(told(&mut events).await.disks[0].free, 60 * GIB);
+    disks.two_more_looks_at(&downloads).await;
+
+    // Another folder for new downloads, on another disk.
+    let other = temp_dir("disk-told-other");
+    disks.set(&other, 5 * GIB);
+    let change = Change::SaveTo(Some(other.to_path_buf()));
+    core.change_setting(change).await.unwrap();
+    let now = told(&mut events).await;
+    assert_eq!(now.disks.len(), 1);
+    assert_eq!(now.disks[0].folders, [other.to_path_buf()]);
+    assert_eq!(now.disks[0].free, 5 * GIB);
+    disks.two_more_looks_at(&other).await;
+    core.shutdown().await.unwrap();
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, CoreEvent::Conditions(_)), "{event:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_is_low_when_the_downloads_that_run_do_not_fit() {
+    let server = serve(ServerConfig::new(3000 * KIB)).await;
+    let gate = server.hold("/file.bin", 0);
+    let dir = temp_dir("disk-low");
+    let elsewhere = temp_dir("disk-low-elsewhere");
+    let disks = Disks::default();
+    disks.set(&dir, GIB);
+    disks.set(&elsewhere, 9 * MIB);
+    let core = Core::spawn(disks.config(&dir)).await.unwrap();
+    let mut events = core.subscribe();
+    let mut request = AddRequest::new(server.url());
+    request.dir = Some(elsewhere.to_path_buf());
+    let id = core.add(request).await.unwrap();
+    // 3000 KiB, and 8 MiB to spare.
+    let missing = 3000 * KIB as u64 + 8 * MIB - 9 * MIB;
+    let low = wait_for_conditions(&mut events, |c| c.disks.len() == 2).await;
+    let low = match low.disks[1].is_low() {
+        true => low,
+        // Its size was not known at first.
+        false => wait_for_conditions(&mut events, |c| c.disks[1].is_low()).await,
+    };
+    assert!(!low.disks[0].is_low() && low.disks[0].is_for_new);
+    assert!(!low.disks[1].is_for_new);
+    assert_eq!(low.disks[1].folders, [elsewhere.to_path_buf()]);
+    assert_eq!(low.disks[1].free, 9 * MIB);
+    // The first bytes may be there, or the room for all of them.
+    assert!((1..=missing).contains(&low.disks[1].missing), "{low:?}");
+    // It goes on all the same.
+    gate.open();
+    wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    let later = wait_for_conditions(&mut events, |c| c.disks.len() == 1).await;
+    assert!(!later.disks[0].is_low());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_does_not_answer_holds_up_nothing() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    let gate = server.hold("/file.bin", 0);
+    let dir = temp_dir("disk-hangs");
+    let elsewhere = temp_dir("disk-hangs-elsewhere");
+    let disks = Disks::default();
+    disks.set(&dir, None);
+    disks.set(&elsewhere, GIB);
+    let core = Core::spawn(disks.config(&dir)).await.unwrap();
+    let mut events = core.subscribe();
+    let downloads = dir.join("downloads");
+    wait_until("a look that hangs", || disks.looks_at(&downloads) == 1).await;
+    assert_eq!(core.list().await.unwrap(), []);
+    // The other disk is told, and a download is made.
+    let mut request = AddRequest::new(server.url());
+    request.dir = Some(elsewhere.to_path_buf());
+    let id = core.add(request).await.unwrap();
+    let now = told(&mut events).await;
+    assert_eq!(now.disks.len(), 1);
+    assert_eq!(now.disks[0].folders, [elsewhere.to_path_buf()]);
+    assert!(!now.disks[0].is_for_new);
+    disks.two_more_looks_at(&elsewhere).await;
+    gate.open();
+    wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    core.shutdown().await.unwrap();
+    // It has hung all the time, and was asked only once.
+    assert_eq!(disks.looks_at(&downloads), 1);
+    disks.set(&dir, GIB);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_disk_was_full_says_when_there_is_room() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    server.state.announced_len.store(1 << 50, Ordering::SeqCst);
+    let dir = temp_dir("disk-full");
+    let disks = Disks::default();
+    disks.set(&dir, GIB);
+    let core = Core::spawn(disks.config(&dir)).await.unwrap();
+    let mut events = core.subscribe();
+    let id = core.add(AddRequest::new(server.url())).await.unwrap();
+    expect_failure(&core, id, FailureKind::Disk).await;
+    let full = job(&core, id).await;
+    assert!(!full.details.has_room);
+    let Some(DiskProblem::Full { room: Some(room) }) = full.details.facts.disk else {
+        panic!("{full:?}");
+    };
+    let downloads = dir.join("downloads");
+    disks.set(&dir, room.needed - 1);
+    disks.two_more_looks_at(&downloads).await;
+    assert_eq!(job(&core, id).await, full);
+
+    disks.set(&dir, room.needed);
+    let has_room = |j: &allmedia_core::JobView| j.details.has_room;
+    let ready = wait_for(&core, id, "room", has_room).await;
+    // It says so and does no more.
+    disks.two_more_looks_at(&downloads).await;
+    assert_eq!(job(&core, id).await, ready);
+    assert_eq!(ready.state, full.state);
+    assert_eq!(ready.details.facts, full.details.facts);
+    let mut changes = 0;
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::Changed(j) = event {
+            changes += usize::from(j.details.has_room);
+        }
+    }
+    assert_eq!(changes, 1);
+
+    // Somebody else took it.
+    disks.set(&dir, GIB);
+    wait_for(&core, id, "no room", |j| !has_room(j)).await;
+    disks.set(&dir, 1 << 51);
+    wait_for(&core, id, "room", has_room).await;
+    server.state.announced_len.store(0, Ordering::SeqCst);
+    core.resume(id).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert!(!done.details.has_room);
+    core.shutdown().await.unwrap();
 }

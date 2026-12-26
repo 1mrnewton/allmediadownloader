@@ -36,10 +36,15 @@
 //! ## What a job knows
 //!
 //! [`JobView::details`] carries what the core has learned about a job: the
-//! title, the site, a thumbnail, the chosen format, its place in the queue,
-//! and for a failed job the [`FailureKind`], which tells a UI what to offer
+//! title, the site, the chosen format, its place in the queue, and for a
+//! failed job the [`FailureKind`], which tells a UI what to offer
 //! (sign in, try later, nothing). [`FailureFacts`] beside it have what else
 //! is known, as numbers and not as words. It is saved with the job.
+//!
+//! Its small picture ([`JobDetails::picture`]) is a file on this machine, in
+//! a folder beside the database. It is fetched when the page has been read,
+//! and [`CoreEvent::Changed`] tells when it is there. A download never waits
+//! for it. [`CoreHandle::picture`] gets one for a link without a job.
 //!
 //! Which bytes of a file are on disk is in [`JobProgress::ranges`] while the
 //! job runs, and in [`JobDetails::ranges`] while it does not.
@@ -48,6 +53,14 @@
 //! media and its formats, with the one a download would take. The types it
 //! answers with are re-exported here, so an app needs no other crate to
 //! read them.
+//!
+//! ## What is true for all of them
+//!
+//! [`CoreHandle::conditions`] has what is not about one job, and
+//! [`CoreEvent::Conditions`] tells when it changes: how much room is on the
+//! disks the downloads go to, and whether what runs still fits
+//! ([`DiskSpace::is_low`]). A job that failed because its disk was full says
+//! when there is room for it again ([`JobDetails::has_room`]).
 //!
 //! ## Letting the user choose
 //!
@@ -96,8 +109,8 @@
 //! as they happen; progress for all running jobs arrives as one batched
 //! [`CoreEvent::Progress`] about 10 times a second. When the queue moves,
 //! the jobs in it hear of their new places in the same rhythm, the front of
-//! the queue first. If a receiver falls behind
-//! it gets `RecvError::Lagged`; call [`CoreHandle::list`] to resync.
+//! the queue first. If a receiver falls behind it gets `RecvError::Lagged`;
+//! call [`CoreHandle::list`] and [`CoreHandle::conditions`] to resync.
 
 mod actor;
 mod choice;
@@ -145,6 +158,7 @@ pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
 pub use ranges::JobRange;
+pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
 use source::raised;
 use tokio::{
     runtime::Runtime,
@@ -206,6 +220,8 @@ pub struct CoreConfig {
     /// it is turned off, for an app that shows none. A core without a
     /// database has no place for them and fetches none.
     pub pictures: bool,
+    /// How the core looks at the disks.
+    pub watch: Watch,
 }
 
 /// What [`Quality::Best`], the default quality, takes: the best video with
@@ -244,6 +260,7 @@ impl CoreConfig {
             ffmpeg: None,
             media: None,
             pictures: true,
+            watch: Watch::default(),
         }
     }
 }
@@ -457,6 +474,13 @@ pub struct JobDetails {
     /// the disk and how much to free on it. Empty for a job that has not
     /// failed.
     pub facts: FailureFacts,
+    /// The job has failed because its disk was full
+    /// ([`DiskProblem::Full`]), and by now there is room for the rest of it.
+    /// It does not start by itself: [`CoreHandle::resume`] works now.
+    ///
+    /// This is looked at as [`Conditions::disks`] are. It goes back to `false`
+    /// if the room is gone again.
+    pub has_room: bool,
     /// What an earlier try has saved, in bytes, if the folder it is in was
     /// not there at the last try. [`JobView::downloaded`] is 0 then.
     ///
@@ -546,6 +570,9 @@ pub enum CoreEvent {
     /// The settings have changed, whoever changed them. All of them as they
     /// are now.
     Settings(Arc<Settings>),
+    /// Something has changed that is not about one download, such as the
+    /// room on a disk. All of it as it is now.
+    Conditions(Arc<Conditions>),
 }
 
 pub(crate) enum Command {
@@ -559,6 +586,7 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
+    Conditions(oneshot::Sender<Arc<Conditions>>),
     Inspect {
         url: String,
         headers: Vec<(String, String)>,
@@ -741,6 +769,19 @@ impl CoreHandle {
     /// All jobs in queue order.
     pub async fn list(&self) -> Result<Vec<JobView>, CoreError> {
         self.ask(Command::List).await
+    }
+
+    /// What is not about one download but about all of them, such as how much
+    /// room there is on the disks.
+    ///
+    /// Each change is told once with [`CoreEvent::Conditions`]. The core looks
+    /// at the disks about every 10 seconds, and right after a download has
+    /// ended or a folder has changed, for as long as somebody has
+    /// [subscribed](CoreHandle::subscribe) or a download runs. Otherwise
+    /// nothing is looked at, and this is how it was last. Before the first
+    /// look, which comes right after subscribing, nothing is known.
+    pub async fn conditions(&self) -> Result<Arc<Conditions>, CoreError> {
+        self.ask(Command::Conditions).await
     }
 
     /// What is behind a link, without adding a download: the media on a

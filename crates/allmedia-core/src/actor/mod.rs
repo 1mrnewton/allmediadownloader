@@ -90,8 +90,8 @@ use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
-    JobDetails, JobRange, JobView, Offers, PlaylistPlace,
+    Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
+    Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace,
     choice::Offer,
     failure::RunFailure,
     media::{Media, link_request, parse_selector},
@@ -225,6 +225,12 @@ impl Entry {
         }
         let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
         Some(saved.downloaded()).filter(|bytes| *bytes > 0)
+    }
+
+    /// It has failed because its disk was full.
+    fn lacked_room(&self) -> bool {
+        matches!(self.rec.state, JobState::Failed { .. })
+            && matches!(self.meta.facts.disk, Some(DiskProblem::Full { .. }))
     }
 
     /// Told to pause, and its download has not stopped yet.
@@ -493,6 +499,9 @@ impl Actor {
             Command::List(reply) => {
                 let _ = reply.send(self.views());
             }
+            Command::Conditions(reply) => {
+                let _ = reply.send(self.row_facts.conditions.clone());
+            }
             Command::Inspect {
                 url,
                 headers,
@@ -574,6 +583,7 @@ impl Actor {
                 self.max_active = self.preferences.max_active();
                 self.schedule().await;
             }
+            Field::SaveTo => self.row_facts.disks.look_soon(),
             Field::DefaultQuality => self.media.set_selector(self.preferences.selector()?),
             Field::Ffmpeg => {
                 let ffmpeg = self.preferences.ffmpeg().map(Path::to_owned);
@@ -836,6 +846,7 @@ impl Actor {
             facts.disk = facts.disk.map(|problem| problem.of_folder(entry.folder()));
             entry.meta.failure = Some(failure.kind);
             entry.meta.facts = facts;
+            entry.row.has_room = false;
         }
         self.save_meta(id).await;
         let reason = failure.message;
@@ -925,6 +936,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 true => meta.facts.clone(),
                 false => FailureFacts::default(),
             },
+            has_room: entry.row.has_room && entry.lacked_room(),
             out_of_reach: entry.out_of_reach(),
             ranges: entry.ranges(),
             queue_position,

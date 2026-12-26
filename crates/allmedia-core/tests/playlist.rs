@@ -137,7 +137,7 @@ async fn a_list_of_links_becomes_its_files_in_order() {
                 assert!(batch.iter().all(|p| known.contains(&p.id)));
             }
             CoreEvent::Removed(gone) => told.push(gone),
-            CoreEvent::Settings(_) => {}
+            CoreEvent::Settings(_) | CoreEvent::Conditions(_) => {}
         }
     }
     let (a, b, c) = (jobs[1].id, jobs[2].id, jobs[3].id);

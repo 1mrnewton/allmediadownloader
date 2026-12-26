@@ -95,9 +95,16 @@ fn to_store(part: &Path, total: u64, missing: u64) -> u64 {
 }
 
 /// The space a file takes up on its disk; 0 if there is none or it can't be
-/// told.
+/// told. A partial file has its full length from the start, and on some file
+/// systems (HFS+, exFAT, NTFS) all of its room too.
+///
+/// It asks the disk, like [`free_space`].
+pub fn allocated(path: impl AsRef<Path>) -> u64 {
+    allocated_to(path.as_ref())
+}
+
 #[cfg(unix)]
-fn allocated(path: &Path) -> u64 {
+fn allocated_to(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     // In units of 512 bytes, whatever the disk's own blocks are.
     std::fs::metadata(path).map_or(0, |m| m.blocks().saturating_mul(512))
@@ -107,7 +114,7 @@ fn allocated(path: &Path) -> u64 {
 /// sparse or is compressed. The engine does neither, but a folder can have
 /// compression turned on.
 #[cfg(windows)]
-fn allocated(path: &Path) -> u64 {
+fn allocated_to(path: &Path) -> u64 {
     use std::os::windows::fs::MetadataExt;
     const SPARSE_OR_COMPRESSED: u32 = 0x200 | 0x800;
     std::fs::metadata(path).map_or(0, |m| match m.file_attributes() & SPARSE_OR_COMPRESSED {
@@ -117,7 +124,7 @@ fn allocated(path: &Path) -> u64 {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn allocated(_: &Path) -> u64 {
+fn allocated_to(_: &Path) -> u64 {
     0
 }
 
