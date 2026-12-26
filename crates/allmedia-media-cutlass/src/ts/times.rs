@@ -884,7 +884,13 @@ impl Times {
         let sound = line.span(Which::Sound, sign.file)?.first;
         let is_with_it = |show| distance(show, sound).abs() <= ROUNDING;
         let is_wrong = distance(show, sound).abs() > NEAR && is_one_bit_off(show, is_with_it);
-        (is_wrong && (0..=AHEAD).contains(&distance(around.time, sound))).then_some(sound)
+        // When the next picture is with this one, it is the sound that is wrong.
+        let is_led = around.next.is_some_and(|next| {
+            distance(show, next).abs() < distance(sound, next).abs()
+                && !(-SECOND..=AHEAD).contains(&distance(sound, next))
+        });
+        (is_wrong && !is_led && (0..=AHEAD).contains(&distance(around.time, sound)))
+            .then_some(sound)
     }
 
     /// Which of two times in one file is right that are the wrong way round,
@@ -1193,15 +1199,14 @@ impl Times {
     /// That takes one wrong bit: with it put right, the time is where it is
     /// due, or between its neighbours. A time that no single bit explains is
     /// not damaged but unusual, and `None` has it taken as it is. Only when it
-    /// can't be right, because it goes back inside a file, does it count as if
-    /// there were none.
+    /// can't be right, because it goes back inside a file or is far from
+    /// everything there is, does it count as if there were none.
     fn mended(&self, around: &Around, line: &Line) -> Option<Mended> {
         let usual = self.usual_place(around, line);
         if let Some(time) = self.restored(usual, around, line) {
             return Some(Mended::At(time));
         }
-        let bounds = self.bounds(around, line);
-        if bounds.has(around.time) {
+        if self.bounds(around, line).has(around.time) && !self.is_lost(around, line) {
             return None;
         }
         // Sound that fills a hole is what was there. Otherwise nothing says
@@ -1215,6 +1220,21 @@ impl Times {
         Some(place.map_or(Mended::Nowhere, Mended::Follows))
     }
 
+    /// Whether a time is nowhere near its neighbours, nor any time the other
+    /// stream has around it.
+    fn is_lost(&self, around: &Around, line: &Line) -> bool {
+        let (other, most) = match self.which {
+            Which::Picture => (Which::Sound, MINUTE),
+            Which::Sound => (Which::Picture, NEAR),
+        };
+        let file = around.sign.file;
+        let is_near = |from: u64| distance(from, around.time).abs() <= most;
+        !around.is_alone()
+            && !self.at.is_some_and(is_near)
+            && !around.next.is_some_and(is_near)
+            && !line.covers(other, file, |other| other.has(around.time, most))
+    }
+
     /// The time with the one bit put right that brings it where it belongs.
     /// Where there are several, that is the one that is closest to a place where
     /// it is due.
@@ -1224,19 +1244,36 @@ impl Times {
         let is_told = bounds.is_closed() && !bounds.has(around.time);
         let opens = self.opens(around, line);
         let due = self.at.zip(self.step).map(|(at, step)| moved(at, step));
-        let due = due.filter(|_| bounds.least.is_some());
         let dues = [usual, opens, due];
         let off = |time: u64| {
             let dues = dues.iter().flatten();
             dues.map(|due| distance(*due, time).abs()).min()
         };
+        let other = match self.which {
+            Which::Picture => Which::Sound,
+            Which::Sound => Which::Picture,
+        };
+        let is_with_other =
+            |time| line.covers(other, around.sign.file, |other| other.has(time, ROUNDING));
+        // A picture that the next follows on from is not taken away from it. Then
+        // it is the sound that is wrong.
+        let next = around.next.filter(|_| self.which == Which::Picture);
+        let leads = |time| {
+            let next = next.map(|next| distance(time, next));
+            next.is_some_and(|until| (0..=AHEAD).contains(&until))
+        };
+        let is_led = leads(around.time);
         let flipped = (0..33).filter_map(|bit| {
+            let worth = 1_i64 << bit;
             let time = around.time ^ (1 << bit);
             let off = off(time)?;
             // The more it moves, the less likely it is that it ends up near a
             // place by chance.
-            let near = ((1_i64 << bit) / SHARE).max(SAME);
-            (bounds.has(time) && (is_told || off <= near)).then_some((off, time))
+            let is_due = is_told
+                || off <= (worth / SHARE).max(SAME)
+                || (worth > NEAR && is_with_other(time));
+            let is_apart = is_led && !leads(time);
+            (bounds.has(time) && is_due && !is_apart).then_some((off, time))
         });
         Some(flipped.min()?.1)
     }
@@ -1685,12 +1722,36 @@ mod tests {
 
     #[test]
     fn a_wrong_first_time_does_not_count() {
-        for far in [4_200_000_000, 2_000_000] {
-            let got = placed(Which::Picture, &[far, 3000, 6000, 9000]);
-            assert_eq!(got, [0, 3000, 6000, 9000]);
-            let got = placed(Which::Sound, &[far, 3000, 6000, 9000]);
-            assert_eq!(got, [0, 3000, 6000, 9000]);
+        for bit in 21..33 {
+            for which in [Which::Picture, Which::Sound] {
+                let got = placed(which, &[1 << bit, 3000, 6000, 9000]);
+                assert_eq!(got, [0, 3000, 6000, 9000], "{which:?}, {bit}");
+            }
         }
+    }
+
+    #[test]
+    fn a_time_that_no_single_bit_explains_is_not_moved() {
+        // It may be right, so it is.
+        let early = [1_000_000, 2_534_000, 2_537_000, 2_540_000];
+        let late = [1_000_000, 1_003_000, 1_006_000, 2_640_000];
+        for which in [Which::Picture, Which::Sound] {
+            for times in [early, late] {
+                assert_eq!(placed(which, &times), times.map(|time| time as i64));
+            }
+        }
+        // It goes back inside a file. A picture is then shown before the next,
+        // and sound may be from anywhere before that.
+        let back = [2_000_000, 3000, 6000, 9000];
+        assert_eq!(placed(Which::Picture, &back), [0, 3000, 6000, 9000]);
+        assert_eq!(placed(Which::Sound, &back), [-2, 3000, 6000, 9000]);
+        // Sound that fills a hole goes on from what is before it.
+        let inside = [1_003_000, 1_006_000, 700_000, 1_012_000, 1_015_000];
+        let want = [1_003_000, 1_006_000, -1, 1_012_000, 1_015_000];
+        assert_eq!(placed(Which::Sound, &inside), want);
+        let inside = [1_003_000, 1_006_000, 700_000, 1_032_000, 1_035_000];
+        let want = [1_003_000, 1_006_000, -2, 1_032_000, 1_035_000];
+        assert_eq!(placed(Which::Sound, &inside), want);
     }
 
     #[test]
@@ -1954,14 +2015,20 @@ mod tests {
     #[test]
     fn at_the_end_the_other_stream_tells() {
         let hour = 324_000_000;
-        // The picture has gone to the new place as well, or has not.
-        for (picture, last) in [(hour + 10_000, hour as i64), (9000, -1)] {
+        let flipped = 9000 ^ (1 << 28);
+        // The picture has gone to the new place as well, or has not. Then one
+        // bit says when it was, and without that nothing does.
+        for (picture, time, last) in [
+            (hour + 10_000, hour, hour as i64),
+            (9000, flipped, 9000),
+            (9000, hour, -2),
+        ] {
             let mut line = Line::default();
             line.heard[Which::Picture as usize] = Some(Heard {
                 time: picture,
                 file: 0,
             });
-            let got = with_line(Which::Sound, &[3000, 6000, hour], &mut line);
+            let got = with_line(Which::Sound, &[3000, 6000, time], &mut line);
             assert_eq!(got.expect("read"), [3000, 6000, last]);
         }
     }
