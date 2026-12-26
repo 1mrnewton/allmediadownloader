@@ -185,6 +185,8 @@ newer version is an error of its own, so that nobody writes over it by mistake.
   is still writing it.
 - **Several can save at once**, threads or programs. All of them succeed, and
   the last one wins: what the others had is gone. Let one of them own the jar.
+  (One that is held up for more than ten minutes, because the computer sleeps,
+  can fail. The file is whole then, too.)
 
 ## Limits
 

@@ -34,7 +34,8 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// How old a new file has to be to count as left behind by a crash. A younger
 /// one may be somebody's who is still writing it, which takes seconds even on
-/// a slow disk.
+/// a slow disk. A save that is stopped for longer, because the computer sleeps,
+/// can lose its file to another one. It fails then, and the jar stays whole.
 const LEFT_BEHIND: Duration = Duration::from_secs(10 * 60);
 
 const ENDING: &str = ".new";
