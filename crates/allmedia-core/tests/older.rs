@@ -21,6 +21,8 @@ const PAIR_META: &str = r#"{"title":"Sunset","site":"testsite","format":{"ids":[
 
 const FULL_META: &str = r#"{"failure":"disk","disk_full":{"needed":1125899915231232,"free":56684756992},"released":true}"#;
 const REFUSED_META: &str = r#"{"failure":"server"}"#;
+/// The disk had run full while the file was written, so there are no numbers.
+const WRITE_META: &str = r#"{"failure":"disk"}"#;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn records_of_the_version_before_load_and_go_on() {
@@ -75,10 +77,20 @@ async fn records_of_the_version_before_load_and_go_on() {
             failed("server returned 403 Forbidden for http://127.0.0.1:55061/nowhere/x"),
         )
     };
-    let ids = [&half, &pair, &full, &refused].map(|rec| rec.id);
+    let code = if cfg!(windows) { 112 } else { 28 };
+    let write = JobRecord {
+        meta: Some(WRITE_META.into()),
+        ..record(
+            "file (2).bin",
+            failed(&format!(
+                "disk error: No space left on device (os error {code})"
+            )),
+        )
+    };
+    let ids = [&half, &pair, &full, &refused, &write].map(|rec| rec.id);
     {
         let store = Store::open(&dir.join("amd.sqlite3")).unwrap();
-        for rec in [half, pair, full, refused] {
+        for rec in [half, pair, full, refused, write] {
             store.insert_job(rec).await.unwrap();
         }
     }
@@ -91,11 +103,12 @@ async fn records_of_the_version_before_load_and_go_on() {
     std::fs::write(downloads.join("file.bin.amdpart"), part).unwrap();
 
     let core = Core::spawn(cfg).await.unwrap();
-    let [half, pair, full, refused] = [
+    let [half, pair, full, refused, write] = [
         job(&core, ids[0]).await,
         job(&core, ids[1]).await,
         job(&core, ids[2]).await,
         job(&core, ids[3]).await,
+        job(&core, ids[4]).await,
     ];
     let range = |start, end| JobRange {
         start,
@@ -128,9 +141,11 @@ async fn records_of_the_version_before_load_and_go_on() {
     };
     let disk = DiskProblem::Full { room: Some(room) };
     assert_eq!(full.details.facts.disk, Some(disk));
-    // The status was only in the words.
+    // These were only in the words.
     assert_eq!(refused.details.failure, Some(FailureKind::Server));
-    assert_eq!(refused.details.facts, FailureFacts::default());
+    assert_eq!(refused.details.facts.status, Some(403));
+    let disk = DiskProblem::Full { room: None };
+    assert_eq!(write.details.facts.disk, Some(disk));
 
     let before = server.state.range_log.lock().unwrap().len();
     core.resume(ids[0]).await.unwrap();

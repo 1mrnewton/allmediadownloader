@@ -296,7 +296,12 @@ impl Actor {
         let rows = store.list_jobs().await?.into_iter();
         let mut rows: Vec<(JobRecord, JobMeta)> = rows
             .map(|rec| {
-                let meta = JobMeta::read(rec.id, rec.meta.as_deref());
+                let mut meta = JobMeta::read(rec.id, rec.meta.as_deref());
+                if let (JobState::Failed { reason }, Some(kind)) = (&rec.state, meta.failure)
+                    && meta.facts == FailureFacts::default()
+                {
+                    meta.facts = FailureFacts::from_old_words(kind, reason);
+                }
                 (rec, meta)
             })
             .collect();

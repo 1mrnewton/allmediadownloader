@@ -1,6 +1,6 @@
 //! Why a download failed, as a kind a UI can act on plus words for the user.
 
-use std::{error::Error, fmt, io, path::Path};
+use std::{error::Error, fmt, io, path::Path, str::FromStr};
 
 use allmedia_assemble::{AssembleError, PartError};
 use allmedia_engine::EngineError;
@@ -133,6 +133,45 @@ pub struct FailureFacts {
     /// The link is a list of more items than one link may become downloads.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub list_too_long: bool,
+}
+
+impl FailureFacts {
+    /// What the versions before these facts said only in the words of a
+    /// failure, `reason`. For their records alone, where there is nothing
+    /// else to read. Only what those words are sure about: a file that was
+    /// "not found" can have been a folder, or a disk that was not connected.
+    pub(crate) fn from_old_words(kind: FailureKind, reason: &str) -> Self {
+        let mut facts = Self::default();
+        let has = |words: &str| reason.contains(words);
+        match kind {
+            FailureKind::Server | FailureKind::RateLimited => {
+                facts.status = number_after(reason, "server returned ");
+            }
+            FailureKind::Disk => {
+                let code = number_after(reason, "(os error ").map(io::Error::from_raw_os_error);
+                facts.disk = code
+                    .map(|e| DiskProblem::from(&e))
+                    .filter(|problem| matches!(problem, DiskProblem::Full { .. }));
+            }
+            FailureKind::Internal => {
+                facts.page_not_understood =
+                    has("unexpected response from the site") || has("too many redirects between");
+            }
+            FailureKind::Unsupported => {
+                facts.list_too_long =
+                    has("one link can't become more than") || has("choose no more than");
+            }
+            _ => {}
+        }
+        facts
+    }
+}
+
+/// The number that `text` has right after `words`.
+fn number_after<T: FromStr>(text: &str, words: &str) -> Option<T> {
+    let (_, rest) = text.split_once(words)?;
+    let end = rest.find(|c: char| !c.is_ascii_digit());
+    rest[..end.unwrap_or(rest.len())].parse().ok()
 }
 
 /// What can be wrong with the disk a file is to be saved on.
@@ -992,6 +1031,42 @@ mod tests {
             };
             assert_eq!(disk(finish.into()), problem);
         }
+    }
+
+    #[test]
+    fn the_words_of_an_older_version_give_what_they_are_sure_of() {
+        use FailureKind as K;
+        let read = FailureFacts::from_old_words;
+        let nothing = FailureFacts::default();
+        let words = "server returned 404 Not Found for https://a.example/server/500";
+        assert_eq!(read(K::Server, words).status, Some(404));
+        assert_eq!(read(K::Other, words), nothing);
+        let words = "server returned 429 Too Many Requests for https://a.example/";
+        assert_eq!(read(K::RateLimited, words).status, Some(429));
+        let words = "server error: wrong Content-Range";
+        assert_eq!(read(K::Server, words), nothing);
+
+        let disk = |code| {
+            // As the system words it.
+            let e = io::Error::from_raw_os_error(code);
+            read(K::Disk, &format!("disk error: {e}")).disk
+        };
+        let codes = if cfg!(windows) {
+            [112, 5, 3]
+        } else {
+            [28, 13, 2]
+        };
+        let full = Some(DiskProblem::Full { room: None });
+        assert_eq!(codes.map(disk), [full, None, None]);
+        assert_eq!(read(K::Disk, "that name is taken"), nothing);
+
+        let page = "site: unexpected response from the site (no data); the extractor may need an \
+                    update";
+        assert!(read(K::Internal, page).page_not_understood);
+        assert_eq!(read(K::Internal, CRASHED), nothing);
+        let list = "this list has 10001 items, and one link can't become more than 10000 downloads";
+        assert!(read(K::Unsupported, list).list_too_long);
+        assert_eq!(read(K::Unsupported, "this link isn't supported"), nothing);
     }
 
     #[tokio::test]
