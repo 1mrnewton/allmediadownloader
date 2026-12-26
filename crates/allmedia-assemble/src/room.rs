@@ -1,0 +1,222 @@
+//! Whether the disk has room for what an assembly still needs.
+//!
+//! A stream is on disk twice at the end: as pieces and as the finished file.
+//! One that is merged with another part is there a third time for a while,
+//! joined to one file. No media backend can do with less, as none of them lets
+//! go of an input before its output is complete. So the disk is asked for all
+//! of that, before the first piece and again when the estimate grows.
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use allmedia_stream::{BoxFuture, NoRoom, Room};
+
+use crate::{assembly::absolute, folder::blocking, shared::Shared};
+
+/// Left free on top of what is needed, as the engine does for a file.
+const RESERVE: u64 = 8 * 1024 * 1024;
+
+/// How much of a part there will be, and is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Size {
+    total: u64,
+    there: u64,
+    is_stream: bool,
+}
+
+/// What an assembly needs on its disks, as far as its parts have said.
+#[derive(Debug)]
+pub(crate) struct Space {
+    work: PathBuf,
+    dest: PathBuf,
+    shared: Arc<Shared>,
+    /// Of each stream part, what it said last.
+    streams: Mutex<Vec<Option<Size>>>,
+    /// Says how much is free.
+    free: fn(&Path) -> io::Result<u64>,
+}
+
+/// The view of one stream part on it.
+#[derive(Debug)]
+pub(crate) struct PartRoom {
+    space: Arc<Space>,
+    index: usize,
+}
+
+impl Space {
+    pub(crate) fn new(work: &Path, dest: &Path, parts: usize, shared: Arc<Shared>) -> Arc<Self> {
+        Arc::new(Self {
+            work: absolute(work),
+            dest: absolute(dest),
+            shared,
+            streams: Mutex::new(vec![None; parts]),
+            free: |path| allmedia_engine::free_space(path),
+        })
+    }
+
+    pub(crate) fn of_part(self: &Arc<Self>, index: usize) -> PartRoom {
+        PartRoom {
+            space: Arc::clone(self),
+            index,
+        }
+    }
+
+    fn sizes(&self, index: usize, said: Size) -> Vec<Size> {
+        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams[index] = Some(said);
+        let known = |(index, stream): (usize, &Option<Size>)| {
+            let other = || {
+                let (total, there, is_stream) = self.shared.size(index)?;
+                Some(Size {
+                    total,
+                    there,
+                    is_stream,
+                })
+            };
+            // A part that has said nothing yet asks when it knows.
+            stream.or_else(other).unwrap_or_default()
+        };
+        streams.iter().enumerate().map(known).collect()
+    }
+}
+
+impl Room for PartRoom {
+    fn check(&self, total: u64, there: u64) -> BoxFuture<'_, Result<(), NoRoom>> {
+        let said = Size {
+            total,
+            there,
+            is_stream: true,
+        };
+        let sizes = self.space.sizes(self.index, said);
+        let space = Arc::clone(&self.space);
+        Box::pin(async move {
+            let look = move || {
+                let same = is_same_disk(&space.work, &space.dest);
+                fits(&sizes, same, |at| {
+                    let path = match at {
+                        At::Work => &space.work,
+                        At::Dest => &space.dest,
+                    };
+                    (space.free)(path).ok()
+                })
+            };
+            // One that can't be asked may try.
+            blocking(look).await.unwrap_or(Ok(()))
+        })
+    }
+}
+
+/// Where something is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Work,
+    Dest,
+}
+
+/// Whether what is missing of parts of these sizes fits, with all that is made
+/// of them. `free` says how much is free, if the disk tells.
+fn fits(parts: &[Size], same_disk: bool, free: impl Fn(At) -> Option<u64>) -> Result<(), NoRoom> {
+    let sum = |bytes: &dyn Fn(&Size) -> u64| {
+        let all = parts.iter().map(bytes);
+        all.fold(0, u64::saturating_add)
+    };
+    let missing = sum(&|part| part.total.saturating_sub(part.there));
+    let joined = match parts.len() {
+        1 => 0,
+        _ => sum(&|part| if part.is_stream { part.total } else { 0 }),
+    };
+    let work = missing.saturating_add(joined);
+    let result = sum(&|part| part.total);
+    let enough = |needed: u64, at: At| {
+        let needed = needed.saturating_add(RESERVE);
+        match free(at) {
+            Some(free) if free < needed => Err(NoRoom { needed, free }),
+            _ => Ok(()),
+        }
+    };
+    if same_disk {
+        return enough(work.saturating_add(result), At::Work);
+    }
+    enough(work, At::Work)?;
+    enough(result, At::Dest)
+}
+
+/// Whether two paths are on one disk, or would be. They count as that when
+/// nobody says otherwise: the work folder is most often beside the result.
+fn is_same_disk(one: &Path, other: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let disk = |path: &Path| {
+            let mut above = path.ancestors();
+            above
+                .find_map(|path| std::fs::metadata(path).ok())
+                .map(|found| found.dev())
+        };
+        match (disk(one), disk(other)) {
+            (Some(one), Some(other)) => one == other,
+            _ => true,
+        }
+    }
+    // By the drive's letter.
+    #[cfg(not(unix))]
+    {
+        one.components().next() == other.components().next()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn stream(total: u64, there: u64) -> Size {
+        Size {
+            total: total * MIB,
+            there: there * MIB,
+            is_stream: true,
+        }
+    }
+
+    fn needed(parts: &[Size], same_disk: bool, free: [u64; 2]) -> Option<(u64, u64)> {
+        let free = |at| Some(free[usize::from(at == At::Dest)] * MIB);
+        let none = fits(parts, same_disk, free).err()?;
+        Some((none.needed / MIB, none.free / MIB))
+    }
+
+    #[test]
+    fn a_stream_alone_needs_room_for_its_pieces_and_the_result() {
+        assert_eq!(needed(&[stream(100, 0)], true, [208, 0]), None);
+        assert_eq!(needed(&[stream(100, 0)], true, [207, 0]), Some((208, 207)));
+        // What is there is there.
+        assert_eq!(needed(&[stream(100, 60)], true, [148, 0]), None);
+        assert_eq!(needed(&[stream(100, 60)], true, [147, 0]), Some((148, 147)));
+    }
+
+    #[test]
+    fn a_stream_that_is_merged_is_there_once_more() {
+        let sound = Size {
+            is_stream: false,
+            ..stream(10, 5)
+        };
+        // Missing 105, joined 100, the result 110, and the reserve.
+        let parts = [stream(100, 0), sound];
+        assert_eq!(needed(&parts, true, [323, 0]), None);
+        assert_eq!(needed(&parts, true, [322, 0]), Some((323, 322)));
+        // On two disks each has its own.
+        assert_eq!(needed(&parts, false, [213, 118]), None);
+        assert_eq!(needed(&parts, false, [212, 118]), Some((213, 212)));
+        assert_eq!(needed(&parts, false, [213, 117]), Some((118, 117)));
+    }
+
+    #[test]
+    fn a_disk_that_does_not_say_is_tried() {
+        assert_eq!(fits(&[stream(1000, 0)], true, |_| None), Ok(()));
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(is_same_disk(here, &here.join("not/there/yet")));
+    }
+}

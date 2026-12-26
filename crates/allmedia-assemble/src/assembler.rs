@@ -14,7 +14,7 @@ use allmedia_media::{
     Container, MediaError, MediaOp, MediaRouter, Progress as Done, StreamDesc, Unsupported,
 };
 use allmedia_net::Net;
-use allmedia_stream::StreamRequest;
+use allmedia_stream::{Connections, StreamRequest};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::{
@@ -24,7 +24,8 @@ use crate::{
     folder::{self, Note, WorkFolder, blocking},
     pieces,
     plan::{self, Ready, Way},
-    record::{PartRecord, Saved},
+    record::{PartRecord, Saved, on_disk},
+    room::Space,
     shared::Shared,
     timeline::{self, Refused},
 };
@@ -85,11 +86,19 @@ impl Assembler {
     /// the same work folder. The links of the parts may be others by now,
     /// and so may the destination. Without a record, or with one that is
     /// about other parts or another version of this crate, the work folder
-    /// is emptied and everything is downloaded anew.
+    /// is emptied and everything is downloaded anew. The exception is a folder
+    /// that a run of the same parts left behind before its record was stored,
+    /// because the app was killed: without a record, the pieces of its streams
+    /// are used. [`recover`](crate::recover) tells how much that is.
     pub fn start(&self, assembly: Assembly, resume: Option<ResumeRecord>) -> AssemblyHandle {
         let shapes: Vec<String> = assembly.parts.iter().map(Part::shape).collect();
+        let is_none = resume.is_none();
         let resumed = resume.and_then(|record| record.into_parts(&shapes));
-        let carries_on = resumed.is_some();
+        let begins = match (&resumed, is_none) {
+            (Some(_), _) => Begin::Record,
+            (None, true) => Begin::Folder,
+            (None, false) => Begin::Zero,
+        };
         let untouched = |shape| PartRecord {
             shape,
             saved: Saved::Nothing,
@@ -98,7 +107,7 @@ impl Assembler {
             resumed.unwrap_or_else(|| shapes.into_iter().map(untouched).collect::<Vec<_>>());
         let streams = assembly.parts.iter().map(Part::is_stream);
         let shared = Arc::new(Shared::new(records.into_iter().zip(streams).collect()));
-        let task = tokio::spawn(run(self.clone(), assembly, carries_on, Arc::clone(&shared)));
+        let task = tokio::spawn(run(self.clone(), assembly, begins, Arc::clone(&shared)));
         AssemblyHandle {
             control: AssemblyControl { shared },
             task: Some(task),
@@ -237,10 +246,20 @@ async fn unless_paused<T>(shared: &Shared, work: impl Future<Output = T>) -> Opt
     }
 }
 
+/// What a run begins with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Begin {
+    /// What the record says, as far as the folder bears it out.
+    Record,
+    /// What the folder has, if it is of the same parts.
+    Folder,
+    Zero,
+}
+
 async fn run(
     assembler: Assembler,
     assembly: Assembly,
-    carries_on: bool,
+    begins: Begin,
     shared: Arc<Shared>,
 ) -> Result<Outcome, AssembleError> {
     if let Some(why) = assembly.fault() {
@@ -254,10 +273,20 @@ async fn run(
         return paused();
     };
     let shapes: Vec<String> = assembly.parts.iter().map(Part::shape).collect();
+    let connections = assembly.options.connections.map(Connections::new);
+    let roles = (assembly.parts.iter().enumerate()).map(|(index, part)| PartId::of(index, part));
     let run = Arc::new(Run {
         engine: assembler.engine,
         options: assembly.options.clone(),
         folder,
+        roles: roles.map(|part| part.role).collect(),
+        connections,
+        space: Space::new(
+            &assembly.work,
+            &assembly.dest,
+            assembly.parts.len(),
+            Arc::clone(&shared),
+        ),
         shared: Arc::clone(&shared),
     });
 
@@ -267,13 +296,14 @@ async fn run(
         let run = Arc::clone(&run);
         let (work, dest) = (assembly.work.clone(), assembly.dest.clone());
         let overwrite = assembly.options.overwrite;
+        let shapes = shapes.clone();
         move || {
             let note = Note::read(&work);
             // Without a record everything is made anew, but not beside a
             // result that is there. The record may not have been stored.
             let ours = note
                 .as_ref()
-                .filter(|note| carries_on || !overwrite && note.is_of(&shapes));
+                .filter(|note| begins == Begin::Record || !overwrite && note.is_of(&shapes));
             let placed = ours.and_then(|note| note.placed(&dest));
             if placed.is_none() && !overwrite && folder::exists(&dest) {
                 run.folder.remove_if_empty()?;
@@ -295,11 +325,18 @@ async fn run(
             if let Some(mut note) = note {
                 note.withdraw(&work)?;
             }
-            if !carries_on {
-                return run.folder.clear();
+            let is_there = match begins {
+                Begin::Record => true,
+                Begin::Folder => folder::shapes(&work).as_ref() == Some(&shapes),
+                Begin::Zero => false,
+            };
+            if !is_there {
+                run.folder.clear()?;
+                return run.folder.note_shapes(&shapes);
             }
+            run.folder.note_shapes(&shapes)?;
             for (index, is_stream) in streams.into_iter().enumerate() {
-                let saved = on_disk(&run.folder, index, is_stream, run.shared.saved(index));
+                let saved = on_disk(&work, index, is_stream, run.shared.saved(index));
                 run.shared.stand(index, saved);
             }
             Ok(())
@@ -307,16 +344,36 @@ async fn run(
     })
     .await?;
 
-    download(&run, &assembly.parts).await?;
+    let downloaded = download(&run, &assembly.parts).await;
     // A part that is not complete and has not failed was stopped.
-    if shared.is_paused() || !shared.incomplete().is_empty() {
-        return paused();
+    if downloaded.is_err() || shared.is_paused() || !shared.incomplete().is_empty() {
+        if shared.record().downloaded() == 0 {
+            leave_nothing(&run, assembly.parts.len()).await;
+        }
+        return downloaded.and_then(|()| paused());
     }
 
-    let Some((path, bytes)) = finish(&run, &assembler.router, &assembly).await? else {
+    let finished = finish(&run, &assembler.router, &assembly).await;
+    if finished.is_err() {
+        // Something may be wrong with the parts. A record that is handed in
+        // still counts.
+        let _ = blocking(move || run.folder.forget_shapes()).await;
+        return finished.and_then(|_| paused());
+    }
+    let Some((path, bytes)) = finished? else {
         return paused();
     };
     Ok(complete(run, path, bytes).await)
+}
+
+/// Removes the work folder of a run that has got nothing. What can't be
+/// removed is empty, and goes with the next run.
+async fn leave_nothing(run: &Arc<Run>, parts: usize) {
+    for index in 0..parts {
+        run.shared.stand(index, Saved::Nothing);
+    }
+    let run = Arc::clone(run);
+    let _ = blocking(move || run.folder.remove()).await;
 }
 
 /// Runs file work where it may block. `about` is named when it panics.
@@ -342,35 +399,6 @@ async fn complete(run: Arc<Run>, path: PathBuf, bytes: u64) -> Outcome {
     })
     .await;
     Outcome::Completed { path, bytes }
-}
-
-/// What the record says about a part, checked against the work folder.
-/// Blocks.
-fn on_disk(folder: &WorkFolder, index: usize, is_stream: bool, saved: Saved) -> Saved {
-    if is_stream {
-        return match saved {
-            Saved::Complete { .. } | Saved::Stream(_) => {
-                match (pieces::load(&folder.stream(index)), saved) {
-                    // Also when the record is older than the last piece.
-                    (Some(pieces), _) => Saved::Complete {
-                        bytes: pieces.bytes,
-                    },
-                    (None, Saved::Complete { .. }) => Saved::Nothing,
-                    (None, saved) => saved,
-                }
-            }
-            _ => Saved::Nothing,
-        };
-    }
-    let there = folder::size_of(&folder.file(index));
-    match saved {
-        Saved::Complete { bytes } if there != Some(bytes) => Saved::Nothing,
-        // The engine gives a file this name only when all of it is there.
-        // The record is older than that.
-        Saved::File(state) if there == Some(state.total) => Saved::Complete { bytes: state.total },
-        Saved::Stream(_) => Saved::Nothing,
-        saved => saved,
-    }
 }
 
 /// Downloads every part that is not complete, all at the same time. The

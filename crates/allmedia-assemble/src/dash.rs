@@ -11,7 +11,7 @@ use std::{
 
 use allmedia_net::Net;
 use allmedia_stream::{
-    BoxFuture, FetchOptions, Fetched, Limits, StreamError, StreamRequest,
+    BoxFuture, FetchOptions, Fetched, StreamError, StreamRequest,
     dash::{DashManifest, fetch_from},
 };
 
@@ -118,7 +118,7 @@ impl DashStream {
     /// The request, the manifest it leads to, and the turn they are from.
     async fn read(
         &self,
-        limits: &Limits,
+        options: &FetchOptions,
         turn: &AtomicU64,
     ) -> Result<(StreamRequest, DashManifest), StreamError> {
         let _one_at_a_time = self.busy.lock().await;
@@ -130,7 +130,7 @@ impl DashStream {
         if let Some(manifest) = manifest {
             return Ok((request, manifest));
         }
-        let manifest = DashManifest::read(&self.net, &request, limits).await?;
+        let manifest = DashManifest::read_with(&self.net, &request, options).await?;
         self.current().manifest = Some(manifest.clone());
         Ok((request, manifest))
     }
@@ -188,7 +188,7 @@ impl StreamFetch for DashTrack {
             let (request, manifest) = tokio::select! {
                 biased;
                 () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
-                read = self.stream.read(&options.limits, &self.turn) => read?,
+                read = self.stream.read(&options, &self.turn) => read?,
             };
             let net = &self.stream.net;
             fetch_from(net, &request, &manifest, &self.id, folder, &options).await

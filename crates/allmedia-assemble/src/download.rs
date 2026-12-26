@@ -7,17 +7,18 @@ use std::{
 };
 
 use allmedia_engine::{
-    BoxFuture, DownloadRequest, Engine, EngineError, Outcome, Source, SourceRequest,
+    BoxFuture, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, Source, SourceRequest,
 };
 use allmedia_net::{NetError, RetryPolicy};
-use allmedia_stream::{Cancel, ProgressFn, StreamError, Throttle};
+use allmedia_stream::{Cancel, Connections, ProgressFn, StreamError, Throttle};
 use tokio::sync::watch;
 
 use crate::{
-    AssemblyOptions, PartError, StreamFetch,
+    AssemblyOptions, PartError, PartRole, StreamFetch,
     folder::{WorkFolder, blocking},
     pieces,
     record::{Saved, StreamProgress},
+    room::Space,
     shared::{Live, Shared, raised},
     throttle::SharedLimit,
 };
@@ -33,6 +34,26 @@ pub(crate) struct Run {
     pub(crate) options: AssemblyOptions,
     pub(crate) folder: WorkFolder,
     pub(crate) shared: Arc<Shared>,
+    /// What all parts share, if there is a limit for the whole.
+    pub(crate) connections: Option<Connections>,
+    pub(crate) roles: Vec<PartRole>,
+    pub(crate) space: Arc<Space>,
+}
+
+/// How many of `all` connections each of `parts` takes if it is a file, for as
+/// long as it downloads. `None` stands for a part that is complete.
+///
+/// Sound is a small part of a video, and has a small part of them.
+fn shares(all: usize, parts: &[Option<PartRole>]) -> Vec<usize> {
+    let wants = parts.iter().flatten().count();
+    let quarter = (all / 4).max(1);
+    let share = |part: &Option<PartRole>| match part {
+        None => 0,
+        Some(_) if wants == 1 => all,
+        Some(PartRole::Sound) => quarter,
+        Some(PartRole::Video) => all.saturating_sub(quarter * (wants - 1)).max(1),
+    };
+    parts.iter().map(share).collect()
 }
 
 impl Run {
@@ -60,7 +81,7 @@ impl Run {
         let probe = tokio::select! {
             biased;
             () = self.shared.halted() => return Ok(()),
-            probe = self.engine.probe(&*source) => probe?,
+            probe = self.probe(&*source) => probe?,
         };
         if probe.packed.is_some() {
             return Err(packed().into());
@@ -80,6 +101,27 @@ impl Run {
         request.resume = match saved {
             Saved::File(state) => Some(state),
             _ => None,
+        };
+
+        // Its size is known, and what it has to wait for can take long.
+        let _taken = match &self.connections {
+            Some(all) => {
+                let share = self.share(index, all.most());
+                request.options.connections = share;
+                let total = request.probe.as_ref().and_then(|probe| probe.total);
+                self.shared.moves(index, Live::Waiting { total });
+                let taken = tokio::select! {
+                    biased;
+                    () = self.shared.halted() => None,
+                    taken = all.take(share) => Some(taken),
+                };
+                if taken.is_none() {
+                    self.shared.stand_here(index);
+                    return Ok(());
+                }
+                taken
+            }
+            None => None,
         };
 
         let mut failures = 0;
@@ -119,6 +161,24 @@ impl Run {
                 Err(error.into())
             }
         }
+    }
+
+    /// See [`shares`]. A part that is complete by now leaves its own to the
+    /// others.
+    fn share(&self, index: usize, all: usize) -> usize {
+        let missing = self.shared.incomplete();
+        let role = |(index, role): (usize, &PartRole)| missing.contains(&index).then_some(*role);
+        let parts: Vec<_> = self.roles.iter().enumerate().map(role).collect();
+        shares(all, &parts)[index].max(1)
+    }
+
+    /// Asks what the file is, in its turn.
+    async fn probe(&self, source: &dyn Source) -> Result<ProbeInfo, EngineError> {
+        let _taken = match &self.connections {
+            Some(all) => Some(all.take(1).await),
+            None => None,
+        };
+        self.engine.probe(source).await
     }
 
     /// Has the engine download a file part, until it ends or is stopped.
@@ -168,17 +228,27 @@ impl Run {
         let throttle: Arc<dyn Throttle> =
             Arc::new(SharedLimit::new(self.engine.global_limit(), limits));
         let mut options = self.options.streams.clone();
-        let parallel = options.parallel.max(1);
+        if let Some(all) = &self.connections {
+            options.parallel = all.most();
+            options.connections = Some(all.clone());
+        }
         options.throttle = Some(throttle);
+        options.room = Some(Arc::new(self.space.of_part(index)));
         options.progress = Some(ProgressFn::new({
             let shared = Arc::clone(&self.shared);
             move |now: allmedia_stream::Progress| {
-                let now = StreamProgress {
-                    bytes: now.bytes,
-                    pieces: now.pieces_done,
-                    pieces_total: now.pieces_total,
+                let live = Live::Stream {
+                    now: StreamProgress {
+                        bytes: now.bytes,
+                        pieces: now.pieces_done,
+                        pieces_total: now.pieces_total,
+                        total: now.total,
+                    },
+                    kept: now.kept,
+                    estimated: now.estimated,
+                    active: now.active,
                 };
-                shared.moves(index, Live::Stream { now, parallel });
+                shared.moves(index, live);
             }
         }));
 
@@ -329,6 +399,19 @@ mod tests {
     use allmedia_net::{StatusCode, Url};
 
     use super::*;
+
+    #[test]
+    fn the_parts_of_a_download_share_its_connections() {
+        use PartRole::{Sound, Video};
+        let of = |all, parts: &[Option<PartRole>]| shares(all, parts);
+        assert_eq!(of(8, &[Some(Video)]), [8]);
+        assert_eq!(of(8, &[Some(Video), Some(Sound)]), [6, 2]);
+        assert_eq!(of(2, &[Some(Video), Some(Sound)]), [1, 1]);
+        // In turn.
+        assert_eq!(of(1, &[Some(Video), Some(Sound)]), [1, 1]);
+        // One that is complete needs none.
+        assert_eq!(of(8, &[None, Some(Sound)]), [0, 8]);
+    }
 
     #[test]
     fn only_what_can_get_better_is_tried_again() {

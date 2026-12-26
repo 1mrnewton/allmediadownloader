@@ -162,9 +162,15 @@ pub struct AssemblyOptions {
     /// assembly, streams included. `part_path` is not used: the parts live
     /// in the work folder.
     pub files: DownloadOptions,
-    /// How each stream is fetched. `progress`, `cancel` and `throttle` are
-    /// not used: the assembly has its own.
+    /// How each stream is fetched. `progress`, `cancel`, `throttle` and
+    /// `room` are not used: the assembly has its own.
     pub streams: FetchOptions,
+    /// The most connections the whole assembly has open at a time. The parts
+    /// share them: a file that is sound alone gets a quarter, another file
+    /// the rest, and a stream takes one for each piece as they come free.
+    /// With only one, the parts take turns. This replaces the numbers in
+    /// `files` and `streams`; without it those hold for each part.
+    pub connections: Option<usize>,
     /// Replace a file that is at the destination already. Without this, the
     /// assembly ends with
     /// [`AssembleError::DestinationExists`](crate::AssembleError::DestinationExists)
