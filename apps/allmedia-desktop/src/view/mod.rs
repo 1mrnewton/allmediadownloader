@@ -2,6 +2,7 @@
 //! field, and the download list.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
@@ -147,6 +148,14 @@ pub(crate) struct MainView {
 struct NotALink {
     text: String,
     why: SharedString,
+}
+
+/// A download that could not write to its folder.
+#[derive(Clone)]
+struct Stuck {
+    own: PathBuf,
+    /// It has begun there, and can go to no other.
+    is_kept: bool,
 }
 
 /// The dialog about a crash, and what waits until it is closed.
@@ -570,33 +579,48 @@ impl MainView {
         }
         // One whose folder can't be written to goes to the one that has been
         // chosen since, or it would fail as before.
-        let stuck: HashMap<JobId, PathBuf> = ids
+        let stuck: HashMap<JobId, Stuck> = ids
             .iter()
-            .filter_map(|id| Some((*id, self.stuck_in(*id)?)))
+            .filter_map(|id| Some((*id, self.stuck(*id)?)))
             .collect();
         let (folder, background) = (self.folder.clone(), cx.background_executor().clone());
-        self.run(cx, async move |core| {
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let staying = Cell::new(0);
             let resume = async |id| {
-                if let Some(own) = stuck.get(&id).cloned() {
+                if let Some(Stuck { own, is_kept }) = stuck.get(&id).cloned() {
                     let can = background.spawn(async move { messages::can_write(&own) });
-                    if !can.await
-                        && let Err(e) = core.set_folder(id, &folder).await
-                    {
-                        warn!("a download stays in its folder: {e}");
+                    match (can.await, is_kept) {
+                        (true, _) => {}
+                        (false, false) => core.set_folder(id, &folder).await?,
+                        // It is tried where it is, and its row says how it went.
+                        (false, true) => staying.update(|count| count + 1),
                     }
                 }
                 core.resume(id).await
             };
-            each(ids, "resumed", resume).await
-        });
+            let resumed = each(ids, "resumed", resume).await;
+            let _ = this.update(cx, |this, cx| {
+                if let count @ 1.. = staying.get() {
+                    this.complain(words::stay_in_folder(count), cx);
+                }
+                if let Err(e) = resumed {
+                    this.show_error(&e, cx);
+                }
+            });
+        })
+        .detach();
     }
 
-    /// The folder that this download could not write to, if that is not where
-    /// files are saved now.
-    fn stuck_in(&self, id: JobId) -> Option<PathBuf> {
+    /// What there is to know before this download is tried again, if it could
+    /// not write to its folder and files are saved in another one now.
+    fn stuck(&self, id: JobId) -> Option<Stuck> {
         let details = &self.list.get(id)?.job.details;
         let own = details.folder.as_ref().filter(|own| **own != self.folder)?;
-        failures::is_about_folder(details.failure, &details.facts).then(|| own.clone())
+        failures::is_about_folder(details.failure, &details.facts).then(|| Stuck {
+            own: own.clone(),
+            is_kept: details.keeps_folder,
+        })
     }
 
     /// Pauses all while anything can be paused, else resumes all.

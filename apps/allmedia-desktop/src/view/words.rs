@@ -133,6 +133,19 @@ pub(super) fn need_ffmpeg(count: usize) -> String {
     }
 }
 
+/// Said when `count` downloads were tried again, and can't go to the folder
+/// that has been chosen since they failed.
+pub(super) fn stay_in_folder(count: usize) -> String {
+    match count {
+        1 => "This download stays in the folder it began in. Add its link again to use another."
+            .to_owned(),
+        _ => format!(
+            "{} downloads stay in the folders they began in. Add their links again to use another.",
+            format::count(count)
+        ),
+    }
+}
+
 /// The banner over the list while the folder can't be written to.
 pub(super) fn folder_blocked(folder: &str) -> String {
     format!("Can’t write to {folder}.")

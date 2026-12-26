@@ -711,6 +711,69 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     close_folder(&shut, 0o755);
 }
 
+/// Its file can't move, so the settings are no way out for it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_download_that_has_begun_says_that_it_stays_in_its_folder(cx: &mut TestAppContext) {
+    let ground = Ground::new("set-begun");
+    let config = config(&ground);
+    let own = ground.folders.0.downloads.clone();
+    let good = ground.folders.0.data.join("good");
+    fs::create_dir_all(&good).unwrap();
+    let mut desk = start(ground, config, cx);
+    // Slow enough to be paused on the way.
+    let limit = Limit { on: true, kbs: 512 };
+    let set = |desk: &Desk, change| wait(desk.screen.core().change_setting(change)).unwrap();
+    set(&desk, Change::LimitDownload(limit));
+    let id = desk
+        .screen
+        .download("/big.bin", 1 << 20, JobState::Downloading);
+    desk.screen.until("some of it", |view| {
+        view.list.get(id).is_some_and(|row| row.job.downloaded > 0)
+    });
+    wait(desk.screen.core().pause(id)).unwrap();
+    desk.screen.until("the pause", |view| {
+        view.list.get(id).unwrap().job.state == JobState::Paused
+    });
+    set(&desk, Change::LimitDownload(Limit { on: false, ..limit }));
+
+    let says = |desk: &mut Desk| {
+        let message = |view: &MainView| view.list.get(id)?.failure_message("");
+        desk.screen
+            .until("the failure", |view| message(view).is_some());
+        desk.screen.read(message).unwrap()
+    };
+    close_folder(&own, 0o555);
+    desk.screen.select(&[id]);
+    desk.screen.focus_list();
+    desk.screen.keys("space");
+    let sentence = says(&mut desk);
+    let way_out = "/downloads any more. Make it writable, or add the link again.";
+    assert!(sentence.ends_with(way_out), "{sentence}");
+    assert!(desk.screen.told().is_empty(), "the row has said it");
+
+    // Another folder is for the next ones. Whoever tries this one again is
+    // told so.
+    set(&desk, Change::SaveTo(Some(good.clone())));
+    desk.screen.until("the folder", |view| view.folder == *good);
+    desk.screen.click("retry big.bin");
+    let end = Instant::now() + PATIENCE;
+    while desk.screen.told() != [words::stay_in_folder(1)] {
+        assert!(Instant::now() < end, "timed out waiting for the toast");
+        desk.screen.a_while();
+    }
+    assert_eq!(says(&mut desk), sentence);
+    assert_eq!(fs::read_dir(&good).unwrap().count(), 0);
+
+    // What the row says works.
+    close_folder(&own, 0o755);
+    desk.screen.click("retry big.bin");
+    desk.screen.until("the file", |view| {
+        view.list.get(id).is_some_and(|row| row.is_done())
+    });
+    assert_eq!(fs::read(own.join("big.bin")).unwrap().len(), 1 << 20);
+}
+
 // ---- the quality ----------------------------------------------------------------
 
 #[gpui::test]

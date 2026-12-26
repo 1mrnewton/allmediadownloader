@@ -15,14 +15,22 @@ const LONGEST: usize = 100;
 /// The most of a host or a folder that leaves room for the sentence.
 const NAME_MAX: usize = 28;
 
-/// The sentence for a failure. `host` is the server the `link` names, and
-/// `folder` the one its file was to go to, as shown.
+/// The folder that the file of a failed download was to go to.
+#[derive(Clone, Copy)]
+pub(super) struct Place<'a> {
+    /// As it is shown.
+    pub(super) folder: &'a str,
+    /// The download has begun there, and can go to no other.
+    pub(super) is_kept: bool,
+}
+
+/// The sentence for a failure. `host` is the server the `link` names.
 pub(super) fn sentence(
     kind: Option<FailureKind>,
     facts: &FailureFacts,
     link: &str,
     host: Option<&str>,
-    folder: &str,
+    place: Place<'_>,
 ) -> String {
     use FailureKind as K;
     let who = host.map_or_else(|| "The server".to_owned(), short);
@@ -76,9 +84,14 @@ pub(super) fn sentence(
                 let space = missing.map_or_else(|| "some space".to_owned(), at_least);
                 format!("Not enough space on the disk. Free up {space}, then retry.")
             }
+            // The settings would change nothing for this one.
+            _ if place.is_kept => format!(
+                "Can’t write to {} any more. Make it writable, or add the link again.",
+                short(place.folder)
+            ),
             _ => format!(
                 "Can’t write to {}. Choose another folder in Settings.",
-                short(folder)
+                short(place.folder)
             ),
         },
         Some(K::Internal) if facts.page_not_understood => {
@@ -194,9 +207,13 @@ mod tests {
 
     const LINK: &str = "https://example.com/watch/1";
     const HOST: Option<&str> = Some("example.com");
+    const PLACE: Place<'_> = Place {
+        folder: "~/Downloads",
+        is_kept: false,
+    };
 
     fn said(kind: FailureKind, facts: &FailureFacts) -> String {
-        sentence(Some(kind), facts, LINK, HOST, "~/Downloads")
+        sentence(Some(kind), facts, LINK, HOST, PLACE)
     }
 
     fn facts(learn: impl FnOnce(&mut FailureFacts)) -> FailureFacts {
@@ -371,7 +388,7 @@ mod tests {
         }
         // Saved by a version that did not know kinds.
         let none = FailureFacts::default();
-        assert_eq!(sentence(None, &none, LINK, HOST, "~/Downloads"), UNKNOWN);
+        assert_eq!(sentence(None, &none, LINK, HOST, PLACE), UNKNOWN);
     }
 
     #[test]
@@ -396,7 +413,7 @@ mod tests {
         ] {
             let none = FailureFacts::default();
             assert_eq!(
-                sentence(Some(FailureKind::Drm), &none, link, HOST, "~"),
+                sentence(Some(FailureKind::Drm), &none, link, HOST, PLACE),
                 format!("{what} DRM-protected and can’t be downloaded."),
                 "{link}"
             );
@@ -458,6 +475,19 @@ mod tests {
     }
 
     #[test]
+    fn a_download_that_has_begun_is_not_sent_to_the_settings() {
+        let place = Place {
+            is_kept: true,
+            ..PLACE
+        };
+        let facts = disk(DiskProblem::NoPermission);
+        assert_eq!(
+            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place),
+            "Can’t write to ~/Downloads any more. Make it writable, or add the link again."
+        );
+    }
+
+    #[test]
     fn a_full_disk_is_not_the_folders_fault() {
         let is_folder = |kind, facts: FailureFacts| is_about_folder(Some(kind), &facts);
         for problem in [
@@ -501,7 +531,7 @@ mod tests {
         let link = "https://bob:hunter2@media.example.com/watch?token=tok3n#frag";
         let host = crate::format::host(link);
         for (kind, facts, _) in every_kind() {
-            let text = sentence(Some(kind), &facts, link, host.as_deref(), "~/Downloads");
+            let text = sentence(Some(kind), &facts, link, host.as_deref(), PLACE);
             for secret in ["bob", "hunter2", "tok3n", "token", "frag", "?", "@", "://"] {
                 assert!(!text.contains(secret), "{text}");
             }
@@ -513,8 +543,10 @@ mod tests {
         let host = format!("{}.cdn.example.com", "a".repeat(200));
         let folder = format!("/Volumes/{}/Downloads", "Müller ".repeat(40));
         for (kind, facts, _) in every_kind() {
-            for host in [HOST, Some(host.as_str()), None] {
-                let text = sentence(Some(kind), &facts, LINK, host, &folder);
+            for (host, is_kept) in [(HOST, false), (Some(host.as_str()), true), (None, false)] {
+                let folder = &folder;
+                let place = Place { folder, is_kept };
+                let text = sentence(Some(kind), &facts, LINK, host, place);
                 assert!(text.chars().count() <= LONGEST, "too long: {text}");
                 assert!(text.ends_with('.'), "{text}");
                 assert!(!text.contains('\'') && !text.contains('!'), "{text}");

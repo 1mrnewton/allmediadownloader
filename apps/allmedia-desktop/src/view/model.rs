@@ -231,7 +231,10 @@ impl Row {
             &details.facts,
             &self.job.url,
             host.as_deref(),
-            own.as_deref().unwrap_or(folder),
+            failures::Place {
+                folder: own.as_deref().unwrap_or(folder),
+                is_kept: details.keeps_folder,
+            },
         ))
     }
 
