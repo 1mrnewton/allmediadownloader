@@ -140,6 +140,12 @@ impl<'a> Stream<'a> {
     }
 
     fn finish(&mut self, which: impl Fn(&Lane) -> bool) -> Result<(), Refused> {
+        if self.over {
+            // How long the last sound lasts says something of the last picture.
+            for lane in &mut self.lanes {
+                lane.flush(&mut self.common)?;
+            }
+        }
         let mut lanes = self.lanes.iter_mut().filter(|lane| which(lane));
         lanes.try_for_each(|lane| lane.finish(self.over, &mut self.common))
     }

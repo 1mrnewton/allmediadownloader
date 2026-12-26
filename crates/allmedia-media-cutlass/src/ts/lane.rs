@@ -318,7 +318,7 @@ impl Lane {
     }
 
     /// The PES packet that is on its way is over.
-    fn flush(&mut self, common: &mut Common) -> Result<(), Refused> {
+    pub(crate) fn flush(&mut self, common: &mut Common) -> Result<(), Refused> {
         let mut whole = Vec::new();
         self.assembler.flush(&mut |pes| whole.extend(pes));
         whole

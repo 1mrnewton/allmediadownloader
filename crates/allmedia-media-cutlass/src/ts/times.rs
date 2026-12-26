@@ -155,6 +155,8 @@ struct Span {
     second: Option<i64>,
     /// The furthest that two in a row are apart, unless one is missing there.
     step: Option<i64>,
+    /// How long what has the last of them lasts, once that is known.
+    lasts: i64,
     /// The first and the last moment something of it is shown, from the first
     /// time on, as far as it says that.
     shown: Option<(i64, i64)>,
@@ -184,6 +186,11 @@ impl Span {
             .is_none_or(|second| (-ROUNDING..=JOINED).contains(&second))
     }
 
+    /// When the last of them ends, as far as that is known.
+    fn ends(&self) -> u64 {
+        moved(self.last, self.lasts)
+    }
+
     /// When the first of them is shown.
     fn opens(&self) -> u64 {
         moved(self.first, self.shown.map_or(0, |(first, _)| first))
@@ -203,6 +210,7 @@ impl Span {
     fn link(&self, next: &Span) -> Link {
         let step = distance(self.last, next.first);
         let most = self.step.map_or(JOINED, |step| 2 * step + ROUNDING);
+        let most = most.max(self.lasts + ROUNDING);
         match step {
             _ if step < -ROUNDING => Link::Back,
             _ if step > most => Link::Unknown,
@@ -333,7 +341,7 @@ impl Line {
             span.second.get_or_insert(step);
             let is_step = (1..=JOINED).contains(&step);
             span.step = span.step.max(is_step.then_some(step));
-            span.last = time;
+            (span.last, span.lasts) = (time, 0);
             return;
         }
         if spans.len() >= FILES {
@@ -347,8 +355,17 @@ impl Line {
             most: 0,
             second: None,
             step: None,
+            lasts: 0,
             shown: None,
         });
+    }
+
+    /// Takes how long the sound lasts that has the last time of a file.
+    fn lasts(&mut self, which: Which, Heard { time, file }: Heard, lasts: i64) {
+        let mut spans = self.spans[which as usize].iter_mut().rev();
+        if let Some(span) = spans.find(|span| (span.file, span.last) == (file, time)) {
+            span.lasts = lasts;
+        }
     }
 
     /// What one of the streams had in a file.
@@ -434,12 +451,13 @@ impl Line {
             }
             last = span;
         }
-        Some(time::unwrap(last.last, near))
+        Some(time::unwrap(last.ends(), near))
     }
 
-    /// The last time that one of the streams had.
+    /// When the last that one of the streams had ends.
     pub(crate) fn reached(&self, which: Which) -> Option<i64> {
-        Some(time::unwrap(self.heard[which as usize]?.time, self.at?))
+        let last = self.spans[which as usize].back()?;
+        Some(time::unwrap(last.ends(), self.at?))
     }
 }
 
@@ -558,6 +576,7 @@ impl Times {
             if !self.signs.iter().any(is_it) {
                 self.starts(time, pes.pts, pes.position, line);
             }
+            line.lasts(self.which, Heard { time, file }, lasts.unwrap_or(0));
             self.settle(Some(time), line, out)?;
         } else if self.waiting.is_empty() {
             out.push(part.map(|pes| with(pes, None, None)));
@@ -598,7 +617,7 @@ impl Times {
                 next_sign: next_time.map(|time| self.sign(later, time, pes.position, line)),
                 time,
                 next: next_time,
-                after: rival.and(next.or(third)),
+                after: rival.and(third.or(next)),
                 over: next.is_none(),
                 is_new_file: self.file != pes.position,
                 lasts: untimed.fold(lasts, |sum, (part, lasts)| match part {
@@ -932,6 +951,7 @@ impl Times {
                 sound.goes_on()
                     && distance(sound.first, around.time) > NEAR
                     && is_one_bit_off(around.time, is_with_it)
+                    && !(sound.second.is_none() && around.is_paced_from(around.time, sound.first))
             })
     }
 
@@ -948,7 +968,10 @@ impl Times {
         let show = sign.show.filter(|_| self.may_be_new(around, line))?;
         let sound = line.span(Which::Sound, sign.file)?;
         // It is no measure when it is wrong itself.
-        let sound = sound.goes_on().then_some(sound.first)?;
+        let is_told = sound.second.is_some()
+            || show == around.time
+            || sign.is_off(sound.first) < sign.is_off(show);
+        let sound = (is_told && sound.goes_on()).then_some(sound.first)?;
         let is_with_it = |show| distance(show, sound).abs() <= ROUNDING;
         let is_wrong = distance(show, sound).abs() > NEAR && is_one_bit_off(show, is_with_it);
         // When the next picture is with this one, it is the sound that is wrong.
@@ -1057,8 +1080,13 @@ impl Times {
         if is_among(around.time, NEAR) {
             return Told::Is(true);
         }
-        let was_among = around.over && is_one_bit_off(around.time, |time| is_among(time, SECOND));
-        match was_among {
+        // Nor does a slide say whether the clock went on to the next file. But one
+        // bit has the sound go on into that, and start with the picture.
+        let next = around.lasts_until_next();
+        let is_right = |time| {
+            is_among(time, SECOND) && (around.over || next.is_some_and(|next| is_same(time, next)))
+        };
+        match is_one_bit_off(around.time, is_right) {
             true => Told::Is(false),
             false => Told::Nothing,
         }
@@ -1291,16 +1319,16 @@ impl Times {
     /// Whether a time is nowhere near its neighbours, nor any time the other
     /// stream has around it.
     fn is_lost(&self, around: &Around, line: &Line) -> bool {
-        let (other, most) = match self.which {
-            Which::Picture => (Which::Sound, MINUTE),
-            Which::Sound => (Which::Picture, NEAR),
+        let other = match self.which {
+            Which::Picture => Which::Sound,
+            Which::Sound => Which::Picture,
         };
         let file = around.sign.file;
-        let is_near = |from: u64| distance(from, around.time).abs() <= most;
+        let is_near = |from: u64| distance(from, around.time).abs() <= MINUTE;
         !around.is_alone()
             && !self.at.is_some_and(is_near)
             && !around.next.is_some_and(is_near)
-            && !line.covers(other, file, |other| other.has(around.time, most))
+            && !line.covers(other, file, |other| other.has(around.time, MINUTE))
     }
 
     /// The time with the one bit put right that brings it where it belongs.
@@ -1581,6 +1609,18 @@ fn is_the_right_first(this: &Sign, next: &Sign, sound: Option<&Span>, after: Opt
 }
 
 impl Around {
+    /// Whether the next picture comes after one with this time rather than after
+    /// one with the other, by how long it is until the one after that. It says
+    /// which is right where there is no second sound to do so.
+    fn is_paced_from(&self, this: u64, other: u64) -> bool {
+        let Some(next) = self.next else {
+            return false;
+        };
+        let pace = self.after.map_or(0, |after| distance(next, after));
+        let off = |from: u64| (distance(from, next) - pace).abs();
+        off(this) < off(other)
+    }
+
     /// Whether nothing is known of the other stream.
     fn is_alone(&self) -> bool {
         self.sign.others().next().is_none()
