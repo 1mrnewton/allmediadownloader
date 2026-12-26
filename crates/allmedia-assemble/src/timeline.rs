@@ -144,6 +144,9 @@ pub(crate) fn lay_out(
     // No time in a file is below zero. What starts before the stream does,
     // as the sound of a cut often does, moves everything back by as much.
     let lead = (-earliest).max(0.0);
+    if let Some(&(index, _)) = timed.iter().find(|(_, times)| times.room < lead) {
+        return not_laid_out(index, parts);
+    }
     let bytes: u64 = (timed.iter())
         .filter_map(|(index, _)| parts[*index].pieces())
         .map(|pieces| pieces.bytes)
@@ -231,6 +234,9 @@ struct Times<'a> {
     /// pieces don't tell, when they start again where the manifest has no
     /// new period, or when a period goes on while the next one plays.
     earliest: Option<f64>,
+    /// How many seconds more can be added to every time before one of them
+    /// needs more digits than there is place for.
+    room: f64,
 }
 
 impl<'a> Times<'a> {
@@ -251,6 +257,7 @@ impl<'a> Times<'a> {
             segments: Vec::with_capacity(pieces.segments.len()),
             tracks,
             earliest: None,
+            room: f64::INFINITY,
         };
         let is_cut = pieces.periods.len() > 1;
         let mut periods = pieces.periods.iter().peekable();
@@ -266,12 +273,13 @@ impl<'a> Times<'a> {
             is_known &= shift.is_some() && !found.is_empty();
             let shift = shift.unwrap_or_default();
             for fragment in found {
-                let Some(time) = fragment.seconds() else {
+                let Some((time, room)) = fragment.seconds().zip(fragment.room()) else {
                     is_known = false;
                     continue;
                 };
                 let time = time + shift;
                 earliest = earliest.min(time);
+                times.room = times.room.min(room - shift);
                 let over = fragment.most_covered().map(|covered| time + covered);
                 // One that doesn't start later than the one before is taken
                 // for damage by a backend.
@@ -358,6 +366,18 @@ impl Fragment {
         self.in_seconds(self.time?.ticks as f64)
     }
 
+    /// How many seconds its time can be moved on by, less one tick for the
+    /// rounding.
+    fn room(&self) -> Option<f64> {
+        let time = self.time?;
+        let most = if time.is_wide {
+            u64::MAX
+        } else {
+            u32::MAX.into()
+        };
+        self.in_seconds(most.saturating_sub(time.ticks) as f64 - 1.0)
+    }
+
     /// For how many seconds from its start no other fragment may start: as
     /// long as it lasts, less [`OVER`] of its samples.
     fn most_covered(&self) -> Option<f64> {
@@ -375,8 +395,13 @@ impl Fragment {
         if more == 0 {
             return Ok(None);
         }
-        let ticks = i128::from(time.ticks) + more;
-        let no_room = || io::Error::other("a time in the stream has no room for its new value");
+        // Nothing is moved to before zero, but for the rounding.
+        let ticks = (i128::from(time.ticks) + more).max(0);
+        // Looked at before, with `room`.
+        let no_room = || {
+            let why = "a time in the stream has no room for its new value";
+            io::Error::new(io::ErrorKind::InvalidData, why)
+        };
         let bytes = if time.is_wide {
             u64::try_from(ticks)
                 .map_err(|_| no_room())?
@@ -948,6 +973,69 @@ mod tests {
     }
 
     #[test]
+    fn a_time_that_would_not_fit_is_found_before_anything_is_written() {
+        let home = Home::new("room");
+        // 32 bits last for 429 seconds of this clock.
+        const FINE: u32 = 10_000_000;
+        let track = |name, input, starts: &[u64], is_wide, periods: &[_]| {
+            let segments: Vec<_> = (starts.iter())
+                .map(|start| segment(1, *start, is_wide))
+                .collect();
+            home.track(name, input, (Some(init(1, FINE)), &segments), periods)
+        };
+        let written = || home.0.join("v-joined").exists() || home.0.join("a-joined").exists();
+        let late = [(0, 0.0, 0.0), (1, 500.0, 500.0)];
+        let both = |is_wide| {
+            vec![
+                track("v", picture(), &[0, 0], true, &late),
+                track("a", sound(), &[0, 0], is_wide, &late),
+            ]
+        };
+        let mut calls = 0;
+        let refused = lay_out(both(false), |_| {
+            calls += 1;
+            true
+        });
+        assert!(matches!(refused, Err(Refused::OutOfStep(1))), "{refused:?}");
+        assert!(calls == 0 && !written());
+        let laid = lay_out(both(true), |_| true).expect("room for it");
+        assert_eq!(times(&laid[1]), [0, 5_000_000_000]);
+        fs::remove_file(home.0.join("v-joined")).expect("there");
+        fs::remove_file(home.0.join("a-joined")).expect("there");
+
+        // With one period a backend joins it as it is. The sound begins a
+        // second early, which moves everything.
+        let last = u64::from(u32::MAX) - 5;
+        let parts = vec![
+            track("v", picture(), &[0, last], false, &[(0, 0.0, 0.0)]),
+            track("a", sound(), &[0, 9], false, &[(0, 0.0, -1.0)]),
+        ];
+        assert_eq!(lay_out(parts.clone(), |_| true).expect("left"), parts);
+        assert!(!written());
+    }
+
+    #[test]
+    fn a_clock_with_very_large_numbers_starts_at_zero() {
+        // More digits than a time in seconds keeps: it rounds.
+        let home = Home::new("large");
+        let since_1970 = 17_000_000_000_000_003;
+        let track = |name, input| {
+            let segments = [segment(1, since_1970, true)];
+            let start = since_1970 as f64 / 1e7;
+            let periods = [(0, 0.0, -start - 1e-6)];
+            home.track(
+                name,
+                input,
+                (Some(init(1, 10_000_000)), &segments),
+                &periods,
+            )
+        };
+        let laid = lay_out(vec![track("v", picture()), track("a", sound())], |_| true);
+        let laid = laid.expect("in step");
+        assert!(times(&laid[0])[0] < 20 && times(&laid[0]) == times(&laid[1]));
+    }
+
+    #[test]
     fn a_complete_file_stays_where_it_is() {
         let home = Home::new("lone");
         let plain = [init(1, 1000), boxed(b"mdat", &[b"data"])].concat();
@@ -1009,6 +1097,7 @@ mod tests {
             samples: 0,
             ticks: Some(0),
         };
+        assert_eq!(narrow.room(), Some(0.004));
         assert!(narrow.moved(0.005).expect("fits").is_some());
         assert!(narrow.moved(0.006).is_err());
         assert!(narrow.moved(0.0).expect("nothing to do").is_none());
