@@ -15,6 +15,7 @@ mod gdrive;
 mod github;
 mod gitlab;
 mod instagram;
+mod items;
 mod mediafire;
 mod onedrive;
 mod pinterest;

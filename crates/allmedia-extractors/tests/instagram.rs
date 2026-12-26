@@ -102,7 +102,7 @@ async fn pictures_and_carousels() {
     assert_eq!(list.entries.len(), 4);
     assert!(matches!(
         &list.entries[1],
-        PlaylistEntry::Media(info) if info.id == "CxAmPlE0004-2"
+        PlaylistEntry::Media(info) if info.id == "CxAmPlE0004-3000000000000000042"
     ));
     assert!(matches!(&list.entries[2], PlaylistEntry::Url { .. }));
 }
