@@ -223,6 +223,7 @@ pub(crate) fn children(
         path.push(index);
         let mut child = JobMeta {
             selector: meta.selector.clone(),
+            sort_in: meta.sort_in.clone(),
             member: Some(Member {
                 parent: rec.id,
                 siblings,

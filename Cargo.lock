@@ -123,6 +123,7 @@ dependencies = [
  "allmedia-stream",
  "allmedia-testkit",
  "cutlass-isobmff",
+ "idna",
  "percent-encoding",
  "rusqlite",
  "serde",

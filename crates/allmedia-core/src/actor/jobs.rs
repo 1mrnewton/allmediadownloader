@@ -11,7 +11,12 @@ use allmedia_store::{JobId, JobRecord, JobState};
 use tokio::{task::JoinSet, time::Instant};
 use tracing::{info, warn};
 
-use super::{Actor, EVENTS_PER_TICK, Entry, Phase, expand::News, save::Part};
+use super::{
+    Actor, EVENTS_PER_TICK, Entry, Phase,
+    expand::News,
+    save::Part,
+    timetable::{expected_name, sort, sort_in},
+};
 use crate::{
     AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
     choice::{Offer, Offering},
@@ -35,6 +40,9 @@ const LOOKS: Duration = Duration::from_secs(5);
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
         let added = self.add_one(req, None, true).await;
+        if added.is_ok() {
+            self.note_more_to_do();
+        }
         self.schedule().await;
         added
     }
@@ -50,6 +58,7 @@ impl Actor {
         }
         if jobs.iter().any(Result::is_ok) {
             self.next_batch = number.saturating_add(1);
+            self.note_more_to_do();
         }
         self.schedule().await;
         Batch { number, jobs }
@@ -77,10 +86,13 @@ impl Actor {
         meta.ask = req.ask == Ask::Always;
         meta.ask_as_set = req.ask == Ask::AsSet;
         meta.no_expand = !req.expand;
+        let downloads = self.preferences.folder();
+        if req.dir.is_none() {
+            meta.sort_in = sort_in(&self.timetable, downloads);
+        }
         let mut rec = JobRecord::new(
             url.as_str(),
-            req.dir
-                .unwrap_or_else(|| self.preferences.folder().to_owned()),
+            req.dir.unwrap_or_else(|| downloads.to_owned()),
         );
         rec.headers = req.headers;
         rec.filename = req
@@ -93,6 +105,8 @@ impl Actor {
         if req.paused {
             rec.state = JobState::Paused;
         }
+        let name = expected_name(&rec, &meta);
+        sort(&self.timetable, &meta, &mut rec, &name);
         rec.meta = meta.to_json();
         self.store.insert_job(rec.clone()).await?;
 
@@ -118,6 +132,8 @@ impl Actor {
         if !entry.rec.state.can_pause() {
             return Err(CoreError::NotAllowed("this download can't be paused now"));
         }
+        self.forget_start_now(id).await;
+        let entry = self.visible_mut(id)?;
         match &mut entry.run {
             None => self.set_state(id, JobState::Paused).await,
             Some(run) => match &run.phase {
@@ -257,7 +273,8 @@ impl Actor {
                 "this download has begun, and stays in its folder",
             ));
         }
-        if entry.folder() == folder {
+        let is_same = entry.folder() == folder;
+        if is_same && entry.meta.sort_in.is_none() {
             return Ok(());
         }
         // An older place that is written late would undo this.
@@ -275,17 +292,20 @@ impl Actor {
         entry.rec.filename = name;
         // The leave was for a file in the old folder. Nobody has said
         // anything about one that is in this.
-        entry.replace = false;
-        if let Some(old) = entry.rec.dest.take() {
+        entry.replace &= is_same;
+        // The user has chosen, so this no longer goes by the category.
+        entry.meta.sort_in = None;
+        let old = entry.rec.dest.take();
+        if old.is_some() {
             entry.meta.released = false;
             entry.meta.wanted_name = None;
-            let had_parts = entry.rec.resume.take().is_some();
-            entry.read_ranges();
-            self.save_meta(id).await;
-            if had_parts {
-                self.save(id, Part::Progress).await;
-                remove_work_folder(work_path(&old, id)).await;
-            }
+        }
+        let had_parts = old.is_some() && entry.rec.resume.take().is_some();
+        entry.read_ranges();
+        self.save_meta(id).await;
+        if let Some(old) = old.filter(|_| had_parts) {
+            self.save(id, Part::Progress).await;
+            remove_work_folder(work_path(&old, id)).await;
         }
         self.announce(id);
         Ok(())
