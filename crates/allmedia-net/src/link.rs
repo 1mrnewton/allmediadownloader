@@ -43,6 +43,10 @@ fn may_hold_a_login(url: &Url) -> bool {
     has_at(url.query()) || has_at(url.fragment())
 }
 
+fn has_login(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
 impl fmt::Display for ShortUrl<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self(url) = self;
@@ -63,13 +67,18 @@ impl fmt::Display for ShortUrl<'_> {
                 None => f.write_str(url.path()),
             };
         }
-        write!(f, "{}:", url.scheme())?;
-        if let Some(host) = url.host_str() {
-            write!(f, "//{host}")?;
-        }
         // `https://me:12#ss@host/` is read as the host `me` and the port 12.
         // With a path before the `#` it can't be: a `/` ends the server too.
-        let is_cut = url.path() == "/" && may_hold_a_login(url);
+        // A `socks5` link and the like has no path where an `https` one gets
+        // a `/`.
+        let is_cut = matches!(url.path(), "" | "/") && may_hold_a_login(url);
+        write!(f, "{}:", url.scheme())?;
+        match url.host_str() {
+            // `me:p@ss#x@host`: what is read as the host is of the password.
+            Some(_) if is_cut && has_login(url) => return f.write_str("//…"),
+            Some(host) => write!(f, "//{host}")?,
+            None => {}
+        }
         match url.port() {
             Some(_) if is_cut => f.write_str(":…")?,
             Some(port) => write!(f, ":{port}")?,
@@ -132,6 +141,20 @@ mod tests {
             let shown = short(link);
             assert!(shown.ends_with("://me:…/"), "{shown}");
         }
+        for link in [
+            "socks5://me:12#ss@proxy.example:1080",
+            "socks5://me:12?ss@proxy.example:1080",
+        ] {
+            assert_eq!(short(link), "socks5://me:…", "{link}");
+        }
+        for link in ["https://me:p@ss#x@h/", "socks5://me:p@12:34?x@h:1080"] {
+            let shown = short(link);
+            assert!(shown.ends_with("://…"), "{shown}");
+        }
+        assert_eq!(
+            short("socks5://proxy.example:1080"),
+            "socks5://proxy.example:1080"
+        );
         // An address in a query is nothing unusual, and the link stays clear.
         assert_eq!(
             short("https://files.example:8443/f?for=me@mail.example"),
