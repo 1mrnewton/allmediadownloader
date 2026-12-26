@@ -120,6 +120,27 @@ Read in the sources of `tray-icon` 0.29.0, `muda` 0.22.3, `ksni` 0.3.9 and
 - `ksni` returns an error from `spawn` if there is no tray to show the icon.
 - 0.4 is built on zbus 6 and gpui on zbus 5. 0.3.9 shares the one gpui brings.
 
+## New crates
+
+What this crate adds to the lock file, with the licences from their manifests.
+All fit the dependency policy.
+
+| Crate | Licence | For |
+|---|---|---|
+| `tray-icon` 0.29.0 | MIT OR Apache-2.0 | macOS, Windows: the icon |
+| `muda` 0.22.3 | Apache-2.0 OR MIT | macOS, Windows: the menu, by `tray-icon` |
+| `ksni` 0.3.9 | Unlicense | Linux: the icon and the menu |
+| `arc-swap` 1.9.5 | MIT OR Apache-2.0 | below `ksni` |
+| `crossbeam-channel` 0.5.17 | MIT OR Apache-2.0 | below `muda` and `tray-icon` |
+| `dpi` 0.1.2 | Apache-2.0 AND MIT | below `muda` |
+| `keyboard-types` 0.8.3 | MIT OR Apache-2.0 | below `muda` |
+| `objc2-core-graphics` 0.3.2 | Zlib OR Apache-2.0 OR MIT | below `tray-icon` |
+| `pastey` 0.2.4 | MIT OR Apache-2.0 | below `ksni` |
+| `task-local` 0.1.1 | MIT OR Apache-2.0 | below `ksni` |
+
+`objc2`, `objc2-app-kit`, `objc2-core-foundation` and `windows-registry` are
+named in `Cargo.toml` too, and were in the lock file before.
+
 ## Not tried yet
 
 - Windows and Linux as a whole: they compile, and what they share with macOS is
