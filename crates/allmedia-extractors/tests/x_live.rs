@@ -62,6 +62,8 @@ async fn public_video_its_file_and_a_picture_post() {
         streams.iter().all(|f| f.kind == FormatKind::AudioOnly),
         "{streams:?}"
     );
+    let bitrates: Vec<_> = streams.iter().map(|f| f.tbr_kbps).collect();
+    assert_eq!(bitrates, [32, 64, 128].map(Some));
     for file in &files {
         assert!(file.width.is_some() && file.height.is_some(), "{file:?}");
         assert!(file.tbr_kbps.is_some(), "{file:?}");
