@@ -427,27 +427,39 @@ fn shorten(name: &str, max: usize) -> String {
 /// what the file is, and have one usual extension. Not in it, on purpose:
 /// `application/octet-stream` says nothing, `text/html` is as often an error
 /// page as a file, and with `text/plain` a `README` is right as it is.
-const EXTENSIONS: [(&str, &str); 24] = [
+///
+/// Some types have a second name, older or simply wrong, that servers use as
+/// well.
+const EXTENSIONS: &[(&str, &str)] = &[
     ("video/mp4", ".mp4"),
     ("video/webm", ".webm"),
     ("video/x-matroska", ".mkv"),
     ("video/quicktime", ".mov"),
     ("audio/mpeg", ".mp3"),
+    ("audio/mp3", ".mp3"),
     ("audio/mp4", ".m4a"),
+    ("audio/x-m4a", ".m4a"),
     ("audio/ogg", ".ogg"),
     ("audio/flac", ".flac"),
     ("audio/x-flac", ".flac"),
     ("audio/wav", ".wav"),
     ("audio/x-wav", ".wav"),
     ("image/jpeg", ".jpg"),
+    ("image/jpg", ".jpg"),
+    ("image/pjpeg", ".jpg"),
     ("image/png", ".png"),
+    ("image/x-png", ".png"),
     ("image/gif", ".gif"),
     ("image/webp", ".webp"),
+    ("image/avif", ".avif"),
+    ("image/svg+xml", ".svg"),
     ("application/pdf", ".pdf"),
+    ("application/x-pdf", ".pdf"),
     ("application/epub+zip", ".epub"),
     ("application/zip", ".zip"),
     ("application/x-zip-compressed", ".zip"),
     ("application/gzip", ".gz"),
+    ("application/x-gzip", ".gz"),
     ("application/x-7z-compressed", ".7z"),
     ("application/vnd.rar", ".rar"),
     ("application/x-rar-compressed", ".rar"),
@@ -861,8 +873,14 @@ mod tests {
             ("download", Some("application/pdf"), "download.pdf"),
             ("v1.0 final cut", Some("audio/mpeg"), "v1.0 final cut.mp3"),
             ("_CON", Some("image/png"), "_CON.png"),
+            ("1001", Some("image/png"), "1001.png"),
+            ("1001", Some("image/x-png"), "1001.png"),
+            ("1001", Some("image/jpg"), "1001.jpg"),
+            ("1001", Some("application/x-pdf"), "1001.pdf"),
             // The name has one, right or wrong.
             ("clip.webm", Some("video/mp4"), "clip.webm"),
+            ("photo.jpeg", Some("image/jpeg"), "photo.jpeg"),
+            ("PHOTO.PNG", Some("image/png"), "PHOTO.PNG"),
             ("a.tar.gz", Some("application/gzip"), "a.tar.gz"),
             ("report.2024", Some("application/pdf"), "report.2024"),
             // Types that don't say what the file is.

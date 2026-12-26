@@ -124,6 +124,40 @@ async fn extended_name_that_cannot_be_read_leaves_the_plain_one() {
 }
 
 #[tokio::test]
+async fn a_name_encoded_in_the_plain_form() {
+    for (value, wanted) in [
+        ("encoded%20name%20(1).zip", "encoded name (1).zip"),
+        ("=?UTF-8?B?w6l0w6kuemlw?=", "été.zip"),
+        ("=?ISO-8859-1?Q?na=EFve_1.zip?=", "naïve 1.zip"),
+        ("100%.zip", "100%.zip"),
+    ] {
+        let header = format!("attachment; filename=\"{value}\"");
+        assert_eq!(from_header(header).await, wanted, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_decoded_name_is_no_path() {
+    for value in [
+        "filename=\"../../x\"",
+        "filename=\"..%2F..%2Fx\"",
+        "filename=\"..%5C..%5Cx\"",
+        "filename=\"=?UTF-8?B?Li4vLi4veA==?=\"",
+        "filename=\"=?UTF-8?Q?..=2F..=2Fx?=\"",
+        "filename*=UTF-8''..%2F..%2Fx",
+    ] {
+        assert_eq!(from_header(value).await, "_.._x", "{value}");
+    }
+    // Nor does it bring what a disk refuses, or hide what the file is.
+    let header = "attachment; filename=\"a%00b%0D%0A%3A.zip\"";
+    assert_eq!(from_header(header).await, "a_b___.zip");
+    let header = "attachment; filename=\"exe.%E2%80%AEgpj.exe\"";
+    assert_eq!(from_header(header).await, "exe.gpj.exe");
+    let header = "attachment; filename=\"=?UTF-8?Q?=2E=2E?=\"";
+    assert_eq!(from_header(header).await, "from-link.bin");
+}
+
+#[tokio::test]
 async fn quotes_in_the_wrong_places() {
     let header = "attachment; filename*=\"UTF-8''na%C3%AFve.zip\"";
     assert_eq!(from_header(header).await, "naïve.zip");
