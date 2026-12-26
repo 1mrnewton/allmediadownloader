@@ -202,6 +202,24 @@ impl FormatSheet {
         formats.map(|format| format.format.to_string()).collect()
     }
 
+    /// Why each of several videos can't be ticked now.
+    pub(crate) fn reasons(&self) -> Vec<Option<Reason>> {
+        let videos = 0..self.offer.videos().len();
+        videos.map(|ix| self.why_not(ix).cloned()).collect()
+    }
+
+    /// The names of several videos.
+    pub(crate) fn videos_named(&self) -> Vec<String> {
+        let videos = self.offer.videos().iter();
+        videos.map(|video| video.title.to_string()).collect()
+    }
+
+    /// The two lines of the header.
+    pub(crate) fn heading(&self) -> (String, String) {
+        let title = words::heading(&self.offer);
+        (title.to_string(), words::under_heading(&self.offer))
+    }
+
     /// What each preset says it gives.
     pub(crate) fn facts(&self) -> Vec<String> {
         let presets = self.offer.presets.iter();
@@ -331,6 +349,43 @@ impl FormatSheet {
         }
     }
 
+    /// Only these of several videos are left to be asked about, by their
+    /// items. What is chosen for them stays.
+    pub(crate) fn keep(&mut self, items: &[usize], cx: &mut Context<Self>) {
+        let mut left = self.offer.clone();
+        left.keep(items);
+        self.chosen = self.chosen.renewed(&self.offer, &left, self.default);
+        self.offer = left;
+        self.since = Instant::now();
+        self.cursor = 0;
+        cx.notify();
+    }
+
+    /// These of several videos can't be had with this preset, each for its
+    /// own reason. Their rows say so for as long as it is chosen, and `text`
+    /// says it at the top. With another preset they are what they were.
+    pub(crate) fn refuse_some(
+        &mut self,
+        preset: Preset,
+        refused: Vec<(usize, Reason)>,
+        text: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut presets = self.offer.presets.iter();
+        let Some(at) = presets.position(|offered| offered.preset == preset) else {
+            return;
+        };
+        for (item, reason) in refused {
+            self.offer.bar_video(item, at, reason);
+        }
+        if self.chosen.preset() == Some(at) {
+            self.set_message(Some(Message::Refused(text.into())), cx);
+        } else {
+            // The words are about the preset before.
+            self.set_busy(false, cx);
+        }
+    }
+
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();
@@ -428,6 +483,11 @@ impl FormatSheet {
         self.change(change);
         // The message comes and goes above the rows and moves them.
         self.to_reveal |= said(self) != before;
+        // With another preset the row that the keyboard is on may not be there
+        // to be ticked.
+        if self.cursor > 0 && self.why_not(self.cursor - 1).is_some() {
+            self.cursor = 0;
+        }
     }
 
     /// The choice, if it can be downloaded now.
@@ -533,7 +593,11 @@ impl FormatSheet {
     }
 
     fn has_videos(&self) -> bool {
-        self.offer.videos().iter().any(|v| v.reason.is_none())
+        self.chosen.has_videos(&self.offer)
+    }
+
+    fn why_not(&self, video: usize) -> Option<&Reason> {
+        self.chosen.why_not(&self.offer, video)
     }
 
     fn give_back(&mut self, window: &mut Window, cx: &mut App) {
@@ -582,7 +646,8 @@ impl FormatSheet {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let in_list = self.list.is_focused(window);
+        // Where nothing can be ticked, another quality is what is left to do.
+        let in_list = self.list.is_focused(window) && self.has_videos();
         match event.keystroke.key.as_str() {
             "up" if in_list => self.move_cursor(Move::Up, cx),
             "down" if in_list => self.move_cursor(Move::Down, cx),
@@ -609,7 +674,7 @@ impl FormatSheet {
 
     fn move_cursor(&mut self, to: Move, cx: &mut Context<Self>) {
         let videos = self.offer.videos();
-        let can = |row: &usize| *row == 0 || videos[*row - 1].reason.is_none();
+        let can = |row: &usize| *row == 0 || self.why_not(*row - 1).is_none();
         let next = match to {
             Move::Up => (0..self.cursor).rev().find(can),
             Move::Down => (self.cursor + 1..=videos.len()).find(can),
@@ -770,7 +835,7 @@ impl FormatSheet {
                         )
                     }),
                 Contents::Several(_) => body
-                    .child(self.videos_label(t))
+                    .child(section("Videos", Some(self.selected().into()), t))
                     .child(self.videos(t, window, cx)),
             });
         // The scrollbar lies over the edge of what scrolls and stays.
@@ -1040,13 +1105,13 @@ impl FormatSheet {
             })
     }
 
-    fn videos_label(&self, t: &Theme) -> Div {
-        let selected = format!(
+    /// "12 of 40 selected".
+    pub(crate) fn selected(&self) -> String {
+        format!(
             "{} of {} selected",
-            format::count(self.chosen.ticked()),
+            format::count(self.chosen.ticked(&self.offer)),
             format::count(self.offer.videos().len()),
-        );
-        section("Videos", Some(selected.into()), t)
+        )
     }
 
     /// The box for all of them, then the videos. Only those in sight are
@@ -1091,9 +1156,10 @@ impl FormatSheet {
 
     fn video(&self, ix: usize, ringed: bool, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let video = &self.offer.videos()[ix];
-        let available = video.reason.is_none();
+        let why_not = self.why_not(ix);
+        let available = why_not.is_none();
         let ink = |ink| if available { ink } else { t.text_disabled };
-        let ticked = Check::from(self.chosen.is_ticked(ix));
+        let ticked = Check::from(self.chosen.is_ticked(&self.offer, ix));
         // The box for all is row 0.
         let place = ix + 1;
         row(
@@ -1121,7 +1187,7 @@ impl FormatSheet {
                 .features(features_name())
                 .text_color(ink(t.text_primary)),
         )
-        .child(match &video.reason {
+        .child(match why_not {
             Some(reason) => parts::reason(reason, t),
             None => cell(LIST_COL_DURATION)
                 .justify_end()
@@ -1236,8 +1302,8 @@ impl FormatSheet {
             })
     }
 
-    pub(super) fn primary_label(&self) -> String {
-        match self.chosen.ticked() {
+    pub(crate) fn primary_label(&self) -> String {
+        match self.chosen.ticked(&self.offer) {
             _ if self.message == Some(Message::Expired) => "Read again".to_owned(),
             0 => "Download".to_owned(),
             ticked => format!("Download {}", format::count(ticked)),

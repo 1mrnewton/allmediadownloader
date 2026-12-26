@@ -251,11 +251,17 @@ fn videos(offer: &mut Offer) -> &mut Vec<VideoOffer> {
 }
 
 fn several(n: usize) -> Offer {
+    let fit = Fit {
+        size: Size::Exact(MB),
+        reason: None,
+    };
     let video = |ix: usize| VideoOffer {
+        item: Some(ix),
         key: format!("https://example.com/{ix}"),
         title: SharedString::from(format!("Video {ix}")),
         duration: Some(Duration::from_secs(60)),
-        sizes: vec![Size::Exact(MB); 4],
+        host: None,
+        fits: vec![fit.clone(); 4],
         reason: None,
     };
     Offer {
@@ -706,6 +712,60 @@ fn the_box_for_all_is_empty_mixed_or_ticked(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_a_preset_does_not_give_is_not_ticked_with_it(cx: &mut TestAppContext) {
+    let mut offer = several(3);
+    // The second has no sound of its own, and is twice as large as the
+    // others.
+    let second = &mut videos(&mut offer)[1];
+    second.fits[3].reason = Some(Reason::not_offered());
+    second.fits[0].size = Size::Exact(2 * MB);
+    let mut sheet = open(offer, cx);
+    let answer = |sheet: &mut Harness| {
+        let label = sheet
+            .sheet
+            .read_with(sheet.cx, |sheet, _| sheet.primary_label());
+        (label, sheet.chosen())
+    };
+    let of = |items: &[usize], preset| {
+        let items = items.to_vec();
+        Some(Choice::Items { items, preset })
+    };
+    let every = of(&[0, 1, 2], Preset::Best);
+    assert_eq!(answer(&mut sheet), ("Download 3".to_owned(), every.clone()));
+    // The keyboard stands on it.
+    sheet.keys("tab down down");
+    sheet.click("preset 3");
+    let sounds = ("Download 2".to_owned(), of(&[0, 2], Preset::Audio));
+    assert_eq!(answer(&mut sheet), sounds);
+    sheet.click("video 1");
+    assert_eq!(answer(&mut sheet), sounds, "it can't be ticked");
+    let all = |sheet: &mut Harness| sheet.sheet.read_with(sheet.cx, |sheet, _| sheet.all_box());
+    assert_eq!(all(&mut sheet), crate::ui::Check::On);
+    // It is not on it any more, but on the box for all.
+    sheet.click("preset 3");
+    sheet.keys("tab space");
+    assert_eq!(answer(&mut sheet).1, None);
+    sheet.keys("space");
+    assert_eq!(answer(&mut sheet), sounds);
+    // It was wanted all along.
+    sheet.click("preset 0");
+    assert_eq!(answer(&mut sheet).1, every);
+}
+
+#[gpui::test]
+fn what_the_list_could_not_hold_is_not_part_of_the_answer(cx: &mut TestAppContext) {
+    let mut offer = several(3);
+    // The second row is nothing the core has a number for.
+    let list = videos(&mut offer);
+    (list[1].item, list[2].item) = (None, Some(1));
+    list[1].reason = Some(Reason::not_reached());
+    let mut sheet = open(offer, cx);
+    assert_eq!(sheet.chosen(), items(&[0, 1]));
+    sheet.click("video 2");
+    assert_eq!(sheet.chosen(), items(&[0]));
+}
+
+#[gpui::test]
 fn the_list_is_used_with_the_keyboard(cx: &mut TestAppContext) {
     let mut offer = several(3);
     videos(&mut offer)[1].reason = Some(Reason::Other("Private".into()));
@@ -817,7 +877,7 @@ fn a_fresh_offer_keeps_the_ticks(cx: &mut TestAppContext) {
     let mut fresh = several(4);
     videos(&mut fresh).rotate_right(1);
     sheet.update(|sheet, cx| sheet.set_offer(fresh, cx));
-    assert_eq!(sheet.chosen(), items(&[0, 2, 3]));
+    assert_eq!(sheet.chosen(), items(&[3, 1, 2]));
 }
 
 #[gpui::test]
@@ -875,7 +935,7 @@ fn a_refusal_is_told_when_the_size_is_not_known(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_known_sizes_of_a_list_count_when_space_is_short(cx: &mut TestAppContext) {
     let mut offer = several(3);
-    videos(&mut offer)[2].sizes.clear();
+    videos(&mut offer)[2].fits.clear();
     let mut sheet = open(offer, cx);
     let full = Message::NoSpace {
         disk: "Macintosh HD".into(),
@@ -932,6 +992,54 @@ fn a_choice_that_is_refused_says_why_and_nothing_takes_its_place(cx: &mut TestAp
     sheet.events();
     assert_eq!(sheet.message(), None);
     assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::Audio)));
+}
+
+#[gpui::test]
+fn the_videos_that_are_refused_stay_and_say_why(cx: &mut TestAppContext) {
+    let mut sheet = open(several(4), cx);
+    let look = |sheet: &mut Harness| {
+        sheet.sheet.read_with(sheet.cx, |sheet, _| {
+            (sheet.selected(), sheet.primary_label(), sheet.reasons())
+        })
+    };
+    let text = "2 videos can’t be downloaded in this quality. Pick another one.";
+    let refused = || vec![(1, Reason::NeedsFfmpeg), (3, Reason::not_reached())];
+    // The first is not wanted, and the third has gone on.
+    sheet.click("video 0");
+    sheet.keys("enter");
+    sheet.events();
+    sheet.update(|sheet, cx| {
+        sheet.keep(&[1, 3], cx);
+        sheet.refuse_some(Preset::Best, refused(), text, cx);
+    });
+    assert_eq!(sheet.message().as_deref(), Some(text));
+    let whys = vec![Some(Reason::NeedsFfmpeg), Some(Reason::not_reached())];
+    let none = ("0 of 2 selected".to_owned(), "Download".to_owned(), whys);
+    assert_eq!(look(&mut sheet), none);
+    sheet.keys("enter");
+    assert_eq!(sheet.events(), []);
+
+    // Another quality is another matter, and nothing has to be ticked again.
+    // The keyboard was in the list, where there is nothing left to do.
+    sheet.keys("down");
+    assert_eq!(sheet.message(), None);
+    let two = "2 of 2 selected".to_owned();
+    let free = (two, "Download 2".to_owned(), vec![None, None]);
+    assert_eq!(look(&mut sheet), free);
+    let lower = Choice::Items {
+        items: vec![1, 3],
+        preset: Preset::UpTo(720),
+    };
+    assert_eq!(sheet.chosen(), Some(lower.clone()));
+    sheet.keys("up");
+    assert_eq!(look(&mut sheet), none, "they still say it");
+    assert_eq!(sheet.message(), None, "that was a while ago");
+
+    // Somebody has gone on to another quality before the answer came.
+    sheet.keys("down");
+    sheet.update(|sheet, cx| sheet.refuse_some(Preset::Best, refused(), text, cx));
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.chosen(), Some(lower));
 }
 
 #[gpui::test]

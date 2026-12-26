@@ -292,8 +292,8 @@ fn reason(kind: FailureKind) -> Reason {
         FailureKind::Drm => Reason::Protected,
         FailureKind::NeedsStreams => Reason::Other("Not supported yet".into()),
         FailureKind::Other => Reason::not_offered(),
-        kind if is_for_now(kind) => Reason::Other("Can’t be reached now".into()),
-        _ => Reason::Other("Can’t be downloaded".into()),
+        kind if is_for_now(kind) => Reason::not_reached(),
+        _ => Reason::cannot(),
     }
 }
 

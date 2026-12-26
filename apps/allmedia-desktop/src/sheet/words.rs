@@ -86,7 +86,6 @@ pub(super) fn under_heading(offer: &Offer) -> String {
 }
 
 /// One or two sites by name, more of them by their number.
-#[allow(dead_code)] // For the shared sheet (§5.10.2).
 pub(super) fn hosts(hosts: &[SharedString]) -> Option<SharedString> {
     match hosts {
         [] => None,

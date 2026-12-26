@@ -261,7 +261,8 @@ fn batch() -> Offer {
         })
         .collect();
     infos[3].drm = true;
-    Offer::from_batch(&infos, &answers())
+    let offers: Vec<Offer> = infos.iter().map(one).collect();
+    Offer::from_batch(offers.iter().map(|offer| (String::new(), offer)))
 }
 
 fn playlist(count: usize) -> Offer {
