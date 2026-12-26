@@ -15,6 +15,13 @@ const EDGE = "https://edge.test";
 const SOON = 300;
 const GAPS = [SOON, 45_000, 10 * 60_000];
 
+/**
+ * The time limit, in milliseconds, of the tests that play many layouts. Every
+ * step of a page waits for timers, and a busy machine is late with each. One
+ * test should need a second at most: this only ends one that hangs.
+ */
+const HANGS = 60_000;
+
 const token = (seed) => seed.repeat(15);
 
 /** What servers call three videos, where all playlists of both lie in one folder. */
@@ -372,18 +379,19 @@ describe("a master whose name ends in a number", () => {
     for (const second of GAPS) expect(await play(urls, SOON, second)).toEqual([1, HOME + urls[0]]);
   });
 
-  test.concurrent.each(["streams", "renditions", "encoded", "cmaf"])("that may as well count its tracks, with qualities in a folder called %s", async (word) => {
-    for (const name of ["track-1", "quality-1", "rendition-1", "profile-2", "film-1"]) {
-      for (const make of [(q) => `${name}/${q}/index`, (q) => `${name}/${q}`, (q) => `${name}_${q}`, (q) => `${name}/${name}_${q}`, (q) => `${q}/${name}_${q}`]) {
-        for (const qualities of [["128", "256"], ["lo", "hi"]]) {
-          const urls = [`/album/${name}.m3u8`, ...qualities.map((quality) => `/album/${word}/${make(quality)}.m3u8`)];
-          for (const second of [SOON, 45_000]) expect([urls, ...(await play(urls, SOON, second))]).toEqual([urls, 1, HOME + urls[0]]);
-        }
+  const COUNTED = ["streams", "renditions", "encoded", "cmaf"].flatMap((word) =>
+    ["track-1", "quality-1", "rendition-1", "profile-2", "film-1"].flatMap((name) => [SOON, 45_000].map((second) => [name, word, second])),
+  );
+  test.concurrent.each(COUNTED)("that may as well count its tracks: %s, with qualities in a folder called %s, the second after %d ms", async (name, word, second) => {
+    for (const make of [(q) => `${name}/${q}/index`, (q) => `${name}/${q}`, (q) => `${name}_${q}`, (q) => `${name}/${name}_${q}`, (q) => `${q}/${name}_${q}`]) {
+      for (const qualities of [["128", "256"], ["lo", "hi"]]) {
+        const urls = [`/album/${name}.m3u8`, ...qualities.map((quality) => `/album/${word}/${make(quality)}.m3u8`)];
+        expect([urls, ...(await play(urls, SOON, second))]).toEqual([urls, 1, HOME + urls[0]]);
       }
-      const urls = [`/album/${name}.m3u8`, ...["720p", "1080p"].map((size) => `/album/${word}/${size}/${name}.m3u8`)];
-      for (const second of [SOON, 45_000]) expect([urls, ...(await play(urls, SOON, second))]).toEqual([urls, 1, HOME + urls[0]]);
     }
-  });
+    const urls = [`/album/${name}.m3u8`, ...["720p", "1080p"].map((size) => `/album/${word}/${size}/${name}.m3u8`)];
+    expect([urls, ...(await play(urls, SOON, second))]).toEqual([urls, 1, HOME + urls[0]]);
+  }, HANGS);
 
   test("that may as well count its tracks: video1, where all come soon", async () => {
     for (const make of [(n) => `/v/hls/video${n}.m3u8`, (n) => `/v/video${n}/index.m3u8`]) {
