@@ -201,7 +201,11 @@ const COUNT = /^[af]?\d{1,2}$/;
 const NUMBER = /^(?:[a-z]?\d+|[a-z])$/;
 /** Such as "a81f": a short id. */
 const HEX = /^(?=.*\d)[0-9a-f]{4,}$/;
+/** The one name of a numbered folder that no video has. */
+const RENDITION = /^rendition[-_.]?\d{1,2}$/i;
 const LANGUAGE = /^[a-z]{2,3}(?:-[a-z]{2,4})?$/i;
+/** Three digits or more that are no year. Behind the name of a video, or around it, they are a bitrate. */
+const BITRATE = /^(?!(?:19|20)\d\d$)\d{3,}$/;
 
 const wordsOf = (text) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 const saysQuality = (text) => wordsOf(text).some((word) => QUALITY.test(word));
@@ -211,6 +215,8 @@ const saysSize = (text) => wordsOf(text).some((word) => QUALITY.test(word) && !/
 /** Whether a word says it beside the known quality `known`: there "a1" is a sound track if that one is "v5". */
 const isLevel = (word, known) =>
   [QUALITY, TRACK, LEVEL].some((one) => one.test(word)) || (/^a\d{1,2}$/.test(word) && wordsOf(known).some((one) => /^v\d{1,2}$/.test(one)));
+/** Whether a folder that holds nothing but playlists of a video's own name may be called so for a quality: "2500", "lo", "en". */
+const isCalledQuality = (folder) => saysVariant(folder) || LANGUAGE.test(folder) || BITRATE.test(folder) || RENDITION.test(folder);
 const saysLevel = (text, known) => wordsOf(text).some((word) => isLevel(word, known));
 /** What is left of a name without the words for a master, a quality or nothing: the video's own part. */
 const ownPart = (text) =>
@@ -229,7 +235,7 @@ function serialOf(text) {
  * counts, as "720p/film-2" does beside "film-1". Each folder and the name are
  * read on their own: taken together, "2500/film-1" would be the first video of
  * a series "2500 film". And other words before a number count something else,
- * as in "rendition_0/index".
+ * as in "profile_0/index".
  */
 function isSibling(master, path) {
   const here = serialOf(master.name);
@@ -237,8 +243,20 @@ function isSibling(master, path) {
   return !!here && !serials.includes(here) && serials.some((one) => ownPart(one) === ownPart(here));
 }
 
-/** Whether a path names a numbered video and a size, as "trailer-2/720p" does. There the number can't count the qualities. */
-const isNumbered = (path) => saysSize(path) && path.split("/").some((part) => serialOf(part));
+/** Words that servers put before the number of a quality. */
+const COUNTED = /^(?:rendition|profile|quality|bitrate|track|layer|gear)$/;
+
+/**
+ * Whether a path names a numbered video, whatever its words, and not only a
+ * numbered quality: the number is in the playlist's own name, as in
+ * "0/trailer-2", or a quality is named with it or below it, as in
+ * "trailer-2/0". With "stage-2/index" neither is so.
+ */
+function isNumbered(path) {
+  const parts = path.split("/");
+  const at = parts.findIndex((part) => serialOf(part) && !COUNTED.test(ownPart(part)));
+  return at >= 0 && (at === parts.length - 1 || parts.slice(at).some((part) => saysVariant(part) || COUNT.test(part)));
+}
 
 /** How often small letters turn into big ones, letters into digits, or digits into letters. */
 const turnsOf = (text) => text.match(/[a-z](?=[A-Z\d])|[A-Z](?=\d)|\d(?=[A-Za-z])/g)?.length ?? 0;
@@ -324,7 +342,7 @@ export function belongsTo(entry, url, at) {
   if (startsWithName(first, rest)) {
     const tail = rest.slice(first.name.length);
     if (isNext(first, tail, entry.variants)) return false;
-    return soon || tail[0] === "/" || saysVariant(tail) || wordsOf(tail).some((word) => /^\d{3,}$/.test(word) && !/^(?:19|20)\d\d$/.test(word));
+    return soon || tail[0] === "/" || saysVariant(tail) || wordsOf(tail).some((word) => BITRATE.test(word));
   }
   if (isVariant(first) || isSibling(first, rest)) return false;
   if (serialOf(first.name) && isNumbered(rest) && !carriesName(first, other)) return false;
@@ -333,6 +351,12 @@ export function belongsTo(entry, url, at) {
   if (isMaster(first) && !ownPart(first.name) && !root) return true;
   // Such a name says nothing about the video, so its folder has to: it is the video's own.
   if (isPlaylist(first) && !!below && !root) return true;
+  // "2500/film.m3u8", "en/film.m3u8" or "rendition_0/index.m3u8" beside "film.m3u8".
+  const folders = below.split("/").slice(0, -1);
+  if (folders.length && !root) {
+    if (other.name === first.name && ownPart(first.name) && folders.every(isCalledQuality)) return true;
+    if (PLAIN.test(other.name.toLowerCase()) && folders.every((folder) => RENDITION.test(folder))) return true;
+  }
   const [mine, theirs] = [ownPart(first.name), ownPart(rest)];
   if (saysVariant(rest) && (!theirs || theirs === mine)) return !root || soon;
   // Neither of the two names a video: "/master.m3u8" and "/stream_0/playlist.m3u8".

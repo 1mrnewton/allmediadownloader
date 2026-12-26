@@ -55,6 +55,10 @@ const NAMED = {
   "index-f1": (n) => [`/${n}/v/index.m3u8`, `/${n}/v/index-f1-v1-a1.m3u8`, `/${n}/v/index-f2-v1-a1.m3u8`],
   "index in short ids": (n) => [`/${n}/v/index.m3u8`, `/${n}/v/a81f/index.m3u8`, `/${n}/v/b72e/index.m3u8`],
   "all called master or manifest": (n) => [`/${n}/v/master.m3u8`, `/${n}/v/1080p/manifest.m3u8`, `/${n}/v/720p/manifest.m3u8`],
+  "the video's name in folders of bitrates": (n) => [`/v/film-${n}.m3u8`, `/v/2500/film-${n}.m3u8`, `/v/5000/film-${n}.m3u8`],
+  "the video's name in lo and hi": (n) => [`/v/film-${n}.m3u8`, `/v/lo/film-${n}.m3u8`, `/v/hi/film-${n}.m3u8`],
+  "the video's name in a language and a size": (n) => [`/v/film-${n}.m3u8`, `/v/en/film-${n}.m3u8`, `/v/720p/film-${n}.m3u8`],
+  "renditions below a numbered name": (n) => [`/v/7${n}/film-1.m3u8`, `/v/7${n}/rendition_0/index.m3u8`, `/v/7${n}/rendition_1/index.m3u8`],
   "bitrates in brackets": (n) => [
     `/x${n}.ism/manifest(format=m3u8-aapl)`,
     `/x${n}.ism/QualityLevels(1128472)/Manifest(video,format=m3u8-aapl)`,
@@ -71,10 +75,8 @@ const TIMED = {
     `/ext/1${n}/pu/pl/avc1/1280x720/mHjGfDsAqWeRtYuI.m3u8`,
   ],
   "lo and hi": (n) => [`/v/7${n}/film.m3u8`, `/v/7${n}/lo/a1.m3u8`, `/v/7${n}/hi/b2.m3u8`],
-  "the video's name in folders of bitrates": (n) => [`/v/film-${n}.m3u8`, `/v/2500/film-${n}.m3u8`, `/v/5000/film-${n}.m3u8`],
-  "the video's name in lo and hi": (n) => [`/v/film-${n}.m3u8`, `/v/lo/film-${n}.m3u8`, `/v/hi/film-${n}.m3u8`],
-  "the video's name in a language and a size": (n) => [`/v/film-${n}.m3u8`, `/v/en/film-${n}.m3u8`, `/v/720p/film-${n}.m3u8`],
-  "renditions below a numbered name": (n) => [`/v/7${n}/film-1.m3u8`, `/v/7${n}/rendition_0/index.m3u8`, `/v/7${n}/rendition_1/index.m3u8`],
+  "tracks below a numbered name": (n) => [`/v/7${n}/film-1.m3u8`, `/v/7${n}/track-1/index.m3u8`, `/v/7${n}/track-2/index.m3u8`],
+  "renditions beside a numbered master": (n) => [`/v/7${n}/film-1-master.m3u8`, `/v/7${n}/rendition_0.m3u8`, `/v/7${n}/rendition_1.m3u8`],
   "counted folders": (n) => [`/v/7${n}/film.m3u8`, `/v/7${n}/1/list.m3u8`, `/v/7${n}/2/list.m3u8`],
   "numbers beside a playlist": (n) => [`/v/7${n}/playlist.m3u8`, `/v/7${n}/1234.m3u8`, `/v/7${n}/5678.m3u8`],
   "numbers beside an index": (n) => [`/v/7${n}/index.m3u8`, `/v/7${n}/1234.m3u8`, `/v/7${n}/5678.m3u8`],
@@ -301,6 +303,25 @@ describe("a second video beside a master with a known quality is one of its own"
     ["a name in the root", "/master.m3u8", "/stream_0/playlist.m3u8", "/film/playlist.m3u8"],
   ])("%s", async (_, master, known, second) => {
     for (const gap of GAPS.slice(1)) expect(await play([master, known, second], SOON, gap)).toEqual([2, whole([second])[0]]);
+  });
+});
+
+describe("a master whose name ends in a number", () => {
+  test.each([
+    [["/v/film-1.m3u8", "/v/2500/film-1.m3u8", "/v/5000/film-1.m3u8"]],
+    [["/v/lesson-3.m3u8", "/v/lo/lesson-3.m3u8", "/v/hi/lesson-3.m3u8"]],
+    [["/v/77/film-1.m3u8", "/v/77/rendition_0/index.m3u8", "/v/77/rendition_1/index.m3u8"]],
+    [["/v/big-buck-bunny-2.m3u8", "/v/hls/2500/big-buck-bunny-2.m3u8", "/v/hls/5000/big-buck-bunny-2.m3u8"]],
+  ])("%j are one video", async (urls) => {
+    for (const first of GAPS) for (const second of GAPS) expect(await play(urls, first, second)).toEqual([1, HOME + urls[0]]);
+  });
+
+  test("is no home for a playlist of another numbered video", async () => {
+    for (const other of ["/v/trailer-2_720p.m3u8", "/v/trailer-2/720p.m3u8", "/v/720p/trailer-2.m3u8", "/v/720p/film-2.m3u8", "/v/2500/film-2.m3u8"]) {
+      const browser = await tab();
+      for (const url of ["/v/film-1.m3u8", other]) await browser.request(1, HOME + url, { ...HLS, later: SOON });
+      expect(await listed(browser)).toEqual([other, "/v/film-1.m3u8"].map((url) => HOME + url).sort());
+    }
   });
 });
 
