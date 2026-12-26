@@ -502,6 +502,10 @@ pub struct JobDetails {
     /// The folder the file is in, or will be. [`CoreHandle::set_folder`]
     /// changes it for a job that has not begun.
     pub folder: Option<PathBuf>,
+    /// The job has begun and stays in that folder: [`CoreHandle::set_folder`]
+    /// refuses it. What it has on disk is there, or was when the folder could
+    /// last be seen.
+    pub keeps_folder: bool,
     /// The list this job is an item of.
     pub playlist: Option<PlaylistPlace>,
     /// The number of the links that were added together with this one

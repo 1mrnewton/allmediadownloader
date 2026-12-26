@@ -192,6 +192,16 @@ impl Entry {
         of_file.unwrap_or(&self.rec.dir)
     }
 
+    /// Whether something of it is in its folder, or may be. A job that had
+    /// nothing there has given the place back, with the name.
+    fn has_begun(&self) -> bool {
+        self.rec.dest.is_some()
+            && (self.run.is_some()
+                || !self.meta.released
+                || self.rec.downloaded > 0
+                || self.out_of_reach().is_some())
+    }
+
     /// Its file goes to `got`, and was to go to `wanted`. The first name that
     /// was wanted counts: what comes after it is numbered already.
     fn note_wanted(&mut self, wanted: &Path, got: &Path) {
@@ -936,6 +946,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             folder: Some(entry.folder().to_owned()),
+            keeps_folder: entry.has_begun(),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {
                 title: m.title.clone(),
                 index: m.path.last().copied().unwrap_or_default(),
