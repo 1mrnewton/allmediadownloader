@@ -9,15 +9,17 @@ use std::{
 };
 
 use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_log::crash::Report;
 use gpui::{
-    AnyView, AnyWindowHandle, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle,
-    Focusable, MouseMoveEvent, SharedString, StyleRefinement, Subscription, Task,
+    AnyView, AnyWindowHandle, AsyncApp, ClipboardItem, Context, DismissEvent, Div, Entity,
+    FocusHandle, Focusable, MouseMoveEvent, SharedString, StyleRefinement, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
 
 use crate::{
+    crash::{self, CrashDialog, CrashEvent, OpenLink},
     format::Day,
     input::{Submit, TextInput},
     paths,
@@ -88,6 +90,8 @@ pub(crate) struct MainView {
     /// The row menu and the dialog, while there is one.
     row_menu: Option<menu::RowMenu>,
     asking: Option<messages::Asking>,
+    /// The dialog about the last crash. It comes before everything else.
+    crashed: Option<Crashed>,
     /// The format sheet, and the downloads that wait for one.
     choosing: choosing::Choosing,
     more_places: menu::MorePlaces,
@@ -115,6 +119,14 @@ pub(crate) struct MainView {
     /// front or leaving it, and the keyboard leaving the filters and arriving
     /// at the list; and any change of this view.
     _subscriptions: [Subscription; 6],
+}
+
+/// The dialog about a crash, and what waits until it is closed.
+struct Crashed {
+    dialog: Entity<CrashDialog>,
+    /// Downloads whose sheet wanted to open by itself.
+    due: Vec<JobId>,
+    _events: [Subscription; 2],
 }
 
 impl MainView {
@@ -211,6 +223,7 @@ impl MainView {
             offers: None,
             row_menu: None,
             asking: None,
+            crashed: None,
             choosing: choosing::Choosing::new(cx),
             more_places: menu::MorePlaces::default(),
             folder_blocked: false,
@@ -231,6 +244,38 @@ impl MainView {
             view.reset(read, cx);
         }
         view
+    }
+
+    /// Offers the report of the last crash. For a window that has just opened:
+    /// nothing else has come up in it yet, and until the dialog is closed no
+    /// sheet, menu or question does.
+    pub(crate) fn offer_report(
+        &mut self,
+        report: Report,
+        open_link: OpenLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = crash::offer(report, open_link, window, cx) else {
+            return;
+        };
+        let events = [
+            cx.subscribe(&dialog, |this, _, event, cx| match event {
+                CrashEvent::Copied => this.say("Report copied.", cx),
+            }),
+            cx.subscribe(&dialog, |this, _, _: &DismissEvent, cx| {
+                if let Some(Crashed { due, .. }) = this.crashed.take() {
+                    this.look_after_sheets(due, cx);
+                }
+                cx.notify();
+            }),
+        ];
+        self.crashed = Some(Crashed {
+            dialog,
+            due: Vec::new(),
+            _events: events,
+        });
+        cx.notify();
     }
 
     // ---- core events --------------------------------------------------------
@@ -605,6 +650,7 @@ impl Render for MainView {
             .children(self.render_row_menu())
             .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
             .children(self.choosing.sheet())
+            .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
     }
 }
 

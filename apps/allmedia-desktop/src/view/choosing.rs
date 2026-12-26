@@ -172,7 +172,7 @@ impl MainView {
     /// Opens a sheet for these downloads if one may open by itself, and takes
     /// away one whose download is no longer there to choose for. The core's
     /// news come without a window, so this goes and gets it.
-    fn look_after_sheets(&mut self, mut due: Vec<JobId>, cx: &mut Context<Self>) {
+    pub(super) fn look_after_sheets(&mut self, mut due: Vec<JobId>, cx: &mut Context<Self>) {
         let is_stale = |this: &Self| {
             let open = this.choosing.open.as_ref();
             open.is_some_and(|open| !this.list.waits(open.id))
@@ -187,6 +187,11 @@ impl MainView {
                     this.close_sheet(window, cx);
                 }
                 due.retain(|id| this.list.waits(*id));
+                // They get their turn once the dialog is closed.
+                if let Some(crashed) = &mut this.crashed {
+                    crashed.due.append(&mut due);
+                    return;
+                }
                 if !due.is_empty()
                     && this.choosing.reading.is_none()
                     && Opened::ByItself.may_open(this.around(None, window, cx))
@@ -204,6 +209,7 @@ impl MainView {
             in_front: window.is_window_active(),
             is_occupied: self.choosing.is_open()
                 || self.asking.is_some()
+                || self.crashed.is_some()
                 || self.row_menu.is_some(),
             field_is_empty: text.is_empty() || self.adding.as_deref() == Some(text),
             field_has_changed: !text.is_empty() && typed.is_some_and(|typed| typed != text),

@@ -17,7 +17,7 @@ use super::{
     menus,
     model::{Filter, Step},
 };
-use crate::{input, paths::Paths, theme::KeyboardNav};
+use crate::{REPOSITORY, input, paths::Paths, theme::KeyboardNav};
 
 actions!(
     allmedia,
@@ -75,9 +75,6 @@ actions!(
     ]
 );
 
-const PROJECT_PAGE: &str = env!("CARGO_PKG_REPOSITORY");
-const NEW_ISSUE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new");
-
 /// The parts of the window that keys are bound in: all of it, the link
 /// field, the list, and the buttons of a row in the list.
 pub(super) const WINDOW: &str = "MainWindow";
@@ -124,8 +121,8 @@ pub(super) fn init(main: AnyWindowHandle, cx: &mut App) {
         });
     });
     cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
-    cx.on_action(|_: &OpenHelp, cx| cx.open_url(PROJECT_PAGE));
-    cx.on_action(|_: &ReportProblem, cx| cx.open_url(NEW_ISSUE));
+    cx.on_action(|_: &OpenHelp, cx| cx.open_url(REPOSITORY));
+    cx.on_action(|_: &ReportProblem, cx| cx.open_url(&format!("{REPOSITORY}/issues/new")));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
@@ -244,7 +241,11 @@ impl MainView {
             .on_action(|_: &MinimiseWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen());
-        if self.row_menu.is_some() || self.asking.is_some() || self.choosing.is_open() {
+        if self.row_menu.is_some()
+            || self.asking.is_some()
+            || self.crashed.is_some()
+            || self.choosing.is_open()
+        {
             return root;
         }
         let offers = self.offers();

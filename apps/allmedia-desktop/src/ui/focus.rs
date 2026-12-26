@@ -136,7 +136,7 @@ where
 /// It looks after the frame it was drawn in. By then `wanted` may have become
 /// false: a dialog that was answered must not take back the focus it has just
 /// given away.
-pub(super) fn focus_keeper<W>(home: &FocusHandle, wanted: W) -> impl IntoElement + use<W>
+pub(crate) fn focus_keeper<W>(home: &FocusHandle, wanted: W) -> impl IntoElement + use<W>
 where
     W: Fn(&App) -> bool + 'static,
 {

@@ -4,6 +4,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod assets;
+mod crash;
 mod details;
 mod fonts;
 mod format;
@@ -24,6 +25,8 @@ mod view;
 
 use std::{
     fs,
+    path::PathBuf,
+    rc::Rc,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -31,6 +34,7 @@ use std::{
 
 use allmedia_core::{Core, CoreConfig, CoreHandle};
 use allmedia_ipc::Link;
+use allmedia_log::crash::Report;
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, actions, point, px,
@@ -40,6 +44,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::{
+    crash::Watch,
     instance::{Claimed, Place, WindowTask},
     paths::Paths,
     quit::{LastSave, QUIT_WAIT},
@@ -52,6 +57,8 @@ actions!(allmedia, [Quit]);
 
 pub(crate) const APP_NAME: &str = "All Media Downloader";
 pub(crate) const APP_ID: &str = "io.github.1mrnewton.allmediadownloader";
+/// The project's page. Its issues are where problems go.
+pub(crate) const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
 /// How long a start waits for the download list. The app before this one
 /// makes room for the next before it has saved, and saving takes at most
@@ -61,48 +68,82 @@ const LIST_WAIT: Duration = QUIT_WAIT.saturating_add(Duration::from_secs(1));
 fn main() {
     let paths = Paths::detect();
     let links = instance::links(std::env::args_os().skip(1));
-    // The log would be in this folder.
-    let made = fs::create_dir_all(&paths.data)
-        .map_err(|e| Failure::new(Cause::DataFolder, paths.data.clone(), e));
-    // Before the log and the download list, which belong to the app that
-    // runs: another process may be that.
-    let place = made.map(|()| instance::take_place(&paths.data, &links));
-    let (log_file, started) = match place {
-        Ok(Place::HandedOver) => return,
-        Ok(Place::Failed(failure)) | Err(failure) => {
-            // Without a log. The window says it as well.
-            eprintln!("{failure}");
-            (None, Err(failure))
-        }
-        Ok(Place::App(claimed)) => {
-            let log_file = log::start(&paths.data);
-            info!(
-                version = env!("CARGO_PKG_VERSION"),
-                system = std::env::consts::OS,
-                "app starting"
-            );
-            let claimed = claimed
-                .inspect_err(|e| warn!("other processes can't hand links to this one: {e}"))
-                .ok();
-            (log_file, Started::new(claimed, links, &paths))
-        }
+    let Some(start) = Start::new(&paths, links) else {
+        return;
     };
-
     Application::new()
         .with_assets(assets::Assets)
-        .run(move |cx: &mut App| {
-            log::init(log_file, paths.data.clone(), cx);
-            // Views read the theme from a global, so it exists before any
-            // window does. Each window then sets it from its own appearance.
-            let font = fonts::register(cx);
-            let choice = ThemeChoice::from_env();
-            cx.set_global(choice.theme(cx.window_appearance()));
-            cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
-            match started {
-                Ok(started) => open_main(started, &paths, font, choice, cx),
-                Err(failure) => startup::open(failure, font, choice, cx),
+        .run(move |cx: &mut App| start.open(&paths, cx));
+}
+
+/// A start of the app, before there is a window.
+struct Start {
+    log_file: Option<PathBuf>,
+    /// `None` where another process is the app, or there is no folder for
+    /// anything.
+    watch: Option<Watch>,
+    app: Result<Started, Failure>,
+}
+
+impl Start {
+    /// `None` if the app runs already and this process has nothing left to do.
+    fn new(paths: &Paths, links: Vec<Link>) -> Option<Self> {
+        // The log would be in this folder.
+        let made = fs::create_dir_all(&paths.data)
+            .map_err(|e| Failure::new(Cause::DataFolder, paths.data.clone(), e));
+        // Before the log, the crash reports and the download list, which
+        // belong to the app that runs: another process may be that.
+        let place = made.map(|()| instance::take_place(&paths.data, &links));
+        let claimed = match place {
+            Ok(Place::HandedOver) => return None,
+            Ok(Place::Failed(failure)) | Err(failure) => {
+                // Without a log. The window says it as well.
+                eprintln!("{failure}");
+                return Some(Self {
+                    log_file: None,
+                    watch: None,
+                    app: Err(failure),
+                });
             }
-        });
+            Ok(Place::App(claimed)) => claimed,
+        };
+        let watch = Watch::begin(&paths.data);
+        let log_file = log::start(&paths.data);
+        info!(
+            version = env!("CARGO_PKG_VERSION"),
+            system = std::env::consts::OS,
+            "app starting"
+        );
+        let report = watch.look_back();
+        let claimed = claimed
+            .inspect_err(|e| warn!("other processes can't hand links to this one: {e}"))
+            .ok();
+        Some(Self {
+            log_file,
+            watch: Some(watch),
+            app: Started::new(claimed, links, report, paths),
+        })
+    }
+
+    /// Opens the window: the main one, or the one that says why there is none.
+    fn open(self, paths: &Paths, cx: &mut App) {
+        log::init(self.log_file, paths.data.clone(), cx);
+        // Views read the theme from a global, so it exists before any
+        // window does. Each window then sets it from its own appearance.
+        let font = fonts::register(cx);
+        let choice = ThemeChoice::from_env();
+        cx.set_global(choice.theme(cx.window_appearance()));
+        cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
+        match self.app {
+            Ok(started) => open_main(started, paths, font, choice, cx),
+            Err(failure) => startup::open(failure, font, choice, cx),
+        }
+        // A start that failed was no crash, either. Last, so that the save on
+        // the way out is still watched.
+        if let Some(watch) = self.watch {
+            watch.until_quit(cx);
+        }
+    }
 }
 
 /// The app without its window.
@@ -112,15 +153,23 @@ struct Started {
     claimed: Option<Claimed>,
     /// What the app was started with.
     links: Vec<Link>,
+    /// The crash before this start, which is to be offered.
+    report: Option<Report>,
 }
 
 impl Started {
-    fn new(claimed: Option<Claimed>, links: Vec<Link>, paths: &Paths) -> Result<Self, Failure> {
+    fn new(
+        claimed: Option<Claimed>,
+        links: Vec<Link>,
+        report: Option<Report>,
+        paths: &Paths,
+    ) -> Result<Self, Failure> {
         match start_core(paths) {
             Ok(core) => Ok(Self {
                 core,
                 claimed,
                 links,
+                report,
             }),
             Err(failure) => {
                 if let Some(claimed) = claimed {
@@ -167,6 +216,7 @@ fn open_main(
         core,
         claimed,
         links,
+        report,
     } = started;
     let (reception, tasks) = claimed.map(|claimed| claimed.serve(core.clone())).unzip();
     let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception));
@@ -215,6 +265,13 @@ fn open_main(
         }
     };
     cx.activate(true);
+    if let Some(report) = report {
+        let in_browser = Rc::new(|link: &str, cx: &mut App| cx.open_url(link));
+        // It has just opened, and takes this.
+        let _ = window.update(cx, |view, window, cx| {
+            view.offer_report(report, in_browser, window, cx);
+        });
+    }
     if let Some(tasks) = tasks {
         do_for_others(window, tasks, cx);
     }

@@ -1,6 +1,7 @@
 //! What a dialog of this window has in common with the others (§5.12): the
 //! scrim, the way in and out, and the focus that comes back afterwards. The
-//! dialogs of `ui` do the same, but hold only a sentence.
+//! dialogs of `ui` do the same, but hold only a sentence. The dialog about a
+//! crash is laid out with this, too.
 
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use crate::{
     ui::{DIALOG, FocusBack, panel},
 };
 
-pub(super) struct Overlay {
+pub(crate) struct Overlay {
     /// Holds the focus of everything in the panel.
     panel: FocusHandle,
     back: FocusBack,
@@ -23,7 +24,7 @@ pub(super) struct Overlay {
 
 impl Overlay {
     /// Moves the focus to `first`, which is in the panel.
-    pub(super) fn open(first: &FocusHandle, window: &mut Window, cx: &mut App) -> Self {
+    pub(crate) fn open(first: &FocusHandle, window: &mut Window, cx: &mut App) -> Self {
         Self {
             panel: cx.focus_handle(),
             back: FocusBack::take(first, window, cx),
@@ -31,17 +32,17 @@ impl Overlay {
         }
     }
 
-    pub(super) fn is_closing(&self) -> bool {
+    pub(crate) fn is_closing(&self) -> bool {
         self.closing
     }
 
-    pub(super) fn panel(&self) -> &FocusHandle {
+    pub(crate) fn panel(&self) -> &FocusHandle {
         &self.panel
     }
 
     /// Gives the focus back and, once the panel has faded out, has its view
     /// emit [`DismissEvent`].
-    pub(super) fn close<T>(&mut self, window: &mut Window, cx: &mut Context<T>)
+    pub(crate) fn close<T>(&mut self, window: &mut Window, cx: &mut Context<T>)
     where
         T: EventEmitter<DismissEvent>,
     {
@@ -64,7 +65,7 @@ impl Overlay {
     }
 
     /// The panel, to be filled and given its keys.
-    pub(super) fn surface(&self, width: f32, t: &Theme) -> Stateful<Div> {
+    pub(crate) fn surface(&self, width: f32, t: &Theme) -> Stateful<Div> {
         panel(R_LG, t)
             .id("panel")
             .debug_selector(|| "panel".into())
@@ -79,7 +80,7 @@ impl Overlay {
 
     /// The panel over the scrim, which takes every press. A press on it does
     /// nothing.
-    pub(super) fn draw(&self, panel: Stateful<Div>, cx: &App) -> AnyElement {
+    pub(crate) fn draw(&self, panel: Stateful<Div>, cx: &App) -> AnyElement {
         let scrim = div()
             .absolute()
             .inset_0()
