@@ -3,9 +3,11 @@
 //! `<video>`/`<audio>` tags) or link an HLS/DASH manifest.
 //!
 //! `players` finds the media elements of a page, `stated` reads what they say
-//! of their files, `videos` decides which links are of the same video, and
-//! `page` puts names and formats to them. The requests are made here.
+//! of their files, `videos` decides which links are of the same video, `ids`
+//! what each is known by, and `page` puts names and formats to them. The
+//! requests are made here.
 
+mod ids;
 mod page;
 mod players;
 mod stated;

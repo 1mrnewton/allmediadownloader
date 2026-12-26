@@ -232,6 +232,20 @@ impl Found {
         self.links.iter().any(|link| link.ext.is_some())
     }
 
+    /// The file that the video is known by: the first in the place that is
+    /// most its own. What the page says of its main video moves on to the
+    /// next one when that is new.
+    pub(super) fn own_file(&self) -> Option<&Url> {
+        let files = self.links.iter().filter(|link| link.ext.is_some());
+        let own = files.min_by_key(|link| match link.source {
+            Source::Player => 0,
+            Source::JsonLd => 1,
+            Source::Twitter | Source::OpenGraph => 2,
+            Source::Loose => 3,
+        });
+        own.map(|link| &link.url)
+    }
+
     /// A video, whether or not there is a link to it.
     fn is_video(&self) -> bool {
         !self.about.is_any_file || self.has_media()

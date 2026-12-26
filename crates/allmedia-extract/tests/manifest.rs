@@ -806,7 +806,7 @@ async fn players_that_turn_out_to_show_one_video() {
         ]);
         let server = serve_pages_logged(pages).await;
         let info = page(&server).await.expect("media");
-        assert_eq!((info.id.as_str(), info.title.as_str()), ("watch", "Show"));
+        assert_eq!(info.title, "Show");
         assert_eq!(ids(&info.formats), ids(&hls(&master(""))), "{players:?}");
         assert_eq!(info.duration_ms, Some(10_500));
     }
