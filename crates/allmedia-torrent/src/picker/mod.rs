@@ -394,7 +394,7 @@ mod doubt;
 mod order;
 mod pieces;
 mod random;
-mod rate;
+pub(crate) mod rate;
 mod selection;
 
 use std::fmt;
