@@ -412,7 +412,7 @@ impl Actor {
         let folder = rec.dest.as_deref().map_or(Some(&*rec.dir), Path::parent);
         let failed = |what: &Path, e: &io::Error| {
             let reason = format!("couldn't create {}: {e}", what.display());
-            Failure::new(FailureKind::Disk, reason)
+            Failure::disk(e.into(), reason)
         };
         if let Some(folder) = folder {
             std::fs::create_dir_all(folder).map_err(|e| failed(folder, &e))?;
@@ -461,7 +461,7 @@ impl Actor {
         };
         let place = next_dest(&old, &self.dests_of_others(id, false)).map_err(|e| {
             let reason = format!("couldn't find another name for {}: {e}", old.display());
-            Failure::new(FailureKind::Disk, reason)
+            Failure::disk((&e).into(), reason)
         })?;
         self.moved(id, place.dest.clone()).await;
         if let Some(entry) = self.jobs.get_mut(&id) {

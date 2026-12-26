@@ -36,7 +36,7 @@ use super::{
     view,
 };
 use crate::{
-    CoreError, CoreEvent, Failure, FailureKind,
+    CoreError, CoreEvent, DiskProblem, Failure,
     list::{checked, children, choose_again, cut_off, may_expand, order_key},
     meta::JobMeta,
 };
@@ -141,7 +141,7 @@ impl Actor {
         let new = children(rec, meta, list, chosen);
         self.store_instead(id, &new).await.map_err(|e| {
             let words = format!("couldn't save the items of this list: {e}");
-            Failure::new(FailureKind::Disk, words)
+            Failure::disk(DiskProblem::Other, words)
         })?;
         info!(%id, items = new.len(), "a list became one download for each item");
         self.take_place(id, new);

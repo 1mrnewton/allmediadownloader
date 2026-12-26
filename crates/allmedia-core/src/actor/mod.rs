@@ -79,10 +79,10 @@ use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
-    JobView, PlaylistPlace, Settings,
+    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
+    JobDetails, JobView, PlaylistPlace, Settings,
     choice::Offer,
-    failure::RunFailure,
+    failure::{DiskProblem, RunFailure},
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
@@ -150,6 +150,12 @@ impl Entry {
     /// Complete, and what it was made with is there still.
     fn has_leftovers(&self) -> bool {
         self.rec.state == JobState::Completed && self.rec.resume.is_some()
+    }
+
+    /// Where its file is, or will be.
+    fn folder(&self) -> &Path {
+        let of_file = self.rec.dest.as_deref().and_then(Path::parent);
+        of_file.unwrap_or(&self.rec.dir)
     }
 
     /// Whether a file at `part`, where the partial file of this job goes, is
@@ -677,12 +683,19 @@ impl Actor {
     /// Ends a job as failed: the kind goes into its details, the words into
     /// its state.
     async fn fail(&mut self, id: JobId, failure: impl Into<RunFailure>) {
-        let RunFailure {
-            failure, disk_full, ..
-        } = failure.into();
+        let RunFailure { failure, .. } = failure.into();
         if let Some(entry) = self.jobs.get_mut(&id) {
+            let mut facts = failure.facts;
+            // "Not found" can be the folder, or one file in it. Which one
+            // the errors do not say.
+            if let Some(DiskProblem::MissingFolder | DiskProblem::Other) = facts.disk {
+                facts.disk = Some(match entry.folder().is_dir() {
+                    true => DiskProblem::Other,
+                    false => DiskProblem::MissingFolder,
+                });
+            }
             entry.meta.failure = Some(failure.kind);
-            entry.meta.disk_full = disk_full;
+            entry.meta.facts = facts;
         }
         self.save_meta(id).await;
         let reason = failure.message;
@@ -773,7 +786,10 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
             failure: meta.failure.filter(|_| has_failed),
-            disk_full: meta.disk_full.filter(|_| has_failed),
+            facts: match has_failed {
+                true => meta.facts.clone(),
+                false => FailureFacts::default(),
+            },
             out_of_reach: entry.out_of_reach(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),

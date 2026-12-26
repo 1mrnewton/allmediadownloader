@@ -8,7 +8,8 @@ mod support;
 use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView,
+    AddRequest, Core, CoreConfig, CoreHandle, DiskProblem, FailureFacts, FailureKind, JobId,
+    JobState, JobView,
 };
 use allmedia_extract::ExtractError;
 use allmedia_testkit::{Server, ServerConfig, serve};
@@ -284,7 +285,11 @@ async fn a_disk_without_room_says_how_much_is_missing() {
     let words = "not enough space on the disk: 1.1 PB needed";
     assert!(reason.starts_with(words), "{reason}");
     for _ in 0..2 {
-        let full = job(&s.core, id).await.details.disk_full.unwrap();
+        let Some(DiskProblem::Full { room: Some(full) }) =
+            job(&s.core, id).await.details.facts.disk
+        else {
+            panic!("no numbers");
+        };
         assert!(full.needed >= huge && full.free > 0 && full.free < huge);
         assert_eq!(full.missing(), full.needed - full.free);
         assert_eq!(s.files(), [""; 0]);
@@ -293,7 +298,8 @@ async fn a_disk_without_room_says_how_much_is_missing() {
     // With room again it is history.
     s.server.state.announced_len.store(0, Ordering::SeqCst);
     assert!(s.completes(id).await == *s.server.body);
-    assert_eq!(job(&s.core, id).await.details.disk_full, None);
+    let facts = job(&s.core, id).await.details.facts;
+    assert_eq!(facts, FailureFacts::default());
     s.core.shutdown().await.unwrap();
 }
 

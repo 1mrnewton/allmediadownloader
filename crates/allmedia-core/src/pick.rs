@@ -512,7 +512,7 @@ pub(crate) fn choice_gone(why: Failure) -> Failure {
         FailureKind::FormatGone => "the format you chose is not offered here".to_owned(),
         _ => why.message,
     };
-    Failure::new(why.kind, format!("{words}; try again to choose another"))
+    Failure::new(why.kind, format!("{words}; try again to choose another")).with(why.facts)
 }
 
 #[cfg(test)]

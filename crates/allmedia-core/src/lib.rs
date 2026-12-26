@@ -97,7 +97,7 @@ pub use allmedia_media::MediaRouter;
 use allmedia_net::NetConfig;
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
-pub use failure::{DiskFull, Failure, FailureKind};
+pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
 pub use media::Inspection;
 pub use meta::FormatPick;
 use tokio::{
@@ -335,10 +335,10 @@ pub struct JobDetails {
     /// What kind of failure [`JobState::Failed`] is. Cleared when the job
     /// is tried again.
     pub failure: Option<FailureKind>,
-    /// For a [`FailureKind::Disk`] that is a lack of room: how much was
-    /// needed and how much there was, to say what to free
-    /// ([`DiskFull::missing`]). What was downloaded is kept.
-    pub disk_full: Option<DiskFull>,
+    /// What else is known about that failure: a status, what is wrong with
+    /// the disk and how much to free on it. Empty for a job that has not
+    /// failed.
+    pub facts: FailureFacts,
     /// What an earlier try has saved, in bytes, if the folder it is in was
     /// not there at the last try. [`JobView::downloaded`] is 0 then.
     ///
@@ -597,6 +597,8 @@ impl CoreHandle {
     ///   sound and a sound.
     /// - [`CoreError::InvalidItems`]: no item is chosen, or one that the list
     ///   doesn't have.
+    /// - [`CoreError::TooManyItems`]: more items than one link may become
+    ///   downloads.
     /// - [`CoreError::NotAllowed`]: items were chosen of a single media, or
     ///   a format of a list.
     /// - [`CoreError::Failed`]: nothing the page offered fits the selector,
