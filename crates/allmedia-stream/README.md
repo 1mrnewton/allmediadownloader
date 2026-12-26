@@ -348,9 +348,9 @@ that have as many elements and attributes as the parser reads, 100 000
 segments, and a text that is not in UTF-8: 164 MB with three long timelines
 beside the track, 161 MB when the segments are listed one by one. Two hundred
 more, varied in what fills them and in how long their texts are, stayed at
-164 MB as well. What is refused takes less: 86 MB when the links come to too
-much, 84 MB when the text is too long once it is read, 68 MB with too many
-periods, and 51 MB with nothing but attributes.
+164 MB as well. What is refused takes 100 MB at most: that much when the links
+come to too much, 84 MB when the text is too long once it is read, 70 MB with
+too many periods, and 55 MB with nothing but attributes.
 
 A day in two-second segments has 43 200 entries in a timeline, with two or
 three attributes on each: pictures, sound and a second language use a quarter

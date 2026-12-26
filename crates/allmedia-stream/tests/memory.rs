@@ -389,6 +389,7 @@ fn manifests() -> Vec<(&'static str, usize, String)> {
 /// As many bytes as a manifest may have, as it is sent and as text.
 const LONGEST: usize = 16 * 1024 * 1024;
 
+const WINDOWS: &str = "<?xml version='1.0' encoding='windows-1252'?>";
 /// The euro sign in windows-1252: one byte, and three in the text made of it.
 const EURO: u8 = 0x80;
 
@@ -407,10 +408,7 @@ fn euros(head: &str, inside: &[u8], again: &[u8]) -> Vec<u8> {
 
 /// The same with this description of the segments.
 fn euros_before(segments: &str, head: &str, inside: &[u8], again: &[u8]) -> Vec<u8> {
-    let head = format!(
-        "<?xml version='1.0' encoding='windows-1252'?><MPD mediaPresentationDuration='PT100000S'>\
-         <Period>{head}"
-    );
+    let head = format!("{WINDOWS}<MPD mediaPresentationDuration='PT100000S'><Period>{head}");
     let tail = format!(
         "<AdaptationSet mimeType='video/mp4'><Representation id='v'>{segments}\
          </Representation></AdaptationSet></Period></MPD>"
@@ -455,13 +453,14 @@ fn many_periods(declaration: &str, text: &[u8]) -> Vec<u8> {
     body
 }
 
-/// 4 900 sets with one encoding each, and the track `v` with an address of its
-/// own.
+/// 4 900 sets with one encoding each, one sign outside ASCII, and the track `v`
+/// with an address of its own.
 fn many_sets(letters: usize) -> Vec<u8> {
     let sets = (0..4_900)
         .map(|index| format!("<AdaptationSet><Representation id='r{index}'/></AdaptationSet>"));
     let sets: String = sets.collect();
-    let mut body = beside_an_address("", letters, &sets, "<x a='&' b='&'>&</x>");
+    let mut body = beside_an_address(WINDOWS, letters, &sets, "<x a='&' b='&'>&</x>");
+    body.extend([&b"<x>"[..], &[EURO], b"</x>"].concat());
     // As long as 100 000 links may be.
     let own = "l".repeat(298);
     let track = format!(
@@ -522,7 +521,6 @@ fn hostile() -> Vec<(&'static str, usize, Vec<u8>, Option<&'static str>)> {
         body
     };
     let one_text = |count: usize| [b"<x>".to_vec(), euro(count), b"</x>".to_vec()].concat();
-    let windows = "<?xml version='1.0' encoding='windows-1252'?>";
     vec![
         (
             "a text too long once it is read",
@@ -631,7 +629,7 @@ fn hostile() -> Vec<(&'static str, usize, Vec<u8>, Option<&'static str>)> {
         (
             "periods, encodings and a long text",
             330,
-            many_periods(windows, &euro(1_800_000)),
+            many_periods(WINDOWS, &euro(1_800_000)),
             TOO_LONG,
         ),
         (
