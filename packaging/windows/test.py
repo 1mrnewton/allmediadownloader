@@ -458,7 +458,7 @@ class Sources(unittest.TestCase):
             self.assertNotRegex(text, r"\bAppDataFolder|RemoveFile\b|RemoveRegistry")
 
     def test_the_parts_are_off(self):
-        self.assertRegex(script(), r"(?m)^\$Opens = ''$")
+        self.assertEqual(re.findall(r"(?m)^\$Opens = '(.*)'$", script()), [""])
         self.assertEqual(list(self.plain), ["allmedia.wxs"])
         for word in ("magnet:", "OpenWith", "RegisteredApplications", "Capabilities"):
             self.assertNotIn(word, self.plain["allmedia.wxs"])

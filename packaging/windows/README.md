@@ -112,7 +112,8 @@ administrator.
    ```
 
 3. **Get the source** into a folder with a short path, because a build makes
-   long ones:
+   long ones. Git asks for the login to GitHub as long as the repository is
+   private:
 
    ```powershell
    git clone --branch dev https://github.com/1mrnewton/allmediadownloader C:\amd
