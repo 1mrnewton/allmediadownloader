@@ -76,10 +76,20 @@ fn made(file: &Path) -> Made {
         video: None,
         sound: None,
     };
-    // What an edit list leaves out in front is not shown.
-    let hidden = |edits: &[Edit]| {
-        assert!(edits.len() <= 1, "{edits:?}");
-        edits.first().map_or(0, |edit| edit.media_time.unwrap())
+    // The timescale of the whole movie, which waits are given in.
+    let mvhd = bytes.windows(4).position(|four| four == b"mvhd").unwrap();
+    assert_eq!(bytes[mvhd + 4], 0, "a short header");
+    let movie = u32::from_be_bytes(*bytes[mvhd + 16..].first_chunk().unwrap());
+    // An edit list says how long to wait with a track, in milliseconds, and
+    // what is left out of its front, in ticks.
+    let starts = |edits: &[Edit]| match edits {
+        [] => (0, 0),
+        [all] => (0, all.media_time.unwrap()),
+        [wait, all] if wait.media_time.is_none() => {
+            let wait = wait.segment_duration as i64 * 1000 / i64::from(movie);
+            (wait, all.media_time.unwrap())
+        }
+        other => panic!("{other:?}"),
     };
     let mut tracks = Vec::new();
     for stream in file.streams() {
@@ -88,13 +98,13 @@ fn made(file: &Path) -> Made {
             made.height = Some(params.height);
             is_video = true;
         }
-        tracks.push((stream.params.track_id, is_video, hidden(&stream.edits)));
+        tracks.push((stream.params.track_id, is_video, starts(&stream.edits)));
     }
     while let Some(packet) = file.read_packet(&mut source).unwrap() {
         assert!(!packet.payload.is_empty());
-        let of = |(id, ..): &&(u32, bool, i64)| *id == packet.track_id;
-        let (_, is_video, hidden) = tracks.iter().find(of).unwrap();
-        let ms = |ticks: i64| (ticks - hidden) * 1000 / i64::from(packet.timescale.0);
+        let of = |(id, ..): &&(u32, bool, (i64, i64))| *id == packet.track_id;
+        let (_, is_video, (wait, hidden)) = tracks.iter().find(of).unwrap();
+        let ms = |ticks: i64| wait + (ticks - hidden) * 1000 / i64::from(packet.timescale.0);
         let (from, to) = (ms(packet.pts), ms(packet.pts + packet.duration as i64));
         let span = if *is_video {
             &mut made.video
@@ -212,15 +222,14 @@ impl Setup {
         self.slow_down(folder);
         let id = self.add().await;
         let work = self.dir.join(format!("downloads/.amd-{id}"));
-        // A piece has its name once it is complete.
-        let pieces = |part: &str, segments: usize| {
-            let mut names = vec![format!("{part}/init.m4s")];
-            names.extend((0..segments).map(|n| format!("{part}/seg-{n:06}.m4s")));
-            names
+        // The list of the pieces that are complete, one in a line.
+        let complete = |part: &str| {
+            let list = std::fs::read_to_string(work.join(part).join("stream.state"));
+            list.map_or(0, |list| list.matches(".m4s ").count())
         };
-        let there = [pieces("part-0", 3), pieces("part-1", 5)].concat();
+        // Each with its initialization section.
         wait_until("the other pieces", || {
-            there.iter().all(|name| work.join(name).exists())
+            (complete("part-0"), complete("part-1")) == (4, 6)
         })
         .await;
         id
@@ -728,4 +737,53 @@ async fn the_streams_ffmpeg_makes_become_whole_files() {
         }
         s.core.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tracks_that_are_whole_files_need_no_joining() {
+    let s = Setup::new("dash-files", |_| {}).await;
+    let set = |kind: &str, id: &str, codec: &str| {
+        format!(
+            r#"<AdaptationSet mimeType="{kind}/mp4"><Representation id="{id}" codecs="{codec}"
+               bandwidth="9000"><BaseURL>{id}.mp4</BaseURL></Representation></AdaptationSet>"#
+        )
+    };
+    let sets = set("video", BIG, "avc1.64000a") + &set("audio", SOUND, "mp4a.40.2");
+    let manifest = format!(
+        r#"<MPD type="static" mediaPresentationDuration="PT1S"><Period>{sets}</Period></MPD>"#
+    );
+    // As they are for playing at once, and in fragments.
+    for (picture, sound) in [
+        ("h264.mp4", "aac.m4a"),
+        ("h264.frag.mp4", "aac.frag.m4a"),
+        ("h264.frag.mp4", "aac.m4a"),
+    ] {
+        s.offer("/film/", &manifest);
+        for (id, name) in [(BIG, picture), (SOUND, sound)] {
+            let path = format!("/film/{id}.mp4");
+            s.server
+                .add_body(&path, fixture(name), &format!("\"{name}\""));
+        }
+        for (choice, ends) in [(DEFAULT_FORMAT, (1, 1)), ("ba", (0, 1)), ("bv", (1, 0))] {
+            let mut request = AddRequest::new(format!("{}/watch/1", s.server.base));
+            request.format = Some(choice.into());
+            let id = s.core.add(request).await.unwrap();
+            let done = s.completes(id).await;
+            let file = done.dest.unwrap();
+            let read = movie(&std::fs::read(&file).unwrap());
+            assert_eq!((read.video.len(), read.sound.len()), ends, "{choice}");
+            if ends == (1, 1) {
+                assert_eq!(read, joined());
+                let made = made(&file);
+                // The first frame of this picture says 80 ms, and nothing in
+                // the file takes that back.
+                let late = if picture == "h264.frag.mp4" { 80 } else { 0 };
+                is_about(made.video.unwrap().0, late);
+                is_about(made.sound.unwrap().0, 0);
+            }
+            s.core.remove(id, true).await.unwrap();
+            assert_eq!(s.files(), [""; 0]);
+        }
+    }
+    s.core.shutdown().await.unwrap();
 }
