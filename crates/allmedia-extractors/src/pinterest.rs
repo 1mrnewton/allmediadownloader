@@ -716,7 +716,8 @@ mod tests {
         for (link, want) in [
             ("https://www.pinterest.com/sample/a-board/", "boards"),
             ("https://www.pinterest.com/sample/", "Pinterest profiles"),
-            ("https://www.pinterest.com/ideas/", "boards and profiles"),
+            ("https://www.pinterest.com/ideas/", "Pinterest ideas"),
+            ("https://www.pinterest.com/search/", "boards and profiles"),
         ] {
             assert!(matches!(
                 behind(link),
