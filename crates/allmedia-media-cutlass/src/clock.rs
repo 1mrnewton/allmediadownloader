@@ -330,12 +330,18 @@ impl Clock {
         let going: Vec<&Arrival> = witnesses.filter(|arrival| arrival.goes_on).collect();
 
         // Until something is there again. A picture alone that is decoded in
-        // its turn says that the clock went on, however late it is shown.
+        // its turn says that the clock went on, however late it is shown. So
+        // does one that is decoded right when the last ends, unless the sound
+        // starts when it is shown: that is how a clip begins.
         let starts = here.iter().map(|arrival| {
-            let at = if here.len() > 1 {
-                arrival.show
-            } else {
+            let is_next = arrival.step.is_some_and(|step| step.abs() <= ROUNDING);
+            let opens = |other: &Arrival| {
+                other.track != arrival.track && (other.show - arrival.show).abs() <= SECOND
+            };
+            let at = if here.len() == 1 || (is_next && !here.iter().any(opens)) {
                 arrival.at
+            } else {
+                arrival.show
             };
             at - self.tracks[arrival.track].correction
         });
@@ -628,6 +634,31 @@ mod tests {
                 assert!(placed.is_sorted_by(|a, b| a.0 < b.0), "{placed:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_picture_that_is_decoded_right_after_the_last_leaves_no_break() {
+        // Pictures that stand for 7 s and are decoded 14 s early or, where two
+        // are put before one, 28 s. The sound is away until long after that one
+        // is decoded.
+        let mut clock = clock();
+        let before = [
+            (0, 14_000, 7000),
+            (7000, 35_000, 7000),
+            (14_000, 21_000, 7000),
+            (21_000, 28_000, 7000),
+        ];
+        early(&mut clock, &before, (14_000, 16_000));
+        let after = [(28_000, 56_000, 7000), (35_000, 42_000, 7000)];
+        let (placed, sound) = early(&mut clock, &after, (50_000, 52_000));
+        assert_eq!(placed, [(28_000, 56_000), (35_000, 42_000)]);
+        assert_eq!(sound, 50_000);
+
+        // A clip that begins there, its sound with its first picture, does.
+        let mut clock = self::clock();
+        early(&mut clock, &[(0, 0, 7000), (7000, 7000, 7000)], (0, 14_000));
+        let (placed, sound) = early(&mut clock, &[(14_000, 28_000, 7000)], (28_000, 30_000));
+        assert_eq!((placed[0].1, sound), (14_000, 14_000));
     }
 
     #[test]
