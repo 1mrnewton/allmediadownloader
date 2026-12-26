@@ -403,6 +403,10 @@ impl FormatSheet {
         cx.notify();
     }
 
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing
+    }
+
     /// Fades out and gives the focus back.
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {

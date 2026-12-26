@@ -958,6 +958,10 @@ mod tests {
             text(&[Network, NeedsFfmpeg], 0),
             "2 videos can’t be downloaded in this quality. Pick another quality."
         );
+        // There is room for two lines.
+        for kind in [NeedsFfmpeg, Network, Drm] {
+            assert!(text(&[kind; 2000], 1).chars().count() <= 120, "{kind:?}");
+        }
     }
 
     #[test]

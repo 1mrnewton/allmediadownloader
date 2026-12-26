@@ -832,7 +832,7 @@ fn a_list_of_thousands_draws_a_few_rows(cx: &mut TestAppContext) {
         .map(|ix| &*Box::leak(format!("video {ix}").into_boxed_str()))
         .collect();
     // gpui remembers what has ever been drawn.
-    let mut drawn = |sheet: &mut Harness| {
+    let drawn = |sheet: &mut Harness| {
         let names = names.iter();
         let drawn = names.filter(|name| sheet.cx.debug_bounds(name).is_some());
         drawn.count()

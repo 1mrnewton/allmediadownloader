@@ -23,7 +23,7 @@ use gpui::{FocusHandle, MouseDownEvent, MouseUpEvent, Point};
 
 use super::*;
 use crate::{
-    sheet::{Choice, FormatSheet, Preset},
+    sheet::{Choice, FormatSheet, Message, Preset},
     theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
 };
 
@@ -1555,7 +1555,53 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
     }
 }
 
-/// The same for a sheet that several links share.
+#[gpui::test]
+fn a_shared_sheet_keeps_its_ticks_when_the_pages_are_read_again(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-shared-again", cx);
+    let mid = screen.server.add_file("/mid.mp4", 120_000, "\"v1\"");
+    screen.add_together(&site, &["first", "second", "third"], &[]);
+    let (sheet, names) = screen.until_shared(3);
+    let ids = ["first", "second", "third"].map(|name| screen.until_waits(name));
+    screen.click("preset 1");
+    screen.click("video 1");
+    let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+    let before = sheet.update(screen.cx, |sheet, cx| {
+        sheet.set_message(Some(Message::Expired), cx);
+        sheet.since()
+    });
+    screen.a_while();
+    let look = |screen: &mut Screen| {
+        sheet.read_with(screen.cx, |sheet, _| {
+            (sheet.primary_label(), sheet.message_text())
+        })
+    };
+    let said = "Some links have expired. Their pages have to be read again.";
+    assert_eq!(look(&mut screen), ("Read again".into(), Some(said.into())));
+    screen.keys("enter");
+    let end = Instant::now() + PATIENCE;
+    while sheet.read_with(screen.cx, |sheet, _| sheet.since()) == before {
+        assert!(Instant::now() < end, "the pages were not read");
+        screen.a_while();
+    }
+    screen.until_some_sheet();
+    assert_eq!(look(&mut screen), ("Download 2".into(), None));
+    assert_eq!(
+        sheet.read_with(screen.cx, |sheet, _| sheet.videos_named()),
+        names
+    );
+    assert_eq!(
+        sheet.read_with(screen.cx, |sheet, _| sheet.chosen()),
+        chosen
+    );
+    screen.keys("enter");
+    for id in [ids[0], ids[2]] {
+        assert!(screen.file(id) == *mid);
+    }
+    screen.until("the other to go", |view| view.list.rows().len() == 2);
+}
+
+/// As [`the_sheet_fits_every_window_and_needs_no_mouse`], for a sheet that
+/// several links share.
 #[gpui::test]
 fn a_shared_sheet_fits_the_smallest_window_and_needs_no_mouse(cx: &mut TestAppContext) {
     const NAMES: [&str; 12] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];

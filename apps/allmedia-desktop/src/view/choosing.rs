@@ -25,7 +25,7 @@ use tracing::warn;
 use super::{
     MainView, keys,
     model::State,
-    quality::{self, Found, Refusal, failure},
+    quality::{self, Refusal, failure},
     questions::{Around, LeadsTo, NotTaken, Opened, Questions, Stage},
 };
 use crate::sheet::{Choice, FormatSheet, Message, Offer, Options, Preset, SheetEvent};
@@ -46,13 +46,43 @@ pub(super) struct Choosing {
     looks: HashMap<JobId, Task<()>>,
     /// What the looks found, for the first sheet of each download. A server
     /// that does not answer keeps whoever asks waiting, and once is enough.
-    found: HashMap<JobId, (Instant, Box<Offer>)>,
+    found: Found,
     reading: Option<Reading>,
     open: Option<OpenSheet>,
     /// What had the focus when the first sheet of a round was asked for.
     back: Option<FocusHandle>,
     /// The banner's button. It is gone while a sheet is open.
     pub(super) banner_button: FocusHandle,
+}
+
+#[derive(Default)]
+struct Found(HashMap<JobId, (Instant, Box<Offer>)>);
+
+impl Found {
+    fn note(&mut self, id: JobId, offer: Box<Offer>) {
+        self.0.insert(id, (Instant::now(), offer));
+    }
+
+    /// Whether it is known from a while ago at most what this one offers.
+    fn is_fresh(&self, id: JobId) -> bool {
+        let found = self.0.get(&id);
+        found.is_some_and(|(at, _)| at.elapsed() < GOOD_FOR)
+    }
+
+    fn leads_to(&self, id: JobId) -> Option<LeadsTo> {
+        let (_, offer) = self.0.get(&id)?;
+        Some(match offer.is_for_several() {
+            true => LeadsTo::List,
+            false => LeadsTo::One,
+        })
+    }
+
+    /// What was found for this download. Once: a second sheet for it asks the
+    /// core anew.
+    fn take(&mut self, id: JobId) -> Option<(JobId, Offer)> {
+        let (_, offer) = self.0.remove(&id)?;
+        Some((id, *offer))
+    }
 }
 
 /// The core is asked what these downloads offer: those of the next sheet, or
@@ -120,7 +150,7 @@ impl Choosing {
         Self {
             questions: Questions::default(),
             looks: HashMap::new(),
-            found: HashMap::new(),
+            found: Found::default(),
             reading: None,
             open: None,
             back: None,
@@ -141,27 +171,6 @@ impl Choosing {
         self.reading
             .as_ref()
             .is_some_and(|reading| reading.left.contains(&id))
-    }
-
-    /// Whether it is known from a while ago at most what this one offers.
-    fn is_known(&self, id: JobId) -> bool {
-        let found = self.found.get(&id);
-        found.is_some_and(|(at, _)| at.elapsed() < GOOD_FOR)
-    }
-
-    fn leads_to(&self, id: JobId) -> Option<LeadsTo> {
-        let (_, offer) = self.found.get(&id)?;
-        Some(match offer.is_for_several() {
-            true => LeadsTo::List,
-            false => LeadsTo::One,
-        })
-    }
-
-    /// What was found for this download. Once: a second sheet for it asks the
-    /// core anew.
-    fn take_found(&mut self, id: JobId) -> Option<(JobId, Offer)> {
-        let (_, offer) = self.found.remove(&id)?;
-        Some((id, *offer))
     }
 }
 
@@ -188,7 +197,7 @@ impl MainView {
             self.look_into(id, cx);
         }
         if !self.list.waits(id) {
-            self.choosing.found.remove(&id);
+            self.choosing.found.0.remove(&id);
         }
         let due = self.choosing.questions.note(id, self.stage_of(id));
         self.tell_of_stuck();
@@ -199,7 +208,7 @@ impl MainView {
     pub(super) fn note_all_stages(&mut self, cx: &mut Context<Self>) {
         let list = &self.list;
         self.choosing.looks.retain(|id, _| list.is_unopened(*id));
-        self.choosing.found.retain(|id, _| list.waits(*id));
+        self.choosing.found.0.retain(|id, _| list.waits(*id));
         for id in self.list.unopened() {
             if !self.choosing.looks.contains_key(&id) {
                 self.look_into(id, cx);
@@ -229,13 +238,13 @@ impl MainView {
     /// those out of the open one that are no longer there to choose for. The
     /// core's news come without a window, so this goes and gets it.
     pub(super) fn look_after_sheets(&mut self, mut due: Vec<JobId>, cx: &mut Context<Self>) {
-        if due.is_empty() && self.gone_from_sheet().is_empty() {
+        if due.is_empty() && self.gone_from_sheet(cx).is_empty() {
             return;
         }
         let main = cx.weak_entity();
         keys::on_window(self.window, cx, move |window, cx| {
             let _ = main.update(cx, |this, cx| {
-                let gone = this.gone_from_sheet();
+                let gone = this.gone_from_sheet(cx);
                 if !gone.is_empty() {
                     this.leave_sheet(&gone, window, cx);
                 }
@@ -278,12 +287,12 @@ impl MainView {
         let look = cx.spawn(async move |this, cx| {
             let found = core.choices(id).await;
             let _ = this.update(cx, |this, cx| match quality::found(found) {
-                Ok(Found::Sheet(offer)) => {
+                Ok(quality::Found::Sheet(offer)) => {
                     this.note_media(id, &offer, cx);
-                    this.choosing.found.insert(id, (Instant::now(), offer));
+                    this.choosing.found.note(id, offer);
                     this.leave_to_user(id, cx);
                 }
-                Ok(Found::Take(answer)) => this.take(id, answer, cx),
+                Ok(quality::Found::Take(answer)) => this.take(id, answer, cx),
                 Err(e) => this.cannot_ask(id, &e, cx),
             });
         });
@@ -400,7 +409,7 @@ impl MainView {
     /// are read nobody can say which are videos and share a sheet.
     fn ask_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.choosing.questions.next().iter().copied();
-        let unread = next.filter(|id| self.list.waits(*id) && !self.choosing.is_known(*id));
+        let unread = next.filter(|id| self.list.waits(*id) && !self.choosing.found.is_fresh(*id));
         let unread: Vec<JobId> = unread.collect();
         if unread.is_empty() {
             self.open_next(window, cx);
@@ -449,11 +458,11 @@ impl MainView {
         // Somebody may have settled it in the meantime.
         if self.list.waits(id) {
             match quality::found(found) {
-                Ok(Found::Sheet(offer)) => {
+                Ok(quality::Found::Sheet(offer)) => {
                     self.note_media(id, &offer, cx);
-                    self.choosing.found.insert(id, (Instant::now(), offer));
+                    self.choosing.found.note(id, offer);
                 }
-                Ok(Found::Take(answer)) => self.take(id, answer, cx),
+                Ok(quality::Found::Take(answer)) => self.take(id, answer, cx),
                 Err(e) => self.cannot_ask(id, &e, cx),
             }
         }
@@ -476,13 +485,12 @@ impl MainView {
 
     /// Opens the next sheet of the round, for all that share it.
     fn open_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut round = std::mem::take(&mut self.choosing.questions);
-        let waits = |id| self.list.waits(id);
-        let ids = round.share(|id| self.choosing.leads_to(id).filter(|_| waits(id)));
-        self.choosing.questions = round;
-        let links = ids
-            .into_iter()
-            .filter_map(|id| self.choosing.take_found(id));
+        let (list, choosing) = (&self.list, &mut self.choosing);
+        let found = &mut choosing.found;
+        let ids = choosing
+            .questions
+            .share(|id| found.leads_to(id).filter(|_| list.waits(id)));
+        let links = ids.into_iter().filter_map(|id| found.take(id));
         match About::new(links.collect()) {
             Some((about, offer)) => self.open_sheet(about, offer, window, cx),
             None => self.end_round(window, cx),
@@ -578,9 +586,11 @@ impl MainView {
 
     /// The downloads of the open sheet that are no longer there to choose
     /// for. While they are told their quality they go one after another, and
-    /// the sheet waits for the last.
-    fn gone_from_sheet(&self) -> Vec<JobId> {
-        let Some(open) = self.choosing.open.as_ref().filter(|open| !open.is_sending) else {
+    /// the sheet waits for the last. One that fades out shows what it did.
+    fn gone_from_sheet(&self, cx: &App) -> Vec<JobId> {
+        let open = self.choosing.open.as_ref();
+        let Some(open) = open.filter(|open| !open.is_sending && !open.sheet.read(cx).is_closing())
+        else {
             return Vec::new();
         };
         let mut ids = open.about.ids();
@@ -812,9 +822,9 @@ impl MainView {
         let is_shared = matches!(open.about, About::Together(_));
         let mut left = Vec::new();
         for id in open.about.ids() {
-            if is_shared && choosing.leads_to(id) == Some(LeadsTo::List) {
+            if is_shared && choosing.found.leads_to(id) == Some(LeadsTo::List) {
                 choosing.questions.ask_later(id);
-            } else if let Some(link) = choosing.take_found(id) {
+            } else if let Some(link) = choosing.found.take(id) {
                 left.push(link);
             } else {
                 choosing.questions.leave(id);
