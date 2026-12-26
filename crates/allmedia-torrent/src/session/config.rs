@@ -163,7 +163,7 @@ pub struct SeedLimit {
     /// before a restart as well, if the resume state was handed over. With 0
     /// it stops as soon as it is complete.
     pub ratio: Option<f64>,
-    /// How long it was seeding, restarts not counted.
+    /// How long it was seeding, in this run and those before it.
     pub time: Option<Duration>,
 }
 
