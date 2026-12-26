@@ -13,27 +13,45 @@ allows it, and calls the function again with the reply.
 
 ```rust,no_run
 use allmedia_extract::Registry;
-use allmedia_scripts::{Limits, PublicKey, Scripts, Version, with_scripts};
+use allmedia_net::Net;
+use allmedia_scripts::{Config, Limits, ScriptFetcher, Scripts, Version, with_scripts};
 
-fn registry(
-    file: &[u8],
-    keys: &[PublicKey],
-    newest_seen: u64,
-    builtin: &Registry,
-) -> Result<Registry, Box<dyn std::error::Error>> {
-    let app: Version = env!("CARGO_PKG_VERSION").parse()?;
-    // Checks the signature, the kind and the number, then reads. Runs nothing.
-    let scripts = Scripts::open(file, keys, newest_seen)?;
-    Ok(with_scripts(&scripts, app, builtin, Limits::default()))
+# async fn f(net: Net, builtin: Registry) -> Result<(), Box<dyn std::error::Error>> {
+let app: Version = env!("CARGO_PKG_VERSION").parse()?;
+let mut config = Config::new(net, "/path/to/cache", app);
+config.source = Some("https://files.example/scripts.signed".parse()?);
+config.keys = vec!["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a".parse()?];
+let fetcher = ScriptFetcher::new(config);
+
+// `builtin` is always the registry without scripts.
+let registry = || match fetcher.current() {
+    Some(file) => with_scripts(&Scripts::from(&*file), app, &builtin, Limits::default()),
+    None => builtin.clone(),
+};
+
+// At the start, without network.
+if let Err(e) = fetcher.load_cached() {
+    eprintln!("the cached scripts are not used: {e}");
 }
+let mut extractors = registry();
+// Whenever the caller likes.
+match fetcher.refresh().await {
+    Ok(_) => extractors = registry(),
+    Err(e) => eprintln!("no new scripts: {e}"),
+}
+# Ok(())
+# }
 ```
 
 A link then goes to the script first. If the script fails, the built-in
-extractor gets the link, and the log has a warning with the reason. No key is
-built in, and without one every file is refused.
+extractor gets the link, and the log has a warning with the reason. No key and
+no address is built in, and without them nothing is fetched.
 
-The crate makes no request of its own and keeps no files. Whoever fetches the
-file also remembers the highest serial number seen.
+`ScriptFetcher` is the fetcher of
+[`allmedia-patches`](../allmedia-patches/README.md), whose README says what is
+checked and what is in the cache folder. Both can have the same folder. Whoever
+gets a file another way opens it with `Scripts::open`, and has to remember the
+highest serial number seen.
 
 ## The file
 
@@ -87,7 +105,7 @@ The script defines a function `step` at its top level. It is called with
 | Field | |
 |---|---|
 | `v` | The version of this contract: 1 |
-| `url` | The link, without a login in it |
+| `url` | The link, without a login in it. Always `https`, also if the user's link is `http` (but see `127.0.0.1` below) |
 | `state` | What the script gave back with its last request. `null` at first |
 | `reply` | The reply to that request. Not there at first |
 
@@ -192,7 +210,7 @@ codecs and notes to 64. Ids and languages are never cut: one that is too long
 (256 bytes, 64 for a language) is refused.
 
 A `redirect` has to lead to another page. To the link that was given, with
-another `#` part or not, it is a mistake: a script for short links that answers
+another `#` part or not, and over `http` or `https`, it is a mistake: a script for short links that answers
 with `reply.url` makes it on the day the site stops redirecting. Then the
 built-in extractor is tried. The host can't see a longer way in circles in one
 answer. Two links that lead to each other, or a new link each time, end after
@@ -219,7 +237,8 @@ if all items have the mark is the whole list reported as protected.
 ## What a script can reach
 
 - **Only the hosts in `requests`, over `https`.** Any other link is refused
-  before anything is sent. `127.0.0.1` over `http` is for tests, and works only
+  before anything is sent. So a script gets an `http` link as `https`, with the
+  port it has, and can ask for `input.url` as it is. `127.0.0.1` over `http` is for tests, and works only
   if the link the user gave is on `127.0.0.1` itself.
 - **Redirects** are followed by the HTTP client, which tells where they ended.
   If that is not a listed host, the script does not get the reply. That a
@@ -227,7 +246,8 @@ if all items have the mark is the whole list reported as protected.
   can a detour be seen that ends at a listed host.
 - **No credentials.** The headers that came with the user's link, such as
   `Cookie`, are put on requests to that link's origin by `ExtractCx`. The script
-  is not told. It gets no reply header whose name speaks of a cookie, of
+  is not told. Those of an `http` link are for `http`, so they are not on the
+  requests of a script, which are `https`. It gets no reply header whose name speaks of a cookie, of
   authorization or authentication, and no login of a link. What a site writes
   into the text of its own page, the script can read.
 - A script can set headers, also `Authorization`, as sites have public keys for
@@ -261,7 +281,10 @@ why only scripts signed by the maintainer are run.
 After the error `changed`, and after everything that is the script's own fault:
 an exception, a limit, an answer the contract does not have, a request to a host
 that is not listed. Also when another host than that of the link gives no reply:
-a listed API can be mistyped or gone while the site still works. If the host of
-the link itself can't be reached, that is the answer, and so is every other
-error of the script. `ScriptedExtractor::run` runs a script without the
-built-in extractor behind it and tells which of these it was.
+a listed API can be mistyped or gone while the site still works. And when the
+user's link is `http` and its host gives no reply over `https`: the built-in
+extractor gets the link as the user gave it.
+
+Otherwise, if the host of the link itself can't be reached, that is the answer,
+and so is every other error of the script. `ScriptedExtractor::run` runs a
+script without the built-in extractor behind it and tells which of these it was.

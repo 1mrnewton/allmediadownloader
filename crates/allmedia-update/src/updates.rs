@@ -142,6 +142,11 @@ impl Release {
 }
 
 /// A whole file whose size and hash were found right a moment ago.
+///
+/// It holds nothing back: other calls go on as if it were not there, so it can
+/// be kept for as long as a question to the user is open. But by then the file
+/// may have been changed, or deleted by [`Updates::clean`] after a newer
+/// manifest came. Before the file is used, ask [`Updates::ready`] again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Ready {
@@ -231,6 +236,8 @@ impl Updates {
     /// manifest. One that was changed is deleted. `None` as well if a newer
     /// manifest was seen since that says something else, or if this version
     /// is no longer older than the file.
+    ///
+    /// It holds up no other call, neither while it reads nor afterwards.
     pub async fn ready(&self) -> Result<Option<Ready>, Error> {
         self.on_disk(Inner::ready).await
     }
@@ -238,6 +245,8 @@ impl Updates {
     /// Deletes every download except the one that [`Updates::ready`] gives
     /// out, or that [`Updates::download`] can go on with. Good to call after
     /// the start of a new version.
+    ///
+    /// [`Error::Busy`] while a download into the folder is going on.
     pub async fn clean(&self) -> Result<(), Error> {
         self.on_disk(Inner::clean).await
     }
@@ -316,9 +325,21 @@ impl Inner {
         kept.max(noted).max(*self.seen())
     }
 
-    /// The same, from the disk.
-    pub(crate) fn newest_known(&self) -> u64 {
-        self.newest(&self.folder.read_note(), self.kept().as_ref())
+    /// Whether the newest manifest still offers `release`. It can be a later
+    /// one than the release is from.
+    pub(crate) fn still_offers(&self, release: &Release) -> bool {
+        let kept = self.kept();
+        let newest = self.newest(&self.folder.read_note(), kept.as_ref());
+        match kept {
+            Some((serial, _)) if serial == newest => {
+                let same = |offered: Release| {
+                    offered.version() == release.version() && offered.package == release.package
+                };
+                self.offered_by(kept, newest).is_some_and(same)
+            }
+            // The newest one can't be read, or the folder was emptied.
+            _ => release.serial == newest,
+        }
     }
 
     /// What the newest manifest offers, if it is the one in the folder.
@@ -328,6 +349,10 @@ impl Inner {
         }
         let kept = self.kept();
         let newest = self.newest(&self.folder.read_note(), kept.as_ref());
+        self.offered_by(kept, newest)
+    }
+
+    fn offered_by(&self, kept: Option<(u64, Vec<u8>)>, newest: u64) -> Option<Release> {
         let (_, bytes) = kept?;
         // Not the newest one: somebody put an old one back, or the newest
         // could not be used.
@@ -367,27 +392,27 @@ impl Inner {
         let Some(release) = self.offered() else {
             return Ok(None);
         };
-        self.find(&release)
-    }
-
-    /// The whole file of `release`, if it is there and intact.
-    fn find(&self, release: &Release) -> Result<Option<Ready>, Error> {
         let path = self.folder.download(release.version(), &release.package);
-        if !path.exists() {
-            return Ok(None);
+        // Without the lock, as this takes a while for a large file: a whole
+        // file is put in place in one step.
+        match is_intact(&path, &release.package)? {
+            None => Ok(None),
+            Some(true) => Ok(Some(Ready {
+                path,
+                version: release.version().clone(),
+            })),
+            // To delete it takes the lock, and another look: it may have been
+            // replaced by a good one meanwhile.
+            Some(false) => match self.folder.hold_downloads()? {
+                Some(_hold) => self.find(&release),
+                None => Ok(None),
+            },
         }
-        // Before the look: a bad file may be replaced by a good one meanwhile,
-        // and that is not to be deleted.
-        let hold = self.folder.hold_downloads()?;
-        self.find_held(release, hold.is_some())
     }
 
-    /// The same for a caller who knows whether files may be deleted.
-    pub(crate) fn find_held(
-        &self,
-        release: &Release,
-        may_delete: bool,
-    ) -> Result<Option<Ready>, Error> {
+    /// The whole file of `release`, if it is there. One that is not intact is
+    /// deleted, so the caller holds the lock on the downloads.
+    pub(crate) fn find(&self, release: &Release) -> Result<Option<Ready>, Error> {
         let path = self.folder.download(release.version(), &release.package);
         match is_intact(&path, &release.package)? {
             None => Ok(None),
@@ -397,9 +422,7 @@ impl Inner {
             })),
             Some(false) => {
                 warn!(path = %path.display(), "the update was changed on the disk and is not used");
-                if may_delete {
-                    remove(&path)?;
-                }
+                remove(&path)?;
                 Ok(None)
             }
         }

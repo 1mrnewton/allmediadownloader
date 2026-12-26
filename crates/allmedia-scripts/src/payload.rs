@@ -1,7 +1,7 @@
 use std::{collections::HashSet, fmt, sync::Arc};
 
 use allmedia_js::Sandbox;
-use allmedia_patches::Version;
+use allmedia_patches::{AppRange, BadPayload, Content, Fetcher, Published, Version};
 use allmedia_signed::{Kind, PublicKey, Refusal, verify};
 use serde::Deserialize;
 
@@ -52,8 +52,7 @@ impl fmt::Debug for Script {
 /// tool that signs one. An app uses [`Scripts`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Payload {
-    from: Option<Version>,
-    before: Option<Version>,
+    app: AppRange,
     scripts: Vec<Arc<Script>>,
 }
 
@@ -64,11 +63,8 @@ impl Payload {
     /// this version does not know to check: such a field, a name that comes
     /// twice and everything beyond a limit make the whole file unusable.
     pub fn parse(json: &[u8]) -> Result<Self, BadPayload> {
-        let file: File = serde_json::from_slice(json).map_err(|e| BadPayload(e.to_string()))?;
-        let (from, before) = match file.app {
-            Some(app) => app.range()?,
-            None => (None, None),
-        };
+        let file: File = serde_json::from_slice(json)
+            .map_err(|e| BadPayload::new(Kind::Scripts, e.to_string()))?;
         if file.scripts.len() > MAX_SCRIPTS {
             return bad(format!("more than {MAX_SCRIPTS} scripts"));
         }
@@ -81,15 +77,14 @@ impl Payload {
             }
         }
         Ok(Self {
-            from,
-            before,
+            app: file.app,
             scripts: file.scripts.into_iter().map(Arc::new).collect(),
         })
     }
 
     /// Whether the scripts are meant for this version of the app.
     pub fn is_for(&self, app: Version) -> bool {
-        self.from.is_none_or(|from| from <= app) && self.before.is_none_or(|before| app < before)
+        self.app.contains(app)
     }
 
     /// The ids of the extractors there is a script for.
@@ -131,8 +126,27 @@ impl Payload {
     }
 }
 
+impl Content for Payload {
+    const KIND: Kind = Kind::Scripts;
+
+    fn parse(payload: &[u8]) -> Result<Self, BadPayload> {
+        Self::parse(payload)
+    }
+
+    fn is_for(&self, app: Version) -> bool {
+        self.is_for(app)
+    }
+}
+
+/// Fetches, checks and caches the published file of scripts. What it has in
+/// use becomes [`Scripts`] with `Scripts::from`.
+///
+/// It is the fetcher of `allmedia-patches`, whose README describes it. Both
+/// can have the same folder.
+pub type ScriptFetcher = Fetcher<Payload>;
+
 fn bad<T>(why: impl Into<String>) -> Result<T, BadPayload> {
-    Err(BadPayload(why.into()))
+    Err(BadPayload::new(Kind::Scripts, why))
 }
 
 fn check(script: &Script) -> Result<(), BadPayload> {
@@ -166,55 +180,17 @@ fn check(script: &Script) -> Result<(), BadPayload> {
     Ok(())
 }
 
-/// Why the JSON of a file of scripts can't be used.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BadPayload(String);
-
-impl fmt::Display for BadPayload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "not a usable set of scripts: {}", self.0)
-    }
-}
-
-impl std::error::Error for BadPayload {}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    app: Option<App>,
+    #[serde(default)]
+    app: AppRange,
     scripts: Vec<Script>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct App {
-    from: Option<String>,
-    before: Option<String>,
-}
-
-impl App {
-    /// The first version, and the first that is too new.
-    fn range(self) -> Result<(Option<Version>, Option<Version>), BadPayload> {
-        let version = |text: Option<String>| match text {
-            None => Ok(None),
-            // The three numbers and nothing else, which `parse` alone allows.
-            Some(text) => match text.parse::<Version>() {
-                Ok(version) if version.to_string() == text => Ok(Some(version)),
-                _ => bad(format!("{text:?} is not a version (1.2.3)")),
-            },
-        };
-        match (version(self.from)?, version(self.before)?) {
-            (None, None) => bad("`app` names no version"),
-            (Some(from), Some(before)) if from >= before => {
-                bad(format!("no version is from {from} and before {before}"))
-            }
-            range => Ok(range),
-        }
-    }
-}
-
-/// A file of scripts that passed every check. [`Scripts::open`] is the only
-/// way to get one, and only scripts from one are ever run for a link.
+/// A file of scripts that passed every check. The only ways to get one are
+/// [`Scripts::open`] and a file from a [`ScriptFetcher`], which checks the
+/// same. Only scripts from one are ever run for a link.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scripts {
     serial: u64,
@@ -243,6 +219,15 @@ impl Scripts {
 
     pub fn payload(&self) -> &Payload {
         &self.payload
+    }
+}
+
+impl From<&Published<Payload>> for Scripts {
+    fn from(file: &Published<Payload>) -> Self {
+        Self {
+            serial: file.serial(),
+            payload: file.payload().clone(),
+        }
     }
 }
 
@@ -335,11 +320,10 @@ mod tests {
             r#"{"scripts": [], "scripts": []}"#.into(),
             r#"{"scripts": [], "patches": {}}"#.into(),
             r#"{"scripts": [{}]}"#.into(),
+            // The range itself is tested where it is read.
             r#"{"scripts": [], "app": {}}"#.into(),
+            r#"{"scripts": [], "app": null}"#.into(),
             r#"{"scripts": [], "app": {"from": "0.2"}}"#.into(),
-            r#"{"scripts": [], "app": {"from": "0.2.0-beta"}}"#.into(),
-            r#"{"scripts": [], "app": {"to": "0.2.0"}}"#.into(),
-            r#"{"scripts": [], "app": {"from": "0.2.0", "before": "0.2.0"}}"#.into(),
             format!(r#"{{"scripts": [{good}, {good}]}}"#),
             format!(r#"{{"scripts": [{}]}}"#, good.replace("\"id\"", "\"name\"")),
             format!(

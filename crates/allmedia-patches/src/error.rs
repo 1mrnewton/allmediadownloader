@@ -5,7 +5,7 @@ use allmedia_signed::{MAX_LEN, Refusal};
 
 use crate::BadPayload;
 
-/// Why there are no newer values. Those in use stay in use.
+/// Why there is nothing newer. What is in use stays in use.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -30,10 +30,12 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Insecure(link) => write!(f, "patches are fetched over https only, not {link}"),
+            Self::Insecure(link) => {
+                write!(f, "signed files are fetched over https only, not {link}")
+            }
             Self::Net(e) => e.fmt(f),
             Self::TimedOut(limit) => {
-                write!(f, "the patches did not arrive within {limit:?}")
+                write!(f, "the signed file did not arrive within {limit:?}")
             }
             Self::TooLarge => write!(f, "the reply is larger than {MAX_LEN} bytes"),
             Self::Refused(e) => e.fmt(f),
