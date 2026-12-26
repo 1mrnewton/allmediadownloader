@@ -4,7 +4,7 @@
 use std::{ops::Range, path::PathBuf, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AvailableSpace, Context, DismissEvent, Div,
+    Animation, AnimationExt, AnyElement, App, AvailableSpace, Context, DismissEvent, Div, Entity,
     EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle,
     SharedString, Stateful, Window, div, ease_out_quint, point, prelude::*, px, quadratic, size,
 };
@@ -21,10 +21,15 @@ use crate::{
     theme::{
         BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
         FILE_COL_SIZE, FeaturesExt, ICON, MS_PANEL_IN, MS_PANEL_OUT, NAME_MIN_W, OneLine,
-        PANEL_RISE, ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12, SP_16,
-        TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme, features_data,
+        PANEL_RISE, R_LG, ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12,
+        SP_16, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme,
+        features_data, features_name,
     },
-    ui::{Button, ButtonKind, ButtonSize, Checkbox, TooltipExt, cut_text, icon},
+    ui::{
+        Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, Scrollbar, TooltipExt,
+        check_box, cut_text, cycle_focus, focus_keeper, icon, message, panel, row, rows, section,
+        shows_ring, tab_direction,
+    },
 };
 
 const TITLE_LINES: usize = 2;
@@ -64,6 +69,7 @@ pub(crate) enum Message {
     /// if that is less than is free (others may want the same space), and while
     /// more is ticked than is free. The sheet says the same by itself when it
     /// knows of too little space, so this is for an answer to Download.
+    #[allow(dead_code)] // Until the window starts the download that Download asks for.
     NoSpace(DiskSpace),
     AlreadyListed,
 }
@@ -99,9 +105,10 @@ pub(crate) struct TorrentSheet {
     order: FocusHandle,
     cancel: FocusHandle,
     /// What had the focus before the sheet took it.
-    back: Option<FocusHandle>,
+    back: FocusBack,
 
     scroll: ScrollHandle,
+    scrollbar: Entity<Scrollbar>,
     list_at: Place,
     order_at: Place,
     /// The height that the message took in the last frame.
@@ -123,6 +130,7 @@ impl Focusable for TorrentSheet {
 impl TorrentSheet {
     /// A sheet that takes the focus. The window draws it as the last child of
     /// its root, which it covers, and drops it on [`DismissEvent`].
+    #[allow(dead_code)] // Until the window opens the sheet for a torrent it has read.
     pub(crate) fn new(
         torrent: &Torrent,
         options: Options,
@@ -136,7 +144,11 @@ impl TorrentSheet {
         cx.on_release_in(window, |sheet, window, cx| sheet.give_back(window, cx))
             .detach();
         let tree = Tree::new(torrent);
-        let sheet = Self {
+        let [panel, list, order, cancel] = [(); 4].map(|()| cx.focus_handle());
+        let home = home(&tree, &list, &cancel);
+        let back = FocusBack::take(home, window, cx);
+        let scroll = ScrollHandle::new();
+        Self {
             title: names::title(&torrent.name),
             facts: words::facts(torrent, &tree),
             cursor: if tree.has_folder() {
@@ -152,38 +164,34 @@ impl TorrentSheet {
             ticked_then: 0,
             busy: false,
             closing: false,
-            panel: cx.focus_handle(),
-            list: cx.focus_handle(),
-            order: cx.focus_handle(),
-            cancel: cx.focus_handle(),
-            back: window.focused(cx),
-            scroll: ScrollHandle::new(),
+            panel,
+            list,
+            order,
+            cancel,
+            back,
+            scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
+            scroll,
             list_at: Place::default(),
             order_at: Place::default(),
             message_h: px(0.),
             to_reveal: false,
-        };
-        // When a mouse press opens it, the element under the pointer would
-        // take the focus back.
-        window.prevent_default();
-        window.focus(sheet.home());
-        sheet
+        }
     }
 
     /// Says what is wrong, or takes back what was said before. The user can act
     /// again. What the sheet knows of the disk without a message stays.
+    #[allow(dead_code)] // Until the window knows that a torrent is listed, or has no room.
     pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
         self.busy = false;
         self.message = message;
         self.ticked_then = self.tree.ticked_size();
         if self.message_text().is_some() {
-            // It stands at the top of the body.
-            self.scroll.set_offset(point(px(0.), px(0.)));
-            self.to_reveal = false;
+            self.show_message(cx);
         }
         cx.notify();
     }
 
+    #[allow(dead_code)] // Until the window starts the download, and that can fail.
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();
@@ -191,17 +199,22 @@ impl TorrentSheet {
 
     /// Another folder to save to, and what is known of its disk. Also for the
     /// same folder when there is more space now, or less.
+    #[allow(dead_code)] // Until the window has the folder that Change… asks for.
     pub(crate) fn set_folder(
         &mut self,
         folder: PathBuf,
         space: Option<DiskSpace>,
         cx: &mut Context<Self>,
     ) {
+        let is_new = self.folder != folder;
         self.folder = folder;
         self.space = space;
         if matches!(self.message, Some(Message::NoSpace(_))) {
             // That was about the disk before.
             self.message = None;
+        }
+        if is_new && self.message_text().is_some() {
+            self.show_message(cx);
         }
         cx.notify();
     }
@@ -308,25 +321,12 @@ impl TorrentSheet {
 
     // ---- keyboard ---------------------------------------------------------------
 
-    /// Where the focus goes when nothing else has it.
-    fn home(&self) -> &FocusHandle {
-        if self.tree.files() > 0 {
-            &self.list
-        } else {
-            &self.cancel
-        }
-    }
-
     fn give_back(&mut self, window: &mut Window, cx: &mut App) {
         // The controls are inside the panel, but it may not have been drawn
         // yet.
-        let ours = self.panel.contains_focused(window, cx) || self.home().is_focused(window);
-        if !ours {
-            return;
-        }
-        match self.back.take() {
-            Some(back) => window.focus(&back),
-            None => window.blur(),
+        let home = home(&self.tree, &self.list, &self.cancel);
+        if self.panel.contains_focused(window, cx) || home.is_focused(window) {
+            self.back.give_back(window);
         }
     }
 
@@ -356,9 +356,9 @@ impl TorrentSheet {
     /// key gets out.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if let Some(back) = parts::tab_direction(&event.keystroke) {
-            parts::cycle_focus(&self.panel, back, window, cx);
-            self.reveal_focused(window);
+        if let Some(back) = tab_direction(&event.keystroke) {
+            cycle_focus(&self.panel, back, window, cx);
+            self.reveal_focused(window, cx);
             cx.notify();
             return;
         }
@@ -390,7 +390,7 @@ impl TorrentSheet {
         if let Some(row) = self.row_at(next) {
             self.cursor = row;
         }
-        self.reveal_cursor();
+        self.reveal_cursor(cx);
         window.focus(&self.list);
         cx.notify();
     }
@@ -407,7 +407,7 @@ impl TorrentSheet {
             self.cursor = Row::Node(folder);
             cx.notify();
         }
-        self.reveal_cursor();
+        self.reveal_cursor(cx);
     }
 
     fn unfold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -415,7 +415,7 @@ impl TorrentSheet {
             && self.tree.is_open(ix) == Some(false)
         {
             self.set_open(ix, true, window, cx);
-            self.reveal_cursor();
+            self.reveal_cursor(cx);
         }
     }
 
@@ -444,29 +444,29 @@ impl TorrentSheet {
         }
     }
 
-    fn reveal_cursor(&self) {
+    fn reveal_cursor(&self, cx: &mut App) {
         let line = self.line(self.cursor);
         if line == 0 {
             // With the label and a message over it.
-            self.reveal(px(0.), px(0.));
+            self.reveal(px(0.), px(0.), cx);
         } else {
             let top = self.list_at.get() + px(TABLE_ROW_H) * line as f32;
-            self.reveal(top, top + px(TABLE_ROW_H));
+            self.reveal(top, top + px(TABLE_ROW_H), cx);
         }
     }
 
     /// Brings what has the focus into sight, when it is in the body.
-    fn reveal_focused(&self, window: &Window) {
+    fn reveal_focused(&self, window: &Window, cx: &mut App) {
         if self.list.is_focused(window) {
-            self.reveal_cursor();
+            self.reveal_cursor(cx);
         } else if self.order.is_focused(window) {
             let top = self.order_at.get();
-            self.reveal(top, top + px(CONTROL_SM + TEXT_SM.line));
+            self.reveal(top, top + px(CONTROL_SM + TEXT_SM.line), cx);
         }
     }
 
     /// Scrolls the body as little as brings this part of it into sight.
-    fn reveal(&self, top: Pixels, bottom: Pixels) {
+    fn reveal(&self, top: Pixels, bottom: Pixels, cx: &mut App) {
         let (offset, view) = (self.scroll.offset(), self.scroll.bounds().size.height);
         let margin = px(SP_8);
         let y = if top + offset.y < margin {
@@ -476,7 +476,22 @@ impl TorrentSheet {
         } else {
             return;
         };
-        self.scroll.set_offset(point(offset.x, y));
+        self.scroll_to(y, cx);
+    }
+
+    /// The message stands at the top of the body.
+    fn show_message(&mut self, cx: &mut App) {
+        self.scroll_to(px(0.), cx);
+        self.to_reveal = false;
+    }
+
+    /// Moves the body, and shows by how much where it really moves.
+    fn scroll_to(&self, y: Pixels, cx: &mut App) {
+        let offset = self.scroll.offset();
+        if offset.y != y {
+            self.scroll.set_offset(point(offset.x, y));
+            self.scrollbar.update(cx, Scrollbar::show);
+        }
     }
 
     /// Whether the first row is in sight, and with it the place of a message.
@@ -498,6 +513,7 @@ impl TorrentSheet {
         });
         let change = now - std::mem::replace(&mut self.message_h, now);
         if !self.starts_in_sight() {
+            // Nothing is seen to move, so the scrollbar has nothing to show.
             let offset = self.scroll.offset();
             self.scroll.set_offset(point(offset.x, offset.y - change));
         }
@@ -506,7 +522,7 @@ impl TorrentSheet {
             place.set(place.get() + change);
         }
         if std::mem::take(&mut self.to_reveal) {
-            self.reveal_focused(window);
+            self.reveal_focused(window, cx);
         }
     }
 
@@ -536,7 +552,8 @@ impl TorrentSheet {
             .child(
                 cut_text("title", self.title.clone(), TITLE_LINES)
                     .text(TEXT_MD_STRONG)
-                    .text_color(t.text_primary),
+                    .text_color(t.text_primary)
+                    .features(features_name()),
             )
             .child(
                 cut_text("facts", self.facts.clone(), 1)
@@ -552,12 +569,13 @@ impl TorrentSheet {
             .px(px(SP_16))
             .py(px(SP_8))
             .children(self.message(t))
-            .child(parts::section(words::FILES, words::selected(&self.tree), t))
+            .child(
+                section(words::FILES, Some(words::selected(&self.tree).into()), t)
+                    .debug_selector(|| "files".into()),
+            )
             .child(self.list(t, window, cx))
             .child(self.order(t, cx));
-        // The scrollbar goes here, after the area and over its right edge: it
-        // is `ui::Scrollbar`, once that is there. It is to be told when the
-        // wheel or `reveal` moves the area.
+        let scrollbar = self.scrollbar.clone();
         div()
             .debug_selector(|| "body".into())
             .relative()
@@ -570,27 +588,28 @@ impl TorrentSheet {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .on_scroll_wheel(move |_, _, cx| scrollbar.update(cx, Scrollbar::show))
                     .child(content),
             )
+            .child(self.scrollbar.clone())
     }
 
     /// The message with the room under it.
     fn message(&self, t: &Theme) -> Option<Div> {
         let text = self.message_text()?;
-        let message = parts::message(!self.is_listed(), text, t);
-        let message = message.debug_selector(|| "message".into());
+        let message = message(!self.is_listed(), text, t).debug_selector(|| "message".into());
         Some(div().flex_none().pb(px(SP_8)).child(message))
     }
 
     /// The box for all files, then the tree. Only the rows in sight are drawn:
     /// a torrent can have many thousands.
     fn list(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
-        let ringed = self.cursor == Row::All && parts::shows_ring(&self.list, window, cx);
+        let ringed = self.cursor == Row::All && shows_ring(&self.list, window, cx);
         let all = self.tree.has_folder().then(|| {
-            parts::row("all", ringed, t, cx)
+            row("all", TABLE_ROW_H, true, ringed, t, cx)
                 .debug_selector(|| "all".into())
                 .gap(px(SP_8))
-                .child(parts::check_box(self.tree.all(), t))
+                .child(check_box(self.tree.all(), true, t).debug_selector(|| "check all".into()))
                 .child(
                     div()
                         .text(TEXT_MD)
@@ -601,7 +620,7 @@ impl TorrentSheet {
         });
         let draw = cx.processor(|sheet, lines: Range<usize>, window, cx| {
             let t = Theme::of(cx);
-            let ringed = parts::shows_ring(&sheet.list, window, cx);
+            let ringed = shows_ring(&sheet.list, window, cx);
             let nodes = &sheet.tree.in_view()[lines];
             nodes
                 .iter()
@@ -617,14 +636,15 @@ impl TorrentSheet {
             .track_focus(&self.list.clone().tab_stop(self.tree.files() > 0))
             .child(parts::place(&self.list_at, &self.scroll))
             .children(all)
-            .child(parts::rows(self.tree.in_view().len(), draw))
+            .child(rows(self.tree.in_view().len(), TABLE_ROW_H, draw))
     }
 
     fn node(&self, ix: usize, ringed: bool, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let node = self.tree.node(ix);
-        let row = Row::Node(ix);
+        let this = Row::Node(ix);
         let level = node.depth.min(DEEPEST);
-        parts::row(("node", ix), ringed && self.cursor == row, t, cx)
+        let ringed = ringed && self.cursor == this;
+        row(("node", ix), TABLE_ROW_H, true, ringed, t, cx)
             .debug_selector(|| format!("node {ix}"))
             // A name can stack its accents higher than its row.
             .overflow_hidden()
@@ -642,7 +662,7 @@ impl TorrentSheet {
                     line.child(div().flex_none().w(px(CONTROL_SM)))
                 }),
             })
-            .child(parts::check_box(node.check(), t))
+            .child(check_box(node.check(), true, t).debug_selector(|| format!("check {ix}")))
             .child(
                 div()
                     .flex()
@@ -656,10 +676,14 @@ impl TorrentSheet {
                         Kind::File { kind, .. } => Some(icon(kind.icon(), kind.color(t))),
                         Kind::Folder { .. } => None,
                     })
-                    .child(parts::name_line(node.name.clone(), t.text_primary)),
+                    .child(
+                        parts::name_line(node.name.clone(), t.text_primary)
+                            .debug_selector(|| format!("name {ix}")),
+                    ),
             )
             .child(
                 div()
+                    .debug_selector(|| format!("size {ix}"))
                     .flex()
                     .flex_none()
                     .justify_end()
@@ -669,11 +693,12 @@ impl TorrentSheet {
                     .text_color(t.text_secondary)
                     .child(format::size(node.size)),
             )
-            .on_click(cx.listener(move |sheet, _, window, cx| sheet.tick(row, window, cx)))
+            .on_click(cx.listener(move |sheet, _, window, cx| sheet.tick(this, window, cx)))
     }
 
     fn order(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let in_order = Checkbox::new("in-order", words::IN_ORDER, self.in_order)
+            .disabled(self.tree.files() == 0)
             .focus_handle(&self.order)
             .on_change(cx.listener(|sheet, on: &bool, _, cx| {
                 sheet.in_order = *on;
@@ -766,6 +791,7 @@ impl TorrentSheet {
         let change = Button::new("change-folder", "Change…")
             .kind(ButtonKind::Quiet)
             .size(ButtonSize::Small)
+            .disabled(self.tree.files() == 0)
             .on_press(cx.listener(|_, _, _, cx| cx.emit(TorrentEvent::ChangeFolder)));
         div()
             .flex()
@@ -790,15 +816,20 @@ impl TorrentSheet {
     }
 }
 
+/// What has the focus at first: the list, or the way out when it is empty.
+fn home<'a>(tree: &Tree, list: &'a FocusHandle, cancel: &'a FocusHandle) -> &'a FocusHandle {
+    if tree.files() > 0 { list } else { cancel }
+}
+
 impl Render for TorrentSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         let tallest = window.viewport_size().height - px(SHEET_WINDOW_MARGIN);
         self.settle(&t, window, cx);
-        let panel = parts::panel(&t)
+        let panel = panel(R_LG, &t)
             .debug_selector(|| "sheet".into())
             .track_focus(&self.panel)
-            .key_context(parts::DIALOG)
+            .key_context(DIALOG)
             .capture_key_down(cx.listener(Self::on_key_first))
             .on_key_down(cx.listener(Self::on_key))
             .relative()
@@ -808,7 +839,12 @@ impl Render for TorrentSheet {
             .max_h(tallest)
             .child(self.header(&t))
             .child(self.body(&t, window, cx))
-            .child(self.footer(&t, cx));
+            .child(self.footer(&t, cx))
+            // While it is open, nothing behind it gets the keys.
+            .child(focus_keeper(&self.panel, {
+                let sheet = cx.weak_entity();
+                move |cx| sheet.upgrade().is_some_and(|s| !s.read(cx).closing)
+            }));
 
         // The scrim takes every press, and a press on it does nothing.
         let scrim = div()

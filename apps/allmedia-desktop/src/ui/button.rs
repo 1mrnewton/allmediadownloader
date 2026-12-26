@@ -2,8 +2,6 @@
 //!
 //! [`Button`] and [`IconButton`] are whole controls: they take the focus,
 //! show the ring, answer Space and Return and carry a tooltip.
-//! [`primary_button`] gives the bare box of a button to a caller that adds
-//! its own `on_click`; it is not a tab stop.
 
 use gpui::{
     App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, IntoElement, SharedString,
@@ -16,14 +14,17 @@ use super::{
     tooltip::{TooltipExt, tip_text},
 };
 use crate::theme::{
-    BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, CONTROL_MD, CONTROL_SM, R_MD, Ring, SP_4, SP_6, SP_8,
-    SP_12, SP_16, TEXT_MD_HEAVY, TEXT_MD_STRONG, TEXT_SM_STRONG, TextExt, TextToken, Theme,
+    BORDER, CONTROL_LG, CONTROL_MD, CONTROL_SM, MARK, R_MD, Ring, SP_4, SP_6, SP_8, SP_12, SP_16,
+    TEXT_MD_HEAVY, TEXT_MD_STRONG, TEXT_SM_STRONG, TextExt, TextToken, Theme,
 };
 
 /// The hover group of an icon button, so its glyph can follow the hover.
 const ICON_BUTTON: &str = "icon-button";
 /// The same for the icon of a button with a label.
 const BUTTON: &str = "button";
+
+/// The least room between a spinner or its label and the edge of the button.
+const BUSY_SIDE: f32 = SP_6;
 
 /// What a button is for. One primary in a region; danger only where files are
 /// deleted.
@@ -36,6 +37,14 @@ pub(crate) enum ButtonKind {
     Danger,
     /// No box at all: inside sentences and toasts.
     Link,
+}
+
+impl ButtonKind {
+    /// Whether it shows that it works. The others have no such look in the
+    /// design.
+    fn can_spin(self) -> bool {
+        !matches!(self, Self::Quiet | Self::Link)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,13 +74,19 @@ impl ButtonSize {
         }
     }
 
-    /// Between a spinner and the label. A small button has less room at its
-    /// sides, and the two together must stay inside it.
+    /// Between a spinner and the label.
     fn busy_gap(self) -> f32 {
         match self {
             Self::Small => SP_4,
             Self::Default | Self::Large => SP_6,
         }
+    }
+
+    /// The side padding of a button that can be busy. Its width stays the same
+    /// while it is, so the spinner has its place from the beginning: with it,
+    /// [`BUSY_SIDE`] is left at both sides.
+    fn busy_side(self) -> f32 {
+        self.side().max((MARK + self.busy_gap()) / 2. + BUSY_SIDE)
     }
 
     fn text(self, kind: ButtonKind) -> TextToken {
@@ -95,10 +110,9 @@ impl Phase {
     /// A quiet button and a link have no busy look in the design: while they
     /// work they look disabled.
     fn of(kind: ButtonKind, disabled: bool, busy: bool) -> Self {
-        let boxed = !matches!(kind, ButtonKind::Quiet | ButtonKind::Link);
         match (disabled, busy) {
             (false, false) => Self::Ready,
-            (false, true) if boxed => Self::Busy,
+            (false, true) if kind.can_spin() => Self::Busy,
             _ => Self::Disabled,
         }
     }
@@ -235,7 +249,8 @@ pub(crate) struct Button {
     icon: Option<&'static str>,
     min_width: f32,
     disabled: bool,
-    busy: bool,
+    /// `None` for one that never is.
+    busy: Option<bool>,
     tab_stop: bool,
     focus: Option<FocusHandle>,
     tooltip: Option<SharedString>,
@@ -253,7 +268,7 @@ impl Button {
             icon: None,
             min_width: 0.,
             disabled: false,
-            busy: false,
+            busy: None,
             tab_stop: true,
             focus: None,
             tooltip: None,
@@ -290,8 +305,11 @@ impl Button {
 
     /// Working on the last press: a spinner before the label, no clicks, and
     /// the same width as before. Quiet buttons and links look disabled.
+    ///
+    /// A button that can be busy says so also while it is not: a small one is
+    /// a little wider from the beginning, with room for the spinner.
     pub(crate) fn busy(mut self, busy: bool) -> Self {
-        self.busy = busy;
+        self.busy = Some(busy);
         self
     }
 
@@ -328,7 +346,7 @@ impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = Theme::of(cx);
         let (kind, size) = (self.kind, self.size);
-        let phase = Phase::of(kind, self.disabled, self.busy);
+        let phase = Phase::of(kind, self.disabled, self.busy == Some(true));
         let enabled = phase != Phase::Disabled;
         let focus = control_focus(&self.id, self.focus, enabled && self.tab_stop, window, cx);
         // An icon has the colour of the label. A quiet button's label
@@ -373,8 +391,10 @@ impl RenderOnce for Button {
                 }
                 _ => div().child(self.label.clone()),
             });
+        // An icon gives its place to the spinner.
+        let needs_room = self.busy.is_some() && self.icon.is_none() && kind.can_spin();
         let working = busy.then(|| {
-            // Over the whole box: the spinner may take from the side padding.
+            // Over the whole box: the spinner takes from the side padding.
             div()
                 .absolute()
                 .inset_0()
@@ -383,6 +403,7 @@ impl RenderOnce for Button {
                 .justify_center()
                 .child(
                     row(size.busy_gap())
+                        .debug_selector(|| "spinner and label".into())
                         .child(spinner("busy", spinner_ink))
                         .child(self.label),
                 )
@@ -393,6 +414,7 @@ impl RenderOnce for Button {
         on_press(button, is_press, press)
             .track_focus(&focus)
             .min_w(px(self.min_width))
+            .when(needs_room, |b| b.px(px(size.busy_side())))
             .child(content)
             .children(working)
             .when_some(self.tooltip, |b, text| b.tip(text))
@@ -522,29 +544,12 @@ fn icon_face(
         )
 }
 
-/// The box of the one primary button of a region. Disabled, it has no fill.
-pub(crate) fn primary_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    enabled: bool,
-    t: &Theme,
-) -> Stateful<Div> {
-    let phase = if enabled {
-        Phase::Ready
-    } else {
-        Phase::Disabled
-    };
-    face(id.into(), ButtonKind::Primary, ButtonSize::Large, phase, t)
-        .min_w(px(BUTTON_PRIMARY_MIN_W))
-        .child(label.into())
-}
-
 #[cfg(test)]
 mod tests {
     use gpui::{Context, Render, TestAppContext};
 
     use super::*;
-    use crate::{theme::MARK, ui::keyboard_root};
+    use crate::ui::keyboard_root;
 
     /// Three icon buttons in a row.
     struct Row {
@@ -613,11 +618,95 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_spinner_fits_beside_the_label() {
-        for size in [ButtonSize::Small, ButtonSize::Default, ButtonSize::Large] {
-            // A busy button keeps its width: the padding is all there is.
-            assert!(MARK + size.busy_gap() <= 2. * size.side(), "{size:?}");
+    /// A button with another one to its right.
+    struct Pair {
+        kind: ButtonKind,
+        size: ButtonSize,
+        label: &'static str,
+        icon: Option<&'static str>,
+        min_width: f32,
+        busy: bool,
+    }
+
+    impl Render for Pair {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = Button::new("button", self.label)
+                .kind(self.kind)
+                .size(self.size)
+                .min_width(self.min_width)
+                .busy(self.busy);
+            let button = match self.icon {
+                Some(icon) => button.icon(icon),
+                None => button,
+            };
+            div()
+                .flex()
+                .child(div().debug_selector(|| "button".into()).child(button))
+                .child(
+                    div()
+                        .debug_selector(|| "next".into())
+                        .child(Button::new("next", "Next")),
+                )
         }
+    }
+
+    #[gpui::test]
+    fn a_busy_button_keeps_its_width_and_has_room_at_its_sides(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (pair, cx) = cx.add_window_view(|_, _| Pair {
+            kind: ButtonKind::Primary,
+            size: ButtonSize::Small,
+            label: "",
+            icon: None,
+            min_width: 0.,
+            busy: false,
+        });
+        use {ButtonKind::*, ButtonSize::*};
+        for kind in [Primary, Secondary, Danger] {
+            for size in [Small, Default, Large] {
+                for label in ["OK", "Choose…", "Make room and go on"] {
+                    for (icon, min_width) in [(None, 0.), (None, 80.), (Some("folder"), 0.)] {
+                        let what = format!("{kind:?} {size:?} {label} {icon:?} {min_width}");
+                        let mut boxes = |busy: bool| {
+                            pair.update(cx, |pair, cx| {
+                                *pair = Pair {
+                                    kind,
+                                    size,
+                                    label,
+                                    icon,
+                                    min_width,
+                                    busy,
+                                };
+                                cx.notify();
+                            });
+                            cx.run_until_parked();
+                            ["button", "next"].map(|name| cx.debug_bounds(name).unwrap())
+                        };
+                        let rest = boxes(false);
+                        assert_eq!(boxes(true), rest, "{what}");
+                        let [button, _] = rest;
+                        let content = cx.debug_bounds("spinner and label").unwrap();
+                        let room = [
+                            content.left() - button.left(),
+                            button.right() - content.right(),
+                        ];
+                        // Inside the border, on both sides.
+                        let least = px(BORDER + 6.);
+                        assert!(room.iter().all(|side| *side >= least), "{what}: {room:?}");
+                        assert!(
+                            content.top() >= button.top() && content.bottom() <= button.bottom()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_button_that_can_be_busy_is_wider() {
+        assert_eq!(ButtonSize::Small.busy_side(), 14.);
+        assert_eq!(ButtonSize::Default.busy_side(), 15.);
+        // A large one has the room as it is.
+        assert_eq!(ButtonSize::Large.busy_side(), ButtonSize::Large.side());
     }
 }

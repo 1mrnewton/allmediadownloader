@@ -41,11 +41,11 @@ pub(crate) const SAMPLES: &[Sample] = &[
         torrent: deep,
         ..PLAIN
     },
-    // The folders start closed. The keys open the torrent's and the first box.
+    // Only the torrent's own folder is open. The keys open the first box.
     Sample {
         name: "many",
         torrent: many,
-        keys: "down right down right",
+        keys: "down down right",
         ..PLAIN
     },
     Sample {
