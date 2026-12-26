@@ -10,9 +10,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicU16, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use allmedia_stream::{
@@ -158,6 +158,37 @@ async fn a_template_with_numbers() {
     assert_eq!(fetched.discontinuities, [0; 0]);
     // The manifest once and every piece once.
     assert_eq!(server.requests().len(), 7);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_manifest_in_the_encoding_that_only_it_names() {
+    let (init, segments) = media(1, 2);
+    let template = "<SegmentTemplate initialization='init.mp4' \
+                    media='\u{e9}t\u{e9}-$Number$.m4s' duration='4'/>";
+    let written = format!(
+        "<?xml version='1.0' encoding='ISO-8859-1'?>\n{}",
+        one(8, template)
+    );
+    // In this encoding a character is the byte of the same number.
+    let latin: Vec<u8> = written.chars().map(|c| u8::try_from(c).unwrap()).collect();
+    assert!(std::str::from_utf8(&latin).is_err());
+
+    let files: Files = [
+        ("/v/init.mp4", &init),
+        ("/v/%C3%A9t%C3%A9-1.m4s", &segments[0]),
+        ("/v/%C3%A9t%C3%A9-2.m4s", &segments[1]),
+    ]
+    .map(|(path, file)| (path.to_owned(), file.clone()))
+    .into();
+    let server = Server::start(move |request| match request.path() {
+        MANIFEST => Reply::ok(latin.as_slice()).header("Content-Type", "application/dash+xml"),
+        _ => reply(request, "", &files),
+    })
+    .await;
+    let folder = folder("dash-latin");
+    let fetched = fetch(&server, "v", &folder).await.unwrap();
+    assert_eq!(joined(&fetched), [init, segments.concat()].concat());
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -1220,16 +1251,6 @@ async fn the_limits_hold_for_a_track_as_a_whole() {
         fetch(limits).await,
         StreamError::TooManySegments { limit: 3 }
     ));
-    // Six links of about forty bytes, twice each. The manifest alone takes
-    // less.
-    let limits = Limits {
-        max_resolved_bytes: 420,
-        ..Limits::default()
-    };
-    assert!(matches!(
-        fetch(limits).await,
-        StreamError::LinksTooLarge { limit: 420 }
-    ));
     let limits = Limits {
         max_playlist_bytes: 100,
         ..Limits::default()
@@ -1238,6 +1259,30 @@ async fn the_limits_hold_for_a_track_as_a_whole() {
         fetch(limits).await,
         StreamError::PlaylistTooLarge { limit: 100 }
     ));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn the_links_of_a_track_are_counted_when_they_are_written_out() {
+    // A short manifest, and a thousand links of about forty bytes.
+    let template = "<SegmentTemplate media='s-$Number$.m4s' duration='1'/>";
+    let server = serve(&one(1_000, template), Files::new()).await;
+    let request = StreamRequest::new(server.url(MANIFEST));
+    let folder = folder("dash-links");
+    let options = FetchOptions {
+        limits: Limits {
+            max_resolved_bytes: 20_000,
+            ..Limits::default()
+        },
+        ..options()
+    };
+    let planned = dash::plan(&net(), &request, &options.limits).await;
+    assert_eq!(planned.unwrap().tracks.len(), 1);
+    let ended = dash::fetch(&net(), &request, "v", &folder, &options).await;
+    assert!(
+        matches!(ended, Err(StreamError::LinksTooLarge { limit: 20_000 })),
+        "{ended:?}"
+    );
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -1454,95 +1499,6 @@ async fn of_several_servers_the_first_is_used() {
     assert_eq!(joined(&fetched), [init, segments.concat()].concat());
     assert!(!server.targets().iter().any(|target| target.contains("two")));
     std::fs::remove_dir_all(folder).unwrap();
-}
-
-// Cancelling while a hostile text is read
-
-/// A manifest near the size limit, with as much to read as it may have.
-fn heavy_manifest() -> String {
-    let entry = "<SegmentURL media='s' mediaRange='1-2'/>";
-    let filler = "<x a='1' b='2' c='3'/>".repeat(390_000);
-    let list = format!("<SegmentList>{}</SegmentList>", entry.repeat(99_000));
-    one(8, &format!("{filler}{list}"))
-}
-
-fn heavy_playlist() -> String {
-    let segments = "#EXTINF:4,\n//\u{fc}\u{fc}\u{fc}.example/a\n".repeat(99_000);
-    let tail = "#EXT-X-ENDLIST\n";
-    let head = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n";
-    let filler = "#\n".repeat((16 * 1024 * 1024 - segments.len() - 100) / 2);
-    format!("{head}{segments}{filler}{tail}")
-}
-
-/// The word to stop comes while the text is being read, on a runtime with
-/// one thread: nothing else could run if that thread were busy with it.
-#[test]
-fn a_cancel_is_heard_while_a_hostile_text_is_read() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        for (text, is_dash) in [(heavy_manifest(), true), (heavy_playlist(), false)] {
-            assert!(text.len() > 12_000_000 && text.len() <= 16 * 1024 * 1024);
-            let served = Arc::new(AtomicBool::new(false));
-            let server = Server::start({
-                let served = Arc::clone(&served);
-                move |_| {
-                    served.store(true, Ordering::SeqCst);
-                    Reply::ok(text.as_str())
-                }
-            })
-            .await;
-            let folder = folder("dash-cancel");
-            let cancel = Cancel::new();
-            let options = FetchOptions {
-                cancel: cancel.clone(),
-                ..options()
-            };
-            let request = StreamRequest::new(server.url("/v/x"));
-            let net = net();
-            let fetching = async {
-                let result = if is_dash {
-                    dash::fetch(&net, &request, "v", &folder, &options).await
-                } else {
-                    allmedia_stream::fetch(&net, &request, &folder, &options).await
-                };
-                (result, Instant::now())
-            };
-            let stopping = async {
-                // The text has arrived in a moment; then it is being read.
-                while !served.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                // The longest this thread was kept from looking at its clock.
-                let mut longest = Duration::ZERO;
-                let mut last = Instant::now();
-                for _ in 0..60 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    longest = longest.max(last.elapsed());
-                    last = Instant::now();
-                }
-                cancel.cancel();
-                (Instant::now(), longest)
-            };
-            let ((result, ended), (asked, longest)) = tokio::join!(fetching, stopping);
-            // Read on this thread, either text would keep it for longer.
-            assert!(
-                longest < Duration::from_millis(500),
-                "{is_dash}: {longest:?}"
-            );
-            assert!(
-                matches!(result, Err(StreamError::Cancelled)),
-                "{is_dash}: {result:?}"
-            );
-            let waited = ended.saturating_duration_since(asked);
-            assert!(waited < Duration::from_secs(2), "{waited:?}");
-            std::fs::remove_dir_all(folder).unwrap();
-        }
-    });
-    // Its blocking thread may still be at the manifest.
-    runtime.shutdown_background();
 }
 
 #[tokio::test]

@@ -10,7 +10,9 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// The most bytes of playlist text that are read. The default is 16 MiB.
-    /// The text is held in memory while it is parsed.
+    /// The text is held in memory while it is parsed. A DASH manifest in
+    /// another encoding than UTF-8 becomes up to three times as long as it was
+    /// sent, so its text has to keep to the limit once more after that.
     pub max_playlist_bytes: u64,
     /// The most bytes a link may have: the playlist's own address, as given
     /// and as it is after redirects, and the link of every piece. The
@@ -29,6 +31,10 @@ pub struct Limits {
     /// segments: at the default, 100 000 with an address of up to about 300
     /// bytes, its query not counted. It is counted from the text, before the
     /// playlist is parsed, and errs upwards.
+    ///
+    /// For a DASH manifest it holds twice: for the text with all that is kept
+    /// of it but its elements and attributes, counted as it is read, and then
+    /// for the links of the track that is fetched, twice their length.
     pub max_resolved_bytes: u64,
     /// The most segments a media playlist may list. The default is 100 000:
     /// almost a week of six-second segments.

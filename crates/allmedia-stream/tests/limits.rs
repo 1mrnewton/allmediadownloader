@@ -5,11 +5,7 @@
 
 mod support;
 
-use std::{
-    path::Path,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use allmedia_stream::{
     FetchOptions, Fetched, Limits, PieceError, PieceId, Plan, StreamError, StreamRequest, fetch,
@@ -125,15 +121,14 @@ async fn a_playlist_with_a_million_segments_is_refused_by_the_default_limits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_playlist_that_never_ends_is_read_up_to_the_limit_and_no_further() {
-    // 64 MiB of comment lines with no length declared: only reading shows
-    // how long it is.
-    let endless = Arc::new(format!(
-        "#EXTM3U\n{}",
-        "# filler\n".repeat(64 * 1024 * 1024 / 9)
-    ));
-    let server = Server::start({
-        let endless = Arc::clone(&endless);
-        move |_| playlist(&endless).length(Length::Unsaid)
+    // Comment lines with no length declared: only reading shows how long it
+    // is. A little past the limit nothing more comes for an hour, so a fetch
+    // that reads on does not end.
+    let long = format!("#EXTM3U\n{}", "# filler\n".repeat(80 * 1024 / 9));
+    let server = Server::start(move |_| {
+        playlist(&long)
+            .length(Length::Unsaid)
+            .linger(Duration::from_secs(3600))
     })
     .await;
     let folder = support::folder("endless");
@@ -142,13 +137,11 @@ async fn a_playlist_that_never_ends_is_read_up_to_the_limit_and_no_further() {
         ..Limits::default()
     };
 
-    let started = Instant::now();
     let result = fetch_from(&server, &folder, limits).await;
     assert!(
         matches!(result, Err(StreamError::PlaylistTooLarge { limit: 65_536 })),
         "{result:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -632,7 +625,7 @@ async fn links_that_come_to_too_much_are_refused_before_parsing() {
             assert_eq!(limit, 64 * 1024 * 1024);
             assert_eq!(
                 error.to_string(),
-                "the playlist's links, written out in full, take more than 67108864 bytes"
+                "the playlist's text and links, written out in full, take more than 67108864 bytes"
             );
         }
         other => panic!("expected the links to be refused, got {other:?}"),

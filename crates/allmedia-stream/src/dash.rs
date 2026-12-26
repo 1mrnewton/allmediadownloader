@@ -370,18 +370,18 @@ async fn list_pieces(
 
 fn parse(answer: Answer, limits: &Limits) -> Result<Manifest, StreamError> {
     let url = answer.url.clone();
-    let text = answer.into_text();
+    let text = answer.into_manifest(limits)?;
     let parser_limits = allmedia_dash::Limits {
         max_segments: limits.max_segments,
         max_resolved_bytes: limits.max_resolved_bytes,
         ..allmedia_dash::Limits::default()
     };
-    allmedia_dash::parse_with(&text, &url, &parser_limits).map_err(|error| {
+    allmedia_dash::parse_or_refusal(&text, &url, &parser_limits).map_err(|refusal| {
         // DRM is told as such, also where the rest cannot be read.
-        if let Ok(Protection::Drm(system)) = allmedia_dash::protection(&text) {
-            return StreamError::drm(&system);
+        if let Protection::Drm(system) = &refusal.protection {
+            return StreamError::drm(system);
         }
-        match error {
+        match refusal.error {
             DashError::TooManySegments { limit } => StreamError::TooManySegments { limit },
             DashError::LinksTooLarge { limit } => StreamError::LinksTooLarge { limit },
             other => StreamError::Manifest(other),

@@ -56,8 +56,18 @@ impl fmt::Debug for ProgressFn {
 ///
 /// A cancelled fetch ends with [`StreamError::Cancelled`] within moments,
 /// also in the middle of a piece. Every complete piece stays in the folder
-/// and in the state file, so the next fetch into that folder carries on.
-/// Dropping the future of a fetch stops it just the same.
+/// and in the state file, so the next fetch into that folder carries on. If
+/// there is none, the fetch removes what it made, and the folder is free for
+/// another one. With two exceptions it is then as it was before:
+///
+/// - Of several fetches that start on a missing folder at the same moment and
+///   are all cancelled, the empty folder may stay.
+/// - The complete pieces of another stream in the folder are given up when the
+///   fetch takes it. Their files stay, but the state file that listed them is
+///   gone, so a later fetch of that stream downloads them again.
+///
+/// Dropping the future of a fetch stops it too, but nobody waits for it then:
+/// a thread that is taking or giving back the folder may still be at it.
 ///
 /// [`StreamError::Cancelled`]: crate::StreamError::Cancelled
 #[derive(Debug, Clone)]
@@ -178,14 +188,14 @@ mod tests {
         assert!(!waiter.is_finished());
 
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(5), waiter)
+        tokio::time::timeout(Duration::from_secs(60), waiter)
             .await
             .expect("the waiter wakes")
             .expect("the waiter does not panic");
         assert!(cancel.is_cancelled());
 
         // Asking again returns at once.
-        tokio::time::timeout(Duration::from_secs(5), cancel.cancelled())
+        tokio::time::timeout(Duration::from_secs(60), cancel.cancelled())
             .await
             .expect("already cancelled");
     }

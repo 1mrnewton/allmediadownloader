@@ -80,9 +80,11 @@
 //!   next `S` has no `t` or does not start later.
 //! - **Size**: more than [`Limits::max_segments`] segments in one
 //!   representation; more than [`Limits::max_entries`] periods, adaptation
-//!   sets and representations together; links that come to more than
-//!   [`Limits::max_resolved_bytes`]; more elements, deeper nesting or longer
-//!   attributes than [`Limits`] allows.
+//!   sets and representations together; text, links and everything else that
+//!   is kept coming to more than [`Limits::max_resolved_bytes`]; more
+//!   elements, more attributes, deeper nesting or longer attributes than
+//!   [`Limits`] allows; an attribute whose name, or the space around its `=`,
+//!   is longer than [`Limits::MAX_NAME_BYTES`].
 //!
 //! [`Representation::segments`] adds one: a list that goes on to the end of a
 //! period with no known end. An item of the list is an error when its link
@@ -97,8 +99,8 @@
 //!   not know; anything after the end of the `MPD` element.
 //! - **Read as absent**: descriptive values that are missing or malformed (a
 //!   `bandwidth` that is not a number) or far too long to mean anything
-//!   (more than 1024 bytes, more than 16 codecs); an empty `BaseURL`; an `indexRange`
-//!   that cannot be read: the file is then fetched whole.
+//!   (more than 1024 bytes, more than 16 codecs); an empty `BaseURL`; an
+//!   `indexRange` that cannot be read: the file is then fetched whole.
 //! - **The first of several**: `BaseURL`s side by side, which are the same
 //!   files on other servers. A `SegmentTimeline` beside a `duration` is the
 //!   one that counts.
@@ -115,7 +117,7 @@
 //! This crate decrypts nothing and does not hand out what a DRM client would
 //! need: key ids, `pssh` data and licence links are not in the result.
 //! [`protection`] answers the question alone, also for a manifest [`parse`]
-//! refuses.
+//! refuses, and [`parse_or_refusal`] along with the refusal.
 
 mod addressing;
 mod duration;
@@ -124,6 +126,7 @@ mod index;
 mod manifest;
 mod parser;
 mod protection;
+mod room;
 mod template;
 mod xml;
 
@@ -134,7 +137,7 @@ pub use addressing::{
     Addressing, ByteRange, Resource, Segment, SegmentBase, SegmentList, SegmentTemplate, Segments,
     SingleFile,
 };
-pub use error::{DashError, IndexError};
+pub use error::{DashError, IndexError, Refusal};
 pub use index::{IndexReference, SegmentIndex, read_sidx};
 pub use manifest::{AdaptationSet, ContentType, FrameRate, Manifest, Period, Representation};
 pub use protection::{DrmSystem, Protection};
@@ -155,22 +158,46 @@ pub struct Limits {
     /// The most XML elements. The default is 500 000: a `SegmentTimeline`
     /// may have one for each segment, in every adaptation set.
     pub max_elements: usize,
+    /// The most attributes of all elements together, namespaces not
+    /// counted. The default is 1 000 000.
+    ///
+    /// Elements and attributes are kept until the manifest is made from
+    /// them. An element takes 32 bytes and an attribute 16, so both limits
+    /// together come to 32 MB beside the text.
+    ///
+    /// A day in two-second segments is 43 200 `S` elements. With `t`, `d` and
+    /// `r` on each, that is 129 600 attributes, and seven such timelines fit
+    /// in one manifest. With `t` and `d` eleven fit, as many as
+    /// [`max_elements`](Self::max_elements) allows.
+    pub max_attributes: usize,
     /// How deep elements may be nested. The default is 64. A manifest goes
     /// about 7 deep.
     pub max_depth: usize,
     /// The longest an attribute's value may be, in bytes as written. The
     /// default is 65 536.
     pub max_attribute_bytes: usize,
-    /// The most memory the links of all representations together may take,
-    /// each written out in full, in bytes. The default is 64 MiB. One long
-    /// address or pattern above ten thousand representations is a short text
-    /// and is kept once for each of them. The count errs upwards.
+    /// The most memory a manifest may take beside its elements and
+    /// attributes, in bytes. The default is 64 MiB.
+    ///
+    /// The text itself counts, what is copied out of it (values with an `&`
+    /// in them, text in several parts), where the text inside elements is,
+    /// and all that the parsed manifest is made of: links written out in full,
+    /// lists and timelines, descriptions.
+    /// One long address or pattern above ten thousand representations is a
+    /// short text and is kept once for each of them. The count errs upwards,
+    /// mostly to twice what is kept: a text or a list that grows gets up to
+    /// twice the room it needs, and the shortest text 16 bytes.
     pub max_resolved_bytes: u64,
 }
 
 impl Limits {
     /// The most attributes one element may have.
     pub const MAX_ATTRIBUTES: usize = 128;
+
+    /// The longest the name of an attribute may be, its namespace prefix
+    /// included, and the longest the space around its `=`: 255 bytes. The
+    /// names that DASH defines have far fewer than a hundred letters.
+    pub const MAX_NAME_BYTES: usize = u8::MAX as usize;
 
     /// The longest a link may be as the manifest writes it, with all
     /// placeholders filled in, and after it is resolved against the address
@@ -184,6 +211,7 @@ impl Default for Limits {
             max_segments: 100_000,
             max_entries: 10_000,
             max_elements: 500_000,
+            max_attributes: 1_000_000,
             max_depth: 64,
             max_attribute_bytes: 64 * 1024,
             max_resolved_bytes: 64 * 1024 * 1024,
@@ -209,6 +237,21 @@ pub fn parse(text: &str, address: &Url) -> Result<Manifest, DashError> {
 ///
 /// See [`DashError`] and the crate documentation for what is refused.
 pub fn parse_with(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, DashError> {
+    parse_or_refusal(text, address, limits).map_err(|refusal| refusal.error)
+}
+
+/// [`parse_with`], and what the manifest says about protection when it is
+/// refused.
+///
+/// For a caller who names a protected stream as such, also when its segments
+/// are described in a way that is refused. The answer comes from what was read
+/// already. To ask [`protection`] afterwards would read the text again, beside
+/// the memory the first reading left behind.
+///
+/// # Errors
+///
+/// Those of [`parse_with`], in a [`Refusal`].
+pub fn parse_or_refusal(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, Refusal> {
     parser::parse(text, address, limits)
 }
 

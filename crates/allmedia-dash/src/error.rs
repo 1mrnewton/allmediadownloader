@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::{Limits, Protection};
+
 /// Why a manifest was refused, or its segments cannot be listed.
 ///
 /// Line numbers start at 1 and count every line of the text. An element is
@@ -48,8 +50,8 @@ pub enum DashError {
         /// Line of the element that carries the link.
         line: usize,
     },
-    /// The links of all representations take more memory than
-    /// [`Limits::max_resolved_bytes`].
+    /// The manifest's text, its links written out in full and whatever else
+    /// is kept of it take more memory than [`Limits::max_resolved_bytes`].
     ///
     /// [`Limits::max_resolved_bytes`]: crate::Limits::max_resolved_bytes
     LinksTooLarge {
@@ -96,6 +98,14 @@ pub enum DashError {
         /// The limit that was passed.
         limit: usize,
     },
+    /// The elements of the text have more attributes, all together, than
+    /// [`Limits::max_attributes`].
+    ///
+    /// [`Limits::max_attributes`]: crate::Limits::max_attributes
+    TooManyAttributes {
+        /// The limit that was passed.
+        limit: usize,
+    },
     /// Elements are nested deeper than [`Limits::max_depth`].
     ///
     /// [`Limits::max_depth`]: crate::Limits::max_depth
@@ -112,6 +122,16 @@ pub enum DashError {
     AttributesTooLarge {
         /// Line of the element.
         line: usize,
+    },
+    /// The name of an attribute, or the space around its `=`, is longer than
+    /// [`Limits::MAX_NAME_BYTES`].
+    ///
+    /// [`Limits::MAX_NAME_BYTES`]: crate::Limits::MAX_NAME_BYTES
+    NameTooLong {
+        /// Line of the attribute.
+        line: usize,
+        /// Which of the two is too long.
+        what: &'static str,
     },
 }
 
@@ -131,7 +151,7 @@ impl fmt::Display for DashError {
             Self::LinkTooLong { line } => write!(f, "line {line}: the link is too long"),
             Self::LinksTooLarge { limit } => write!(
                 f,
-                "the manifest's links, written out in full, take more than {limit} bytes"
+                "the manifest's text and links, written out in full, take more than {limit} bytes"
             ),
             Self::XlinkNotSupported { line, element } => write!(
                 f,
@@ -151,6 +171,9 @@ impl fmt::Display for DashError {
             Self::TooManyElements { limit } => {
                 write!(f, "the manifest has more than {limit} elements")
             }
+            Self::TooManyAttributes { limit } => {
+                write!(f, "the manifest has more than {limit} attributes")
+            }
             Self::TooDeep { limit } => {
                 write!(f, "the manifest nests elements more than {limit} deep")
             }
@@ -160,11 +183,49 @@ impl fmt::Display for DashError {
                     "line {line}: an attribute is too long, or there are too many"
                 )
             }
+            Self::NameTooLong { line, what } => write!(
+                f,
+                "line {line}: {what} is longer than {} bytes",
+                Limits::MAX_NAME_BYTES
+            ),
         }
     }
 }
 
 impl std::error::Error for DashError {}
+
+/// A manifest that was refused: why, and whether it is protected. See
+/// [`parse_or_refusal`].
+///
+/// [`parse_or_refusal`]: crate::parse_or_refusal
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refusal {
+    /// Why it was refused.
+    pub error: DashError,
+    /// What the `ContentProtection` elements in it say, wherever they stand.
+    /// Always clear when the XML was not read to its end: when it is broken,
+    /// or past a limit.
+    pub protection: Protection,
+}
+
+/// For a text that was not read to its end.
+impl From<DashError> for Refusal {
+    fn from(error: DashError) -> Self {
+        Self {
+            error,
+            protection: Protection::Clear,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// Why a segment index could not be used.
 ///

@@ -24,6 +24,7 @@ use url::Url;
 
 use crate::{
     BoxFuture, Decryptor, EncryptedPiece, PieceId, StreamError, StreamRequest,
+    answer::may_pass,
     request::{Sender, is_http},
 };
 
@@ -33,9 +34,13 @@ const MOST_KEY_BYTES: usize = 1024;
 /// The most keys held at a time. A stream that changes its key goes through
 /// them in order, so only the last few are ever needed again.
 const MOST_KEYS: usize = 64;
-/// How many times a key is asked for when the connection breaks or the
-/// server is in trouble. A key that does not come ends the whole fetch, and
-/// the fetch itself does not ask a second time.
+/// How many times a key is asked for when the connection breaks, or the
+/// server or the proxy is in trouble. A key that does not come ends the whole
+/// fetch, and the fetch itself does not ask a second time.
+///
+/// Each of these is a request to the client, which sends it again by itself
+/// when it may (`NetConfig::retry`): with its default of four attempts a
+/// server that answers 503 is asked twelve times in all.
 const KEY_TRIES: u32 = 3;
 /// The wait before the second try. It doubles for the next.
 const KEY_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -84,6 +89,9 @@ const BLOCK: usize = 16;
 ///
 /// One case in about 256 gets past this: noise that happens to end like
 /// padding. A stream has many pieces, so a wrong key still ends its fetch.
+/// The piece of noise counts as complete all the same: it stays in the
+/// folder, and a later fetch with the right key does not ask for it again.
+/// After [`Aes128Error::WrongKey`], start over in an empty folder.
 ///
 /// # A key link that changes
 ///
@@ -217,6 +225,7 @@ impl fmt::Display for Aes128Error {
                 let more = if *more { "more than " } else { "" };
                 write!(f, "the key has {more}{length} bytes instead of 16")
             }
+            Self::Damaged { piece, length: 0 } => write!(f, "{piece} is damaged: it is empty"),
             Self::Damaged { piece, length } => write!(
                 f,
                 "{piece} is damaged: its {length} bytes are not a multiple of 16"
@@ -323,7 +332,7 @@ impl Aes128Error {
     /// True for a fault that asking for the key again can cure.
     fn may_pass(&self) -> bool {
         match self {
-            Self::KeyTransport(error) => matches!(**error, NetError::Transport(_)),
+            Self::KeyTransport(error) => may_pass(error),
             Self::KeyStatus { status } => {
                 StatusCode::from_u16(*status).is_ok_and(RetryPolicy::is_retryable_status)
             }
@@ -649,6 +658,19 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_piece_says_how() {
+        let damaged = |length| {
+            let piece = PieceId::Segment(3);
+            Aes128Error::Damaged { piece, length }.to_string()
+        };
+        assert_eq!(damaged(0), "segment 3 is damaged: it is empty");
+        assert_eq!(
+            damaged(501),
+            "segment 3 is damaged: its 501 bytes are not a multiple of 16"
+        );
+    }
+
+    #[test]
     fn the_start_of_media_is_told_from_noise() {
         let mut packets = vec![0xAA; 4 * TS_PACKET];
         for packet in packets.chunks_mut(TS_PACKET) {
@@ -725,7 +747,11 @@ mod tests {
                 // A rename that takes its time, with the drop in the middle.
                 let renamed = work.step(|files| {
                     started.send(()).expect("the test waits");
-                    std::thread::sleep(Duration::from_millis(150));
+                    while !work.stopped.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    // Time for a drop that does not wait to come back.
+                    std::thread::sleep(Duration::from_millis(50));
                     fs::rename(&work.plain_path, &work.path)?;
                     files.plain_exists = false;
                     Ok(())

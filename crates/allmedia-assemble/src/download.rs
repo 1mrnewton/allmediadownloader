@@ -3,7 +3,7 @@
 use std::{
     path::Path,
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use allmedia_engine::{
@@ -25,11 +25,6 @@ use crate::{
 /// How often a stream may ask for a fresh link without having got a single
 /// piece with the last one.
 const MAX_REFRESHES: u32 = 3;
-
-/// How long a stream's folder may be held by a fetch that is ending. A fetch
-/// waits two seconds by itself before it says that the folder is busy.
-const LONGEST_BUSY: Duration = Duration::from_secs(5);
-const BUSY_AGAIN: Duration = Duration::from_millis(100);
 
 /// What the parts of one run share.
 #[derive(Debug)]
@@ -211,7 +206,6 @@ impl Run {
         folder: &Path,
         options: allmedia_stream::FetchOptions,
     ) -> Result<Option<allmedia_stream::Fetched>, StreamError> {
-        let mut busy_since = None;
         let mut refreshes = 0;
         let mut pieces_then = self.shared.pieces(index);
         loop {
@@ -233,16 +227,6 @@ impl Run {
                 Err(error) => error,
             };
             match error {
-                StreamError::Busy { .. } => {
-                    let since = *busy_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= LONGEST_BUSY {
-                        return Err(error);
-                    }
-                    tokio::select! {
-                        () = self.shared.halted() => return Ok(None),
-                        () = tokio::time::sleep(BUSY_AGAIN) => {}
-                    }
-                }
                 StreamError::Expired { .. } => {
                     let pieces = self.shared.pieces(index);
                     if pieces > pieces_then {
