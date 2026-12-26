@@ -70,7 +70,9 @@ pub struct DownloadOptions {
 /// what is wrong with it if it is not to be kept
 /// ([`EngineError::Rejected`]). It runs where it may block.
 #[derive(Clone)]
-pub struct FileCheck(Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>);
+pub struct FileCheck(Arc<Look>);
+
+type Look = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
 
 impl FileCheck {
     pub fn new(look: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static) -> Self {
