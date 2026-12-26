@@ -1,0 +1,323 @@
+//! Sound that is missing leaves a hole where it was.
+//!
+//! A packet is lost, or a writer left some of the sound out. What there is of
+//! it keeps its time, the first sound of a stream or of a clip included, and
+//! so do the pictures. The streams here are the fixtures' samples, with the
+//! sound in PES packets of any size. Each frame of sound in the output is
+//! looked up in the input by its place in time, and has to be the same.
+
+mod support;
+
+use std::{
+    fs,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
+
+use support::{
+    ONE_FRAME, read,
+    ts::{self, Pieces},
+};
+
+const FIXTURES: [&str; 3] = ["plain", "h264", "hevc"];
+
+/// How many frames of sound a PES packet has: few, as many as the fixtures
+/// have, many, and all of a piece.
+const PACKED: [usize; 5] = [2, 8, 16, 60, usize::MAX];
+
+/// Checks many cases, a few at a time.
+fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    check(case);
+                }
+            });
+        }
+    });
+}
+
+/// A clip with moving pictures and sound for so many seconds, in pieces of
+/// `long`, whose first picture is shown when the clock says `clock`.
+fn moving(fixture: &str, seconds: f64, long: f64, clock: f64, early: bool) -> Pieces {
+    let count = (seconds * 25.0).round() as u32;
+    let pictures: Vec<f64> = (0..count).map(|at| f64::from(at) / 25.0).collect();
+    let mut pieces = Pieces::led(fixture, &pictures, seconds, 0.0, long, early);
+    // The fixtures' clips start two seconds in.
+    let by = ((clock - 2.0) * ts::SECOND as f64).round() as i64;
+    pieces.retime(|_, time| time + by);
+    pieces
+}
+
+/// What the clock says when a clip with a hole starts, in seconds.
+const CLOCK: f64 = 60.0;
+
+/// A clip as it was, and what is left of it.
+struct Clip {
+    whole: Pieces,
+    left: Pieces,
+    /// The most frames of sound that are missing.
+    missing: usize,
+}
+
+impl Clip {
+    fn whole(pieces: Pieces) -> Self {
+        Self {
+            left: pieces.clone(),
+            whole: pieces,
+            missing: 0,
+        }
+    }
+}
+
+/// Joins what is left of clips and says what is wrong with the result, if
+/// anything is.
+fn wrong(name: &str, clips: &[Clip]) -> Option<String> {
+    let dir = support::scratch(name);
+    let all = Pieces(clips.iter().flat_map(|clip| clip.left.0.clone()).collect());
+    let output = match all.join(&dir) {
+        Ok(output) => output,
+        Err(error) => return Some(error.to_string()),
+    };
+    let got = read(&output.path).expect("read back");
+    fs::remove_dir_all(&dir).expect("clean up");
+    let second = |ticks: i64| ticks as f64 / ts::SECOND as f64;
+    let (pictures, sounds) = (got.video().shown(), got.audio().shown());
+    let mut pictures = &pictures[..];
+    let mut heard = got.audio().samples.iter().zip(sounds).peekable();
+    for (number, clip) in clips.iter().enumerate() {
+        let shown = clip.whole.shown(ts::PICTURE);
+        let Some((mine, after)) = pictures.split_at_checked(shown.len()) else {
+            return Some(format!("clip {number}: pictures are missing"));
+        };
+        pictures = after;
+        // The last is in step with what is before it, wherever the clip starts.
+        let last = shown.len() - 1;
+        let start = mine[last] - second(shown[last]);
+        for (at, (got, want)) in mine.iter().zip(&shown).enumerate() {
+            let off = got - second(*want) - start;
+            if off.abs() > ONE_FRAME {
+                return Some(format!("clip {number}: picture {at} is off by {off:.3}"));
+            }
+        }
+        let mut missing = 0;
+        for (time, bytes) in clip.whole.heard() {
+            let due = second(time) + start;
+            let is_it = |(sample, at): &(&support::Sample, f64)| {
+                (at - due).abs() < ONE_FRAME / 2.0 && sample.payload == bytes
+            };
+            if heard.next_if(is_it).is_none() {
+                missing += 1;
+            }
+        }
+        if missing > clip.missing {
+            return Some(format!(
+                "clip {number}: {missing} frames of sound are missing, not {}",
+                clip.missing
+            ));
+        }
+    }
+    if let Some((_, at)) = heard.next() {
+        return Some(format!("the sound at {at:.3} is not where it was"));
+    }
+    (!pictures.is_empty()).then(|| "there are pictures too many".into())
+}
+
+/// Says at the end which cases are wrong.
+fn none_wrong<T: Sync>(cases: &[T], check: impl Fn(&T) -> Option<String> + Sync) {
+    let bad = std::sync::Mutex::new(Vec::new());
+    each(cases, |case| {
+        if let Some(wrong) = check(case) {
+            bad.lock().expect("no panic").push(wrong);
+        }
+    });
+    let mut bad = bad.into_inner().expect("no panic");
+    bad.sort();
+    let count = bad.len();
+    bad.truncate(30);
+    assert!(count == 0, "{count} of {}: {bad:#?}", cases.len());
+}
+
+/// What comes before the clip that has the hole.
+#[derive(Debug, Clone, Copy)]
+enum Before {
+    Nothing,
+    /// A clip whose clock is this many seconds ahead of it, or behind.
+    Clip(f64),
+}
+
+const BEFORE: [Before; 4] = [
+    Before::Nothing,
+    Before::Clip(0.0),
+    Before::Clip(3000.0),
+    Before::Clip(-50.0),
+];
+
+/// The fixture, the frames in a PES packet, the length of a piece, what comes
+/// before, and whether the first picture is decoded early.
+type Shape = (&'static str, usize, f64, Before, bool);
+
+fn shapes() -> Vec<Shape> {
+    let mut shapes = Vec::new();
+    for fixture in FIXTURES {
+        for packed in PACKED {
+            for long in [2.0, f64::MAX] {
+                for before in BEFORE {
+                    for early in [false, true] {
+                        shapes.push((fixture, packed, long, before, early));
+                    }
+                }
+            }
+        }
+    }
+    shapes
+}
+
+/// Joins a clip after what comes before it.
+fn wrong_after(
+    name: &str,
+    (fixture, packed): (&str, usize),
+    before: Before,
+    clip: Clip,
+) -> Option<String> {
+    let mut clips = vec![clip];
+    if let Before::Clip(ahead) = before {
+        let mut first = moving(fixture, 6.0, 2.0, CLOCK + ahead, false);
+        first.pack_sound(packed, |_| true);
+        clips.insert(0, Clip::whole(first));
+    }
+    Some(format!("{name}: {}", wrong(name, &clips)?))
+}
+
+#[test]
+fn a_hole_after_the_first_sound_of_a_clock_stays_where_it_was() {
+    none_wrong(&shapes(), |&(fixture, packed, long, before, early)| {
+        let mut whole = moving(fixture, 6.0, long, CLOCK, early);
+        whole.pack_sound(packed, |_| true);
+        // All of a piece is no more than its first half here.
+        let first = packed.min(40) as i64 * 2090;
+        for hole in [0.1, 0.5, 1.0, 2.0, 3.0] {
+            let from = CLOCK as i64 * ts::SECOND + first - 100;
+            let to = from + (hole * ts::SECOND as f64) as i64;
+            let mut left = whole.clone();
+            left.pack_sound(packed, |time| !(from..to).contains(&time));
+            let missing = whole.sounds() - left.sounds();
+            assert!(missing > 0);
+            let name = format!(
+                "holes-{fixture}-{packed}-{}-{before:?}-{early}-{hole}",
+                long < 9.0
+            );
+            let whole = whole.clone();
+            let clip = Clip {
+                whole,
+                left,
+                missing,
+            };
+            let wrong = wrong_after(&name, (fixture, packed), before, clip);
+            if wrong.is_some() {
+                return wrong;
+            }
+        }
+        None
+    });
+}
+
+#[test]
+fn a_packet_lost_from_the_second_sound_of_a_clock_moves_nothing() {
+    none_wrong(&shapes(), |&(fixture, packed, long, before, early)| {
+        let mut whole = moving(fixture, 6.0, long, CLOCK, early);
+        whole.pack_sound(packed, |_| true);
+        for packet in [0, 1, 2, 5] {
+            let mut left = whole.clone();
+            if !left.lose(ts::SOUND, 1, packet) {
+                continue;
+            }
+            let name = format!(
+                "lost-{fixture}-{packed}-{}-{before:?}-{early}-{packet}",
+                long < 9.0
+            );
+            // As much as the PES packet has.
+            let clip = Clip {
+                whole: whole.clone(),
+                left,
+                missing: packed.min(100),
+            };
+            let wrong = wrong_after(&name, (fixture, packed), before, clip);
+            if wrong.is_some() {
+                return wrong;
+            }
+        }
+        None
+    });
+}
+
+/// Random numbers that are the same in every run.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self, most: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % most
+    }
+
+    /// Up to so many seconds, to the millisecond.
+    fn seconds(&mut self, most: f64) -> f64 {
+        self.next((most * 1000.0) as u64) as f64 / 1000.0
+    }
+
+    fn one_of<T: Copy>(&mut self, all: &[T]) -> T {
+        all[self.next(all.len() as u64) as usize]
+    }
+}
+
+#[test]
+fn clips_with_a_stretch_of_sound_missing_keep_picture_and_sound_where_they_were() {
+    let cases: Vec<u64> = (0..300).collect();
+    none_wrong(&cases, |number| {
+        let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ (number + 1) << 20);
+        let fixture = FIXTURES[*number as usize % 3];
+        let count = 2 + random.next(3);
+        let holed = random.next(count);
+        let mut ended = f64::MAX;
+        let clips: Vec<Clip> = (0..count)
+            .map(|at| {
+                let length = 1.0 + random.next(8) as f64;
+                // Two clocks that overlap by a second or less can't be told from
+                // one.
+                let mut clock = f64::MAX;
+                while (clock - ended).abs() < 1.5 || clock == f64::MAX {
+                    clock = match random.next(3) {
+                        0 => 1.4,
+                        1 => 1.4 + random.seconds(100.0),
+                        _ => 1.4 + random.seconds(4000.0),
+                    };
+                }
+                ended = clock + length;
+                let long = random.one_of(&[2.0, 6.0, f64::MAX]);
+                let is_early = random.next(2) == 0;
+                let mut whole = moving(fixture, length, long, clock, is_early);
+                let packed = random.one_of(&[2, 8, 16, 60, usize::MAX, usize::MAX]);
+                whole.pack_sound(packed, |_| true);
+                let mut left = whole.clone();
+                if at == holed {
+                    let from = clock + random.seconds(length);
+                    let to = from + 0.05 + random.seconds(3.0);
+                    let [from, to] = [from, to].map(|at| (at * ts::SECOND as f64) as i64);
+                    left.pack_sound(packed, |time| !(from..to).contains(&time));
+                }
+                let missing = whole.sounds() - left.sounds();
+                Clip {
+                    whole,
+                    left,
+                    missing,
+                }
+            })
+            .collect();
+        let name = format!("holes-any-{number}");
+        Some(format!("{name}: {}", wrong(&name, &clips)?))
+    });
+}

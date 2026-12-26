@@ -351,27 +351,87 @@ impl Pieces {
 
     /// Puts all sound of a piece into one PES packet, where the first was.
     pub(crate) fn gather_sound(&mut self) {
+        self.pack_sound(usize::MAX, |_| true);
+    }
+
+    /// Puts the sound into PES packets of at most `most` frames that follow
+    /// on from each other, each where its first frame was. Frames that `keep`
+    /// doesn't want are left out; it is given the time of each.
+    pub(crate) fn pack_sound(&mut self, most: usize, keep: impl Fn(i64) -> bool) {
         let mut count = 0;
         for piece in &mut self.0 {
-            let mut all = pes_of(piece, SOUND).into_iter();
-            let Some(mut pes) = all.next() else {
-                continue;
-            };
-            // It is longer than the header can say.
-            pes[4..6].copy_from_slice(&[0, 0]);
-            for more in all {
-                pes.extend(&more[9 + usize::from(more[8])..]);
+            // The new packets, by the number of the old one they replace.
+            let mut packed: Vec<(usize, i64, usize, Vec<u8>)> = Vec::new();
+            let mut goes_on = None;
+            for (number, pes) in pes_of(piece, SOUND).iter().enumerate() {
+                for frame in frames_of(pes) {
+                    if !keep(frame.time) {
+                        continue;
+                    }
+                    let follows = goes_on.is_some_and(|due: i64| (due - frame.time).abs() < 200);
+                    goes_on = Some(frame.time + frame.lasts);
+                    match packed.last_mut() {
+                        Some((_, _, frames, bytes)) if follows && *frames < most => {
+                            *frames += 1;
+                            bytes.extend(frame.bytes);
+                        }
+                        _ => packed.push((number, frame.time, 1, frame.bytes.to_vec())),
+                    }
+                }
             }
-            let mut gathered = Some(packets(SOUND, &pes, &mut count));
             let mut out = Vec::new();
+            let mut number = 0;
             for packet in packets_of(piece) {
-                match pid(packet) {
-                    SOUND => out.extend(gathered.take().unwrap_or_default()),
-                    _ => out.extend(packet),
+                if pid(packet) != SOUND {
+                    out.extend(packet);
+                } else if starts(packet) {
+                    for (_, time, _, bytes) in packed.iter().filter(|new| new.0 == number) {
+                        out.extend(packets(SOUND, &pes(0xC0, *time, bytes), &mut count));
+                    }
+                    number += 1;
                 }
             }
             *piece = out;
         }
+    }
+
+    /// Loses one packet of a stream: this one of the PES packet with this
+    /// number. Returns whether there is one.
+    pub(crate) fn lose(&mut self, stream: u16, number: usize, packet: usize) -> bool {
+        let mut at = (0, 0);
+        let mut found = false;
+        for piece in &mut self.0 {
+            let kept = packets_of(piece).iter().filter(|bytes| {
+                if pid(bytes.as_slice()) != stream {
+                    return true;
+                }
+                at = match starts(bytes.as_slice()) {
+                    true => (at.0 + 1, 0),
+                    false => (at.0, at.1 + 1),
+                };
+                let is_it = at == (number + 1, packet);
+                found |= is_it;
+                !is_it
+            });
+            *piece = kept.flatten().copied().collect();
+        }
+        found
+    }
+
+    /// Every frame of sound: when it starts, in ticks as [`Self::shown`] has
+    /// them, and its bytes without the header.
+    pub(crate) fn heard(&self) -> Vec<(i64, Vec<u8>)> {
+        let whole = self.whole();
+        let all = pes_of(&whole, SOUND);
+        let shown = self.shown(SOUND);
+        let frames = all.iter().zip(shown).flat_map(|(pes, shown)| {
+            let by = shown - timestamp(&pes[9..]);
+            frames_of(pes).into_iter().map(move |frame| {
+                let header = if frame.bytes[1] & 1 == 1 { 7 } else { 9 };
+                (frame.time + by, frame.bytes[header..].to_vec())
+            })
+        });
+        frames.collect()
     }
 
     /// The whole stream as one piece.
@@ -443,17 +503,43 @@ fn pes_of(bytes: &[u8], stream: u16) -> Vec<Vec<u8>> {
     all
 }
 
-/// How many frames of AAC are in a PES packet.
-fn frames_in(pes: &[u8]) -> u32 {
+/// A frame of AAC in a PES packet.
+struct AacFrame<'a> {
+    /// When it starts and how long it lasts, in ticks.
+    time: i64,
+    lasts: i64,
+    /// With its header.
+    bytes: &'a [u8],
+}
+
+/// The frames of AAC in a PES packet.
+fn frames_of(pes: &[u8]) -> Vec<AacFrame<'_>> {
+    const RATES: [i64; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8000, 7350,
+    ];
+    let start = timestamp(&pes[9..]);
     let mut left = &pes[9 + usize::from(pes[8])..];
-    let mut frames = 0;
-    while let [0xFF, _, _, a, b, c, ..] = left {
+    let mut frames = Vec::new();
+    while let [0xFF, _, kind, a, b, c, ..] = left {
         let len = usize::from(a & 3) << 11 | usize::from(*b) << 3 | usize::from(c >> 5);
-        left = &left[len..];
-        frames += 1;
+        let rate = RATES[usize::from(kind >> 2 & 0x0F)];
+        let at = |number: usize| (number as i64 * 1024 * SECOND + rate / 2) / rate;
+        let (bytes, rest) = left.split_at(len);
+        frames.push(AacFrame {
+            time: start + at(frames.len()),
+            lasts: at(frames.len() + 1) - at(frames.len()),
+            bytes,
+        });
+        left = rest;
     }
     assert!(left.is_empty());
     frames
+}
+
+/// How many frames of AAC are in a PES packet.
+fn frames_in(pes: &[u8]) -> u32 {
+    u32::try_from(frames_of(pes).len()).expect("few")
 }
 
 /// Packets with these contents, a PES packet or a table that starts in the
