@@ -48,7 +48,8 @@ keeps the file's extension, a body has at most 200.
 one notification (on macOS that can be until the user has answered a question),
 what happens is counted in one batch, and at most four single ones wait. When a
 notification could not be shown, the log says so once and
-`Notifier::unavailable` gives the reason. Nothing else fails.
+`Notifier::unavailable` gives the reason, also if the system's library panicked.
+Nothing else fails, and the next one is tried as usual.
 
 ### The systems
 
