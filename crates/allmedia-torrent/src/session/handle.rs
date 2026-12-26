@@ -1,0 +1,328 @@
+//! What the caller holds of a running torrent.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::Error;
+use super::addresses::PeerSource;
+use super::config::SeedLimit;
+use super::trackers::TrackerInfo;
+use crate::InfoHash;
+use crate::peer::Bitfield;
+use crate::picker::Priority;
+
+/// What a torrent is doing.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum TorrentState {
+    /// It finds out which pieces are on the disk.
+    Checking {
+        /// The pieces about which it is known.
+        done: u32,
+        /// All pieces.
+        total: u32,
+    },
+    /// Pieces of the chosen files are missing.
+    Downloading,
+    /// All chosen files are complete, and others can have them.
+    Seeding,
+    /// It waits for [`resume`](TorrentHandle::resume), without connections.
+    Paused,
+    /// It cannot go on. [`resume`](TorrentHandle::resume) tries again.
+    Failed(Error),
+    /// It has ended, because somebody stopped it or because it has reached
+    /// its [`SeedLimit`].
+    Stopped,
+}
+
+/// How a torrent is doing. It is brought up to date four times a second.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct TorrentStats {
+    /// What it is doing.
+    pub state: TorrentState,
+    /// True if every chosen file is complete, as far as is known: not before
+    /// the first check.
+    pub is_complete: bool,
+    /// All pieces of the torrent.
+    pub pieces: u32,
+    /// The pieces that are there and good.
+    pub pieces_have: u32,
+    /// The bytes of all pieces that the chosen files need.
+    pub bytes_wanted: u64,
+    /// Those of them that are there and good.
+    pub bytes_have: u64,
+    /// Bytes of blocks received from peers since the torrent was added. The
+    /// wasted ones count as well.
+    pub downloaded: u64,
+    /// Bytes of blocks sent to peers since the torrent was added.
+    pub uploaded: u64,
+    /// The same with what the resume state says about earlier runs.
+    pub total_downloaded: u64,
+    /// The same with what the resume state says about earlier runs.
+    pub total_uploaded: u64,
+    /// Bytes that came twice, or that belonged to a bad piece.
+    pub wasted: u64,
+    /// Bytes of blocks per second, over the last five seconds.
+    pub down_speed: u64,
+    /// Bytes of blocks per second, over the last five seconds.
+    pub up_speed: u64,
+    /// Peers that are connected.
+    pub peers: usize,
+    /// Those of them that have every piece.
+    pub seeds: usize,
+    /// Addresses of peers that are known, connected or not.
+    pub addresses: usize,
+    /// How long it has been seeding, with earlier runs.
+    pub seeding: Duration,
+    /// Bytes held in memory for the disk and for peers.
+    pub buffered: usize,
+}
+
+impl TorrentStats {
+    pub(super) fn new(state: TorrentState, pieces: u32) -> Self {
+        Self {
+            state,
+            is_complete: false,
+            pieces,
+            pieces_have: 0,
+            bytes_wanted: 0,
+            bytes_have: 0,
+            downloaded: 0,
+            uploaded: 0,
+            total_downloaded: 0,
+            total_uploaded: 0,
+            wasted: 0,
+            down_speed: 0,
+            up_speed: 0,
+            peers: 0,
+            seeds: 0,
+            addresses: 0,
+            seeding: Duration::ZERO,
+            buffered: 0,
+        }
+    }
+}
+
+/// A connected peer, as the details of a torrent show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerInfo {
+    /// The other end of the connection.
+    pub address: SocketAddr,
+    /// Who named it.
+    pub source: PeerSource,
+    /// It connected to us, not we to it.
+    pub is_incoming: bool,
+    /// Name and version of its client. Text from a stranger.
+    pub client: Option<String>,
+    /// How many pieces it has.
+    pub pieces: u32,
+    /// It has all of them.
+    pub is_seed: bool,
+    /// Bytes of blocks from it.
+    pub downloaded: u64,
+    /// Bytes of blocks to it.
+    pub uploaded: u64,
+    /// Bytes per second from it.
+    pub down_speed: u64,
+    /// Bytes per second to it.
+    pub up_speed: u64,
+    /// It gives us what we ask for ("unchoked").
+    pub is_serving_us: bool,
+    /// We give it what it asks for.
+    pub is_served: bool,
+    /// It has something that we want.
+    pub is_interesting: bool,
+    /// We have something that it wants.
+    pub is_interested: bool,
+    /// It has not sent what we asked for in a long time.
+    pub is_snubbed: bool,
+}
+
+/// What a handle asks of the task that owns the torrent.
+#[derive(Debug)]
+pub(super) enum Command {
+    Pause(oneshot::Sender<()>),
+    Resume(oneshot::Sender<()>),
+    SetFiles(Vec<Priority>, oneshot::Sender<Result<(), Error>>),
+    SetSequential(bool),
+    SetSeeding(SeedLimit),
+    AddPeers(PeerSource, Vec<SocketAddr>),
+    ResumeState(oneshot::Sender<Result<Vec<u8>, Error>>),
+    Peers(oneshot::Sender<Vec<PeerInfo>>),
+    Trackers(oneshot::Sender<Vec<TrackerInfo>>),
+    Pieces(oneshot::Sender<Option<Bitfield>>),
+    Stop(oneshot::Sender<()>),
+}
+
+/// A torrent of a [`Session`](super::Session).
+///
+/// Clones of it stand for the same torrent. It goes on when all handles are
+/// gone; [`Session::get`](super::Session::get) gives a new one. After the
+/// torrent has ended every request is answered with [`Error::Stopped`], and
+/// [`stats`](Self::stats) keeps the last word.
+#[derive(Debug, Clone)]
+pub struct TorrentHandle {
+    pub(super) info_hash: InfoHash,
+    pub(super) commands: mpsc::Sender<Command>,
+    pub(super) stats: watch::Receiver<TorrentStats>,
+    /// The resume state at the end.
+    pub(super) last_state: Arc<OnceLock<Vec<u8>>>,
+}
+
+impl TorrentHandle {
+    /// Which torrent it is.
+    pub fn info_hash(&self) -> InfoHash {
+        self.info_hash
+    }
+
+    /// How it is doing now.
+    pub fn stats(&self) -> TorrentStats {
+        self.stats.borrow().clone()
+    }
+
+    async fn send(&self, command: Command) -> Result<(), Error> {
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| Error::Stopped)
+    }
+
+    async fn ask<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<T, Error> {
+        let (answer, answered) = oneshot::channel();
+        self.send(command(answer)).await?;
+        answered.await.map_err(|_| Error::Stopped)
+    }
+
+    /// Closes all connections and asks for nothing until
+    /// [`resume`](Self::resume). A check is broken off and goes on then. What
+    /// has arrived is still written.
+    pub async fn pause(&self) -> Result<(), Error> {
+        self.ask(Command::Pause).await
+    }
+
+    /// Goes on after a pause, or tries again after a failure. The files that
+    /// have changed since are checked again after a failure.
+    pub async fn resume(&self) -> Result<(), Error> {
+        self.ask(Command::Resume).await
+    }
+
+    /// Says how much each file is wanted, in the order of
+    /// [`Info::files`](crate::Info::files). Comes back when the storage has
+    /// taken it over; if it could not, everything stays as it was.
+    pub async fn set_files(&self, files: Vec<Priority>) -> Result<(), Error> {
+        self.ask(|answer| Command::SetFiles(files, answer)).await?
+    }
+
+    /// Switches between pieces in the order of the files and those that are
+    /// rare first.
+    pub async fn set_sequential(&self, is_sequential: bool) -> Result<(), Error> {
+        self.send(Command::SetSequential(is_sequential)).await
+    }
+
+    /// Changes when it has given enough.
+    pub async fn set_seed_limit(&self, limit: SeedLimit) -> Result<(), Error> {
+        self.send(Command::SetSeeding(limit)).await
+    }
+
+    /// Names peers to connect to. This is the way in for all of them,
+    /// whoever found them; a private torrent takes none from the DHT or from
+    /// other peers.
+    pub async fn add_peers(
+        &self,
+        source: PeerSource,
+        peers: impl IntoIterator<Item = SocketAddr>,
+    ) -> Result<(), Error> {
+        let peers = peers.into_iter().collect();
+        self.send(Command::AddPeers(source, peers)).await
+    }
+
+    /// What to keep for the next run: hand it over as
+    /// [`TorrentRequest::resume`](super::TorrentRequest::resume). It can be
+    /// asked for at any time. Take it now and then, and the last one after a
+    /// crash saves most of the check.
+    ///
+    /// Of a torrent that has ended it gives the state at the end.
+    pub async fn resume_state(&self) -> Result<Vec<u8>, Error> {
+        match self.ask(Command::ResumeState).await {
+            Ok(state) => state,
+            Err(error) => self.last_state.get().cloned().ok_or(error),
+        }
+    }
+
+    /// The peers that are connected.
+    pub async fn peers(&self) -> Result<Vec<PeerInfo>, Error> {
+        self.ask(Command::Peers).await
+    }
+
+    /// The trackers, in the order of the torrent.
+    pub async fn trackers(&self) -> Result<Vec<TrackerInfo>, Error> {
+        self.ask(Command::Trackers).await
+    }
+
+    /// The pieces that are there and good. `None` before the first check.
+    pub async fn pieces(&self) -> Result<Option<Bitfield>, Error> {
+        self.ask(Command::Pieces).await
+    }
+
+    /// Ends the torrent: closes the connections, writes what has arrived,
+    /// flushes the files, and tells the trackers, for which it waits a
+    /// moment only. Then the session has forgotten the torrent, and nobody
+    /// uses its storage any more.
+    ///
+    /// Gives the state to keep for the next run. If the torrent has ended
+    /// already, that is the state at that time.
+    pub async fn stop(&self) -> Result<Vec<u8>, Error> {
+        // If it is ending already, nobody answers.
+        let _ = self.ask(Command::Stop).await;
+        self.commands.closed().await;
+        self.last_state.get().cloned().ok_or(Error::Stopped)
+    }
+
+    /// Waits until every chosen file is complete. An error says that the
+    /// torrent has failed, or was stopped before.
+    pub async fn downloaded(&self) -> Result<(), Error> {
+        self.wait_for(|stats| match &stats.state {
+            TorrentState::Failed(error) => Some(Err(error.clone())),
+            TorrentState::Checking { .. } => None,
+            _ if stats.is_complete => Some(Ok(())),
+            TorrentState::Stopped => Some(Err(Error::Stopped)),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits until the torrent has ended: somebody has stopped it, or it has
+    /// reached its [`SeedLimit`]. An error says that it has failed.
+    pub async fn wait(&self) -> Result<(), Error> {
+        self.wait_for(|stats| match &stats.state {
+            TorrentState::Failed(error) => Some(Err(error.clone())),
+            TorrentState::Stopped => Some(Ok(())),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn wait_for(
+        &self,
+        verdict: impl Fn(&TorrentStats) -> Option<Result<(), Error>>,
+    ) -> Result<(), Error> {
+        let mut stats = self.stats.clone();
+        loop {
+            if let Some(verdict) = verdict(&stats.borrow_and_update()) {
+                return verdict;
+            }
+            if stats.changed().await.is_err() {
+                // The session was dropped.
+                return Err(Error::Stopped);
+            }
+        }
+    }
+}

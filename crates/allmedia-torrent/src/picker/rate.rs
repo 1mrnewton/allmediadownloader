@@ -9,7 +9,7 @@ use std::time::Duration;
 /// counted from any fixed moment; one that lies before the last one counts
 /// as the last one.
 #[derive(Debug, Clone)]
-pub(super) struct Rate<const SECONDS: usize> {
+pub(crate) struct Rate<const SECONDS: usize> {
     /// The bytes of second `s` are in `sums[s % SECONDS]`.
     sums: [u64; SECONDS],
     /// When the first bytes came.
@@ -19,7 +19,7 @@ pub(super) struct Rate<const SECONDS: usize> {
 }
 
 impl<const SECONDS: usize> Rate<SECONDS> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sums: [0; SECONDS],
             first: None,
@@ -36,14 +36,14 @@ impl<const SECONDS: usize> Rate<SECONDS> {
         self.latest = self.latest.max(now);
     }
 
-    pub(super) fn add(&mut self, bytes: u64, now: Duration) {
+    pub(crate) fn add(&mut self, bytes: u64, now: Duration) {
         self.advance(now);
         self.first.get_or_insert(self.latest);
         let sum = &mut self.sums[(self.latest.as_secs() % SECONDS as u64) as usize];
         *sum = sum.saturating_add(bytes);
     }
 
-    pub(super) fn per_second(&self, now: Duration) -> u64 {
+    pub(crate) fn per_second(&self, now: Duration) -> u64 {
         let Some(first) = self.first else {
             return 0;
         };
