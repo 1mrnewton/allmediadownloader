@@ -7,58 +7,15 @@
 
 mod support;
 
-use std::{
-    fmt::{Debug, Write as _},
-    sync::{Arc, Mutex},
-};
-
 use allmedia_core::{AddRequest, Core, JobState};
 use allmedia_store::{ProgressUpdate, Store};
 use allmedia_testkit::{ServerConfig, serve};
-use support::*;
-use tracing::{
-    Event, Level, Metadata, Subscriber,
-    field::{Field, Visit},
-    span,
-};
-
-/// Keeps every warning as one line of `field=value` pairs.
-#[derive(Clone, Default)]
-struct Warnings(Arc<Mutex<Vec<String>>>);
-
-struct Line(String);
-
-impl Visit for Line {
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        let _ = write!(self.0, "{field}={value:?} ");
-    }
-}
-
-impl Subscriber for Warnings {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        *metadata.level() <= Level::WARN
-    }
-
-    fn event(&self, event: &Event<'_>) {
-        let mut line = Line(String::new());
-        event.record(&mut line);
-        self.0.lock().unwrap().push(line.0);
-    }
-
-    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-        span::Id::from_u64(1)
-    }
-    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-    fn enter(&self, _: &span::Id) {}
-    fn exit(&self, _: &span::Id) {}
-}
+use support::{warnings::Warnings, *};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_resume_record_starts_the_download_over() {
     const SIZE: usize = 2048 * KIB;
-    let warnings = Warnings::default();
-    tracing::subscriber::set_global_default(warnings.clone()).unwrap();
+    let warnings = Warnings::listen();
 
     let server = serve(ServerConfig::new(SIZE)).await;
     hold_back(&server);
@@ -66,7 +23,7 @@ async fn an_unreadable_resume_record_starts_the_download_over() {
     let database = dir.join("amd.sqlite3");
     let mut cfg = config(&dir);
     cfg.database = Some(database.clone());
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg.clone()).await.unwrap();
     let id = core
         .add(AddRequest::new(server.url().as_str()))
@@ -99,14 +56,7 @@ async fn an_unreadable_resume_record_starts_the_download_over() {
         "the whole file was asked for again"
     );
 
-    let told: Vec<String> = warnings
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|line| line.contains("saved progress"))
-        .cloned()
-        .collect();
+    let told = warnings.with("saved progress");
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains(&format!("id={id}")), "{told:?}");
     assert!(told[0].contains("EOF"), "the reason is there: {told:?}");

@@ -228,7 +228,7 @@ async fn a_refreshed_link_follows_the_same_rule() {
         });
         let dir = temp_dir(name);
         let mut cfg = config(&dir);
-        cfg.connections = 1;
+        cfg.connections = Some(1);
         cfg.extractors = site.registry();
         let core = Core::spawn(cfg).await.unwrap();
         let id = core

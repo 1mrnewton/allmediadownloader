@@ -27,17 +27,11 @@ const REFUSES_CHANGES: &[u8] = include_bytes!("fixtures/refuses-changes.sqlite3"
 /// A config whose database is [`REFUSES_CHANGES`].
 fn on_a_full_disk(dir: &TestDir) -> CoreConfig {
     let mut cfg = config(dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let database = dir.join("amd.sqlite3");
     std::fs::write(&database, REFUSES_CHANGES).unwrap();
     cfg.database = Some(database);
     cfg
-}
-
-/// From here on the database takes changes: it now has the setting that its
-/// triggers look for.
-async fn make_room(core: &CoreHandle) {
-    core.set_max_active(3).await.unwrap();
 }
 
 fn assert_not_saved(answer: Result<(), CoreError>) {
@@ -134,7 +128,7 @@ async fn a_shutdown_saves_what_could_not_be_saved_before() {
     let cfg = on_a_full_disk(&dir);
     let core = Core::spawn(cfg.clone()).await.unwrap();
     let ended = three_ends(&core, &small, &big).await;
-    make_room(&core).await;
+    make_room(&cfg);
     let before = core.list().await.unwrap();
     core.shutdown().await.unwrap();
     drop(core);
@@ -197,7 +191,7 @@ async fn a_list_whose_items_cannot_be_saved_stays_one_job() {
     expect_failure(&core, id, FailureKind::Disk).await;
     assert_eq!(core.list().await.unwrap().len(), 1);
 
-    make_room(&core).await;
+    make_room(&cfg);
     core.resume(id).await.unwrap();
     let all_done = |jobs: &[allmedia_core::JobView]| {
         jobs.len() == 3 && jobs.iter().all(|j| j.state == JobState::Completed)

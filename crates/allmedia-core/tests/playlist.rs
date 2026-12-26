@@ -12,7 +12,7 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
+    AddRequest, Ask, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
 use allmedia_extract::{ExtractError, Extraction, Url};
 use allmedia_store::{JobRecord, Store};
@@ -175,7 +175,7 @@ async fn items_without_links_go_on_as_themselves_after_a_restart() {
     let (one, two) = (a.clone(), b.clone());
     let site = Site::new(move |url| post(url, &one, &two, false));
     let (_dir, mut cfg, core) = start("list-carousel", &site).await;
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     core.shutdown().await.unwrap();
     drop(core);
     hold_back(&server);
@@ -222,7 +222,7 @@ async fn a_link_that_expires_is_found_again_for_the_same_item() {
     let (_dir, mut cfg, core) = start("list-refresh", &site).await;
     core.shutdown().await.unwrap();
     drop(core);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     hold_back(&server);
     let core = Core::spawn(cfg).await.unwrap();
     let page = format!("{}/watch/post", server.base);
@@ -258,7 +258,7 @@ async fn an_item_that_is_gone_is_not_replaced_by_another() {
     let (_dir, mut cfg, core) = start("list-gone", &site).await;
     core.shutdown().await.unwrap();
     drop(core);
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     // The post is read as a list once and then never answers.
     let (silent, entries) = (site.clone(), clip.clone());
@@ -353,7 +353,7 @@ async fn an_expansion_that_was_cut_off_loses_and_doubles_nothing() {
         let (server, files) = three_files().await;
         let site = site_of("List", links(&files));
         let (_dir, mut cfg, core) = start(&format!("list-cut-{written}"), &site).await;
-        cfg.max_active = 1;
+        cfg.max_active = Some(1);
         // The job is caught while it looks at its link.
         site.go_silent(true);
         let page = format!("{}/watch/list", server.base);
@@ -547,7 +547,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
         ..AddRequest::new(url)
     };
     let page = format!("{}/watch/list", server.base);
-    for ask in [false, true] {
+    for ask in [Ask::Never, Ask::Always, Ask::AsSet] {
         let id = core.add(single(page.clone(), ask)).await.unwrap();
         assert_eq!(
             expect_failure(&core, id, FailureKind::Unsupported).await,
@@ -556,7 +556,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
     }
     let (a, b) = (files[0].0.clone(), files[1].0.clone());
     site.set(move |url| post(url, &a, &b, false));
-    let id = core.add(single(page, false)).await.unwrap();
+    let id = core.add(single(page, Ask::Never)).await.unwrap();
     let why = expect_failure(&core, id, FailureKind::Unsupported).await;
     assert_eq!(
         why,
@@ -570,7 +570,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
     let core = Core::spawn(cfg).await.unwrap();
     core.resume(id).await.unwrap();
     expect_failure(&core, id, FailureKind::Unsupported).await;
-    assert_eq!(core.list().await.unwrap().len(), 3);
+    assert_eq!(core.list().await.unwrap().len(), 4);
     core.shutdown().await.unwrap();
 }
 

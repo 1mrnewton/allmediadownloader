@@ -14,6 +14,9 @@ pub(crate) struct Paths {
     pub(crate) data: PathBuf,
     /// Default folder for downloads.
     pub(crate) downloads: PathBuf,
+    /// That folder is from the environment, so it counts for this run
+    /// whatever the settings say.
+    pub(crate) is_given: bool,
 }
 
 impl Paths {
@@ -21,9 +24,11 @@ impl Paths {
     /// override them (development, portable installs).
     pub(crate) fn detect() -> Self {
         let home = home();
+        let given = var("ALLMEDIA_DOWNLOAD_DIR");
         Self {
             data: var("ALLMEDIA_DATA_DIR").unwrap_or_else(|| data_dir(&home).join(APP_DIR)),
-            downloads: var("ALLMEDIA_DOWNLOAD_DIR").unwrap_or_else(|| home.join("Downloads")),
+            is_given: given.is_some(),
+            downloads: given.unwrap_or_else(|| home.join("Downloads")),
         }
     }
 }

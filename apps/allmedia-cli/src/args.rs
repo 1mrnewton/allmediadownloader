@@ -404,7 +404,7 @@ mod tests {
     fn the_help_says_what_the_code_does() {
         let default = format!("(default {}:", allmedia_core::DEFAULT_FORMAT);
         assert!(USAGE.contains(&default));
-        let connections = allmedia_core::CoreConfig::new(PathBuf::new()).connections;
+        let connections = allmedia_core::Settings::default().connections;
         let connections = format!("1 to {MAX_CONNECTIONS} (default {connections})");
         assert!(USAGE.contains(&connections));
         assert!(USAGE.contains("e.g. 500K, 2M, 1.5MB "));

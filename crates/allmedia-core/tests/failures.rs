@@ -281,7 +281,7 @@ async fn a_file_replaced_during_the_download() {
     hold_back(&server);
     let dir = temp_dir("fail-replaced");
     let mut cfg = config(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     let id = core
         .add(AddRequest::new(server.url().as_str()))
@@ -306,7 +306,7 @@ async fn a_partial_file_that_cannot_be_opened_keeps_its_progress() {
     hold_back(&server);
     let dir = temp_dir("fail-read-only");
     let mut cfg = config(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     let id = core
         .add(AddRequest::new(server.url().as_str()))

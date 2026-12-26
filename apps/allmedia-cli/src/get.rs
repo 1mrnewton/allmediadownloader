@@ -94,13 +94,16 @@ impl Command {
     fn config(&self) -> CoreConfig {
         let mut config = CoreConfig::new(self.dest.folder());
         config.database = Some(self.record.database().to_owned());
-        config.format = self.format().to_owned();
-        config.max_active = 1;
-        // Saved work waits for `resume`, so the speed limit is set and the
-        // saved progress read before anything runs.
+        // Everything there is a setting for is given, so that none are looked
+        // for or kept in a database that is for one command.
+        config.format = Some(self.format().to_owned());
+        config.max_active = Some(1);
+        config.speed_limit = Some(self.limit());
+        // Saved work waits for `resume`, so the saved progress is read before
+        // anything runs.
         config.resume_on_start = false;
         if let Some(n) = self.args.connections {
-            config.connections = n;
+            config.connections = Some(n);
             // The app opens no more than this to one server for all its
             // downloads together. Here there is one download at a time, and
             // the user said how many.
@@ -145,16 +148,13 @@ impl Command {
 
     /// Downloads what is behind the link, which has to be one file.
     async fn one(&self, session: &mut Session<'_>) -> Answer<End> {
-        // 0 is written too: the database remembers the last run's limit.
-        let limit = self.limit();
-        session.core.set_speed_limit(limit).await?;
         let mut run = Run {
             session,
             dest: &self.dest,
             record: &self.record,
             options: options_key(&self.args.headers, self.format()),
             asked: self.args.format.as_deref(),
-            meter: Meter::new(limit),
+            meter: Meter::new(self.limit()),
             had_data: false,
             had_folder: self.dest.folder().is_dir(),
         };

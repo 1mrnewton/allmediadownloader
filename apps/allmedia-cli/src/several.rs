@@ -17,7 +17,7 @@ use std::{
 };
 
 use allmedia_core::{
-    Choice, CoreError, CoreEvent, Inspection, JobId, JobProgress, JobState, JobView,
+    Ask, Choice, CoreError, CoreEvent, Inspection, JobId, JobProgress, JobState, JobView,
 };
 use tokio::time::{Instant, timeout_at};
 
@@ -108,9 +108,6 @@ impl<'a, 'f> Several<'a, 'f> {
     }
 
     pub(crate) async fn drive(mut self) -> Answer<End> {
-        // 0 is written too: the database remembers the last run's limit.
-        let limit = self.command.limit();
-        self.session.core.set_speed_limit(limit).await?;
         if let Some(end) = self.load().await? {
             return Ok(end);
         }
@@ -239,7 +236,7 @@ impl<'a, 'f> Several<'a, 'f> {
             return Ok(Some(self.end(Err(e))));
         }
         let mut request = self.command.request();
-        request.ask = true;
+        request.ask = Ask::Always;
         let root = self.session.core.add(request).await?;
         let mut job = self.session.find(root).await?;
         while !job.details.awaiting_choice {

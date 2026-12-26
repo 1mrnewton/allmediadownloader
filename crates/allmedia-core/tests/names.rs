@@ -30,7 +30,7 @@ impl Setup {
         let server = serve(ServerConfig::new(LONG)).await;
         let dir = temp_dir(name);
         let mut cfg = config(&dir);
-        cfg.connections = 1;
+        cfg.connections = Some(1);
         cfg.database = Some(dir.join("amd.sqlite3"));
         let core = Core::spawn(cfg.clone()).await.unwrap();
         Self {

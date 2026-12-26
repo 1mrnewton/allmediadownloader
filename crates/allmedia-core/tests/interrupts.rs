@@ -46,7 +46,7 @@ async fn setup(name: &str) -> Setup {
     let dir = temp_dir(name);
     let mut cfg = config(&dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     cfg.extractors = site.registry();
     let core = Core::spawn(cfg.clone()).await.unwrap();
     Setup {
