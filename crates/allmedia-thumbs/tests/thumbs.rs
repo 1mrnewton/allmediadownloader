@@ -166,6 +166,31 @@ async fn twenty_calls_make_one_request() {
 }
 
 #[tokio::test]
+async fn a_host_is_asked_for_two_pictures_at_once() {
+    let server = OddServer::start(Odd::Held(PNG)).await;
+    let folder = TempFolder::new("slots");
+    let thumbs = folder.thumbs(Limits::default());
+    let calls: Vec<_> = (0..6)
+        .map(|n| {
+            let thumbs = thumbs.clone();
+            let request = local(&format!("{}/{n}.png", server.base));
+            tokio::spawn(async move { thumbs.get(request).await })
+        })
+        .collect();
+    for released in 0..6 {
+        server.asked().await;
+        assert!(server.count() <= released + 2, "{}", server.count());
+        if released > 0 {
+            server.release();
+        }
+    }
+    server.release();
+    for call in calls {
+        assert!(soon(call).await.unwrap().unwrap().is_some());
+    }
+}
+
+#[tokio::test]
 async fn if_the_first_caller_goes_the_next_one_takes_over() {
     let server = OddServer::start(Odd::Held(PNG)).await;
     let folder = TempFolder::new("takeover");
