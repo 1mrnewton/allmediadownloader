@@ -284,7 +284,7 @@ pub(crate) struct Actor {
 
 impl Actor {
     pub(crate) async fn load(
-        config: CoreConfig,
+        mut config: CoreConfig,
         events: broadcast::Sender<CoreEvent>,
     ) -> Result<Self, CoreError> {
         let store = match &config.database {
@@ -292,6 +292,10 @@ impl Actor {
             None => Store::in_memory()?,
         };
         let preferences = Preferences::load(&store, &config).await?;
+        // One download may have as many as the user has set, and all of them
+        // go to one server as a rule.
+        let per_host = &mut config.net.max_connections_per_host;
+        *per_host = usize::from(preferences.connections()).max(*per_host);
         let net = Net::new(&config.net)?;
         let engine = Engine::new(net.clone());
         engine.global_limit().set_rate(preferences.speed_limit());

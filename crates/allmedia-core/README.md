@@ -11,6 +11,11 @@ tells every listener when one changes. It acts on the speed limit for downloads,
 the number of downloads at once, the connections, the download folder, the
 default quality, the question for the quality and the path to ffmpeg.
 
+One of these does not count in full at once. To one server the core opens at
+most 16 connections for all downloads together, or as many as `connections`
+said when the core started if that is more. A number above that is reached after
+the next start.
+
 These are stored, and nothing in the core acts on them:
 
 | Setting | What is missing |

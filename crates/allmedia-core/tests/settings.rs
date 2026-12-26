@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use allmedia_core::{
     AddRequest, AskQuality, Change, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, JobState,
@@ -263,5 +263,27 @@ async fn the_folder_and_the_connections_are_for_new_downloads() {
     let id = core.add(AddRequest::new(server.url())).await.unwrap();
     let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
     assert_eq!(done.dest, there(dir.join("given")));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_gets_as_many_connections_as_can_be_set() {
+    // The least that is worth so many.
+    let server = serve(ServerConfig::new(32 * 1024 * KIB)).await;
+    let dir = temp_dir("settings-connections");
+    let mut cfg = with_database(&dir);
+    cfg.connections = None;
+    // Those that are held are not given up and made again: that would count
+    // them twice.
+    cfg.net.read_timeout = Duration::from_secs(3600);
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    core.change_setting(Change::Connections(32)).await.unwrap();
+    core.shutdown().await.unwrap();
+
+    let core = Core::spawn(cfg).await.unwrap();
+    let gate = server.hold("/file.bin", 0);
+    core.add(AddRequest::new(server.url())).await.unwrap();
+    wait_until("all of them", || gate.held() >= 32).await;
+    gate.open();
     core.shutdown().await.unwrap();
 }
