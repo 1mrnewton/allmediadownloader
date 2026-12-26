@@ -15,9 +15,9 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 > progress: links from TikTok, X, Reddit, Pinterest, Instagram and Bluesky are
 > read, and shared files on Google Drive, Dropbox, OneDrive, MediaFire and
 > GitHub or GitLab releases download in the app. A playlist becomes one download
-> per entry; the quality picker is being built. HLS and DASH streams, and video
-> and sound that a site serves apart, download as one file (M4). The window has its look in a
-> dark and a light theme. See [ROADMAP.md](ROADMAP.md).
+> per entry, and the app asks which quality to take. HLS and DASH streams, and
+> video and sound that a site serves apart, download as one file (M4). The
+> window has its look in a dark and a light theme. See [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
@@ -45,9 +45,11 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
 | `crates/allmedia-thumbs` | Fetches thumbnails safely and keeps them in a folder with a cap |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
+| `crates/allmedia-settings` | The settings as plain data: defaults, limits, categories and the schedule, no I/O |
 | `crates/allmedia-ipc` | One running app: a lock and a local socket that hands links to it |
 | `crates/allmedia-cookies` | Cookies you hand over, per site: `cookies.txt` files and a small jar |
 | `crates/allmedia-log` | The log file of the apps, and crash reports kept on this computer |
+| `crates/allmedia-notify` | System notifications, and keeping the computer awake |
 | `crates/allmedia-testkit` | Local test server used by the tests |
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
