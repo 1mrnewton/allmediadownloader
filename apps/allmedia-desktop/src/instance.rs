@@ -17,9 +17,10 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::{AddRequest, Ask, CoreHandle};
+use allmedia_core::{AddRequest, Ask, CaughtPage, CoreError, CoreHandle};
 use allmedia_ipc::{
-    Answer, Claim, Client, Endpoint, Error, Event, Link, Listener, Reason, Reply, Request, claim,
+    Answer, Claim, Client, Endpoint, Error, Event, LeftOut, Link, Listener, Reason, Reply, Request,
+    claim,
 };
 use tokio::{
     runtime::{Builder, Runtime},
@@ -31,7 +32,7 @@ use tracing::{info, warn};
 
 use crate::{
     quit::wait_for,
-    refused::Refused,
+    refused::{Refused, why},
     startup::{Cause, Failure},
 };
 
@@ -45,6 +46,8 @@ const TRIES: usize = 3;
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// The log names at most this many hosts of a hand-over.
 const MOST_HOSTS: usize = 5;
+/// A second start tells of at most this many links by their place.
+const MOST_PLACES: usize = 3;
 
 /// What this process is to the app of its data folder.
 #[derive(Debug)]
@@ -53,7 +56,8 @@ pub(crate) enum Place {
     App(Result<Claimed, Error>),
     /// Another process is, and it has taken over what there was to do.
     HandedOver,
-    /// Another process is, and this one could give it nothing.
+    /// Another process is, and the user has to hear of what became of the
+    /// request.
     Failed(Failure),
 }
 
@@ -124,6 +128,9 @@ enum NotTaken {
     Declined(String),
     /// It made nothing of the request, and says so in this sentence.
     NotUnderstood(String),
+    /// It has taken the links, but for these, and has not shown its window.
+    /// They must not be sent again.
+    NotShown(Vec<LeftOut>),
     Error(Error),
 }
 
@@ -158,25 +165,29 @@ async fn decide(data: &Path, links: &[Link]) -> Decision {
 /// in a request of its own.
 async fn hand_over(app: &Client, links: &[Link]) -> Result<(), NotTaken> {
     if links.is_empty() {
-        return ask(app, &Request::Show).await;
+        return ask(app, &Request::Show).await.map(drop);
     }
     let links = links.to_vec();
-    let added = ask(app, &Request::Add { links }).await;
-    if !matches!(added, Ok(()) | Err(NotTaken::Declined(_))) {
-        return added;
-    }
+    let added = match ask(app, &Request::Add { links }).await {
+        // From here on the links are the running app's, whatever becomes of
+        // its window: they are there also if it has ended since.
+        Ok(left_out) => NotTaken::NotShown(left_out),
+        Err(declined @ NotTaken::Declined(_)) => declined,
+        Err(why) => return Err(why),
+    };
     match ask(app, &Request::Show).await {
         // The window tells which links were refused, and why.
-        Ok(()) => Ok(()),
-        // Without it the answer is all there is. If it is a yes, the links
-        // are there, which is what counts.
-        Err(_) => added,
+        Ok(_) => Ok(()),
+        // Without it the answer is all there is.
+        Err(_) => Err(added),
     }
 }
 
-async fn ask(app: &Client, request: &Request) -> Result<(), NotTaken> {
+/// The links that the running app has left out of the request it took.
+async fn ask(app: &Client, request: &Request) -> Result<Vec<LeftOut>, NotTaken> {
     match app.send(request, ANSWER_WAIT).await {
-        Ok(Reply::Accepted) => Ok(()),
+        Ok(Reply::Accepted) => Ok(Vec::new()),
+        Ok(Reply::AcceptedWithout(left_out)) => Ok(left_out),
         Ok(Reply::Refused(refusal)) => Err(match refusal.reason {
             Reason::Unanswered => NotTaken::Ended,
             Reason::Declined => NotTaken::Declined(refusal.message),
@@ -195,6 +206,9 @@ fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
             0 => cant_start(Cause::NoAnswer, message),
             _ => Failure::not_added(links, message, None),
         },
+        NotTaken::NotShown(left_out) => {
+            Failure::not_shown(links, left_out.len(), places(&left_out))
+        }
         NotTaken::Ended => cant_start(
             Cause::NoAnswer,
             "the running app ended before it answered, several times".to_owned(),
@@ -210,6 +224,24 @@ fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
         }
         NotTaken::Error(e) => cant_start(Cause::NoAnswer, e.to_string()),
     }
+}
+
+/// Which links were left out, and why.
+fn places(left_out: &[LeftOut]) -> Option<String> {
+    let first = left_out.iter().take(MOST_PLACES);
+    let mut places: Vec<_> = first
+        .map(|link| {
+            format!(
+                "link {}: {}",
+                link.number,
+                link.message.trim_end_matches('.')
+            )
+        })
+        .collect();
+    if let more @ 1.. = left_out.len().saturating_sub(MOST_PLACES) {
+        places.push(format!("and {more} more"));
+    }
+    (!places.is_empty()).then(|| places.join("; "))
 }
 
 /// What the window is to do about another process.
@@ -322,18 +354,27 @@ async fn receive(
 /// for the window to tell the user of them. If there are only those, the
 /// answer says why, in the same words.
 async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) -> Option<Refused> {
+    // Those too broken for the core to see count as well.
+    let left_out = answer.left_out().len();
+    let of = links.len() + left_out;
     info!(
         links = links.len(),
+        left_out,
         hosts = hosts(&links),
         "links from another process"
     );
-    let refused = add_each(core, links).await;
+    let refused = try_each(core, links).await;
+    let reasons = refused
+        .iter()
+        .map(|(index, text, e)| (*index, why(text, e)));
+    let reasons: Vec<_> = reasons.collect();
+    let refused = tell_of(refused, left_out, of);
     let waited = match &refused {
         Some(all) if all.is_all() => match all.fault() {
             Some(fault) => answer.refuse_with(fault),
             None => answer.refuse(&all.reason()),
         },
-        _ => answer.accept(),
+        _ => answer.accept_without(reasons),
     };
     if !waited {
         warn!("the other process left before it had its answer");
@@ -344,25 +385,52 @@ async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) ->
 /// Adds the links that the core takes, and tells of the others.
 pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refused> {
     let of = links.len();
+    tell_of(try_each(core, links).await, 0, of)
+}
+
+/// A link that the core did not take: its index, its text and why.
+type NotAdded = (usize, String, CoreError);
+
+async fn try_each(core: &CoreHandle, links: Vec<Link>) -> Vec<NotAdded> {
     let mut refused = Vec::new();
-    for link in links {
+    for (index, link) in links.into_iter().enumerate() {
         let text = link.url.clone();
         if let Err(e) = core.add(request_for(link)).await {
-            refused.push((text, e));
+            refused.push((index, text, e));
         }
     }
-    let refused = Refused::new(refused, of)?;
+    refused
+}
+
+/// For the window and the log: what of the `of` links was not added.
+/// `left_out` of them never reached this process.
+fn tell_of(refused: Vec<NotAdded>, left_out: usize, of: usize) -> Option<Refused> {
+    let refused = refused.into_iter().map(|(_, text, e)| (text, e));
+    let refused = Refused::new(refused.collect(), of);
+    let refused = Refused::and_left_out(refused, left_out, of)?;
     warn!("{}", refused.log_line());
     Some(refused)
 }
 
-/// The title and the page of a link have no place in the core.
+/// What the core is to do with a link of another process. Which of the link
+/// and its page is downloaded is for the core to decide.
 fn request_for(link: Link) -> AddRequest {
     let headers = link.headers.into_iter();
+    // The browser's own download comes with the name it gave the file, and
+    // with where it was started instead of a page that somebody looked at:
+    // that has no title. The user has chosen this very file.
+    let wants_link = link.file_name.is_some() && link.page_title.is_none();
+    let title = link.page_title;
+    let page = link.page_url.map(|url| CaughtPage {
+        url,
+        title,
+        wants_link,
+    });
     AddRequest {
         headers: headers.map(|h| (h.name, h.value)).collect(),
         // It can be `../../evil`. The core makes every name safe.
         filename: link.file_name,
+        page,
         // One that leads to media waits for the user to pick the quality,
         // unless the settings say that nobody is asked.
         ask: Ask::AsSet,
@@ -563,8 +631,148 @@ mod tests {
         // One of two is enough. The good one is there.
         let (_runtime, server) = file_server();
         let mixed = vec![bad("hunter3:rest"), Link::new(server.url())];
-        assert_eq!(send(&folders, mixed).unwrap(), Reply::Accepted);
+        assert_eq!(
+            send(&folders, mixed).unwrap(),
+            without(&[(1, "This isn’t a link. Links start with http:// or https://")])
+        );
         assert_eq!(only_job(&app.core).url, server.url().as_str());
+    }
+
+    /// The answer to a hand-over of which these links were not added.
+    fn without(links: &[(usize, &str)]) -> Reply {
+        let left_out = links.iter().map(|&(number, message)| LeftOut {
+            number,
+            message: message.to_owned(),
+        });
+        Reply::AcceptedWithout(left_out.collect())
+    }
+
+    #[test]
+    fn a_link_with_a_line_break_costs_the_other_two_nothing() {
+        let folders = Folders::new("line-break");
+        let (app, mut tasks) = App::serve(claimed(&folders), &folders);
+        let (_runtime, server) = file_server();
+        let good = |n| format!("{}?{n}", server.url());
+        let broken = format!("{}?hunter2\nhunter3", server.url());
+        let links = |urls: &[&str]| urls.iter().copied().map(Link::new).collect::<Vec<_>>();
+
+        let three = links(&[&good(1), &good(2), &broken]);
+        let answer = send(&folders, three).unwrap();
+        assert_eq!(answer, without(&[(3, "a link is not valid")]));
+        let mut added: Vec<_> = app.jobs().into_iter().map(|job| job.url).collect();
+        added.sort();
+        assert_eq!(added, [good(1), good(2)]);
+        let said = |tasks: &mut Tasks| match tasks.try_recv() {
+            Ok(WindowTask::Tell(refused)) => refused.toast(),
+            _ => panic!("the window is not told"),
+        };
+        assert_eq!(
+            said(&mut tasks),
+            "1 of 3 links wasn’t added. This link has a mistake in it. Copy it again."
+        );
+
+        // One that the core refuses is named by its place among all of them.
+        let mixed = links(&[&broken, "magnet:?hunter2", &good(3)]);
+        assert_eq!(
+            send(&folders, mixed).unwrap(),
+            without(&[
+                (1, "a link is not valid"),
+                (2, "Magnet links can’t be downloaded yet."),
+            ])
+        );
+        assert_eq!(
+            said(&mut tasks),
+            "2 of 3 links weren’t added. Magnet links can’t be downloaded yet."
+        );
+        assert_eq!(app.jobs().len(), 3);
+
+        // Without a good one the whole is refused.
+        let sent = send(&folders, links(&[&broken, &broken]));
+        assert!(matches!(sent, Err(Error::Request(_))), "{sent:?}");
+        let Reply::Refused(refusal) = send(&folders, links(&[&broken, "magnet:?hunter2"])).unwrap()
+        else {
+            panic!("taken");
+        };
+        assert_eq!(refusal.message, "Magnet links can’t be downloaded yet.");
+        assert_eq!(
+            said(&mut tasks),
+            "2 links weren’t added. Magnet links can’t be downloaded yet."
+        );
+        assert_eq!(app.jobs().len(), 3);
+    }
+
+    /// The links are there, so the user is told that, and they are not sent a
+    /// second time.
+    #[test]
+    fn a_window_that_stays_away_is_told_and_the_links_are_there_once() {
+        let folders = Folders::new("unseen");
+        let (app, mut tasks) = App::serve(claimed(&folders), &folders);
+        let (_runtime, server) = file_server();
+        let good = |n| format!("{}?{n}", server.url());
+        let mut start = |urls: &[&str]| {
+            let links = args(urls);
+            let mut asked = 0;
+            let place = thread::scope(|scope| {
+                let second = scope.spawn(|| take_place(&folders.0.data, &links));
+                while !second.is_finished() {
+                    match tasks.try_recv() {
+                        // As if the window were gone.
+                        Ok(WindowTask::Show(answer)) => {
+                            asked += 1;
+                            drop(answer);
+                        }
+                        Ok(WindowTask::Tell(_)) => {}
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+                second.join().unwrap()
+            });
+            assert_eq!(asked, 1);
+            match place {
+                Place::Failed(failure) => failure.to_string(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            start(&[&good(1)]),
+            "The link was added. The running app didn’t show its window. \
+             Start it again to see it in the list."
+        );
+        assert_eq!(app.jobs().len(), 1);
+        let broken = format!("{}?hunter2\nhunter3", server.url());
+        assert_eq!(
+            start(&[&good(2), "magnet:?hunter2", &good(3), &broken]),
+            "2 of 4 links were added. The running app didn’t show its window. \
+             Start it again to see them in the list. (link 2: Magnet links can’t be \
+             downloaded yet; link 4: a link is not valid)"
+        );
+        assert_eq!(app.jobs().len(), 3);
+    }
+
+    #[test]
+    fn a_link_goes_to_the_core_with_its_page() {
+        let caught = |title: Option<&str>, name: Option<&str>| {
+            let link = Link {
+                page_url: Some("https://page.example/watch".to_owned()),
+                page_title: title.map(str::to_owned),
+                file_name: name.map(str::to_owned),
+                ..Link::new("https://cdn.example/v.mp4")
+            };
+            let request = request_for(link);
+            assert_eq!(request.filename.as_deref(), name);
+            request.page.unwrap()
+        };
+        let page = |title: Option<&str>, wants_link| CaughtPage {
+            url: "https://page.example/watch".to_owned(),
+            title: title.map(str::to_owned),
+            wants_link,
+        };
+        assert_eq!(caught(Some("A"), None), page(Some("A"), false));
+        assert_eq!(caught(Some("A"), Some("v.mp4")), page(Some("A"), false));
+        assert_eq!(caught(None, None), page(None, false));
+        // What the browser was about to download itself.
+        assert_eq!(caught(None, Some("v.mp4")), page(None, true));
+        assert!(request_for(Link::new("https://a.example/")).page.is_none());
     }
 
     #[test]
