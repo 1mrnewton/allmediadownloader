@@ -13,7 +13,7 @@ use std::{
 
 use allmedia_net::Url;
 use allmedia_testkit::body_salted;
-use allmedia_update::{Check, Error, Ready, Refusal, Release, Updates};
+use allmedia_update::{Check, Error, Ready, Release, Updates};
 use support::{FILE, Site, available};
 use tokio::sync::Notify;
 
@@ -359,11 +359,7 @@ async fn only_what_the_newest_manifest_offers_is_ready() {
     assert_eq!(ready_after_a_restart(&site).await, None);
     let error = site.app().download(&old, |_| {}, pending()).await;
     let error = error.unwrap_err();
-    let refusal = Refusal::OldSerial { serial: 1, min: 2 };
-    assert!(
-        matches!(&error, Error::Refused(e) if *e == refusal),
-        "{error:?}"
-    );
+    assert!(matches!(error, Error::Replaced), "{error:?}");
     let replaced = site.app().download(&new, |_| {}, pending()).await.unwrap();
     assert_ne!(replaced.path, got.path);
     site.app().clean().await.unwrap();
@@ -377,6 +373,87 @@ async fn only_what_the_newest_manifest_offers_is_ready() {
     assert_eq!(ready_after_a_restart(&site).await, None);
     site.app().clean().await.unwrap();
     assert_eq!(site.folder.names(), ["manifest.signed", "seen.json"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_manifest_during_a_download_decides() {
+    let site = Site::new("meanwhile", LEN).await;
+    let unreadable = r#"{"format": 2}"#.to_owned();
+    let other = site.server.url_for("/other.dmg");
+    let other = site.manifest_for("0.2.0", &other, &body_salted(LEN, 9));
+    // What comes while it is under way, and whether that still has the file.
+    for (serial, json, offered) in [
+        (2, site.manifest("0.1.0"), false),
+        (4, other.clone(), false),
+        // A slip that was corrected under the same number.
+        (5, other, false),
+        (8, unreadable, false),
+        // Says more, and the same about this file.
+        (
+            10,
+            site.manifest("0.2.0").replace("2026-12-25", "2026-12-26"),
+            true,
+        ),
+    ] {
+        let first = if serial == 5 { 5 } else { serial - 1 };
+        site.publishes(first, "0.2.0");
+        let release = site.release().await;
+        let gate = site.server.hold(FILE, LEN as u64 / 2);
+        let app = site.app();
+        let download = tokio::spawn(async move { app.download(&release, |_| {}, pending()).await });
+        gate.holds(1).await;
+        site.publishes_json(serial, &json);
+        let _ = site.app().check().await;
+        gate.open();
+        let result = download.await.unwrap();
+        let ready = ready_after_a_restart(&site).await;
+        if offered {
+            assert_eq!(ready, Some(result.unwrap()));
+        } else {
+            assert!(matches!(result, Err(Error::Replaced)), "{result:?}");
+            assert_eq!(ready, None);
+            let names = site.folder.names();
+            assert_eq!(names, ["manifest.signed", "seen.json"], "{serial}");
+        }
+    }
+}
+
+/// What a caller has from `ready` may be kept while the user is asked.
+#[tokio::test]
+async fn a_ready_file_holds_nothing_back() {
+    let site = Site::new("held", LEN).await;
+    site.download().await.unwrap();
+    let app = site.app();
+    let held = app.ready().await.unwrap().unwrap();
+
+    let other = site.app();
+    other.clean().await.unwrap();
+    assert!(held.path.exists(), "it is still offered");
+    let release = available(other.check().await);
+    let again = other.download(&release, |_| {}, pending()).await.unwrap();
+    assert_eq!(again, held);
+    assert_eq!(site.asked().len(), 1, "it was there");
+
+    // Nor does it need the lock, so nobody is busy while it reads the file.
+    let lock = fs::File::open(site.folder.file("download.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(app.ready().await.unwrap().as_ref(), Some(&held));
+    assert!(matches!(other.clean().await, Err(Error::Busy)));
+    // A bad file stays for whoever has the lock, and is not given out.
+    fs::write(&held.path, "changed").unwrap();
+    assert_eq!(app.ready().await.unwrap(), None);
+    assert!(held.path.exists());
+    lock.unlock().unwrap();
+    assert_eq!(app.ready().await.unwrap(), None);
+    assert!(!held.path.exists());
+
+    // Taken back: `clean` deletes the file, whoever still has its path.
+    let held = other.download(&release, |_| {}, pending()).await.unwrap();
+    site.publishes(2, "0.1.0");
+    assert_eq!(other.check().await.unwrap(), Check::UpToDate);
+    other.clean().await.unwrap();
+    assert!(!held.path.exists());
+    assert_eq!(app.ready().await.unwrap(), None);
 }
 
 #[tokio::test]

@@ -11,7 +11,6 @@ use allmedia_net::{
     header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE},
     shown,
 };
-use allmedia_signed::Refusal;
 use tracing::{debug, info};
 
 use crate::{
@@ -39,6 +38,10 @@ impl Updates {
     /// the first byte. A file that is too long or has the wrong hash is
     /// deleted, and so is one that was sent from the start, ended too early
     /// and never said how long it is.
+    ///
+    /// Whether the newest manifest still offers the release is looked at
+    /// before the first byte and again after the last. If not, the error is
+    /// [`Error::Replaced`], and [`Updates::check`] says what is offered now.
     ///
     /// One download into the folder goes on at a time, across all processes.
     /// If the future is dropped, a write that is under way still ends, and
@@ -237,15 +240,11 @@ impl Inner {
     fn start(&self, release: &Release) -> Result<Start, Error> {
         self.folder.create()?;
         let hold = self.folder.hold_downloads()?.ok_or(Error::Busy)?;
-        let newest = self.newest_known();
-        if release.serial < newest {
+        if !self.still_offers(release) {
             // `ready` would not give it out.
-            return Err(Error::Refused(Refusal::OldSerial {
-                serial: release.serial,
-                min: newest,
-            }));
+            return Err(Error::Replaced);
         }
-        if let Some(ready) = self.find_held(release, true)? {
+        if let Some(ready) = self.find(release)? {
             return Ok(Start::Ready(ready));
         }
         let download = self.folder.download(release.version(), &release.package);
@@ -308,8 +307,9 @@ impl PartFile {
         Ok(())
     }
 
-    /// Puts the file in place if it is the right one, and deletes it if not.
-    fn finish(self, package: &Package, download: &Path) -> Result<(), Error> {
+    /// Puts the file in place if it is the right one and still wanted, and
+    /// deletes it if not.
+    fn finish(self, inner: &Inner, release: &Release, download: &Path) -> Result<(), Error> {
         let Self {
             path,
             file,
@@ -317,10 +317,17 @@ impl PartFile {
             hold,
             ..
         } = self;
-        if hasher.finish() != package.sha256 {
+        let wrong = if hasher.finish() != release.package.sha256 {
+            Some(Error::WrongHash)
+        } else if !inner.still_offers(release) {
+            Some(Error::Replaced)
+        } else {
+            None
+        };
+        if let Some(wrong) = wrong {
             drop(file);
             remove(&path)?;
-            return Err(Error::WrongHash);
+            return Err(wrong);
         }
         file.sync_all().map_err(failed(&path))?;
         drop(file);
@@ -401,12 +408,11 @@ impl Part<'_> {
 
     async fn finish(mut self, release: &Release) -> Result<PathBuf, Error> {
         self.flush().await?;
-        let (file, package) = (self.file, release.package.clone());
-        let version = release.version().clone();
+        let (file, release) = (self.file, release.clone());
         let work = move |inner: &Inner| {
-            let download = inner.folder.download(&version, &package);
+            let download = inner.folder.download(release.version(), &release.package);
             if let Some(file) = take(&file) {
-                file.finish(&package, &download)?;
+                file.finish(inner, &release, &download)?;
             }
             Ok(download)
         };

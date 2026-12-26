@@ -102,8 +102,10 @@ A release is offered only if all of this holds.
 
 A file is ready only if it has the size and the SHA-256 of that manifest.
 `ready` reads all of it and checks again each time, against the signed manifest
-in the folder. So call it right before the file is used, and don't keep the path
-for later. It gives out only what the newest manifest seen offers. To take back
+in the folder. What it returns holds no lock: while a banner with "Restart to
+update" stands for hours, other calls and other processes go on, and `clean`
+deletes the file once a newer manifest no longer offers it. So call `ready`
+again right before the file is used. It gives out only what the newest manifest seen offers. To take back
 a release, publish a manifest with a higher number and an older version, or with
 the repaired one.
 
@@ -136,7 +138,10 @@ Limits of this:
   away, as it may be such a page. A part that was there before is lost then too,
   because the page took its place.
 - One download goes on at a time in a folder, also with two processes. The other
-  one gets `Error::Busy`.
+  one gets `Error::Busy`, and so does `clean` meanwhile. `ready` never does.
+- If a newer manifest arrives during the download, that one decides. If it still
+  offers the same file, all is well. If not, the file is deleted and the error is
+  `Error::Replaced`: call `check` again.
 
 ## The folder
 
