@@ -10,7 +10,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::streams;
+use crate::{items, streams};
 
 const ID: &str = "x";
 
@@ -401,18 +401,18 @@ fn hand_back(
         .filter_map(|(n, item)| attachment(&post, item, n, patches))
         .collect();
     if found.len() > 1 {
+        let entries = found.into_iter().map(|found| match found {
+            Attachment::Video(info) => PlaylistEntry::Media(info),
+            Attachment::Picture(file) => PlaylistEntry::Url { url: file.url },
+        });
+        let mut entries: Vec<_> = entries.collect();
+        items::tell_apart(&mut entries);
         return Ok(Extraction::Playlist(Playlist {
             extractor: ID.to_owned(),
             id: post.id,
             title: Some(post.title),
             webpage_url: post.page,
-            entries: found
-                .into_iter()
-                .map(|found| match found {
-                    Attachment::Video(info) => PlaylistEntry::Media(info),
-                    Attachment::Picture(file) => PlaylistEntry::Url { url: file.url },
-                })
-                .collect(),
+            entries,
         }));
     }
     match found.pop() {
@@ -454,19 +454,15 @@ enum Attachment {
 /// The post's `n`-th attachment (counted from 1) as something to download.
 /// `None` for a kind we do not know, or one with nothing to fetch.
 fn attachment(post: &Post, item: &Value, n: usize, patches: &PatchSet) -> Option<Attachment> {
-    // In a post with several attachments each gets the site's own number,
-    // which is also how its link picks it.
+    // In a post with several attachments each gets the site's own number in
+    // its title, which is also how its link picks it.
     let several = post.attachments.len() > 1;
     let numbered = |kind: &str| {
         if !several {
-            return (post.id.clone(), post.title.clone(), post.page.clone());
+            return (post.title.clone(), post.page.clone());
         }
         let page = Url::parse(&format!("{}/{kind}/{n}", post.page)).unwrap_or(post.page.clone());
-        (
-            format!("{}-{n}", post.id),
-            format!("{} ({n})", post.title),
-            page,
-        )
+        (format!("{} ({n})", post.title), page)
     };
     match item["type"].as_str()? {
         kind @ ("video" | "animated_gif") => {
@@ -475,7 +471,8 @@ fn attachment(post: &Post, item: &Value, n: usize, patches: &PatchSet) -> Option
                 return None;
             }
             // The site numbers a GIF as a photo.
-            let (id, title, page) = numbered(if kind == "video" { "video" } else { "photo" });
+            let (title, page) = numbered(if kind == "video" { "video" } else { "photo" });
+            let id = items::id(&post.id, media_id(item), &formats);
             let mut info = new_media(ID, id, title, page, formats);
             info.description = post.description.clone();
             info.timestamp = post.timestamp;
@@ -493,13 +490,20 @@ fn attachment(post: &Post, item: &Value, n: usize, patches: &PatchSet) -> Option
             }
             url.query_pairs_mut()
                 .append_pair("name", patches.str(ID, "picture_size", PICTURE_SIZE));
-            let (_, _, page) = numbered("photo");
+            let (_, page) = numbered("photo");
             Some(Attachment::Picture(Box::new(FileInfo::new(
                 ID, name, url, page,
             ))))
         }
         _ => None,
     }
+}
+
+/// The site's own id for an attachment. `media_key` has it behind a number
+/// for the kind, as in `7_1790637656616943991`.
+fn media_id(item: &Value) -> Option<&str> {
+    let key = || text(&item["media_key"])?.rsplit('_').next();
+    text(&item["id_str"]).or_else(key)
 }
 
 /// The attachment's still picture. Asked for without a size the site sends
@@ -1135,7 +1139,7 @@ mod tests {
             panic!("expected media");
         };
         assert_eq!(info.extractor, "x");
-        assert_eq!(info.id, "1700000000000000001");
+        assert_eq!(info.id, "1700000000000000001-1700000000000000101");
         assert_eq!(info.title, "Morning walk by the lagoon & back 🌅🌅");
         assert_eq!(
             info.webpage_url.as_str(),
@@ -1213,10 +1217,16 @@ mod tests {
                 other => panic!("expected media, got {other:?}"),
             })
             .collect();
-        // Each is named after the site's own number for it, and its page is
-        // the link that picks it.
+        // Each is known by the site's id for it and named after its number,
+        // and its page is the link that picks it.
         let ids: Vec<&str> = videos.iter().map(|v| v.id.as_str()).collect();
-        assert_eq!(ids, ["1700000000000000002-1", "1700000000000000002-2"]);
+        assert_eq!(
+            ids,
+            [
+                "1700000000000000002-1700000000000000201",
+                "1700000000000000002-1700000000000000202"
+            ]
+        );
         assert_eq!(videos[0].title, "Before and after (1)");
         assert_eq!(videos[1].title, "Before and after (2)");
         assert_eq!(
@@ -1273,11 +1283,63 @@ mod tests {
     }
 
     #[test]
+    fn a_video_keeps_its_id_when_others_come_and_go() {
+        let example: Value = serde_json::from_str(VIDEOS).expect("json");
+        let media = "/data/tweetResult/result/legacy/extended_entities/media";
+        // The post with these videos, without some of the fields that say
+        // which is which: the title and the id of each.
+        let read = |numbers: &[u32], missing: &[&str]| -> Vec<(String, String)> {
+            let mut reply = example.clone();
+            let list = reply.pointer_mut(media).expect("the attachments");
+            let videos = numbers.iter().map(|n| {
+                let mut video = list[0].clone();
+                video["id_str"] = format!("90{n}").into();
+                video["media_key"] = format!("7_90{n}").into();
+                for field in missing {
+                    video[*field] = Value::Null;
+                }
+                let link = format!("https://video.example/{n}/a.mp4?tag=14");
+                video["video_info"]["variants"] = serde_json::json!([
+                    { "content_type": "video/mp4", "bitrate": 832_000, "url": link }
+                ]);
+                video
+            });
+            *list = videos.collect();
+            let entries = match from_json(&reply, None, &PatchSet::new()).expect("post") {
+                Extraction::Media(only) => vec![PlaylistEntry::Media(only)],
+                Extraction::Playlist(list) => list.entries,
+                other => panic!("{other:?}"),
+            };
+            let videos = entries.into_iter().map(|entry| match entry {
+                PlaylistEntry::Media(info) => (info.formats[0].url.path().to_owned(), info.id),
+                other => panic!("{other:?}"),
+            });
+            videos.collect()
+        };
+        for missing in [&[][..], &["id_str"], &["id_str", "media_key"]] {
+            let before = read(&[11, 12, 13, 14], missing);
+            // One is new in front, and one is gone.
+            let after = read(&[10, 11, 13, 14], missing);
+            assert_eq!(after[1..], [&before[..1], &before[2..]].concat());
+            assert!(before.iter().all(|(_, id)| *id != after[0].1));
+            // Also the last one that is left.
+            assert_eq!(read(&[13], missing), before[2..3]);
+            for read in [before, after] {
+                let ids: std::collections::HashSet<_> = read.iter().map(|(_, id)| id).collect();
+                assert_eq!(ids.len(), 4, "{read:?}");
+            }
+        }
+        // Both fields say the same, whichever of them is there.
+        assert_eq!(read(&[11], &[]), read(&[11], &["id_str"]));
+        assert_eq!(read(&[11], &[]), read(&[11], &["media_key"]));
+    }
+
+    #[test]
     fn a_gif_is_a_silent_video() {
         let Extraction::Media(info) = parse(GIF, None).expect("extraction") else {
             panic!("expected media");
         };
-        assert_eq!(info.id, "1700000000000000003");
+        assert_eq!(info.id, "1700000000000000003-1700000000000000301");
         // The post is nothing but the GIF, so the title names who posted it.
         assert_eq!(info.title, "Sample Creator on X");
         assert_eq!(info.description, None);
@@ -1383,7 +1445,7 @@ mod tests {
             "https://pbs.twimg.com/media/Pc0601iiiiJJJJ.jpg?name=orig"
         );
         // The video is the post's second attachment, and is numbered so.
-        assert_eq!(video.id, "1700000000000000006-2");
+        assert_eq!(video.id, "1700000000000000006-1700000000000000602");
         assert_eq!(video.title, "A still and the clip (2)");
         assert_eq!(
             video.webpage_url.as_str(),
@@ -1517,7 +1579,7 @@ mod tests {
         let Extraction::Media(info) = parse(REPOST, None).expect("extraction") else {
             panic!("expected media");
         };
-        assert_eq!(info.id, "1690000000000000011");
+        assert_eq!(info.id, "1690000000000000011-1690000000000001101");
         assert_eq!(info.title, "Whoopsie-daisy");
         assert_eq!(
             info.webpage_url.as_str(),
@@ -1537,7 +1599,7 @@ mod tests {
         else {
             panic!("expected media");
         };
-        assert_eq!(info.id, "1700000000000000011");
+        assert_eq!(info.id, "1700000000000000011-1690000000000001101");
         assert_eq!(info.title, "RT @other_creator: Whoopsie-daisy");
     }
 
@@ -1548,7 +1610,7 @@ mod tests {
         let Extraction::Media(info) = parse(QUOTED, None).expect("extraction") else {
             panic!("expected media");
         };
-        assert_eq!(info.id, "1690000000000000007");
+        assert_eq!(info.id, "1690000000000000007-1690000000000000701");
         assert_eq!(info.title, "Some test animation");
         assert_eq!(
             info.webpage_url.as_str(),
@@ -1570,7 +1632,7 @@ mod tests {
         let Extraction::Media(own) = from_json(&reply, None, &PatchSet::new()).expect("own") else {
             panic!("expected media");
         };
-        assert_eq!(own.id, "1700000000000000001");
+        assert_eq!(own.id, "1700000000000000001-1700000000000000101");
 
         // Words only, quoting a post that is gone: nothing to download.
         let mut reply: Value = serde_json::from_str(QUOTED).expect("json");
@@ -1590,7 +1652,7 @@ mod tests {
         let Extraction::Media(info) = parse(CARD_VIDEO, None).expect("extraction") else {
             panic!("expected media");
         };
-        assert_eq!(info.id, "1700000000000000009");
+        assert_eq!(info.id, "1700000000000000009-1700000000000000901");
         assert_eq!(info.title, "WATCH: the full media session 🎙");
         assert_eq!(info.duration_ms, Some(324_484));
         let ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();

@@ -40,7 +40,7 @@ async fn public_video_its_file_and_a_picture_post() {
         }
         Err(e) => panic!("extract: {e:?}"),
     };
-    assert_eq!(info.id, "1790637656616943991");
+    assert!(info.id.starts_with("1790637656616943991-"), "{}", info.id);
     assert!(!info.title.is_empty());
     assert!(!info.title.contains("t.co/"), "{}", info.title);
     assert!(info.duration_ms.is_some_and(|d| d > 0));
