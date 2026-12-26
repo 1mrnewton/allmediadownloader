@@ -18,7 +18,8 @@ USAGE:
     amd --help | --version
 
 GET OPTIONS:
-    -o, --output <FILE>         Save to this exact path
+    -o, --output <FILE>         Save to this exact path (.gz or the like is
+                                added if the server sends the file packed)
         --force                 With --output: replace the file if it exists
     -d, --dir <DIR>             Save into this folder, named after the media's
                                 title or the server's filename

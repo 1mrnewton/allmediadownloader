@@ -1647,6 +1647,46 @@ mod midway {
 
 /// Ctrl-C can only be sent with the tools at hand on Unix.
 #[cfg(unix)]
+const PACKED: &str = "The server sent the file packed with gzip, so its name ends in .gz.";
+
+/// Bytes that are packed are never saved under a name that says otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_server_packs_gets_its_ending_after_an_exact_name() {
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    server.set_header("/file.bin", "Content-Encoding", "gzip");
+    let sandbox = Sandbox::new("packed");
+    let out = sandbox.path("out/t.csv");
+    std::fs::write(&out, b"mine").unwrap();
+    let link = server.url();
+    let args = ["get", link.as_str(), "--force", "-o", out.to_str().unwrap()];
+    for names in [
+        &["t.csv", "t.csv.gz"][..],
+        // The one from before is not what `--force` is about.
+        &["t.csv", "t.csv (1).gz", "t.csv.gz"],
+    ] {
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains(PACKED), "{}", ran.err);
+        assert_eq!(sandbox.files("out"), names);
+        let new = names[1];
+        assert!(
+            ran.err.contains(&format!("{new} (20.0 KiB)")),
+            "{}",
+            ran.err
+        );
+        let saved = std::fs::read(sandbox.path("out").join(new)).unwrap();
+        assert_eq!(saved, *server.body);
+    }
+    assert_eq!(std::fs::read(&out).unwrap(), b"mine");
+
+    // A name that says it already is kept.
+    let out = sandbox.path("out/u.csv.gz");
+    let ran = sandbox
+        .run(&["get", link.as_str(), "-o", out.to_str().unwrap()])
+        .ok();
+    assert!(!ran.err.contains(PACKED), "{}", ran.err);
+    assert_eq!(std::fs::read(&out).unwrap(), *server.body);
+}
+
 mod interrupted {
     use super::*;
 
@@ -1704,6 +1744,23 @@ mod interrupted {
             std::fs::read(sandbox.path("out/file.bin")).unwrap(),
             *server.body
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_the_server_packs_gets_its_ending_after_a_pause_too() {
+        let server = slow_server(8 * MIB).await;
+        server.set_header("/file.bin", "Content-Encoding", "gzip");
+        let sandbox = Sandbox::new("packed-pause");
+        let (link, out) = (server.url(), sandbox.path("out/t.csv"));
+        let args = ["get", link.as_str(), "-o", out.to_str().unwrap()];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains(PACKED), "{}", ran.err);
+        assert_eq!(sandbox.files(""), ["out/t.csv.gz"]);
+        let saved = std::fs::read(sandbox.path("out/t.csv.gz")).unwrap();
+        assert!(saved == *server.body);
     }
 
     #[tokio::test(flavor = "multi_thread")]

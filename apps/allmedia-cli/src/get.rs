@@ -30,7 +30,7 @@ use tokio::sync::{
 use crate::{
     Result,
     args::GetArgs,
-    dest::{Dest, options_key},
+    dest::{Dest, Placed, options_key},
     failure::{self, Failed, Left},
     paths,
     stop::{Stop, interrupts},
@@ -351,10 +351,16 @@ impl Run {
             return End::Nothing(Err(Stop::failed(why)));
         };
         match self.dest.place(saved) {
-            Ok(path) => {
+            Ok(Placed { path, packed }) => {
                 let size = ui::bytes(job.downloaded);
                 self.screen
                     .say(format_args!("Saved {} ({size})", path.display()));
+                if let Some(packing) = packed {
+                    let (how, ext) = (packing.name(), packing.extension());
+                    self.screen.say(format_args!(
+                        "The server sent the file packed with {how}, so its name ends in {ext}."
+                    ));
+                }
                 // The database is deleted next; this is for when it can't be.
                 self.forget(job.id).await;
                 End::Nothing(Ok(()))

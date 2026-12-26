@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
+use crate::sanitize_filename;
+
 /// How a server has packed a file on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -115,9 +117,42 @@ impl Packing {
         !self.is_in_name(name) && !content_type.is_some_and(|t| self.is_in_type(t))
     }
 
+    /// The name of the packing, to tell the user.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Brotli => "brotli",
+            Self::Zstd => "zstd",
+            Self::Zlib => "zlib",
+            Self::Compress => "compress",
+        }
+    }
+
+    /// The packing for which a download that was to be saved as `asked` was
+    /// saved under a longer name, `saved`. `None` if the file is what the name
+    /// that was asked for says.
+    ///
+    /// For who moves the file on to a name of their own: see
+    /// [`Packing::dest`].
+    pub fn added(asked: &Path, saved: &Path) -> Option<Self> {
+        let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let saved = name(saved)?;
+        // A name that is made safe can lose what stood behind its extension.
+        let asked = sanitize_filename(&name(asked)?);
+        [
+            Self::Gzip,
+            Self::Brotli,
+            Self::Zstd,
+            Self::Zlib,
+            Self::Compress,
+        ]
+        .into_iter()
+        .find(|p| p.is_in_name(&saved) && !p.is_in_name(&asked))
+    }
+
     /// Where a file packed this way is saved: `dest`, whose name gets the
     /// extension if it has none that says it.
-    pub(crate) fn dest(self, dest: &Path) -> PathBuf {
+    pub fn dest(self, dest: &Path) -> PathBuf {
         let Some(name) = dest.file_name() else {
             return dest.to_owned();
         };
@@ -181,6 +216,24 @@ mod tests {
             ("/d/a", "/d/a.gz"),
         ] {
             assert_eq!(Packing::Gzip.dest(Path::new(dest)), Path::new(saved));
+        }
+    }
+
+    #[test]
+    fn a_name_that_got_longer_tells_why() {
+        for (asked, saved, added) in [
+            ("/d/a.csv", "/d/a.csv.gz", Some(Packing::Gzip)),
+            // With names that were taken, and one that was made safe.
+            ("/d/a.csv", "/d/a (1).csv.gz", Some(Packing::Gzip)),
+            ("/d/a.csv", "/d/a.csv (1).gz", Some(Packing::Gzip)),
+            ("/d/.a.csv", "/d/a.csv.Z", Some(Packing::Compress)),
+            ("/d/a.csv", "/d/a (1).csv", None),
+            ("/d/a.csv.gz", "/d/a.csv (1).gz", None),
+            ("/d/a.tgz", "/d/a (1).tgz", None),
+            ("/d/a.gz.", "/d/a.gz", None),
+        ] {
+            let found = Packing::added(Path::new(asked), Path::new(saved));
+            assert_eq!(found, added, "{asked} {saved}");
         }
     }
 }
