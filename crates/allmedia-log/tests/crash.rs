@@ -330,10 +330,13 @@ fn role(name: &str, folder: &Path) {
                     fail_downloads(5..8);
                 }
             }
-            extern "C" fn callback() {
+            fn fail() {
                 // Dropped between the panic and what ends the app.
                 let _more = MoreFail;
                 panic!("the reason");
+            }
+            extern "C" fn callback() {
+                fail();
             }
             exit_before_abort();
             let _installed = start();
