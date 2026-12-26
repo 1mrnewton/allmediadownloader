@@ -83,7 +83,8 @@
 //!   sets and representations together; text, links and everything else that
 //!   is kept coming to more than [`Limits::max_resolved_bytes`]; more
 //!   elements, more attributes, deeper nesting or longer attributes than
-//!   [`Limits`] allows.
+//!   [`Limits`] allows; an attribute whose name, or the space around its `=`,
+//!   is longer than [`Limits::MAX_NAME_BYTES`].
 //!
 //! [`Representation::segments`] adds one: a list that goes on to the end of a
 //! period with no known end. An item of the list is an error when its link
@@ -192,6 +193,11 @@ pub struct Limits {
 impl Limits {
     /// The most attributes one element may have.
     pub const MAX_ATTRIBUTES: usize = 128;
+
+    /// The longest the name of an attribute may be, its namespace prefix
+    /// included, and the longest the space around its `=`: 255 bytes. The
+    /// names that DASH defines have far fewer than a hundred letters.
+    pub const MAX_NAME_BYTES: usize = u8::MAX as usize;
 
     /// The longest a link may be as the manifest writes it, with all
     /// placeholders filled in, and after it is resolved against the address

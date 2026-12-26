@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::Protection;
+use crate::{Limits, Protection};
 
 /// Why a manifest was refused, or its segments cannot be listed.
 ///
@@ -123,6 +123,16 @@ pub enum DashError {
         /// Line of the element.
         line: usize,
     },
+    /// The name of an attribute, or the space around its `=`, is longer than
+    /// [`Limits::MAX_NAME_BYTES`].
+    ///
+    /// [`Limits::MAX_NAME_BYTES`]: crate::Limits::MAX_NAME_BYTES
+    NameTooLong {
+        /// Line of the attribute.
+        line: usize,
+        /// Which of the two is too long.
+        what: &'static str,
+    },
 }
 
 impl fmt::Display for DashError {
@@ -173,6 +183,11 @@ impl fmt::Display for DashError {
                     "line {line}: an attribute is too long, or there are too many"
                 )
             }
+            Self::NameTooLong { line, what } => write!(
+                f,
+                "line {line}: {what} is longer than {} bytes",
+                Limits::MAX_NAME_BYTES
+            ),
         }
     }
 }

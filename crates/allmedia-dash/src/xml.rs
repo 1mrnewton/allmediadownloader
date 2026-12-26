@@ -31,8 +31,9 @@ pub(crate) struct Document<'a> {
     attributes: Vec<Attribute>,
     /// The pieces of text inside the elements.
     pieces: Vec<Piece>,
-    /// The values and pieces that are not what they are written like.
-    replaced: Values,
+    /// The values and pieces that are not what they are written like, one
+    /// after the other.
+    replaced: String,
 }
 
 #[derive(Debug)]
@@ -52,22 +53,28 @@ struct Element {
     next_sibling: u32,
 }
 
+/// An attribute is looked up again for every encoding below it, so where its
+/// name and its value are is found once, while reading. A look-up goes over
+/// nothing else of the text.
 #[derive(Debug)]
 struct Attribute {
-    /// From the first letter of its name to the quote that ends its value.
-    written: Span,
-    /// How long the name is, its namespace prefix included.
-    name_length: u32,
-    /// Where its value is, if entities were replaced in it.
-    replaced: Place,
+    /// Where the name without its namespace prefix begins.
+    name_start: u32,
+    /// No name is longer than [`Limits::MAX_NAME_BYTES`].
+    name_length: u8,
+    has_prefix: bool,
+    /// Whether the value is among the replaced ones, and not in the text.
+    is_replaced: bool,
+    /// The value without the spaces around it.
+    value: Span,
 }
 
 /// Text between two tags, comments or other marks.
 #[derive(Debug)]
 struct Piece {
-    written: Span,
-    /// Where it is, if entities were replaced in it.
-    replaced: Place,
+    place: Span,
+    /// Whether it is among the replaced ones, and not in the text.
+    is_replaced: bool,
     /// The next one inside the same element.
     next: Place,
 }
@@ -85,6 +92,15 @@ impl Span {
         Self {
             start: (end - length) as u32,
             length: length as u32,
+        }
+    }
+
+    /// Without the spaces around it. `text` is what is here.
+    fn trimmed(self, text: &str) -> Self {
+        let from_start = text.trim_start();
+        Self {
+            start: self.start + (text.len() - from_start.len()) as u32,
+            length: from_start.trim_end().len() as u32,
         }
     }
 
@@ -108,32 +124,9 @@ impl Place {
     }
 }
 
-/// Many short texts in one piece of memory.
-#[derive(Debug, Default)]
-struct Values {
-    text: String,
-    /// Where each ends, and the next one begins.
-    ends: Vec<u32>,
-}
-
-impl Values {
-    fn get(&self, index: usize) -> &str {
-        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.text[start as usize..self.ends[index] as usize]
-    }
-}
-
 impl Attribute {
-    fn name<'a>(&self, text: &'a str) -> (Option<&'a str>, &'a str) {
-        split_name(&self.written.of(text)[..self.name_length as usize])
-    }
-
-    /// The value between its quotes, before entities are replaced.
-    fn raw<'a>(&self, text: &'a str) -> &'a str {
-        // `name = "value"`: the space around the `=` holds no quote.
-        let rest = &self.written.of(text)[self.name_length as usize..];
-        let open = rest.find(['"', '\'']).map_or(rest.len(), |at| at + 1);
-        rest.get(open..rest.len() - 1).unwrap_or("")
+    fn name<'a>(&self, text: &'a str) -> &'a str {
+        &text[self.name_start as usize..][..usize::from(self.name_length)]
     }
 }
 
@@ -143,6 +136,15 @@ impl<'a> Document<'a> {
             document: self,
             index: 0,
         }
+    }
+
+    /// What is at a place in the text, or among what was replaced in it.
+    fn at(&self, place: Span, is_replaced: bool) -> &str {
+        place.of(if is_replaced {
+            &self.replaced
+        } else {
+            self.text
+        })
     }
 
     /// Every element, in document order.
@@ -195,16 +197,12 @@ impl<'d, 'a> Node<'d, 'a> {
     }
 
     fn find(self, name: &str, prefixed: bool) -> Option<&'d str> {
-        let text = self.document.text;
+        let document = self.document;
         let attribute = self.attributes().iter().find(|attribute| {
-            let (prefix, local) = attribute.name(text);
-            local == name && prefix.is_some() == prefixed
+            attribute.has_prefix == prefixed && attribute.name(document.text) == name
         })?;
-        let value = match attribute.replaced.index() {
-            Some(index) => self.document.replaced.get(index),
-            None => attribute.raw(text),
-        };
-        Some(value.trim()).filter(|value| !value.is_empty())
+        let value = document.at(attribute.value, attribute.is_replaced);
+        Some(value).filter(|value| !value.is_empty())
     }
 
     /// The text directly inside the element, without spaces around it. It is
@@ -228,10 +226,7 @@ impl<'d, 'a> Node<'d, 'a> {
         std::iter::from_fn(move || {
             let piece = &document.pieces[next.index()?];
             next = piece.next;
-            Some(match piece.replaced.index() {
-                Some(index) => document.replaced.get(index),
-                None => piece.written.of(document.text),
-            })
+            Some(document.at(piece.place, piece.is_replaced))
         })
     }
 
@@ -285,7 +280,7 @@ pub(crate) fn read<'a>(
             elements: Vec::new(),
             attributes: Vec::new(),
             pieces: Vec::new(),
-            replaced: Values::default(),
+            replaced: String::new(),
         },
         open: Vec::new(),
     }
@@ -419,37 +414,37 @@ impl<'a> Reader<'a, '_, '_> {
         if let Some(before) = before {
             // A text in several pieces is copied when it is asked for.
             if first.index() == Some(before) {
-                self.room.grown(pieces[before].written.length as usize)?;
+                self.room.grown(pieces[before].place.length as usize)?;
             }
             self.room.grown(raw.len())?;
             pieces[before].next = place;
         } else {
             *first = place;
         }
+        let is_replaced = entities && raw.contains('&');
         let piece = Piece {
-            written: Span::ending_at(end, raw.len()),
-            replaced: Place::default(),
+            place: if is_replaced {
+                self.replace(raw, end)?
+            } else {
+                Span::ending_at(end, raw.len())
+            },
+            is_replaced,
             next: Place::default(),
         };
-        self.room.push(pieces, piece)?;
-        if entities && raw.contains('&') {
-            let replaced = self.replace(raw)?;
-            if let Some(piece) = self.document.pieces.last_mut() {
-                piece.replaced = replaced;
-            }
-        }
-        Ok(())
+        self.room.push(&mut self.document.pieces, piece)
     }
 
-    /// Keeps `raw` with its entities replaced.
-    fn replace(&mut self, raw: &str) -> Result<Place, DashError> {
+    /// Keeps `raw`, which ends at `end`, with its entities replaced. The place
+    /// is that among the replaced ones.
+    fn replace(&mut self, raw: &str, end: usize) -> Result<Span, DashError> {
         self.room.grown(raw.len())?;
-        let values = &mut self.document.replaced;
-        if !replace_entities(raw, &mut values.text) {
-            return Err(self.invalid(UNDEFINED));
+        let replaced = &mut self.document.replaced;
+        let start = replaced.len();
+        if let Err(at) = replace_entities(raw, replaced) {
+            self.position = end - raw.len() + at;
+            return Err(self.invalid("an entity that is not defined"));
         }
-        self.room.push(&mut values.ends, values.text.len() as u32)?;
-        Ok(Place::last_of(values.ends.len()))
+        Ok(Span::ending_at(replaced.len(), replaced.len() - start))
     }
 
     fn start_tag(&mut self, root: &str) -> Result<(), DashError> {
@@ -530,6 +525,7 @@ impl<'a> Reader<'a, '_, '_> {
     fn attribute(&mut self, first: usize, line: usize) -> Result<(), DashError> {
         let from = self.position;
         let name = self.name();
+        let name_end = self.position;
         self.skip_space();
         if name.is_empty() || !self.text[self.position..].starts_with('=') {
             return Err(self.invalid("an attribute is not written name=\"value\""));
@@ -541,6 +537,17 @@ impl<'a> Reader<'a, '_, '_> {
             Some(b'\'') => "'",
             _ => return Err(self.invalid("an attribute's value is not in quotes")),
         };
+        let space = self.position - name_end - 1;
+        for (length, what) in [
+            (name.len(), "the name of an attribute"),
+            (space, "the space around the = of an attribute"),
+        ] {
+            if length > Limits::MAX_NAME_BYTES {
+                self.position = from;
+                let line = self.line_here();
+                return Err(DashError::NameTooLong { line, what });
+            }
+        }
         let raw = self.skip_past(1, quote, "an attribute's value does not end")?;
         if raw.contains('<') {
             return Err(self.invalid("a < inside an attribute's value"));
@@ -561,19 +568,25 @@ impl<'a> Reader<'a, '_, '_> {
             });
         }
         let text = self.text;
-        let twice = |other: &Attribute| other.name(text) == (None, local);
+        let twice = |other: &Attribute| !other.has_prefix && other.name(text) == local;
         if prefix.is_none() && self.document.attributes[first..].iter().any(twice) {
             return Err(self.invalid("an attribute is written twice"));
         }
-        let replaced = if raw.contains('&') {
-            self.replace(raw)?
+        // The quote is behind it.
+        let end = self.position - 1;
+        let is_replaced = raw.contains('&');
+        let value = if is_replaced {
+            self.replace(raw, end)?
         } else {
-            Place::default()
+            Span::ending_at(end, raw.len())
         };
+        let value = value.trimmed(self.document.at(value, is_replaced));
         self.document.attributes.push(Attribute {
-            written: Span::ending_at(self.position, self.position - from),
-            name_length: name.len() as u32,
-            replaced,
+            name_start: (name_end - local.len()) as u32,
+            name_length: local.len() as u8,
+            has_prefix: prefix.is_some(),
+            is_replaced,
+            value,
         });
         Ok(())
     }
@@ -593,15 +606,14 @@ impl<'a> Reader<'a, '_, '_> {
     }
 }
 
-const UNDEFINED: &str = "an entity that is not defined";
-
 /// Adds `raw` to `text` with the five named entities and numeric references
 /// replaced, once: what comes out is not looked at again, and is never longer
-/// than what went in. False when there is an entity that is not defined.
+/// than what went in. An error is where in `raw` an entity stands that is not
+/// defined.
 ///
 /// An `&` that begins no entity stands for itself. Links are often written
 /// with a bare `&`, and there is only one thing it can mean.
-fn replace_entities(raw: &str, text: &mut String) -> bool {
+fn replace_entities(raw: &str, text: &mut String) -> Result<(), usize> {
     let mut rest = raw;
     while let Some(at) = rest.find('&') {
         text.push_str(&rest[..at]);
@@ -613,13 +625,13 @@ fn replace_entities(raw: &str, text: &mut String) -> bool {
             continue;
         }
         let Some(character) = entity(name) else {
-            return false;
+            return Err(raw.len() - rest.len() - 1);
         };
         text.push(character);
         rest = &rest[name.len() + 1..];
     }
     text.push_str(rest);
-    true
+    Ok(())
 }
 
 /// `prefix:local`, or a name without a prefix.
@@ -858,6 +870,51 @@ mod tests {
             read(&many(Limits::MAX_ATTRIBUTES + 1)),
             Err(DashError::AttributesTooLarge { line: 1 })
         );
+    }
+
+    /// Nothing that is kept of an attribute has to be looked for again: its
+    /// name and its value are where the document says, to the letter.
+    #[test]
+    fn the_places_of_an_attribute_are_kept() {
+        let text = "<MPD x:mimeType \n =  ' \u{3000}video/mp4 ' b='&#32;&lt; '/>";
+        let document = read(text).unwrap();
+        let [first, second] = &document.attributes[..] else {
+            panic!("{document:?}");
+        };
+        assert_eq!(first.name(text), "mimeType");
+        assert_eq!(first.name_start as usize, text.find("mimeType").unwrap());
+        assert_eq!(first.value.start as usize, text.find("video").unwrap());
+        assert_eq!(first.value.length as usize, "video/mp4".len());
+        assert!(first.has_prefix && !first.is_replaced);
+        assert_eq!(document.replaced, " < ");
+        assert_eq!((second.value.start, second.value.length), (1, 1));
+        assert!(!second.has_prefix && second.is_replaced);
+    }
+
+    #[test]
+    fn names_and_the_space_behind_them_are_limited() {
+        const MOST: usize = Limits::MAX_NAME_BYTES;
+        let read = |attribute: &str| read(&format!("<MPD>\n<a\n{attribute}/></MPD>")).map(|_| ());
+        let refused = |what| Err(DashError::NameTooLong { line: 3, what });
+        let name = |length: usize| format!("x:{}='1'", "a".repeat(length - 2));
+        assert_eq!(read(&name(MOST)), Ok(()));
+        let long = read(&name(MOST + 1));
+        assert_eq!(long, refused("the name of an attribute"));
+        assert_eq!(
+            long.unwrap_err().to_string(),
+            "line 3: the name of an attribute is longer than 255 bytes"
+        );
+        // The space on both sides of the `=` counts together.
+        let space = |before: usize, after: usize| {
+            format!("a{}={}'1'", "\n".repeat(before), " ".repeat(after))
+        };
+        assert_eq!(read(&space(100, MOST - 100)), Ok(()));
+        for (before, after) in [(MOST + 1, 0), (0, MOST + 1), (100, MOST - 99)] {
+            assert_eq!(
+                read(&space(before, after)),
+                refused("the space around the = of an attribute")
+            );
+        }
     }
 
     #[test]

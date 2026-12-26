@@ -159,7 +159,8 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   `Limits::max_elements` XML elements (500 000), or nested deeper than
   `Limits::max_depth` (64); more than `Limits::max_attributes` attributes on all
   of them together (1 000 000), or more than 128 on one; an attribute longer
-  than `Limits::max_attribute_bytes` (65 536).
+  than `Limits::max_attribute_bytes` (65 536), or one whose name, or the space
+  around its `=`, is longer than 255 bytes (`Limits::MAX_NAME_BYTES`).
 
 `segments()` adds one: a list that goes on to the end of a period with no known
 end. An item of the list is an error when its link cannot be resolved, is too

@@ -53,6 +53,7 @@ fn the_defaults() {
     assert_eq!(limits.max_attribute_bytes, 65_536);
     assert_eq!(limits.max_resolved_bytes, 67_108_864);
     assert_eq!(Limits::MAX_ATTRIBUTES, 128);
+    assert_eq!(Limits::MAX_NAME_BYTES, 255);
     assert_eq!(Limits::MAX_LINK_BYTES, 8192);
 }
 
@@ -284,6 +285,39 @@ fn elements_and_attributes() {
         parse(&text, &address()),
         Err(DashError::AttributesTooLarge { line: 1 })
     );
+}
+
+/// What a set says is looked up again for each encoding in it. So nothing there
+/// may be long beside the value itself: these are refused where they stand,
+/// before there is an encoding to look anything up for.
+#[test]
+fn a_set_with_a_long_attribute_and_many_encodings() {
+    const LONG: usize = 12_000_000;
+    let read = |attribute: &str| {
+        let encodings = "<Representation id='v'/>".repeat(9_990);
+        let text = format!(
+            "<MPD mediaPresentationDuration='PT8S'><Period>\n<AdaptationSet {attribute}>\
+             <SegmentTemplate media='$Number$' duration='4'/>{encodings}</AdaptationSet>\
+             </Period></MPD>"
+        );
+        parse(&text, &address()).map(|manifest| {
+            let sets = &manifest.periods[0].adaptation_sets;
+            sets[0].representations.len()
+        })
+    };
+    let refused = |what| Err(DashError::NameTooLong { line: 2, what });
+    let spaces = " ".repeat(LONG);
+    for attribute in [
+        format!("mimeType{spaces}='video/mp4'"),
+        format!("mimeType={spaces}'video/mp4'"),
+    ] {
+        let space = refused("the space around the = of an attribute");
+        assert_eq!(read(&attribute), space);
+    }
+    let name = format!("{}='1'", "a".repeat(LONG));
+    assert_eq!(read(&name), refused("the name of an attribute"));
+    // As many encodings are fine when the attribute is.
+    assert_eq!(read("mimeType = 'video/mp4'"), Ok(9_990));
 }
 
 /// A day in segments of two seconds, with one timeline for each of `sets`
