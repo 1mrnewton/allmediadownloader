@@ -2507,7 +2507,7 @@ mod interrupted {
         let sandbox = Sandbox::new("damaged");
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2"];
-        for (n, aside) in ["damaged.sqlite3", "damaged-2.sqlite3"].iter().enumerate() {
+        for (n, aside) in ["damaged", "damaged-2", "damaged-3"].iter().enumerate() {
             let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
             stop_after(&sandbox, &server, &args, served + 2 * MIB)
                 .await
@@ -2519,14 +2519,16 @@ mod interrupted {
                     .find(|f| !f.contains("damaged"))
                     .unwrap(),
             );
-            // Text in its place, or only its first page is good.
+            // Text in its place, or only its first page is good, or the
+            // number of a format that SQLite doesn't have.
             let mut damaged = std::fs::read(&database).unwrap();
             match n {
                 0 => damaged = b"no database".into(),
-                _ => damaged[4096..].fill(b'x'),
+                1 => damaged[4096..].fill(b'x'),
+                _ => damaged[47] = 9,
             }
             std::fs::write(&database, &damaged).unwrap();
-            let aside = database.with_extension(aside);
+            let aside = database.with_extension(format!("{aside}.sqlite3"));
 
             let ran = sandbox.run(&args).ok();
             let said = format!(
@@ -2546,6 +2548,33 @@ mod interrupted {
             assert!(std::fs::read(saved).unwrap() == *server.body);
             std::fs::remove_dir_all(sandbox.path("out")).unwrap();
         }
+    }
+
+    /// The number of the version can be damaged too, and nothing tells.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_of_a_newer_version_is_named_and_stays() {
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("newer-record");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        let database = sandbox.path("data").join(&sandbox.databases()[0]);
+        let mut newer = std::fs::read(&database).unwrap();
+        newer[60..64].fill(1);
+        std::fs::write(&database, &newer).unwrap();
+        let ran = sandbox.run(&args).fails_with(&format!(
+            "error: the record of this download was made by a newer version of amd, \
+             or is damaged ({})\n",
+            database.display()
+        ));
+        assert!(ran.err.ends_with(" delete the file.\n"), "{}", ran.err);
+        assert!(std::fs::read(&database).unwrap() == newer);
+        // What it says works.
+        std::fs::remove_file(&database).unwrap();
+        sandbox.run(&args).ok();
+        assert!(sandbox.files("data").is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
