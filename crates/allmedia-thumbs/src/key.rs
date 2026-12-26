@@ -68,18 +68,18 @@ impl Key {
 
     /// Reads what `Display` writes.
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let text = text.as_bytes();
-        if text.len() != 64 {
-            return None;
-        }
         let digit = |c: u8| match c {
             b'0'..=b'9' => Some(c - b'0'),
             b'a'..=b'f' => Some(c - b'a' + 10),
             _ => None,
         };
+        let (pairs, rest) = text.as_bytes().as_chunks();
+        if pairs.len() != 32 || !rest.is_empty() {
+            return None;
+        }
         let mut key = [0; 32];
-        for (byte, pair) in key.iter_mut().zip(text.chunks_exact(2)) {
-            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        for (byte, [high, low]) in key.iter_mut().zip(pairs) {
+            *byte = digit(*high)? << 4 | digit(*low)?;
         }
         Some(Self(key))
     }
@@ -103,9 +103,8 @@ fn is_only_signed(url: &Url) -> bool {
         .query_pairs()
         .map(|(name, _)| name.to_ascii_lowercase())
         .collect();
-    let has = |name: &&str| names.iter().any(|n| n == name);
     SIGNATURES.iter().any(|(needed, others)| {
-        needed.iter().all(|name| has(name))
+        needed.iter().all(|name| names.iter().any(|n| n == name))
             && names
                 .iter()
                 .all(|name| needed.contains(&name.as_str()) || others.contains(&name.as_str()))
