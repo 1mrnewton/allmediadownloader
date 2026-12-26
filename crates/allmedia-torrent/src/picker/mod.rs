@@ -40,6 +40,20 @@
 //! [reserved for one peer](#bad-peers) have no part in it, and do not keep it
 //! from the others.
 //!
+//! # Sources
+//!
+//! A [source](Picker::join_source) is no peer but a server that has the whole
+//! torrent, such as a web seed. [`Picker::next_run`] gives it many blocks in a
+//! row, so that one request to the server brings them all: the best piece by
+//! the order above that nobody has begun, and its neighbours as far as nobody
+//! has begun them either and they have the same priority.
+//!
+//! Each of these pieces is [reserved](#pieces-that-are-started-over) for the
+//! source. So peers and sources get in nobody's way, and a bad piece names the
+//! source alone. When no piece is left that nobody has begun, a source takes
+//! part in the endgame, and starts pieces over like a peer on probation.
+//! What it had begun is started over by others in the same way.
+//!
 //! # Time limits
 //!
 //! The picker does not know how long is too long. The caller decides that and

@@ -932,6 +932,133 @@ fn a_piece_that_went_from_hand_to_hand_is_open_to_all_again() {
     assert_eq!(picker.failed(index).suspects, [A, B]);
 }
 
+/// Asks a source for `most` bytes in one go. The pieces have two blocks.
+fn run(picker: &mut Picker, source: PeerKey, most: u32) -> Vec<Block> {
+    let run = picker.next_run(source, u64::from(most), NOW);
+    for two in run.windows(2) {
+        let ends = two[0].begin + two[0].length == 2 * BLOCK_SIZE;
+        let next = if ends {
+            (two[0].index + 1, 0)
+        } else {
+            (two[0].index, two[0].begin + BLOCK_SIZE)
+        };
+        assert_eq!((two[1].index, two[1].begin), next, "a gap");
+    }
+    run
+}
+
+#[test]
+fn a_source_gets_whole_pieces_in_a_row_that_nobody_has_begun() {
+    let info = even(12, 2);
+    let mut picker = past_the_start(&info);
+    picker.set_sequential(true);
+    join(&mut picker, A, Bitfield::all(12));
+    // The first and the last piece of a file come first, and the last is here.
+    assert_eq!(indexes(&picker.next(A, 1, NOW)), [0]);
+    picker.join_source(B);
+    let run = run(&mut picker, B, 7 * BLOCK_SIZE);
+    assert_eq!(indexes(&run), [1, 1, 2, 2, 3, 3]);
+    // The peer goes on beside it, and what it began is not for the source.
+    let peer = picker.next(A, 3, NOW);
+    assert_eq!(indexes(&peer), [0, 4, 4]);
+    assert_eq!(picker.requested(B).collect::<Vec<_>>(), run);
+}
+
+#[test]
+fn a_run_goes_back_as_well_if_the_rarest_piece_is_the_last_one_free() {
+    let info = even(12, 2);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, A, some(12, 0..7));
+    picker.join_source(B);
+    // Nobody else has piece 7.
+    let run = run(&mut picker, B, 6 * BLOCK_SIZE);
+    assert_eq!(indexes(&run), [5, 5, 6, 6, 7, 7]);
+}
+
+#[test]
+fn a_run_ends_where_pieces_are_wanted_less() {
+    let piece = u64::from(2 * BLOCK_SIZE);
+    let info = info(piece, &[3 * piece, 2 * piece, 3 * piece]);
+    let mut picker = picker(&info);
+    let files = [Priority::Normal, Priority::High, Priority::Skip];
+    picker.set_files(&files).expect("files");
+    picker.join_source(A);
+    let all = u32::MAX;
+    assert_eq!(indexes(&run(&mut picker, A, all)), [3, 3, 4, 4]);
+    assert_eq!(indexes(&run(&mut picker, A, all)), [0, 0, 1, 1, 2, 2]);
+    assert_eq!(run(&mut picker, A, all), []);
+}
+
+#[test]
+fn a_source_gets_one_piece_at_least_and_finishes_it_after_a_rest() {
+    let info = even(8, 2);
+    let mut picker = past_the_start(&info);
+    picker.join_source(A);
+    let whole = run(&mut picker, A, 1);
+    assert_eq!(whole.len(), 2);
+    deliver(&mut picker, A, &whole[..1]);
+    picker.choked(A, &whole[1..]);
+    assert_eq!(run(&mut picker, A, 1), []);
+    picker.unchoked(A);
+    assert_eq!(run(&mut picker, A, 1), whole[1..]);
+}
+
+#[test]
+fn what_a_source_leaves_behind_is_started_over_by_a_peer() {
+    let info = even(5, 2);
+    let mut picker = past_the_start(&info);
+    picker.join_source(A);
+    let whole = run(&mut picker, A, 1);
+    deliver(&mut picker, A, &whole[..1]);
+    join(&mut picker, B, Bitfield::all(5));
+    assert_eq!(picker.next(B, 9, NOW), []);
+    // It rests.
+    picker.choked(A, &whole[1..]);
+    assert_eq!(picker.next(B, 9, NOW), whole);
+    picker.unchoked(A);
+    // All of it is asked for already, so this is the endgame.
+    assert!(picker.is_endgame());
+    assert_eq!(run(&mut picker, A, u32::MAX), whole);
+}
+
+#[test]
+fn a_source_takes_part_in_the_endgame_only() {
+    let info = even(6, 2);
+    let mut picker = past_the_start(&info);
+    join(&mut picker, B, Bitfield::all(6));
+    let first = picker.next(B, 1, NOW);
+    picker.join_source(A);
+    let other = run(&mut picker, A, u32::MAX);
+    assert_eq!(other.len(), 2);
+    assert_ne!(first[0].index, other[0].index);
+    // Half of a piece is free, but a peer has begun it and goes on.
+    assert_eq!(run(&mut picker, A, u32::MAX), []);
+    let rest = picker.next(B, 9, NOW);
+    assert_eq!(rest.len(), 1);
+    let again = run(&mut picker, A, u32::MAX);
+    assert_eq!(again, [first[0], rest[0]]);
+    // The peer hears that one of them is here.
+    let received = picker.received(A, again[0], NOW);
+    let cancel = vec![B];
+    let complete = false;
+    assert_eq!(received, Received::New { complete, cancel });
+}
+
+#[test]
+fn a_bad_piece_names_the_source_alone() {
+    let info = even(8, 2);
+    let mut picker = past_the_start(&info);
+    picker.join_source(A);
+    let blocks = run(&mut picker, A, 4 * BLOCK_SIZE);
+    deliver(&mut picker, A, &blocks);
+    let failed = picker.failed(blocks[0].index);
+    assert_eq!((failed.bad, failed.suspects), (Some(A), vec![]));
+    assert_eq!(run(&mut picker, A, 1), []);
+    // What else it sent is checked as well.
+    picker.verified(blocks[2].index);
+    assert_eq!(picker.missing(), 3);
+}
+
 /// The same, up to where A and B have shared the piece and it failed again.
 fn failed_twice_by_two() -> (Picker, u32) {
     let (mut picker, index) = failed_by_two(1);
@@ -2098,6 +2225,7 @@ fn rare_pieces_that_a_peer_lacks_are_passed_over_once() {
 
 /// What the test knows about a peer.
 struct Known {
+    is_source: bool,
     pieces: BTreeSet<u32>,
     choking: bool,
     allowed: BTreeSet<u32>,
@@ -2121,7 +2249,9 @@ struct Model {
     /// Blocks that are here, of pieces we do not have.
     arrived: BTreeMap<Block, PeerKey>,
     unchecked: BTreeSet<u32>,
-    /// Pieces fail in this run.
+    /// There are sources beside the peers.
+    sources: bool,
+    /// Pieces fail in this run, or are reserved for sources.
     failures: bool,
     /// The next piece may fail.
     may_fail: bool,
@@ -2145,7 +2275,7 @@ struct Seen {
 }
 
 impl Model {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, sources: bool) -> Self {
         let mut random = Random::new(seed);
         let piece_length = u64::from(BLOCK_SIZE) * (1 + random.below(4)) as u64
             - if random.one_in(3) { 1000 } else { 0 };
@@ -2172,7 +2302,8 @@ impl Model {
             have,
             arrived: BTreeMap::new(),
             unchecked: BTreeSet::new(),
-            failures,
+            sources,
+            failures: failures || sources,
             may_fail: failures,
             reserved: BTreeSet::new(),
             suspects: BTreeSet::new(),
@@ -2275,6 +2406,7 @@ impl Model {
             self.picker.set_pieces(key, field);
         }
         let known = Known {
+            is_source: false,
             pieces,
             choking: true,
             allowed: BTreeSet::new(),
@@ -2283,6 +2415,25 @@ impl Model {
             avoid: BTreeMap::new(),
         };
         self.peers.insert(key, known);
+        key
+    }
+
+    fn join_source(&mut self) -> PeerKey {
+        let key = PeerKey(self.next_key);
+        self.next_key += 1;
+        self.picker.join_source(key);
+        let known = Known {
+            is_source: true,
+            pieces: (0..self.count()).collect(),
+            choking: false,
+            allowed: BTreeSet::new(),
+            open: BTreeSet::new(),
+            late: Vec::new(),
+            avoid: BTreeMap::new(),
+        };
+        self.peers.insert(key, known);
+        // What it begins is for nobody else.
+        self.suspects.insert(key);
         key
     }
 
@@ -2300,8 +2451,12 @@ impl Model {
 
     /// Asks for blocks and checks every one of them.
     fn next(&mut self, peer: PeerKey, how_many: usize) {
-        let blocks = self.picker.next(peer, how_many, self.now);
-        assert!(blocks.len() <= how_many);
+        let blocks = if self.peers[&peer].is_source {
+            self.next_run(peer, how_many)
+        } else {
+            self.picker.next(peer, how_many, self.now)
+        };
+        assert!(blocks.len() <= how_many || self.peers[&peer].is_source);
         for (other, block) in self.picker.to_cancel() {
             assert!(self.failures && other != peer);
             assert!(blocks.iter().any(|new| new.index == block.index));
@@ -2316,6 +2471,22 @@ impl Model {
                 assert!(known.open.insert(block), "asked twice: {block:?}");
             }
         }
+    }
+
+    /// Asks a source, and checks that one request is enough for all of it.
+    fn next_run(&mut self, source: PeerKey, how_many: usize) -> Vec<Block> {
+        let most = how_many as u64 * u64::from(BLOCK_SIZE);
+        let run = self.picker.next_run(source, most, self.now);
+        let start = |block: &Block| {
+            u64::from(block.index) * self.info.piece_length() + u64::from(block.begin)
+        };
+        for two in run.windows(2) {
+            let end = start(&two[0]) + u64::from(two[0].length);
+            assert_eq!(end, start(&two[1]), "a gap");
+        }
+        let bytes: u64 = run.iter().map(|block| u64::from(block.length)).sum();
+        assert!(bytes <= most.max(self.info.piece_length()));
+        run
     }
 
     fn check_request(&mut self, peer: PeerKey, block: Block) {
@@ -2476,7 +2647,26 @@ impl Model {
         };
         let piece = self.some_piece();
         let open: Vec<Block> = self.peers[&peer].open.iter().copied().collect();
-        match self.random.below(32) {
+        if self.sources && self.random.one_in(16) {
+            self.join_source();
+        }
+        let what = self.random.below(32);
+        if self.peers[&peer].is_source {
+            // It says nothing, and when it rests nothing is asked of it.
+            match what {
+                3 => {
+                    self.picker.choked(peer, &open);
+                    let known = self.known(peer);
+                    known.choking = true;
+                    known.open.clear();
+                    known.late.extend(open);
+                    return self.compare();
+                }
+                2 | 7..=10 => return,
+                _ => {}
+            }
+        }
+        match what {
             0 if self.peers.len() < 8 => {
                 let everything = self.random.one_in(3);
                 let new = self.join(everything);
@@ -2605,8 +2795,12 @@ impl Model {
                 self.leave(peer);
             }
         }
-        let seed = self.join(true);
-        self.unchoke(seed);
+        if self.sources && self.random.one_in(2) {
+            self.join_source();
+        } else {
+            let seed = self.join(true);
+            self.unchoke(seed);
+        }
         let mut idle = 0;
         while !self.picker.is_complete() {
             while let Some(index) = self.unchecked.first().copied() {
@@ -2635,10 +2829,36 @@ impl Model {
 
 #[test]
 fn random_events_never_break_a_rule() {
+    let total = run_models(0..12_000, false);
+    let counts = [
+        total.rarest,
+        total.sequential,
+        total.endgame,
+        total.suspects,
+        total.named,
+        total.started_over,
+        total.taken_from_slow,
+    ];
+    assert!(counts.iter().all(|count| *count > 300), "{total:?}");
+}
+
+#[test]
+fn random_events_with_sources_never_break_a_rule() {
+    let total = run_models(0..6_000, true);
+    let counts = [
+        total.endgame,
+        total.named,
+        total.started_over,
+        total.taken_from_slow,
+    ];
+    assert!(counts.iter().all(|count| *count > 300), "{total:?}");
+}
+
+fn run_models(seeds: std::ops::Range<u64>, sources: bool) -> Seen {
     let mut total = Seen::default();
-    for seed in 0..12_000 {
+    for seed in seeds {
         let run = std::panic::catch_unwind(|| {
-            let mut model = Model::new(seed);
+            let mut model = Model::new(seed, sources);
             for _ in 0..80 {
                 model.event();
             }
@@ -2657,14 +2877,5 @@ fn random_events_never_break_a_rule() {
         total.taken_from_slow += seen.taken_from_slow;
     }
     println!("{total:?}");
-    let counts = [
-        total.rarest,
-        total.sequential,
-        total.endgame,
-        total.suspects,
-        total.named,
-        total.started_over,
-        total.taken_from_slow,
-    ];
-    assert!(counts.iter().all(|count| *count > 300), "{total:?}");
+    total
 }
