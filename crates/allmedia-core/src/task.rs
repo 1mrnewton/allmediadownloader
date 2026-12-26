@@ -11,6 +11,7 @@ use allmedia_engine::{
 use allmedia_extract::{Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use allmedia_net::Url;
+use allmedia_settings::AskQuality;
 use allmedia_store::JobId;
 use allmedia_stream::{BoxFuture, StreamError, StreamRequest, aes::Aes128};
 use tokio::{
@@ -105,6 +106,17 @@ pub(crate) enum Internal {
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
     Crashed { id: JobId, generation: u64 },
+    /// From no run of a job: the page of a job that waits for a choice had to
+    /// be read again for somebody who wants to see it, and that failed.
+    CannotOffer {
+        id: JobId,
+        /// What the job had to offer then, to tell whether it still waits
+        /// for the same.
+        offer: Offer,
+        failure: Failure,
+        /// Dropped once the job has failed.
+        done: oneshot::Sender<()>,
+    },
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),
@@ -247,9 +259,9 @@ pub(crate) struct JobTask {
     pub(crate) link: SourceRequest,
     /// How the job chooses its format.
     pub(crate) plan: Plan,
-    /// Stop once a media or a list has been found, so that the user can
-    /// choose its format or its items.
-    pub(crate) ask: bool,
+    /// Whether to stop once a media or a list has been found, so that the
+    /// user can choose its format or its items.
+    pub(crate) ask: AskQuality,
     /// The user chose what `plan` says, and no run has begun a file with it.
     /// The choice may have been made without knowing what the page offers.
     pub(crate) chosen: bool,
@@ -305,13 +317,14 @@ impl JobTask {
             });
         };
 
+        let asks_all = self.ask == AskQuality::Always;
         let Looked {
             mut facts,
             media,
             list,
             download,
             ..
-        } = self.media.resolve(&self.link, &self.plan, !self.ask).await;
+        } = self.media.resolve(&self.link, &self.plan, !asks_all).await;
         // If no format can be downloaded there is nothing to ask, and the
         // job fails below with the reason.
         let choosable = match media {
@@ -319,7 +332,7 @@ impl JobTask {
             None => None,
         };
         let has_others = choosable.is_some();
-        let offered = choosable.filter(|_| self.ask);
+        let offered = choosable.filter(|_| asks_all);
         if offered.is_some()
             && let Some(facts) = &mut facts
         {
@@ -410,7 +423,7 @@ impl JobTask {
                 generation,
                 result: Err(failure.into()),
             }
-        } else if self.ask {
+        } else if self.ask != AskQuality::Never {
             Internal::Offered {
                 id,
                 generation,

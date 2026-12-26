@@ -10,6 +10,7 @@ use std::{
 use allmedia_engine::{SpeedMeter, sanitize_filename};
 use allmedia_extract::Selector;
 use allmedia_net::Url;
+use allmedia_settings::AskQuality;
 use allmedia_store::{JobId, JobRecord, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
@@ -163,8 +164,7 @@ impl Actor {
             itx: self.itx.clone(),
             link,
             plan,
-            // A job that has a file already is past the question.
-            ask: entry.meta.ask && entry.rec.dest.is_none(),
+            ask: self.whether_to_ask(entry),
             chosen: entry.meta.chosen && entry.rec.dest.is_none(),
             chose_items: entry.meta.items.is_some(),
             lists: match entry.meta.no_expand {
@@ -189,6 +189,17 @@ impl Actor {
             });
         }
         self.set_state(id, JobState::Probing).await;
+    }
+
+    /// For which links the user chooses, if the job's is one of them.
+    fn whether_to_ask(&self, entry: &Entry) -> AskQuality {
+        // A job that has a file already is past the question.
+        match &entry.meta {
+            _ if entry.rec.dest.is_some() => AskQuality::Never,
+            meta if meta.ask => AskQuality::Always,
+            meta if meta.ask_as_set => self.preferences.ask_quality(),
+            _ => AskQuality::Never,
+        }
     }
 
     /// The job's own selector, or the app's.
@@ -290,6 +301,15 @@ impl Actor {
                     self.finished(id, result).await;
                 }
             }
+            Internal::CannotOffer {
+                id,
+                offer,
+                failure,
+                done,
+            } => {
+                self.cannot_offer(id, &offer, failure).await;
+                drop(done);
+            }
             Internal::Tried(tried) => self.tried(tried).await,
             Internal::Crashed { id, generation } => {
                 let Some(run) = self.run_mut(id, generation) else {
@@ -338,12 +358,29 @@ impl Actor {
         entry.offer = offer;
         entry.meta.list_len = list_len;
         entry.meta.awaiting_choice = true;
+        // An earlier run may have picked one, when nobody was to be asked.
+        entry.meta.format = None;
         // The mark first: a job that is saved as under way with the mark on
         // it loads as waiting.
         self.save_meta(id).await;
         self.set_state(id, JobState::Paused).await;
         self.schedule().await;
         self.check_shutdown().await;
+    }
+
+    /// There is nothing to choose from any more, and the job fails like one
+    /// whose page can't be read the first time. The next try asks again.
+    async fn cannot_offer(&mut self, id: JobId, offer: &Offer, failure: Failure) {
+        let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
+        // The user may have chosen in the meantime.
+        let Some(entry) = entry.filter(|e| e.awaits_choice() && e.offer.is(offer)) else {
+            return;
+        };
+        info!(%id, kind = ?failure.kind, "nothing to choose from any more: {failure}");
+        entry.offer = Offer::default();
+        entry.meta.awaiting_choice = false;
+        entry.meta.list_len = None;
+        self.fail(id, failure).await;
     }
 
     /// What the user chose cannot be had, and nothing was downloaded yet:
@@ -353,6 +390,7 @@ impl Actor {
             return;
         };
         entry.meta.ask = true;
+        entry.meta.ask_as_set = false;
         entry.meta.chosen = false;
         if entry.meta.items.take().is_some() {
             return;
@@ -378,8 +416,8 @@ impl Actor {
         if !matches!(run.phase, Phase::Probing) {
             return None;
         }
-        let place = match self.reserve_place(entry, names) {
-            Ok(place) => place,
+        let (wanted, place) = match self.reserve_place(entry, names) {
+            Ok(found) => found,
             Err(failure) => {
                 self.finished(id, Err(failure.into())).await;
                 return None;
@@ -389,6 +427,7 @@ impl Actor {
         let entry = self.jobs.get_mut(&id)?;
         let name = place.dest.file_name();
         entry.rec.filename = Some(name.unwrap_or_default().to_string_lossy().into_owned());
+        entry.note_wanted(&wanted, &place.dest);
         entry.rec.dest = Some(place.dest.clone());
         entry.replace = place.replace;
         entry.to_release = None;
@@ -408,8 +447,13 @@ impl Actor {
     }
 
     /// Reserves the place the job has already, or its first one, which is
-    /// named after the first of `names` that is good for a file.
-    fn reserve_place(&self, entry: &Entry, names: Vec<String>) -> Result<Place, Failure> {
+    /// named after the first of `names` that is good for a file. Before it
+    /// stands the place that was wanted.
+    fn reserve_place(
+        &self,
+        entry: &Entry,
+        names: Vec<String>,
+    ) -> Result<(PathBuf, Place), Failure> {
         let rec = &entry.rec;
         let folder = rec.dest.as_deref().map_or(Some(&*rec.dir), Path::parent);
         let failed = |what: &Path, e: &io::Error| {
@@ -448,7 +492,10 @@ impl Actor {
                 (rec.dir.join(name), place)
             }
         };
-        place.map_err(|e| failed(&part_path(&wanted), &e))
+        match place {
+            Ok(place) => Ok((wanted, place)),
+            Err(e) => Err(failed(&part_path(&wanted), &e)),
+        }
     }
 
     /// Another place for a file whose own was taken while it was downloaded.
@@ -468,7 +515,9 @@ impl Actor {
         self.moved(id, place.dest.clone()).await;
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.replace = place.replace;
+            entry.note_wanted(&old, &place.dest);
         }
+        self.save_meta(id).await;
         remove_if_empty(&part_path(&old));
         Ok(Some(place))
     }

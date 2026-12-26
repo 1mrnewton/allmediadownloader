@@ -142,7 +142,7 @@ async fn every_change_a_full_disk_refused_is_saved_when_there_is_room() {
     hold_back(&big);
     let dir = temp_dir("unsaved-full");
     let mut cfg = with_database(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     std::fs::write(cfg.database.as_deref().unwrap(), REFUSES_CHANGES).unwrap();
 
     let core = Core::spawn(cfg.clone()).await.unwrap();
@@ -159,11 +159,7 @@ async fn every_change_a_full_disk_refused_is_saved_when_there_is_room() {
     let db = beside(&cfg);
     assert!(row(&db, removed).is_some());
     // Room, without a word to the core.
-    db.execute(
-        "INSERT INTO settings (key, value) VALUES ('max_active', '3')",
-        [],
-    )
-    .unwrap();
+    make_room(&cfg);
     wait_for_row(&db, removed, None).await;
     let saved = |state: &str, downloaded, is_begun| {
         Some(Row {

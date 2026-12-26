@@ -22,6 +22,7 @@ impl Folders {
         let paths = Paths {
             data: dir.join("data"),
             downloads: dir.join("downloads"),
+            is_given: false,
         };
         fs::create_dir_all(&paths.data).unwrap();
         Self(paths)

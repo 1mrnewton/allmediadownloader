@@ -8,8 +8,8 @@ mod support;
 use std::sync::{Arc, atomic::Ordering};
 
 use allmedia_core::{
-    AddRequest, Choice, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, FailureKind,
-    Inspection, JobId, JobState, JobView,
+    AddRequest, Ask, AskQuality, Change, Choice, Core, CoreConfig, CoreError, CoreEvent,
+    CoreHandle, FailureKind, Inspection, JobId, JobState, JobView, Offers, Quality,
 };
 use allmedia_extract::{
     ExtractError, Extraction,
@@ -51,7 +51,7 @@ async fn setup(name: &str) -> Setup {
     let dir = temp_dir(name);
     let mut cfg = config(&dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     cfg.extractors = site.registry();
     let core = Core::spawn(cfg.clone()).await.unwrap();
     Setup {
@@ -83,7 +83,7 @@ impl Setup {
 
 fn ask(url: impl Into<String>) -> AddRequest {
     AddRequest {
-        ask: true,
+        ask: Ask::Always,
         ..AddRequest::new(url)
     }
 }
@@ -445,6 +445,79 @@ async fn a_choice_outlives_a_page_that_cannot_be_read() {
     s.core.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_whose_page_cannot_be_read_any_more_fails() {
+    let s = setup("choice-page-gone").await;
+    let asked = [s.waiting().await, s.waiting().await];
+    s.core.shutdown().await.unwrap();
+
+    // Nothing is in memory now.
+    let core = Core::spawn(s.cfg.clone()).await.unwrap();
+    s.site.set(|_| Err(ExtractError::RateLimited));
+    for (id, with_offers) in asked.into_iter().zip([false, true]) {
+        assert!(waits(&job(&core, id).await));
+        let answer = if with_offers {
+            core.offers(id, vec![Quality::Best]).await.map(|_| ())
+        } else {
+            core.choices(id).await.map(|_| ())
+        };
+        let Err(CoreError::Failed(why)) = answer else {
+            panic!("{answer:?}");
+        };
+        // It has failed by the time this is known.
+        let j = job(&core, id).await;
+        assert_eq!(
+            j.state,
+            JobState::Failed {
+                reason: why.message
+            }
+        );
+        assert_eq!(j.details.failure, Some(why.kind));
+        assert!(!j.details.awaiting_choice);
+        let choice = core.choose(id, formats(&["360"])).await;
+        assert!(
+            matches!(choice, Err(CoreError::NotAllowed(_))),
+            "{choice:?}"
+        );
+    }
+
+    // The next try asks again.
+    let (low, high) = (s.server.url_for("/360.mp4"), s.server.url());
+    s.site.set(move |url| {
+        let both = vec![mp4("360", 360, low.clone()), mp4("720", 720, high.clone())];
+        page(url, "Two sizes", both)
+    });
+    for id in asked {
+        core.resume(id).await.unwrap();
+        wait_for(&core, id, "the question", waits).await;
+        core.choose(id, formats(&["360"])).await.unwrap();
+        completes(&core, id, &s.small).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_whose_link_leads_to_something_else_by_now() {
+    let s = setup("choice-changed").await;
+    let empty = s.waiting().await;
+    let file = s.waiting().await;
+    s.core.shutdown().await.unwrap();
+
+    let core = Core::spawn(s.cfg.clone()).await.unwrap();
+    s.site.set(|url| list(url, None, Vec::new()));
+    let nothing = core.offers(empty, Vec::new()).await;
+    assert!(matches!(nothing, Err(CoreError::Failed(_))), "{nothing:?}");
+    expect_failure(&core, empty, FailureKind::NoMedia).await;
+
+    s.site.set(|url| Err(ExtractError::PlainFile(url.clone())));
+    s.server.add_body("/watch/1", s.small.to_vec(), "\"file\"");
+    let offers = core.offers(file, vec![Quality::Best]).await.unwrap();
+    assert_eq!(offers, Offers::File);
+    core.choose(file, selector("b")).await.unwrap();
+    completes(&core, file, &s.small).await;
+    core.shutdown().await.unwrap();
+}
+
 /// Makes every page of the site a list of links to these paths, but for the
 /// pages whose path ends in a digit: they stay as they are.
 fn list_of(s: &Setup, paths: &[&str]) {
@@ -554,6 +627,110 @@ async fn only_the_chosen_items_of_a_list_are_downloaded() {
         "{refused:?}"
     );
     assert!(waits(&job(&s.core, id).await));
+    s.core.shutdown().await.unwrap();
+}
+
+fn as_set(url: impl Into<String>) -> AddRequest {
+    AddRequest {
+        ask: Ask::AsSet,
+        ..AddRequest::new(url)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settings_say_whether_a_video_or_a_list_waits() {
+    for (set, video_waits, list_waits) in [
+        (AskQuality::Always, true, true),
+        (AskQuality::Playlists, false, true),
+        (AskQuality::Never, false, false),
+    ] {
+        let s = setup(&format!("choice-as-set-{set:?}")).await;
+        list_of(&s, &["/watch/1", "/watch/2"]);
+        s.core
+            .change_setting(Change::AskQuality(set))
+            .await
+            .unwrap();
+
+        let id = s.core.add(as_set(s.page())).await.unwrap();
+        if video_waits {
+            wait_for(&s.core, id, "the question", waits).await;
+            s.core.choose(id, formats(&["360"])).await.unwrap();
+            completes(&s.core, id, &s.small).await;
+        } else {
+            completes(&s.core, id, &s.server.body).await;
+        }
+        s.core.remove(id, true).await.unwrap();
+
+        let link = format!("{}/watch/list", s.server.base);
+        let id = s.core.add(as_set(&link)).await.unwrap();
+        if list_waits {
+            wait_for(&s.core, id, "the question", waits).await;
+            s.core.choose(id, items(&[0, 1])).await.unwrap();
+        }
+        // Nobody is asked about its items.
+        let done = wait_for_list(&s.core, "the items", |jobs| {
+            jobs.len() == 2 && jobs.iter().all(|j| j.state == JobState::Completed)
+        });
+        done.await;
+
+        // Who asks or does not ask by themselves is not in the settings.
+        let id = s.waiting().await;
+        s.core.remove(id, true).await.unwrap();
+        let id = s.core.add(AddRequest::new(s.page())).await.unwrap();
+        completes(&s.core, id, &s.server.body).await;
+        s.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_answer_counts_for_links_that_are_not_read_yet() {
+    let s = setup("choice-set-later").await;
+    let paused = AddRequest {
+        paused: true,
+        ..as_set(s.page())
+    };
+    let later = s.core.add(paused).await.unwrap();
+    let waiting = s.core.add(as_set(s.page())).await.unwrap();
+    wait_for(&s.core, waiting, "the question", waits).await;
+    let never = Change::AskQuality(AskQuality::Never);
+    s.core.change_setting(never).await.unwrap();
+    s.core.resume(later).await.unwrap();
+    completes(&s.core, later, &s.server.body).await;
+    // One that waits was asked about already.
+    assert!(waits(&job(&s.core, waiting).await));
+    s.core.shutdown().await.unwrap();
+
+    // Also in the next run of the app.
+    let core = Core::spawn(s.cfg.clone()).await.unwrap();
+    assert!(waits(&job(&core, waiting).await));
+    core.choose(waiting, formats(&["360"])).await.unwrap();
+    completes(&core, waiting, &s.small).await;
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_that_was_picked_for_the_user_is_not_their_choice() {
+    let s = setup("choice-picked-before").await;
+    let never = Change::AskQuality(AskQuality::Never);
+    s.core.change_setting(never).await.unwrap();
+    // It picks a format and gets no further.
+    let (low, high) = (s.server.url_for("/360.mp4"), s.server.url_for("/missing"));
+    s.site.set(move |url| {
+        let both = vec![mp4("360", 360, low.clone()), mp4("720", 720, high.clone())];
+        page(url, "Two sizes", both)
+    });
+    let id = s.core.add(as_set(s.page())).await.unwrap();
+    let (failed, _) = wait_for_failure(&s.core, id).await;
+    assert_eq!(failed.details.format.as_deref(), Some("720p mp4"));
+    assert_eq!(failed.dest, None);
+
+    let always = Change::AskQuality(AskQuality::Always);
+    s.core.change_setting(always).await.unwrap();
+    s.core.resume(id).await.unwrap();
+    let j = wait_for(&s.core, id, "the question", waits).await;
+    assert_eq!(j.details.format, None);
+    s.core.choose(id, selector("b[height<=360]")).await.unwrap();
+    completes(&s.core, id, &s.small).await;
     s.core.shutdown().await.unwrap();
 }
 

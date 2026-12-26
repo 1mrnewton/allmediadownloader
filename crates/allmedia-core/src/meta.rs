@@ -53,10 +53,14 @@ pub(crate) struct JobMeta {
     /// What is known of that failure.
     #[serde(skip_serializing_if = "is_default")]
     pub(crate) facts: FailureFacts,
-    /// The user wants to choose the format ([`crate::AddRequest::ask`]) and
-    /// has not done so yet.
+    /// The user wants to choose the format ([`crate::Ask::Always`]) and has
+    /// not done so yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) ask: bool,
+    /// Whether they are asked is for the settings to say
+    /// ([`crate::Ask::AsSet`]), and they have not chosen yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ask_as_set: bool,
     /// The page has been read and the job waits for that choice. Its state
     /// is `Paused` meanwhile.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -64,6 +68,9 @@ pub(crate) struct JobMeta {
     /// The user has chosen: `format` or `selector` is what they took.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) chosen: bool,
+    /// The batch it was added with ([`crate::JobDetails::batch`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) batch: Option<u64>,
     /// The list this job is an item of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) member: Option<Member>,
@@ -87,6 +94,11 @@ pub(crate) struct JobMeta {
     /// own, unless its length says otherwise ([`crate::saved::Saved`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) released: bool,
+    /// The name its file would have if that had not been taken in its folder,
+    /// so that the file has another one there. For the job that goes to
+    /// another folder ([`crate::CoreHandle::set_folder`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wanted_name: Option<String>,
 }
 
 impl JobMeta {
@@ -124,14 +136,17 @@ impl JobMeta {
             failure: field(id, &mut map, "failure"),
             facts,
             ask: field(id, &mut map, "ask").unwrap_or_default(),
+            ask_as_set: field(id, &mut map, "ask_as_set").unwrap_or_default(),
             awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
             chosen: field(id, &mut map, "chosen").unwrap_or_default(),
+            batch: field(id, &mut map, "batch"),
             member: field(id, &mut map, "member"),
             item: field(id, &mut map, "item"),
             no_expand: field(id, &mut map, "no_expand").unwrap_or_default(),
             list_len: field(id, &mut map, "list_len"),
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
+            wanted_name: field(id, &mut map, "wanted_name"),
         }
     }
 
@@ -194,8 +209,10 @@ mod tests {
                 instead: Some("open a video".into()),
             },
             ask: true,
+            ask_as_set: true,
             awaiting_choice: true,
             chosen: true,
+            batch: Some(7),
             member: Some(Member {
                 parent: JobId::new(),
                 siblings: 2,
@@ -214,6 +231,7 @@ mod tests {
             list_len: Some(3),
             items: Some(vec![0, 2]),
             released: true,
+            wanted_name: Some("clip.mp4".into()),
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

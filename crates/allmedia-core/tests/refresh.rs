@@ -30,7 +30,7 @@ async fn part_way(name: &str, server: &Server, site: &Site) -> (TestDir, CoreHan
     hold_back(server);
     let dir = temp_dir(name);
     let mut cfg = config(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     cfg.extractors = site.registry();
     let core = Core::spawn(cfg).await.unwrap();
     let id = core
@@ -148,7 +148,7 @@ async fn a_page_that_refuses_is_asked_once_for_all_connections() {
     let site = site_with_link(&link);
     let dir = temp_dir("refresh-once");
     let mut cfg = config(&dir);
-    cfg.connections = 4;
+    cfg.connections = Some(4);
     cfg.extractors = site.registry();
     let core = Core::spawn(cfg).await.unwrap();
     let id = core
@@ -208,7 +208,7 @@ async fn a_plain_link_that_expires_cannot_be_refreshed() {
     hold_back(&server);
     let dir = temp_dir("refresh-plain");
     let mut cfg = config(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     let id = core
         .add(AddRequest::new(server.url().as_str()))
@@ -231,7 +231,7 @@ async fn a_direct_media_link_that_expires_fails_as_expired() {
     hold_back(&server);
     let dir = temp_dir("refresh-direct");
     let mut cfg = config(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     let id = core.add(AddRequest::new(server.url())).await.unwrap();
     let running = wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;

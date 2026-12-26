@@ -182,7 +182,7 @@ mod tests {
         std::fs::create_dir_all(&downloads).unwrap();
         let mut config = CoreConfig::new(&downloads);
         config.database = Some(dir.join("amd.sqlite3"));
-        config.max_active = JOBS;
+        config.max_active = Some(JOBS);
         // Two for each job: the server takes no more at one time. The ranges
         // are there whether a connection is at them or not.
         config.net.max_connections_per_host = 4 * JOBS;

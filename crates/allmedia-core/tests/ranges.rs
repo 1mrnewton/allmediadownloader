@@ -34,7 +34,7 @@ async fn setup(name: &str, size: usize, connections: usize) -> Setup {
     let site = Site::new(|_| Err(ExtractError::NotFound));
     let dir = temp_dir(name);
     let mut cfg = config(&dir);
-    cfg.connections = connections;
+    cfg.connections = Some(connections);
     cfg.database = Some(dir.join("amd.sqlite3"));
     cfg.extractors = site.registry();
     cfg.resume_on_start = false;

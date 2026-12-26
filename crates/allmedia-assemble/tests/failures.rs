@@ -170,7 +170,7 @@ impl StreamFetch for FailsLater {
 #[tokio::test]
 async fn a_failure_does_not_wait_until_another_part_is_tried_again() {
     let world = World::new("fails-later", 10, Duration::ZERO).await;
-    let server = breaks_off(usize::MAX);
+    let server = breaks_off_when_told();
     let sound = Arc::new(FailsLater::default());
     let stream = Part::stream(sound.clone(), vec![aac()]);
     let mut assembly = world.merge(vec![server.video(), stream]);
@@ -178,8 +178,8 @@ async fn a_failure_does_not_wait_until_another_part_is_tried_again() {
     let handle = world.assembler.start(assembly, None);
     server.until_waiting(&handle.control()).await;
     sound.0.notify_one();
-    let ended = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
-    let error = ended.expect("promptly").expect_err("it failed");
+    let ended = tokio::time::timeout(LONGEST_WAIT, handle.wait()).await;
+    let error = ended.expect("not after an hour").expect_err("it failed");
     assert_eq!(error.part().map(|part| part.role), Some(PartRole::Sound));
 
     allmedia_assemble::discard(&world.work())

@@ -1008,7 +1008,7 @@ impl Downloads {
                     self.progress(&p);
                 }
             }
-            CoreEvent::Settings(settings) => return self.set_settings(settings),
+            CoreEvent::Settings(settings) => return self.set_settings(&settings),
         }
         true
     }
@@ -1053,10 +1053,9 @@ impl Downloads {
     }
 
     /// Takes the core's settings. Returns whether anything shown changed.
-    pub(super) fn set_settings(&mut self, settings: Settings) -> bool {
-        let changed = self.speed_limit != settings.speed_limit;
-        self.speed_limit = settings.speed_limit;
-        changed
+    pub(super) fn set_settings(&mut self, settings: &Settings) -> bool {
+        let limit = settings.limit_download.bytes_per_second().unwrap_or(0);
+        std::mem::replace(&mut self.speed_limit, limit) != limit
     }
 
     /// The speed limit over all downloads, if one is set.
@@ -1342,7 +1341,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use allmedia_core::{FailureKind, JobDetails};
+    use allmedia_core::{Change, FailureKind, JobDetails, Limit};
 
     use super::*;
 
@@ -2591,18 +2590,18 @@ mod tests {
         let mut list = Downloads::default();
         list.reset(Vec::new());
         assert_eq!(list.speed_limit(), None);
-        let limited = Settings {
-            speed_limit: 2 * MB,
-            max_active: 3,
+        let mut limited = Settings::default();
+        let limit = Limit {
+            on: true,
+            kbs: 2 * 1024,
         };
-        assert!(list.apply(CoreEvent::Settings(limited)));
+        limited.apply(Change::LimitDownload(limit)).unwrap();
+        let limited = std::sync::Arc::new(limited);
+        assert!(list.apply(CoreEvent::Settings(limited.clone())));
         assert_eq!(list.speed_limit(), Some(2 * MB));
         // The same settings again change nothing on screen.
         assert!(!list.apply(CoreEvent::Settings(limited)));
-        assert!(list.set_settings(Settings {
-            speed_limit: 0,
-            max_active: 3,
-        }));
+        assert!(list.set_settings(&Settings::default()));
         assert_eq!(list.speed_limit(), None);
     }
 

@@ -117,6 +117,24 @@ async fn settings_upsert() {
 }
 
 #[tokio::test]
+async fn a_setting_that_is_no_text_is_a_damaged_one() {
+    let path = temp_db("setting-damage");
+    let store = Store::open(&path).unwrap();
+    for (key, value) in [("cut", "CAST(x'7b22ff7d' AS TEXT)"), ("bytes", "x'7b7d'")] {
+        store.set_setting(key, "private").await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let sql = format!("UPDATE settings SET value = {value} WHERE key = '{key}'");
+        assert_eq!(conn.execute(&sql, []).unwrap(), 1);
+        let read = store.setting(key).await;
+        assert!(matches!(read, Err(StoreError::Corrupt(_))), "{read:?}");
+        store.set_setting(key, "new").await.unwrap();
+        assert_eq!(store.setting(key).await.unwrap().as_deref(), Some("new"));
+    }
+    drop(store);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn survives_reopen() {
     let path = temp_db("reopen");
     let job = JobRecord::new("https://a.test/x", "/dl");
@@ -296,4 +314,27 @@ async fn any_kind_of_damage_skips_only_that_job() {
         drop(store);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
+}
+
+#[tokio::test]
+async fn another_folder_takes_the_place_of_a_destination() {
+    let store = Store::in_memory().unwrap();
+    let job = JobRecord::new("https://a.test/file.zip", "/dl");
+    let id = job.id;
+    store.insert_job(job).await.unwrap();
+    store.set_folder(id, "/other".into(), None).await.unwrap();
+    let got = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!((got.dir, got.dest), (PathBuf::from("/other"), None));
+
+    let dest = PathBuf::from("/other/file (1).zip");
+    let numbered = "file (1).zip".to_owned();
+    store.set_destination(id, numbered, dest).await.unwrap();
+    let name = Some("file.zip".to_owned());
+    let third = PathBuf::from("/third");
+    store
+        .set_folder(id, third.clone(), name.clone())
+        .await
+        .unwrap();
+    let got = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!((got.dir, got.dest, got.filename), (third, None, name));
 }

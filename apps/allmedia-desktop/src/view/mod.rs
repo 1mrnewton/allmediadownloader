@@ -5,6 +5,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -298,7 +299,7 @@ impl MainView {
         match read {
             Ok((jobs, settings)) => {
                 self.list.reset(jobs);
-                self.list.set_settings(settings);
+                self.list.set_settings(&settings);
             }
             // Said in the list's own place, for as long as it is so.
             Err(e) => {
@@ -733,7 +734,7 @@ async fn each(
 const FIRST_LIST_WAIT: Duration = Duration::from_millis(100);
 
 /// What the window starts from: every download, and the settings it shows.
-type ListRead = (Vec<JobView>, Settings);
+type ListRead = (Vec<JobView>, Arc<Settings>);
 
 async fn read_list(core: CoreHandle) -> Result<ListRead, CoreError> {
     Ok((core.list().await?, core.settings().await?))
