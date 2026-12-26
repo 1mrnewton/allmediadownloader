@@ -39,6 +39,8 @@ pub enum Answer {
     /// The same, once the barrier has let it through.
     Together(Vec<u8>, Arc<Barrier>),
     Status(&'static str),
+    /// `503` and this `Retry-After`.
+    Busy(&'static str),
     Redirect(String),
     /// Only the headers of so many bytes.
     Announce(usize),
@@ -126,6 +128,9 @@ async fn serve(
             format!("200 OK\r\n{etag}Content-Length: {}\r\n", file.len())
         }
         Answer::Status(status) => format!("{status}\r\nContent-Length: 0\r\n"),
+        Answer::Busy(wait) => {
+            format!("503 Busy\r\nRetry-After: {wait}\r\nContent-Length: 0\r\n")
+        }
         Answer::Redirect(to) => format!("302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n"),
         Answer::Announce(len) => format!("200 OK\r\nContent-Length: {len}\r\n"),
         Answer::Endless | Answer::Trickle => "200 OK\r\n".to_owned(),
