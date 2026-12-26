@@ -30,9 +30,11 @@ use crate::{
         LIST_COL_DURATION, LIST_COL_NUMBER, MS_PANEL_IN, MS_PANEL_OUT, OneLine, PANEL_RISE,
         PRESET_ROW_H, ReduceMotion, SHEET_LABEL_W, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_4,
         SP_8, SP_12, SP_16, TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
-        TEXT_SM_STRONG, TextExt, Theme, features_data,
+        TEXT_SM_STRONG, TextExt, Theme, features_data, features_name,
     },
-    ui::{Button, ButtonKind, ButtonSize, Check, Checkbox, Select, TooltipExt, cut_text},
+    ui::{
+        Button, ButtonKind, ButtonSize, Check, Checkbox, Select, TooltipExt, cut_text, fitted_line,
+    },
 };
 
 /// What stands in a table cell that has no value.
@@ -1003,7 +1005,24 @@ impl FormatSheet {
                     .child(format.quality.clone().unwrap_or_else(|| NO_VALUE.into())),
             )
             .child(cell(FMT_COL_CONTAINS).child(words::contains(format.kind)))
-            .child(cut_text("format", format.format.clone(), 1).flex_1())
+            .child(match format.names.clone() {
+                None => cut_text("format", format.format.clone(), 1)
+                    .flex_1()
+                    .into_any_element(),
+                // The tooltip has all of a name that is too long.
+                Some(names) => {
+                    let name = format.format.clone();
+                    let line = fitted_line("format", name.clone(), name.clone(), move |fits| {
+                        names.short(&name, fits)
+                    });
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .features(features_name())
+                        .child(line)
+                        .into_any_element()
+                }
+            })
             .map(|row| match &format.reason {
                 Some(reason) => row.child(
                     cell(FMT_COL_BITRATE + SP_12 + FMT_COL_SIZE)

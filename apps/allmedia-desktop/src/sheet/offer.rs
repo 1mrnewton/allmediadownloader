@@ -5,13 +5,14 @@
 //! which formats the app can download at all, is told by the caller
 //! ([`Answers`]); this module only puts it into rows.
 
-use std::{cmp::Reverse, path::PathBuf, sync::Arc, time::Duration};
+use std::{cmp::Reverse, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
-use allmedia_core::{Format, FormatKind, Inspection, MediaInfo, Playlist, PlaylistEntry, Protocol};
+use allmedia_core::{Format, FormatKind, Inspection, MediaInfo, Playlist, PlaylistEntry};
 use gpui::{Image, SharedString};
 
 use super::{
     choice::{Choice, Row},
+    names::{Names, file_name},
     words,
 };
 use crate::format;
@@ -138,8 +139,10 @@ pub(crate) struct FormatOffer {
     /// "1080p60". Sound has none.
     pub(crate) quality: Option<SharedString>,
     pub(crate) kind: FormatKind,
-    /// "MP4 · H.264 · AAC"
+    /// "MP4 · H.264 · AAC", or the whole name of the file.
     pub(crate) format: SharedString,
+    /// The names its own is one of, where that is all there is to tell it by.
+    pub(crate) names: Option<Rc<Names>>,
     pub(crate) bitrate_kbps: Option<u32>,
     pub(crate) size: Size,
     pub(crate) reason: Option<Reason>,
@@ -152,7 +155,12 @@ impl FormatOffer {
         let unknown = |of: &Self| {
             of.quality.is_none() && of.bitrate_kbps.is_none() && of.size == Size::Unknown
         };
-        unknown(self) && unknown(other) && self.kind == other.kind && self.format == other.format
+        let is_named = self.names.is_some() || other.names.is_some();
+        unknown(self)
+            && unknown(other)
+            && !is_named
+            && self.kind == other.kind
+            && self.format == other.format
     }
 }
 
@@ -234,6 +242,7 @@ impl Offer {
             quality: quality(format).map(Into::into),
             kind: format.kind,
             format: words::format_facts(format, several_sounds).into(),
+            names: None,
             bitrate_kbps: format.tbr_kbps.filter(|kbps| *kbps > 0),
             size: Size::of(format, info.duration_ms),
             reason: reason(format),
@@ -523,26 +532,23 @@ fn quality(format: &Format) -> Option<String> {
 
 /// The rows of these formats. Those that would look the same go by the names
 /// of their files.
-fn told_apart(rows: Vec<FormatOffer>, formats: &[&Format]) -> Vec<FormatOffer> {
-    let is_alone = |at: usize| {
-        let mut others = rows.iter().enumerate().filter(|(ix, _)| *ix != at);
-        !others.any(|(_, row)| row.looks_like(&rows[at]))
-    };
-    let named = |(at, (row, format)): (usize, (&FormatOffer, &&Format))| {
-        let mut row = row.clone();
-        if let Some(name) = file_name(format).filter(|_| !is_alone(at)) {
-            row.format = words::short_name(name).into();
+fn told_apart(mut rows: Vec<FormatOffer>, formats: &[&Format]) -> Vec<FormatOffer> {
+    for first in 0..rows.len() {
+        let alike: Vec<usize> = (first..rows.len())
+            .filter(|at| rows[*at].looks_like(&rows[first]))
+            .collect();
+        if alike.len() < 2 {
+            continue;
         }
-        row
-    };
-    rows.iter().zip(formats).enumerate().map(named).collect()
-}
-
-/// The name of the file in its link. The pieces of a stream have none that
-/// tells anything.
-fn file_name(format: &Format) -> Option<&str> {
-    let name = format.url.path_segments()?.next_back()?;
-    (format.protocol == Protocol::Http && name.contains('.')).then_some(name)
+        let name = |at: &usize| Some((*at, file_name(formats[*at])?));
+        let (named, raw): (Vec<usize>, Vec<&str>) = alike.iter().filter_map(name).unzip();
+        let names = Rc::new(Names::new(&raw));
+        for (at, name) in named.into_iter().zip(names.whole()) {
+            rows[at].format = name.clone();
+            rows[at].names = Some(names.clone());
+        }
+    }
+    rows
 }
 
 /// The languages of the sounds, each once, in the site's order.
@@ -617,7 +623,7 @@ pub(crate) fn one_line(text: &str) -> Option<SharedString> {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{Author, Subtitle, Url};
+    use allmedia_core::{Author, Protocol, Subtitle, Url};
 
     use super::*;
 
@@ -817,6 +823,29 @@ mod tests {
             ..bare(name)
         });
         assert_eq!(shown(&streams), [FACTS, FACTS]);
+    }
+
+    #[test]
+    fn a_file_is_known_by_all_of_its_name() {
+        let named = |name: &str| {
+            let mut format = format(name, FormatKind::Muxed);
+            format.url = url(&format!("https://cdn.example.com/{name}"));
+            (format.width, format.height) = (None, None);
+            (format.tbr_kbps, format.filesize) = (None, None);
+            format
+        };
+        let links = [
+            "talk-part-one-1080p-final.mp4",
+            "talk-part-two-1080p-final.mp4",
+            "Talk%20one.mp4",
+            "%C6%90y%C9%9B%20Bm%20360p.mp4",
+        ];
+        let offer = offer(&media(links.map(named).to_vec()));
+        let names: Vec<&str> = offer.formats().iter().map(|f| f.format.as_ref()).collect();
+        assert_eq!(
+            names,
+            [links[0], links[1], "Talk one.mp4", "Ɛyɛ Bm 360p.mp4"]
+        );
     }
 
     #[test]

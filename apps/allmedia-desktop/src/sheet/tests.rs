@@ -15,7 +15,7 @@ use gpui::{
     div, point, prelude::*, px, size,
 };
 
-use super::*;
+use super::{names::Names, *};
 use crate::{
     theme::{
         BORDER, CONTROL_LG, PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, SP_12, TABLE_ROW_H,
@@ -206,6 +206,7 @@ fn format(id: &str) -> FormatOffer {
         quality: Some("1080p".into()),
         kind: FormatKind::Muxed,
         format: "MP4 · H.264 · AAC".into(),
+        names: None,
         bitrate_kbps: Some(4500),
         size: Size::Exact(200 * MB),
         reason: None,
@@ -363,6 +364,41 @@ fn what_a_sheet_offers_is_new_as_it_comes_up_and_as_it_changes(cx: &mut TestAppC
         sheet.set_offer(one(&["b"]), cx);
         assert!(sheet.since() >= before);
     });
+}
+
+#[gpui::test]
+fn names_that_are_too_long_stay_apart_and_have_a_tooltip(cx: &mut TestAppContext) {
+    let links = [
+        "talk-part-one-1080p-final.mp4",
+        "talk-part-two-1080p-final.mp4",
+        "Talk%20one.mp4",
+    ];
+    let names = Rc::new(Names::new(&links));
+    let mut offer = one(&["a", "b", "c"]);
+    for (format, name) in formats(&mut offer).iter_mut().zip(names.whole()) {
+        (format.quality, format.bitrate_kbps) = (None, None);
+        format.format = name.clone();
+        format.names = Some(names.clone());
+    }
+    let mut sheet = open(offer, cx);
+    sheet.keys("tab space");
+    let [first, second, third] = names.drawn() else {
+        panic!("three names, not {:?}", names.drawn());
+    };
+    assert!(first.starts_with('…') && first.contains("one"), "{first}");
+    assert!(
+        second.starts_with('…') && second.contains("two"),
+        "{second}"
+    );
+    assert_eq!(third, "Talk one.mp4", "there is room for it");
+
+    // The pointer rests on the first name.
+    let row = sheet.bounds("format 0");
+    let at = point(row.center().x, row.center().y);
+    sheet.cx.simulate_mouse_move(at, None, Modifiers::default());
+    sheet.cx.executor().advance_clock(Duration::from_secs(1));
+    sheet.cx.run_until_parked();
+    sheet.bounds("tip talk-part-one-1080p-final.mp4");
 }
 
 #[gpui::test]

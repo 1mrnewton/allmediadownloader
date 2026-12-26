@@ -10,6 +10,7 @@
 
 mod choice;
 mod list;
+mod names;
 mod offer;
 mod parts;
 mod scrollbar;
