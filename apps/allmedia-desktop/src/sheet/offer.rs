@@ -808,11 +808,9 @@ fn title(info: &MediaInfo) -> SharedString {
     one_line(&info.title).unwrap_or_else(|| short_link(&info.webpage_url))
 }
 
-/// A link that stands for a title. Its login and what comes after its `?` are
-/// left out: they may be a key, and not for everybody's eyes.
+/// A link that stands for a title.
 fn short_link(link: &Url) -> SharedString {
-    let bare = allmedia_log::bare_link(link.as_str());
-    format::middle(bare.trim_end_matches('/')).into()
+    format::middle(links::bare(link).trim_end_matches('/')).into()
 }
 
 fn duration(info: &MediaInfo) -> Option<Duration> {
@@ -1277,6 +1275,11 @@ mod tests {
             (
                 "https://onedrive.live.com/?cid=A1&id=A1%2142&authkey=hunter2",
                 "onedrive.live.com",
+            ),
+            // Not every `:` and `@` is a part of a login.
+            (
+                "https://media.example:8443/@ann/one.mp4?token=hunter2",
+                "media.example:8443/…/one.mp4",
             ),
         ] {
             let mut page = media(Vec::new());

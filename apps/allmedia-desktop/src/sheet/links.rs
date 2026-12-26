@@ -14,6 +14,37 @@ use crate::format;
 /// ".../talk.mp4/file".
 const SAYS_NOTHING: [&str; 3] = ["file", "view", "download"];
 
+/// What may be shown of a link: not its login, nor what comes after its `?` or
+/// `#`. They may be a key, and not for everybody's eyes.
+pub(super) fn bare(link: &Url) -> String {
+    let mut link = link.clone();
+    // These fail for a link that can't have a login.
+    let _ = link.set_username("");
+    let _ = link.set_password(None);
+    link.set_query(None);
+    link.set_fragment(None);
+    without_logins(link.as_str())
+}
+
+/// A link without the login of another one in its path:
+/// ".../2026/https://ama:secret@a.example/talk".
+fn without_logins(link: &str) -> String {
+    let mut is_host = true;
+    let parts = link.split('/').map(|part| {
+        let shown = if is_host {
+            part.rsplit('@').next().unwrap_or(part)
+        } else {
+            part
+        };
+        // Between a scheme and its host there is nothing but slashes.
+        if !part.is_empty() {
+            is_host = part.ends_with(':');
+        }
+        shown
+    });
+    parts.collect::<Vec<_>>().join("/")
+}
+
 pub(super) struct Title {
     pub(super) short: SharedString,
     /// The link without its scheme, for the tooltip. Its login and what comes
@@ -67,7 +98,7 @@ struct Link {
 
 impl Link {
     fn of(link: &Url) -> Self {
-        let bare = allmedia_log::bare_link(link.as_str());
+        let bare = bare(link);
         let whole = bare.split_once("://").map_or(&*bare, |(_, rest)| rest);
         let whole = whole.strip_prefix("www.").unwrap_or(whole);
         let whole = whole.trim_end_matches('/').to_owned();
@@ -253,6 +284,51 @@ mod tests {
             short(&[&one, &two]),
             [&one, &two].map(|link| link.trim_start_matches("https://"))
         );
+    }
+
+    #[test]
+    fn a_port_and_an_at_are_no_login() {
+        let titles = read(&[
+            "https://media.example:8443/@ann/one.mp4",
+            "https://media.example:8443/@ann/two.mp4",
+            "https://cdn.example/three.mp4?t=1:2&by=a@b",
+            "https://cdn.example/four.mp4?t=1:2&by=a@b",
+            "https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:abc/bafkone@jpeg",
+            "https://bob:hunter2@media.example:8443/@bob/",
+        ]);
+        assert_eq!(
+            titles,
+            [
+                ("one.mp4", "media.example:8443/@ann/one.mp4"),
+                ("two.mp4", "media.example:8443/@ann/two.mp4"),
+                ("three.mp4", "cdn.example/three.mp4"),
+                ("four.mp4", "cdn.example/four.mp4"),
+                (
+                    "cdn.bsky.app/…/bafkone@jpeg",
+                    "cdn.bsky.app/img/feed_fullsize/plain/did:plc:abc/bafkone@jpeg"
+                ),
+                ("media.example/@bob", "media.example:8443/@bob"),
+            ]
+            .map(|(short, whole)| (short.to_owned(), whole.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_link_in_a_path_loses_its_login_too() {
+        for (link, bare_link) in [
+            (
+                "https://a.example/2026/https://bob:hunter2@b.example/@ann/talk?key=hunter2",
+                "https://a.example/2026/https://b.example/@ann/talk",
+            ),
+            (
+                "https://a.example/https:/hunter2@b.example:81/talk",
+                "https://a.example/https:/b.example:81/talk",
+            ),
+            ("https://bob:hunter2@[::1]:81/", "https://[::1]:81/"),
+            ("magnet:?xt=urn:btih:hunter2", "magnet:"),
+        ] {
+            assert_eq!(bare(&Url::parse(link).unwrap()), bare_link);
+        }
     }
 
     #[test]
