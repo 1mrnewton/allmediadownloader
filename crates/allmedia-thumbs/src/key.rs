@@ -1,0 +1,203 @@
+//! By what a picture is known: a hash, so that no link is written to disk.
+//!
+//! Two links may lead to one file only if they name the same picture. A path
+//! does not tell: `/photo.jpg?id=5` and `/render.jpg?src=/a.png` look like
+//! names of files and are not, and `?width=640` is another picture than
+//! `?width=80`. A wrong picture in the list is worse than one fetched twice.
+//!
+//! So the whole link is hashed, with one exception. If the query is a
+//! signature of one of the kinds below *and nothing else*, the path alone
+//! names the picture: these kinds only say who may read it and until when. The
+//! same picture then keeps its file when a site signs the link anew. Names
+//! that mean a signature on one site and something else on another (`s`,
+//! `token`, `sig`, `expires` alone) are no reason to leave a query out.
+
+use std::fmt;
+
+use allmedia_net::Url;
+use ring::digest::{SHA256, digest};
+
+/// The kinds of signed links whose query says nothing about the file: the
+/// names that have to be there, and those that may be.
+const SIGNATURES: [(&[&str], &[&str]); 5] = [
+    // Amazon S3 and everything that speaks its language.
+    (
+        &["x-amz-signature", "x-amz-credential"],
+        &[
+            "x-amz-algorithm",
+            "x-amz-date",
+            "x-amz-expires",
+            "x-amz-security-token",
+            "x-amz-signedheaders",
+        ],
+    ),
+    // Google Cloud Storage.
+    (
+        &["x-goog-signature", "x-goog-credential"],
+        &[
+            "x-goog-algorithm",
+            "x-goog-date",
+            "x-goog-expires",
+            "x-goog-signedheaders",
+        ],
+    ),
+    // The older kind of S3.
+    (&["signature", "awsaccesskeyid", "expires"], &[]),
+    // Amazon CloudFront.
+    (&["signature", "key-pair-id"], &["expires", "policy"]),
+    // The servers TikTok keeps its pictures on.
+    (&["x-signature", "x-expires"], &[]),
+];
+
+/// The name of a picture: the SHA-256 of its link.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Key([u8; 32]);
+
+impl Key {
+    pub(crate) fn of(url: &Url) -> Self {
+        let mut link = url.clone();
+        // No server gets to see it.
+        link.set_fragment(None);
+        if is_only_signed(&link) {
+            link.set_query(None);
+        }
+        let mut key = [0; 32];
+        key.copy_from_slice(digest(&SHA256, link.as_str().as_bytes()).as_ref());
+        Self(key)
+    }
+
+    /// Reads what `Display` writes.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let text = text.as_bytes();
+        if text.len() != 64 {
+            return None;
+        }
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let mut key = [0; 32];
+        for (byte, pair) in key.iter_mut().zip(text.chunks_exact(2)) {
+            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        }
+        Some(Self(key))
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// Whether the query of `url` is a signature and nothing else.
+fn is_only_signed(url: &Url) -> bool {
+    let names: Vec<String> = url
+        .query_pairs()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    let has = |name: &&str| names.iter().any(|n| n == name);
+    SIGNATURES.iter().any(|(needed, others)| {
+        needed.iter().all(|name| has(name))
+            && names
+                .iter()
+                .all(|name| needed.contains(&name.as_str()) || others.contains(&name.as_str()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(link: &str) -> Key {
+        Key::of(&Url::parse(link).unwrap())
+    }
+
+    #[test]
+    fn is_the_sha256_of_the_link() {
+        // printf https://i.example/a.jpg | shasum -a 256
+        assert_eq!(
+            key("https://i.example/a.jpg#top").to_string(),
+            "5bafc698d7b0f8600f0ab5744642d5130dba2ad2e9887b5c837cdb4fa0dd7e3a"
+        );
+    }
+
+    #[test]
+    fn a_new_signature_is_no_new_picture() {
+        let plain = key("https://i.example/a.jpg");
+        for query in [
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F1&X-Amz-Date=20261226T000000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=ab",
+            "X-Amz-Security-Token=t&X-Amz-Credential=other&X-Amz-Signature=cd",
+            "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=c&X-Goog-Date=1&X-Goog-Expires=2&X-Goog-SignedHeaders=host&X-Goog-Signature=ef",
+            "AWSAccessKeyId=AK&Expires=1&Signature=s%3D",
+            "Expires=1&Signature=s&Key-Pair-Id=K",
+            "Policy=p&Signature=s&Key-Pair-Id=K",
+            "x-expires=1798243200&x-signature=mfB%2B",
+        ] {
+            assert_eq!(key(&format!("https://i.example/a.jpg?{query}")), plain);
+            let other = key(&format!("https://i.example/b.jpg?{query}"));
+            assert_ne!(other, plain, "{query}");
+        }
+    }
+
+    #[test]
+    fn two_pictures_never_share_a_file() {
+        let links = [
+            "https://i.example/a.jpg",
+            "http://i.example/a.jpg",
+            "https://i.example:8443/a.jpg",
+            "https://me:pass@i.example/a.jpg",
+            "https://i.example/A.jpg",
+            "https://i.example/a.jpg/",
+            "https://i.example/a.jpg?id=5",
+            "https://i.example/a.jpg?id=6",
+            "https://i.example/a.jpg?ID=6",
+            "https://i.example/a.jpg?src=/a/1.jpg",
+            "https://i.example/a.jpg?width=640&s=1f",
+            "https://i.example/a.jpg?width=80&s=1f",
+            // These name a picture on some sites.
+            "https://i.example/a.jpg?s=80",
+            "https://i.example/a.jpg?token=1",
+            "https://i.example/a.jpg?token=2",
+            "https://i.example/a.jpg?expires=1",
+            "https://i.example/a.jpg?signature=1",
+            "https://i.example/a.jpg?x-expires=1",
+            // Signed, and something else.
+            "https://i.example/a.jpg?x-expires=1&x-signature=2&id=5",
+            "https://i.example/a.jpg?x-expires=1&x-signature=2&id=6",
+            "https://i.example/a.jpg?AWSAccessKeyId=A&Expires=1&Signature=s&versionId=1",
+            "https://i.example/a.jpg?AWSAccessKeyId=A&Expires=1&Signature=s&versionId=2",
+            // The needed parts of two kinds make none.
+            "https://i.example/a.jpg?x-signature=2&X-Amz-Credential=1",
+        ];
+        for (n, link) in links.iter().enumerate() {
+            for other in &links[..n] {
+                assert_ne!(key(link), key(other), "{link} {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn is_read_as_it_is_written() {
+        let one = key("https://i.example/a.jpg");
+        let text = one.to_string();
+        assert_eq!(Key::parse(&text), Some(one));
+        for wrong in [
+            "",
+            &text[1..],
+            &format!("{text}0"),
+            &text.to_uppercase(),
+            &format!("g{}", &text[1..]),
+            &format!("é{}", &text[2..]),
+        ] {
+            assert_eq!(Key::parse(wrong), None, "{wrong}");
+        }
+    }
+}
