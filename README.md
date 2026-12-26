@@ -44,9 +44,11 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-torrent` | BitTorrent: `.torrent` files, magnet links, trackers, the peer protocol, pieces on disk |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
+| `crates/allmedia-settings` | The settings as plain data: defaults, limits, categories and the schedule, no I/O |
 | `crates/allmedia-ipc` | One running app: a lock and a local socket that hands links to it |
 | `crates/allmedia-cookies` | Cookies you hand over, per site: `cookies.txt` files and a small jar |
 | `crates/allmedia-log` | The log file of the apps, and crash reports kept on this computer |
+| `crates/allmedia-notify` | System notifications, and keeping the computer awake |
 | `crates/allmedia-testkit` | Local test server used by the tests |
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
