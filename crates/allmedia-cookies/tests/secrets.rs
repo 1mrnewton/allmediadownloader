@@ -102,23 +102,65 @@ fn not_in_what_is_said_about_bad_json() {
     for json in [
         format!(r#""{SECRET}""#),
         format!(r#"{{"value":"{SECRET}"}}"#),
-        format!(r#"["{SECRET}"]"#),
         format!(r#"[{SECRET}]"#),
-        format!(r#"[{{"secure":"{SECRET}"}}]"#),
-        format!(r#"[{{"expirationDate":"{SECRET}"}}]"#),
-        format!(r#"[{{"partitionKey":"{SECRET}"}}]"#),
-        format!(r#"[{{"value":"{SECRET}","value":"{SECRET}"}}]"#),
+        format!(r#"["{SECRET}" "{SECRET}"]"#),
         format!(r#"[{{{cookie},"value":"{SECRET}"#),
         format!("[{{{cookie},\"value\":\"{SECRET}\n\"}}]"),
-        format!(r#"[{{{cookie},"value":["{SECRET}"]}}]"#),
     ] {
         error(&CookieList::from_browser_json(json.as_bytes()).unwrap_err());
     }
-    // One that can be read, and is refused.
-    let json = format!(r#"[{{{cookie},"value":"{SECRET}"}}]"#);
-    let list = CookieList::from_browser_json(json.as_bytes()).unwrap();
-    assert_eq!(list.refused_count(), 1);
-    debug(&list);
+}
+
+/// The list can be read, and the one cookie in it is refused.
+#[test]
+fn not_in_what_is_said_about_a_refused_cookie() {
+    let refused = |cookie: &str| {
+        let json = format!("[{cookie}]");
+        let list = CookieList::from_browser_json(json.as_bytes()).unwrap();
+        assert_eq!(list.cookies(), [], "{cookie}");
+        assert_eq!(list.refused_count(), 1, "{cookie}");
+        debug(&list);
+        for refused in list.refused() {
+            shown(refused);
+            shown(&refused.place);
+            shown(&refused.reason);
+        }
+        error(&list.import_for(SECRET).unwrap_err());
+    };
+    refused(&format!(r#""{SECRET}""#));
+    refused(&format!(r#"["{SECRET}"]"#));
+    refused(&format!(r#"{{"{SECRET}":"{SECRET}"}}"#));
+    refused(&format!(r#"{{"value":"{SECRET}","value":"{SECRET}"}}"#));
+
+    // A whole one, with the secret in each field: as a text where there is
+    // none, in a list, in an object, and cut in the middle of a character.
+    let fields = [
+        ("name", r#""sid""#),
+        ("value", r#""made-up""#),
+        ("domain", r#"".example.com""#),
+        ("hostOnly", "false"),
+        ("path", r#""/""#),
+        ("secure", "true"),
+        ("httpOnly", "true"),
+        ("session", "false"),
+        ("expirationDate", "1893456000"),
+        ("partitionKey", "null"),
+    ];
+    for (wrong, _) in fields {
+        for value in [
+            format!(r#""{SECRET};""#),
+            format!(r#"["{SECRET}"]"#),
+            format!(r#"{{"{SECRET}":"{SECRET}"}}"#),
+            format!(r#"{{"topLevelSite":"{SECRET}"}}"#),
+            format!(r#""{SECRET}\ud83d""#),
+        ] {
+            let cookie = fields.map(|(field, right)| {
+                let value = if field == wrong { &value } else { right };
+                format!(r#""{field}":{value}"#)
+            });
+            refused(&format!("{{{}}}", cookie.join(",")));
+        }
+    }
 }
 
 #[test]

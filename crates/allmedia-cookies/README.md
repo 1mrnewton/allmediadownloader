@@ -73,8 +73,12 @@ assert_eq!(cookies[0].domain(), "example.com");
 # Ok::<(), allmedia_cookies::Error>(())
 ```
 
-- Every field the browsers always give has to be there. Only
-  `expirationDate` may be missing, and it is ignored for a session cookie.
+- Every field the browsers always give has to be there, and of the kind they
+  give it. Only `expirationDate` may be missing, and it is ignored for a session
+  cookie.
+- **A cookie that breaks a rule refuses only itself.** It is reported by its
+  place in the list, with a reason and without a word of what is in it. Only
+  what is no JSON list at all is an error.
 - `sameSite` is ignored. It is about requests that one site makes to another,
   and a download is the user's own.
 - A cookie with a `partitionKey` was stored while its site was shown inside
