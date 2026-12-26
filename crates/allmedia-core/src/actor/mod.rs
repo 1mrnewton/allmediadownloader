@@ -159,6 +159,21 @@ impl Entry {
         !self.meta.released && !saved().is_some_and(|saved| saved.is_not_at(part))
     }
 
+    /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
+    /// without its number of bytes only when the folder was not there
+    /// (`finished`).
+    fn out_of_reach(&self) -> Option<u64> {
+        let has_begun = matches!(
+            self.rec.state,
+            JobState::Downloading | JobState::Finalizing | JobState::Completed
+        );
+        if has_begun || self.rec.downloaded > 0 {
+            return None;
+        }
+        let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
+        Some(saved.downloaded()).filter(|bytes| *bytes > 0)
+    }
+
     /// Told to pause, and its download has not stopped yet.
     fn is_stopping(&self) -> bool {
         self.run.as_ref().is_some_and(|r| r.pause_requested)
@@ -759,6 +774,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .filter(|label| !label.is_empty()),
             failure: meta.failure.filter(|_| has_failed),
             disk_full: meta.disk_full.filter(|_| has_failed),
+            out_of_reach: entry.out_of_reach(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {

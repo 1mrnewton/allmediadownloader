@@ -114,6 +114,7 @@ impl Setup {
             let failed = job(&self.core, id).await;
             assert_eq!(failed.details.failure, Some(kind));
             assert_eq!(failed.downloaded, 0, "{failed:?}");
+            assert_eq!(failed.details.out_of_reach, None);
             assert_eq!(self.files(), [""; 0]);
             self.restart().await;
         }
@@ -169,6 +170,7 @@ async fn a_folder_that_was_deleted_before_a_download_stopped_for_another_reason(
             for _ in 0..2 {
                 let stopped = job(&s.core, id).await;
                 assert_eq!(stopped.downloaded, 0, "{path}: {stopped:?}");
+                assert_eq!(stopped.details.out_of_reach, None);
                 assert_eq!(s.files(), [""; 0]);
                 s.restart().await;
             }
@@ -187,7 +189,8 @@ async fn a_folder_that_was_deleted_before_a_download_stopped_for_another_reason(
 }
 
 /// Deleted while it is paused, or on a disk that is not connected: nobody can
-/// tell which. So nothing is claimed, and nothing is thrown away.
+/// tell which. So no progress is claimed, nothing is thrown away, and the job
+/// says so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
     for path in ["/file.bin", "/watch/1"] {
@@ -209,8 +212,9 @@ async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
             s.core.resume(id).await.unwrap();
             let (failed, reason) = wait_for_failure(&s.core, id).await;
             assert_eq!(failed.downloaded, 0, "{path}: {reason}");
+            assert_eq!(failed.details.out_of_reach, Some(had), "{path}");
             s.restart().await;
-            assert_eq!(job(&s.core, id).await.downloaded, 0);
+            assert_eq!(job(&s.core, id).await, failed);
         }
 
         std::fs::remove_file(s.downloads()).unwrap();
@@ -219,8 +223,10 @@ async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
         s.core.resume(id).await.unwrap();
         let (failed, _) = wait_for_failure(&s.core, id).await;
         assert_eq!(failed.downloaded, had, "{path}");
+        assert_eq!(failed.details.out_of_reach, None);
         s.links_live();
         s.completes(id).await;
+        assert_eq!(job(&s.core, id).await.details.out_of_reach, None);
         assert_eq!(s.files().len(), 1, "{:?}", s.files());
         s.core.shutdown().await.unwrap();
     }

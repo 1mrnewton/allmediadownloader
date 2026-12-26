@@ -599,7 +599,7 @@ impl Actor {
                     }
                     OnDisk::Gone => update = resume_update(total, None),
                     // The record of it stays: the folder may be back at the
-                    // next try, with its disk.
+                    // next try, with its disk. See `Entry::out_of_reach`.
                     OnDisk::Away => update.downloaded = 0,
                 }
             }

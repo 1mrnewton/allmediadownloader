@@ -300,9 +300,9 @@ pub struct JobView {
     /// by now ([`FailureKind::FileChanged`]), or the partial file was
     /// deleted, alone or with its folder.
     ///
-    /// It is 0 too after a try that failed while the folder was not there.
-    /// If that comes back with what was in it, because it was on a disk that
-    /// was not connected, a later try goes on from there all the same.
+    /// It is 0 too after a try that failed while the folder was not there,
+    /// but then the job may not have lost anything: see
+    /// [`JobDetails::out_of_reach`].
     pub downloaded: u64,
     /// Unix milliseconds.
     pub created_at: i64,
@@ -339,6 +339,14 @@ pub struct JobDetails {
     /// needed and how much there was, to say what to free
     /// ([`DiskFull::missing`]). What was downloaded is kept.
     pub disk_full: Option<DiskFull>,
+    /// What an earlier try has saved, in bytes, if the folder it is in was
+    /// not there at the last try. [`JobView::downloaded`] is 0 then.
+    ///
+    /// Nobody can tell whether the folder was deleted, or is on a disk that
+    /// is not connected. If it comes back with what was in it, the next try
+    /// goes on from there; if not, that starts over. So this is no progress
+    /// to promise, and no job to throw away as one that has nothing.
+    pub out_of_reach: Option<u64>,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
