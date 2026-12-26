@@ -297,7 +297,10 @@ fn push_link(link: &str, keep: Keep, out: &mut String) {
         let host_end = link.find(SLASHES).unwrap_or(link.len());
         let (host, path) = link.split_at(host_end);
         let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-        if !is_host(host) {
+        // From a report the values of headers go first, and one may have taken
+        // the end of a login with it.
+        let is_cut = keep == Keep::Host && host.contains('…');
+        if is_cut || !is_host(host) {
             out.push_str(keep.unknown());
             return;
         }
@@ -321,10 +324,9 @@ fn push_link(link: &str, keep: Keep, out: &mut String) {
 
 /// Whether this can be `host` or `host:port`. Anything else after a colon is
 /// a password with a `/`, `?` or `#` in it that cut the link short. With a `%`
-/// it is a link that was encoded as a whole, its login and query too. With a
-/// `…` its end was taken out before, which may have been that of a login.
+/// it is a link that was encoded as a whole, its login and query too.
 fn is_host(text: &str) -> bool {
-    if text.contains(['%', '…']) {
+    if text.contains('%') {
         return false;
     }
     match text.rsplit_once(':') {
