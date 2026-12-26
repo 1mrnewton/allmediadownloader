@@ -3,11 +3,12 @@
 
 use std::path::PathBuf;
 
+use allmedia_core::settings::{Change, Limit};
 use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use super::{
     parts::{is_narrow, note},
-    values::{Change, Limit, Row},
+    values::Row,
     view::{Ffmpeg, PathKind, SettingsEvent, SettingsView, Update},
     words::{Choices, System},
 };
@@ -118,7 +119,7 @@ impl SettingsView {
                 let control = Checkbox::new("scheduled", "Download only at set times", on)
                     .on_change(cx.listener(|view, on: &bool, window, cx| {
                         view.settle(window, cx);
-                        view.change(Change::Scheduled(*on), window, cx);
+                        view.change(Change::Scheduled(*on), cx);
                     }));
                 div()
                     .flex()
@@ -175,9 +176,14 @@ impl SettingsView {
             Row::SaveTo => FormRow::new(
                 "Save to",
                 path_field(
-                    Some(&values.save_to),
+                    Some(self.save_to()),
                     "",
-                    self.choose("choose folder", PathKind::Folder, Change::SaveTo, cx),
+                    self.choose(
+                        "choose folder",
+                        PathKind::Folder,
+                        |path| Change::SaveTo(Some(path)),
+                        cx,
+                    ),
                     t,
                 )
                 .max_w_full(),
@@ -283,9 +289,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Segmented {
         Segmented::new(id, T::labels(), value.place()).on_change(cx.listener(
-            move |view, ix: &usize, window, cx| {
+            move |view, ix: &usize, _, cx| {
                 if let Some(chosen) = T::ALL.get(*ix) {
-                    view.change(change(*chosen), window, cx);
+                    view.change(change(chosen.clone()), cx);
                 }
             },
         ))
@@ -298,9 +304,8 @@ impl SettingsView {
         change: fn(bool) -> Change,
         cx: &mut Context<Self>,
     ) -> Checkbox {
-        Checkbox::new(label, label, on).on_change(
-            cx.listener(move |view, on: &bool, window, cx| view.change(change(*on), window, cx)),
-        )
+        Checkbox::new(label, label, on)
+            .on_change(cx.listener(move |view, on: &bool, _, cx| view.change(change(*on), cx)))
     }
 
     /// A checkbox that switches a number on, with its field in the same line.
@@ -313,8 +318,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> FormRow {
         let value = move |view: &Self| match row {
-            Row::LimitUpload => view.values.limit_upload,
-            _ => view.values.limit_download,
+            Row::LimitUpload => view.wanted().limit_upload,
+            _ => view.wanted().limit_download,
         };
         let checkbox = Checkbox::new(label, label, limit.on).on_change(cx.listener(
             move |view, on: &bool, window, cx| {
@@ -324,7 +329,7 @@ impl SettingsView {
                     on: *on,
                     ..value(view)
                 };
-                view.change(change(limit), window, cx);
+                view.change(change(limit), cx);
             },
         ));
         FormRow::new(
@@ -410,8 +415,8 @@ impl SettingsView {
             .when(!is_automatic, |buttons| {
                 buttons.child(
                     IconButton::new("find ffmpeg", "close", "Find it automatically").on_press(
-                        cx.listener(|view, _, window, cx| {
-                            view.change(Change::Ffmpeg(None), window, cx);
+                        cx.listener(|view, _, _, cx| {
+                            view.change(Change::Ffmpeg(None), cx);
                         }),
                     ),
                 )

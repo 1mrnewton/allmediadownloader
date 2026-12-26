@@ -2,14 +2,16 @@
 
 use std::path::PathBuf;
 
-use crate::{
-    paths::Paths,
-    settings::{Category, Days, Facts, Ffmpeg, Row, SettingsValues, Slot, Time, Update},
+use allmedia_core::{
+    Settings,
+    settings::{Category, Change, Days, Limit, SPEED, Slot, Time},
 };
+
+use crate::settings::{Facts, Ffmpeg, Row, Update};
 
 /// What the window is opened with.
 pub(crate) struct Sample {
-    pub(crate) values: SettingsValues,
+    pub(crate) values: Settings,
     pub(crate) facts: Facts,
     pub(crate) hidden: Vec<Row>,
 }
@@ -18,13 +20,19 @@ impl Sample {
     /// As the app would open it for the first time.
     pub(crate) fn new() -> Self {
         Self {
-            values: SettingsValues::new(Paths::detect().downloads),
+            values: Settings::default(),
             facts: Facts {
                 version: env!("CARGO_PKG_VERSION").into(),
                 update: Update::NotChecked,
                 ffmpeg: found("/opt/homebrew/bin/ffmpeg"),
             },
             hidden: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set(&mut self, change: Change) {
+        if let Err(e) = self.values.apply(change) {
+            eprintln!("{e}");
         }
     }
 }
@@ -63,7 +71,7 @@ pub(crate) const STATES: &[State] = &[
     }),
     ("other-file", |sample| {
         let path = PathBuf::from("/Applications/Utilities/Video Tools.app/Contents/MacOS/convert");
-        sample.values.ffmpeg = Some(path.clone());
+        sample.set(Change::Ffmpeg(Some(path.clone())));
         sample.facts.ffmpeg = Ffmpeg::OtherFile { path };
     }),
     ("by-system", |sample| {
@@ -98,14 +106,9 @@ pub(crate) const STATES: &[State] = &[
     }),
     // Everything switched on, with the longest texts there are.
     ("full", |sample| {
-        let values = &mut sample.values;
-        values.limit_download.on = true;
-        values.limit_upload.on = true;
-        values.limit_download.kbs = 999_999;
-        values.scheduled = true;
-        values.times = times();
-        values.save_to = "/Volumes/Media Archive/Conference recordings/2026/Keynotes".into();
-        values.then_run = "/usr/local/bin/tag-and-sort --quiet --library \"Media Archive\"".into();
+        let limit = |kbs| Limit { on: true, kbs };
+        let folder = "/Volumes/Media Archive/Conference recordings/2026/Keynotes";
+        let command = "/usr/local/bin/tag-and-sort --quiet --library \"Media Archive\"";
         let lectures = Category {
             name: "Lectures and recorded talks".into(),
             types: ["mp4", "mkv"].map(str::to_owned).into(),
@@ -113,25 +116,37 @@ pub(crate) const STATES: &[State] = &[
                 .map(str::to_owned)
                 .into(),
             folder: Some("/Volumes/Media Archive/Lectures and recorded talks/2026".into()),
-            ..Category::new()
+            ..Category::default()
         };
-        values.categories.insert(0, lectures);
+        let mut categories = sample.values.categories.clone();
+        categories.insert(0, lectures);
+        for change in [
+            Change::LimitDownload(limit(*SPEED.end())),
+            Change::LimitUpload(limit(256)),
+            Change::Scheduled(true),
+            Change::Times(times()),
+            Change::SaveTo(Some(folder.into())),
+            Change::ThenRun(command.into()),
+            Change::Categories(categories),
+        ] {
+            sample.set(change);
+        }
     }),
     ("times", |sample| {
-        sample.values.scheduled = true;
-        sample.values.times = times();
+        sample.set(Change::Scheduled(true));
+        sample.set(Change::Times(times()));
     }),
     // Two rows that overlap and do not agree.
     ("clash", |sample| {
-        sample.values.scheduled = true;
-        sample.values.times = times();
-        sample.values.times[1].days = Days::EVERY;
+        let mut times = times();
+        times[1].days = Days::EVERY;
+        sample.set(Change::Scheduled(true));
+        sample.set(Change::Times(times));
     }),
     // The schedule is on and says nothing, and all categories are gone.
     ("empty", |sample| {
-        sample.values.scheduled = true;
-        sample.values.times.clear();
-        sample.values.categories.clear();
+        sample.set(Change::Scheduled(true));
+        sample.set(Change::Categories(Vec::new()));
     }),
     // Only what the core can do already: most of the rows are hidden.
     ("few", |sample| {

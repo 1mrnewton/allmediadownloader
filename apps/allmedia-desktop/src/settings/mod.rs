@@ -1,10 +1,10 @@
 //! The settings window (section 5.13 of the design system).
 //!
-//! [`SettingsValues`] is everything that can be set, as plain data with its
-//! defaults and limits. [`SettingsView`] is the root view of the window: it
-//! shows them, and with each change the user makes it emits one
-//! [`SettingsEvent`]. The owner can take a change back with
-//! [`SettingsView::refuse`]. The window knows nothing of the core.
+//! [`allmedia_core::settings`] is everything that can be set, as plain data
+//! with its defaults and limits. [`SettingsView`] is the root view of the
+//! window: it shows them, and with each change the user wants it emits one
+//! [`SettingsEvent`]. The owner answers each with [`SettingsView::confirm`] or
+//! [`SettingsView::refuse`], and only then something else is shown.
 //!
 //! `cargo run -p allmedia-desktop --example settings` shows it.
 
@@ -12,7 +12,6 @@
 // this when the app does.
 #![allow(dead_code)]
 
-mod categories;
 mod category_table;
 mod dialog;
 mod licences;
@@ -24,21 +23,15 @@ mod rows;
 mod schedule;
 #[cfg(test)]
 mod tests;
-mod times;
 mod values;
 mod view;
 mod words;
 
 #[allow(unused_imports)] // As above.
 pub(crate) use {
-    categories::{Category, category_of, standard},
-    times::{Days, Slot, Time, slot_at},
-    values::{
-        AskQuality, Change, ChangeId, Density, Limit, OnClose, Row, SettingsValues, WhenAllDone,
-        WhenDone,
-    },
+    values::{ChangeId, Row},
     view::{
-        Facts, Ffmpeg, Options, PathKind, PickPath, SettingsEvent, SettingsView, Update,
+        Facts, Ffmpeg, Options, PathKind, PickPath, SettingsEvent, SettingsView, Update, save_to,
         system_picker, window_options,
     },
 };

@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use allmedia_core::settings;
 use gpui::{
     App, Div, FontFeatures, FontWeight, Global, Hsla, WindowAppearance, div, prelude::*, px, rgb,
     rgba,
@@ -272,6 +273,16 @@ impl ThemeChoice {
             Some("light") => Self::Light,
             Some("dark") => Self::Dark,
             _ => Self::System,
+        }
+    }
+
+    /// What the user chose in the settings. The environment has the last word,
+    /// for one run.
+    pub(crate) fn or(self, chosen: settings::ThemeChoice) -> Self {
+        match (self, chosen) {
+            (Self::System, settings::ThemeChoice::Light) => Self::Light,
+            (Self::System, settings::ThemeChoice::Dark) => Self::Dark,
+            (forced, _) => forced,
         }
     }
 

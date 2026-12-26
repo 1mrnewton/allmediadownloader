@@ -7,32 +7,59 @@ use std::{
     rc::Rc,
 };
 
+use allmedia_core::{
+    Settings,
+    settings::{
+        AskQuality, Change, Days, Density, Limit, OnClose, Quality, Slot, ThemeChoice, Time,
+        WhenAllDone, WhenDone, standard,
+    },
+};
 use gpui::{
-    Bounds, ClipboardItem, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    MouseButton, Pixels, Point, Task, TestAppContext, VisualTestContext, point, px, size,
+    App, Bounds, ClipboardItem, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, MouseButton, Pixels, Point, Task, TestAppContext, VisualTestContext, Window, point,
+    px, size,
 };
 
-use super::{dialog::CategoryDialog, values::ChangeId, *};
+use super::{dialog::CategoryDialog, *};
 use crate::{
     input,
-    sheet::Preset,
-    theme::{
-        FONT_UI, KeyboardNav, ReduceMotion, SETTINGS_DEFAULT, SETTINGS_MIN, Theme, ThemeChoice,
-    },
+    theme::{FONT_UI, KeyboardNav, ReduceMotion, SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
 };
 
 struct Harness<'a> {
     cx: &'a mut VisualTestContext,
     view: Entity<SettingsView>,
     events: Rc<RefCell<Vec<SettingsEvent>>>,
+    owner: Rc<Owner>,
     /// What the next picker gives back.
     picks: Rc<RefCell<Option<PathBuf>>>,
     /// How often a picker was opened.
     pickers: Rc<Cell<usize>>,
 }
 
-fn values() -> SettingsValues {
-    SettingsValues::new("/downloads".into())
+/// Stands in for the core: it has the settings and makes the changes.
+struct Owner {
+    settings: RefCell<Settings>,
+    /// It takes its time. The test gives the answers.
+    waits: Cell<bool>,
+}
+
+impl Owner {
+    /// Makes a change, as the core does before it answers.
+    fn make(&self, change: Change) -> Settings {
+        let mut settings = self.settings.borrow_mut();
+        settings.apply(change).unwrap();
+        settings.clone()
+    }
+}
+
+/// What a new install has, with these changes.
+fn values(changes: impl IntoIterator<Item = Change>) -> Settings {
+    let mut values = Settings::default();
+    for change in changes {
+        values.apply(change).unwrap();
+    }
+    values
 }
 
 fn facts() -> Facts {
@@ -44,17 +71,12 @@ fn facts() -> Facts {
 }
 
 fn open(row: Row, cx: &mut TestAppContext) -> Harness<'_> {
-    open_with(row, values(), Vec::new(), cx)
+    open_with(row, values([]), Vec::new(), cx)
 }
 
 /// A window at the section of `row`, and the first Tab in it: the nav has the
 /// focus.
-fn open_with(
-    row: Row,
-    values: SettingsValues,
-    hidden: Vec<Row>,
-    cx: &mut TestAppContext,
-) -> Harness<'_> {
+fn open_with(row: Row, values: Settings, hidden: Vec<Row>, cx: &mut TestAppContext) -> Harness<'_> {
     cx.update(|cx| {
         cx.set_global(Theme::dark());
         cx.set_global(ReduceMotion(true));
@@ -64,6 +86,7 @@ fn open_with(
     let pickers: Rc<Cell<usize>> = Rc::default();
     let options = Options {
         font: FONT_UI,
+        downloads: "/downloads".into(),
         hidden,
         pick_path: Rc::new({
             let (picks, pickers) = (picks.clone(), pickers.clone());
@@ -73,15 +96,28 @@ fn open_with(
             }
         }),
     };
+    let owner = Rc::new(Owner {
+        settings: RefCell::new(values.clone()),
+        waits: Cell::new(false),
+    });
     let (view, cx) =
         cx.add_window_view(|window, cx| SettingsView::new(values, facts(), options, window, cx));
     let events = Rc::new(RefCell::new(Vec::new()));
-    let heard = events.clone();
+    let (heard, answers) = (events.clone(), owner.clone());
     cx.update(|window, cx| {
-        cx.subscribe(&view, move |_, event: &SettingsEvent, _| {
+        let heard = move |view: Entity<SettingsView>,
+                          event: &SettingsEvent,
+                          window: &mut Window,
+                          cx: &mut App| {
             heard.borrow_mut().push(event.clone());
-        })
-        .detach();
+            if let SettingsEvent::Changed { id, change } = event
+                && !answers.waits.get()
+            {
+                let now = answers.make(change.clone());
+                view.update(cx, |view, cx| view.confirm(*id, &now, window, cx));
+            }
+        };
+        window.subscribe(&view, cx, heard).detach();
         window.activate_window();
         view.update(cx, |view, cx| view.show(row, window, cx));
     });
@@ -89,6 +125,7 @@ fn open_with(
         cx,
         view,
         events,
+        owner,
         picks,
         pickers,
     };
@@ -178,7 +215,21 @@ impl Harness<'_> {
         changes.collect()
     }
 
-    /// The one change that was reported, taken back by the owner.
+    /// From now on no change is answered until the test does it.
+    fn wait(&mut self) {
+        self.owner.waits.set(true);
+    }
+
+    /// The owner makes a change that was reported.
+    fn confirm_id(&mut self, id: ChangeId, change: Change) {
+        let now = self.owner.make(change);
+        self.view.update_in(self.cx, |view, window, cx| {
+            view.confirm(id, &now, window, cx);
+        });
+        self.cx.run_until_parked();
+    }
+
+    /// The one change that was reported, refused by the owner.
     fn refuse(&mut self, reason: &'static str) {
         let reported = self.reported();
         let [(id, _)] = reported.as_slice() else {
@@ -194,9 +245,8 @@ impl Harness<'_> {
         self.cx.run_until_parked();
     }
 
-    fn values(&mut self) -> SettingsValues {
-        self.view
-            .read_with(self.cx, |view, _| view.values().clone())
+    fn values(&mut self) -> Settings {
+        self.view.read_with(self.cx, |view, _| view.values.clone())
     }
 
     fn field(&mut self, row: Row) -> (String, Option<String>) {
@@ -217,7 +267,7 @@ impl Harness<'_> {
     }
 
     fn names(&mut self) -> Vec<String> {
-        let list = self.values().categories;
+        let list = self.values().categories.clone();
         list.into_iter().map(|category| category.name).collect()
     }
 
@@ -264,12 +314,8 @@ fn slot(days: Days, start: &str, stop: &str, limit: Option<u32>) -> Slot {
     }
 }
 
-fn with_times(times: Vec<Slot>) -> SettingsValues {
-    SettingsValues {
-        scheduled: true,
-        times,
-        ..values()
-    }
+fn with_times(times: Vec<Slot>) -> Settings {
+    values([Change::Scheduled(true), Change::Times(times)])
 }
 
 // ---- keyboard -------------------------------------------------------------------
@@ -278,10 +324,14 @@ fn with_times(times: Vec<Slot>) -> SettingsValues {
 /// and the nav's one.
 #[gpui::test]
 fn tab_reaches_every_control_and_comes_round(cx: &mut TestAppContext) {
-    let mut all = with_times(vec![Slot::NEW]);
-    all.limit_download.on = true;
-    all.limit_upload.on = true;
-    all.ffmpeg = Some("/opt/ffmpeg".into());
+    let limit = Limit { on: true, kbs: 9 };
+    let all = values([
+        Change::Scheduled(true),
+        Change::Times(vec![Slot::NEW]),
+        Change::LimitDownload(limit),
+        Change::LimitUpload(limit),
+        Change::Ffmpeg(Some("/opt/ffmpeg".into())),
+    ]);
     let mut window = open_with(Row::Theme, all, Vec::new(), cx);
     window.resize(SETTINGS_MIN);
     let nav = window.focused();
@@ -358,7 +408,7 @@ fn downloads_are_set_with_keys_alone(cx: &mut TestAppContext) {
     let mut window = open(Row::SaveTo, cx);
     window.picks.replace(Some("/media".into()));
     window.keys("tab enter");
-    assert_eq!(window.changes(), [Change::SaveTo("/media".into())]);
+    assert_eq!(window.changes(), [Change::SaveTo(Some("/media".into()))]);
     // Tab selects what is there, so typing replaces it.
     window.keys("tab 5 tab");
     assert_eq!(window.changes(), [Change::DownloadsAtOnce(5)]);
@@ -389,7 +439,7 @@ fn media_and_speed_are_set_with_keys_alone(cx: &mut TestAppContext) {
     window.keys("tab enter down enter");
     assert_eq!(
         window.changes(),
-        [Change::DefaultQuality(Preset::UpTo(2160))]
+        [Change::DefaultQuality(Quality::UpTo(2160))]
     );
     window.keys("tab enter down enter");
     let [Change::Subtitles(Some(first))] = &window.changes()[..] else {
@@ -544,13 +594,10 @@ fn what_is_typed_counts_when_the_window_closes_or_goes_on(cx: &mut TestAppContex
 fn a_number_that_was_typed_goes_with_the_checkbox(cx: &mut TestAppContext) {
     let mut window = open_with(
         Row::LimitDownload,
-        SettingsValues {
-            limit_download: Limit {
-                on: true,
-                kbs: 1024,
-            },
-            ..values()
-        },
+        values([Change::LimitDownload(Limit {
+            on: true,
+            kbs: 1024,
+        })]),
         Vec::new(),
         cx,
     );
@@ -565,6 +612,7 @@ fn a_number_that_was_typed_goes_with_the_checkbox(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_refused_change_is_taken_back_with_its_reason(cx: &mut TestAppContext) {
     let mut window = open(Row::SaveTo, cx);
+    window.wait();
     // A field says it itself.
     window.click("connections");
     window.keys("secondary-a 2 0 tab");
@@ -581,7 +629,7 @@ fn a_refused_change_is_taken_back_with_its_reason(cx: &mut TestAppContext) {
     window.picks.replace(Some("/readonly".into()));
     window.keys("shift-tab shift-tab shift-tab enter");
     window.refuse("Nothing can be saved in this folder.");
-    assert_eq!(window.values().save_to, PathBuf::from("/downloads"));
+    assert_eq!(window.values().save_to, None);
     let shown = |window: &mut Harness, row| {
         let reason = window
             .view
@@ -607,20 +655,77 @@ fn a_refused_change_is_taken_back_with_its_reason(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_change_is_shown_once_it_is_made(cx: &mut TestAppContext) {
+    let mut window = open(Row::Theme, cx);
+    window.wait();
+    window.keys("tab right tab tab space");
+    let changes = window.reported();
+    let [(theme, dark), (motion, less)] = changes.as_slice() else {
+        panic!("two changes, not {changes:?}");
+    };
+    assert_eq!(window.values(), values([]), "nobody has made them");
+    window.confirm_id(*theme, dark.clone());
+    assert_eq!(window.values(), values([dark.clone()]));
+    window.confirm_id(*motion, less.clone());
+    assert_eq!(window.values(), values([dark.clone(), less.clone()]));
+    // The same is so of a select, which takes the choice by itself.
+    window.click("nav Media");
+    window.keys("tab enter down enter");
+    let changes = window.reported();
+    let chosen = |window: &mut Harness| {
+        window.view.read_with(window.cx, |view, cx| {
+            view.select(Row::AskQuality).read(cx).chosen()
+        })
+    };
+    assert_eq!(chosen(&mut window), 0);
+    let [(id, change)] = changes.as_slice() else {
+        panic!("one change, not {changes:?}");
+    };
+    window.confirm_id(*id, change.clone());
+    assert_eq!(chosen(&mut window), 1);
+}
+
+#[gpui::test]
+fn what_is_wanted_next_builds_on_what_has_no_answer_yet(cx: &mut TestAppContext) {
+    let limit = |on, kbs| Change::LimitDownload(Limit { on, kbs });
+    let on = values([limit(true, 1024)]);
+    let mut window = open_with(Row::LimitDownload, on, Vec::new(), cx);
+    window.wait();
+    window.click("download limit");
+    window.keys("up up shift-tab space");
+    let changes = window.reported();
+    let wanted: Vec<_> = changes.iter().map(|(_, change)| change.clone()).collect();
+    assert_eq!(
+        wanted,
+        [limit(true, 1088), limit(true, 1152), limit(false, 1152)]
+    );
+    // The answers come one by one, and the field never goes back.
+    for (id, change) in changes {
+        assert_eq!(window.field(Row::LimitDownload).0, "1152");
+        window.confirm_id(id, change);
+    }
+    assert_eq!(window.values(), values([limit(false, 1152)]));
+}
+
+#[gpui::test]
 fn an_answer_that_comes_late_leaves_the_newer_value(cx: &mut TestAppContext) {
     let mut window = open(Row::SaveTo, cx);
+    window.wait();
     window.click("connections");
     window.keys("secondary-a 2 0 enter secondary-a 1 2 enter");
     let ids: Vec<_> = window.reported().into_iter().map(|(id, _)| id).collect();
     window.refuse_id(ids[0], "Too many.");
-    assert_eq!(window.values().connections, 12);
+    assert_eq!(window.field(Row::Connections), ("12".into(), None));
     window.refuse_id(ids[1], "Still too many.");
-    assert_eq!(window.values().connections, 8, "neither of the two");
+    let old = ("8".into(), Some("Still too many.".into()));
+    assert_eq!(window.field(Row::Connections), old, "neither of the two");
+    assert_eq!(window.values().connections, 8);
 }
 
 #[gpui::test]
 fn an_answer_that_comes_late_leaves_what_is_being_typed(cx: &mut TestAppContext) {
     let mut window = open(Row::SaveTo, cx);
+    window.wait();
     window.click("connections");
     window.keys("secondary-a 2 0 enter secondary-a 1");
     window.refuse("Too many.");
@@ -628,7 +733,12 @@ fn an_answer_that_comes_late_leaves_what_is_being_typed(cx: &mut TestAppContext)
     assert_eq!(window.field(Row::Connections), typing);
     assert_eq!(window.values().connections, 8);
     window.keys("2 tab");
-    assert_eq!(window.changes(), [Change::Connections(12)]);
+    let reported = window.reported();
+    let [(id, twelve)] = reported.as_slice() else {
+        panic!("one change, not {reported:?}");
+    };
+    assert_eq!(*twelve, Change::Connections(12));
+    window.confirm_id(*id, twelve.clone());
     // Escape brings back what is in force, not what was refused.
     window.click("connections");
     window.keys("secondary-a 2 0 enter secondary-a 1");
@@ -645,7 +755,8 @@ fn an_answer_that_comes_late_leaves_what_is_being_typed(cx: &mut TestAppContext)
 #[gpui::test]
 fn a_limit_that_may_not_be_switched_on_keeps_no_number(cx: &mut TestAppContext) {
     let mut window = open(Row::LimitDownload, cx);
-    window.keys("tab space tab 5");
+    window.wait();
+    window.keys("tab space");
     window.refuse("Not now.");
     let off = ("1024".into(), Some("Not now.".into()));
     assert_eq!(window.field(Row::LimitDownload), off);
@@ -658,6 +769,7 @@ fn a_limit_that_may_not_be_switched_on_keeps_no_number(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_late_answer_leaves_the_time_that_is_being_typed(cx: &mut TestAppContext) {
     let mut window = open_with(Row::Times, with_times(vec![Slot::NEW]), Vec::new(), cx);
+    window.wait();
     window.click("start");
     window.keys("secondary-a 7 enter secondary-a 8");
     window.refuse("Not now.");
@@ -673,8 +785,11 @@ fn what_the_owner_sets_is_shown_and_not_reported(cx: &mut TestAppContext) {
     let mut window = open(Row::LimitDownload, cx);
     let limit = Limit { on: true, kbs: 512 };
     window.view.update_in(window.cx, |view, window, cx| {
-        view.set(Change::LimitDownload(limit), window, cx);
-        view.set(Change::DefaultQuality(Preset::Audio), window, cx);
+        let now = values([
+            Change::LimitDownload(limit),
+            Change::DefaultQuality(Quality::Audio),
+        ]);
+        view.set(&now, window, cx);
     });
     window.cx.run_until_parked();
     assert_eq!(window.field(Row::LimitDownload), ("512".into(), None));
@@ -682,7 +797,7 @@ fn what_the_owner_sets_is_shown_and_not_reported(cx: &mut TestAppContext) {
     let place = window.view.read_with(window.cx, |view, cx| {
         view.select(Row::DefaultQuality).read(cx).chosen()
     });
-    assert_eq!(place, words::Choices::place(Preset::Audio));
+    assert_eq!(place, words::Choices::place(&Quality::Audio));
     assert_eq!(window.changes(), []);
 }
 
@@ -707,7 +822,7 @@ fn one_picker_at_a_time(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_hidden_row_is_gone_and_an_empty_section_with_it(cx: &mut TestAppContext) {
     let hidden = vec![Row::Theme, Row::LimitDownload, Row::LimitUpload];
-    let mut window = open_with(Row::Density, values(), hidden, cx);
+    let mut window = open_with(Row::Density, values([]), hidden, cx);
     assert_eq!(window.rows()[..2], [Row::Density, Row::ReduceMotion]);
     let sections = window
         .view
@@ -851,10 +966,7 @@ fn times_that_overlap_and_disagree_say_which_one_counts(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn the_table_is_off_with_its_checkbox(cx: &mut TestAppContext) {
-    let off = SettingsValues {
-        scheduled: false,
-        ..with_times(vec![Slot::NEW])
-    };
+    let off = values([Change::Times(vec![Slot::NEW])]);
     let mut window = open_with(Row::Times, off, Vec::new(), cx);
     for name in ["days 0", "start", "remove 0", "add time"] {
         window.click(name);
@@ -887,6 +999,7 @@ fn a_wrong_time_goes_when_the_table_is_switched_off(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_times_of_a_refused_change_come_back(cx: &mut TestAppContext) {
     let mut window = open_with(Row::Times, with_times(vec![Slot::NEW]), Vec::new(), cx);
+    window.wait();
     window.click("remove 0");
     window.refuse("Not while something is scheduled.");
     assert_eq!(window.values().times, [Slot::NEW]);
@@ -1086,8 +1199,9 @@ fn the_press_that_opens_the_dialog_does_not_answer_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_dialog_stays_in_the_window_whatever_is_wrong(cx: &mut TestAppContext) {
-    let mut long = values();
-    long.categories[1].name = "a".repeat(200);
+    let mut list = standard();
+    list[1].name = "a".repeat(200);
+    let long = values([Change::Categories(list)]);
     let mut window = open_with(Row::Categories, long, Vec::new(), cx);
     window.resize(SETTINGS_MIN);
     window.click("nav Categories");
@@ -1132,8 +1246,7 @@ fn a_category_goes_only_after_a_question(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn without_categories_the_standard_ones_can_come_back(cx: &mut TestAppContext) {
-    let mut one = values();
-    one.categories.truncate(1);
+    let one = values([Change::Categories(standard()[..1].to_vec())]);
     let mut window = open_with(Row::Categories, one, Vec::new(), cx);
     window.keys("tab alt-enter up enter enter");
     assert_eq!(window.changes(), [Change::Categories(Vec::new())]);
