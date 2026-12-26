@@ -1010,6 +1010,8 @@ fn a_page_with_three_qualities_gives_the_lowest_when_it_is_chosen(cx: &mut TestA
     let id = screen.read(|view| view.list.rows()[0].job.id);
     let name = screen.read(|view| view.list.rows()[0].name().into_owned());
     assert_eq!(name, "A talk", "not that of the page");
+    let facts = sheet.read_with(screen.cx, |sheet, _| sheet.facts());
+    assert_eq!(facts, ["1080p · MP4", "720p · MP4", "1080p · MP4", ""]);
 
     screen.keys("tab space shift-tab");
     screen.keys("down down down down down down down");

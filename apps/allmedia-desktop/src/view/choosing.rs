@@ -178,7 +178,7 @@ impl MainView {
     // ---- before anybody is asked --------------------------------------------
 
     /// Finds out whether there is anything to ask about this download. The
-    /// core has just read its page and answers from memory.
+    /// core has mostly just read its page, and answers from memory.
     fn look_into(&mut self, id: JobId, cx: &mut Context<Self>) {
         let core = self.core.clone();
         let look = cx.spawn(async move |this, cx| {
