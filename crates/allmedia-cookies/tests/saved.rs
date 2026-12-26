@@ -5,9 +5,10 @@
 mod common;
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -188,15 +189,25 @@ fn a_jar_that_cannot_be_saved_leaves_the_old_one() {
     ));
 }
 
+/// How long the test below waits for the process it starts, and how long that
+/// one runs if nobody ends it.
+const LIMIT: Duration = Duration::from_secs(60);
+
 /// Saves two jars in turn until it is killed. Only the test below runs it.
+///
+/// If that test is killed itself, nobody is left to end this. So it ends when
+/// its input does, which that test holds open, and at the latest after
+/// `LIMIT`.
 #[test]
 #[ignore = "run by a_process_killed_while_it_saves_leaves_a_whole_jar"]
 fn saves_until_it_is_killed() {
     let Some(path) = std::env::var_os("ALLMEDIA_COOKIES_TEST_JAR") else {
         return;
     };
+    let start = Instant::now();
+    let input = thread::spawn(|| io::copy(&mut io::stdin(), &mut io::sink()));
     let (one, other) = two_jars();
-    loop {
+    while !input.is_finished() && start.elapsed() < LIMIT {
         one.save(Path::new(&path)).unwrap();
         other.save(Path::new(&path)).unwrap();
     }
@@ -230,16 +241,18 @@ fn a_process_killed_while_it_saves_leaves_a_whole_jar() {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "saves_until_it_is_killed", "--ignored"])
             .env("ALLMEDIA_COOKIES_TEST_JAR", &path)
+            // Closed when this process ends, however it does.
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
         // Not before the new file is there beside the old one.
         let start = Instant::now();
         while folder.files().len() == 1 {
-            assert!(start.elapsed() < Duration::from_secs(60), "it never saved");
+            assert!(start.elapsed() < LIMIT, "it never saved");
             assert!(child.try_wait().unwrap().is_none(), "it ended by itself");
         }
-        std::thread::sleep(Duration::from_micros(300 * round));
+        thread::sleep(Duration::from_micros(300 * round));
         child.kill().unwrap();
         child.wait().unwrap();
         left_behind += folder.files().len() - 1;
