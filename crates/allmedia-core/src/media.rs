@@ -20,9 +20,7 @@ use crate::{
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
     naming::name_from_path,
-    pick::{
-        ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, is_whole_manifest, unlisted_stream,
-    },
+    pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
 };
 
@@ -383,6 +381,10 @@ impl Media {
     /// each format can be had. The playlists this needs and that are not among
     /// `playlists` yet are read and added. Whoever judges a choice with these
     /// afterwards says the same.
+    ///
+    /// What a selector takes is settled as for a job that runs, before
+    /// anything else is asked of the servers. So a look at everything there
+    /// is doesn't change what the download would have been without it.
     pub(crate) async fn offers(
         &self,
         info: &MediaInfo,
@@ -391,19 +393,15 @@ impl Media {
         selectors: &[Selector],
     ) -> (Vec<Result<FormatPick, Failure>>, Vec<FormatOffer>) {
         let kit = self.tools.kit().await;
-        // Whatever the playlists of a broadcast say, it can't be had.
-        let streams = info.formats.iter().filter(|_| !info.is_live);
-        for format in streams.filter(|f| !is_whole_manifest(f)) {
-            if playlists.know_nothing_of(format) {
-                read_or_note(kit, info, playlists, link, format).await;
-            }
-        }
         let pick = |playlists: &Playlists, selector| {
             let pick = Offered::new(info, kit, playlists).pick(selector);
             pick.map(|pick| pick.summary())
         };
-        // As in `settle`, but one more playlist can also change what another
-        // selector takes.
+        // Those that failed at the last look don't stand in the way of the
+        // others this time.
+        let mut formats: Vec<&Format> = info.formats.iter().collect();
+        formats.sort_by_key(|f| playlists.has_failed(f));
+        // One more playlist can change what is taken elsewhere.
         loop {
             let mut has_read = false;
             for selector in selectors {
@@ -412,7 +410,13 @@ impl Media {
                     let Some(format) = taken.find(|f| playlists.lack(f)) else {
                         break;
                     };
-                    read_or_note(kit, info, playlists, link, format).await;
+                    read_or_note(kit, info, playlists, link, format, usize::MAX).await;
+                    has_read = true;
+                }
+            }
+            for format in &formats {
+                while let Some(unsure) = unsure_of(info, kit, playlists, format) {
+                    read_or_note(kit, info, playlists, link, unsure, ENOUGH).await;
                     has_read = true;
                 }
             }
@@ -531,14 +535,30 @@ async fn read(
     Ok(())
 }
 
-/// The same where the answer is about every format and not only this one: an
-/// error is noted as well, and the others can still be had.
+/// A stream whose playlist has to be read before it can be said whether
+/// `format` can be had, alone and with its sound.
+fn unsure_of<'a>(
+    info: &'a MediaInfo,
+    kit: &Kit,
+    playlists: &Playlists,
+    format: &Format,
+) -> Option<&'a Format> {
+    let offered = Offered::new(info, kit, playlists);
+    let offer = offered.offer(format);
+    let picks = [Some(offer.alone), offer.with_sound].into_iter().flatten();
+    picks.flatten().find_map(|pick| offered.unsure(&pick))
+}
+
+/// The same as [`read`] where the answer is about every format and not only
+/// this one: an error is noted as well, and the others can still be had.
+/// After `enough` failures its server is not asked for the rest.
 async fn read_or_note(
     kit: &Kit,
     info: &MediaInfo,
     playlists: &mut Playlists,
     link: &SourceRequest,
     format: &Format,
+    enough: usize,
 ) {
     let Err(e) = read(kit, info, playlists, link, format).await else {
         return;
@@ -549,13 +569,14 @@ async fn read_or_note(
     };
     let why = Failure::from(e);
     playlists.put_out_of_reach(format, why.clone());
+    playlists.note_failure(format);
     // A server that doesn't answer, wants to be left alone or fails again
     // and again is not asked for the rest.
     let origin = format.url.origin();
     let there = (info.formats.iter()).filter(|f| f.url.origin() == origin);
     let failed = there.filter(|f| playlists.why_out_of_reach(f).is_some());
     let is_enough = status.is_none_or(|status| status == StatusCode::TOO_MANY_REQUESTS)
-        || failed.count() >= ENOUGH;
+        || failed.count() >= enough;
     for other in &info.formats {
         // The tracks of a manifest have its link.
         let is_with_it = other.url == format.url || is_enough && other.url.origin() == origin;

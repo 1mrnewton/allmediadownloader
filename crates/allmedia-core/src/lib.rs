@@ -765,11 +765,17 @@ impl CoreHandle {
     /// `ba`: [`Quality::Audio`] takes a whole video where no sound is offered
     /// on its own.
     ///
-    /// The playlists of streams are read for this, as far as needed: a few of
-    /// the HLS playlists tell for the rest, and a DASH manifest tells about
-    /// all of its tracks. So the first answer can take longer than that of
-    /// `choices`. A stream whose server doesn't answer is a failure for now,
-    /// and is tried again the next time this is called.
+    /// The playlists of streams are read for this, as far as needed. A DASH
+    /// manifest tells about all of its tracks. Where a few HLS playlists tell
+    /// the same, the rest are taken to be like them if that means that they
+    /// can be downloaded; what a quality takes, and what is said to be out of
+    /// the question, has been read itself. So the first answer can take
+    /// longer than that of `choices`, most of all without ffmpeg.
+    ///
+    /// A stream whose server doesn't answer is a failure for now, and is
+    /// tried again the next time this is called. A server that fails again
+    /// and again isn't asked for the rest of its formats that no quality
+    /// takes: they have the same failure, and come first the next time.
     ///
     /// If there was no ffmpeg, it is looked for again: it can have been
     /// installed since.

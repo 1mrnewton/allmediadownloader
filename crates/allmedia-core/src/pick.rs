@@ -35,6 +35,9 @@ pub(crate) struct Playlists {
     /// why. They can't be had until the next look, but nothing else is taken
     /// in their place: that would be for good.
     out_of_reach: Vec<(String, Failure)>,
+    /// The formats whose own playlist failed at an earlier look, by their
+    /// ids. At the next one the others come first.
+    failed_before: Vec<String>,
     manifests: Vec<(Url, DashManifest)>,
 }
 
@@ -46,8 +49,9 @@ struct Playlist {
     pieces: Pieces,
 }
 
-/// After this many HLS playlists the rest are taken to be like the last one,
-/// and after this many failures a server is left alone.
+/// After this many HLS playlists that tell the same, another one is taken to be
+/// like them if that means that it can be had. And after this many failures a
+/// server is left alone.
 pub(crate) const ENOUGH: usize = 3;
 
 impl Playlists {
@@ -85,14 +89,22 @@ impl Playlists {
             && self.why_out_of_reach(format).is_none()
     }
 
-    /// Whether nothing is known of this stream, not even from others.
-    pub(crate) fn know_nothing_of(&self, format: &Format) -> bool {
-        self.lack(format) && self.pieces_of(format).is_none()
-    }
-
     /// Notes that the playlist of `format` can't be read for now.
     pub(crate) fn put_out_of_reach(&mut self, format: &Format, why: Failure) {
         self.out_of_reach.push((format.id.clone(), why));
+    }
+
+    /// Notes that it was the playlist of `format` itself that failed, and not
+    /// that of another on its server.
+    pub(crate) fn note_failure(&mut self, format: &Format) {
+        if !self.has_failed(format) {
+            self.failed_before.push(format.id.clone());
+        }
+    }
+
+    /// Whether its own playlist has failed at this look or an earlier one.
+    pub(crate) fn has_failed(&self, format: &Format) -> bool {
+        self.failed_before.contains(&format.id)
     }
 
     /// Forgets what could not be read, so that it is tried again.
@@ -107,28 +119,46 @@ impl Playlists {
 
     /// `format` as a part of a download, by what is known about it.
     pub(crate) fn shape(&self, format: &Format) -> PartShape {
-        match self.pieces_of(format) {
-            Some(Pieces::In(container)) => PartShape::of(format, container),
+        match self.told(format) {
+            Some(Pieces::In(container)) => PartShape::of(format, *container),
             _ => PartShape::of(format, None),
         }
     }
 
-    /// What is known about the pieces of `format`. The HLS playlists of one
-    /// media are all made by the same program, so a few of them tell for the
-    /// rest, and a site is not asked for dozens. A manifest tells about all
-    /// of its own formats, and nothing about another manifest.
-    fn pieces_of(&self, format: &Format) -> Option<Pieces> {
-        if let Some(read) = self.read.iter().find(|read| read.id == format.id) {
-            return Some(read.pieces.clone());
-        }
+    /// What the playlist of `format` told about its pieces, if it has been
+    /// read.
+    fn told(&self, format: &Format) -> Option<&Pieces> {
+        let mut read = self.read.iter();
+        read.find(|read| read.id == format.id)
+            .map(|read| &read.pieces)
+    }
+
+    /// The container that the pieces of `format` are taken to be in as long
+    /// as its own playlist has not been read. The HLS playlists of one media
+    /// are nearly always made by the same program, so when a few of them tell
+    /// the same, a site is not asked for dozens.
+    ///
+    /// This is a guess, and good for a yes only: no format is refused, or
+    /// passed over, for what others are ([`Offered::unsure`]). A manifest
+    /// tells about all of its own formats, and nothing about another one.
+    fn guess(&self, format: &Format) -> Option<Option<Container>> {
         if format.protocol != Protocol::Hls {
             return None;
         }
         let has_video = format.kind.has_video();
-        let mut alike = (self.read.iter().rev())
+        let mut alike = (self.read.iter())
             .filter(|read| read.protocol == Protocol::Hls && read.has_video == has_video);
-        let last = alike.next()?;
-        (alike.count() + 1 >= ENOUGH).then(|| last.pieces.clone())
+        let Pieces::In(container) = &alike.next()?.pieces else {
+            return None;
+        };
+        let mut count = 1;
+        for read in alike {
+            if read.pieces != Pieces::In(*container) {
+                return None;
+            }
+            count += 1;
+        }
+        (count >= ENOUGH).then_some(*container)
     }
 }
 
@@ -251,7 +281,7 @@ impl<'a, 'k> Offered<'a, 'k> {
     /// A file is always one. A stream, and a picture with its sound, need a
     /// media backend that makes one file of them. As long as the playlist of
     /// a stream has not been read, its pieces are taken to be what a backend
-    /// can use.
+    /// can use, whatever others on the page are.
     fn join(&self, formats: Vec<&'a Format>) -> Result<Pick<'a>, Failure> {
         let mut shapes = Vec::with_capacity(formats.len());
         let mut hopeful = Vec::with_capacity(formats.len());
@@ -259,14 +289,13 @@ impl<'a, 'k> Offered<'a, 'k> {
             if is_whole_manifest(format) {
                 return Err(whole_manifest());
             }
-            let pieces = match format.protocol {
-                Protocol::Http => None,
-                _ => self.playlists.pieces_of(format),
-            };
-            let (known, hoped) = match pieces {
-                Some(Pieces::No(why)) => return Err(why),
-                Some(Pieces::In(container)) => (container, container),
-                None => (None, Some(hoped_for(format))),
+            let (known, hoped) = match self.playlists.told(format) {
+                Some(Pieces::No(why)) => return Err(why.clone()),
+                Some(Pieces::In(container)) => (*container, *container),
+                None => (
+                    self.playlists.guess(format).flatten(),
+                    Some(hoped_for(format)),
+                ),
             };
             shapes.push(PartShape::of(format, known));
             hopeful.push(PartShape::of(format, hoped));
@@ -280,6 +309,30 @@ impl<'a, 'k> Offered<'a, 'k> {
             }
         };
         Ok(Pick { formats, container })
+    }
+
+    /// A stream that `pick` takes only in the hope that its pieces can be
+    /// used: its playlist has not been read, and what others told is not
+    /// enough to say so.
+    pub(crate) fn unsure(&self, pick: &FormatPick) -> Option<&'a Format> {
+        let formats = self.by_ids(&pick.ids)?;
+        let unread = |f: &&&Format| self.playlists.lack(f);
+        let first = formats.iter().find(unread)?;
+        let mut shapes = Vec::with_capacity(formats.len());
+        for format in &formats {
+            let container = match self.playlists.told(format) {
+                Some(Pieces::In(container)) => *container,
+                Some(Pieces::No(_)) => None,
+                None if format.protocol == Protocol::Http => None,
+                None => match self.playlists.guess(format) {
+                    Some(container) => container,
+                    None if self.playlists.lack(format) => return Some(format),
+                    None => None,
+                },
+            };
+            shapes.push(PartShape::of(format, container));
+        }
+        self.ask(shapes).is_none().then_some(*first)
     }
 
     fn ask(&self, mut shapes: Vec<PartShape>) -> Option<Container> {
@@ -543,7 +596,7 @@ fn is_one_download(formats: &[&Format]) -> bool {
 
 /// A DASH manifest as a format, with no word about which of its tracks is
 /// meant: the site's extractor did not take it apart, or could not read it.
-pub(crate) fn is_whole_manifest(format: &Format) -> bool {
+fn is_whole_manifest(format: &Format) -> bool {
     format.protocol == Protocol::Dash && format.track.is_none()
 }
 
@@ -993,23 +1046,50 @@ mod tests {
     }
 
     #[test]
-    fn a_few_playlists_tell_for_the_rest() {
+    fn a_few_playlists_that_agree_tell_for_the_rest() {
         let formats: Vec<Format> = (1..=20)
             .map(|n| hls(&n.to_string(), FormatKind::Muxed, Some(n * 10)))
             .collect();
-        let mut playlists = Playlists::default();
         let ts = Pieces::In(Some(Container::Ts));
-        for format in &formats[..2] {
-            playlists.add(format, ts.clone());
-            assert_eq!(playlists.pieces_of(&formats[19]), None);
+        let mp4 = Pieces::In(Some(Container::Mp4));
+        let protected = Pieces::No(ExtractError::Drm.into());
+        let read = |pieces: &[&Pieces]| {
+            let mut playlists = Playlists::default();
+            for (format, pieces) in formats.iter().zip(pieces) {
+                playlists.add(format, Pieces::clone(pieces));
+            }
+            playlists
+        };
+        for (pieces, guess) in [
+            (vec![&ts, &ts], None),
+            (vec![&ts, &ts, &ts], Some(Some(Container::Ts))),
+            (vec![&mp4, &ts, &ts, &ts], None),
+            (vec![&ts, &ts, &ts, &protected], None),
+            (vec![&protected, &protected, &protected], None),
+        ] {
+            assert_eq!(read(&pieces).guess(&formats[19]), guess, "{pieces:?}");
         }
-        playlists.add(&formats[2], ts.clone());
-        assert_eq!(playlists.pieces_of(&formats[19]), Some(ts));
+        let playlists = read(&[&ts, &ts, &ts]);
         // Of the sound they tell nothing, and it has not been read itself.
         let audio = hls("a", FormatKind::AudioOnly, None);
-        assert_eq!(playlists.pieces_of(&audio), None);
+        assert_eq!(playlists.guess(&audio), None);
         assert!(playlists.lack(&formats[19]) && !playlists.lack(&formats[0]));
         assert!(!playlists.lack(&file("f", 100)));
+
+        // What they tell is enough for a yes. For a no it is not: then the
+        // format is hoped for until its own playlist has been read.
+        let page = info(formats.clone());
+        for (ffmpeg, unsure) in [(true, None), (false, Some("20"))] {
+            let kit = Kit::of_test(ffmpeg);
+            let offered = Offered::new(&page, &kit, &playlists);
+            let pick = offered.chosen(vec!["20".into()]).unwrap();
+            let format = offered.unsure(&pick).map(|f| &*f.id);
+            assert_eq!(format, unsure, "with ffmpeg: {ffmpeg}");
+        }
+        assert_eq!(
+            picked_with(&page, DEFAULT_FORMAT, false, &playlists).unwrap(),
+            "20"
+        );
     }
 
     /// A track of the manifest `/film.mpd`.
@@ -1078,11 +1158,11 @@ mod tests {
         for track in &tracks[..4] {
             playlists.add(track, Pieces::No(ExtractError::Drm.into()));
         }
-        assert_eq!(playlists.pieces_of(&tracks[4]), None);
+        assert_eq!(playlists.told(&tracks[4]), None);
         assert!(playlists.lack(&tracks[4]) && !playlists.lack(&tracks[3]));
         // Nor about HLS, of the same media.
         let stream = hls("h", picture, Some(720));
-        assert_eq!(playlists.pieces_of(&stream), None);
+        assert_eq!(playlists.told(&stream), None);
     }
 
     /// A manifest as one format, which no extractor has taken apart.

@@ -294,6 +294,157 @@ async fn a_server_that_does_not_answer_is_no_reason_for_good() {
     core.shutdown().await.unwrap();
 }
 
+/// The playlist of a transport stream, which only ffmpeg makes a file of.
+const TRANSPORT_STREAM: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n\
+                                #EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:0.4,\nseg0.ts\n\
+                                #EXT-X-ENDLIST\n";
+
+/// How the stream at `/<height>/` is served in a test.
+#[derive(Clone, Copy)]
+enum Served {
+    Mp4,
+    Ts,
+    /// Something that is no playlist.
+    Broken,
+    /// The server refuses it for good (403).
+    Refused,
+}
+
+/// A page with these streams by their heights, and a small file.
+fn streams(server: &Server, kinds: &[(u32, Served)]) -> Vec<Format> {
+    let mut formats: Vec<_> = (kinds.iter())
+        .map(|(height, kind)| {
+            let folder = format!("/{height}/");
+            let path = format!("{folder}index.m3u8");
+            let serve = |text: &str| {
+                server.add_body(&path, text.as_bytes().to_vec(), "\"list\"");
+            };
+            match kind {
+                Served::Mp4 => {
+                    serve_stream(server, &folder, "");
+                }
+                Served::Ts => serve(TRANSPORT_STREAM),
+                Served::Broken => serve("<html>"),
+                Served::Refused => {}
+            }
+            hls(&format!("s{height}"), *height, server.url_for(&path))
+        })
+        .collect();
+    server.add_body("/240.mp4", fixture("h264.mp4"), "\"file\"");
+    formats.push(mp4("240", 240, server.url_for("/240.mp4")));
+    formats
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_stream_is_refused_for_what_the_others_are() {
+    use Served::{Broken, Mp4, Refused, Ts};
+    let (ok, needs, other) = ("ok", "NeedsFfmpeg", "no");
+    for (at, (kinds, expected, best)) in [
+        // The good one is the best, then the least of all.
+        (
+            vec![(360, Ts), (480, Ts), (540, Ts), (1080, Mp4)],
+            vec![needs, needs, needs, ok],
+            "s1080 = 1080p mp4",
+        ),
+        (
+            vec![(1080, Ts), (720, Ts), (540, Ts), (480, Ts), (360, Mp4)],
+            vec![needs, needs, needs, needs, ok],
+            "s360 = 360p mp4",
+        ),
+        (
+            vec![(360, Broken), (480, Refused), (540, Ts), (1080, Mp4)],
+            vec![other, other, needs, ok],
+            "s1080 = 1080p mp4",
+        ),
+        // Those that can be had say nothing about one that can't.
+        (
+            vec![(360, Mp4), (480, Mp4), (540, Mp4), (1080, Ts)],
+            vec![ok, ok, ok, needs],
+            "s540 = 540p mp4",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let server = serve(ServerConfig::new(KIB)).await;
+        let dir = temp_dir(&format!("offers-mixed-{at}"));
+        let core = core_for(&dir, None, streams(&server, &kinds)).await;
+        // What a job takes that asks nobody.
+        let link = format!("{}/watch/1", server.base);
+        let id = core.add(AddRequest::new(link)).await.unwrap();
+        let unasked = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        core.remove(id, true).await.unwrap();
+
+        let qualities = [Quality::Best, Quality::UpTo(540)];
+        let id = waiting(&core, &server).await;
+        let told = told(&core, id, &qualities).await;
+        assert_eq!(words(&told[0].1), best, "{at}");
+        let label = told[0].1.as_ref().unwrap().label.clone();
+        assert_eq!(unasked.details.format, Some(label), "{at}");
+        let formats = &told[qualities.len()..];
+        for ((_, answer), expected) in formats.iter().zip(&expected) {
+            let is_so = match (*expected, answer) {
+                ("ok", answer) => answer.is_ok(),
+                ("NeedsFfmpeg", Err(why)) => why.kind == FailureKind::NeedsFfmpeg,
+                (_, Err(why)) => why.kind != FailureKind::NeedsFfmpeg,
+                _ => false,
+            };
+            assert!(is_so, "{at}: {expected}, and not {answer:?}");
+        }
+        choices_agree(&core, &server, &qualities).await;
+        core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_many_streams_that_can_be_had_only_a_few_are_read() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let kinds: Vec<_> = (1..=10).map(|n| (n * 100, Served::Ts)).collect();
+    let dir = temp_dir("offers-many");
+    let media = Some(Tape::default().behind_cutlass());
+    let core = core_for(&dir, media, streams(&server, &kinds)).await;
+    let id = waiting(&core, &server).await;
+    for (choice, answer) in told(&core, id, &[Quality::Best]).await {
+        assert!(answer.is_ok(), "{choice:?}: {answer:?}");
+    }
+    let read = |(height, _): &&(u32, Served)| {
+        let path = format!("/{height}/index.m3u8");
+        !server.state.requests_to(&path).is_empty()
+    };
+    assert_eq!(kinds.iter().filter(read).count(), 3);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_that_fail_do_not_hide_the_others_for_good() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    // Those the server can't serve are the first, and no quality takes one.
+    let kinds = [(100, 500), (200, 500), (300, 500), (400, 0), (500, 0)];
+    let mut formats = streams(&server, &kinds.map(|(height, _)| (height, Served::Mp4)));
+    for (format, (height, status)) in formats.iter_mut().zip(kinds) {
+        if status > 0 {
+            format.url = server.url_for(&format!("/broken/{height}"));
+        }
+    }
+    let answers = {
+        let formats = formats.clone();
+        move |url: &Url| page(url, "Film", formats.clone())
+    };
+    server.state.expired_status.store(500, Ordering::SeqCst);
+    let dir = temp_dir("offers-hidden");
+    let mut cfg = config(&dir);
+    cfg.extractors = Site::new(answers).registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    let id = waiting(&core, &server).await;
+    let best = [Quality::Best];
+    let first = told(&core, id, &best).await;
+    assert_eq!(words(&first[0].1), "s500 = 500p mp4");
+    let second = told(&core, id, &best).await;
+    let can: Vec<_> = second.iter().map(|(_, answer)| answer.is_ok()).collect();
+    assert_eq!(can, [true, false, false, false, true, true, true]);
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_video_is_offered_as_it_is() {
     let server = serve(ServerConfig::new(KIB)).await;
