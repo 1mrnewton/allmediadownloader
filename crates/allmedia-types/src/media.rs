@@ -180,6 +180,10 @@ pub struct Playlist {
     pub entries: Vec<PlaylistEntry>,
     /// The items that belong in the list and are not in `entries`, because
     /// they could not be had this time. In the order of the list.
+    ///
+    /// A web page of any site is a list only while two or more of its videos
+    /// can be had. With one it is that video, as if it were alone: there is
+    /// no list then, and nothing says what became of the others.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
 }

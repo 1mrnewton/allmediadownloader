@@ -382,6 +382,11 @@ impl Page {
     /// The page's media: one video, or a playlist of several. A video without
     /// formats is left out, or stands for the page that shows it. The playlist
     /// says why one is not in it, unless it is no video at all.
+    ///
+    /// One that is left alone is no playlist of one, though that could say
+    /// what became of the others: nobody would be asked for its quality, and
+    /// most pages with a protected film and its trailer are read for the first
+    /// time. A job for one of the others finds only that it is not there.
     pub(super) fn describe(&self, videos: Vec<Video>) -> Result<Extraction, ExtractError> {
         let mut entries = Vec::new();
         let mut left_out = Vec::new();

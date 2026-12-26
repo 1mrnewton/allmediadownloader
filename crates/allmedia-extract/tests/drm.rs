@@ -314,7 +314,8 @@ async fn protected_videos_among_others() {
     let film = r#"<title>Film</title>
         <video title="The film"><source src="/film.m3u8"><source src="/film.mpd"></video>"#;
 
-    // One protected, one free: the free one, under its own name.
+    // One protected, one free: the free one, under its own name, and not a
+    // list of one that says what is missing.
     let trailer = r#"<video title="Trailer" src="/trailer.m3u8"></video>"#;
     let server = site(&format!("{film}{trailer}"), pages()).await;
     let info = extract(&cx(), &server, "/watch").await.expect("free");
