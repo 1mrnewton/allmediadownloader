@@ -200,7 +200,7 @@ impl Addressing {
     /// The memory its links and link patterns take at most, not counting what
     /// is shared with other representations. A text that grows while it is
     /// put together ends up with room for up to twice its length.
-    pub(crate) fn link_bytes(&self) -> u64 {
+    pub(crate) fn link_bytes(&self) -> usize {
         let section = |section: &Option<Resource>| {
             let section = section.as_ref();
             section.map_or(0, |section| section.url.as_str().len())
@@ -213,7 +213,7 @@ impl Addressing {
                 section(&template.initialization) + template.media.bytes()
             }
         };
-        2 * bytes as u64
+        2 * bytes
     }
 
     /// `presentationTimeOffset` in seconds: the time on the media's own clock

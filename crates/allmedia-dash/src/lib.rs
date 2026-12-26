@@ -80,8 +80,8 @@
 //!   next `S` has no `t` or does not start later.
 //! - **Size**: more than [`Limits::max_segments`] segments in one
 //!   representation; more than [`Limits::max_entries`] periods, adaptation
-//!   sets and representations together; links that come to more than
-//!   [`Limits::max_resolved_bytes`]; more elements, more attributes, deeper
+//!   sets and representations together; text, links and everything else that
+//!   is kept coming to more than [`Limits::max_resolved_bytes`]; more elements, more attributes, deeper
 //!   nesting or longer attributes than [`Limits`] allows.
 //!
 //! [`Representation::segments`] adds one: a list that goes on to the end of a
@@ -124,6 +124,7 @@ mod index;
 mod manifest;
 mod parser;
 mod protection;
+mod room;
 mod template;
 mod xml;
 
@@ -174,10 +175,16 @@ pub struct Limits {
     /// The longest an attribute's value may be, in bytes as written. The
     /// default is 65 536.
     pub max_attribute_bytes: usize,
-    /// The most memory the links of all representations together may take,
-    /// each written out in full, in bytes. The default is 64 MiB. One long
-    /// address or pattern above ten thousand representations is a short text
-    /// and is kept once for each of them. The count errs upwards.
+    /// The most memory a manifest may take beside its elements and
+    /// attributes, in bytes. The default is 64 MiB.
+    ///
+    /// The text itself counts, what is copied out of it (values with an `&`
+    /// in them, text in several parts), and all that the parsed manifest is
+    /// made of: links written out in full, lists and timelines, descriptions.
+    /// One long address or pattern above ten thousand representations is a
+    /// short text and is kept once for each of them. The count errs upwards,
+    /// mostly to twice what is kept: a text or a list that grows gets up to
+    /// twice the room it needs.
     pub max_resolved_bytes: u64,
 }
 

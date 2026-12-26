@@ -153,9 +153,9 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   `S` has no `t` or does not start later.
 - **Size**: more than `Limits::max_segments` segments in one representation
   (100 000 unless you say otherwise); more than `Limits::max_entries` periods,
-  adaptation sets and representations together (10 000); links of all
-  representations that take more than `Limits::max_resolved_bytes` of memory
-  (64 MiB); more than `Limits::max_elements` XML elements (500 000), or
+  adaptation sets and representations together (10 000); a text that takes more
+  than `Limits::max_resolved_bytes` of memory (64 MiB) together with all that is
+  copied out of it or made from it, links above all; more than `Limits::max_elements` XML elements (500 000), or
   nested deeper than `Limits::max_depth` (64); more than
   `Limits::max_attributes` attributes on all of them together (1 000 000),
   or more than 128 on one; an attribute longer than
@@ -190,15 +190,24 @@ A text is read into a tree first, and the manifest is made from that. The two
 largest things in it are bounded by number, `Limits::max_elements` and
 `Limits::max_attributes`. On a 64-bit machine an element takes 40 bytes, or 64
 with text in it, and an attribute 24, or 32 with an `&` in its value. With both
-limits used up that is 500 000 × 64 + 1 000 000 × 32 bytes, 64 MB. Names and
-values are not copied out of the text, except values with an `&` in them and
-text around a comment, and neither gets longer than it is written.
+limits used up that is 500 000 × 64 + 1 000 000 × 32 bytes, 64 MB. The tree
+goes when the manifest is made.
+
+Everything else counts against `Limits::max_resolved_bytes`, 64 MiB: the text
+itself, what is copied out of it, and the manifest that is made from it. Names
+and values stay in the text, except values with an `&` in them and text around
+a comment. Of the manifest the links count, each written out in full, the
+entries of lists and timelines, and the descriptions. Whatever grows while it
+is put together counts twice, because it gets up to twice the room it needs.
+So a manifest takes about 130 MB at most at the default limits, the tree
+included.
 
 Long manifests stay well below that. A day in two-second segments is 43 200
 `S` elements in a `SegmentTimeline`. With `t` and `d` on each, pictures, sound
-and a second language come to 130 000 elements and 259 000 attributes, 11 MB.
-Eleven such timelines fit in one manifest, or seven with an `r` on every `S`
-as well. Representations usually share the timeline of their adaptation set.
+and a second language come to 130 000 elements and 259 000 attributes, 11 MB,
+and count as 17 MB against the 64 MiB. Eleven such timelines fit in one manifest, or
+seven with an `r` on every `S` as well. Representations usually share the
+timeline of their adaptation set.
 
 ## Protection
 

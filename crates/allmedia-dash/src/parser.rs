@@ -17,7 +17,8 @@ use crate::addressing::{
 use crate::duration;
 use crate::error::DashError;
 use crate::manifest::{AdaptationSet, ContentType, FrameRate, Manifest, Period, Representation};
-use crate::protection::{self, Protection};
+use crate::protection::{self, DrmSystem, Protection};
+use crate::room::{self, Room};
 use crate::template::{Place, Template};
 use crate::xml::{self, Node};
 
@@ -32,7 +33,7 @@ const ROLE_SCHEME: &str = "urn:mpeg:dash:role:2011";
 const TRICK_MODE_SCHEME: &str = "http://dashif.org/guidelines/trickmode";
 
 pub(crate) fn protection(text: &str, limits: &Limits) -> Result<Protection, DashError> {
-    let document = xml::read(text, "MPD", limits)?;
+    let document = xml::read(text, "MPD", &mut Room::new(limits, text)?)?;
     Ok(document
         .nodes()
         .filter(|node| node.is("ContentProtection"))
@@ -42,7 +43,8 @@ pub(crate) fn protection(text: &str, limits: &Limits) -> Result<Protection, Dash
 }
 
 pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, DashError> {
-    let document = xml::read(text, "MPD", limits)?;
+    let mut room = Room::new(limits, text)?;
+    let document = xml::read(text, "MPD", &mut room)?;
     let root = document.root();
     let live = root
         .attribute("type")
@@ -59,11 +61,6 @@ pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manife
         return Err(DashError::Empty);
     }
 
-    let mut parser = Parser {
-        limits,
-        entries: 0,
-        link_bytes: 0,
-    };
     let manifest = Arc::new(address.clone());
     let outer = Outer {
         base: Base {
@@ -73,11 +70,12 @@ pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manife
             },
             is_named: false,
         }
-        .inside(root)?,
+        .inside(root, &mut room)?,
         protection: protection::inside(root),
         segments: None,
         period: None,
     };
+    let mut parser = Parser { room, entries: 0 };
     let times = period_times(&periods, live, total)?;
     let mut read = Vec::new();
     for (node, (start, duration)) in periods.into_iter().zip(times) {
@@ -130,11 +128,9 @@ fn period_times(
 }
 
 struct Parser<'l> {
-    limits: &'l Limits,
+    room: Room<'l>,
     /// Periods, adaptation sets and representations so far.
     entries: usize,
-    /// What the links kept so far take: see [`Limits::max_resolved_bytes`].
-    link_bytes: u64,
 }
 
 /// What applies to an element from the ones around it.
@@ -149,35 +145,26 @@ struct Outer {
 impl Outer {
     /// What applies inside `node`: its own word first, then that from
     /// outside.
-    fn inside(&self, node: Node<'_, '_>, limits: &Limits) -> Result<Self, DashError> {
+    fn inside(&self, node: Node<'_, '_>, room: &mut Room<'_>) -> Result<Self, DashError> {
         Ok(Self {
-            base: self.base.inside(node)?,
+            base: self.base.inside(node, room)?,
             protection: self.protection.clone().or(protection::inside(node)),
-            segments: SegmentInfo::inside(node, self.segments.as_ref(), limits)?,
+            segments: SegmentInfo::inside(node, self.segments.as_ref(), room)?,
             period: self.period,
         })
     }
 }
 
 impl Parser<'_> {
-    fn count_entry(&mut self) -> Result<(), DashError> {
+    /// Counts a period, an adaptation set or a representation, which is a `T`
+    /// in the list of its kind.
+    fn count_entry<T>(&mut self) -> Result<(), DashError> {
         self.entries += 1;
-        if self.entries > self.limits.max_entries {
-            return Err(DashError::TooManyEntries {
-                limit: self.limits.max_entries,
-            });
+        let limit = self.room.limits.max_entries;
+        if self.entries > limit {
+            return Err(DashError::TooManyEntries { limit });
         }
-        Ok(())
-    }
-
-    /// Counts what a representation keeps for itself in links.
-    fn count_links(&mut self, bytes: u64) -> Result<(), DashError> {
-        self.link_bytes = self.link_bytes.saturating_add(bytes);
-        let limit = self.limits.max_resolved_bytes;
-        if self.link_bytes > limit {
-            return Err(DashError::LinksTooLarge { limit });
-        }
-        Ok(())
+        self.room.grown(size_of::<T>())
     }
 
     /// A period, and what applies to it as a whole in terms of protection.
@@ -188,10 +175,10 @@ impl Parser<'_> {
         duration: Option<Duration>,
         outer: &Outer,
     ) -> Result<(Period, Protection), DashError> {
-        self.count_entry()?;
+        self.count_entry::<Period>()?;
         let outer = Outer {
             period: duration,
-            ..outer.inside(node, self.limits)?
+            ..outer.inside(node, &mut self.room)?
         };
         let mut adaptation_sets = Vec::new();
         for set in node.all("AdaptationSet") {
@@ -205,6 +192,8 @@ impl Parser<'_> {
             duration,
             adaptation_sets,
         };
+        self.room.take(room::texts(&period.id))?;
+        self.room.take(protection_bytes(&outer.protection))?;
         Ok((period, outer.protection))
     }
 
@@ -213,13 +202,13 @@ impl Parser<'_> {
         node: Node<'_, '_>,
         outer: &Outer,
     ) -> Result<AdaptationSet, DashError> {
-        self.count_entry()?;
-        let outer = outer.inside(node, self.limits)?;
+        self.count_entry::<AdaptationSet>()?;
+        let outer = outer.inside(node, &mut self.room)?;
         let stated = stated_content_type(node);
         let channels = channels(node);
         let mut representations = Vec::new();
         for representation in node.all("Representation") {
-            self.count_entry()?;
+            self.count_entry::<Representation>()?;
             representations.push(self.representation(
                 representation,
                 node,
@@ -229,21 +218,26 @@ impl Parser<'_> {
             )?);
         }
 
-        let roles = node
-            .all("Role")
-            .filter(|role| has_scheme(*role, ROLE_SCHEME))
-            .filter_map(|role| owned(role.attribute("value")));
+        let mut roles = Vec::new();
+        for role in node.all("Role") {
+            if has_scheme(role, ROLE_SCHEME)
+                && let Some(role) = owned(role.attribute("value"))
+            {
+                self.room.take(room::texts([&role]))?;
+                roles.push(role);
+            }
+        }
         let property = |node: Node<'_, '_>| {
             (node.is("EssentialProperty") || node.is("SupplementalProperty"))
                 && has_scheme(node, TRICK_MODE_SCHEME)
         };
-        Ok(AdaptationSet {
+        let set = AdaptationSet {
             id: owned(node.attribute("id")),
             content_type: stated
                 .or_else(|| content_type(node.attribute("mimeType"), node.attribute("codecs")))
                 .or_else(|| representations.first()?.content_type.clone()),
             language: owned(node.attribute("lang")),
-            roles: roles.collect(),
+            roles,
             label: node
                 .all("Label")
                 .map(|label| label.text())
@@ -252,7 +246,13 @@ impl Parser<'_> {
             trick_mode: node.children().any(property),
             representations,
             own_protection: outer.protection,
-        })
+        };
+        let texts = [&set.id, &set.language, &set.label];
+        self.room.take(room::texts(texts.into_iter().flatten()))?;
+        let kind = set.content_type.as_ref().map_or(0, content_type_bytes);
+        self.room
+            .take(kind + protection_bytes(&set.own_protection))?;
+        Ok(set)
     }
 
     fn representation(
@@ -263,12 +263,7 @@ impl Parser<'_> {
         stated: Option<&ContentType>,
         set_channels: Option<u32>,
     ) -> Result<Representation, DashError> {
-        let around = &outer.base;
-        let outer = outer.inside(node, self.limits)?;
-        // An address of its own, not shared with the set.
-        if !Arc::ptr_eq(&around.links.base, &outer.base.links.base) {
-            self.count_links(2 * outer.base.links.base.as_str().len() as u64)?;
-        }
+        let outer = outer.inside(node, &mut self.room)?;
         let inherited = |name| node.attribute(name).or_else(|| set.attribute(name));
         let id = node.attribute("id");
         let bandwidth = node.attribute("bandwidth").and_then(whole);
@@ -286,9 +281,17 @@ impl Parser<'_> {
             .attribute("FBContentLength")
             .or_else(|| base_link(node)?.foreign_attribute("contentLength"));
 
+        // Split into short words it takes many times what is written.
+        let mut depends_on = Vec::new();
+        let others = node.attribute("dependencyId").unwrap_or_default();
+        for other in others.split_ascii_whitespace() {
+            let other = other.to_owned();
+            self.room.take(room::texts([&other]))?;
+            depends_on.push(other);
+        }
         let addressing = self.addressing(node, id, bandwidth, &outer)?;
-        self.count_links(addressing.link_bytes())?;
-        Ok(Representation {
+        self.room.take(addressing.link_bytes())?;
+        let representation = Representation {
             id: id.map(str::to_owned),
             bandwidth,
             content_type: stated.cloned().or_else(|| content_type(mime_type, codecs)),
@@ -300,15 +303,18 @@ impl Parser<'_> {
             audio_sampling_rate: number(inherited("audioSamplingRate")),
             channels: channels(node).or(set_channels),
             content_length: content_length.and_then(whole),
-            depends_on: node
-                .attribute("dependencyId")
-                .unwrap_or_default()
-                .split_ascii_whitespace()
-                .map(str::to_owned)
-                .collect(),
+            depends_on,
             addressing,
             protection: outer.protection.or(sub_protection),
-        })
+        };
+        let texts = [&representation.id, &representation.mime_type];
+        let texts = texts.into_iter().flatten().chain(&representation.codecs);
+        self.room.take(room::texts(texts))?;
+        let kind = representation.content_type.as_ref();
+        let kind = kind.map_or(0, content_type_bytes);
+        self.room
+            .take(kind + protection_bytes(&representation.protection))?;
+        Ok(representation)
     }
 
     /// Where a representation's bytes are, from everything that applies to
@@ -412,7 +418,7 @@ impl Parser<'_> {
                     end_number: info.end_number,
                     schedule,
                 };
-                Addressing::SegmentTemplate(SegmentTemplate::new(parts, self.limits)?)
+                Addressing::SegmentTemplate(SegmentTemplate::new(parts, self.room.limits)?)
             }
         })
     }
@@ -428,13 +434,16 @@ struct Base {
 
 impl Base {
     /// The address inside `node`.
-    fn inside(&self, node: Node<'_, '_>) -> Result<Self, DashError> {
+    fn inside(&self, node: Node<'_, '_>, room: &mut Room<'_>) -> Result<Self, DashError> {
         let Some(link) = base_link(node) else {
             return Ok(self.clone());
         };
+        let base = join(&self.links.base, link.text(), link.line())?;
+        room.take(size_of::<Url>())?;
+        room.grown(base.as_str().len())?;
         Ok(Self {
             links: Links {
-                base: Arc::new(join(&self.links.base, link.text(), link.line())?),
+                base: Arc::new(base),
                 manifest: Arc::clone(&self.links.manifest),
             },
             is_named: true,
@@ -576,7 +585,7 @@ impl SegmentInfo {
     fn inside(
         node: Node<'_, '_>,
         outer: Option<&Self>,
-        limits: &Limits,
+        room: &mut Room<'_>,
     ) -> Result<Option<Self>, DashError> {
         let mut own: Option<Self> = None;
         for child in node.children() {
@@ -594,7 +603,7 @@ impl SegmentInfo {
                     reason: "a second description of the segments in one place",
                 });
             }
-            own = Some(Self::read(child, kind, limits)?);
+            own = Some(Self::read(child, kind, room)?);
         }
         let Some(own) = own else {
             return Ok(outer.cloned());
@@ -619,7 +628,11 @@ impl SegmentInfo {
         }))
     }
 
-    fn read(node: Node<'_, '_>, kind: Kind, limits: &Limits) -> Result<Self, DashError> {
+    fn read(node: Node<'_, '_>, kind: Kind, room: &mut Room<'_>) -> Result<Self, DashError> {
+        // The two link patterns it may keep.
+        for name in ["initialization", "media"] {
+            room.take(node.attribute(name).map_or(0, str::len))?;
+        }
         let line = node.line();
         let invalid = |reason| DashError::InvalidElement {
             line,
@@ -650,18 +663,18 @@ impl SegmentInfo {
         if let Some(timeline) = node.first("SegmentTimeline")
             && !is_linked(timeline, "SegmentTimeline")?
         {
-            timing = Some(Timing::Timeline(Arc::new(read_timeline(timeline, limits)?)));
+            timing = Some(Timing::Timeline(Arc::new(read_timeline(timeline, room)?)));
         }
 
         let initialization = match (kind, text("initialization")) {
             (Kind::Template, Some(text)) => Some(Initialization::Template(text)),
-            _ => node
-                .first("Initialization")
-                .map(|section| read_initialization(section, kind))
-                .transpose()?,
+            _ => match node.first("Initialization") {
+                Some(section) => Some(read_initialization(section, kind, room)?),
+                None => None,
+            },
         };
         let entries = match kind {
-            Kind::List => read_entries(node, limits)?,
+            Kind::List => read_entries(node, room)?,
             _ => None,
         };
         Ok(Self {
@@ -684,8 +697,13 @@ impl SegmentInfo {
     }
 }
 
-fn read_initialization(node: Node<'_, '_>, kind: Kind) -> Result<Initialization, DashError> {
+fn read_initialization(
+    node: Node<'_, '_>,
+    kind: Kind,
+    room: &mut Room<'_>,
+) -> Result<Initialization, DashError> {
     let line = node.line();
+    room.take(node.attribute("sourceURL").map_or(0, str::len))?;
     let source = node.attribute("sourceURL").map(|text| Text {
         text: Arc::from(text),
         line,
@@ -709,7 +727,8 @@ fn read_initialization(node: Node<'_, '_>, kind: Kind) -> Result<Initialization,
 
 /// The `SegmentURL`s of a list. `None` when it has none, so that those of
 /// the list outside apply.
-fn read_entries(node: Node<'_, '_>, limits: &Limits) -> Result<Option<Entries>, DashError> {
+fn read_entries(node: Node<'_, '_>, room: &mut Room<'_>) -> Result<Option<Entries>, DashError> {
+    let limits = room.limits;
     let mut entries = Vec::new();
     for child in node.all("SegmentURL") {
         if entries.len() >= limits.max_segments {
@@ -721,6 +740,8 @@ fn read_entries(node: Node<'_, '_>, limits: &Limits) -> Result<Option<Entries>, 
         if media.is_some_and(|media| media.len() > Limits::MAX_LINK_BYTES) {
             return Err(DashError::LinkTooLong { line: child.line() });
         }
+        room.grown(size_of::<ListEntry>())?;
+        room.take(media.map_or(0, |media| room::ALLOCATION + media.len()))?;
         entries.push(ListEntry {
             line: child.line(),
             media: media.map(Box::from),
@@ -745,7 +766,8 @@ fn read_entries(node: Node<'_, '_>, limits: &Limits) -> Result<Option<Entries>, 
     }))
 }
 
-fn read_timeline(node: Node<'_, '_>, limits: &Limits) -> Result<Timeline, DashError> {
+fn read_timeline(node: Node<'_, '_>, room: &mut Room<'_>) -> Result<Timeline, DashError> {
+    let limits = room.limits;
     let mut timeline = Timeline::default();
     let mut time = 0_u64;
     let mut nodes = node.all("S").peekable();
@@ -806,6 +828,7 @@ fn read_timeline(node: Node<'_, '_>, limits: &Limits) -> Result<Timeline, DashEr
         }
         let first_number = number(node, "n", "n is not a whole number")?;
         timeline.highest_number = timeline.highest_number.max(first_number);
+        room.grown(size_of::<Run>())?;
         timeline.runs.push(Run {
             start,
             duration,
@@ -860,6 +883,22 @@ fn fixed_duration(
         reason: "a time that is not a fixed ISO 8601 duration",
     })?;
     Ok(Some(duration))
+}
+
+/// What the text that a protection has beside its name takes.
+fn protection_bytes(protection: &Protection) -> usize {
+    match protection {
+        Protection::Drm(DrmSystem::Other(name)) => room::ALLOCATION + name.len(),
+        _ => 0,
+    }
+}
+
+/// What the text that a content type has beside its name takes.
+fn content_type_bytes(kind: &ContentType) -> usize {
+    match kind {
+        ContentType::Other(name) => room::ALLOCATION + name.len(),
+        _ => 0,
+    }
 }
 
 /// A descriptive text. What an adaptation set says is copied to each of its

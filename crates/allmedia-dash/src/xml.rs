@@ -14,6 +14,7 @@ use std::num::NonZeroU32;
 
 use crate::Limits;
 use crate::error::DashError;
+use crate::room::Room;
 
 /// The elements of a text, in the order their start tags appear. The first
 /// is the root.
@@ -202,25 +203,27 @@ impl<'d, 'a> Node<'d, 'a> {
 }
 
 /// Reads a text up to the end of its root element, which must be called
-/// `root`. What follows the root is not looked at.
+/// `root`. What follows the root is not looked at. `room` is that for a
+/// manifest with this text: what is copied out of the text is counted there.
 pub(crate) fn read<'a>(
     text: &'a str,
     root: &str,
-    limits: &Limits,
+    room: &mut Room<'_>,
 ) -> Result<Document<'a>, DashError> {
     Reader {
         text,
         position: text.len() - text.trim_start_matches('\u{feff}').len(),
         line: 1,
         counted_to: 0,
-        limits,
+        limits: room.limits,
+        room,
         document: Document::default(),
         open: Vec::new(),
     }
     .read(root)
 }
 
-struct Reader<'a, 'l> {
+struct Reader<'a, 'l, 'r> {
     text: &'a str,
     /// Where reading goes on. Always at a character boundary.
     position: usize,
@@ -228,6 +231,7 @@ struct Reader<'a, 'l> {
     line: usize,
     counted_to: usize,
     limits: &'l Limits,
+    room: &'r mut Room<'l>,
     document: Document<'a>,
     /// The elements that have not ended yet, outermost first.
     open: Vec<Open<'a>>,
@@ -241,7 +245,7 @@ struct Open<'a> {
     last_child: usize,
 }
 
-impl<'a> Reader<'a, '_> {
+impl<'a> Reader<'a, '_, '_> {
     fn read(mut self, root: &str) -> Result<Document<'a>, DashError> {
         loop {
             let rest = &self.text[self.position..];
@@ -339,22 +343,32 @@ impl<'a> Reader<'a, '_> {
         if raw.is_empty() || (blank && text.is_none()) {
             return Ok(());
         }
-        let added = if entities && raw.contains('&') {
-            let mut replaced = String::with_capacity(raw.len());
-            if !replace_entities(raw, &mut replaced) {
-                return Err(self.invalid(UNDEFINED));
+        let text = match text {
+            Some(text) => text,
+            None => {
+                let texts = &mut self.document.texts;
+                texts.push(Cow::Borrowed(""));
+                let place = Place::last_of(texts.len()).ok_or(TOO_MANY_ELEMENTS)?;
+                self.document.elements[index].text = place;
+                self.document.texts.len() - 1
             }
-            Cow::Owned(replaced)
-        } else {
-            Cow::Borrowed(raw)
         };
-        if let Some(text) = text {
-            self.document.texts[text].to_mut().push_str(&added);
+        let text = &mut self.document.texts[text];
+        let has_entities = entities && raw.contains('&');
+        if text.is_empty() && !has_entities {
+            *text = Cow::Borrowed(raw);
             return Ok(());
         }
-        self.document.texts.push(added);
-        let place = Place::last_of(self.document.texts.len());
-        self.document.elements[index].text = place.ok_or(TOO_MANY_ELEMENTS)?;
+        // From here on it is a copy: what it was so far, and this.
+        if let Cow::Borrowed(before) = text {
+            self.room.grown(before.len())?;
+        }
+        self.room.grown(raw.len())?;
+        if !has_entities {
+            text.to_mut().push_str(raw);
+        } else if !replace_entities(raw, text.to_mut()) {
+            return Err(self.invalid(UNDEFINED));
+        }
         Ok(())
     }
 
@@ -475,6 +489,7 @@ impl<'a> Reader<'a, '_> {
             u32::try_from(name.len()).map_err(|_| DashError::AttributesTooLarge { line })?;
         let mut replaced = Place::default();
         if raw.contains('&') {
+            self.room.grown(raw.len())?;
             let values = &mut self.document.replaced;
             if !replace_entities(raw, &mut values.text) {
                 return Err(self.invalid(UNDEFINED));
@@ -574,7 +589,11 @@ mod tests {
     use super::*;
 
     fn read(text: &str) -> Result<Document<'_>, DashError> {
-        super::read(text, "MPD", &Limits::default())
+        read_with(text, &Limits::default())
+    }
+
+    fn read_with<'a>(text: &'a str, limits: &Limits) -> Result<Document<'a>, DashError> {
+        super::read(text, "MPD", &mut Room::new(limits, text)?)
     }
 
     fn invalid(text: &str) -> (usize, &'static str) {
@@ -729,7 +748,7 @@ mod tests {
             std::thread::Builder::new()
                 .stack_size(64 * 1024)
                 .spawn_scoped(scope, || {
-                    let document = super::read(&text, "MPD", &unlimited).unwrap();
+                    let document = read_with(&text, &unlimited).unwrap();
                     assert_eq!(document.nodes().count(), 100_001);
                 })
                 .unwrap()
@@ -744,7 +763,7 @@ mod tests {
             max_attribute_bytes: 10,
             ..Limits::default()
         };
-        let read = |text: &str| super::read(text, "MPD", &limits).map(|_| ());
+        let read = |text: &str| read_with(text, &limits).map(|_| ());
         assert_eq!(read("<MPD a='1234567890'/>"), Ok(()));
         assert_eq!(
             read("<MPD>\n<B a='12345678901'/></MPD>"),
@@ -767,7 +786,7 @@ mod tests {
             max_elements: 3,
             ..Limits::default()
         };
-        let read = |text: &str| super::read(text, "MPD", &limits).map(|_| ());
+        let read = |text: &str| read_with(text, &limits).map(|_| ());
         assert_eq!(read("<MPD><a/><b/></MPD>"), Ok(()));
         assert_eq!(
             read("<MPD><a/><b/><c/></MPD>"),
@@ -781,7 +800,7 @@ mod tests {
             max_attributes: 4,
             ..Limits::default()
         };
-        let read = |text: &str| super::read(text, "MPD", &limits).map(|_| ());
+        let read = |text: &str| read_with(text, &limits).map(|_| ());
         // A namespace is not kept, and so not counted.
         assert_eq!(
             read("<MPD xmlns='x' xmlns:y='z' a='1'><a a='1' b='2'/><b c='3'/></MPD>"),

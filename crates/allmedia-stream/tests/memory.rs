@@ -351,7 +351,7 @@ fn manifests() -> Vec<(&'static str, usize, String)> {
         ),
         (
             "an address for every track",
-            1_600,
+            1_050,
             set(&others(9_990, "<BaseURL>v</BaseURL>")),
         ),
         (

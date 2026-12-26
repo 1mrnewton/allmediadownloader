@@ -416,15 +416,159 @@ fn the_links_of_all_encodings_together() {
     // An address that all share is there once.
     let shared = format!("{folder}<SegmentTemplate duration='4' media='$Number$'/>");
     assert!(parse(&text(&shared, "", 9_900), &address()).is_ok());
+}
 
-    let limits = Limits {
-        max_resolved_bytes: 99,
-        ..Limits::default()
+/// The smallest `max_resolved_bytes` that lets a manifest through, without
+/// what its text takes.
+fn kept(text: &str) -> usize {
+    let fits = |max_resolved_bytes: usize| {
+        let limits = Limits {
+            max_resolved_bytes: max_resolved_bytes as u64,
+            ..Limits::default()
+        };
+        match parse_with(text, &address(), &limits) {
+            Ok(_) => true,
+            Err(DashError::LinksTooLarge { limit }) => {
+                assert_eq!(limit, limits.max_resolved_bytes);
+                false
+            }
+            Err(error) => panic!("{error}"),
+        }
     };
-    // Its address and its file, twice 25 bytes each.
-    let one = text("", "<BaseURL>v</BaseURL>", 1);
-    assert_eq!(
-        parse_with(&one, &address(), &limits),
-        Err(DashError::LinksTooLarge { limit: 99 })
+    let (mut refused, mut enough) = (text.len() - 1, 1 << 26);
+    assert!(!fits(refused) && fits(enough));
+    while enough - refused > 1 {
+        let middle = refused.midpoint(enough);
+        if fits(middle) {
+            enough = middle;
+        } else {
+            refused = middle;
+        }
+    }
+    enough - text.len()
+}
+
+/// Whatever is copied out of the text or made from it counts, at no less than
+/// it takes on a 64-bit machine.
+#[test]
+fn everything_that_is_kept_beside_the_text_counts() {
+    let text = |set: &str, encoding: &str| {
+        format!(
+            "<MPD mediaPresentationDuration='PT8S'><Period><AdaptationSet {set}\
+             <Representation {encoding}</Representation></AdaptationSet></Period></MPD>"
+        )
+    };
+    let (set, encoding) = ("><BaseURL>v</BaseURL>", ">");
+    let nothing = kept(&text(set, encoding));
+    let long = "x".repeat(1_000);
+    let many = |one: &str| one.repeat(100);
+    let list = |inside: &str| format!("{set}<SegmentList>{}</SegmentList>", many(inside));
+    let runs = format!(
+        "{set}<SegmentTemplate media='$Time$'><SegmentTimeline>{}</SegmentTimeline>\
+         </SegmentTemplate>",
+        many("<S d='1'/>")
     );
+    let string = size_of::<String>();
+    for (what, set, encoding, least) in [
+        (
+            "a value with entities",
+            &*format!("{set}<x a='&{long}'/>"),
+            encoding,
+            1_000,
+        ),
+        (
+            "a text with entities",
+            &*format!("{set}<x>&{long}</x>"),
+            encoding,
+            1_000,
+        ),
+        (
+            "a text in parts",
+            &*format!("{set}<x>{long}<!---->b</x>"),
+            encoding,
+            1_001,
+        ),
+        (
+            "an address",
+            &*format!("><BaseURL>{long}</BaseURL>"),
+            encoding,
+            2_000,
+        ),
+        (
+            "a list",
+            &*list("<SegmentURL media='abcd'/>"),
+            encoding,
+            100 * (48 + 4),
+        ),
+        ("a timeline", &*runs, encoding, 100 * 48),
+        (
+            "roles",
+            &*format!(
+                "{set}{}",
+                many("<Role schemeIdUri='urn:mpeg:dash:role:2011' value='a'/>")
+            ),
+            encoding,
+            100 * (string + 1),
+        ),
+        (
+            "a label",
+            &*format!("{set}<Label>{long}</Label>"),
+            encoding,
+            1_000,
+        ),
+        (
+            "a language",
+            &*format!("lang='{long}'{set}"),
+            encoding,
+            1_000,
+        ),
+        (
+            "a kind",
+            &*format!("contentType='{long}'{set}"),
+            encoding,
+            2_000,
+        ),
+        (
+            "a scheme",
+            &*format!(
+                "{set}<ContentProtection schemeIdUri='{}'/>",
+                "x".repeat(256)
+            ),
+            encoding,
+            2 * 256,
+        ),
+        ("an id", set, &*format!("id='{long}'>"), 1_000),
+        ("codecs", set, &*format!("codecs='{long}'>"), 1_000),
+        (
+            "encodings it depends on",
+            set,
+            &*format!("dependencyId='{}'>", many("a ")),
+            100 * (string + 1),
+        ),
+    ] {
+        let more = kept(&text(set, encoding)) - nothing;
+        assert!(more >= least, "{what}: {more} of {least}");
+        // Erring upwards has an end, too.
+        assert!(more <= 5 * least, "{what}: {more} for {least}");
+    }
+}
+
+/// Text that is short as it is sent, and long as it is read: a server names
+/// an encoding in which a sign of three bytes is one.
+#[test]
+fn long_text_and_what_is_copied_of_it_count_together() {
+    let refused = Err(DashError::LinksTooLarge { limit: 67_108_864 });
+    let manifest =
+        |inside: &str| format!("<MPD><BaseURL>v</BaseURL><Period>{inside}</Period></MPD>");
+    let euros = "\u{20ac}".repeat(21_000);
+    let inside = |one: &str, bytes: usize| manifest(&one.repeat(bytes / one.len()));
+    // 48 MiB as they stand are read, and refused when they have to be copied.
+    let value = format!("<x a='{euros}'/>");
+    assert!(parse(&inside(&value, 48 << 20), &address()).is_ok());
+    assert_eq!(parse(&inside(&value, 65 << 20), &address()), refused);
+    let copied = format!("<x a='&{euros}'/>");
+    assert_eq!(parse(&inside(&copied, 48 << 20), &address()), refused);
+    let part = format!("{euros}<!---->");
+    let parts = format!("<x>{}</x>", part.repeat((48 << 20) / part.len()));
+    assert_eq!(parse(&manifest(&parts), &address()), refused);
 }

@@ -48,8 +48,8 @@ pub enum DashError {
         /// Line of the element that carries the link.
         line: usize,
     },
-    /// The links of all representations take more memory than
-    /// [`Limits::max_resolved_bytes`].
+    /// The manifest's text, its links written out in full and whatever else
+    /// is kept of it take more memory than [`Limits::max_resolved_bytes`].
     ///
     /// [`Limits::max_resolved_bytes`]: crate::Limits::max_resolved_bytes
     LinksTooLarge {
@@ -139,7 +139,7 @@ impl fmt::Display for DashError {
             Self::LinkTooLong { line } => write!(f, "line {line}: the link is too long"),
             Self::LinksTooLarge { limit } => write!(
                 f,
-                "the manifest's links, written out in full, take more than {limit} bytes"
+                "the manifest's text and links, written out in full, take more than {limit} bytes"
             ),
             Self::XlinkNotSupported { line, element } => write!(
                 f,

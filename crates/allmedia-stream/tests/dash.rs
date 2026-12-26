@@ -1165,16 +1165,6 @@ async fn the_limits_hold_for_a_track_as_a_whole() {
         fetch(limits).await,
         StreamError::TooManySegments { limit: 3 }
     ));
-    // Six links of about forty bytes, twice each. The manifest alone takes
-    // less.
-    let limits = Limits {
-        max_resolved_bytes: 420,
-        ..Limits::default()
-    };
-    assert!(matches!(
-        fetch(limits).await,
-        StreamError::LinksTooLarge { limit: 420 }
-    ));
     let limits = Limits {
         max_playlist_bytes: 100,
         ..Limits::default()
@@ -1183,6 +1173,30 @@ async fn the_limits_hold_for_a_track_as_a_whole() {
         fetch(limits).await,
         StreamError::PlaylistTooLarge { limit: 100 }
     ));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn the_links_of_a_track_are_counted_when_they_are_written_out() {
+    // A short manifest, and a thousand links of about forty bytes.
+    let template = "<SegmentTemplate media='s-$Number$.m4s' duration='1'/>";
+    let server = serve(&one(1_000, template), Files::new()).await;
+    let request = StreamRequest::new(server.url(MANIFEST));
+    let folder = folder("dash-links");
+    let options = FetchOptions {
+        limits: Limits {
+            max_resolved_bytes: 20_000,
+            ..Limits::default()
+        },
+        ..options()
+    };
+    let planned = dash::plan(&net(), &request, &options.limits).await;
+    assert_eq!(planned.unwrap().tracks.len(), 1);
+    let ended = dash::fetch(&net(), &request, "v", &folder, &options).await;
+    assert!(
+        matches!(ended, Err(StreamError::LinksTooLarge { limit: 20_000 })),
+        "{ended:?}"
+    );
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
