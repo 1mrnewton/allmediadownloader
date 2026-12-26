@@ -58,6 +58,8 @@ const NAMED = {
   "the video's name in folders of bitrates": (n) => [`/v/film-${n}.m3u8`, `/v/2500/film-${n}.m3u8`, `/v/5000/film-${n}.m3u8`],
   "the video's name in lo and hi": (n) => [`/v/film-${n}.m3u8`, `/v/lo/film-${n}.m3u8`, `/v/hi/film-${n}.m3u8`],
   "the video's name in a language and a size": (n) => [`/v/film-${n}.m3u8`, `/v/en/film-${n}.m3u8`, `/v/720p/film-${n}.m3u8`],
+  "video-1 in folders of bitrates": (n) => [`/v/video-${n}.m3u8`, `/v/2500/video-${n}.m3u8`, `/v/5000/video-${n}.m3u8`],
+  "folders of sizes below video-1": (n) => [`/v/7${n}/video-1.m3u8`, `/v/7${n}/720p/index.m3u8`, `/v/7${n}/1080p/index.m3u8`],
   "renditions below a numbered name": (n) => [`/v/7${n}/film-1.m3u8`, `/v/7${n}/rendition_0/index.m3u8`, `/v/7${n}/rendition_1/index.m3u8`],
   "bitrates in brackets": (n) => [
     `/x${n}.ism/manifest(format=m3u8-aapl)`,
@@ -308,6 +310,7 @@ describe("a second video beside a master with a known quality is one of its own"
     ["the next short number, with a size", "/v/film-1.m3u8", "/v/film-1_720p.m3u8", "/v/film-2_720p.m3u8"],
     ["the next short number, in folders of bitrates", "/v/film-1.m3u8", "/v/2500/film-1.m3u8", "/v/5000/film-2.m3u8"],
     ["the next short number, in a folder of its own", "/v/film-1.m3u8", "/v/film-1/720p.m3u8", "/v/film-2/720p.m3u8"],
+    ["the next untitled one, in folders of sizes", "/v/video-1.m3u8", "/v/720p/video-1.m3u8", "/v/720p/video-2.m3u8"],
     ["the same name and a number with a size", "/v/film.m3u8", "/v/film_720p.m3u8", "/v/film-2_720p.m3u8"],
     ["another name", "/videos/intro.m3u8", "/videos/intro_720p.m3u8", "/videos/film_720p.m3u8"],
     ["another number", "/videos/film.m3u8", "/videos/film_720.m3u8", "/videos/film-2.m3u8"],

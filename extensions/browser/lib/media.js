@@ -203,6 +203,8 @@ const INDEX = /^(?:0?\d|[af]\d{1,2})$/;
 const NUMBER = /^(?:[a-z]?\d+|[a-z])$/;
 /** Such as "a81f": a short id. */
 const HEX = /^(?=.*\d)[0-9a-f]{4,}$/;
+/** What a video is called that nobody gave a name. A track may be called so as well. */
+const UNTITLED = /^video[-_.]?\d+(?![\p{L}\p{N}])/iu;
 /** The one name of a numbered folder that no video has. */
 const RENDITION = /^rendition[-_.]?\d{1,2}$/i;
 const LANGUAGE = /^[a-z]{2,3}(?:-[a-z]{2,4})?$/i;
@@ -232,6 +234,9 @@ function serialOf(text) {
   return number && /^\d{1,2}$/.test(number) ? `${own} ${number}` : "";
 }
 
+/** Whether a playlist is called "video-1" and nothing more. */
+const isUntitled = ({ name }) => UNTITLED.exec(name)?.[0] === name;
+
 /**
  * Whether a path leads to another video of the series that a master's name
  * counts, as "720p/film-2" does beside "film-1". Each folder and the name are
@@ -240,9 +245,11 @@ function serialOf(text) {
  * as in "profile_0/index".
  */
 function isSibling(master, path) {
-  const here = serialOf(master.name);
-  const serials = path.split("/").map(serialOf);
-  return !!here && !serials.includes(here) && serials.some((one) => ownPart(one) === ownPart(here));
+  const untitled = isUntitled(master);
+  const read = (part) => (untitled ? UNTITLED.exec(part)?.[0] : serialOf(part));
+  const here = read(master.name);
+  const serials = path.split("/").map(read).filter(Boolean);
+  return !!here && !serials.includes(here) && serials.some((one) => untitled || ownPart(one) === ownPart(here));
 }
 
 /** Words that servers put before the number of a quality. */
@@ -346,7 +353,9 @@ export function belongsTo(entry, url, at) {
     if (isNext(first, tail, entry.variants)) return false;
     return soon || tail[0] === "/" || saysVariant(tail) || wordsOf(tail).some((word) => BITRATE.test(word));
   }
-  if (isVariant(first) || isSibling(first, rest)) return false;
+  // "video-1" beside "video-2" may be a track, but one with folders below it is a video.
+  const untitled = !!below && isUntitled(first);
+  if ((isVariant(first) && !untitled) || isSibling(first, rest)) return false;
   if (serialOf(first.name) && isNumbered(rest) && !carriesName(first, other)) return false;
   // The root is everybody's folder, so being below it says nothing.
   const root = !!below && first.folder === "/";
@@ -356,7 +365,7 @@ export function belongsTo(entry, url, at) {
   // "2500/film.m3u8", "en/film.m3u8" or "rendition_0/index.m3u8" beside "film.m3u8".
   const folders = below.split("/").slice(0, -1);
   if (folders.length && !root) {
-    if (other.name === first.name && ownPart(first.name) && folders.every(isCalledQuality)) return true;
+    if (other.name === first.name && (ownPart(first.name) || untitled) && folders.every(isCalledQuality)) return true;
     if (PLAIN.test(other.name.toLowerCase()) && folders.every((folder) => RENDITION.test(folder))) return true;
   }
   const [mine, theirs] = [ownPart(first.name), ownPart(rest)];
