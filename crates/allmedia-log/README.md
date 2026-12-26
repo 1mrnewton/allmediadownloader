@@ -181,7 +181,11 @@ that was marked keeps its file, so `path` still leads there.
 - **Whether a panic ended the app** is in the report, because the core catches
   the panic of a download and goes on. It did if it was on the thread that
   called `install`, or could not unwind, or if something panicked while the
-  hooks ran. It did not if the app then said `ended()` all the same.
+  hooks ran. It did not if the app then said `ended()` all the same. One case
+  is told wrong: a panic in a callback of the system on another thread, if the
+  callback itself has a value to drop. Rust ends the process there without
+  another word, so the report says that the app went on, and `last_run()` that
+  it was killed.
 - **How the last run ended** is `last_run()`. A run makes a file,
   `running-…`, and `ended()` removes it. A file that is left behind was a crash
   if there is a report that says so, and a kill if not. The run keeps a lock on

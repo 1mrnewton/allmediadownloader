@@ -12,9 +12,9 @@
 //!
 //! - yes, if it was on the thread that called [`install`]: nobody catches it
 //!   there, so call it on the main thread;
-//! - yes, if it could not unwind, as in a callback of the system, or if
-//!   something panicked while the panic was dealt with. Both end the process
-//!   on any thread;
+//! - yes, if it could not unwind, as in a callback of the system (with one
+//!   exception, see [`LastRun::Killed`]), or if something panicked while the
+//!   panic was dealt with. Both end the process on any thread;
 //! - no, on every other thread;
 //! - no, if the app then ended as it should ([`Installed::ended`]): somebody
 //!   did catch it.
@@ -80,10 +80,12 @@ pub enum LastRun {
     /// Without a word: it was killed, it used memory that is not its own, or
     /// the power went. There is no report to show.
     ///
-    /// Two rare panics look the same. One in the middle of putting a panic's
-    /// message together ends the process before any hook is called. One in
-    /// the destructor of a thread-local value has a report, which says that
-    /// the app went on.
+    /// Three rare panics look the same. One in the middle of putting a panic's
+    /// message together ends the process before any hook is called. The others
+    /// have a report, which says that the app went on: one in the destructor
+    /// of a thread-local value, and one in a callback of the system on a
+    /// thread other than the main one, if the callback itself has a value to
+    /// drop. Rust ends the process without a second panic there.
     Killed,
     /// With a panic. [`unseen`] has its report.
     Panicked,
