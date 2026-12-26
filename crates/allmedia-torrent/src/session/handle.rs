@@ -76,6 +76,8 @@ pub struct TorrentStats {
     pub seeds: usize,
     /// Addresses of peers that are known, connected or not.
     pub addresses: usize,
+    /// How often one of them was dialled since the torrent was added.
+    pub dials: u64,
     /// How long it has been seeding, with earlier runs.
     pub seeding: Duration,
     /// Bytes held in memory for the disk and for peers.
@@ -101,6 +103,7 @@ impl TorrentStats {
             peers: 0,
             seeds: 0,
             addresses: 0,
+            dials: 0,
             seeding: Duration::ZERO,
             buffered: 0,
         }

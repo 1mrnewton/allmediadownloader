@@ -64,6 +64,7 @@
 mod addresses;
 mod bans;
 mod config;
+mod crowd;
 mod disk;
 mod error;
 mod handle;
@@ -89,13 +90,14 @@ use tokio::task::JoinSet;
 pub use self::addresses::PeerSource;
 use self::bans::Bans;
 pub use self::config::{SeedLimit, SessionConfig, Timing, TorrentRequest};
+use self::crowd::{Crowd, Setup, Shared};
 use self::disk::Places;
 pub use self::error::Error;
 pub use self::handle::{PeerInfo, TorrentHandle, TorrentState, TorrentStats};
 use self::listener::Torrents;
 pub use self::place::TorrentStorage;
 pub use self::throttle::{Taken, Throttle};
-use self::torrent::{Channels, Shared, Torrent};
+use self::torrent::{Channels, Options, Torrent, What};
 pub use self::trackers::{TrackerInfo, TrackerState};
 use crate::picker::PickerError;
 use crate::storage::Layout;
@@ -230,14 +232,34 @@ impl Session {
         let announcer = self.announcer(&request, info_hash)?;
         let channels = Channels {
             commands,
-            arrivals,
             stats,
             last_state,
         };
         let is_paused = request.paused;
+        let info = request.metainfo.info().clone();
+        let setup = Setup {
+            info_hash,
+            is_private: info.is_private(),
+            peers: request.peers,
+            down: request.down,
+            up: request.up,
+            announcer,
+        };
+        let what = What {
+            info,
+            storage: request.storage,
+            files: request.files,
+            resume: request.resume,
+            options: Options {
+                is_sequential: request.sequential,
+                seed_limit: request.seeding,
+                upload_slots: request.upload_slots,
+            },
+        };
         // The caller may be on a thread of its own.
         let _runtime = self.runtime.enter();
-        let torrent = Torrent::new(request, self.shared.clone(), place, channels, announcer);
+        let crowd = Crowd::new(setup, self.shared.clone(), place, arrivals);
+        let torrent = Torrent::new(what, crowd, channels);
         tasks.torrents.spawn(torrent.run(is_paused));
         Ok(handle)
     }
