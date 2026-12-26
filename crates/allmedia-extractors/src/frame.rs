@@ -1,10 +1,10 @@
-//! Not a site: the size of the picture in an MP4 file, for a file whose site
-//! doesn't state it. The file's index does, and a small part of the file is
-//! enough to read it.
+//! Not a site: what a file itself tells, where its site doesn't. The size of
+//! the picture in an MP4 file is in its index, and a small part of the file is
+//! enough to read it. What kind of file it is, its server states.
 
 use std::time::Duration;
 
-use allmedia_extract::{ExtractCx, Url};
+use allmedia_extract::{ExtractCx, Url, util::ext_from_mime};
 use tokio::time::Instant;
 use tracing::debug;
 
@@ -13,8 +13,8 @@ use tracing::debug;
 const PART: u64 = 64 * 1024;
 
 /// How long the looks at the files of one post may take together, waits for a
-/// free connection included. A size is a detail of a post that is known by
-/// then: it is not worth the waits and repeats of a request for the post
+/// free connection included. What they tell is a detail of a post that is
+/// known by then: it is not worth the waits and repeats of a request for the post
 /// itself, which a server that is busy or silent can draw out to two minutes.
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -42,39 +42,57 @@ impl Looks {
         url: &Url,
         headers: &[(String, String)],
     ) -> Option<(u32, u32)> {
+        self.within(look(cx, url, headers)).await
+    }
+
+    /// The extension for the type of media that the server states for the file
+    /// at `url`. Takes one request, for its first byte.
+    pub(crate) async fn ext_of(
+        &mut self,
+        cx: &ExtractCx,
+        url: &Url,
+        headers: &[(String, String)],
+    ) -> Option<&'static str> {
+        let first = self.within(part(cx, url, headers, 0, 1)).await?;
+        ext_from_mime(&first.content_type?)
+    }
+
+    async fn within<T>(&mut self, look: impl Future<Output = Option<T>>) -> Option<T> {
         if self.left.is_zero() {
             return None;
         }
         let start = Instant::now();
-        let size = within(self.left, look(cx, url, headers)).await;
+        let found = tokio::time::timeout(self.left, look).await;
         self.left = self.left.saturating_sub(start.elapsed());
-        size
+        found.unwrap_or_else(|_| {
+            debug!("no time left to look at the files of this post");
+            None
+        })
     }
 }
 
-async fn within<T>(limit: Duration, look: impl Future<Output = Option<T>>) -> Option<T> {
-    let found = tokio::time::timeout(limit, look).await;
-    found.unwrap_or_else(|_| {
-        debug!(?limit, "size of the picture not read in time");
-        None
-    })
-}
-
 async fn look(cx: &ExtractCx, url: &Url, headers: &[(String, String)]) -> Option<(u32, u32)> {
-    let start = part(cx, url, headers, 0).await?;
+    let start = part(cx, url, headers, 0, PART).await?.bytes;
     if start.get(4..8) != Some(b"ftyp") {
         return None;
     }
     match index(&start)? {
         Index::Here(index) => in_index(index),
-        Index::At(at) => match index(&part(cx, url, headers, at).await?)? {
+        Index::At(at) => match index(&part(cx, url, headers, at, PART).await?.bytes)? {
             Index::Here(index) => in_index(index),
             Index::At(_) => None,
         },
     }
 }
 
-/// [`PART`] bytes of the file, or what there is.
+/// The start of an answer.
+struct Part {
+    /// The type of the file, as the server states it.
+    content_type: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// `len` bytes of the file, or what there is.
 ///
 /// [`ExtractCx`] repeats a request that failed, after as long a wait as the
 /// server asks for. So this one goes to the client below it, with a connection
@@ -84,8 +102,9 @@ async fn part(
     url: &Url,
     headers: &[(String, String)],
     from: u64,
-) -> Option<Vec<u8>> {
-    let range = format!("bytes={from}-{}", from.checked_add(PART - 1)?);
+    len: u64,
+) -> Option<Part> {
+    let range = format!("bytes={from}-{}", from.checked_add(len - 1)?);
     let net = cx.net();
     let _until_it_is_read = net.limiter().acquire(url).await.ok()?;
     let mut request = net.client().get(url.clone()).header("Range", range);
@@ -96,7 +115,7 @@ async fn part(
     let mut response = match response.and_then(|response| response.error_for_status()) {
         Ok(response) => response,
         Err(error) => {
-            debug!(error = %error.without_url(), "size of the picture not read");
+            debug!(error = %error.without_url(), "a file of the post can't be looked at");
             return None;
         }
     };
@@ -104,15 +123,20 @@ async fn part(
     if from > 0 && response.status().as_u16() != 206 {
         return None;
     }
+    let content_type = response.headers().get("content-type");
+    let content_type = content_type.and_then(|value| Some(value.to_str().ok()?.to_owned()));
     let mut bytes = Vec::new();
-    while (bytes.len() as u64) < PART {
+    while (bytes.len() as u64) < len {
         // Of a file that breaks off, the start may do.
         let Ok(Some(chunk)) = response.chunk().await else {
             break;
         };
         bytes.extend_from_slice(&chunk);
     }
-    Some(bytes)
+    Some(Part {
+        content_type,
+        bytes,
+    })
 }
 
 /// One of the boxes that an MP4 file is made of.
