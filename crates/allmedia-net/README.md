@@ -67,7 +67,7 @@ Both take one host slot and follow the same retry rules.
 | `for_origin(names)` | These headers are for the origin of the link, and stay behind when a redirect leaves it |
 | `https_only()` | A link or a redirect that is not `https` is `NetError::NotHttps`, and no request goes there |
 | `file()` | The reply's bytes as the server sends them. Without it, one packed with gzip is unpacked |
-| `file_part()` | The same, over a connection of its own: HTTP/1.1, because over HTTP/2 all requests to a server share one. A server with HTTP/2 only is asked with that |
+| `file_part()` | The same, over a connection of its own: HTTP/1.1, because over HTTP/2 all requests to a server share one. A server that has only HTTP/2, or takes no further connection, is asked with that |
 
 ## `send_once`, for links you don't trust
 
