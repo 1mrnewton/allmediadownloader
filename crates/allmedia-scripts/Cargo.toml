@@ -1,0 +1,34 @@
+[package]
+name = "allmedia-scripts"
+description = "Site extractors as signed scripts: run step by step in a sandbox, while the host makes the requests they ask for."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# Until the contract has stood its first real script.
+publish = false
+
+[dependencies]
+allmedia-extract.workspace = true
+# The sandbox. By path, as only the crates that run scripts use it.
+allmedia-js = { path = "../allmedia-js", version = "0.1.0" }
+allmedia-net.workspace = true
+# The version of the app. Its way to a published file and its cache are what
+# will bring the scripts as well.
+allmedia-patches = { path = "../allmedia-patches", version = "0.1.0" }
+allmedia-signed = { path = "../allmedia-signed", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+# The sandbox off the async threads, and the time limit for a link.
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
+allmedia-testkit.workspace = true
+
+[lints]
+workspace = true

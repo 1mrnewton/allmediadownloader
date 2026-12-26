@@ -300,6 +300,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-scripts"
+version = "0.1.0"
+dependencies = [
+ "allmedia-extract",
+ "allmedia-js",
+ "allmedia-net",
+ "allmedia-patches",
+ "allmedia-signed",
+ "allmedia-testkit",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "allmedia-settings"
 version = "0.1.0"
 dependencies = [
