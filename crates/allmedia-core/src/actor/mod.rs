@@ -77,7 +77,7 @@ use std::{
 use allmedia_engine::{Engine, SourceRequest, SpeedMeter};
 use allmedia_extract::ExtractCx;
 use allmedia_net::{Net, Url};
-use allmedia_settings::{Change, Field, Quality};
+use allmedia_settings::{AskQuality, Change, Field, Quality};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -138,8 +138,11 @@ struct Entry {
     told_position: Option<usize>,
     /// What that view said it waits for.
     told_scheduled: Option<Scheduled>,
-    /// Its page was read before the time for downloads, so that is no reason
-    /// to start it again before that.
+    /// The question that its last run was to put to the user, if its page
+    /// had something to choose.
+    asked: AskQuality,
+    /// That run found nothing to ask, before the time for downloads: so the
+    /// same question is no reason to start it again before that.
     has_looked: bool,
     /// The UIs have been told of this job, or could list it from the start.
     is_told: bool,
@@ -159,6 +162,7 @@ impl Entry {
             removing: None,
             told_position: None,
             told_scheduled: None,
+            asked: AskQuality::Never,
             has_looked: false,
             is_told: true,
         };

@@ -10,7 +10,6 @@ use std::{
 use allmedia_engine::SpeedMeter;
 use allmedia_extract::Selector;
 use allmedia_net::Url;
-use allmedia_settings::AskQuality;
 use allmedia_store::{JobId, JobRecord, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
@@ -163,6 +162,7 @@ impl Actor {
             item: entry.meta.item.clone(),
         };
         let link = link_request(url, &entry.rec.headers);
+        let ask = entry.question(self.preferences.ask_quality());
         let job = JobTask {
             id,
             generation: self.next_generation,
@@ -171,7 +171,7 @@ impl Actor {
             itx: self.itx.clone(),
             link,
             plan,
-            ask: self.whether_to_ask(entry),
+            ask,
             chosen: entry.meta.chosen && entry.rec.dest.is_none(),
             chose_items: entry.meta.items.is_some(),
             lists: match entry.meta.no_expand {
@@ -194,20 +194,10 @@ impl Actor {
                 phase: Phase::Probing,
                 pause_requested: false,
             });
+            entry.asked = ask;
             entry.has_looked = false;
         }
         self.set_state(id, JobState::Probing).await;
-    }
-
-    /// For which links the user chooses, if the job's is one of them.
-    fn whether_to_ask(&self, entry: &Entry) -> AskQuality {
-        // A job that has a file already is past the question.
-        match &entry.meta {
-            _ if entry.rec.dest.is_some() => AskQuality::Never,
-            meta if meta.ask => AskQuality::Always,
-            meta if meta.ask_as_set => self.preferences.ask_quality(),
-            _ => AskQuality::Never,
-        }
     }
 
     /// The job's own selector, or the app's.

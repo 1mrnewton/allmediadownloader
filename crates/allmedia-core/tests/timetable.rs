@@ -5,7 +5,11 @@
 
 mod support;
 
-use std::{ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use allmedia_core::{
     AddRequest, Ask, AskQuality, Change, Choice, Core, CoreConfig, CoreEvent, CoreHandle, JobId,
@@ -564,6 +568,63 @@ async fn the_user_is_asked_at_any_time_and_nothing_is_saved_before_its_time() {
 
     clock.pass_to(MONDAY + 20 * HOUR).await;
     for id in [asked, single, plain] {
+        wait_for(&core, id, "the end", is(JobState::Completed)).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+// Two looks at pages can hold a thread each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_is_to_be_asked_about_more_is_asked_before_the_time_too() {
+    let dir = temp_dir("times-asked-more");
+    let server = serve(ServerConfig::new(100 * KIB)).await;
+    let clock = Fed::new(MONDAY + 9 * HOUR, berlin);
+    let file = server.url();
+    // One page takes until the test lets go of this.
+    let (held, holds) = std::sync::mpsc::channel::<()>();
+    let holds = Mutex::new(holds);
+    let site = Site::new(move |url| {
+        if url.path().ends_with("/slow") {
+            let _ = holds.lock().unwrap().recv();
+        }
+        page(url, "Clip", vec![mp4("720", 720, file.clone())])
+    });
+    let mut cfg = by(&clock, &dir);
+    cfg.extractors = site.registry();
+    let core = outside_of_the_times(cfg).await;
+    change(&core, [Change::AskQuality(AskQuality::Playlists)]).await;
+    let add = async |name: &str| {
+        let request = AddRequest {
+            ask: Ask::AsSet,
+            ..AddRequest::new(format!("https://site.example/watch/{name}"))
+        };
+        core.add(request).await.unwrap()
+    };
+    let evening = Some(MONDAY + 20 * HOUR);
+    let looked_at = add("a").await;
+    let is_back = |j: &JobView| waits_until(j, evening);
+    wait_for(&core, looked_at, "the page to be read", is_back).await;
+    // Less to ask is no reason to look again.
+    for less in [AskQuality::Never, AskQuality::Playlists] {
+        change(&core, [Change::AskQuality(less)]).await;
+        assert!(waits_until(&job(&core, looked_at).await, evening));
+    }
+    assert_eq!(site.extractions(), 1);
+
+    // The page of this one is being read when the user wants to be asked.
+    let looking = add("slow").await;
+    wait_until("the look at it", || site.extractions() == 2).await;
+    change(&core, [Change::AskQuality(AskQuality::Always)]).await;
+    drop(held);
+    for id in [looked_at, looking] {
+        let asks = |j: &JobView| j.details.awaiting_choice;
+        wait_for(&core, id, "the question", asks).await;
+        let choice = Choice::Selector("b".into());
+        core.choose(id, choice).await.unwrap();
+        assert!(waits_until(&job(&core, id).await, evening));
+    }
+    clock.pass_to(MONDAY + 20 * HOUR).await;
+    for id in [looked_at, looking] {
         wait_for(&core, id, "the end", is(JobState::Completed)).await;
     }
     core.shutdown().await.unwrap();

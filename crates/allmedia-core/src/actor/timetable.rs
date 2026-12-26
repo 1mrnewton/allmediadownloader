@@ -26,11 +26,27 @@ use crate::{
 };
 
 impl Entry {
+    /// For which links the user chooses, if its is one of them. `as_set` is
+    /// the user's setting for it.
+    pub(super) fn question(&self, as_set: AskQuality) -> AskQuality {
+        // A job that has a file already is past the question.
+        match &self.meta {
+            _ if self.rec.dest.is_some() => AskQuality::Never,
+            meta if meta.ask => AskQuality::Always,
+            meta if meta.ask_as_set => as_set,
+            _ => AskQuality::Never,
+        }
+    }
+
     /// Whether its page is to be read for a question to the user.
     fn is_to_ask(&self, timetable: &Timetable) -> bool {
-        let asks = self.meta.ask
-            || (self.meta.ask_as_set && timetable.settings().ask_quality != AskQuality::Never);
-        asks && !self.has_looked && self.rec.dest.is_none()
+        let is_answered = |question| self.has_looked && self.asked == question;
+        match self.question(timetable.settings().ask_quality) {
+            AskQuality::Never => false,
+            // Who asks about every link has asked about the lists.
+            AskQuality::Playlists if is_answered(AskQuality::Always) => false,
+            question => !is_answered(question),
+        }
     }
 
     /// What keeps it in the queue, if that is the time of day.
@@ -211,7 +227,8 @@ impl Actor {
             Field::Scheduled | Field::Times => self.look_at_the_clock().await,
             Field::LimitDownload => self.set_limit(),
             Field::Categories => self.sort_again(before),
-            // Another one may have a page to read before its time.
+            // Others may have a page to read before their time, also some that
+            // were looked at with less to ask.
             Field::AskQuality => self.schedule().await,
             // Read where they are used, or not used here.
             _ => {}
