@@ -122,7 +122,7 @@ async fn failures_by_kind() {
     assert!(matches!(err, ExtractError::NotFound), "{err}");
     assert_eq!(
         err.to_string(),
-        "this media is private, deleted or doesn't exist"
+        "what this link leads to is private, deleted or doesn't exist"
     );
 
     // The same from a server that answers 404.
