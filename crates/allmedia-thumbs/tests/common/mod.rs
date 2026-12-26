@@ -1,7 +1,8 @@
 //! What the tests share: a folder of their own, and a server that misbehaves.
 //! Plain replies come from `allmedia-testkit`.
 
-#![allow(dead_code)]
+// Each test file uses a part of this.
+#![allow(dead_code, unreachable_pub)]
 
 use std::{
     env, fs,
