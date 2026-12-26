@@ -318,8 +318,8 @@ impl Keeper {
         }
     }
 
-    /// Does this in the window, if it is open. It may be in the middle of
-    /// something, so it is done after that.
+    /// Does this in the window, if it is open. Not from inside an update of
+    /// that window; its events arrive after it.
     fn on_window(
         &self,
         cx: &mut Context<Self>,
