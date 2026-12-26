@@ -330,7 +330,10 @@ async fn protected_videos_among_others() {
         .iter()
         .map(|m| (m.id.as_str(), m.title.as_str()))
         .collect();
-    assert_eq!(names, [("watch-2", "Trailer"), ("watch-3", "Film (3)")]);
+    assert_eq!(
+        names,
+        [("/trailer.m3u8", "Trailer"), ("/a.mp4", "Film (3)")]
+    );
 
     // Nothing but protected ones, and one that is no video at all.
     let dash = r#"<video src="/film.mpd"></video><video src="/film.m3u8"></video>"#;

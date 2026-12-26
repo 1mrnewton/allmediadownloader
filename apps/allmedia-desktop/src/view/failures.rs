@@ -178,7 +178,7 @@ mod tests {
             ),
             (
                 K::NotFound,
-                "this media is private, deleted or doesn't exist",
+                "what this link leads to is private, deleted or doesn't exist",
                 "The file isn’t at this link any more.",
             ),
             (

@@ -13,16 +13,15 @@
 
 use std::{
     ffi::OsStr,
-    io::{ErrorKind, IsTerminal},
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, DEFAULT_FORMAT, JobId,
-    JobProgress, JobState, JobView,
+    JobProgress, JobState, JobView, Url,
 };
-use allmedia_extract::Selector;
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
     mpsc,
@@ -32,7 +31,11 @@ use crate::{
     Result,
     args::GetArgs,
     dest::{Dest, options_key},
-    parse_url, paths, ui,
+    failure::{self, Failed, Left},
+    paths,
+    stop::{Stop, interrupts},
+    ui::{self, Screen},
+    wait::{Flow, Look},
 };
 
 /// How often the status is drawn: in place on a terminal, and as a line of
@@ -42,21 +45,20 @@ const DRAW_LINES: Duration = Duration::from_secs(5);
 /// How long to wait for the core to close its database.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn get(args: GetArgs) -> Result<()> {
-    let url = parse_url(&args.url)?;
+pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     let format = args.format.as_deref().unwrap_or(DEFAULT_FORMAT);
-    Selector::parse(format).map_err(|e| format!("invalid format selector `{format}`: {e}"))?;
     let default = match paths::downloads() {
         Some(dir) => dir,
-        None => std::env::current_dir()?,
+        None => std::env::current_dir()
+            .map_err(|e| Stop::failed(format!("the current folder can't be used: {e}")))?,
     };
-    let dest = Dest::new(&args, &default)?;
+    let dest = Dest::new(&args, &default).map_err(Stop::failed)?;
     let key = dest.key(url.as_str());
-    let database = std::path::absolute(paths::data())?
-        .join("cli")
+    let database = std::path::absolute(paths::records())
+        .map_err(|e| Stop::failed(format!("the data folder can't be used: {e}")))?
         .join(format!("{key}.sqlite3"));
     if !database.exists() {
-        dest.check_free()?;
+        dest.check_free().map_err(Stop::failed)?;
     }
 
     let options = Options {
@@ -73,22 +75,30 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     config.resume_on_start = false;
     if let Some(n) = args.connections {
         config.connections = n;
+        // The app opens no more than this to one server for all its downloads
+        // together. Here there is one download, and the user said how many.
+        let per_host = &mut config.net.max_connections_per_host;
+        *per_host = n.max(*per_host);
     }
 
-    let interrupts = interrupts();
+    let interrupts = interrupts()?;
+    let mut screen = Screen::new(args.verbose);
+    let look = Look::start(&mut screen);
     let core = Core::spawn(config).await?;
     let events = core.subscribe();
+    let limit = args.limit.unwrap_or(0);
     let mut run = Run {
         core,
         stopped: false,
+        unsaved: None,
         events,
         interrupts,
         dest,
         options,
-        // Lines of the log would land in the middle of a status line that
-        // redraws in place.
-        live: std::io::stderr().is_terminal() && !args.verbose,
-        line_open: false,
+        screen,
+        look,
+        flow: Flow::new(limit),
+        had_data: false,
         last_draw: None,
     };
     let mut request = AddRequest::new(url);
@@ -98,38 +108,29 @@ pub(crate) async fn get(args: GetArgs) -> Result<()> {
     request.replace = args.force;
     // This follows one job. A list fails and says how many items it has.
     request.expand = false;
-    let end = run.drive(request, args.limit.unwrap_or(0)).await;
+    let end = run.drive(request, limit).await;
     run.close().await;
     let (keep, result) = match end {
         Ok(End::Nothing(result)) => (false, result),
         Ok(End::Kept(result)) => (true, result),
-        Err(e) => (true, Err(e.to_string())),
+        Err(e) => (true, Err(e.into())),
     };
     wal_is_gone(&database, Instant::now() + CLOSE_WAIT).await;
     if !keep {
         delete_database(&database).await;
     }
-    result.map_err(Into::into)
+    result
 }
 
-/// Every Ctrl-C from now on, as a message.
-fn interrupts() -> mpsc::UnboundedReceiver<()> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(
-        async move { while tokio::signal::ctrl_c().await.is_ok() && tx.send(()).is_ok() {} },
-    );
-    rx
-}
-
-/// How a run ended: what to tell the user, and whether there is anything in
-/// the database that the same command can use next time.
+/// How a run ended, and whether there is anything in the database that the
+/// same command can use next time.
 enum End {
-    Kept(std::result::Result<(), String>),
-    Nothing(std::result::Result<(), String>),
+    Kept(Result<()>),
+    Nothing(Result<()>),
 }
 
 impl End {
-    fn new(keep: bool, result: std::result::Result<(), String>) -> Self {
+    fn new(keep: bool, result: Result<()>) -> Self {
         if keep {
             Self::Kept(result)
         } else {
@@ -151,9 +152,9 @@ impl Options {
         std::fs::read_to_string(&self.file).is_ok_and(|saved| saved == self.key)
     }
 
-    fn save(&self) -> std::result::Result<(), String> {
+    fn save(&self) -> Result<()> {
         std::fs::write(&self.file, &self.key)
-            .map_err(|e| format!("couldn't write {}: {e}", self.file.display()))
+            .map_err(|e| Stop::failed(format!("couldn't write {}: {e}", self.file.display())))
     }
 }
 
@@ -162,15 +163,17 @@ struct Run {
     /// The core has stopped. Nothing may be asked of it from then on: a
     /// question that arrives while it goes away may never be answered.
     stopped: bool,
+    /// Why the core couldn't save the download when it stopped.
+    unsaved: Option<String>,
     events: broadcast::Receiver<CoreEvent>,
     interrupts: mpsc::UnboundedReceiver<()>,
     dest: Dest,
     options: Options,
-    /// The status line redraws in place. If not, it is a new line now and
-    /// then.
-    live: bool,
-    /// The cursor is at the end of a status line.
-    line_open: bool,
+    screen: Screen,
+    look: Look,
+    flow: Flow,
+    /// Some of the file was there, now or from an earlier run.
+    had_data: bool,
     last_draw: Option<Instant>,
 }
 
@@ -189,25 +192,26 @@ impl Run {
             // The last run was cut off just before it tidied up.
             Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
             // Also what was out of reach last time: its folder may be back.
-            Some(job) if same && job.state.can_resume() && kept(&job) > 0 => {
+            Some(job) if same && job.state.can_resume() && failure::saved(&job) > 0 => {
                 self.core.resume(job.id).await?;
-                let saved = kept(&job);
+                self.had_data = true;
+                let saved = failure::saved(&job);
                 (job, Some(saved))
             }
             // Nothing this command can continue, so it starts afresh, with
             // its own options.
             old => {
                 if let Err(e) = self.dest.check_free() {
-                    let nothing = old.is_none_or(|job| kept(&job) == 0);
-                    return Ok(End::new(!nothing, Err(e)));
+                    let nothing = old.is_none_or(|job| failure::saved(&job) == 0);
+                    return Ok(End::new(!nothing, Err(Stop::failed(e))));
                 }
                 if let Some(job) = old {
-                    if !same && kept(&job) > 0 && !is_finished(&job) {
-                        eprintln!(
+                    if !same && failure::saved(&job) > 0 && !is_finished(&job) {
+                        self.screen.say(format_args!(
                             "The last run used other headers or another format; \
                              its partial download ({}) is replaced.",
                             of_total(&job)
-                        );
+                        ));
                     }
                     // Takes the partial file along, so its name is free.
                     self.core.remove(job.id, false).await?;
@@ -221,12 +225,17 @@ impl Run {
             }
         };
         let resuming = saved.is_some();
+        // What is behind the link is known, and has been said.
         let mut announced = false;
 
         loop {
             let event = tokio::select! {
                 Some(()) = self.interrupts.recv() => return Ok(self.stop(job).await),
                 event = self.events.recv() => event,
+                () = self.look.goes_on(), if !announced => {
+                    self.look.tell(&mut self.screen);
+                    continue;
+                }
             };
             match event {
                 Ok(CoreEvent::Added(v) | CoreEvent::Changed(v)) if v.id == job.id => job = v,
@@ -234,14 +243,16 @@ impl Run {
                     let Some(p) = batch.iter().find(|p| p.id == job.id) else {
                         continue;
                     };
+                    self.had_data |= p.downloaded > 0;
                     if let Some(before) = saved
                         && let Some(lost) = started_over(before, p)
                     {
                         saved = None;
+                        announced = true;
                         self.say_continuing(&job, before, lost);
                     }
                     if saved.is_none() {
-                        self.draw(p);
+                        self.draw(p, &job.state);
                     }
                 }
                 // Too slow for the events: the list has what they said.
@@ -256,7 +267,6 @@ impl Run {
                 }
                 JobState::Completed => return Ok(self.finish(&job).await),
                 JobState::Failed { reason } => {
-                    let reason = reason.clone();
                     return Ok(self.failed(&job, reason).await);
                 }
                 _ => {}
@@ -274,15 +284,19 @@ impl Run {
     /// Ctrl-C: the core pauses the download and saves it. A second Ctrl-C
     /// doesn't wait for that.
     async fn stop(&mut self, mut job: JobView) -> End {
-        self.end_line();
-        eprintln!("Pausing… (press Ctrl-C again to stop immediately)");
-        tokio::select! {
-            _ = self.core.shutdown() => self.stopped = true,
+        self.screen
+            .say("Pausing… (press Ctrl-C again to stop immediately)");
+        let answer = tokio::select! {
+            answer = self.core.shutdown() => answer,
             Some(()) = self.interrupts.recv() => {
-                eprintln!("Stopped immediately. Run the same command again to resume from the last save.");
+                self.screen.say(
+                    "Stopped immediately. The same command goes on from the last save, \
+                     if there is one.",
+                );
                 std::process::exit(130);
             }
-        }
+        };
+        self.has_stopped(answer);
         // The core's last words about the job.
         loop {
             match self.events.try_recv() {
@@ -294,77 +308,95 @@ impl Run {
         match &job.state {
             JobState::Completed => return self.finish(&job).await,
             JobState::Failed { reason } => {
-                let reason = reason.clone();
                 return self.failed(&job, reason).await;
             }
             _ => {}
         }
-        if job.downloaded > 0 {
-            eprintln!(
+        if job.dest.is_none() {
+            self.screen.say("Cancelled before the download started.");
+            return End::Nothing(Err(Stop::Interrupted));
+        }
+        // A run that is stopped before it gets to its file doesn't look for it.
+        let left = Left::of(&job, self.dest.folder());
+        // It didn't stop in time, so it may have written more than it says.
+        let was_running = job.state == JobState::Downloading;
+        match &self.unsaved {
+            unsaved if left == Left::Away => {
+                let next = failure::away(&job, unsaved.as_deref());
+                let folder = self.dest.folder().display();
+                self.screen.say(format_args!(
+                    "Stopped. The folder {folder} isn't there now. {next}"
+                ));
+            }
+            Some(why) if left == Left::There || was_running => self.screen.say(format_args!(
+                "Stopped at {}, but the progress couldn't be saved: {why}. \
+                 The next run may start over.",
+                of_total(&job)
+            )),
+            None if left == Left::There => self.screen.say(format_args!(
                 "Paused at {}. Run the same command again to resume.",
                 of_total(&job)
-            );
-        } else if job.details.out_of_reach.is_some() {
-            eprintln!(
-                "Stopped. If {} is there with the saved part ({}), \
-                 the same command goes on from it.",
-                self.dest.folder().display(),
-                of_total(&job)
-            );
-        } else if job.dest.is_none() {
-            eprintln!("Cancelled before the download started.");
-            return End::Nothing(Ok(()));
-        } else if job.state == JobState::Downloading {
-            // It didn't stop in time; the core saved what it had.
-            eprintln!("Paused. Run the same command again to resume.");
-        } else {
-            eprintln!("Stopped. Nothing could be kept, so the next run starts over.");
+            )),
+            _ => self
+                .screen
+                .say("Stopped. Nothing could be kept, so the next run starts over."),
         }
-        End::Kept(Ok(()))
+        End::Kept(Err(Stop::Interrupted))
     }
 
     /// The file is complete: put it in its place and forget the job.
     async fn finish(&mut self, job: &JobView) -> End {
-        self.end_line();
         let Some(saved) = &job.dest else {
-            return End::Nothing(Err("the core didn't say where it saved the file".into()));
+            let why = "the core didn't say where it saved the file";
+            return End::Nothing(Err(Stop::failed(why)));
         };
         match self.dest.place(saved) {
             Ok(path) => {
-                eprintln!("Saved {} ({})", path.display(), ui::bytes(job.downloaded));
+                let size = ui::bytes(job.downloaded);
+                self.screen
+                    .say(format_args!("Saved {} ({size})", path.display()));
                 // The database is deleted next; this is for when it can't be.
                 self.forget(job.id).await;
                 End::Nothing(Ok(()))
             }
             // The record stays, so the same command (with `--force`, say)
             // finishes the move without downloading again.
-            Err(e) => End::Kept(Err(e)),
+            Err(e) => End::Kept(Err(Stop::failed(e))),
         }
     }
 
-    async fn failed(&mut self, job: &JobView, reason: String) -> End {
-        self.end_line();
-        let keep = if job.downloaded > 0 {
-            eprintln!(
-                "Progress kept ({}). Run the same command to retry.",
-                of_total(job)
-            );
-            true
-        } else if job.details.out_of_reach.is_some() {
-            eprintln!(
-                "{} isn't there now, and the saved part ({}) was in it. \
-                 If it comes back, run the same command to go on from there.",
-                self.dest.folder().display(),
-                of_total(job)
-            );
-            true
-        } else {
-            // Nothing to continue, so nothing to keep. After Ctrl-C the core
-            // has stopped and can't take the partial file away; then the
-            // record that names it stays too.
-            !self.forget(job.id).await
-        };
-        End::new(keep, Err(reason))
+    async fn failed(&mut self, job: &JobView, reason: &str) -> End {
+        let mut failed = self.explain(job, reason);
+        if failed.keep {
+            // Only a core that has stopped tells whether the progress is
+            // saved.
+            self.shut_down().await;
+            failed = self.explain(job, reason);
+        }
+        // Nothing to continue, so nothing to keep. After Ctrl-C the core has
+        // stopped and can't take the partial file away; then the record that
+        // names it stays too.
+        let keep = failed.keep || !self.forget(job.id).await;
+        End::new(keep, Err(failed.stop))
+    }
+
+    fn explain(&self, job: &JobView, reason: &str) -> Failed {
+        let folder = self.dest.folder();
+        failure::explain(job, reason, self.had_data, folder, self.unsaved.as_deref())
+    }
+
+    /// Stops the core, unless it has stopped already.
+    async fn shut_down(&mut self) {
+        if !self.stopped {
+            let answer = self.core.shutdown().await;
+            self.has_stopped(answer);
+        }
+    }
+
+    /// Keeps what the core said when it stopped.
+    fn has_stopped(&mut self, answer: std::result::Result<(), CoreError>) {
+        self.stopped = true;
+        self.unsaved = answer.err().map(|e| failure::core_words(&e));
     }
 
     /// Takes a job off the core's list, and says whether that worked.
@@ -373,16 +405,12 @@ impl Run {
     }
 
     /// Stops the core and waits until it has let go of its database.
-    async fn close(self) {
+    async fn close(mut self) {
+        // What it says now changes nothing: nothing was promised.
+        self.shut_down().await;
         let Self {
-            core,
-            stopped,
-            mut events,
-            ..
+            core, mut events, ..
         } = self;
-        if !stopped {
-            let _ = core.shutdown().await;
-        }
         drop(core);
         // The core holds the other end of the events for as long as it lives.
         let closed = async { while !matches!(events.recv().await, Err(RecvError::Closed)) {} };
@@ -390,51 +418,57 @@ impl Run {
     }
 
     fn say_downloading(&mut self, job: &JobView) {
-        eprintln!(
-            "Downloading {} ({})",
-            self.shown(job).display(),
-            job.total.map_or("size unknown".into(), ui::bytes)
-        );
+        let path = self.dest.shown(core_path(job)).display();
+        let total = job.total.map_or("size unknown".into(), ui::bytes);
+        self.screen
+            .say(format_args!("Downloading {path} ({total})"));
     }
 
     /// The core doesn't say whether the engine used the saved part, so
     /// unless it is known to be lost, this says only what is known.
     fn say_continuing(&mut self, job: &JobView, saved: u64, lost: bool) {
         let saved = ui::bytes(saved);
-        let path = self.shown(job).display();
+        let path = self.dest.shown(core_path(job)).display();
         if lost {
-            eprintln!("The saved part of {path} ({saved}) can't be used any more; starting over.");
+            self.screen.say(format_args!(
+                "The saved part of {path} ({saved}) can't be used any more; starting over."
+            ));
         } else {
             let total = job.total.map_or("size unknown".into(), ui::bytes);
-            eprintln!("Downloading {path} ({total}; {saved} saved by the last run)");
+            self.screen.say(format_args!(
+                "Downloading {path} ({total}; {saved} saved by the last run)"
+            ));
         }
     }
 
-    fn shown<'a>(&'a self, job: &'a JobView) -> &'a Path {
-        let core = job.dest.as_deref().unwrap_or(Path::new(&job.name));
-        self.dest.shown(core)
-    }
-
-    fn draw(&mut self, p: &JobProgress) {
-        let every = if self.live { DRAW_LIVE } else { DRAW_LINES };
+    fn draw(&mut self, p: &JobProgress, state: &JobState) {
         let now = Instant::now();
+        let silence = self.flow.silence(p, now);
+        let live = self.screen.is_live();
+        let every = if live { DRAW_LIVE } else { DRAW_LINES };
         if self
             .last_draw
             .is_some_and(|last| now.duration_since(last) < every)
         {
             return;
         }
-        ui::draw(p, self.live);
         self.last_draw = Some(now);
-        self.line_open = self.live;
-    }
-
-    /// Moves off the status line, so a message doesn't land on it.
-    fn end_line(&mut self) {
-        if std::mem::take(&mut self.line_open) {
-            eprintln!();
+        let amount = ui::amount(p);
+        if *state == JobState::Finalizing {
+            // Everything is there, so nothing arrives any more.
+            self.screen
+                .passing(format_args!("{amount}  putting the file together…"));
+        } else if let Some(silence) = silence {
+            self.screen.passing(format_args!("{amount}  {silence}"));
+        } else {
+            self.screen.lasting(ui::status(p));
         }
     }
+}
+
+/// Where the core puts the file, or as much of that as is known.
+fn core_path(job: &JobView) -> &Path {
+    job.dest.as_deref().unwrap_or(Path::new(&job.name))
 }
 
 /// Whether the engine started over instead of going on from the `saved`
@@ -458,21 +492,8 @@ fn is_finished(job: &JobView) -> bool {
     job.state == JobState::Completed && job.dest.as_ref().is_some_and(|d| d.is_file())
 }
 
-/// The bytes the job has, or had when its folder was last there.
-fn kept(job: &JobView) -> u64 {
-    match job.downloaded {
-        0 => job.details.out_of_reach.unwrap_or(0),
-        bytes => bytes,
-    }
-}
-
-/// [`kept`] in words.
 fn of_total(job: &JobView) -> String {
-    let done = ui::bytes(kept(job));
-    match job.total {
-        Some(t) => format!("{done} of {}", ui::bytes(t)),
-        None => done,
-    }
+    ui::of_total(failure::saved(job), job.total)
 }
 
 /// Waits until SQLite has removed its write-ahead log, the last step of
@@ -497,7 +518,11 @@ async fn delete_database(database: &Path) {
                 break;
             }
             if Instant::now() >= deadline {
-                eprintln!("Note: couldn't delete {}: {e}", path.display());
+                ui::message(format_args!(
+                    "Note: couldn't delete {}: {}",
+                    path.display(),
+                    failure::plain(&e.to_string())
+                ));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

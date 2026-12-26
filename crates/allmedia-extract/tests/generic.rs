@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Selection,
     Selector, Url,
-    types::{FileInfo, FormatKind, PlaylistEntry},
+    types::{FileInfo, FormatKind, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
@@ -344,6 +344,12 @@ async fn serve_viewer() -> (Url, Arc<Mutex<Vec<String>>>) {
                 )
             };
             let viewer = r#"<title>Viewer</title><video src="/shown.mp4"></video>"#;
+            let hls = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n1.ts\n#EXT-X-ENDLIST\n";
+            let dash = r#"<?xml version="1.0"?>
+                <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT4S">
+                <Period><AdaptationSet mimeType="video/mp4">
+                <Representation id="v" bandwidth="1000" width="640" height="360">
+                <BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
             let reply = match path {
                 "/elsewhere/a.png" if takes_pages => format!(
                     "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/media?a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -354,6 +360,14 @@ async fn serve_viewer() -> (Url, Arc<Mutex<Vec<String>>>) {
                 _ if takes_pages || path.starts_with("/wiki") => reply("text/html", viewer),
                 "/api/clip.mp4" => reply("application/json", r#"{"e":1}"#),
                 "/txt/clip.webm" => reply("text/plain", "not acceptable"),
+                "/txt/live.m3u8" => reply("text/plain", hls),
+                "/xml/show.mpd" => reply("text/xml", dash),
+                "/save/show.mpd" => reply("application/x-download", dash),
+                "/no/live.m3u8" => reply("text/plain", "not acceptable"),
+                "/no/show.mpd" => reply("application/xml", "<error code='406'/>"),
+                "/no/raw.m3u8" => reply("application/octet-stream", "not acceptable"),
+                "/save/clip.mp4" => reply("application/force-download", "film"),
+                "/save/a.png" => reply("application/x-download", "picture"),
                 "/raw/clip.mp4" => reply("application/octet-stream", "film"),
                 _ if path.ends_with(".mp4") => reply("video/mp4", "film"),
                 _ => reply("image/png", "picture"),
@@ -369,7 +383,7 @@ async fn serve_viewer() -> (Url, Arc<Mutex<Vec<String>>>) {
 async fn files_that_a_server_shows_in_a_page() {
     let (base, log) = serve_viewer().await;
     let url = |path: &str| base.join(path).expect("url");
-    for path in ["/a.png", "/b.JPG?w=1", "/elsewhere/a.png"] {
+    for path in ["/a.png", "/b.JPG?w=1", "/elsewhere/a.png", "/save/a.png"] {
         log.lock().expect("log").clear();
         match registry().extract(&cx(), &url(path)).await {
             Err(ExtractError::PlainFile(link)) => assert_eq!(link, url(path)),
@@ -379,11 +393,26 @@ async fn files_that_a_server_shows_in_a_page() {
         assert_eq!(asked.first(), Some(&format!("{path} page")));
         assert_eq!(asked.last(), Some(&format!("{path} */*")));
     }
-    for path in ["/film.mp4", "/raw/clip.mp4"] {
+    for path in ["/film.mp4", "/raw/clip.mp4", "/save/clip.mp4"] {
         match registry().extract(&cx(), &url(path)).await {
             Ok(Extraction::Media(info)) => {
                 assert_eq!(info.formats[0].id, "direct");
                 assert_eq!(info.formats[0].url, url(path));
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    // Manifests, whatever the server takes them for.
+    for (path, protocol) in [
+        ("/txt/live.m3u8", Protocol::Hls),
+        ("/xml/show.mpd", Protocol::Dash),
+        ("/save/show.mpd", Protocol::Dash),
+    ] {
+        match registry().extract(&cx(), &url(path)).await {
+            Ok(Extraction::Media(info)) => {
+                assert_eq!(info.webpage_url, url(path));
+                assert_eq!(info.formats.len(), 1, "{path}");
+                assert_eq!(info.formats[0].protocol, protocol, "{path}");
             }
             other => panic!("{path}: {other:?}"),
         }
@@ -396,6 +425,9 @@ async fn files_that_a_server_shows_in_a_page() {
         // Neither an error nor data is the file.
         ("/api/clip.mp4", 2),
         ("/txt/clip.webm", 2),
+        ("/no/live.m3u8", 2),
+        ("/no/show.mpd", 2),
+        ("/no/raw.m3u8", 2),
         ("/watch", 1),
         ("/page.html", 1),
     ] {

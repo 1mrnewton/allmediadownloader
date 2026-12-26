@@ -2,6 +2,8 @@
 //! doesn't state it. The file's index does, and a small part of the file is
 //! enough to read it.
 
+use std::time::Duration;
+
 use allmedia_extract::{ExtractCx, Url};
 use tracing::debug;
 
@@ -9,16 +11,35 @@ use tracing::debug;
 /// before it lists where everything is, which is the long part of it.
 const PART: u64 = 64 * 1024;
 
+/// How long the whole look at a file may take, a wait for a free connection
+/// included. The size is a detail of a post that is known by then: it is not
+/// worth the waits and repeats of a request for the post itself, which a
+/// server that is busy or silent can draw out to two minutes.
+const LIMIT: Duration = Duration::from_secs(5);
+
 /// The size of the picture in the file at `url`, as it is shown. `None` if the
-/// file can't be had or is no MP4.
+/// file can't be had, is no MP4, or takes longer than [`LIMIT`].
 ///
 /// Takes one request for a file made for the web, which starts with its index.
-/// One as a camera writes it has the index at its end and takes two.
+/// One as a camera writes it has the index at its end and takes two. Neither
+/// is repeated.
 pub(crate) async fn of_file(
     cx: &ExtractCx,
     url: &Url,
     headers: &[(String, String)],
 ) -> Option<(u32, u32)> {
+    within(LIMIT, look(cx, url, headers)).await
+}
+
+async fn within<T>(limit: Duration, look: impl Future<Output = Option<T>>) -> Option<T> {
+    let found = tokio::time::timeout(limit, look).await;
+    found.unwrap_or_else(|_| {
+        debug!(?limit, "size of the picture not read in time");
+        None
+    })
+}
+
+async fn look(cx: &ExtractCx, url: &Url, headers: &[(String, String)]) -> Option<(u32, u32)> {
     let start = part(cx, url, headers, 0).await?;
     if start.get(4..8) != Some(b"ftyp") {
         return None;
@@ -33,6 +54,10 @@ pub(crate) async fn of_file(
 }
 
 /// [`PART`] bytes of the file, or what there is.
+///
+/// [`ExtractCx`] repeats a request that failed, after as long a wait as the
+/// server asks for. So this one goes to the client below it, with a connection
+/// of those that the host may have.
 async fn part(
     cx: &ExtractCx,
     url: &Url,
@@ -40,12 +65,17 @@ async fn part(
     from: u64,
 ) -> Option<Vec<u8>> {
     let range = format!("bytes={from}-{}", from.checked_add(PART - 1)?);
-    let mut all: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (&**k, &**v)).collect();
-    all.push(("Range", &range));
-    let mut response = match cx.get(url, &all).await {
+    let net = cx.net();
+    let _until_it_is_read = net.limiter().acquire(url).await.ok()?;
+    let mut request = net.client().get(url.clone()).header("Range", range);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let response = request.send().await;
+    let mut response = match response.and_then(|response| response.error_for_status()) {
         Ok(response) => response,
         Err(error) => {
-            debug!(%error, "size of the picture not read");
+            debug!(error = %error.without_url(), "size of the picture not read");
             return None;
         }
     };
@@ -149,7 +179,7 @@ fn in_track_header(header: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use allmedia_net::{Net, NetConfig, RetryPolicy};
+    use allmedia_net::{Net, NetConfig};
     use allmedia_testkit::{Page, ServerConfig, serve, serve_pages_logged};
 
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -249,15 +279,9 @@ mod tests {
         assert_eq!(at(&pictures(b"\0\0\0\x07mdat")), None);
     }
 
+    /// As the app has it: other requests are repeated.
     fn cx() -> ExtractCx {
-        let config = NetConfig {
-            retry: RetryPolicy {
-                max_attempts: 1,
-                ..RetryPolicy::default()
-            },
-            ..NetConfig::default()
-        };
-        ExtractCx::new(Net::new(&config).expect("net"))
+        ExtractCx::new(Net::new(&NetConfig::default()).expect("net"))
     }
 
     #[tokio::test]
@@ -286,6 +310,10 @@ mod tests {
             Page::new("/page", "text/html", "<html><body>Sorry</body></html>"),
             Page::new("/empty", "video/mp4", ""),
             Page::new("/refused", "video/mp4", "").with_status(403),
+            Page::new("/broken", "video/mp4", "").with_status(503),
+            Page::new("/busy", "video/mp4", "")
+                .with_status(429)
+                .with_header("Retry-After", "3600"),
             // But the start comes first anyway.
             Page::new("/front", "video/mp4", front),
         ])
@@ -295,6 +323,9 @@ mod tests {
             ("/page", None, 1),
             ("/empty", None, 1),
             ("/refused", None, 1),
+            // Not asked again, now or later.
+            ("/broken", None, 1),
+            ("/busy", None, 1),
             ("/front", Some((720, 1280)), 1),
         ] {
             let url = Url::parse(&format!("{}{path}", server.base)).expect("url");
@@ -305,5 +336,20 @@ mod tests {
             assert_eq!(asked[0].header("range"), Some("bytes=0-65535"));
             assert_eq!(asked[0].header("user-agent"), Some("patched/1"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = silent.local_addr().expect("address");
+        let url = Url::parse(&format!("http://{address}/a.mp4")).expect("url");
+        let cx = cx();
+        let look = within(Duration::from_millis(100), look(&cx, &url, &[]));
+        assert_eq!(look.await, None);
+        // Nothing of it is left: the connection is free for others.
+        let limiter = cx.net().limiter();
+        assert_eq!(limiter.available(&url).ok(), Some(limiter.max_per_host()));
     }
 }

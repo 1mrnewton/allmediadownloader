@@ -31,7 +31,7 @@ use super::{
     ext_from_type, format, media_ext, names_a_file,
     stated::{Quality, names_codecs},
 };
-use crate::{html, util::protocol_from_ext};
+use crate::{host_matches, html, util::protocol_from_ext};
 
 /// Where a page is, and what its relative links start from.
 #[derive(Debug, Clone)]
@@ -167,9 +167,7 @@ impl Link {
     /// the file as this one or nearer: a player knows it better than the
     /// tags for other sites.
     fn join(&mut self, later: Self) {
-        if later.quality.is_known() {
-            self.quality = later.quality;
-        }
+        self.quality.join(later.quality);
         if self.mime.is_empty() || (names_codecs(&later.mime) && !names_codecs(&self.mime)) {
             self.mime = later.mime;
         }
@@ -179,6 +177,17 @@ impl Link {
     fn is_other_file(&self) -> bool {
         self.ext.is_none() && names_a_file(&self.url)
     }
+}
+
+/// Whether a link is to the half minute of a song that Apple lets people hear
+/// before they buy or subscribe. The pages of Apple Music give it as the file
+/// of the song, with the length of the song.
+fn is_song_clip(url: &Url) -> bool {
+    let is_clip = |part: &str| part.starts_with("AudioPreview");
+    host_matches(url, "itunes.apple.com")
+        && url
+            .path_segments()
+            .is_some_and(|mut parts| parts.any(is_clip))
 }
 
 fn is_same_page(a: &Url, b: &Url) -> bool {
@@ -232,6 +241,28 @@ pub(super) struct Found {
 impl Found {
     pub(super) fn has_media(&self) -> bool {
         self.links.iter().any(|link| link.ext.is_some())
+    }
+
+    /// The file that the video is known by: the first in the place that is
+    /// most its own. What the page says of its main video moves on to the
+    /// next one when that is new.
+    pub(super) fn own_file(&self) -> Option<&Url> {
+        let files = self.links.iter().filter(|link| link.ext.is_some());
+        let own = files.min_by_key(|link| match link.source {
+            Source::Player => 0,
+            Source::JsonLd => 1,
+            Source::Twitter | Source::OpenGraph => 2,
+            Source::Loose => 3,
+        });
+        own.map(|link| &link.url)
+    }
+
+    /// Takes out the clips of songs in Apple's shop. Says whether there is
+    /// nothing else: the song itself is protected then.
+    pub(super) fn leave_out_clips(&mut self) -> bool {
+        let all = self.links.len();
+        self.links.retain(|link| !is_song_clip(&link.url));
+        all > 0 && self.links.is_empty()
     }
 
     /// A video, whether or not there is a link to it.

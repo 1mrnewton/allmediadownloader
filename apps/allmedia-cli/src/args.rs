@@ -1,14 +1,20 @@
 //! Hand-written argument parsing. The CLI is small enough that `clap` would
 //! cost more (build time, binary size, dependencies) than it saves.
+//!
+//! Of what the user typed, an error repeats only what can be no login, cookie
+//! or token: not a header, and not an argument that stands where none belongs.
+//! A header without quotes falls apart into such arguments.
 
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
+
+use allmedia_extract::Selector;
 
 pub(crate) const USAGE: &str = "\
 amd: All Media Downloader
 
 USAGE:
     amd get <URL> [OPTIONS]     Download a file, or the video or audio on a page
-    amd info <URL>              Show the formats on a page, or a file's size and name
+    amd info <URL> [OPTIONS]    Show the formats on a page, or a file's size and name
     amd --help | --version
 
 GET OPTIONS:
@@ -17,13 +23,14 @@ GET OPTIONS:
     -d, --dir <DIR>             Save into this folder, named after the media's
                                 title or the server's filename
     -f, --format <SELECTOR>     Which format of a page's media to download
-                                (default b/ba: the best single file with video
-                                and sound, else the best audio)
-    -c, --connections <N>       Connections per file (default 8)
+                                (default bv*+ba/b/ba: the best video and the best
+                                sound in one file, else the best audio)
+    -c, --connections <N>       Connections per file, 1 to 32 (default 8). Many
+                                servers allow fewer; then fewer are used
     -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second)
-    -H, --header <'K: V'>       Extra request header (repeatable)
 
 OPTIONS OF GET AND INFO:
+    -H, --header <'K: V'>       Extra request header (repeatable)
     -v, --verbose               Show the log while the command runs, in more detail
 
 Without --output or --dir, files are saved in the folder that
@@ -37,18 +44,36 @@ FORMAT EXAMPLES:
 
 Press Ctrl-C to pause. Run the same command again to resume.
 
+EXIT CODES:
+    0      Done. For `get`: every file asked for is complete
+    1      It failed
+    2      The command is wrong: an unknown option, say, or no link
+    130    Stopped with Ctrl-C, so the file is not complete
+
 What happened, and why a download failed, is in the log file. It holds no
 logins, no header values and no queries of links. At 1 MiB it is renamed to
 amd.log.1 and a new one starts; if several commands do that at the same
 moment, all that was in it can be lost. ALLMEDIA_LOG sets how much is written:
 error, warn, info (the default) or debug.";
 
+/// The most `-c` takes. More would only be refused, or slow the server down
+/// for others.
+const MAX_CONNECTIONS: usize = 32;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Get(GetArgs),
-    Info { url: String, verbose: bool },
+    Info(InfoArgs),
     Help,
     Version,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct InfoArgs {
+    pub(crate) url: String,
+    pub(crate) headers: Vec<(String, String)>,
+    /// Copy the log to standard error, with more in it.
+    pub(crate) verbose: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -58,13 +83,26 @@ pub(crate) struct GetArgs {
     /// Replace the file at `output`.
     pub(crate) force: bool,
     pub(crate) dir: Option<PathBuf>,
-    /// A format selector, as typed.
+    /// A format selector that can be read, as typed.
     pub(crate) format: Option<String>,
     pub(crate) connections: Option<usize>,
     pub(crate) limit: Option<u64>,
     pub(crate) headers: Vec<(String, String)>,
     /// Copy the log to standard error, with more in it.
     pub(crate) verbose: bool,
+}
+
+/// The arguments as text. One that is none is refused, also when it is a path
+/// the system would take: the core saves paths as text, and would look for the
+/// file somewhere else next time.
+pub(crate) fn readable(args: impl IntoIterator<Item = OsString>) -> Result<Vec<String>, String> {
+    (1..)
+        .zip(args)
+        .map(|(n, arg)| {
+            arg.into_string()
+                .map_err(|_| format!("argument {n} isn't valid text (UTF-8)"))
+        })
+        .collect()
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -75,28 +113,34 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, S
     match cmd.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" => Ok(Command::Version),
-        "info" => {
-            let mut url = None;
-            let mut verbose = false;
-            for arg in args {
-                match arg.as_str() {
-                    "-h" | "--help" => return Ok(Command::Help),
-                    "-v" | "--verbose" => verbose = true,
-                    flag if flag.starts_with('-') => {
-                        return Err(format!("unknown option `{flag}`"));
-                    }
-                    extra if url.is_some() => {
-                        return Err(format!("unexpected argument `{extra}`"));
-                    }
-                    _ => url = Some(arg),
-                }
-            }
-            let url = url.ok_or("`amd info` needs a URL")?;
-            Ok(Command::Info { url, verbose })
-        }
+        "info" => parse_info(args),
         "get" => parse_get(args),
-        other => Err(format!("unknown command `{other}`")),
+        // A link here is a forgotten `get`, and may hold a login or a token.
+        other if other.contains(['/', ':', '@']) => {
+            Err("`amd` needs a command before the link: `amd get` or `amd info`".into())
+        }
+        other if other.bytes().all(|b| b.is_ascii_alphabetic()) => {
+            Err(format!("unknown command `{other}`"))
+        }
+        _ => Err("the first word must be a command: `get` or `info`".into()),
     }
+}
+
+fn parse_info(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut out = InfoArgs::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-v" | "--verbose" => out.verbose = true,
+            "-H" | "--header" => out.headers.push(header(args.next())?),
+            flag if flag.starts_with('-') => return Err(unknown_option(flag)),
+            _ => link(&mut out.url, arg)?,
+        }
+    }
+    if out.url.is_empty() {
+        return Err("`amd info` needs a URL".into());
+    }
+    Ok(Command::Info(out))
 }
 
 fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -107,16 +151,28 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
             "-h" | "--help" => return Ok(Command::Help),
             "--force" => out.force = true,
             "-v" | "--verbose" => out.verbose = true,
-            "-f" | "--format" => out.format = Some(value(&arg)?),
-            "-o" | "--output" => out.output = Some(value(&arg)?.into()),
-            "-d" | "--dir" => out.dir = Some(value(&arg)?.into()),
+            "-f" | "--format" => {
+                let v = value(&arg)?;
+                Selector::parse(&v).map_err(|e| format!("invalid format selector `{v}`: {e}"))?;
+                out.format = Some(v);
+            }
+            "-o" | "--output" => match value(&arg)? {
+                v if v.is_empty() => return Err("--output needs the name of a file".into()),
+                v => out.output = Some(v.into()),
+            },
+            "-d" | "--dir" => match value(&arg)? {
+                v if v.is_empty() => return Err("--dir needs the name of a folder".into()),
+                v => out.dir = Some(v.into()),
+            },
             "-c" | "--connections" => {
                 let v = value(&arg)?;
                 let n: usize = v
                     .parse()
                     .map_err(|_| format!("`{v}` isn't a number of connections"))?;
-                if !(1..=32).contains(&n) {
-                    return Err("connections must be between 1 and 32".into());
+                if !(1..=MAX_CONNECTIONS).contains(&n) {
+                    return Err(format!(
+                        "connections must be between 1 and {MAX_CONNECTIONS}"
+                    ));
                 }
                 out.connections = Some(n);
             }
@@ -126,18 +182,9 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
                     "`{v}` isn't a speed like 500K or 2M (at least 1 byte per second)"
                 ))?);
             }
-            "-H" | "--header" => {
-                let v = value(&arg)?;
-                let (k, val) = v
-                    .split_once(':')
-                    .ok_or(format!("header `{v}` must look like 'Name: value'"))?;
-                let (k, val) = (k.trim(), val.trim());
-                check_header(k, val)?;
-                out.headers.push((k.to_owned(), val.to_owned()));
-            }
-            flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
-            url if out.url.is_empty() => out.url = url.to_owned(),
-            extra => return Err(format!("unexpected argument `{extra}`")),
+            "-H" | "--header" => out.headers.push(header(args.next())?),
+            flag if flag.starts_with('-') => return Err(unknown_option(flag)),
+            _ => link(&mut out.url, arg)?,
         }
     }
     if out.url.is_empty() {
@@ -152,17 +199,47 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
     Ok(Command::Get(out))
 }
 
-/// Refuses a header that HTTP has no way to send (RFC 9110, sections 5.1 and
-/// 5.5), which is a typing mistake.
-fn check_header(name: &str, value: &str) -> Result<(), String> {
-    let in_name = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
-    if name.is_empty() || !name.bytes().all(in_name) {
-        return Err(format!("`{name}` isn't a valid header name"));
+/// Takes `arg`, which belongs to no option, as the link.
+fn link(url: &mut String, arg: String) -> Result<(), String> {
+    if !url.is_empty() {
+        return Err("only one link can be given; \
+                    a value with a space in it needs quotes around it"
+            .into());
     }
+    *url = arg;
+    Ok(())
+}
+
+/// Names the option without what may be attached to it, as in
+/// `--header=Cookie: ...` or `-HCookie: ...`.
+fn unknown_option(flag: &str) -> String {
+    let long = flag.starts_with("--");
+    let end = if long {
+        flag.find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+    } else {
+        flag.char_indices().nth(2).map(|(at, _)| at)
+    };
+    let name = &flag[..end.unwrap_or(flag.len())];
+    if end.is_some() && matches!(name, "--header" | "-H") {
+        return format!("`{name}` needs a space before its value");
+    }
+    format!("unknown option `{name}`")
+}
+
+/// Reads the value of `-H`, and refuses one that HTTP has no way to send
+/// (RFC 9110, sections 5.1 and 5.5), which is a typing mistake.
+fn header(value: Option<String>) -> Result<(String, String), String> {
+    let text = value.ok_or("`-H` needs a value")?;
+    let in_name = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let (name, value) = text
+        .split_once(':')
+        .map(|(name, value)| (name.trim(), value.trim()))
+        .filter(|(name, _)| !name.is_empty() && name.bytes().all(in_name))
+        .ok_or("the value of `-H` must look like 'Name: value'")?;
     if value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
         return Err(format!("the value of the header `{name}` isn't valid"));
     }
-    Ok(())
+    Ok((name.to_owned(), value.to_owned()))
 }
 
 /// `500`, `500K`, `2M`, `1.5MB`, `1G` → bytes per second (binary units).
@@ -233,17 +310,76 @@ mod tests {
     }
 
     #[test]
+    fn info_takes_headers_too() {
+        let Ok(Command::Info(i)) = p(&["info", "-H", "Cookie: a=b", "u", "--header", "X: y"])
+        else {
+            panic!()
+        };
+        let want = [("Cookie", "a=b"), ("X", "y")].map(|(k, v)| (k.into(), v.into()));
+        assert_eq!((i.url.as_str(), i.headers), ("u", want.into()));
+    }
+
+    #[test]
+    fn an_error_repeats_nothing_that_may_be_a_secret() {
+        for args in [
+            // Quotes forgotten.
+            &["get", "-H", "Cookie:", "s=t0psecret", "https://x.test/"][..],
+            &["get", "u", "Bearer", "t0psecret"],
+            &["info", "u", "https://a:t0psecret@x.test/"],
+            // The colon forgotten, or the name.
+            &["get", "u", "-H", "Authorization Bearer t0psecret"],
+            &["info", "u", "-H", "s=t0psecret; at=12:30"],
+            &["get", "u", "-H", "Cookie: t0psecret\n"],
+            &["get", "u", "-H", "Cookie: s=t0p\u{7}t0psecret"],
+            // Written as other tools want it.
+            &["get", "u", "--header=Cookie: s=t0psecret"],
+            &["info", "u", "-HCookie: s=t0psecret"],
+            &["get", "u", "--cookie=t0psecret"],
+            &["get", "u", "-bt0psecret"],
+            // The command forgotten.
+            &["https://a:t0psecret@x.test/"],
+            &["s=t0psecret"],
+        ] {
+            if let Err(e) = p(args) {
+                assert!(!e.contains("t0p"), "{args:?}: {e}");
+            } else {
+                // Trimmed like any other value.
+                assert_eq!(args[3], "Cookie: t0psecret\n");
+            }
+        }
+        let e = p(&["get", "u", "--header=Cookie: a"]).unwrap_err();
+        assert_eq!(e, "`--header` needs a space before its value");
+        let e = p(&["get", "u", "--cookie=a"]).unwrap_err();
+        assert_eq!(e, "unknown option `--cookie`");
+        assert_eq!(p(&["info", "-xé"]), Err("unknown option `-x`".into()));
+        assert_eq!(p(&["info", "-é"]), Err("unknown option `-é`".into()));
+    }
+
+    #[test]
+    fn the_help_names_the_default_format() {
+        let default = format!("(default {}: ", allmedia_core::DEFAULT_FORMAT);
+        assert!(USAGE.contains(&default));
+    }
+
+    #[test]
     fn errors() {
+        assert_eq!(p(&["fetch", "u"]), Err("unknown command `fetch`".into()));
         assert!(p(&["get"]).is_err());
         assert!(p(&["get", "u", "-c", "0"]).is_err());
+        assert!(p(&["get", "u", "-c", "33"]).is_err());
         assert!(p(&["get", "u", "-o", "a", "-d", "b"]).is_err());
         assert!(p(&["get", "u", "--bogus"]).is_err());
         assert!(p(&["get", "u", "v"]).is_err());
         assert!(p(&["get", "u", "-f"]).is_err());
+        assert!(p(&["get", "u", "-f", "b[height"]).is_err());
+        assert!(p(&["get", "u", "-o", ""]).is_err());
+        assert!(p(&["get", "u", "-d", ""]).is_err());
         assert!(p(&["get", "u", "--force"]).is_err(), "needs --output");
         assert!(p(&["get", "u", "-l", "0.0001K"]).is_err());
         for header in ["Bad Name: x", ": x", "Näme: x", "X: a\nb", "no colon"] {
-            assert!(p(&["get", "u", "-H", header]).is_err(), "{header:?}");
+            for command in ["get", "info"] {
+                assert!(p(&[command, "u", "-H", header]).is_err(), "{header:?}");
+            }
         }
         assert!(p(&["info"]).is_err());
         assert!(p(&["info", "u", "v"]).is_err());
@@ -269,8 +405,12 @@ mod tests {
             (&["info", "-v", "u"], true),
             (&["info", "u", "--verbose"], true),
         ] {
-            let url = "u".into();
-            assert_eq!(p(args), Ok(Command::Info { url, verbose: want }));
+            let want = InfoArgs {
+                url: "u".into(),
+                verbose: want,
+                ..InfoArgs::default()
+            };
+            assert_eq!(p(args), Ok(Command::Info(want)));
         }
         for (args, want) in [(&["get", "u"][..], false), (&["get", "-v", "u"], true)] {
             let Ok(Command::Get(g)) = p(args) else {
