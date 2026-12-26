@@ -212,3 +212,109 @@ async fn on_disk<T: Send + 'static>(
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Read,
+        net::{IpAddr, TcpListener},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use allmedia_net::NetConfig;
+    use allmedia_testkit::{Page, serve_pages_logged};
+
+    use super::*;
+    use crate::testing::{PNG, TempFolder};
+
+    fn thumbs(folder: &TempFolder, public_page: Rule) -> Thumbs {
+        let net = Net::new(&NetConfig::default()).unwrap();
+        let folder = folder.path().to_owned();
+        Thumbs::with_rule(net, folder, Limits::default(), public_page).unwrap()
+    }
+
+    /// A router that must not hear from us, and how many requests it got.
+    fn router(address: &str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((address.trim_matches(['[', ']']), 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                if matches!(socket.unwrap().read(&mut [0; 1024]), Ok(1..)) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        (format!("http://{address}:{port}/reboot"), requests)
+    }
+
+    /// Asks for `router` directly and through a public server.
+    async fn assert_not_sent_to(router: &str, rule: Rule, name: &str) {
+        let site = serve_pages_logged(vec![
+            Page::new("/a.png", "image/png", PNG),
+            Page::redirect("/moved", "/a.png"),
+            Page::redirect("/attack", router),
+            Page::redirect("/hidden", "/attack"),
+        ])
+        .await;
+        let folder = TempFolder::new(name);
+        let thumbs = thumbs(&folder, rule);
+        let get = async |link: &str| {
+            let url = Url::parse(link).unwrap();
+            thumbs.get(ThumbRequest::new(url)).await
+        };
+        // The rule lets the public server through, also by a redirect.
+        for path in ["/a.png", "/moved"] {
+            let thumb = get(&format!("{}{path}", site.base)).await.unwrap();
+            assert!(thumb.is_some(), "{path}");
+        }
+        for link in [
+            router.to_owned(),
+            format!("{}/attack", site.base),
+            format!("{}/hidden", site.base),
+        ] {
+            let answer = get(&link).await;
+            assert!(matches!(answer, Ok(None)), "{link}: {answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_private_address_is_not_followed() {
+        // 127.0.0.1 is the internet here, and ::1 the user's network.
+        let (link, requests) = router("[::1]");
+        let rule = Rule {
+            link: |_| true,
+            address: |address: IpAddr| address.is_ipv4(),
+        };
+        assert_not_sent_to(&link, rule, "router-address").await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_private_name_is_not_followed() {
+        // As through a proxy, where no address is known.
+        let (link, requests) = router("127.0.0.1");
+        let rule = Rule {
+            link: |url| url.host_str() != Some("localhost"),
+            address: |_| true,
+        };
+        let link = link.replace("127.0.0.1", "localhost");
+        assert_not_sent_to(&link, rule, "router-name").await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_rule_for_public_pages() {
+        let rule = Rule::PUBLIC_PAGE;
+        for (link, address, allowed) in [
+            ("https://i.example/a.jpg", "93.184.216.34", true),
+            ("http://192.168.1.1/a.jpg", "192.168.1.1", false),
+            ("http://router/a.jpg", "10.0.0.1", false),
+            ("http://[fe80::1]/a.jpg", "fe80::1", false),
+        ] {
+            assert_eq!((rule.link)(&Url::parse(link).unwrap()), allowed, "{link}");
+            assert_eq!((rule.address)(address.parse().unwrap()), allowed);
+        }
+    }
+}
