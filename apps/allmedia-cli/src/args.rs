@@ -106,7 +106,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, S
         other if other.contains(['/', ':', '@']) => {
             Err("`amd` needs a command before the link: `amd get` or `amd info`".into())
         }
-        other => Err(format!("unknown command `{other}`")),
+        other if other.bytes().all(|b| b.is_ascii_alphabetic()) => {
+            Err(format!("unknown command `{other}`"))
+        }
+        _ => Err("the first word must be a command: `get` or `info`".into()),
     }
 }
 
@@ -322,6 +325,7 @@ mod tests {
             &["get", "u", "-bt0psecret"],
             // The command forgotten.
             &["https://a:t0psecret@x.test/"],
+            &["s=t0psecret"],
         ] {
             if let Err(e) = p(args) {
                 assert!(!e.contains("t0p"), "{args:?}: {e}");
@@ -346,6 +350,7 @@ mod tests {
 
     #[test]
     fn errors() {
+        assert_eq!(p(&["fetch", "u"]), Err("unknown command `fetch`".into()));
         assert!(p(&["get"]).is_err());
         assert!(p(&["get", "u", "-c", "0"]).is_err());
         assert!(p(&["get", "u", "-c", "33"]).is_err());

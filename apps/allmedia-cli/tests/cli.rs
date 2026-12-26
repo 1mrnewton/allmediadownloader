@@ -163,6 +163,7 @@ impl Ran {
     }
 
     /// Stopped by Ctrl-C, which is no error.
+    #[cfg(unix)]
     #[track_caller]
     fn stopped(self) -> Self {
         assert_eq!(self.code, Some(130), "stderr: {}", self.err);
@@ -1296,12 +1297,12 @@ mod midway {
         ran
     }
 
-    /// Runs it again, and says whether it left out what was there already.
+    /// Runs it again, and says whether it went on from what was there: a new
+    /// start asks for the first byte again.
     fn goes_on(sandbox: &Sandbox, server: &Server) -> bool {
-        let served = || server.state.bytes_served_on("/file.bin");
-        let before = served();
+        let from = server.state.range_log.lock().unwrap().len();
         again(sandbox, server, &server.body);
-        served() - before < server.body.len() as u64
+        !range_starts(server, from).contains(&0)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1324,6 +1325,8 @@ mod midway {
         assert!(!ran.err.contains("saved"), "{}", ran.err);
     }
 
+    // Windows keeps a folder in its place while a file in it is open.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_folder_goes_away() {
         let server = serve(ServerConfig::new(LEN)).await;
@@ -1335,9 +1338,10 @@ mod midway {
         assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
         let next = "Otherwise the same command starts over.\n";
         assert!(ran.err.ends_with(next), "{}", ran.err);
-        again(&sandbox, &server, &server.body);
+        assert!(!goes_on(&sandbox, &server));
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_folder_comes_back() {
         let server = serve(ServerConfig::new(LEN)).await;
@@ -1350,6 +1354,7 @@ mod midway {
         assert!(goes_on(&sandbox, &server));
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_partial_file_goes_away() {
         let server = serve(ServerConfig::new(LEN)).await;
@@ -1361,7 +1366,7 @@ mod midway {
         assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
         let next = "\nNothing could be kept, so the same command starts over.\n";
         assert!(ran.err.ends_with(next), "{}", ran.err);
-        again(&sandbox, &server, &server.body);
+        assert!(!goes_on(&sandbox, &server));
     }
 
     #[tokio::test(flavor = "multi_thread")]
