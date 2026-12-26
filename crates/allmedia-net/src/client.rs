@@ -1,17 +1,26 @@
-use std::{fmt, net::IpAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    net::IpAddr,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use reqwest::{
-    ClientBuilder, Method, Request, RequestBuilder, Response, StatusCode,
+    Certificate, Client, ClientBuilder, Method, Request, RequestBuilder, Response, StatusCode,
+    Version,
     header::{CONTENT_TYPE, HeaderMap},
 };
 use tracing::{debug, warn};
-use url::Url;
+use url::{Origin, Url};
 
 use crate::{
-    HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, address,
+    HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, SendOptions, address,
     charset::decode_text,
+    error::may_be_the_version,
     link::{ShortUrl, remove_login},
+    options::Kind,
     proxy::Proxies,
     redirect::{self, Kept},
     retry::retry_after,
@@ -20,9 +29,10 @@ use crate::{
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
 #[derive(Debug, Clone)]
 pub struct Net {
-    client: reqwest::Client,
+    client: Client,
     /// For [`Net::send_once`]. Never uses a connection twice.
-    once: reqwest::Client,
+    once: Client,
+    files: Arc<FileClients>,
     proxies: Proxies,
     limiter: HostLimiter,
     retry: RetryPolicy,
@@ -31,10 +41,6 @@ pub struct Net {
 impl Net {
     pub fn new(config: &NetConfig) -> Result<Self, NetError> {
         install_crypto_provider();
-        let build = |builder: ClientBuilder| {
-            let client = builder.build();
-            client.map_err(|e| NetError::Config(e.to_string()))
-        };
         let client = build(client_builder(config)?)?;
         let once = client_builder(config)?
             .dns_resolver(address::Resolver)
@@ -44,6 +50,7 @@ impl Net {
         Ok(Self {
             client,
             once: build(once)?,
+            files: Arc::new(FileClients::new(config)),
             proxies: Proxies::new(config.proxy.as_ref()),
             limiter: HostLimiter::new(config.max_connections_per_host),
             retry: config.retry,
@@ -55,7 +62,7 @@ impl Net {
     /// One that is also sent with it, and not with [`Net::send`], goes out
     /// without a host slot and is not retried. A `Referer` it carries then
     /// also goes to other sites it is redirected to.
-    pub fn client(&self) -> &reqwest::Client {
+    pub fn client(&self) -> &Client {
         &self.client
     }
 
@@ -84,12 +91,25 @@ impl Net {
     /// [`RetryPolicy`] says which failures are retried for which method.
     ///
     /// Redirects are followed, up to [`NetConfig::max_redirects`]. A redirect
-    /// to another origin (scheme, host or port) leaves behind what the first
-    /// one was given: `Cookie`, `Authorization`, a login in the link and
-    /// `Referer`. All other headers go along. Within the same origin nothing
-    /// is left behind, and no `Referer` is added in either case.
+    /// to another origin (scheme, host or port) leaves behind what was meant
+    /// for the first one: the headers [`is_credential`] knows (`Cookie`,
+    /// `Authorization`), a login in the link, `Referer`, and those the caller
+    /// names with [`SendOptions::for_origin`] in [`Net::send_with`]. All
+    /// other headers go along. Within the same origin nothing is left behind,
+    /// and no `Referer` is added in either case.
+    ///
+    /// [`is_credential`]: crate::is_credential
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
-        let response = self.send_any(request).await?;
+        self.send_with(request, &SendOptions::default()).await
+    }
+
+    /// Like [`Net::send`], in the way `options` ask for.
+    pub async fn send_with(
+        &self,
+        request: Request,
+        options: &SendOptions,
+    ) -> Result<NetResponse, NetError> {
+        let response = self.send_any_with(request, options).await?;
         match response.status_error() {
             None => Ok(response),
             Some(refused) => Err(refused),
@@ -109,6 +129,15 @@ impl Net {
     /// failed, or the redirects were too many or led to a link that can't be
     /// fetched ([`NetError::BadRedirect`]).
     pub async fn send_any(&self, request: Request) -> Result<NetResponse, NetError> {
+        self.send_any_with(request, &SendOptions::default()).await
+    }
+
+    /// Like [`Net::send_any`], in the way `options` ask for.
+    pub async fn send_any_with(
+        &self,
+        request: Request,
+        options: &SendOptions,
+    ) -> Result<NetResponse, NetError> {
         let url = request.url().clone();
         let method = request.method().clone();
         let permit = self.limiter.acquire(&url).await?;
@@ -125,22 +154,23 @@ impl Net {
             };
 
             let mut followed = 0;
-            let result = self.follow(current, &mut followed).await;
+            let result = self.follow(current, options, &mut followed).await;
             let next =
                 next.filter(|_| RetryPolicy::repeats_after_redirect(&method) || followed == 0);
 
             let wait_headers: Option<HeaderMap> = match result {
-                Ok((response, link)) => {
-                    let status = response.status();
+                Ok(reply) => {
+                    let status = reply.response.status();
                     if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
                         return Ok(NetResponse {
-                            response,
-                            url: link,
+                            response: reply.response,
+                            url: reply.link,
+                            left_origin: reply.left_origin,
                             _permit: permit,
                         });
                     }
                     debug!(url = %ShortUrl(&url), %status, attempt, "retryable status");
-                    Some(response.headers().clone())
+                    Some(reply.response.headers().clone())
                 }
                 Err(err) => {
                     if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
@@ -198,6 +228,7 @@ impl Net {
                 None => Ok(NetResponse {
                     response,
                     url,
+                    left_origin: false,
                     _permit: permit,
                 }),
             },
@@ -206,38 +237,104 @@ impl Net {
         }
     }
 
-    /// Sends `request` once, and on to wherever redirects lead. Returns the
-    /// reply and the link it is from. `followed` counts the redirects, also
-    /// when the result is an error.
+    /// Sends `request` once, and on to wherever redirects lead. `followed`
+    /// counts the redirects, also when the result is an error.
     async fn follow(
         &self,
         mut request: Request,
+        options: &SendOptions,
         followed: &mut usize,
-    ) -> Result<(Response, Url), NetError> {
+    ) -> Result<Followed, NetError> {
+        let mut left_origin = false;
         loop {
-            let kept = Kept::of(&request);
             let mut link = request.url().clone();
+            if options.https_only && link.scheme() != "https" {
+                return Err(NetError::NotHttps { url: link });
+            }
+            let kept = Kept::of(&request);
             link.set_fragment(None);
             // A login a redirect put there. For an `http` link, the proxy
             // would get to read it.
             remove_login(request.url_mut());
-            let response = redirect::execute(&self.client, request, *followed)
-                .await
-                .map_err(|e| self.transport_error(e))?;
+            let response = self.exchange(request, options.kind, *followed).await?;
             if let Some(err) = self.proxy_login_error(&response) {
                 return Err(err);
             }
-            let Some(to) = redirect::target(&response, &link) else {
-                return Ok((response, link));
+            let to = redirect::target(&response, &link);
+            let reply = Followed {
+                response,
+                link,
+                left_origin,
+            };
+            let Some(to) = to else {
+                return Ok(reply);
             };
             if !matches!(to.scheme(), "http" | "https") {
                 return Err(NetError::BadRedirect { to });
             }
-            let Some(next) = kept.redirected(response.status(), to) else {
-                return Ok((response, link));
+            left_origin |= to.origin() != reply.link.origin();
+            let Some(next) = kept.redirected(reply.response.status(), to, options) else {
+                return Ok(reply);
             };
             request = next;
             *followed += 1;
+        }
+    }
+
+    /// Sends `request` with the client for this `kind` of reply, and returns
+    /// the reply, also if it is a redirect.
+    async fn exchange(
+        &self,
+        request: Request,
+        kind: Kind,
+        followed: usize,
+    ) -> Result<Response, NetError> {
+        let send = async |client: &Client, request| {
+            let reply = redirect::execute(client, request, followed).await;
+            reply.map_err(|e| self.transport_error(e))
+        };
+        let origin = match kind {
+            Kind::Page => return send(&self.client, request).await,
+            // Only `https` leads to HTTP/2, so there a request has a
+            // connection of its own in any case.
+            Kind::FilePart if request.url().scheme() == "https" => request.url().origin(),
+            Kind::File | Kind::FilePart => return send(self.files.whole()?, request).await,
+        };
+        let known = self.files.has_http1(&origin);
+        if known == Some(false) {
+            return send(self.files.whole()?, request).await;
+        }
+        let again = Kept::of(&request);
+        let method = request.method().clone();
+        let reply = send(self.files.part()?, request).await;
+        let refused = match &reply {
+            Ok(reply) => refuses_the_version(reply.status()),
+            Err(e) => {
+                RetryPolicy::repeats_after_error(&method, e)
+                    && matches!(e, NetError::Transport(e) if may_be_the_version(e))
+            }
+        };
+        if !refused {
+            if reply.is_ok() {
+                self.files.note(origin, true);
+            }
+            return reply;
+        }
+        let Some(request) = again.again().filter(|_| known.is_none()) else {
+            return reply;
+        };
+        // The server may have HTTP/2 only. If the second try fails as well,
+        // that was not the reason, and the first failure is as good.
+        match send(self.files.whole()?, request).await {
+            Ok(second) if !refuses_the_version(second.status()) => {
+                let http1 = second.version() != Version::HTTP_2;
+                if !http1 {
+                    debug!(url = %ShortUrl(second.url()), "server has HTTP/2 only");
+                }
+                self.files.note(origin, http1);
+                Ok(second)
+            }
+            _ => reply,
         }
     }
 
@@ -266,6 +363,87 @@ impl Net {
     }
 }
 
+/// Where a request ended that was sent on to wherever redirects led.
+struct Followed {
+    response: Response,
+    /// The link the response is from.
+    link: Url,
+    /// One of the redirects led to another origin.
+    left_origin: bool,
+}
+
+/// The clients for the bytes of files. Each is made when it is first needed:
+/// a program that reads pages has no use for them.
+#[derive(Debug)]
+struct FileClients {
+    config: NetConfig,
+    whole: OnceLock<Client>,
+    part: OnceLock<Client>,
+    /// Whether a server has HTTP/1.1, for those where that is known.
+    http1: Mutex<HashMap<Origin, bool>>,
+}
+
+impl FileClients {
+    fn new(config: &NetConfig) -> Self {
+        Self {
+            config: config.clone(),
+            whole: OnceLock::new(),
+            part: OnceLock::new(),
+            http1: Mutex::default(),
+        }
+    }
+
+    /// For [`Kind::File`].
+    fn whole(&self) -> Result<&Client, NetError> {
+        made(&self.whole, || Ok(client_builder(&self.config)?.no_gzip()))
+    }
+
+    /// For [`Kind::FilePart`]. Over HTTP/1.1 a connection carries one request
+    /// at a time.
+    fn part(&self) -> Result<&Client, NetError> {
+        made(&self.part, || {
+            Ok(client_builder(&self.config)?.no_gzip().http1_only())
+        })
+    }
+
+    fn has_http1(&self, origin: &Origin) -> Option<bool> {
+        let http1 = self.http1.lock().unwrap_or_else(|e| e.into_inner());
+        http1.get(origin).copied()
+    }
+
+    fn note(&self, origin: Origin, has_http1: bool) {
+        let mut http1 = self.http1.lock().unwrap_or_else(|e| e.into_inner());
+        http1.insert(origin, has_http1);
+    }
+}
+
+/// The client in `place`, made first if there is none.
+fn made(
+    place: &OnceLock<Client>,
+    builder: impl FnOnce() -> Result<ClientBuilder, NetError>,
+) -> Result<&Client, NetError> {
+    if let Some(client) = place.get() {
+        return Ok(client);
+    }
+    let client = build(builder()?)?;
+    // Of two that are made at the same moment, one is kept.
+    Ok(place.get_or_init(|| client))
+}
+
+fn build(builder: ClientBuilder) -> Result<Client, NetError> {
+    let client = builder.build();
+    client.map_err(|e| NetError::Config(e.to_string()))
+}
+
+/// Whether a server says with this status that it won't speak the version of
+/// HTTP it was asked with.
+fn refuses_the_version(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::HTTP_VERSION_NOT_SUPPORTED | StatusCode::UPGRADE_REQUIRED
+    )
+}
+
 /// What all clients of a [`Net`] have in common.
 fn client_builder(config: &NetConfig) -> Result<ClientBuilder, NetError> {
     let mut builder = reqwest::Client::builder()
@@ -282,6 +460,13 @@ fn client_builder(config: &NetConfig) -> Result<ClientBuilder, NetError> {
 
     if config.http1_only {
         builder = builder.http1_only();
+    }
+    if !config.trusted_certificates.is_empty() {
+        let certificates = config.trusted_certificates.iter();
+        let certificates: Result<Vec<_>, _> =
+            certificates.map(|der| Certificate::from_der(der)).collect();
+        let certificates = certificates.map_err(|e| NetError::Config(e.to_string()))?;
+        builder = builder.tls_certs_only(certificates);
     }
     if let Some(proxy) = &config.proxy {
         // `user:password@host:port` is read as a link of the scheme `user`.
@@ -328,6 +513,7 @@ fn body_error(e: reqwest::Error, url: &Url) -> NetError {
 pub struct NetResponse {
     response: Response,
     url: Url,
+    left_origin: bool,
     _permit: HostPermit,
 }
 
@@ -353,6 +539,15 @@ impl NetResponse {
     /// (`https://user:password@host/`), it is in here. It was not sent.
     pub fn url(&self) -> &Url {
         &self.url
+    }
+
+    /// Whether a redirect on the way here led to another origin than the one
+    /// the request was made for, also if [`NetResponse::url`] is on that one
+    /// again. What was meant for the first origin was then left behind
+    /// ([`SendOptions::for_origin`]), and a request sent straight to this
+    /// reply's link should not bring it either.
+    pub fn left_origin(&self) -> bool {
+        self.left_origin
     }
 
     /// The link this reply redirects to, whatever its scheme. `None` if it is
