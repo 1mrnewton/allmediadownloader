@@ -247,8 +247,8 @@ impl MainView {
     }
 
     /// Offers the report of the last crash. For a window that has just opened:
-    /// nothing else has come up in it yet, and until the dialog is closed
-    /// nothing does.
+    /// nothing else has come up in it yet, and until the dialog is closed no
+    /// sheet, menu or question does.
     pub(crate) fn offer_report(
         &mut self,
         report: Report,

@@ -23,7 +23,7 @@ use crate::{
 
 pub(super) struct TextBox {
     text: SharedString,
-    /// Takes the keyboard to scroll. A tab stop.
+    /// A tab stop, so that the ring shows what the arrows scroll.
     focus: FocusHandle,
     scroll: ScrollHandle,
     scrollbar: Entity<Scrollbar>,
