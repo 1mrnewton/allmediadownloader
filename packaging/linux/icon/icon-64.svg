@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- 40 wide. A unit would be 2.5 pixels. -->
+  <rect fill="#1C1B19" width="64" height="64" rx="2"/>
+  <path fill="#3A3835" d="M12 30h40v4H12z"/>
+  <path fill="#35C2D6" d="M12 30h15v4H12zM37 30h8v4H37z"/>
+  <path fill="#EDEAE4" d="M27 20h4v24h-4zM45 20h4v24h-4z"/>
+</svg>
