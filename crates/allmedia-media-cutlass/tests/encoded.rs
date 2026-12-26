@@ -6,7 +6,7 @@
 //! them is written before the first picture is. With pictures that are stored
 //! in another order than they are shown in, the first is also decoded one or
 //! two whole picture lengths before it is shown. Both are made here with
-//! ffmpeg, so these tests are ignored by default:
+//! ffmpeg, so those tests are ignored by default:
 //!
 //! ```text
 //! cargo test -p allmedia-media-cutlass --test encoded -- --ignored
@@ -21,6 +21,7 @@ use std::{
 };
 
 use support::{
+    Movie,
     ffmpeg::made,
     read,
     ts::{self, Pieces},
@@ -92,9 +93,7 @@ fn at(clip: &Pieces, seconds: f64) -> Pieces {
     clip
 }
 
-/// Joins clips and says what is wrong with the result, if anything is: the
-/// furthest a picture is from its sound, and what lies between two clips when
-/// that is more than so many seconds.
+/// Joins clips and says what is wrong with the result, if anything is.
 fn wrong(name: &str, clips: &[Pieces], most: f64) -> Option<String> {
     let dir = support::scratch(&format!("encoded-join-{name}"));
     let all = Pieces(clips.iter().flat_map(|clip| clip.0.clone()).collect());
@@ -104,32 +103,56 @@ fn wrong(name: &str, clips: &[Pieces], most: f64) -> Option<String> {
     };
     let got = read(&output.path).expect("read back");
     fs::remove_dir_all(&dir).expect("clean up");
+    wrong_in(&got, clips, most)
+}
+
+/// What is wrong with clips after a join, if anything is: samples that are
+/// missing or too many, the furthest a picture is from its sound, and what lies
+/// between two clips when that is more than so many seconds.
+fn wrong_in(got: &Movie, clips: &[Pieces], most: f64) -> Option<String> {
     let (pictures, sound) = (got.video().shown(), got.audio().shown());
+    for (what, there, of) in [
+        ("pictures", pictures.len(), ts::PICTURE),
+        ("packets of sound", sound.len(), ts::SOUND),
+    ] {
+        let due: usize = match of {
+            ts::PICTURE => clips.iter().map(|clip| clip.shown(of).len()).sum(),
+            _ => clips.iter().map(Pieces::sounds).sum(),
+        };
+        if there != due {
+            return Some(format!("there are {there} {what} and not {due}"));
+        }
+    }
     let (mut pictures, mut sound) = (&pictures[..], &sound[..]);
     let mut ended = 0.0;
     let (mut furthest, mut longest) = (0f64, 0f64);
     for clip in clips {
         let shown = clip.shown(ts::PICTURE);
-        let heard_at = clip.shown(ts::SOUND)[0];
-        let (mine, after) = pictures.split_at_checked(shown.len())?;
-        let (heard, later) = sound.split_at_checked(clip.sounds())?;
+        let (mine, after) = pictures.split_at(shown.len());
+        let (heard, later) = sound.split_at(clip.sounds());
         (pictures, sound) = (after, later);
         for (number, at) in heard.iter().enumerate() {
             let due = heard[0] + number as f64 * ONE_PACKET;
             furthest = furthest.max((at - due).abs());
         }
+        // Without sound the first picture is the measure.
+        let starts = clip.shown(ts::SOUND).first().copied().zip(heard.first());
+        let starts = starts.or(shown.first().copied().zip(mine.first()));
+        let Some((due, start)) = starts else {
+            continue;
+        };
         for (got, want) in mine.iter().zip(&shown) {
-            let want = (want - heard_at) as f64 / ts::SECOND as f64;
-            let off = got - heard[0] - want;
+            let want = (want - due) as f64 / ts::SECOND as f64;
+            let off = got - start - want;
             if off.abs() > furthest.abs() {
                 furthest = off;
             }
         }
-        let first = mine.iter().copied().fold(heard[0], f64::min);
+        let first = mine.iter().copied().fold(*start, f64::min);
         longest = longest.max(first - ended);
-        ended = heard[heard.len() - 1] + ONE_PACKET;
+        let last = mine.iter().copied().fold(0.0, f64::max);
+        ended = heard.last().map_or(last, |heard| last.max(heard + ONE_PACKET));
     }
-    assert!(pictures.is_empty() && sound.is_empty(), "{name}");
     (furthest.abs() > 0.1 || longest > most)
         .then(|| format!("off by {furthest:.2}, {longest:.2} s of nothing"))
 }
@@ -252,31 +275,75 @@ fn a_piece_with_its_sound_in_one_packet_keeps_it() {
     all_right(cases);
 }
 
+/// The same with the fixtures' samples, which need no encoder.
+fn paced(fixture: &str, pictures: &[f64], end: f64, long: f64, early: bool) -> Pieces {
+    Pieces::led(fixture, pictures, end, 0.0, long, early)
+}
+
 #[test]
-#[ignore = "needs ffmpeg"]
 fn an_advert_after_the_first_piece_of_slides_moves_none_of_them() {
+    // An encoder that looks far ahead puts all of the first sound, a little of it
+    // or none into the first piece, and not always the same.
     let mut cases = Vec::new();
-    for (encoder, (name, how)) in ENCODERS.iter().enumerate() {
+    for fixture in ["plain", "h264", "hevc"] {
+        let moving = |seconds: f64| {
+            let count = (seconds * 25.0).round() as u32;
+            let pictures: Vec<f64> = (0..count).map(|at| f64::from(at) / 25.0).collect();
+            paced(fixture, &pictures, seconds, 6.0, false)
+        };
+        let clips =
+            |first: Pieces, length, clock| vec![first, at(&moving(length), clock), moving(6.0)];
         for (every, keys) in [(5, 1), (5, 2), (12, 1), (12, 2)] {
-            let mut first = encoded(
-                &format!("cut-{name}-{every}-{keys}"),
-                &format!("{how} -g {keys}"),
-                &format!("1/{every}"),
-                "1",
-                f64::from(every * 8),
-            );
-            // Its sound may be a single packet, long before its last picture
-            // is over.
-            first.0.truncate(1);
-            for (length, clock) in [(6.0, 100.0), (6.0, 400.0), (0.2, 100.0)] {
-                let advert = at(&moving(encoder, length), clock);
-                let name = format!("{name}-{every}-{keys}-{length}-{clock}");
-                let clips = vec![first.clone(), advert, moving(encoder, 6.0)];
-                cases.push((name, clips));
+            for early in [false, true] {
+                let pictures: Vec<f64> = (0..8).map(|at| f64::from(at * every)).collect();
+                let long = f64::from(every * keys);
+                let end = f64::from(every * 8);
+                let mut first = paced(fixture, &pictures, end, long, early);
+                first.0.truncate(1);
+                let starts = first.shown(ts::SOUND).first().copied();
+                for (heard, seconds) in [("all", 600.0), ("some", 0.1), ("none", 0.0)] {
+                    let mut first = first.clone();
+                    let until = starts.map(|start| start + (seconds * ts::SECOND as f64) as i64);
+                    first.pack_sound(usize::MAX, |time| until.is_some_and(|until| time < until));
+                    for (length, clock) in [(6.0, 100.0), (6.0, 400.0), (0.2, 100.0)] {
+                        let name =
+                            format!("{fixture}-{every}-{keys}-{early}-{heard}-{length}-{clock}");
+                        cases.push((name, clips(first.clone(), length, clock)));
+                    }
+                }
             }
         }
     }
     all_in_step(cases, 13.0);
+}
+
+#[test]
+fn samples_that_are_missing_are_wrong() {
+    let clip = paced("h264", &[0.0, 0.04, 0.08, 0.12], 2.0, 6.0, false);
+    assert_eq!(
+        wrong("missing-none", std::slice::from_ref(&clip), 0.3),
+        None
+    );
+    let dir = support::scratch("encoded-missing");
+    let output = clip.join(&dir).expect("joined");
+    let whole = read(&output.path).expect("read back");
+    fs::remove_dir_all(&dir).expect("clean up");
+    let clips = std::slice::from_ref(&clip);
+    for (stream, what) in [(ts::PICTURE, "pictures"), (ts::SOUND, "packets of sound")] {
+        for count in [1, 3] {
+            let mut less = whole.clone();
+            let mut tracks = less.tracks.iter_mut();
+            let track = tracks.find(|track| track.is_video() == (stream == ts::PICTURE));
+            let track = track.expect("a track");
+            let left = track.samples.len() - count;
+            track.samples.truncate(left);
+            let want = format!("there are {left} {what} and not {}", left + count);
+            assert_eq!(wrong_in(&less, clips, 0.3), Some(want));
+        }
+    }
+    // Nor does one clip's sound stand for that of another.
+    let twice = [clip.clone(), clip];
+    assert!(wrong_in(&whole, &twice, 0.3).is_some());
 }
 
 /// When pictures and sound are shown after a join, from the last sound on.
