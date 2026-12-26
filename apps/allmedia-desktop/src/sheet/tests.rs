@@ -718,6 +718,32 @@ fn the_list_is_used_with_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn home_and_end_go_to_the_ends_of_the_list(cx: &mut TestAppContext) {
+    let mut offer = several(100);
+    videos(&mut offer)[99].reason = Some(Reason::Protected);
+    let mut sheet = open(offer, cx);
+    sheet.make_window_smallest();
+    // Not from the qualities, and a letter does nothing.
+    sheet.keys("end a");
+    assert_eq!(sheet.scrolled(), px(0.));
+    sheet.keys("tab a");
+    assert_eq!(sheet.chosen(), items(&(0..99).collect::<Vec<_>>()));
+    // The last one that can be ticked.
+    sheet.keys("end space");
+    assert!(sheet.is_in_sight("video 98"));
+    sheet.keys("end space space");
+    let all_but_it: Vec<usize> = (0..98).collect();
+    assert_eq!(sheet.chosen(), items(&all_but_it));
+    // The box for all of them: ticked again, and then none.
+    sheet.keys("home space");
+    assert!(sheet.is_in_sight("all"));
+    let all: Vec<usize> = (0..99).collect();
+    assert_eq!(sheet.chosen(), items(&all));
+    sheet.keys("space");
+    assert_eq!(sheet.chosen(), None);
+}
+
+#[gpui::test]
 fn only_the_videos_in_sight_are_drawn(cx: &mut TestAppContext) {
     let mut sheet = open(several(2000), cx);
     sheet.scroll_down(px(300.));

@@ -102,6 +102,15 @@ pub(crate) struct Options {
     pub(crate) can_change_folder: bool,
 }
 
+/// Where a key takes the keyboard in the list of videos.
+#[derive(Clone, Copy)]
+enum Move {
+    Up,
+    Down,
+    First,
+    Last,
+}
+
 /// The top of a group of rows in the body, as if the body were not scrolled.
 type Place = Rc<Cell<Pixels>>;
 
@@ -575,8 +584,10 @@ impl FormatSheet {
         }
         let in_list = self.list.is_focused(window);
         match event.keystroke.key.as_str() {
-            "up" if in_list => self.move_cursor(false, cx),
-            "down" if in_list => self.move_cursor(true, cx),
+            "up" if in_list => self.move_cursor(Move::Up, cx),
+            "down" if in_list => self.move_cursor(Move::Down, cx),
+            "home" if in_list => self.move_cursor(Move::First, cx),
+            "end" if in_list => self.move_cursor(Move::Last, cx),
             "up" => self.step(false, window, cx),
             "down" => self.step(true, window, cx),
             "space" if in_list && !event.is_held => self.tick(self.cursor, window, cx),
@@ -596,13 +607,14 @@ impl FormatSheet {
         cx.notify();
     }
 
-    fn move_cursor(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn move_cursor(&mut self, to: Move, cx: &mut Context<Self>) {
         let videos = self.offer.videos();
         let can = |row: &usize| *row == 0 || videos[*row - 1].reason.is_none();
-        let next = if forward {
-            (self.cursor + 1..=videos.len()).find(can)
-        } else {
-            (0..self.cursor).rev().find(can)
+        let next = match to {
+            Move::Up => (0..self.cursor).rev().find(can),
+            Move::Down => (self.cursor + 1..=videos.len()).find(can),
+            Move::First => Some(0),
+            Move::Last => (0..=videos.len()).rev().find(can),
         };
         if let Some(next) = next {
             self.cursor = next;
