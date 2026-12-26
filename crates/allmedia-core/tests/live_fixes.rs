@@ -18,8 +18,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreError, CoreHandle, FailureKind, JobId, JobState, LiveFixes,
-    LiveSources,
+    AddRequest, Core, CoreConfig, CoreError, CoreHandle, FailureKind, Inspection, JobId, JobState,
+    LiveFixes, LiveSources,
 };
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
@@ -36,7 +36,7 @@ const ID: &str = "changing";
 
 /// The app's extractor for a site that changes. The address of its API has a
 /// version in it, 1 unless a patch says otherwise. The API answers with the
-/// path of the video.
+/// path of the video. The title tells the version that counts at the end.
 #[derive(Clone, Default)]
 struct Changing(Arc<AtomicUsize>);
 
@@ -82,7 +82,8 @@ impl Extractor for Changing {
                 return Err(ExtractError::parse(ID, format!("API version {version}")));
             }
             let clip = url.join(&text).unwrap();
-            page(url, "Clip", vec![mp4("720", 720, clip)])
+            let title = format!("API {}", cx.patches().str(ID, "version", "1"));
+            page(url, &title, vec![mp4("720", 720, clip)])
         })
     }
 }
@@ -284,6 +285,33 @@ async fn newer_files_are_looked_for_again_and_again() {
     }
     assert!(is_understood(&core, &page_of(&server)).await);
     assert_eq!(extractor.extractions(), 1);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_is_being_read_keeps_what_it_began_with() {
+    let (server, key, extractor) = (site().await, test_key(), Changing::default());
+    server.add_body("/api/2", CLIP.into(), "\"2\"");
+    let gate = server.hold("/api/1", 0);
+    let dir = temp_dir("live-meanwhile");
+    let mut live = live(&server, &key, &dir);
+    live.look_every = Duration::from_millis(20);
+    let core = Core::spawn(with_live(&dir, &extractor, live))
+        .await
+        .unwrap();
+    let title = async || match core.inspect(&page_of(&server)).await {
+        Ok(Inspection::Media { info, .. }) => info.title,
+        other => panic!("{other:?}"),
+    };
+    let (began_before, began_after) = tokio::join!(title(), async {
+        gate.holds(1).await;
+        publish_patches(&server, &key, 1, &version("2"));
+        wait_until("the new file", || in_use(&core).0 == Some(1)).await;
+        let began_after = title().await;
+        gate.open();
+        began_after
+    });
+    assert_eq!((&*began_before, &*began_after), ("API 1", "API 2"));
     core.shutdown().await.unwrap();
 }
 

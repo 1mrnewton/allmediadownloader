@@ -317,3 +317,174 @@ fn judge<P: Counted>(result: Result<Refresh<P>, Error>) -> Outcome {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use allmedia_engine::SourceRequest;
+    use allmedia_extract::{BoxFuture, ExtractError, Extraction, Extractor, Url};
+    use allmedia_signed::SigningKey;
+    use allmedia_testkit::{Server, ServerConfig, serve};
+
+    use super::*;
+    use crate::live::{LiveSources, Sites};
+
+    const MINUTE: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    const FILE: &str = "/patches.signed";
+
+    #[test]
+    fn pauses_grow_with_the_failures() {
+        let pause = |failures| pause(failures, None, 6 * HOUR, 0.0);
+        assert_eq!(pause(0), 6 * HOUR);
+        let minutes = [5, 10, 20, 40, 80, 160, 320, 360, 360];
+        for (failures, minutes) in (1..).zip(minutes) {
+            assert_eq!(pause(failures), minutes * MINUTE, "{failures}");
+        }
+        assert_eq!(pause(u32::MAX), 6 * HOUR);
+    }
+
+    #[test]
+    fn a_pause_is_as_long_as_the_server_wants_but_no_longer_than_a_week() {
+        let wanted = |after| pause(1, Some(after), 6 * HOUR, 0.0);
+        assert_eq!(wanted(MINUTE), 5 * MINUTE);
+        assert_eq!(wanted(9 * HOUR), 9 * HOUR);
+        assert_eq!(wanted(Duration::MAX), LONGEST_PAUSE);
+        assert_eq!(pause(0, None, Duration::MAX, 0.0), LONGEST_PAUSE);
+    }
+
+    #[test]
+    fn luck_adds_up_to_a_sixth() {
+        assert_eq!(pause(0, None, 6 * HOUR, 0.5), 6 * HOUR + 30 * MINUTE);
+        assert_eq!(pause(0, None, 6 * HOUR, 1.0), 7 * HOUR);
+        assert_eq!(pause(1, Some(HOUR), 6 * HOUR, 1.0), HOUR + 10 * MINUTE);
+        let luck: Vec<f64> = (0..50).map(|_| luck()).collect();
+        assert!(luck.iter().all(|luck| (0.0..=1.0).contains(luck)));
+        assert!(luck.iter().any(|other| *other != luck[0]), "{luck:?}");
+    }
+
+    #[tokio::test]
+    async fn who_asks_too_soon_is_answered_and_who_asks_later_makes_it_look() {
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let ask = || {
+            let (ask, answer) = oneshot::channel::<()>();
+            tx.send(ask).unwrap();
+            answer
+        };
+        let later = SystemTime::now() + HOUR;
+        let (first, second) = (ask(), ask());
+        tokio::select! {
+            _ = until(later, later, &mut asked) => panic!("it is not time yet"),
+            answers = async { (first.await, second.await) } => {
+                assert!(answers.0.is_err() && answers.1.is_err());
+            }
+        }
+
+        let mut answer = ask();
+        let ask = until(later, SystemTime::UNIX_EPOCH, &mut asked).await;
+        assert!(ask.is_some());
+        assert!(answer.try_recv() == Err(oneshot::error::TryRecvError::Empty));
+        let ask = until(SystemTime::now(), later, &mut asked).await;
+        assert!(ask.is_none(), "it is time");
+    }
+
+    /// A site that no extractor understands.
+    struct Changed;
+
+    impl Extractor for Changed {
+        fn id(&self) -> &'static str {
+            "changed"
+        }
+        fn matches(&self, _: &Url) -> bool {
+            true
+        }
+        fn extract<'a>(
+            &'a self,
+            _: &'a ExtractCx,
+            _: &'a Url,
+        ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+            Box::pin(async { Err(ExtractError::parse("changed", "nothing is where it was")) })
+        }
+    }
+
+    /// Looks at the server when a page isn't understood, for as long as
+    /// `patience` allows.
+    fn sites(server: &Server, patience: Duration) -> Sites {
+        // A test key: it exists for the length of one test.
+        let key = SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();
+        let sources = LiveSources {
+            patches: Some(server.url_for(FILE)),
+            scripts: None,
+        };
+        // Nothing gets there.
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-folder");
+        let mut live = LiveFixes::new(vec![key.public()], sources, folder);
+        live.look_again_after = Duration::ZERO;
+        let net = NetConfig::default();
+        let cx = ExtractCx::new(Net::new(&net).unwrap());
+        let mut registry = Registry::new();
+        registry.add(Changed);
+        let mut sites = Sites::load(cx, registry, Some(&live), &net).unwrap();
+        let shared = Arc::get_mut(&mut sites.0).unwrap();
+        shared.fixes.as_mut().unwrap().patience = patience;
+        sites
+    }
+
+    async fn is_not_understood(sites: &Sites) {
+        let link = SourceRequest::new("https://site.example/1".parse().unwrap());
+        let result = sites.extract(&link).await;
+        assert!(
+            matches!(result, Err(ExtractError::Parse { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_does_not_wait_for_ever() {
+        let server = serve(ServerConfig::new(1)).await;
+        // Nobody looks, and so nobody answers.
+        let sites = sites(&server, Duration::from_millis(20));
+        is_not_understood(&sites).await;
+    }
+
+    #[tokio::test]
+    async fn one_look_is_for_all_who_wait() {
+        let server = serve(ServerConfig::new(1)).await;
+        server.add_body(FILE, b"not signed".to_vec(), "\"1\"");
+        let gate = server.hold(FILE, 0);
+        let sites = sites(&server, HOUR);
+        let closing = watch::Sender::new(false);
+        sites.keep_fresh(closing.subscribe());
+        tokio::join!(
+            is_not_understood(&sites),
+            is_not_understood(&sites),
+            is_not_understood(&sites),
+            async {
+                gate.holds(1).await;
+                gate.open();
+            }
+        );
+        assert_eq!(server.state.requests_to(FILE).len(), 1);
+        assert!(sites.status().look_failed);
+        is_not_understood(&sites).await;
+        assert_eq!(server.state.requests_to(FILE).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_look_that_the_shutdown_has_ended() {
+        let server = serve(ServerConfig::new(1)).await;
+        server.add_body(FILE, b"not signed".to_vec(), "\"1\"");
+        let gate = server.hold(FILE, 0);
+        let sites = sites(&server, HOUR);
+        let closing = watch::Sender::new(false);
+        sites.keep_fresh(closing.subscribe());
+        tokio::join!(is_not_understood(&sites), async {
+            gate.holds(1).await;
+            closing.send_replace(true);
+        });
+        assert_eq!(sites.status().looked_at, None);
+        // Nor is there anybody to ask later.
+        is_not_understood(&sites).await;
+    }
+}

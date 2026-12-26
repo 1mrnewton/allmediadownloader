@@ -326,3 +326,72 @@ fn unix_ms(at: SystemTime) -> i64 {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Failure;
+
+    #[test]
+    fn a_page_is_tried_again_where_the_user_would_read_that_the_site_changed() {
+        let url = || Url::parse("https://site.example/1").unwrap();
+        let errors = [
+            ExtractError::Unsupported(url()),
+            ExtractError::NoMedia(url()),
+            ExtractError::PlainFile(url()),
+            ExtractError::parse("site", "no player"),
+            ExtractError::NotSupported("photo posts"),
+            ExtractError::LoginRequired,
+            ExtractError::NotFound,
+            ExtractError::GeoBlocked,
+            ExtractError::Drm,
+            ExtractError::RateLimited,
+            ExtractError::Refused("too many downloads".into()),
+            ExtractError::RedirectLoop(url()),
+            ExtractError::Net(NetError::NotHttps { url: url() }),
+        ];
+        let mut changed = 0;
+        for error in errors {
+            let ours = has_changed(&error);
+            changed += usize::from(ours);
+            let words = error.to_string();
+            let told = Failure::from(error).facts.page_not_understood;
+            assert_eq!(ours, told, "{words}");
+        }
+        assert_eq!(changed, 2);
+    }
+
+    #[test]
+    fn what_is_built_in_can_be_read() {
+        let data = Path::new("/data");
+        assert_eq!(LiveFixes::built_in(data).is_some(), BUILT_IN.is_some());
+
+        // The public key of the first test in RFC 8032: nobody's.
+        let example = BuiltIn {
+            keys: &["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"],
+            patches: "https://files.example/patches.signed",
+            scripts: "https://files.example/scripts.signed",
+        };
+        let live = LiveFixes::of(&example, data).unwrap();
+        assert_eq!(live.keys.len(), 1);
+        assert_eq!(live.keys[0].to_string(), example.keys[0]);
+        assert_eq!(live.sources.patches.unwrap().as_str(), example.patches);
+        assert_eq!(live.sources.scripts.unwrap().as_str(), example.scripts);
+        assert_eq!(live.folder, data.join("live-fixes"));
+        for keys in [&["d75a"], &["not hexadecimal"]] {
+            assert!(LiveFixes::of(&BuiltIn { keys, ..example }, data).is_none());
+        }
+    }
+
+    #[test]
+    fn debug_output_shows_no_secrets() {
+        let source = Url::parse("https://me:hunter2@files.example/p?token=hunter2").unwrap();
+        let sources = LiveSources {
+            patches: Some(source.clone()),
+            scripts: Some(source),
+        };
+        let told = format!("{:?}", LiveFixes::new(Vec::new(), sources, "/data"));
+        assert!(told.contains("files.example"), "{told}");
+        assert!(!told.contains("hunter2"), "{told}");
+    }
+}
