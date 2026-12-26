@@ -28,7 +28,7 @@ pub enum ExtractError {
     NotSupported(&'static str),
     /// The media exists but needs the user to be signed in.
     LoginRequired,
-    /// The media is private, deleted, or the link is wrong.
+    /// The media or file is private, deleted, or the link is wrong.
     NotFound,
     /// Not available in the user's country.
     GeoBlocked,
@@ -131,7 +131,9 @@ impl fmt::Display for ExtractError {
                 None => write!(f, "{what} aren't supported yet"),
             },
             Self::LoginRequired => f.write_str("this media requires signing in"),
-            Self::NotFound => f.write_str("this media is private, deleted or doesn't exist"),
+            Self::NotFound => {
+                f.write_str("what this link leads to is private, deleted or doesn't exist")
+            }
             Self::GeoBlocked => f.write_str("this media isn't available in your country"),
             Self::Drm => f.write_str("this content is DRM-protected and can't be downloaded"),
             Self::RateLimited => {

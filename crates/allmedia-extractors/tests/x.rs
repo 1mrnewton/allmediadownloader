@@ -123,7 +123,7 @@ async fn a_video_post_through_the_registry() {
         panic!("expected media");
     };
     assert_eq!(info.extractor, "x");
-    assert_eq!(info.id, "1700000000000000001");
+    assert_eq!(info.id, "1700000000000000001-1700000000000000101");
     assert_eq!(info.title, "Morning walk by the lagoon & back 🌅🌅");
     assert_eq!(info.duration_ms, Some(15_488));
     assert_eq!(ids(&info), ["http-288", "http-832", "http-2176"]);
@@ -170,7 +170,7 @@ async fn pictures_and_picked_attachments() {
         panic!("expected a picture and a video, got {:?}", list.entries);
     };
     assert_eq!(picture.host_str(), Some("pbs.twimg.com"));
-    assert_eq!(video.id, "1700000000000000006-2");
+    assert_eq!(video.id, "1700000000000000006-1700000000000000602");
 
     // The video's own page picks it again, under the same id and formats.
     let picked = registry

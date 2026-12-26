@@ -190,6 +190,19 @@ async fn services_answer_drm_and_get_no_request() {
     assert!(server.request_log.lock().expect("log").is_empty());
 }
 
+/// The page of a song at an address that is not in the list. Its data gives a
+/// clip of half a minute as the song.
+#[tokio::test]
+async fn a_page_of_apple_music_anywhere() {
+    let page = include_str!("fixtures/apple-music-song.html");
+    let server = serve_pages_logged(vec![Page::new("/saved", "text/html", page)]).await;
+    let url = Url::parse(&format!("{}/saved", server.base)).expect("url");
+    let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
+    let got = allmedia_extractors::registry().extract(&cx, &url).await;
+    assert!(matches!(got, Err(ExtractError::Drm)), "{got:?}");
+    assert_eq!(server.requests_to("/saved").len(), 1);
+}
+
 #[test]
 fn other_sites_are_not_claimed() {
     let registry = allmedia_extractors::registry();

@@ -76,7 +76,8 @@ async fn public_video_and_its_file() {
     let Extraction::Media(info) = registry.extract(&cx, &url).await.expect("extract") else {
         panic!("expected media");
     };
-    assert_eq!(info.id, "142567144447870085");
+    let hash = info.id.strip_prefix("142567144447870085-");
+    assert_eq!(hash.map(str::len), Some(32), "{}", info.id);
     assert!(!info.title.is_empty());
     assert!(info.duration_ms.is_some_and(|d| d > 0));
 
