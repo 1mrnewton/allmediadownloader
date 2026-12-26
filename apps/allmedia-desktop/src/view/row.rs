@@ -84,7 +84,9 @@ impl MainView {
                     .child(marker(t.accent)),
                 Standing::SelectedBehind => base.bg(hover).child(marker(t.border_strong)),
             })
-            .on_click(cx.listener(move |this, click, _, cx| this.click_row(id, click, cx)))
+            .on_click(cx.listener(move |this, click, window, cx| {
+                this.click_row(id, click, window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, press: &MouseDownEvent, window, cx| {
@@ -135,8 +137,9 @@ impl MainView {
                 .debug_selector(|| format!("ring {}", row.job.name))
         });
 
-        // A failed download has nothing to show under Progress and Speed,
-        // so its text takes that room and its button is always there.
+        // A download that failed, or waits for its quality, has nothing to
+        // show under Progress and Speed. So its text takes that room, and its
+        // button is always there.
         if !row.is_more_last() {
             let buttons = buttons()
                 .ml(px(SP_16))
@@ -146,20 +149,7 @@ impl MainView {
                     on_hover_unless(shows, div().size(px(CONTROL_MD)))
                         .child(self.more_button(row, has_keys, cx)),
                 )
-                .child(
-                    Button::new("retry", "Retry")
-                        .size(ButtonSize::Small)
-                        .tab_stop(has_keys)
-                        .on_press(cx.listener(move |this, click: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            if click.is_keyboard() {
-                                window.focus(&this.list_focus);
-                            } else {
-                                this.presses.note_retry(Press::now(id, click));
-                            }
-                            this.toggle(id, cx);
-                        })),
-                );
+                .child(self.last_button(row, has_keys, cx));
             return base.child(buttons).children(ring).into_any_element();
         }
 
@@ -212,8 +202,15 @@ impl MainView {
     }
 
     /// A click selects the row, the platform's modifier adds it or takes it
-    /// out, Shift selects up to it. A second click opens a finished file.
-    fn click_row(&mut self, id: JobId, click: &ClickEvent, cx: &mut Context<Self>) {
+    /// out, Shift selects up to it. A second click opens a finished file, or
+    /// the sheet of a download that waits for its quality.
+    fn click_row(
+        &mut self,
+        id: JobId,
+        click: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let modifiers = click.modifiers();
         if modifiers.shift {
             let order = self.order();
@@ -223,11 +220,47 @@ impl MainView {
             self.selection.toggle(id, &order);
         } else {
             self.selection.select(id);
-            if click.click_count() == 2 && !self.list.with_file(&[id]).is_empty() {
-                self.open(id, cx);
+            if click.click_count() == 2 {
+                if !self.list.with_file(&[id]).is_empty() {
+                    self.open(id, cx);
+                } else {
+                    self.choose_quality(&[id], window, cx);
+                }
             }
         }
         cx.notify();
+    }
+
+    /// Retry, or "Choose…" while the download waits for its quality.
+    fn last_button(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Div {
+        let id = row.job.id;
+        let is_choice = row.waits();
+        let button = if is_choice {
+            Button::new("choose", "Choose…").busy(self.choosing.is_reading(id))
+        } else {
+            Button::new("retry", "Retry")
+        };
+        let button = button
+            .size(ButtonSize::Small)
+            .tab_stop(has_keys)
+            .on_press(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if click.is_keyboard() {
+                    window.focus(&this.list_focus);
+                }
+                if is_choice {
+                    this.choose_quality(&[id], window, cx);
+                    return;
+                }
+                if !click.is_keyboard() {
+                    this.presses.note_retry(Press::now(id, click));
+                }
+                this.toggle(id, cx);
+            }));
+        let name = &row.job.name;
+        div()
+            .debug_selector(|| format!("{} {name}", if is_choice { "choose" } else { "retry" }))
+            .child(button)
     }
 
     /// Opens the row menu. Tab stops at it on the row the keyboard is on.
@@ -365,7 +398,7 @@ fn action_button(id: JobId, action: Action, cx: &mut Context<MainView>) -> IconB
     let button = match action {
         Action::Pause | Action::Resume => button.shortcut(key::TOGGLE),
         Action::Reveal => button.shortcut(key::REVEAL),
-        Action::Retry | Action::Cancel => button,
+        Action::Retry | Action::Choose | Action::Cancel => button,
     };
     button.on_press(
         cx.listener(move |this: &mut MainView, click: &ClickEvent, window, cx| {
@@ -378,6 +411,7 @@ fn action_button(id: JobId, action: Action, cx: &mut Context<MainView>) -> IconB
                     this.toggle(id, cx);
                 }
                 Action::Reveal => this.reveal(id, cx),
+                Action::Choose => this.choose_quality(&[id], window, cx),
                 Action::Cancel => this.press_remove(id, click, window, cx),
             }
         }),

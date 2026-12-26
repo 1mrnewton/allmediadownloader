@@ -1,0 +1,476 @@
+//! The format sheet in the window (§5.10): when it opens, what its buttons
+//! do, and which download is next. What may open and in which order is
+//! decided in `questions`, what a sheet offers in `quality`.
+
+use allmedia_core::{CoreError, Inspection, JobId};
+use gpui::{
+    App, Context, DismissEvent, Entity, FocusHandle, Focusable, Subscription, Task, Window,
+    prelude::*,
+};
+use tracing::warn;
+
+use super::{
+    MainView, failures, keys,
+    model::State,
+    quality::{self, Refusal},
+    questions::{Around, Cancelled, Opened, Questions, Stage},
+    words,
+};
+use crate::sheet::{Choice, FormatSheet, Message, Options, Preset, SheetEvent};
+
+/// The sheet of the window and what leads to it.
+pub(super) struct Choosing {
+    questions: Questions,
+    reading: Option<Reading>,
+    open: Option<OpenSheet>,
+    /// What had the focus when the first sheet of a round was asked for.
+    back: Option<FocusHandle>,
+    /// The banner's button. It is gone while a sheet is open.
+    pub(super) banner_button: FocusHandle,
+}
+
+/// The core is asked what a download offers. Dropped, it is forgotten.
+struct Reading {
+    id: JobId,
+    /// What the link field held when it began.
+    typed: String,
+    /// The first of a round somebody asked for: the banner says it works.
+    is_first: bool,
+    _task: Task<()>,
+}
+
+struct OpenSheet {
+    id: JobId,
+    sheet: Entity<FormatSheet>,
+    /// The core's answer to what was pressed last.
+    answer: Option<Task<()>>,
+    _events: [Subscription; 2],
+}
+
+impl Choosing {
+    pub(super) fn new(cx: &mut App) -> Self {
+        Self {
+            questions: Questions::default(),
+            reading: None,
+            open: None,
+            back: None,
+            banner_button: cx.focus_handle(),
+        }
+    }
+
+    /// The sheet, for the window to draw over everything else.
+    pub(super) fn sheet(&self) -> Option<Entity<FormatSheet>> {
+        self.open.as_ref().map(|open| open.sheet.clone())
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    pub(super) fn is_reading(&self, id: JobId) -> bool {
+        self.reading
+            .as_ref()
+            .is_some_and(|reading| reading.id == id)
+    }
+
+    fn is_by_itself(&self) -> bool {
+        matches!(self.questions.now(), Some((_, Opened::ByItself)))
+    }
+}
+
+/// What the banner about waiting downloads says.
+pub(super) struct Waiting {
+    pub(super) count: usize,
+    /// The page of the first one is being read.
+    pub(super) is_busy: bool,
+}
+
+impl MainView {
+    // ---- what the core tells ------------------------------------------------
+
+    /// A link was added in this run of the app.
+    pub(super) fn note_added(&mut self, id: JobId, at: i64) {
+        self.choosing.questions.added(id, at);
+    }
+
+    /// A download has changed, or is gone.
+    pub(super) fn note_stage(&mut self, id: JobId, cx: &mut Context<Self>) {
+        let due = self.choosing.questions.note(id, self.stage_of(id));
+        self.look_after_sheets(due, cx);
+    }
+
+    /// The whole list was read anew.
+    pub(super) fn note_all_stages(&mut self, cx: &mut Context<Self>) {
+        let list = &self.list;
+        self.choosing
+            .questions
+            .catch_up(|id| stage(list.get(id).map(|row| row.state())));
+        self.look_after_sheets(Vec::new(), cx);
+    }
+
+    fn stage_of(&self, id: JobId) -> Stage {
+        stage(self.list.get(id).map(|row| row.state()))
+    }
+
+    /// Opens a sheet for these downloads if one may open by itself, and takes
+    /// away one whose download is no longer there to choose for. The core's
+    /// news come without a window, so this goes and gets it.
+    fn look_after_sheets(&mut self, due: Vec<JobId>, cx: &mut Context<Self>) {
+        let is_stale = |this: &Self| {
+            let open = this.choosing.open.as_ref();
+            open.is_some_and(|open| !this.list.waits(open.id))
+        };
+        if due.is_empty() && !is_stale(self) {
+            return;
+        }
+        let main = cx.weak_entity();
+        keys::on_window(self.window, cx, move |window, cx| {
+            let _ = main.update(cx, |this, cx| {
+                if is_stale(this) {
+                    this.close_sheet(window, cx);
+                }
+                if !due.is_empty()
+                    && this.choosing.reading.is_none()
+                    && Opened::ByItself.may_open(this.around(None, window, cx))
+                {
+                    this.ask_about(due, Opened::ByItself, window, cx);
+                }
+            });
+        });
+    }
+
+    /// `typed`: what the link field held when the sheet was asked for.
+    fn around(&self, typed: Option<&str>, window: &Window, cx: &App) -> Around {
+        let text = self.input.read(cx).text();
+        Around {
+            in_front: window.is_window_active(),
+            is_occupied: self.choosing.is_open()
+                || self.asking.is_some()
+                || self.row_menu.is_some(),
+            field_is_empty: text.is_empty() || self.adding.as_deref() == Some(text),
+            field_has_changed: !text.is_empty() && typed.is_some_and(|typed| typed != text),
+        }
+    }
+
+    // ---- opening ------------------------------------------------------------
+
+    /// Asks for the quality of those of these downloads that wait for one, in
+    /// a sheet after the other.
+    pub(super) fn choose_quality(
+        &mut self,
+        ids: &[JobId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting = self.list.waiting_of(ids);
+        if !waiting.is_empty() && !self.choosing.is_open() {
+            self.ask_about(waiting, Opened::ByHand, window, cx);
+        }
+    }
+
+    /// The banner's button.
+    pub(super) fn choose_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = self.list.waiting();
+        self.choose_quality(&waiting, window, cx);
+    }
+
+    fn ask_about(
+        &mut self,
+        ids: Vec<JobId>,
+        opened: Opened,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choosing.reading = None;
+        self.choosing.back = window.focused(cx);
+        if let Some(id) = self.choosing.questions.begin(ids, opened) {
+            self.read_choices(id, true, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks the core what there is to choose from. It mostly knows, but may
+    /// have to read the page again.
+    fn read_choices(
+        &mut self,
+        id: JobId,
+        is_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.core.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let found = core.choices(id).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choices_read(id, found, window, cx);
+            });
+        });
+        self.choosing.reading = Some(Reading {
+            id,
+            typed: self.input.read(cx).text().to_owned(),
+            is_first,
+            _task: task,
+        });
+    }
+
+    fn choices_read(
+        &mut self,
+        id: JobId,
+        found: Result<Inspection, CoreError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let Some(reading) = self.choosing.reading.take() else {
+            return;
+        };
+        let Some((_, opened)) = self.choosing.questions.now() else {
+            return;
+        };
+        // Somebody has settled it in the meantime.
+        if !self.list.waits(id) {
+            self.next_sheet(window, cx);
+            return;
+        }
+        let offer = match &found {
+            Ok(found) => quality::offer(found),
+            Err(e) => {
+                self.complain_about_choices(id, e, cx);
+                self.end_round(window, cx);
+                return;
+            }
+        };
+        let Some(offer) = offer else {
+            self.complain(words::SEVERAL_VIDEOS, cx);
+            self.end_round(window, cx);
+            return;
+        };
+        if !opened.may_open(self.around(Some(&reading.typed), window, cx)) {
+            self.end_round(window, cx);
+            return;
+        }
+        let options = Options {
+            folder: self.folder.clone(),
+            preset: Preset::Best,
+            // The core has no setting for a default, and can't send a
+            // download that waits to another folder.
+            can_remember: false,
+            can_change_folder: false,
+        };
+        let sheet = cx.new(|cx| FormatSheet::new(offer, options, window, cx));
+        let events = [
+            cx.subscribe_in(&sheet, window, move |this, _, event, window, cx| {
+                this.on_sheet(id, event, window, cx);
+            }),
+            cx.subscribe_in(
+                &sheet,
+                window,
+                |this, gone, _: &DismissEvent, window, cx| {
+                    if this.choosing.sheet().as_ref() == Some(gone) {
+                        this.choosing.open = None;
+                        this.next_sheet(window, cx);
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+        self.choosing.open = Some(OpenSheet {
+            id,
+            sheet,
+            answer: None,
+            _events: events,
+        });
+    }
+
+    /// Goes on to the next download of the round, if there is one and nothing
+    /// has come in the way.
+    fn next_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = &self.list;
+        let next = self.choosing.questions.go_on(|id| list.waits(id));
+        match next {
+            Some((id, opened)) if opened.may_open(self.around(None, window, cx)) => {
+                self.read_choices(id, false, window, cx);
+            }
+            _ => self.end_round(window, cx),
+        }
+    }
+
+    /// No sheet follows. The focus goes back to where it was, unless the user
+    /// has put it somewhere else.
+    fn end_round(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choosing.questions.stop();
+        self.choosing.reading = None;
+        cx.notify();
+        let Some(back) = self.choosing.back.take() else {
+            return;
+        };
+        let is_adrift = window
+            .focused(cx)
+            .is_none_or(|now| now == back || now == self.root_focus);
+        if !is_adrift {
+            return;
+        }
+        if back != self.choosing.banner_button || self.waiting_banner().is_some() {
+            window.focus(&back);
+        } else if self.order().is_empty() {
+            // The banner has nothing left to say and took its button along.
+            window.focus(&self.input.focus_handle(cx));
+        } else {
+            window.focus(&self.list_focus);
+        }
+    }
+
+    // ---- the open sheet -----------------------------------------------------
+
+    fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sheet) = self.choosing.sheet() {
+            sheet.update(cx, |sheet, cx| sheet.close(window, cx));
+        }
+    }
+
+    fn on_sheet(
+        &mut self,
+        id: JobId,
+        event: &SheetEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SheetEvent::Download { choice, .. } => self.send_choice(id, choice, window, cx),
+            SheetEvent::ReadAgain => self.read_again(id, window, cx),
+            SheetEvent::Cancel => match self.choosing.questions.cancel() {
+                Cancelled::Remove(id) => self.remove(&[id], false, cx),
+                Cancelled::KeepWaiting => {}
+            },
+            // Their buttons are not there: see the options above, and nothing
+            // sends the message that has one.
+            SheetEvent::ChangeFolder | SheetEvent::OpenSettings => {}
+        }
+    }
+
+    fn send_choice(
+        &mut self,
+        id: JobId,
+        choice: &Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(answer) = quality::for_core(choice) else {
+            return;
+        };
+        let (core, choice) = (self.core.clone(), choice.clone());
+        self.await_answer(
+            window,
+            cx,
+            async move || core.choose(id, answer).await,
+            move |this, sheet, result, window, cx| match result.as_ref().map_err(quality::refusal) {
+                Ok(()) => sheet.update(cx, |sheet, cx| sheet.close(window, cx)),
+                Err(refusal) => {
+                    if let Err(e) = &result {
+                        warn!("a quality was refused: {e}");
+                    }
+                    match refusal {
+                        Refusal::PickAnother(reason, text) => {
+                            sheet.update(cx, |sheet, cx| sheet.refuse(&choice, reason, text, cx));
+                        }
+                        Refusal::ReadAgain => sheet.update(cx, |sheet, cx| {
+                            sheet.set_message(Some(Message::Expired), cx);
+                        }),
+                        Refusal::Over(text) => {
+                            this.complain(text, cx);
+                            sheet.update(cx, |sheet, cx| sheet.close(window, cx));
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn read_again(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        self.await_answer(
+            window,
+            cx,
+            async move || core.choices(id).await,
+            move |this, sheet, found, window, cx| {
+                match found.as_ref().map(quality::offer) {
+                    Ok(Some(offer)) => {
+                        sheet.update(cx, |sheet, cx| sheet.set_offer(offer, cx));
+                        return;
+                    }
+                    Ok(None) => this.complain(words::SEVERAL_VIDEOS, cx),
+                    Err(e) => this.complain_about_choices(id, e, cx),
+                }
+                this.choosing.questions.stop();
+                sheet.update(cx, |sheet, cx| sheet.close(window, cx));
+            },
+        );
+    }
+
+    /// Asks the core something for the open sheet. The answer counts only
+    /// while that sheet is there.
+    fn await_answer<T: 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        ask: impl AsyncFnOnce() -> T + 'static,
+        then: impl FnOnce(&mut Self, &Entity<FormatSheet>, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let answer = ask().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(sheet) = this.choosing.sheet() {
+                    then(this, &sheet, answer, window, cx);
+                }
+            });
+        });
+        if let Some(open) = &mut self.choosing.open {
+            open.answer = Some(task);
+        }
+    }
+
+    /// Says why the page could not be read. The download goes on waiting.
+    fn complain_about_choices(&mut self, id: JobId, error: &CoreError, cx: &mut Context<Self>) {
+        warn!("couldn't read what a download offers: {error}");
+        let text = match (error, quality::refusal(error)) {
+            (CoreError::Failed(why), _) => {
+                let row = self.list.get(id);
+                let host = row.and_then(|row| row.job.details.host.as_deref());
+                failures::sentence(Some(why.kind), &why.message, host, &self.folder_name)
+            }
+            (_, Refusal::Over(text)) => text,
+            _ => words::error_text(error),
+        };
+        self.complain(text, cx);
+    }
+
+    // ---- the banner ---------------------------------------------------------
+
+    /// What the banner says about the downloads that wait. Nothing while a
+    /// sheet asks about them, or is about to.
+    pub(super) fn waiting_banner(&self) -> Option<Waiting> {
+        let choosing = &self.choosing;
+        if choosing.is_open() || choosing.is_by_itself() {
+            return None;
+        }
+        let reading = choosing.reading.as_ref();
+        if reading.is_some_and(|reading| !reading.is_first) {
+            return None;
+        }
+        let mut waiting = self.list.waiting();
+        waiting.retain(|id| !choosing.questions.is_held(*id));
+        (!waiting.is_empty()).then(|| Waiting {
+            count: waiting.len(),
+            is_busy: reading.is_some(),
+        })
+    }
+}
+
+/// How far a download is, by the state of its row. `None`: it has none.
+fn stage(state: Option<State>) -> Stage {
+    match state {
+        Some(State::Queued | State::FindingMedia) => Stage::Unread,
+        Some(State::ChooseQuality) => Stage::Waits,
+        _ => Stage::Settled,
+    }
+}

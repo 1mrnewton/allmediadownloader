@@ -10,9 +10,9 @@ use std::{
 
 use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use gpui::{
-    AnyView, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, MouseMoveEvent,
-    SharedString, StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
-    div, prelude::*,
+    AnyView, AnyWindowHandle, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle,
+    Focusable, MouseMoveEvent, SharedString, StyleRefinement, Subscription, Task,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
@@ -28,6 +28,7 @@ use crate::{
     ui::{Motion, Stage, Toasts, keyboard_root},
 };
 
+mod choosing;
 mod commands;
 mod empty;
 mod failures;
@@ -39,6 +40,8 @@ mod menus;
 mod messages;
 mod meter;
 mod model;
+mod quality;
+mod questions;
 mod row;
 mod sidebar;
 mod status;
@@ -52,6 +55,7 @@ use model::{Columns, Downloads, Filter, Selection, Toggle};
 
 pub(crate) struct MainView {
     core: CoreHandle,
+    window: AnyWindowHandle,
     /// The interface font's family: the bundled one, or the system's if it
     /// could not be registered.
     font: SharedString,
@@ -62,6 +66,9 @@ pub(crate) struct MainView {
     /// The text the core refused as a link. The field is marked for as long
     /// as it still holds exactly this.
     not_a_link: Option<String>,
+    /// The text of the field that the core is taking as a link. The field is
+    /// as good as empty while it holds this.
+    adding: Option<String>,
     list: Downloads,
     filter: Filter,
     /// The filter the keyboard is on, while the filters have it.
@@ -81,6 +88,8 @@ pub(crate) struct MainView {
     /// The row menu and the dialog, while there is one.
     row_menu: Option<menu::RowMenu>,
     asking: Option<messages::Asking>,
+    /// The format sheet, and the downloads that wait for one.
+    choosing: choosing::Choosing,
     more_places: menu::MorePlaces,
     /// Nothing can be saved to the folder: a banner says so. Whoever watches
     /// it takes the banner away.
@@ -182,11 +191,13 @@ impl MainView {
         let main = cx.entity();
         let mut view = Self {
             core,
+            window: window.window_handle(),
             font: font.into(),
             folder_name: paths::shown(&folder),
             folder,
             input,
             not_a_link: None,
+            adding: None,
             list: Downloads::default(),
             filter: Filter::All,
             nav_at: Filter::All,
@@ -200,6 +211,7 @@ impl MainView {
             offers: None,
             row_menu: None,
             asking: None,
+            choosing: choosing::Choosing::new(cx),
             more_places: menu::MorePlaces::default(),
             folder_blocked: false,
             folder_watch: None,
@@ -240,6 +252,7 @@ impl MainView {
         self.selection.follow(&before, &self.order());
         let list = &self.list;
         self.selection.keep(|id| list.position(id).is_some());
+        self.note_all_stages(cx);
         cx.notify();
     }
 
@@ -251,6 +264,16 @@ impl MainView {
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
+            _ => None,
+        };
+        // The one download this is about, if it is about where one is.
+        let about = match &event {
+            CoreEvent::Added(job) => {
+                self.note_added(job.id, job.created_at);
+                Some(job.id)
+            }
+            CoreEvent::Changed(job) => Some(job.id),
+            CoreEvent::Removed(id) => Some(*id),
             _ => None,
         };
         // Only these can put a row on the screen, or take one off it.
@@ -284,6 +307,9 @@ impl MainView {
         }
         if let Some(id) = done {
             self.end_completion_later(id, cx);
+        }
+        if let Some(id) = about {
+            self.note_stage(id, cx);
         }
     }
 
@@ -349,37 +375,50 @@ impl MainView {
     /// `typed` is the text of the link field, if the link came from there.
     fn add_link(&mut self, link: String, typed: Option<String>, cx: &mut Context<Self>) {
         let core = self.core.clone();
+        if typed.is_some() {
+            self.adding.clone_from(&typed);
+        }
         cx.spawn(async move |this, cx| {
-            let result = core.add(AddRequest::new(&link)).await;
-            let _ = this.update(cx, |this, cx| match (result, typed) {
-                (Ok(_), typed) => {
-                    // What was typed since then is the next link.
-                    if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
-                        this.input.update(cx, |input, cx| input.reset(cx));
-                        this.not_a_link = None;
-                    }
-                    // Show the new download even if a filter hides it.
-                    if this.filter != Filter::All && this.filter != Filter::Active {
-                        this.filter = Filter::All;
-                    }
-                    cx.notify();
+            // One that leads to media waits for the user to pick the quality.
+            let request = AddRequest {
+                ask: true,
+                ..AddRequest::new(&link)
+            };
+            let result = core.add(request).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.adding == typed {
+                    this.adding = None;
                 }
-                (
-                    Err(e @ (CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. })),
-                    typed,
-                ) => {
-                    warn!("{}", words::refused_line(&link, &e));
-                    match typed {
-                        // What was typed is wrong: the field says so, under
-                        // itself, in its own words.
-                        Some(typed) => {
-                            this.not_a_link = Some(typed);
-                            cx.notify();
+                match (result, typed) {
+                    (Ok(_), typed) => {
+                        // What was typed since then is the next link.
+                        if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
+                            this.input.update(cx, |input, cx| input.reset(cx));
+                            this.not_a_link = None;
                         }
-                        None => this.complain(words::refused_link(&link), cx),
+                        // Show the new download even if a filter hides it.
+                        if this.filter != Filter::All && this.filter != Filter::Active {
+                            this.filter = Filter::All;
+                        }
+                        cx.notify();
                     }
+                    (
+                        Err(e @ (CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. })),
+                        typed,
+                    ) => {
+                        warn!("{}", words::refused_line(&link, &e));
+                        match typed {
+                            // What was typed is wrong: the field says so, under
+                            // itself, in its own words.
+                            Some(typed) => {
+                                this.not_a_link = Some(typed);
+                                cx.notify();
+                            }
+                            None => this.complain(words::refused_link(&link), cx),
+                        }
+                    }
+                    (Err(e), _) => this.show_error(&e, cx),
                 }
-                (Err(e), _) => this.show_error(&e, cx),
             });
         })
         .detach();
@@ -509,7 +548,7 @@ impl MainView {
             .flex()
             .flex_col()
             .child(self.render_toolbar(window, cx))
-            .children(self.render_banner())
+            .children(self.render_banner(cx))
             .child(self.render_list_header(&t))
             .child(self.render_list(window, cx))
             .child(self.render_status_bar(&t));
@@ -550,6 +589,7 @@ impl Render for MainView {
             .child(self.toasts.clone())
             .children(self.render_row_menu())
             .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
+            .children(self.choosing.sheet())
     }
 }
 

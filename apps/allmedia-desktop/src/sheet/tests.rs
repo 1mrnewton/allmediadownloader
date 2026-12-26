@@ -12,7 +12,10 @@ use gpui::{
 
 use super::*;
 use crate::{
-    theme::{PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, TABLE_ROW_H, Theme, WINDOW_MIN},
+    theme::{
+        BORDER, CONTROL_LG, PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, SP_12, TABLE_ROW_H,
+        Theme, WINDOW_MIN,
+    },
     ui::keyboard_root,
 };
 
@@ -49,6 +52,15 @@ fn open(offer: Offer, cx: &mut TestAppContext) -> Harness<'_> {
 }
 
 fn open_with(offer: Offer, preset: Preset, cx: &mut TestAppContext) -> Harness<'_> {
+    open_as(offer, preset, |_| (), cx)
+}
+
+fn open_as<'a>(
+    offer: Offer,
+    preset: Preset,
+    change: impl FnOnce(&mut Options),
+    cx: &'a mut TestAppContext,
+) -> Harness<'a> {
     cx.update(|cx| {
         cx.set_global(Theme::dark());
         cx.set_global(ReduceMotion(true));
@@ -65,10 +77,13 @@ fn open_with(offer: Offer, preset: Preset, cx: &mut TestAppContext) -> Harness<'
     // All of a sheet with a few formats is in sight.
     let (width, height) = WINDOW_MIN;
     cx.simulate_resize(size(px(width), px(height * 2.)));
-    let options = Options {
+    let mut options = Options {
         folder: PathBuf::from("/downloads"),
         preset,
+        can_remember: true,
+        can_change_folder: true,
     };
+    change(&mut options);
     let events = Rc::new(RefCell::new(Vec::new()));
     let sheet = cx.update(|window, cx| {
         let sheet = cx.new(|cx| FormatSheet::new(offer, options, window, cx));
@@ -756,6 +771,69 @@ fn the_known_sizes_of_a_list_count_when_space_is_short(cx: &mut TestAppContext) 
     sheet.click("video 0");
     assert_eq!(sheet.message(), None);
     assert_eq!(sheet.chosen(), items(&[1, 2]));
+}
+
+#[gpui::test]
+fn a_choice_that_is_refused_says_why_and_nothing_takes_its_place(cx: &mut TestAppContext) {
+    let mut sheet = open(one(&["a", "b"]), cx);
+    let refuse = |sheet: &mut Harness, choice: Choice| {
+        sheet.keys("enter");
+        let text = "This quality can’t be had. Pick another one.";
+        sheet.update(|sheet, cx| sheet.refuse(&choice, Reason::not_offered(), text, cx));
+        sheet.events();
+        assert_eq!(sheet.message().as_deref(), Some(text));
+    };
+    refuse(&mut sheet, Choice::Preset(Preset::Best));
+    sheet.keys("enter");
+    assert_eq!(sheet.events(), [], "nothing is chosen");
+    sheet.click("preset 0");
+    assert_eq!(sheet.chosen(), None, "it is out of reach");
+    // The keys have the first one that can be had, and the message goes.
+    sheet.keys("down");
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::UpTo(720))));
+
+    sheet.click("all formats");
+    sheet.click("format 0");
+    refuse(&mut sheet, picked("a").unwrap());
+    assert_eq!(sheet.chosen(), None);
+    sheet.click("format 1");
+    assert_eq!((sheet.message(), sheet.chosen()), (None, picked("b")));
+
+    // The user has gone on to another row before the answer came.
+    sheet.keys("enter");
+    sheet.click("preset 3");
+    let text = "This quality can’t be had. Pick another one.";
+    sheet.update(|sheet, cx| {
+        sheet.refuse(&picked("b").unwrap(), Reason::not_offered(), text, cx);
+    });
+    sheet.events();
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::Audio)));
+}
+
+#[gpui::test]
+fn what_cannot_be_done_is_not_offered(cx: &mut TestAppContext) {
+    let limits = |options: &mut Options| {
+        options.can_remember = false;
+        options.can_change_folder = false;
+    };
+    let mut sheet = open_as(one(&["a"]), Preset::Best, limits, cx);
+    assert!(sheet.cx.debug_bounds("remember box").is_none());
+    // One line is left of the footer.
+    let line = 2. * SP_12 + CONTROL_LG + BORDER;
+    assert_eq!(sheet.bounds("footer").size.height, px(line));
+    // The quality, the table's button, Cancel and Download.
+    let first = sheet.focused();
+    let mut seen = vec![first.clone()];
+    for _ in 1..4 {
+        sheet.keys("tab");
+        let now = sheet.focused();
+        assert!(!seen.contains(&now));
+        seen.push(now);
+    }
+    sheet.keys("tab");
+    assert_eq!(sheet.focused(), first);
 }
 
 #[gpui::test]

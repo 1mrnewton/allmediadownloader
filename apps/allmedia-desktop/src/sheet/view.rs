@@ -12,7 +12,7 @@ use gpui::{
 use super::{
     choice::{Choice, Choosing, Row},
     list,
-    offer::{Contents, FormatOffer, Offer, Preset, PresetOffer, Size, SubtitleOffer},
+    offer::{Contents, FormatOffer, Offer, Preset, PresetOffer, Reason, Size, SubtitleOffer},
     parts,
     scrollbar::Scrollbar,
     words,
@@ -68,16 +68,26 @@ pub(crate) enum Message {
     /// The choice does not fit. Shown until another one is chosen that does,
     /// or that may: one of unknown size is let through, to be refused in its
     /// turn.
+    #[allow(dead_code)] // For a core that looks at the disk before it starts.
     NoSpace {
         disk: SharedString,
         free: u64,
     },
+    /// The choice can't be downloaded, in these words. Shown until another
+    /// one is chosen. It comes from [`FormatSheet::refuse`].
+    Refused(SharedString),
 }
 
 pub(crate) struct Options {
     pub(crate) folder: PathBuf,
     /// The default from the settings, chosen when the sheet opens.
     pub(crate) preset: Preset,
+    /// Whether there is a place to keep a default in. Without one the sheet
+    /// does not offer to remember the quality.
+    pub(crate) can_remember: bool,
+    /// Whether the download can go to another folder. If not, the folder is
+    /// only shown.
+    pub(crate) can_change_folder: bool,
 }
 
 /// The top of a group of rows in the body, as if the body were not scrolled.
@@ -87,8 +97,10 @@ pub(crate) struct FormatSheet {
     offer: Offer,
     default: Preset,
     chosen: Choosing,
+    can_remember: bool,
     remember: bool,
     folder: PathBuf,
+    can_change_folder: bool,
     message: Option<Message>,
     /// The choice is the one the message was about, whatever is known of its
     /// size.
@@ -134,6 +146,24 @@ impl Focusable for FormatSheet {
     }
 }
 
+/// What the tests of the window look at.
+#[cfg(test)]
+impl FormatSheet {
+    pub(crate) fn title(&self) -> Option<String> {
+        self.offer.title.as_ref().map(ToString::to_string)
+    }
+
+    pub(crate) fn chosen(&self) -> Option<Choice> {
+        self.chosen.choice(&self.offer)
+    }
+
+    /// What each preset says it gives.
+    pub(crate) fn facts(&self) -> Vec<String> {
+        let presets = self.offer.presets.iter();
+        presets.map(|preset| preset.facts.to_string()).collect()
+    }
+}
+
 impl FormatSheet {
     /// A sheet that takes the focus. The window draws it as the last child of
     /// its root, which it covers, and drops it on [`DismissEvent`].
@@ -153,8 +183,10 @@ impl FormatSheet {
         let mut sheet = Self {
             chosen: Choosing::new(&offer, options.preset),
             default: options.preset,
+            can_remember: options.can_remember,
             remember: false,
             folder: options.folder,
+            can_change_folder: options.can_change_folder,
             message: None,
             refused: false,
             busy: false,
@@ -221,11 +253,33 @@ impl FormatSheet {
         cx.notify();
     }
 
+    /// What was chosen can't be had: its row says why from now on, and `text`
+    /// says it at the top. The user picks another.
+    pub(crate) fn refuse(
+        &mut self,
+        choice: &Choice,
+        reason: Reason,
+        text: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let has_moved_on = self.chosen.choice(&self.offer).as_ref() != Some(choice);
+        if let Some(row) = self.offer.bar(choice, reason) {
+            self.chosen.bar(row);
+        }
+        if has_moved_on {
+            // The words are about the choice before. Its row has them.
+            self.set_busy(false, cx);
+        } else {
+            self.set_message(Some(Message::Refused(text.into())), cx);
+        }
+    }
+
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();
     }
 
+    #[allow(dead_code)] // For a core that can change where a waiting job saves.
     pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.folder = folder;
         cx.notify();
@@ -312,10 +366,11 @@ impl FormatSheet {
 
     /// Changes the row of the radio group.
     fn change_row(&mut self, change: impl FnOnce(&mut Choosing, &Offer)) {
-        let lacked = self.lacks_space();
+        let said = |sheet: &Self| sheet.message_text().is_some();
+        let before = said(self);
         self.change(change);
         // The message comes and goes above the rows and moves them.
-        self.to_reveal |= self.lacks_space() != lacked;
+        self.to_reveal |= said(self) != before;
     }
 
     /// The choice, if it can be downloaded now.
@@ -360,12 +415,12 @@ impl FormatSheet {
     /// Only a preset can become the default. A format of the table belongs to
     /// this one video, so the box is off and out of use while one is chosen,
     /// and comes back as it was.
-    fn can_remember(&self) -> bool {
-        matches!(self.chosen.row(), Some(Row::Preset(_)))
+    fn may_remember(&self) -> bool {
+        self.can_remember && matches!(self.chosen.row(), Some(Row::Preset(_)))
     }
 
     fn remembers(&self) -> bool {
-        self.remember && self.can_remember()
+        self.remember && self.may_remember()
     }
 
     fn choose(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
@@ -708,12 +763,15 @@ impl FormatSheet {
     }
 
     /// What the message says now, if it still applies.
-    pub(super) fn message_text(&self) -> Option<String> {
+    pub(crate) fn message_text(&self) -> Option<String> {
         Some(match self.message.as_ref()? {
             Message::NeedsFfmpeg => {
                 "Every format of this video needs ffmpeg, and it isn’t installed.".to_owned()
             }
             Message::Expired => "This link has expired. The page has to be read again.".to_owned(),
+            // Another one has been chosen.
+            Message::Refused(_) if !self.refused => return None,
+            Message::Refused(text) => text.to_string(),
             Message::NoSpace { .. } if !self.lacks_space() => return None,
             Message::NoSpace { disk, free } => {
                 // Without the whole size nobody can say how much is missing.
@@ -763,6 +821,9 @@ impl FormatSheet {
                 Size::Unknown => String::new(),
                 size => size.text(),
             }
+        } else if offered.facts.is_empty() && offered.size == Size::Unknown {
+            // An unknown size is worth a word beside what is known.
+            String::new()
         } else {
             words::joined(
                 [offered.facts.to_string(), offered.size.text()]
@@ -1016,12 +1077,20 @@ impl FormatSheet {
     }
 
     fn footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let remember = Checkbox::new("remember", "Use this quality from now on", self.remembers())
-            .disabled(!self.can_remember())
-            .on_change(cx.listener(|sheet, on: &bool, _, cx| {
-                sheet.remember = *on;
-                cx.notify();
-            }));
+        let remember = self.can_remember.then(|| {
+            let label = "Use this quality from now on";
+            let remember = Checkbox::new("remember", label, self.remembers())
+                .disabled(!self.may_remember())
+                .on_change(cx.listener(|sheet, on: &bool, _, cx| {
+                    sheet.remember = *on;
+                    cx.notify();
+                }));
+            div().flex().h(px(CONTROL_SM)).child(
+                div()
+                    .debug_selector(|| "remember box".into())
+                    .child(remember),
+            )
+        });
         let cancel = Button::new("cancel", "Cancel")
             .size(ButtonSize::Large)
             .min_width(BUTTON_MIN_W)
@@ -1042,13 +1111,7 @@ impl FormatSheet {
             .py(px(SP_12))
             .border_t(px(BORDER))
             .border_color(t.border_hairline)
-            .child(
-                div().flex().h(px(CONTROL_SM)).child(
-                    div()
-                        .debug_selector(|| "remember box".into())
-                        .child(remember),
-                ),
-            )
+            .children(remember)
             .child(
                 div()
                     .flex()
@@ -1102,12 +1165,14 @@ impl FormatSheet {
                     .text_color(t.text_secondary)
                     .features(features_data()),
             )
-            .child(
-                Button::new("change-folder", "Change…")
-                    .kind(ButtonKind::Quiet)
-                    .size(ButtonSize::Small)
-                    .on_press(cx.listener(|_, _, _, cx| cx.emit(SheetEvent::ChangeFolder))),
-            )
+            .when(self.can_change_folder, |line| {
+                line.child(
+                    Button::new("change-folder", "Change…")
+                        .kind(ButtonKind::Quiet)
+                        .size(ButtonSize::Small)
+                        .on_press(cx.listener(|_, _, _, cx| cx.emit(SheetEvent::ChangeFolder))),
+                )
+            })
     }
 
     pub(super) fn primary_label(&self) -> String {

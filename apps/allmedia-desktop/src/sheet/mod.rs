@@ -8,10 +8,6 @@
 //!
 //! `cargo run -p allmedia-desktop --example format_sheet` shows it.
 
-// Nothing opens the sheet yet, only the example and the tests do. Remove this
-// when the window does.
-#![allow(dead_code)]
-
 mod choice;
 mod list;
 mod offer;
@@ -22,7 +18,7 @@ mod tests;
 mod view;
 mod words;
 
-#[allow(unused_imports)] // As above.
+#[allow(unused_imports)] // Some are for the example and the tests alone.
 pub(crate) use {
     choice::Choice,
     offer::{
@@ -30,4 +26,5 @@ pub(crate) use {
         SoundOffer, SubtitleOffer, Take, VideoOffer,
     },
     view::{FormatSheet, Message, Options, SheetEvent},
+    words::media_length,
 };

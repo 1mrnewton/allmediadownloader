@@ -19,7 +19,6 @@ pub(crate) enum BannerKind {
     Error,
     #[allow(dead_code)] // For the format sheet's hints: ffmpeg is missing.
     Warning,
-    #[allow(dead_code)] // For the format sheet: rows that wait for a choice.
     Info,
 }
 
@@ -67,7 +66,6 @@ impl Banner {
     }
 
     /// Adds a button, drawn small. A banner has two at most.
-    #[allow(dead_code)] // For the settings: "Choose folder…".
     pub(crate) fn button(mut self, button: Button) -> Self {
         self.buttons.push(button.size(ButtonSize::Small));
         self
