@@ -2,13 +2,13 @@ use std::{error::Error, fmt, time::Duration};
 
 use allmedia_extract::ExtractError;
 use allmedia_js::JsError;
+use allmedia_net::shown;
 
 /// The longest message about a fault, in characters. Parts of it are chosen
 /// by the script.
 const MAX_MESSAGE: usize = 300;
 
 /// How a script came to no result.
-#[derive(Debug)]
 pub enum Failure {
     /// An answer all the same: the script says why there is nothing to get, or
     /// the host of the link could not be reached. The built-in extractor is
@@ -73,6 +73,21 @@ impl From<Fault> for Failure {
     }
 }
 
+// By hand: a link can have a token in its query. `Unsupported` is the only
+// error with a link that a script can end with.
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Site(ExtractError::Unsupported(link)) => f
+                .debug_tuple("Site")
+                .field(&format_args!("Unsupported({:?})", shown(link)))
+                .finish(),
+            Self::Site(e) => f.debug_tuple("Site").field(e).finish(),
+            Self::Script(e) => f.debug_tuple("Script").field(e).finish(),
+        }
+    }
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -103,5 +118,13 @@ mod tests {
         assert!(!text.contains(char::is_control));
         let silent = Fault::Changed(String::new()).to_string();
         assert_eq!(silent, "the script says the site changed");
+    }
+
+    #[test]
+    fn debug_output_shows_no_secrets() {
+        let link = "https://me:pw77@files.example/p?token=hunter2";
+        let error = ExtractError::Unsupported(link.parse().unwrap());
+        let text = format!("{:?}", Failure::Site(error));
+        assert_eq!(text, r#"Site(Unsupported("https://files.example/p"))"#);
     }
 }
