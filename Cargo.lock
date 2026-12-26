@@ -314,9 +314,14 @@ dependencies = [
  "allmedia-extract",
  "allmedia-net",
  "allmedia-signed",
+ "h2",
+ "http",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
