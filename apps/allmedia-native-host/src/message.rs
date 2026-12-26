@@ -1,8 +1,10 @@
 //! What the extension and this program say to each other. The README has the
 //! contract.
 
-use allmedia_ipc::{Header, Link, MAX_TITLE, Request};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::borrow::Cow;
+
+use allmedia_ipc::{Header, Link, MAX_FILE_NAME, MAX_TITLE, Request};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 /// The version of these messages.
@@ -19,6 +21,10 @@ const HEADERS: [&str; 7] = [
     "Accept",
     "Accept-Language",
 ];
+
+/// The longest ending of a file name, in bytes. What follows the last dot of
+/// a longer one is a part of a sentence.
+const MAX_ENDING: usize = 32;
 
 /// The longest text of an answer, in characters. The app keeps to it already;
 /// one of another build might not, and the browser takes no long messages.
@@ -49,13 +55,19 @@ struct Parts<'a> {
 
 /// A link as the extension writes it. It has the fields of [`Link`], except
 /// that any optional one may be `null`.
+///
+/// The two addresses have to be right. The rest only helps, so it is read on
+/// its own, and what is wrong with it is no reason to lose the link.
 #[derive(Deserialize)]
-struct Found {
+struct Found<'a> {
     url: String,
     page_url: Option<String>,
-    page_title: Option<String>,
-    file_name: Option<String>,
-    headers: Option<Vec<Header>>,
+    #[serde(borrow)]
+    page_title: Option<&'a RawValue>,
+    #[serde(borrow)]
+    file_name: Option<&'a RawValue>,
+    #[serde(borrow)]
+    headers: Option<&'a RawValue>,
 }
 
 /// Reads a message. No text that comes back repeats what is in it.
@@ -96,30 +108,94 @@ fn request(parts: &Parts) -> Result<Request, &'static str> {
 
 /// `None` if it is missing or something else. The parser's own message is
 /// dropped: it quotes what it found.
-fn parse<T: DeserializeOwned>(part: Option<&RawValue>) -> Option<T> {
+fn parse<'a, T: Deserialize<'a>>(part: Option<&'a RawValue>) -> Option<T> {
     serde_json::from_str(part?.get()).ok()
 }
 
 fn link(found: Found) -> Link {
     let mut link = Link::new(found.url);
     link.page_url = found.page_url;
-    link.page_title = found.page_title.map(shortened);
-    link.file_name = found.file_name;
-    link.headers = found.headers.unwrap_or_default();
-    link.headers
-        .retain(|header| HEADERS.iter().any(|h| h.eq_ignore_ascii_case(&header.name)));
+    link.page_title = title(found.page_title);
+    link.file_name = file_name(found.file_name);
+    link.headers = headers(found.headers);
     link
 }
 
-/// Some pages have a whole post as their title. That is no reason to lose the
-/// link.
-fn shortened(mut title: String) -> String {
-    let mut end = title.len().min(MAX_TITLE);
-    while !title.is_char_boundary(end) {
+/// Those of the list that a download can need. One without a text for its
+/// value is left out, whatever its name: the browser has some.
+fn headers(list: Option<&RawValue>) -> Vec<Header> {
+    let list: Vec<&RawValue> = parse(list).unwrap_or_default();
+    list.into_iter()
+        .filter_map(|header| parse::<Header>(Some(header)))
+        .filter(|header| HEADERS.iter().any(|h| h.eq_ignore_ascii_case(&header.name)))
+        .collect()
+}
+
+/// The title of the page. Some have a whole post in it, which is cut.
+fn title(text: Option<&RawValue>) -> Option<String> {
+    let mut title = repaired(text, |c| c == '\0')?;
+    title.truncate(boundary(&title, MAX_TITLE));
+    Some(title)
+}
+
+/// The name for the file. The app cuts it to what a disk takes; here it only
+/// has to get through, with the ending that says what the file is.
+fn file_name(text: Option<&RawValue>) -> Option<String> {
+    let mut name = repaired(text, char::is_control)?;
+    if name.len() > MAX_FILE_NAME {
+        let ending = ending(&name).to_owned();
+        name.truncate(boundary(&name, MAX_FILE_NAME - ending.len()));
+        name.push_str(&ending);
+    }
+    Some(name)
+}
+
+/// The end of a file name from its last dot on, or from the one before `tar`:
+/// `.zip`, `.tar.gz`. Empty if there is none.
+fn ending(name: &str) -> &str {
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return "";
+    };
+    let tar = stem.len().saturating_sub(4);
+    let packed = stem
+        .get(tar..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(".tar"));
+    let ending = &name[if packed { tar } else { stem.len() }..];
+    if ending.len() > MAX_ENDING {
+        return "";
+    }
+    ending
+}
+
+/// The last place between two characters that is not behind `max`.
+fn boundary(text: &str, max: usize) -> usize {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    title.truncate(end);
-    title
+    end
+}
+
+/// The text, with U+FFFD for each character that `bad` finds and for each half
+/// of a surrogate pair. JavaScript has such halves in its strings, for example
+/// where a script cut an emoji in two, and writes them as `\ud83d`. `None` if
+/// it is no text.
+fn repaired(text: Option<&RawValue>, bad: impl Fn(char) -> bool) -> Option<String> {
+    /// As bytes, because only then are the halves let through.
+    #[derive(Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, [u8]>);
+
+    let Text(bytes) = parse(text)?;
+    let mut bytes = bytes.into_owned();
+    // They come out as three bytes that are not UTF-8, and U+FFFD has three
+    // as well.
+    for start in 0..bytes.len() {
+        if let Some(half @ [0xed, 0xa0..=0xbf, _]) = bytes.get_mut(start..start + 3) {
+            half.copy_from_slice("\u{fffd}".as_bytes());
+        }
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    Some(text.replace(bad, "\u{fffd}"))
 }
 
 /// What went wrong, for the extension.
@@ -259,6 +335,141 @@ mod tests {
         assert_eq!(kept, ["cookie", "REFERER", "Accept-Language"]);
     }
 
+    /// The one link of a message, with this field given as JSON.
+    fn one_link(field: &str, json: &str) -> Link {
+        let mut found = links(&format!(
+            r#"{{"v":1,"id":1,"type":"add","links":[{{"url":"https://a.example/f","{field}":{json}}}]}}"#
+        ));
+        assert_eq!(found.len(), 1);
+        let link = found.remove(0);
+        assert_eq!(link.url, "https://a.example/f");
+        // The app takes it.
+        let links = vec![link.clone()];
+        assert_eq!(Request::Add { links }.check(), Ok(()), "{json}");
+        link
+    }
+
+    /// What is sent, and what goes on as the title and as the name.
+    #[test]
+    fn a_title_or_a_name_that_cannot_be_read_does_not_cost_the_link() {
+        for (json, title, name) in [
+            // A first half: at the end, before a letter, before an escape,
+            // before another half, and before a whole pair.
+            (r#""cut \ud83d""#, "cut \u{fffd}", "cut \u{fffd}"),
+            (r#""\uD83Dcut""#, "\u{fffd}cut", "\u{fffd}cut"),
+            (r#""\ud83d\\n""#, "\u{fffd}\\n", "\u{fffd}\\n"),
+            (r#""\ud83d\u0041""#, "\u{fffd}A", "\u{fffd}A"),
+            (
+                r#""\ud83d\ud83d\ude00""#,
+                "\u{fffd}\u{1f600}",
+                "\u{fffd}\u{1f600}",
+            ),
+            // A second half, alone and before a first one.
+            (r#""\ude00cut""#, "\u{fffd}cut", "\u{fffd}cut"),
+            (r#""\ude00\ud83d""#, "\u{fffd}\u{fffd}", "\u{fffd}\u{fffd}"),
+            // The characters around the halves are none.
+            (r#""\ud7ff\ue000""#, "\u{d7ff}\u{e000}", "\u{d7ff}\u{e000}"),
+            ("\"\u{d7ff}\u{ed}\"", "\u{d7ff}\u{ed}", "\u{d7ff}\u{ed}"),
+            (r#""a\u0000b""#, "a\u{fffd}b", "a\u{fffd}b"),
+            // Line breaks are at home in a title and not in a name.
+            (r#""a\n\tb""#, "a\n\tb", "a\u{fffd}\u{fffd}b"),
+            (
+                r#""\u001b[2J\u0085""#,
+                "\u{1b}[2J\u{85}",
+                "\u{fffd}[2J\u{fffd}",
+            ),
+            (r#""é \ud83d\ude00""#, "é \u{1f600}", "é \u{1f600}"),
+            (r#""""#, "", ""),
+        ] {
+            let link = one_link("page_title", json);
+            assert_eq!(link.page_title.as_deref(), Some(title), "{json}");
+            let link = one_link("file_name", json);
+            assert_eq!(link.file_name.as_deref(), Some(name), "{json}");
+        }
+        for json in ["null", "5", "true", "[]", "[104,105]", "{}", r#"["a"]"#] {
+            assert_eq!(one_link("page_title", json).page_title, None, "{json}");
+            assert_eq!(one_link("file_name", json).file_name, None, "{json}");
+        }
+    }
+
+    /// The browser gives a header with bytes that are no text a `binaryValue`
+    /// and no `value`.
+    #[test]
+    fn a_header_that_cannot_be_read_does_not_cost_the_link() {
+        let referer = r#"{"name":"Referer","value":"https://a.example/"}"#;
+        for broken in [
+            r#"{"name":"X-A","binaryValue":[1]}"#,
+            r#"{"name":"X-A","value":null}"#,
+            r#"{"name":"X-A","value":"\ud83d"}"#,
+            r#"{"name":"X-A\u0000","value":"\u0000"}"#,
+            r#"{"name":"Cookie","binaryValue":[115,51,99]}"#,
+            r#"{"name":"Cookie","value":null,"binaryValue":[1]}"#,
+            // Repaired, it would be another cookie.
+            r#"{"name":"Cookie","value":"a=\ud83d"}"#,
+            r#"{"name":"Cookie","value":5}"#,
+            r#"{"name":"Cookie","value":["a=1"]}"#,
+            r#"{"name":"Cookie"}"#,
+            r#"{"name":"Cookie\ud83d","value":"a=1"}"#,
+            r#"{"name":null,"value":"a=1"}"#,
+            r#"{"value":"a=1"}"#,
+            "{}",
+            "[]",
+            "null",
+            r#""Cookie: a=1""#,
+        ] {
+            let found = one_link("headers", &format!("[{broken},{referer},{broken}]"));
+            let kept = [Header::new("Referer", "https://a.example/")];
+            assert_eq!(found.headers, kept, "{broken}");
+        }
+        for none in ["null", "[]", "{}", "5", r#""Cookie: a=1""#] {
+            assert_eq!(one_link("headers", none).headers, [], "{none}");
+        }
+        // More is known about it than is asked for.
+        let more = r#"[{"name":"Cookie","value":"a=1","binaryValue":null,"new":[{}]}]"#;
+        let kept = [Header::new("Cookie", "a=1")];
+        assert_eq!(one_link("headers", more).headers, kept);
+    }
+
+    #[test]
+    fn a_long_name_loses_the_end_of_its_stem_and_keeps_its_ending() {
+        let long = "é".repeat(MAX_FILE_NAME);
+        let cut = |name: &str| {
+            let link = one_link("file_name", &serde_json::to_string(name).unwrap());
+            link.file_name.unwrap()
+        };
+        for (ending, kept) in [
+            (".zip", ".zip"),
+            (".TAR.GZ", ".TAR.GZ"),
+            (".user.js", ".js"),
+            (".é", ".é"),
+            ("", ""),
+        ] {
+            // An even and an odd number of bytes before the ending.
+            for start in ["", "a"] {
+                let name = cut(&format!("{start}{long}{ending}"));
+                // As long as it can be with whole characters.
+                assert!(name.len() + 1 >= MAX_FILE_NAME, "{ending}: {}", name.len());
+                let stem = name.strip_suffix(kept).unwrap();
+                assert_eq!(stem, &format!("{start}{long}")[..stem.len()], "{ending}");
+            }
+        }
+        // The last dot is one of a sentence.
+        let name = format!("No. 1 {long}");
+        assert_eq!(cut(&name), name[..MAX_FILE_NAME]);
+        let name = format!("{long}. {}", "and more ".repeat(4));
+        assert_eq!(cut(&name), long[..MAX_FILE_NAME]);
+        // Nothing but an ending.
+        let name = format!(".{long}");
+        assert_eq!(cut(&name), name[..MAX_FILE_NAME - 1]);
+
+        // One that just fits is left as it is, and one that a repair makes too
+        // long is not.
+        let name = format!("{}.zip", "a".repeat(MAX_FILE_NAME - 4));
+        assert_eq!(cut(&name), name);
+        let name = format!("{}\n.zip", "a".repeat(MAX_FILE_NAME - 5));
+        assert_eq!(cut(&name), format!("{}.zip", "a".repeat(MAX_FILE_NAME - 5)));
+    }
+
     #[test]
     fn a_long_title_is_cut_between_characters() {
         let title = "é".repeat(MAX_TITLE);
@@ -268,6 +479,43 @@ mod tests {
         let title = found[0].page_title.as_ref().unwrap();
         assert_eq!(title.len(), MAX_TITLE - 1);
         assert!(title.starts_with("xé"));
+
+        // It is repaired before it is measured, because that makes it longer.
+        let nuls = format!("\"{}\"", r"\u0000".repeat(MAX_TITLE));
+        let title = one_link("page_title", &nuls).page_title;
+        assert_eq!(title, Some("\u{fffd}".repeat(MAX_TITLE / 3)));
+    }
+
+    /// Whether it is refused or goes on: neither what is said about a message
+    /// nor its `Debug` has anything of a link in it, except its host.
+    #[test]
+    fn nothing_that_is_said_about_a_message_repeats_it() {
+        for link in [
+            r#""s3cr3t""#,
+            r#"{"s3cr3t":"s3cr3t"}"#,
+            r#"{"url":["s3cr3t"]}"#,
+            r#"{"url":"https://u:s3cr3t@a.example/s3cr3t\ud83d"}"#,
+            r#"{"url":"https://u:s3cr3t@a.example/s3cr3t\u0000"}"#,
+            r#"{"url":"https://a.example","page_url":"https://a.example/s3cr3t\ud83d"}"#,
+            r#"{"url":"https://a.example","page_title":"s3cr3t\ud83d"}"#,
+            r#"{"url":"https://a.example","page_title":["s3cr3t"]}"#,
+            r#"{"url":"https://a.example","file_name":"s3cr3t\u0000.s3cr3t"}"#,
+            r#"{"url":"https://a.example","headers":"s3cr3t"}"#,
+            r#"{"url":"https://a.example","headers":[{"name":"Cookie","value":"s3cr3t\ud83d"},
+                {"name":"Cookie","value":"s3cr3t\u0000"},{"name":"s3cr3t","value":null}]}"#,
+        ] {
+            let message = format!(r#"{{"v":1,"id":5,"type":"add","links":[{link}]}}"#);
+            let incoming = read(message.as_bytes());
+            assert_eq!(incoming.id, Some(5), "{link}");
+            for said in [format!("{incoming:?}"), format!("{incoming:#?}")] {
+                assert!(!said.contains("s3cr3t"), "{said}");
+            }
+            if let Ok(request) = incoming.request
+                && let Err(problem) = request.check()
+            {
+                assert!(!format!("{problem} {problem:?}").contains("s3cr3t"));
+            }
+        }
     }
 
     #[test]

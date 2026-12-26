@@ -51,6 +51,7 @@
 //! [`Cookie::value`], [`CookieJar::header_for`] and [`CookieJar::to_bytes`]
 //! return, and in the saved file. It is in no `Debug`, no `Display` and no
 //! [`Error`], and neither is any other text of the input that was refused.
+//! `Debug` does show the names, domains and paths of cookies that were let in.
 //!
 //! # Input nobody can trust
 //!

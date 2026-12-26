@@ -22,7 +22,8 @@ pub enum Error {
         /// The most there can be.
         limit: usize,
     },
-    /// What the extension sent is not a JSON list.
+    /// What the extension sent is not a JSON list. What is wrong with one
+    /// thing in the list is a [`Reason`].
     NotAList {
         /// Where the JSON stops making sense, counted from 1.
         line: usize,
@@ -129,7 +130,11 @@ pub enum Reason {
     Flag,
     /// The expiry date is not a number of seconds.
     Expiry,
-    /// A field the browsers always give is not there or is of the wrong kind.
+    /// What stands in the extension's list is no object, or one that has a
+    /// field twice.
+    NotAnObject,
+    /// A field the browsers always give is not there, is of another kind than
+    /// they give it, or is a text that is not Unicode.
     Missing {
         /// The name of the field.
         field: &'static str,
@@ -164,6 +169,7 @@ impl fmt::Display for Reason {
             Self::Fields => "not seven fields with tabs between them",
             Self::Flag => "a field that is neither TRUE nor FALSE",
             Self::Expiry => "the expiry date is not a number",
+            Self::NotAnObject => "not an object with the fields of a cookie",
             Self::Missing { field } => return write!(f, "no usable field \"{field}\""),
             Self::NoName => "no name",
             Self::TooLong => "too long",

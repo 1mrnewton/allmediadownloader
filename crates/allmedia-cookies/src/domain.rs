@@ -80,9 +80,14 @@ fn is_public_suffix(host: &str) -> bool {
         "ac" | "co" | "com" | "edu" | "gob" | "gouv" | "gov" | "mil" | "net" | "nom" | "org"
         | "sch" => true,
         // Short enough to be somebody's own name elsewhere.
-        "go" | "ne" | "or" => matches!(
+        "go" => matches!(
             rest,
-            "ci" | "cr" | "id" | "jp" | "ke" | "kr" | "th" | "tz" | "ug"
+            "ci" | "cr" | "id" | "jp" | "ke" | "kr" | "th" | "tj" | "tz" | "ug"
+        ),
+        "ne" => matches!(rest, "jp" | "ke" | "kr" | "tz" | "ug"),
+        "or" => matches!(
+            rest,
+            "at" | "bi" | "ci" | "cr" | "id" | "jp" | "ke" | "kr" | "mu" | "th" | "tz" | "ug"
         ),
         _ => false,
     }
@@ -109,17 +114,20 @@ pub(crate) fn site_of(domain: &str) -> &str {
 }
 
 /// The host in what a user types for a site: `example.com`, or a link to one
-/// of its pages. `www.` is left out, because nobody means it.
+/// of its pages. `www.` is left out, because nobody means it, but not where
+/// what is left would be another site: `www.localhost` is one of its own.
 pub(crate) fn named(site: &str) -> Option<String> {
     let site = site.trim();
-    let url = if site.contains("://") {
+    // Further back, `://` is part of the page's address: a link in its query.
+    let (start, rest) = site.split_at(site.find(['/', '?', '#']).unwrap_or(site.len()));
+    let url = if start.ends_with(':') && rest.starts_with("//") {
         Url::parse(site)
     } else {
         Url::parse(&format!("http://{}", site.trim_start_matches('.')))
     };
     let host = canonical(url.ok()?.host_str()?).ok()?;
     Some(match host.strip_prefix("www.") {
-        Some(rest) if !is_public_suffix(rest) => rest.to_owned(),
+        Some(rest) if rest != "localhost" && !is_public_suffix(rest) => rest.to_owned(),
         _ => host,
     })
 }
@@ -167,7 +175,7 @@ mod tests {
     fn names_shared_by_strangers_are_refused() {
         for written in [
             "com", ".com", "uk", "nas", "co.uk", ".co.uk", "com.gh", "Edu.GH", "com.au", "or.jp",
-            "go.ke",
+            "go.ke", "ne.jp", ".or.at", "or.bi", "or.mu", "go.tj",
         ] {
             assert_eq!(canonical(written), Err(Reason::PublicSuffix), "{written}");
         }
@@ -179,6 +187,10 @@ mod tests {
             "go.com",
             "a.co.uk",
             "or.example",
+            "a.or.at",
+            "go.at",
+            "ne.id",
+            "or.tj",
         ] {
             assert!(canonical(written).is_ok(), "{written}");
         }
@@ -236,6 +248,8 @@ mod tests {
             ("a.b.c.example.com", "example.com"),
             ("example.co.uk", "example.co.uk"),
             ("www.example.co.uk", "example.co.uk"),
+            ("www.example.or.at", "example.or.at"),
+            ("www.go.at", "go.at"),
             ("127.0.0.1", "127.0.0.1"),
             ("[::1]", "[::1]"),
             ("localhost", "localhost"),
@@ -259,6 +273,15 @@ mod tests {
             ("http://127.0.0.1:8080/", "127.0.0.1"),
             ("http://[::1]:8080/", "[::1]"),
             ("localhost:8080", "localhost"),
+            ("www.localhost:8080", "www.localhost"),
+            ("http://a.www.localhost/", "a.www.localhost"),
+            ("www.www.localhost", "www.localhost"),
+            // The one it leads to is not meant.
+            ("example.com/?next=https://evil.test/", "example.com"),
+            ("example.com?next=https://evil.test/", "example.com"),
+            ("example.com#https://evil.test/", "example.com"),
+            ("localhost:8080//a://b", "localhost"),
+            ("https://example.com/?next=http://evil.test/", "example.com"),
             // A site that is called that.
             ("www.com", "www.com"),
         ] {
@@ -273,6 +296,7 @@ mod tests {
             "https://",
             "two words",
             "data:,a",
+            "://example.com",
         ] {
             assert_eq!(named(typed), None, "{typed}");
         }

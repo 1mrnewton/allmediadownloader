@@ -58,8 +58,9 @@ impl CookieList {
     /// # Errors
     ///
     /// [`Error::TooLarge`], [`Error::TooManyCookies`], and
-    /// [`Error::NotAList`] if it is no list of objects or a field is of
-    /// another kind than the browsers give it.
+    /// [`Error::NotAList`] if it is no JSON or no list. Something in the list
+    /// that is no cookie, or has a field of another kind than the browsers
+    /// give it, is no error: see [`refused`](Self::refused).
     pub fn from_browser_json(bytes: &[u8]) -> Result<Self, Error> {
         Self::check_size(bytes)?;
         browser::read(bytes)

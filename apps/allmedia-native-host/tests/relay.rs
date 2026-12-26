@@ -12,7 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_ipc::{Claim, Client, Endpoint, Event, Header, Link, Listener, Reply, Request, claim};
+use allmedia_ipc::{
+    Claim, Client, Endpoint, Event, Header, Link, Listener, MAX_FILE_NAME, MAX_TITLE, Reply,
+    Request, claim,
+};
 use serde_json::{Value, json};
 use support::{Folder, Host, LIMIT, add, assert_failed};
 use tokio::{sync::mpsc, time::timeout};
@@ -135,6 +138,95 @@ async fn requests_arrive_unchanged_and_answers_have_their_ids() {
     assert_eq!(host.finish(), "");
     assert!(requests.try_recv().is_err());
     assert!(folder.lines("started").is_empty());
+}
+
+/// The parts of a link that only help may be broken in every way a browser or
+/// a page can break them. Sent as text, because no JSON library writes this.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_arrives_whatever_is_wrong_with_the_rest() {
+    const URL: &str = "https://files.example/s3cr3t-path/f.zip?sig=s3cr3t-query";
+    let folder = Folder::new();
+    let mut requests = accept_all(folder.listen().await);
+    let mut host = Host::start(&folder);
+
+    let link = |change: fn(&mut Link)| {
+        let mut link = Link::new(URL);
+        change(&mut link);
+        link
+    };
+    let long_name = format!(r#""file_name":"s3cr3t{}.tar.gz""#, "a".repeat(100_000));
+    let long_title = format!(r#""page_title":"s3cr3t{}""#, "a".repeat(100_000));
+    let arrives = [
+        (
+            r#""page_title":"s3cr3t \ud83d""#,
+            link(|l| l.page_title = Some("s3cr3t \u{fffd}".into())),
+        ),
+        (
+            r#""page_title":"s3cr3t\u0000""#,
+            link(|l| l.page_title = Some("s3cr3t\u{fffd}".into())),
+        ),
+        (r#""page_title":["s3cr3t"]"#, link(|_| {})),
+        (
+            r#""file_name":"\ude00s3cr3t.zip""#,
+            link(|l| l.file_name = Some("\u{fffd}s3cr3t.zip".into())),
+        ),
+        (
+            r#""file_name":"s3cr3t\u0000.zip""#,
+            link(|l| l.file_name = Some("s3cr3t\u{fffd}.zip".into())),
+        ),
+        (r#""file_name":{"s3cr3t":1}"#, link(|_| {})),
+        (
+            &long_name,
+            link(|l| {
+                let stem = "a".repeat(MAX_FILE_NAME - "s3cr3t.tar.gz".len());
+                l.file_name = Some(format!("s3cr3t{stem}.tar.gz"));
+            }),
+        ),
+        (
+            &long_title,
+            link(|l| {
+                let rest = "a".repeat(MAX_TITLE - "s3cr3t".len());
+                l.page_title = Some(format!("s3cr3t{rest}"));
+            }),
+        ),
+        (
+            r#""headers":[{"name":"X-A","value":null},{"name":"X-B","binaryValue":[1]},
+                {"name":"X-C","value":"s3cr3t\ud83d"},{"name":"Cookie","binaryValue":[1]},
+                {"name":"Cookie","value":"a=s3cr3t"},{"name":"Referer","value":null},null]"#,
+            link(|l| l.headers = vec![Header::new("Cookie", "a=s3cr3t")]),
+        ),
+        (r#""headers":"s3cr3t""#, link(|_| {})),
+    ];
+    for (field, link) in arrives {
+        host.send_text(&format!(
+            r#"{{"v":1,"id":1,"type":"add","links":[{{"url":"{URL}",{field}}}]}}"#
+        ));
+        assert_eq!(host.answer(), json!({"id": 1, "ok": true}), "{field}");
+        let links = vec![link];
+        assert_eq!(requests.recv().await, Some(Request::Add { links }));
+    }
+
+    let refused = [
+        r#"{"url":"https://a.example/s3cr3t\ud83d"}"#,
+        r#"{"url":"https://a.example/s3cr3t\u0000"}"#,
+        r#"{"url":["https://a.example/s3cr3t"]}"#,
+        r#"{"url":null,"page_title":"s3cr3t"}"#,
+        r#"{"page_title":"s3cr3t"}"#,
+        r#"{"url":"https://a.example/s3cr3t","page_url":"https://a.example/s3cr3t\ud83d"}"#,
+        r#"{"url":"https://a.example/s3cr3t","page_url":"https://a.example/s3cr3t\u0000"}"#,
+        r#"{"url":"a","headers":[{"name":"Cookie","value":"s3cr3t\u0000"}]}"#,
+        r#""https://a.example/s3cr3t""#,
+    ];
+    for link in refused {
+        host.send_text(&format!(
+            r#"{{"v":1,"id":2,"type":"add","links":[{link}]}}"#
+        ));
+        // Nothing of the link is in it.
+        assert_failed(&host.answer(), 2, "bad_request");
+    }
+    // Nor in the log, where each has a line.
+    assert_eq!(host.finish().lines().count(), refused.len());
+    assert!(requests.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
