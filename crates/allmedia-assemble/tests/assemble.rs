@@ -29,8 +29,8 @@ async fn two_files_are_merged() {
     let ranges = now.ranges.expect("both are files");
     let mut next = 0;
     for range in &ranges {
-        assert_eq!(range.start, next);
-        next = range.end + 1;
+        assert_eq!(range.segment.start, next);
+        next = range.segment.end + 1;
     }
     assert_eq!(next, 1_000_000);
 
