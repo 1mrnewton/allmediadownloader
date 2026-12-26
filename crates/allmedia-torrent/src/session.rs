@@ -130,6 +130,8 @@ mod swarm;
 mod throttle;
 mod torrent;
 mod trackers;
+#[cfg(feature = "webseed")]
+mod web;
 mod wire;
 
 use std::io;
@@ -144,6 +146,8 @@ use tokio::task::JoinSet;
 
 pub use self::addresses::PeerSource;
 use self::bans::Bans;
+#[cfg(feature = "webseed")]
+pub use self::config::WebSeedSettings;
 pub use self::config::{
     DhtSettings, SeedLimit, SessionConfig, Timing, TorrentRequest, TorrentSource,
 };
@@ -157,6 +161,8 @@ pub use self::place::TorrentStorage;
 pub use self::throttle::{Taken, Throttle};
 use self::torrent::{Channels, Options, Torrent, What};
 pub use self::trackers::{PeerFinder, TrackerInfo, TrackerState};
+#[cfg(feature = "webseed")]
+pub use self::web::{WebSeedInfo, WebSeedState};
 use crate::dht::{Dht, DhtConfig, Stats};
 use crate::tracker::{Announcer, Tiers};
 use crate::{InfoHash, PeerId};
@@ -177,6 +183,8 @@ const ARRIVALS: usize = 16;
 pub struct Session {
     shared: Shared,
     net: Net,
+    #[cfg(feature = "webseed")]
+    web_seeds: Option<WebSeedSettings>,
     local_addr: SocketAddr,
     torrents: Arc<Torrents>,
     runtime: Handle,
@@ -281,6 +289,8 @@ impl Session {
         Ok(Self {
             shared,
             net: config.net,
+            #[cfg(feature = "webseed")]
+            web_seeds: config.web_seeds,
             local_addr,
             torrents,
             runtime: Handle::current(),
@@ -357,6 +367,8 @@ impl Session {
             up: request.up,
             announcer: self.announcer(tiers, info_hash)?,
             dht: tasks.dht.clone(),
+            #[cfg(feature = "webseed")]
+            web: self.web(&request.source),
         };
         let options = Options {
             is_sequential: request.sequential,
@@ -393,6 +405,27 @@ impl Session {
             }
         }
         Ok(handle)
+    }
+
+    /// What the web seeds of a torrent need, if it has any.
+    #[cfg(feature = "webseed")]
+    fn web(&self, source: &TorrentSource) -> Option<web::Setup> {
+        let settings = self.web_seeds?;
+        let (links, is_at_home) = match source {
+            TorrentSource::Known { metainfo, .. } => {
+                let tiers = metainfo.tracker_tiers();
+                let trackers = tiers.iter().flatten();
+                (metainfo.web_seeds(), web::is_at_home(trackers))
+            }
+            TorrentSource::Magnet { link, .. } => {
+                (link.web_seeds(), web::is_at_home(link.trackers()))
+            }
+        };
+        (!links.is_empty()).then(|| web::Setup {
+            net: self.net.clone(),
+            links: links.to_vec(),
+            allow_local: settings.allow_local || is_at_home,
+        })
     }
 
     /// The client for the trackers of a torrent, if it has any.

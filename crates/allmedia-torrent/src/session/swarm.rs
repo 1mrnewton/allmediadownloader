@@ -170,6 +170,12 @@ pub(super) struct Output {
     pub(super) nodes: Vec<SocketAddrV4>,
     /// The details of the torrent, if they were looked for. They come once.
     pub(super) details: Option<Result<Box<Info>, metainfo::Error>>,
+    /// Pieces that were checked, and whether they are good.
+    #[cfg(feature = "webseed")]
+    pub(super) checked: Vec<(u32, bool)>,
+    /// Who has sent a bad piece and is not a peer.
+    #[cfg(feature = "webseed")]
+    pub(super) accused: Vec<PeerKey>,
 }
 
 /// Bytes of blocks.
@@ -826,7 +832,9 @@ impl Swarm {
                 // Otherwise it is on its way already, which is an answer as
                 // well.
             }
-            Event::Block { block, data } => self.block(key, block, data, now),
+            Event::Block { block, data } => {
+                self.block(key, block, data, now);
+            }
             Event::ExtendedHandshake(hello) => {
                 if hello.client.is_some() {
                     peer.client = hello.client;
@@ -969,7 +977,8 @@ impl Swarm {
         }
     }
 
-    fn block(&mut self, key: PeerKey, block: Block, data: &[u8], now: Duration) {
+    /// True if this was the last block of a piece.
+    fn block(&mut self, key: PeerKey, block: Block, data: &[u8], now: Duration) -> bool {
         let bytes = u64::from(block.length);
         self.counters.downloaded += bytes;
         self.down.add(bytes, now);
@@ -986,12 +995,16 @@ impl Swarm {
         }
         self.choker.received(key, block.length, now);
         match self.picker.received(key, block, now) {
-            Received::Unwanted => self.counters.wasted += bytes,
+            Received::Unwanted => {
+                self.counters.wasted += bytes;
+                false
+            }
             Received::New { complete, cancel } => {
                 for other in cancel {
                     self.cancel(other, block, now);
                 }
                 self.output.writes.push((block, data.to_vec(), complete));
+                complete
             }
         }
     }
@@ -1018,6 +1031,8 @@ impl Swarm {
         for (key, block) in self.picker.verified(piece) {
             self.cancel(key, block, now);
         }
+        #[cfg(feature = "webseed")]
+        self.output.checked.push((piece, true));
         for key in self.keys() {
             self.say(key, &Message::Have(piece));
         }
@@ -1029,6 +1044,8 @@ impl Swarm {
     pub(super) fn failed(&mut self, piece: u32) {
         self.counters.wasted += self.info.piece_size(piece as usize).unwrap_or(0);
         self.ask_all = true;
+        #[cfg(feature = "webseed")]
+        self.output.checked.push((piece, false));
         let failed = self.picker.failed(piece);
         debug!(piece, suspects = failed.suspects.len(), "a piece is bad");
         if let Some(bad) = failed.bad {
@@ -1048,6 +1065,9 @@ impl Swarm {
                 is_seed: false,
                 ..*gone
             });
+        } else {
+            #[cfg(feature = "webseed")]
+            self.output.accused.push(bad);
         }
     }
 
@@ -1469,6 +1489,64 @@ impl Swarm {
             }
         }
         !peer.details.is_empty()
+    }
+}
+
+/// What web seeds need. They are no peers, but the picker knows them.
+#[cfg(feature = "webseed")]
+impl Swarm {
+    pub(super) fn info(&self) -> &Info {
+        &self.info
+    }
+
+    /// Bytes of the wanted pieces that are not here, give or take one piece.
+    pub(super) fn missing_bytes(&self) -> u64 {
+        let pieces = u64::from(self.picker.missing());
+        pieces.saturating_mul(self.info.piece_length())
+    }
+
+    pub(super) fn web_join(&mut self, key: PeerKey) {
+        self.picker.join_source(key);
+    }
+
+    pub(super) fn web_leave(&mut self, key: PeerKey) {
+        self.picker.leave(key);
+        self.ask_all = true;
+    }
+
+    /// It gives nothing for now. What it was asked for can come from others.
+    pub(super) fn web_rest(&mut self, key: PeerKey) {
+        let open: Vec<Block> = self.picker.requested(key).collect();
+        self.picker.choked(key, &open);
+        self.ask_all = true;
+    }
+
+    pub(super) fn web_wake(&mut self, key: PeerKey) {
+        self.picker.unchoked(key);
+    }
+
+    /// What to ask it for now, `most` bytes or one piece.
+    pub(super) fn web_run(&mut self, key: PeerKey, most: u64, now: Duration) -> Vec<Block> {
+        let run = self.picker.next_run(key, most, now);
+        for (slow, block) in self.picker.to_cancel() {
+            self.cancel(slow, block, now);
+        }
+        run
+    }
+
+    pub(super) fn web_is_asked(&self, key: PeerKey, block: Block) -> bool {
+        self.picker.is_requested(key, block)
+    }
+
+    /// A block has come. True if it was the last one of its piece.
+    pub(super) fn web_block(
+        &mut self,
+        key: PeerKey,
+        block: Block,
+        data: &[u8],
+        now: Duration,
+    ) -> bool {
+        self.block(key, block, data, now)
     }
 }
 

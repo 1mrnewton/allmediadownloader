@@ -35,6 +35,10 @@ pub(super) enum FromPeer {
     Sent(u32),
     /// The connection has ended.
     Ended(io::Error),
+    /// From a web seed. It has the same way to the owner, so that it has to
+    /// wait like everybody else.
+    #[cfg(feature = "webseed")]
+    Web(super::web::News),
 }
 
 /// Bytes for a peer.

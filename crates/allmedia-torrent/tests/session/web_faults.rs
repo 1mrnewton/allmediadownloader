@@ -1,0 +1,344 @@
+//! Web seeds that are out of order, or not what they seem.
+
+use std::time::Duration;
+
+use allmedia_torrent::session::{
+    PeerSource, Session, SessionConfig, TorrentHandle, TorrentRequest, WebSeedInfo, WebSeedState,
+};
+use allmedia_torrent::webseed::Fault;
+use tokio::time::sleep;
+
+use crate::servers::HttpTracker;
+use crate::storage_support::{Folder, Torrent};
+use crate::support::{
+    KIB, address, assert_same, config, downloaded, metainfo_with, seed, stop, until,
+};
+use crate::web_seeds::{until_web, web_config, web_request};
+use crate::web_server::{Ask, Does, WebServer, files};
+
+/// More than fits into the first request.
+fn torrent() -> Torrent {
+    Torrent::single("t", 64 * KIB, 1600 * KIB)
+}
+
+/// A session that loads the torrent from `server`, and its folder.
+async fn start(
+    torrent: &Torrent,
+    server: &WebServer,
+    config: SessionConfig,
+) -> (Session, TorrentHandle, Folder) {
+    let folder = Folder::new();
+    let session = Session::start(config).await.unwrap();
+    let request = web_request(torrent, &folder, &[server.link("/t")]);
+    let handle = session.add(request).unwrap();
+    (session, handle, folder)
+}
+
+/// Names a peer that has everything, and sees that the torrent gets done.
+async fn finish(
+    torrent: &Torrent,
+    server: WebServer,
+    (session, handle, folder): (Session, TorrentHandle, Folder),
+) {
+    let (seeder, _, _seeds) = seed(torrent, |_| {}).await;
+    let peer = address(&seeder);
+    handle.add_peers(PeerSource::Caller, [peer]).await.unwrap();
+    downloaded(&handle).await;
+    assert_same(torrent, &folder);
+    server.stop();
+    stop([session, seeder]).await;
+}
+
+fn is_dropped(web: &WebSeedInfo) -> bool {
+    matches!(web.state, WebSeedState::Dropped { .. })
+}
+
+fn is_resting(web: &WebSeedInfo) -> bool {
+    matches!(web.state, WebSeedState::Resting { .. })
+}
+
+/// Sees that a web seed is dropped for this reason after one request.
+async fn is_dropped_at_once(torrent: Torrent, server: WebServer, reason: Fault) {
+    let started = start(&torrent, &server, web_config()).await;
+    let web = until_web(&started.1, 0, "dropped", is_dropped).await;
+    assert_eq!(web.state, WebSeedState::Dropped { reason });
+    assert_eq!(web.downloaded, 0);
+    assert_eq!(server.asks().len(), 1);
+    finish(&torrent, server, started).await;
+}
+
+#[tokio::test]
+async fn one_that_does_not_have_the_file_is_dropped() {
+    let torrent = torrent();
+    let server = WebServer::with([].into(), |_, _| Does::Serve).await;
+    is_dropped_at_once(torrent, server, Fault::Refused(404)).await;
+}
+
+#[tokio::test]
+async fn one_with_a_shorter_file_is_dropped() {
+    let torrent = torrent();
+    let mut files = files(&torrent);
+    files.get_mut("/t").unwrap().pop();
+    let server = WebServer::with(files, |_, _| Does::Serve).await;
+    is_dropped_at_once(torrent, server, Fault::OtherSize).await;
+}
+
+#[tokio::test]
+async fn one_with_hardly_anything_of_the_file_is_dropped() {
+    // The file ends before most ranges begin.
+    let torrent = torrent();
+    let mut files = files(&torrent);
+    files.get_mut("/t").unwrap().truncate(1);
+    let server = WebServer::with(files, |_, _| Does::Serve).await;
+    is_dropped_at_once(torrent, server, Fault::OtherSize).await;
+}
+
+#[tokio::test]
+async fn one_without_ranges_is_dropped_if_a_part_is_wanted() {
+    let torrent = torrent();
+    let server = WebServer::of(&torrent, |_, _| Does::Whole).await;
+    is_dropped_at_once(torrent, server, Fault::NoRanges).await;
+}
+
+#[tokio::test]
+async fn one_without_ranges_is_good_for_whole_files() {
+    let torrent = Torrent::new("t", 64 * KIB, &[("a", 200 * KIB), ("b", 90 * KIB)]);
+    let server = WebServer::of(&torrent, |_, _| Does::Whole).await;
+    let folder = Folder::new();
+    let session = Session::start(web_config()).await.unwrap();
+    let request = web_request(&torrent, &folder, &[server.link("/")]);
+    let handle = session.add(request).unwrap();
+    downloaded(&handle).await;
+    assert_same(&torrent, &folder);
+    assert_eq!(server.asks().len(), 2);
+    server.stop();
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn one_that_never_answers_is_left_alone_for_longer_and_longer() {
+    let torrent = torrent();
+    let server = WebServer::of(&torrent, |_, _| Does::Nothing).await;
+    let mut config = web_config();
+    config.timing.request = Duration::from_millis(300);
+    config.timing.redial = Duration::from_millis(100);
+    let started = start(&torrent, &server, config).await;
+    for (asks, rest) in [(1, 100), (2, 200), (3, 400)] {
+        let web = until_web(&started.1, 0, "resting", |web| {
+            is_resting(web) && server.asks().len() == asks
+        })
+        .await;
+        let WebSeedState::Resting { reason, next } = web.state else {
+            unreachable!("checked above");
+        };
+        assert_eq!(reason, Fault::Silent);
+        assert!(next <= Duration::from_millis(rest), "{next:?}");
+    }
+    finish(&torrent, server, started).await;
+}
+
+#[tokio::test]
+async fn one_that_sends_a_bad_piece_gets_another_chance() {
+    let torrent = torrent();
+    let server = WebServer::of(&torrent, |number, _| match number {
+        0 => Does::Spoil,
+        _ => Does::Serve,
+    })
+    .await;
+    let (session, handle, folder) = start(&torrent, &server, web_config()).await;
+    let web = until_web(&handle, 0, "resting", is_resting).await;
+    let reason = Fault::BadPiece;
+    assert!(matches!(web.state, WebSeedState::Resting { reason: r, .. } if r == reason));
+    downloaded(&handle).await;
+    assert_same(&torrent, &folder);
+    // After it one piece, and more only when that was good.
+    let asks: Vec<usize> = server.asks().iter().map(|ask| ask.range.len()).collect();
+    assert_eq!(asks[..2], [1024 * KIB, 64 * KIB]);
+    assert!(asks[2] > 64 * KIB, "{asks:?}");
+    server.stop();
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn one_that_sends_three_bad_pieces_is_dropped() {
+    let torrent = torrent();
+    let server = WebServer::of(&torrent, |_, _| Does::Spoil).await;
+    let started = start(&torrent, &server, web_config()).await;
+    let web = until_web(&started.1, 0, "dropped", is_dropped).await;
+    let reason = Fault::BadPiece;
+    assert_eq!(web.state, WebSeedState::Dropped { reason });
+    let asks: Vec<usize> = server.asks().iter().map(|ask| ask.range.len()).collect();
+    assert_eq!(asks, [1024 * KIB, 64 * KIB, 64 * KIB]);
+    // All of that was for nothing, and it is known.
+    let bad = asks.iter().sum::<usize>() as u64;
+    until(&started.1, "through with it", |stats| {
+        stats.downloaded == bad && stats.wasted > 0
+    })
+    .await;
+    finish(&torrent, server, started).await;
+}
+
+#[tokio::test]
+async fn one_that_is_busy_is_asked_when_it_says() {
+    let torrent = torrent();
+    let hour = "Retry-After: 1800\r\n";
+    let server = WebServer::of(&torrent, move |number, _| match number {
+        0 => Does::Refuse("503 Service Unavailable", ""),
+        1 => Does::Refuse("429 Too Many Requests", "Retry-After: 0\r\n"),
+        2 => Does::Serve,
+        _ => Does::Refuse("429 Too Many Requests", hour),
+    })
+    .await;
+    let started = start(&torrent, &server, web_config()).await;
+    let web = until_web(&started.1, 0, "left alone", |web| {
+        matches!(web.state, WebSeedState::Resting { next, .. } if next > Duration::from_secs(60))
+    })
+    .await;
+    let WebSeedState::Resting { reason, next } = web.state else {
+        unreachable!("checked above");
+    };
+    assert_eq!(reason, Fault::Busy(429));
+    assert!(next <= Duration::from_secs(1800));
+    assert_eq!(
+        (web.downloaded, server.asks().len()),
+        (1024 * KIB as u64, 4)
+    );
+    finish(&torrent, server, started).await;
+}
+
+#[tokio::test]
+async fn after_a_cut_it_goes_on_where_it_was() {
+    let torrent = torrent();
+    let server = WebServer::of(&torrent, |number, _| match number {
+        0 => Does::Cut(100 * KIB),
+        _ => Does::Serve,
+    })
+    .await;
+    let (session, handle, folder) = start(&torrent, &server, web_config()).await;
+    downloaded(&handle).await;
+    assert_same(&torrent, &folder);
+    let ranges: Vec<_> = server.asks().into_iter().map(|ask| ask.range).collect();
+    // One piece and two blocks of the next had come.
+    assert_eq!(ranges[1].start, ranges[0].start + 96 * KIB);
+    assert_eq!(handle.stats().wasted, 0);
+    server.stop();
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn an_address_in_a_private_network_is_never_asked() {
+    let torrent = Torrent::single("t", 64 * KIB, 320 * KIB);
+    let server = WebServer::good(&torrent).await;
+    let port = server.address.port();
+    let folder = Folder::new();
+    let session = Session::start(config()).await.unwrap();
+    let links = [
+        server.link("/t"),
+        format!("http://localhost:{port}/t"),
+        format!("http://2130706433:{port}/t"),
+        format!("http://[::ffff:127.0.0.1]:{port}/t"),
+        "http://192.168.1.1/t".to_owned(),
+        "https://router/t".to_owned(),
+    ];
+    let handle = session.add(web_request(&torrent, &folder, &links)).unwrap();
+    until(&handle, "checked", |stats| stats.bytes_wanted > 0).await;
+    // Long enough for several looks at the web seeds.
+    sleep(Duration::from_secs(1)).await;
+    let all = handle.web_seeds().await.unwrap();
+    assert_eq!(all.len(), links.len());
+    let reason = Fault::NotAllowed;
+    for web in all {
+        assert_eq!(web.state, WebSeedState::Dropped { reason }, "{web:?}");
+    }
+    assert_eq!(server.connections(), 0);
+    finish(&torrent, server, (session, handle, folder)).await;
+}
+
+#[tokio::test]
+async fn a_tracker_in_the_same_network_makes_it_allowed() {
+    let torrent = Torrent::single("t", 64 * KIB, 320 * KIB);
+    let server = WebServer::good(&torrent).await;
+    let tracker = HttpTracker::saying(b"d8:intervali60e5:peers0:e").await;
+    let folder = Folder::new();
+    let session = Session::start(config()).await.unwrap();
+    let mut request = web_request(&torrent, &folder, &[]);
+    let metainfo = metainfo_with(&torrent, &[tracker.link("/announce")], &[server.link("/t")]);
+    request = with_metainfo(request, metainfo);
+    let handle = session.add(request).unwrap();
+    downloaded(&handle).await;
+    assert_same(&torrent, &folder);
+    assert!(!server.asks().is_empty());
+    tokio::time::timeout(crate::support::LIMIT, session.stop())
+        .await
+        .unwrap();
+}
+
+fn with_metainfo(
+    mut request: TorrentRequest,
+    metainfo: allmedia_torrent::Metainfo,
+) -> TorrentRequest {
+    use allmedia_torrent::session::TorrentSource;
+    if let TorrentSource::Known {
+        metainfo: known, ..
+    } = &mut request.source
+    {
+        *known = metainfo;
+    }
+    request
+}
+
+#[tokio::test]
+async fn a_login_goes_to_its_own_server_only_and_is_not_shown() {
+    let torrent = Torrent::single("t", 64 * KIB, 320 * KIB);
+    let other = WebServer::good(&torrent).await;
+    let away = other.link("/t?signed=1");
+    let server = WebServer::of(&torrent, move |_, ask: &Ask| match ask.query.as_str() {
+        "key=7" => Does::Redirect("/here/t".to_owned()),
+        _ => Does::Redirect(away.clone()),
+    })
+    .await;
+    let folder = Folder::new();
+    let session = Session::start(web_config()).await.unwrap();
+    let link = format!("http://me:secret@{}/t?key=7", server.address);
+    let handle = session
+        .add(web_request(&torrent, &folder, &[link]))
+        .unwrap();
+    downloaded(&handle).await;
+    assert_same(&torrent, &folder);
+    let web = handle.web_seeds().await.unwrap().remove(0);
+    assert_eq!(web.name, server.link("/t"));
+    let logins = |server: &WebServer| -> Vec<bool> {
+        let asks = server.asks();
+        asks.iter().map(|ask| ask.login.is_some()).collect()
+    };
+    assert_eq!(logins(&server), [true, true]);
+    assert_eq!(logins(&other), [false]);
+    server.stop();
+    other.stop();
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn one_that_only_leads_on_is_dropped() {
+    let torrent = torrent();
+    let server = WebServer::of(&torrent, |number, _| Does::Redirect(format!("/{number}"))).await;
+    let started = start(&torrent, &server, web_config()).await;
+    let web = until_web(&started.1, 0, "dropped", is_dropped).await;
+    let reason = Fault::BadRedirect;
+    assert_eq!(web.state, WebSeedState::Dropped { reason });
+    assert_eq!(server.asks().len(), 6);
+    finish(&torrent, server, started).await;
+}
+
+#[tokio::test]
+async fn they_can_be_switched_off() {
+    let torrent = Torrent::single("t", 64 * KIB, 320 * KIB);
+    let server = WebServer::good(&torrent).await;
+    let mut config = config();
+    config.web_seeds = None;
+    let started = start(&torrent, &server, config).await;
+    assert_eq!(started.1.web_seeds().await.unwrap(), []);
+    let connections = server.connections();
+    finish(&torrent, server, started).await;
+    assert_eq!(connections, 0);
+}

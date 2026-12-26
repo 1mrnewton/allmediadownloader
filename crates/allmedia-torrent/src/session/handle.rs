@@ -9,6 +9,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::addresses::PeerSource;
 use super::config::SeedLimit;
 use super::trackers::TrackerInfo;
+#[cfg(feature = "webseed")]
+use super::web::WebSeedInfo;
 use super::{Error, TorrentStorage};
 use crate::peer::Bitfield;
 use crate::picker::Priority;
@@ -83,8 +85,8 @@ pub struct TorrentStats {
     pub bytes_wanted: u64,
     /// Those of them that are there and good.
     pub bytes_have: u64,
-    /// Bytes of blocks received from peers since the torrent was added. The
-    /// wasted ones count as well.
+    /// Bytes of blocks received since the torrent was added, from peers and
+    /// from web seeds. The wasted ones count as well.
     pub downloaded: u64,
     /// Bytes of blocks sent to peers since the torrent was added.
     pub uploaded: u64,
@@ -186,6 +188,8 @@ pub(super) enum Command {
     ResumeState(oneshot::Sender<Result<Vec<u8>, Error>>),
     Peers(oneshot::Sender<Vec<PeerInfo>>),
     Trackers(oneshot::Sender<Vec<TrackerInfo>>),
+    #[cfg(feature = "webseed")]
+    WebSeeds(oneshot::Sender<Vec<WebSeedInfo>>),
     Pieces(oneshot::Sender<Option<Bitfield>>),
     /// Where the files go, and how much each is wanted.
     Choose(
@@ -350,6 +354,14 @@ impl TorrentHandle {
     /// torrent uses it.
     pub async fn trackers(&self) -> Result<Vec<TrackerInfo>, Error> {
         self.ask(Command::Trackers).await
+    }
+
+    /// The web seeds, in the order of the torrent: 32 at most, and only those
+    /// whose address begins with `http` or `https`. Empty if they are
+    /// [switched off](super::SessionConfig::web_seeds).
+    #[cfg(feature = "webseed")]
+    pub async fn web_seeds(&self) -> Result<Vec<WebSeedInfo>, Error> {
+        self.ask(Command::WebSeeds).await
     }
 
     /// The pieces that are there and good. `None` before the first check.

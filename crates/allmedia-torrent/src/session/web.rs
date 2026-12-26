@@ -1,0 +1,1045 @@
+//! The web seeds of one torrent: when each is asked for what.
+//!
+//! [`WebSeeds`] belongs to the task that owns the torrent. It has the rules,
+//! reads no clock and opens no socket. What is to be loaded it gives out as
+//! an [`Order`], and [`load`] carries that out in a task of its own.
+//!
+//! To the picker a web seed is a [source](crate::picker::Picker::join_source),
+//! under a key like those of the peers. In no other place does it count as a
+//! peer.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use allmedia_net::header::{
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, RANGE,
+};
+use allmedia_net::{Method, Net, NetError, Request, Url, shown};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+use tokio::time::timeout;
+use tracing::debug;
+
+use super::Throttle;
+use super::config::Timing;
+use super::swarm::Swarm;
+use super::wire::FromPeer;
+use crate::picker::PeerKey;
+use crate::picker::rate::Rate;
+use crate::webseed::{Fault, Part, Reply, Run, WebSeed, is_local_host, is_private};
+
+/// So many web seeds of a torrent are used. Anybody can write a torrent.
+const MOST_SEEDS: usize = 32;
+
+/// So many of them are asked at the same time, each for one part of a file.
+const MOST_LOADING: usize = 4;
+
+/// After so many bad pieces a web seed is not asked again.
+const MOST_BAD: u32 = 3;
+
+/// How much is asked for in one go, unless a piece is longer: at first, and
+/// at most.
+const FIRST_RUN: u64 = 1024 * 1024;
+const LONGEST_RUN: u64 = 16 * 1024 * 1024;
+
+/// In between, it is what comes in so many seconds.
+const RUN_SECONDS: u64 = 8;
+
+/// No rest is longer, whatever the server says.
+const LONGEST_REST: Duration = Duration::from_secs(60 * 60);
+
+/// When there was nothing to ask a web seed for, it is looked at again after
+/// this.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+
+/// So often a server may send us elsewhere before it has to give something.
+const MOST_REDIRECTS: usize = 5;
+
+/// The most that is handed on at a time, so that a limit is felt evenly.
+const STEP: usize = 16 * 1024;
+
+/// The seconds over which speeds are shown.
+const SPEED_WINDOW: usize = 5;
+
+/// A web seed of a torrent, as the details of the torrent show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebSeedInfo {
+    /// Its address without a login and without a query, which can hold a key.
+    pub name: String,
+    /// How it is going.
+    pub state: WebSeedState,
+    /// Bytes from it since the torrent was added.
+    pub downloaded: u64,
+    /// Bytes per second from it.
+    pub down_speed: u64,
+}
+
+/// What a web seed is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WebSeedState {
+    /// It is asked for nothing now: there is nothing for it, enough others
+    /// are asked, or the torrent is not downloading.
+    Waiting,
+    /// It is asked for something.
+    Loading,
+    /// It is left alone for a while.
+    Resting {
+        /// Why.
+        reason: Fault,
+        /// How long until it can be asked again.
+        next: Duration,
+    },
+    /// It is not asked again as long as the torrent is there.
+    Dropped {
+        /// Why.
+        reason: Fault,
+    },
+}
+
+/// What a torrent brings along for its web seeds.
+#[derive(Debug)]
+pub(super) struct Setup {
+    pub(super) net: Net,
+    pub(super) links: Vec<String>,
+    /// They may be on this machine or in a private network.
+    pub(super) allow_local: bool,
+}
+
+/// True if one of the trackers is on this machine or in a private network, as
+/// far as its link says. Then the whole torrent is at home there.
+pub(super) fn is_at_home(trackers: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    trackers.into_iter().any(|link| {
+        let url = Url::parse(link.as_ref()).ok();
+        url.is_some_and(|url| url.host_str().is_some_and(is_local_host))
+    })
+}
+
+/// Where web seeds may be.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Rule {
+    /// Decides by the link alone. That also covers a request through a proxy,
+    /// which looks names up itself.
+    link: fn(&Url) -> bool,
+    /// Decides about every address a connection would go to.
+    address: fn(IpAddr) -> bool,
+}
+
+impl Rule {
+    fn new(allow_local: bool) -> Self {
+        if allow_local {
+            Self {
+                link: |_| true,
+                address: |_| true,
+            }
+        } else {
+            Self {
+                link: |url| url.host_str().is_some_and(|host| !is_local_host(host)),
+                address: |address| !is_private(address),
+            }
+        }
+    }
+}
+
+/// One request to a web seed.
+#[derive(Debug)]
+pub(super) struct Order {
+    /// Which load it is a part of. Its news have the same number.
+    pub(super) number: u64,
+    pub(super) key: PeerKey,
+    pub(super) url: Url,
+    pub(super) part: Part,
+}
+
+/// Something about a load.
+#[derive(Debug)]
+pub(super) struct News {
+    pub(super) number: u64,
+    pub(super) what: What,
+}
+
+#[derive(Debug)]
+pub(super) enum What {
+    /// The next bytes of the part.
+    Bytes(Vec<u8>),
+    /// All of the part has come.
+    Done,
+    /// No more will come of it. If the server has said for how long it wants
+    /// to be left alone, that is here too.
+    Failed(Fault, Option<Duration>),
+}
+
+/// Blocks on their way from a web seed. Dropping this breaks them off.
+#[derive(Debug)]
+struct Load {
+    number: u64,
+    run: Run,
+    since: Duration,
+    bytes: u64,
+    /// A request is under way.
+    is_asking: bool,
+    task: Option<AbortHandle>,
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Debug)]
+enum State {
+    Ready,
+    Loading(Load),
+    Resting { until: Duration, why: Fault },
+    Dropped(Fault),
+}
+
+#[derive(Debug)]
+struct Seed {
+    address: WebSeed,
+    name: String,
+    state: State,
+    /// Its name in the picker, while the torrent is open. After a bad piece it
+    /// gets a new one, because the picker asks the old one for nothing more.
+    key: Option<PeerKey>,
+    /// How often it has failed since it has last sent all it was asked for,
+    /// or a good part of it.
+    failures: u32,
+    /// How many bad pieces it has sent.
+    bad: u32,
+    /// It has sent a good piece, and no bad one since.
+    is_proven: bool,
+    /// Pieces from it that are being checked.
+    unchecked: BTreeSet<u32>,
+    /// Bytes per second in the last load. 0 if there was none.
+    speed: u64,
+    /// When it was asked last.
+    asked: Duration,
+    /// Not to be looked at before.
+    look: Duration,
+    downloaded: u64,
+    down: Rate<SPEED_WINDOW>,
+}
+
+/// See the [module](self).
+#[derive(Debug)]
+pub(super) struct WebSeeds {
+    seeds: Vec<Seed>,
+    timing: Timing,
+    /// How many loads there were.
+    loads: u64,
+}
+
+impl WebSeeds {
+    /// Those of the links that can be used. Of the others only those are kept
+    /// that lead to where they must not.
+    pub(super) fn new<'a>(
+        links: impl IntoIterator<Item = &'a String>,
+        rule: Rule,
+        timing: Timing,
+    ) -> Self {
+        let mut seeds: Vec<Seed> = Vec::new();
+        for link in links {
+            let Some(address) = WebSeed::new(link) else {
+                continue;
+            };
+            let url = Url::parse(address.as_str()).ok();
+            let Some(url) = url.filter(|url| url.host_str().is_some()) else {
+                continue;
+            };
+            if seeds.len() == MOST_SEEDS || seeds.iter().any(|seed| seed.address == address) {
+                continue;
+            }
+            seeds.push(Seed {
+                name: shown(&url),
+                address,
+                state: match (rule.link)(&url) {
+                    true => State::Ready,
+                    false => State::Dropped(Fault::NotAllowed),
+                },
+                key: None,
+                failures: 0,
+                bad: 0,
+                is_proven: false,
+                unchecked: BTreeSet::new(),
+                speed: 0,
+                asked: Duration::ZERO,
+                look: Duration::ZERO,
+                downloaded: 0,
+                down: Rate::new(),
+            });
+        }
+        Self {
+            seeds,
+            timing,
+            loads: 0,
+        }
+    }
+
+    /// All of them, in the order of the torrent.
+    pub(super) fn infos(&self, now: Duration) -> Vec<WebSeedInfo> {
+        let info = |seed: &Seed| WebSeedInfo {
+            name: seed.name.clone(),
+            state: match &seed.state {
+                State::Ready => WebSeedState::Waiting,
+                State::Loading(_) => WebSeedState::Loading,
+                State::Resting { until, why } => WebSeedState::Resting {
+                    reason: *why,
+                    next: until.saturating_sub(now),
+                },
+                State::Dropped(why) => WebSeedState::Dropped { reason: *why },
+            },
+            downloaded: seed.downloaded,
+            down_speed: seed.down.per_second(now),
+        };
+        self.seeds.iter().map(info).collect()
+    }
+
+    /// Breaks off whatever is under way, and takes them all out of the
+    /// picker.
+    pub(super) fn close(&mut self, swarm: &mut Swarm) {
+        for seed in &mut self.seeds {
+            if let State::Loading(_) = seed.state {
+                seed.state = State::Ready;
+            }
+            if let Some(key) = seed.key.take() {
+                swarm.web_leave(key);
+            }
+            seed.unchecked.clear();
+            seed.look = Duration::ZERO;
+        }
+    }
+
+    /// The task of an order is running.
+    pub(super) fn started(&mut self, number: u64, task: AbortHandle) {
+        match self.load(number) {
+            Some((_, load)) => load.task = Some(task),
+            None => task.abort(),
+        }
+    }
+
+    fn load(&mut self, number: u64) -> Option<(usize, &mut Load)> {
+        let mut seeds = self.seeds.iter_mut().enumerate();
+        seeds.find_map(|(at, seed)| match &mut seed.state {
+            State::Loading(load) if load.number == number => Some((at, load)),
+            _ => None,
+        })
+    }
+
+    /// Something has come from a web seed, or will not come.
+    pub(super) fn take(&mut self, news: News, swarm: &mut Swarm, now: Duration) {
+        // It can have been broken off since.
+        let Some((at, load)) = self.load(news.number) else {
+            return;
+        };
+        match news.what {
+            What::Bytes(bytes) => {
+                load.bytes += bytes.len() as u64;
+                load.run.push(&bytes);
+                self.seeds[at].downloaded += bytes.len() as u64;
+                self.seeds[at].down.add(bytes.len() as u64, now);
+                self.hand_on(at, swarm, now);
+            }
+            What::Done => load.is_asking = false,
+            What::Failed(fault, wait) => self.failed(at, fault, wait, swarm, now),
+        }
+    }
+
+    /// Gives the swarm the blocks that are complete.
+    fn hand_on(&mut self, at: usize, swarm: &mut Swarm, now: Duration) {
+        let seed = &mut self.seeds[at];
+        let (Some(key), State::Loading(load)) = (seed.key, &mut seed.state) else {
+            return;
+        };
+        while let Some((block, data)) = load.run.take() {
+            if swarm.web_block(key, block, &data, now) {
+                seed.unchecked.insert(block.index);
+            }
+        }
+    }
+
+    fn failed(
+        &mut self,
+        at: usize,
+        why: Fault,
+        wait: Option<Duration>,
+        swarm: &mut Swarm,
+        now: Duration,
+    ) {
+        let seed = &mut self.seeds[at];
+        debug!(web_seed = seed.name, %why, "a web seed has failed");
+        if why.is_final() {
+            seed.state = State::Dropped(why);
+            if let Some(key) = seed.key.take() {
+                swarm.web_leave(key);
+            }
+            return;
+        }
+        if let Some(key) = seed.key {
+            swarm.web_rest(key);
+        }
+        if matches!(&seed.state, State::Loading(load) if load.bytes >= FIRST_RUN) {
+            seed.failures = 0;
+        }
+        seed.failures = seed.failures.saturating_add(1);
+        let rest = rest(self.timing.redial, seed.failures).max(wait.unwrap_or_default());
+        let until = now + rest.min(LONGEST_REST);
+        seed.state = State::Resting { until, why };
+    }
+
+    /// A piece is bad, and all of it was from this web seed.
+    fn accused(&mut self, key: PeerKey, swarm: &mut Swarm, now: Duration) {
+        // If it has another key by now, the piece was asked for before the
+        // one for which it got that.
+        let Some(seed) = self.seeds.iter_mut().find(|seed| seed.key == Some(key)) else {
+            return;
+        };
+        seed.bad += 1;
+        debug!(
+            web_seed = seed.name,
+            seed.bad, "a web seed sent a bad piece"
+        );
+        swarm.web_leave(key);
+        seed.key = None;
+        seed.is_proven = false;
+        seed.unchecked.clear();
+        let why = Fault::BadPiece;
+        let until = now + rest(self.timing.redial, seed.bad);
+        seed.state = match seed.bad {
+            ..MOST_BAD => State::Resting { until, why },
+            _ => State::Dropped(why),
+        };
+    }
+
+    /// To be called after each batch of news and a few times a second. Unless
+    /// `may_ask`, nothing new is asked for. `new_key` gives keys that nobody
+    /// has had.
+    ///
+    /// Each order that this returns has to be carried out, and its task be
+    /// [named](Self::started).
+    pub(super) fn settle(
+        &mut self,
+        swarm: &mut Swarm,
+        may_ask: bool,
+        mut new_key: impl FnMut() -> PeerKey,
+        now: Duration,
+    ) -> Vec<Order> {
+        for (piece, is_good) in std::mem::take(&mut swarm.output.checked) {
+            for seed in &mut self.seeds {
+                seed.is_proven |= seed.unchecked.remove(&piece) && is_good;
+            }
+        }
+        for key in std::mem::take(&mut swarm.output.accused) {
+            self.accused(key, swarm, now);
+        }
+        for seed in &mut self.seeds {
+            if let State::Resting { until, .. } = seed.state
+                && until <= now
+            {
+                seed.state = State::Ready;
+                if let Some(key) = seed.key {
+                    swarm.web_wake(key);
+                }
+            }
+        }
+
+        let mut orders = Vec::new();
+        for at in 0..self.seeds.len() {
+            orders.extend(self.go_on(at, swarm, may_ask, now));
+        }
+        if !may_ask {
+            return orders;
+        }
+        // Everybody gets a turn.
+        let mut ready: Vec<usize> = (0..self.seeds.len())
+            .filter(|at| {
+                let seed = &self.seeds[*at];
+                matches!(seed.state, State::Ready)
+                    && seed.look <= now
+                    // Not more from somebody unknown before it is found out
+                    // whether that is any good.
+                    && (seed.is_proven || seed.unchecked.is_empty())
+            })
+            .collect();
+        ready.sort_by_key(|at| self.seeds[*at].asked);
+        for at in ready {
+            if self.count_loading() == MOST_LOADING {
+                break;
+            }
+            self.begin(at, swarm, &mut new_key, now);
+            orders.extend(self.go_on(at, swarm, true, now));
+        }
+        orders
+    }
+
+    fn count_loading(&self) -> usize {
+        let is_loading = |seed: &&Seed| matches!(seed.state, State::Loading(_));
+        self.seeds.iter().filter(is_loading).count()
+    }
+
+    /// Has the picker say what a web seed is to be asked for.
+    fn begin(
+        &mut self,
+        at: usize,
+        swarm: &mut Swarm,
+        new_key: &mut impl FnMut() -> PeerKey,
+        now: Duration,
+    ) {
+        let most = self.most(at, swarm);
+        let seed = &mut self.seeds[at];
+        let key = *seed.key.get_or_insert_with(|| {
+            let key = new_key();
+            swarm.web_join(key);
+            key
+        });
+        let blocks = swarm.web_run(key, most, now);
+        let Some(run) = Run::new(swarm.info(), &blocks) else {
+            seed.look = now + LOOK_AGAIN;
+            return;
+        };
+        self.loads += 1;
+        seed.asked = now;
+        seed.state = State::Loading(Load {
+            number: self.loads,
+            run,
+            since: now,
+            bytes: 0,
+            is_asking: false,
+            task: None,
+        });
+        // Some pieces are nothing but padding.
+        self.hand_on(at, swarm, now);
+    }
+
+    /// How many bytes to ask a web seed for. The picker makes that one piece
+    /// at least.
+    fn most(&self, at: usize, swarm: &Swarm) -> u64 {
+        let seed = &self.seeds[at];
+        if seed.bad > 0 && !seed.is_proven {
+            return 0;
+        }
+        let most = match seed.speed {
+            0 => FIRST_RUN,
+            speed => speed.saturating_mul(RUN_SECONDS),
+        };
+        let most = most.clamp(FIRST_RUN, LONGEST_RUN);
+        // Near the end the others would have nothing to do.
+        let is_usable = |seed: &Seed| matches!(seed.state, State::Ready | State::Loading(_));
+        let others = self.seeds.iter().enumerate();
+        let has_others = swarm.count() > 0
+            || others
+                .filter(|(other, _)| *other != at)
+                .any(|(_, seed)| is_usable(seed));
+        if has_others {
+            most.min(swarm.missing_bytes() / 2)
+        } else {
+            most
+        }
+    }
+
+    /// Asks for the next part of a load if the last one is here, and breaks a
+    /// load off that nobody needs any more.
+    fn go_on(
+        &mut self,
+        at: usize,
+        swarm: &mut Swarm,
+        may_ask: bool,
+        now: Duration,
+    ) -> Option<Order> {
+        let seed = &mut self.seeds[at];
+        let (Some(key), State::Loading(load)) = (seed.key, &mut seed.state) else {
+            return None;
+        };
+        let Some(part) = load.run.part() else {
+            // All of it is here.
+            let took = now.saturating_sub(load.since).as_millis().max(1);
+            let speed = u128::from(load.bytes) * 1000 / took;
+            if load.bytes > 0 {
+                seed.speed = u64::try_from(speed).unwrap_or(u64::MAX);
+            }
+            seed.failures = 0;
+            seed.state = State::Ready;
+            return None;
+        };
+        // Others have sent those blocks, or other files are wanted.
+        let is_needed = load
+            .run
+            .blocks_of_part()
+            .any(|block| swarm.web_is_asked(key, block));
+        if !is_needed {
+            seed.state = State::Ready;
+            // What else it was to bring can come from anybody.
+            swarm.web_rest(key);
+            swarm.web_wake(key);
+            return None;
+        }
+        if load.is_asking || !may_ask {
+            return None;
+        }
+        load.is_asking = true;
+        load.task = None;
+        let number = load.number;
+        let address = seed.address.file(swarm.info(), part.file);
+        let Some(url) = address.and_then(|address| Url::parse(&address).ok()) else {
+            // The link was one, and what is added is escaped.
+            self.failed(at, Fault::NotAllowed, None, swarm, now);
+            return None;
+        };
+        Some(Order {
+            number,
+            key,
+            url,
+            part,
+        })
+    }
+}
+
+/// How long to leave somebody alone after so many failures.
+fn rest(first: Duration, failures: u32) -> Duration {
+    let doubled = failures.saturating_sub(1).min(20);
+    first.saturating_mul(1 << doubled).min(LONGEST_REST)
+}
+
+/// What every request needs.
+#[derive(Debug, Clone)]
+pub(super) struct Loader {
+    pub(super) net: Net,
+    pub(super) rule: Rule,
+    pub(super) limit: Option<Arc<dyn Throttle>>,
+    /// How long a server may say nothing.
+    pub(super) patience: Duration,
+    pub(super) owner: mpsc::Sender<(PeerKey, FromPeer)>,
+}
+
+impl Loader {
+    pub(super) fn new(
+        setup: Setup,
+        limit: Option<Arc<dyn Throttle>>,
+        timing: Timing,
+        owner: mpsc::Sender<(PeerKey, FromPeer)>,
+    ) -> (Self, WebSeeds) {
+        let rule = Rule::new(setup.allow_local);
+        let seeds = WebSeeds::new(&setup.links, rule, timing);
+        let loader = Self {
+            net: setup.net,
+            rule,
+            limit,
+            patience: timing.request,
+            owner,
+        };
+        (loader, seeds)
+    }
+}
+
+/// Why nothing more comes.
+enum End {
+    Fault(Fault, Option<Duration>),
+    /// Nobody is there who wants to know.
+    Unheard,
+}
+
+impl From<Fault> for End {
+    fn from(fault: Fault) -> Self {
+        Self::Fault(fault, None)
+    }
+}
+
+/// Carries out an order, and tells the owner of the torrent how it goes.
+pub(super) async fn load(loader: Loader, order: Order) {
+    let what = match fetch(&loader, &order).await {
+        Ok(()) => What::Done,
+        Err(End::Fault(fault, wait)) => What::Failed(fault, wait),
+        Err(End::Unheard) => return,
+    };
+    let _ = tell(&loader, &order, what).await;
+}
+
+async fn tell(loader: &Loader, order: &Order, what: What) -> Result<(), End> {
+    let news = News {
+        number: order.number,
+        what,
+    };
+    let sent = loader.owner.send((order.key, FromPeer::Web(news))).await;
+    sent.map_err(|_| End::Unheard)
+}
+
+async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
+    let Loader { net, rule, .. } = loader;
+    let range = &order.part.range;
+    let bytes = format!("bytes={}-{}", range.start, range.end - 1);
+    let ours = [
+        // The client would ask for compression, and with that nobody could
+        // say which bytes of the file have come.
+        (ACCEPT_ENCODING, HeaderValue::from_static("identity")),
+        (
+            RANGE,
+            HeaderValue::try_from(bytes).map_err(|_| Fault::NoRanges)?,
+        ),
+    ];
+    // The client makes a header of a login in the link.
+    let mut request = net
+        .get(order.url.clone())
+        .headers(HeaderMap::from_iter(ours.clone()))
+        .build()
+        .map_err(|_| Fault::BadRedirect)?;
+
+    for _ in 0..=MOST_REDIRECTS {
+        let url = request.url().clone();
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(Fault::BadRedirect.into());
+        }
+        if !(rule.link)(&url) {
+            return Err(Fault::NotAllowed.into());
+        }
+        let headers = request.headers().clone();
+        // The downloads of the app can fill the host up. That is no fault of
+        // the server, so its time does not run yet.
+        let slot = net.limiter().acquire(&url).await;
+        let slot = slot.map_err(|_| Fault::BadRedirect)?;
+        let reply = slot.offer(net.send_once(request, rule.address));
+        let reply = timeout(loader.patience, reply).await;
+        let mut reply = reply
+            .map_err(|_| Fault::Silent)?
+            .map_err(|error| fault(&error))?;
+
+        if let Some(to) = reply.redirect() {
+            // The login is not for anybody else.
+            let is_same = to.origin() == url.origin();
+            request = Request::new(Method::GET, to);
+            *request.headers_mut() = match is_same {
+                true => headers,
+                false => HeaderMap::from_iter(ours.clone()),
+            };
+            continue;
+        }
+        let text = |name: HeaderName| reply.headers().get(name)?.to_str().ok();
+        let head = Reply {
+            status: reply.status().as_u16(),
+            content_range: text(CONTENT_RANGE),
+            content_length: reply.content_length(),
+            content_encoding: text(CONTENT_ENCODING),
+        };
+        if let Err(fault) = head.check(&order.part) {
+            return Err(End::Fault(fault, reply.retry_after()));
+        }
+
+        let mut left = range.end - range.start;
+        while left > 0 {
+            let chunk = timeout(loader.patience, reply.chunk()).await;
+            let chunk = chunk.map_err(|_| Fault::Silent)?;
+            let chunk = chunk.ok().flatten().ok_or(Fault::Cut)?;
+            let some = usize::try_from(left).unwrap_or(usize::MAX).min(chunk.len());
+            for bytes in chunk[..some].chunks(STEP) {
+                if let Some(limit) = &loader.limit {
+                    limit.take(bytes.len() as u64).await;
+                }
+                tell(loader, order, What::Bytes(bytes.to_vec())).await?;
+            }
+            left -= some as u64;
+        }
+        return Ok(());
+    }
+    Err(Fault::BadRedirect.into())
+}
+
+/// What it says about a server that there was no reply.
+fn fault(error: &NetError) -> Fault {
+    debug!(%error, "no reply from a web seed");
+    match error {
+        // A name that leads to such an address only now can lead elsewhere
+        // later: before one has logged in to a public Wi-Fi, it often gives
+        // every name an address of its own.
+        NetError::AddressNotAllowed { url } if url.domain().is_none() => Fault::NotAllowed,
+        _ => Fault::Unreachable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use allmedia_net::NetConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::Info;
+    use crate::bencode::Item;
+    use crate::peer::Bitfield;
+    use crate::picker::Priority;
+    use crate::session::swarm::Rules;
+
+    const KIB: u64 = 1024;
+    const PIECE: u64 = 64 * KIB;
+
+    fn ms(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
+    }
+
+    /// Web seeds of a torrent with one file, a clock, and servers that do what
+    /// the test says. The pieces are loaded in their order. The last one, which
+    /// would go before the rest, is here already.
+    struct Stage {
+        seeds: WebSeeds,
+        swarm: Swarm,
+        now: Duration,
+        keys: u64,
+    }
+
+    impl Stage {
+        fn new(pieces: u64, links: &[&str], rule: Rule) -> Self {
+            let all = pieces + 1;
+            let info = Item::dict([
+                ("length", Item::from((all * PIECE) as i64)),
+                ("name", Item::from("t")),
+                ("piece length", Item::from(PIECE as i64)),
+                ("pieces", Item::from(vec![0; all as usize * 20])),
+            ]);
+            let info = Info::from_bytes(&info.encode()).expect("a torrent");
+            let timing = Timing::default();
+            let rules = Rules {
+                timing,
+                upload_slots: 0,
+                port: 1,
+                node_port: None,
+            };
+            let mut have = Bitfield::none(all as u32);
+            assert!(have.set(pieces as u32));
+            let mut swarm =
+                Swarm::new(info, &have, &[Priority::Normal], rules, 1).expect("a swarm");
+            swarm.set_sequential(true);
+            let links: Vec<String> = links.iter().map(|link| (*link).to_owned()).collect();
+            Self {
+                seeds: WebSeeds::new(&links, rule, timing),
+                swarm,
+                now: Duration::ZERO,
+                keys: 0,
+            }
+        }
+
+        fn settle(&mut self) -> Vec<Order> {
+            let new_key = || {
+                self.keys += 1;
+                PeerKey(self.keys)
+            };
+            self.seeds.settle(&mut self.swarm, true, new_key, self.now)
+        }
+
+        /// The only order there is now.
+        fn order(&mut self) -> Order {
+            let mut orders = self.settle();
+            assert_eq!(orders.len(), 1);
+            orders.remove(0)
+        }
+
+        fn say(&mut self, order: &Order, what: What) {
+            let number = order.number;
+            let news = News { number, what };
+            self.seeds.take(news, &mut self.swarm, self.now);
+        }
+
+        /// The server sends all of it, and it is good.
+        fn deliver(&mut self, order: &Order, took: Duration) {
+            self.now += took;
+            let length = bytes(order);
+            self.say(order, What::Bytes(vec![0; length as usize]));
+            self.say(order, What::Done);
+            for (block, _, is_last) in std::mem::take(&mut self.swarm.output.writes) {
+                if is_last {
+                    self.swarm.verified(block.index, self.now);
+                }
+            }
+        }
+
+        /// How long web seed `at` still rests.
+        fn rest(&self, at: usize) -> Option<(Fault, Duration)> {
+            match self.seeds.infos(self.now)[at].state {
+                WebSeedState::Resting { reason, next } => Some((reason, next)),
+                _ => None,
+            }
+        }
+    }
+
+    fn bytes(order: &Order) -> u64 {
+        order.part.range.end - order.part.range.start
+    }
+
+    #[test]
+    fn a_request_brings_what_the_server_sends_in_eight_seconds() {
+        let mut stage = Stage::new(2000, &["http://h.example/t"], Rule::new(false));
+        // Nobody knows how fast it is.
+        let order = stage.order();
+        assert_eq!(bytes(&order), 1024 * KIB);
+        stage.deliver(&order, ms(2000));
+        // That was 512 KiB a second.
+        let order = stage.order();
+        assert_eq!(bytes(&order), 4096 * KIB);
+        stage.deliver(&order, ms(100));
+        let order = stage.order();
+        assert_eq!(bytes(&order), 16 * 1024 * KIB);
+        // One that is very slow is still asked for a useful part.
+        stage.deliver(&order, ms(1_000_000));
+        assert_eq!(bytes(&stage.order()), 1024 * KIB);
+    }
+
+    #[test]
+    fn one_leaves_something_for_the_others_near_the_end() {
+        let links = ["http://a.example/t", "http://b.example/t"];
+        let mut stage = Stage::new(16, &links, Rule::new(false));
+        let orders = stage.settle();
+        let lengths: Vec<u64> = orders.iter().map(bytes).collect();
+        // Half of what is missing, and the rest: what the first one is asked
+        // for is missing too.
+        assert_eq!(lengths, [8 * PIECE, 8 * PIECE]);
+        assert_eq!(orders[0].part.range.end, orders[1].part.range.start);
+    }
+
+    #[test]
+    fn a_rest_doubles_and_ends_when_something_comes() {
+        let mut stage = Stage::new(100, &["http://h.example/t"], Rule::new(false));
+        for seconds in [15, 30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            let order = stage.order();
+            stage.say(&order, What::Failed(Fault::Unreachable, None));
+            let rest = Duration::from_secs(seconds);
+            assert_eq!(stage.rest(0), Some((Fault::Unreachable, rest)));
+            stage.now += rest - ms(1);
+            assert!(stage.settle().is_empty());
+            stage.now += ms(1);
+        }
+        let order = stage.order();
+        stage.deliver(&order, ms(10));
+        let order = stage.order();
+        stage.say(&order, What::Failed(Fault::Cut, None));
+        assert_eq!(stage.rest(0), Some((Fault::Cut, ms(15_000))));
+    }
+
+    #[test]
+    fn a_server_can_ask_for_a_longer_rest_but_not_for_ever() {
+        let mut stage = Stage::new(100, &["http://h.example/t"], Rule::new(false));
+        for (asked, rest) in [(1, 15), (100, 100), (1_000_000, 3600)] {
+            let order = stage.order();
+            let asked = Duration::from_secs(asked);
+            stage.say(&order, What::Failed(Fault::Busy(429), Some(asked)));
+            let rest = Duration::from_secs(rest);
+            assert_eq!(stage.rest(0), Some((Fault::Busy(429), rest)));
+            stage.now += rest;
+        }
+    }
+
+    #[test]
+    fn news_of_a_load_that_was_broken_off_do_nothing() {
+        let mut stage = Stage::new(100, &["http://h.example/t"], Rule::new(false));
+        let old = stage.order();
+        stage.seeds.close(&mut stage.swarm);
+        let new = stage.order();
+        assert_ne!((old.number, old.key), (new.number, new.key));
+        stage.say(&old, What::Bytes(vec![0; 100]));
+        stage.say(&old, What::Failed(Fault::OtherSize, None));
+        let info = stage.seeds.infos(stage.now).remove(0);
+        assert_eq!((info.state, info.downloaded), (WebSeedState::Loading, 0));
+    }
+
+    #[test]
+    fn a_file_that_peers_have_sent_is_not_loaded_to_the_end() {
+        let mut stage = Stage::new(4, &["http://h.example/t"], Rule::new(false));
+        let order = stage.order();
+        assert_eq!(bytes(&order), 4 * PIECE);
+        for piece in 0..4 {
+            assert!(stage.settle().is_empty());
+            let state = stage.seeds.infos(stage.now)[0].state;
+            assert_eq!(state, WebSeedState::Loading);
+            stage.swarm.verified(piece, stage.now);
+        }
+        assert!(stage.settle().is_empty());
+        let state = stage.seeds.infos(stage.now)[0].state;
+        assert_eq!(state, WebSeedState::Waiting);
+    }
+
+    #[test]
+    fn web_seeds_are_listed_once_and_only_so_many() {
+        let many: Vec<String> = (0..40).map(|at| format!("http://h.example/{at}")).collect();
+        let links = ["ftp://h/t", "http://h.example/0", "http://", "nonsense"];
+        let links = links.into_iter().chain(many.iter().map(String::as_str));
+        let links: Vec<&str> = links.collect();
+        let stage = Stage::new(4, &links, Rule::new(false));
+        let infos = stage.seeds.infos(stage.now);
+        assert_eq!(infos.len(), MOST_SEEDS);
+        assert_eq!(infos[0].name, "http://h.example/0");
+        assert_eq!(infos[1].name, "http://h.example/1");
+    }
+
+    #[test]
+    fn a_local_tracker_is_known_by_its_link() {
+        for link in [
+            "udp://192.168.1.5:6969/announce",
+            "http://localhost/announce",
+            "https://nas.local:8080/announce?key=1",
+        ] {
+            assert!(is_at_home([link]), "{link}");
+            assert!(is_at_home(["http://t.example/announce", link]), "{link}");
+        }
+        assert!(!is_at_home([
+            "http://t.example/announce",
+            "udp://1.1.1.1:1",
+            "?"
+        ]));
+        assert!(!is_at_home([""; 0]));
+    }
+
+    #[tokio::test]
+    async fn a_server_cannot_send_us_into_the_private_network() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("an address");
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let notes = paths.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.expect("a request"));
+                }
+                let head = String::from_utf8(head).expect("text");
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                notes.lock().expect("the notes").push(path);
+                let reply = b"HTTP/1.1 302 Found\r\nLocation: /private\r\n\
+                    Content-Length: 0\r\nConnection: close\r\n\r\n";
+                socket.write_all(reply).await.expect("a reply");
+            }
+        });
+        // The path stands for the network, since there is no public server
+        // here.
+        let rule = Rule {
+            link: |url| url.path() != "/private",
+            address: |_| true,
+        };
+        let (owner, _news) = mpsc::channel(9);
+        let net = Net::new(&NetConfig::default()).expect("a client");
+        let mut stage = Stage::new(4, &[&format!("http://{address}/t")], rule);
+        let order = stage.order();
+        let loader = Loader {
+            net,
+            rule,
+            limit: None,
+            patience: Duration::from_secs(30),
+            owner,
+        };
+        let end = fetch(&loader, &order).await;
+        assert!(matches!(end, Err(End::Fault(Fault::NotAllowed, None))));
+
+        // And the same by address, for a name that a server has made up.
+        let rule = Rule {
+            link: |_| true,
+            address: |address| !is_private(address),
+        };
+        let end = fetch(&Loader { rule, ..loader }, &order).await;
+        assert!(matches!(end, Err(End::Fault(Fault::NotAllowed, None))));
+        assert_eq!(*paths.lock().expect("the notes"), ["/t"]);
+        server.abort();
+    }
+}

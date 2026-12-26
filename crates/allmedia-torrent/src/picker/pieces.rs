@@ -1346,6 +1346,12 @@ impl Picker {
         known.is_some_and(|known| known.interesting > 0 && !known.banned)
     }
 
+    /// True if the peer is asked for the block.
+    pub fn is_requested(&self, peer: PeerKey, block: Block) -> bool {
+        let known = self.peers.get(&peer);
+        known.is_some_and(|known| known.requests.contains(&block))
+    }
+
     /// The open requests at the peer, in the order of the torrent.
     pub fn requested(&self, peer: PeerKey) -> impl ExactSizeIterator<Item = Block> {
         let known = self.peers.get(&peer);

@@ -28,6 +28,8 @@ use super::handle::{PeerInfo, TorrentStats};
 use super::listener::{Arrival, Place, offered};
 use super::swarm::{Counters, Gone, Link, Newcomer, Swarm, Why};
 use super::trackers::{self, PeerFinder, Report, TrackerInfo, TrackerList, Wish};
+#[cfg(feature = "webseed")]
+use super::web;
 use super::wire::{self, FromPeer, NoPeer};
 use crate::dht::Dht;
 use crate::peer::{Block, Handshake};
@@ -84,6 +86,8 @@ pub(super) struct Setup {
     pub(super) announcer: Option<Announcer>,
     /// The node of the session. A private torrent does not use it.
     pub(super) dht: Option<Dht>,
+    #[cfg(feature = "webseed")]
+    pub(super) web: Option<web::Setup>,
 }
 
 type Dialled = (
@@ -166,6 +170,10 @@ pub(super) struct Crowd {
     dht_reports: mpsc::Receiver<dht::Report>,
     dht_line: dht::Line,
 
+    /// The web seeds and what their requests need, unless there are none.
+    #[cfg(feature = "webseed")]
+    web: Option<(web::Loader, web::WebSeeds)>,
+
     /// Since the torrent was added.
     counters: Counters,
 }
@@ -200,6 +208,11 @@ impl Crowd {
             dht_tasks.spawn(looker);
         }
         place.show_dht(dht.is_some());
+        #[cfg(feature = "webseed")]
+        let web = setup.web.map(|web| {
+            let (limit, owner) = (setup.down.clone(), to_events.clone());
+            web::Loader::new(web, limit, shared.timing, owner)
+        });
         let mut crowd = Self {
             info_hash: setup.info_hash,
             is_private: setup.is_private,
@@ -233,6 +246,8 @@ impl Crowd {
             dht_tasks,
             dht_reports,
             dht_line: dht::Line::default(),
+            #[cfg(feature = "webseed")]
+            web,
             counters: Counters::default(),
             shared,
         };
@@ -280,6 +295,10 @@ impl Crowd {
             drop(arrival);
         }
         if let Some(swarm) = &mut self.swarm {
+            #[cfg(feature = "webseed")]
+            if let Some((_, seeds)) = &mut self.web {
+                seeds.close(swarm);
+            }
             swarm.close_all(Why::Leaving);
         }
         self.settle(false)
@@ -290,6 +309,11 @@ impl Crowd {
     pub(super) fn set_swarm(&mut self, swarm: Option<Swarm>) {
         if let Some(exchange) = self.exchange() {
             self.records = std::mem::take(&mut exchange.records);
+        }
+        // What they are known as means nothing to the next one.
+        #[cfg(feature = "webseed")]
+        if let (Some((_, seeds)), Some(last)) = (&mut self.web, &mut self.swarm) {
+            seeds.close(last);
         }
         self.swarm = swarm;
         let records = std::mem::take(&mut self.records);
@@ -380,6 +404,12 @@ impl Crowd {
                 debug!(%error, "a connection has ended");
                 swarm.close(key, Why::Ended);
             }
+            #[cfg(feature = "webseed")]
+            FromPeer::Web(news) => {
+                if let Some((_, seeds)) = &mut self.web {
+                    seeds.take(news, swarm, now);
+                }
+            }
         }
     }
 
@@ -405,6 +435,8 @@ impl Crowd {
     pub(super) fn settle(&mut self, is_disk_busy: bool) -> Work {
         let now = self.now();
         let mut work = Work::default();
+        #[cfg(feature = "webseed")]
+        self.settle_web(is_disk_busy, now);
         if let Some(swarm) = &mut self.swarm {
             swarm.set_disk_busy(is_disk_busy);
             swarm.settle(now);
@@ -438,6 +470,30 @@ impl Crowd {
             self.dial();
         }
         work
+    }
+
+    /// Asks web seeds. What that means for peers they hear right after.
+    #[cfg(feature = "webseed")]
+    fn settle_web(&mut self, is_disk_busy: bool, now: Duration) {
+        let (Some((loader, seeds)), Some(swarm)) = (&mut self.web, &mut self.swarm) else {
+            return;
+        };
+        let may_ask = self.is_open && !is_disk_busy && swarm.search().is_none();
+        let new_key = || {
+            self.peers_made += 1;
+            PeerKey(self.peers_made)
+        };
+        for order in seeds.settle(swarm, may_ask, new_key, now) {
+            let number = order.number;
+            let task = self.wires.spawn(web::load(loader.clone(), order));
+            seeds.started(number, task);
+        }
+    }
+
+    #[cfg(feature = "webseed")]
+    pub(super) fn web_seeds(&self) -> Vec<web::WebSeedInfo> {
+        let seeds = self.web.as_ref();
+        seeds.map_or_else(Vec::new, |(_, seeds)| seeds.infos(self.now()))
     }
 
     // Peers come.
