@@ -261,6 +261,8 @@ function isSibling(master, path) {
   const here = read(master.name);
   const parts = path.split("/");
   const numbers = parts.map(read).filter((one) => one && one.series === here?.series).map(({ number }) => number);
+  // Beside "video-1" any other number makes another video, also "video-2/video-1".
+  if (isVariant(master)) return numbers.some((number) => number !== here.number);
   return numbers.length > 0 && !numbers.includes(here.number) && !parts.some((part) => startsWithName(master, part));
 }
 
@@ -286,6 +288,14 @@ function isNumbered(path) {
   const at = parts.findIndex(isTitle);
   return at >= 0 && (at === parts.length - 1 || parts.slice(at).some((part) => saysVariant(part) || COUNT.test(part)));
 }
+
+/** Whether a path has a word that is neither in the master's name nor one for a quality, short or a number, as "cats/0" has. */
+const namesAnother = (master, path) =>
+  path.split("/").some((part) => {
+    if (isToken(part) || part === master.name || startsWithName(master, part)) return false;
+    const isKnown = (word) => [LEVEL, NUMBER, HEX, LANGUAGE, BITRATE, /^video\d+$/].some((one) => one.test(word)) || isCountWord(word.replace(/\d+$/, ""));
+    return !wordsOf(ownPart(part)).every(isKnown);
+  });
 
 /** How often small letters turn into big ones, letters into digits, or digits into letters. */
 const turnsOf = (text) => text.match(/[a-z](?=[A-Z\d])|[A-Z](?=\d)|\d(?=[A-Za-z])/g)?.length ?? 0;
@@ -378,6 +388,9 @@ export function belongsTo(entry, url, at) {
   if (isVariant(first) && !untitled) return false;
   // "hls/video2" may be a quality of "video1" as well as the next video.
   if (isSibling(first, rest) && !(untitled && !isVariant(first) && isBareCount(rest))) return false;
+  // Nor does a playlist belong to "video-1" or "track-1" only because one of "cats" is called so: "cats/track-1".
+  const isTrack = isCountWord(serialOf(first.name)?.series) && carriesName(first, other);
+  if ((isVariant(first) || isTrack) && namesAnother(first, rest)) return false;
   if (serialOf(first.name) && isNumbered(rest) && !carriesName(first, other)) return false;
   // The root is everybody's folder, so being below it says nothing.
   const root = !!below && first.folder === "/";
@@ -452,8 +465,11 @@ const startsWithName = ({ name }, rest) => !!name && rest.startsWith(name) && /^
 
 /** Whether a folder or the name of a playlist is called like the video of a master, wherever the playlist lies. */
 function carriesName(master, { folder, name }) {
-  const own = ownPart(master.name);
-  return !!own && [...folder.split("/"), name].some((part) => part === master.name || startsWithName(master, part) || ownPart(part) === own);
+  // "video-1" has no words of its own.
+  const read = ownPart(master.name) ? ownPart : (text) => untitledOf(text)?.series;
+  const own = read(master.name);
+  if (!own) return false;
+  return [...folder.split("/"), name].some((part) => part === master.name || startsWithName(master, part) || read(part) === own);
 }
 
 /**

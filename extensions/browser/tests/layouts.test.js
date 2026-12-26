@@ -401,6 +401,17 @@ test("the next video of a series gets its own qualities, also where they come la
   expect((await play(elsewhere, SOON, SOON, 60_000, 45_000))[1]).toBe(`${HOME}/v/film-2.m3u8`);
 });
 
+test("a video without a master is none of video-1 or track-1 because of a word nobody knows", async () => {
+  for (const urls of [
+    ["/v/video-1.m3u8", "/v/video-1/a.m3u8", "/v/cats/a.m3u8"],
+    ["/v/video-1.m3u8", "/v/video-1/2500.m3u8", "/v/trailer-2/2500.m3u8"],
+    ["/v/video-1.m3u8", "/v/lo/video-1.m3u8", "/v/lo/trailer-2.m3u8"],
+    ["/v/track-1.m3u8", "/v/track-1/track-1.m3u8", "/v/cats/track-1.m3u8"],
+  ]) {
+    expect([urls, ...(await play(urls, SOON, 4000))]).toEqual([urls, 2, HOME + urls[2]]);
+  }
+});
+
 test("two masters of a series, both loaded before any quality", async () => {
   for (const [one, two] of [["film-1", "film-2"], ["quality-1", "quality-2"], ["film-1-master", "film-2-master"]]) {
     for (const word of ["source", "chunked"]) {
