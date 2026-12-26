@@ -32,8 +32,9 @@ pub enum Fault {
     /// It asked for a link it may not ask, or was led to one. Holds the link
     /// without its query.
     NotAllowed(String),
-    /// A host other than that of the link gave no whole reply. Holds the
-    /// reason, without the query of a link.
+    /// A host other than that of the link gave no whole reply, or that host
+    /// gave none over `https` when the link is an `http` one. Holds the reason,
+    /// without the query of a link.
     NoReply(String),
     /// Something is larger than allowed: what, and how many bytes it may have.
     TooLarge(&'static str, usize),
