@@ -953,10 +953,10 @@ impl Swarm {
     }
 
     /// Chooses whom to serve when that is due. In between, whoever wants
-    /// something gets a slot at once if there is a free one.
+    /// something gets a slot at once if there is a free one, but not a peer
+    /// that keeps us waiting for blocks: for such a one there is only the
+    /// trial that the choker may give it.
     fn unchoke(&mut self, now: Duration) {
-        let is_waiting =
-            |peer: &Peer| peer.connection.is_peer_interested() && peer.connection.is_choking_peer();
         // A round with nobody in it would only make the first one wait for
         // the next.
         let anybody = self
@@ -988,7 +988,12 @@ impl Swarm {
         });
         // The choker has one more, on trial.
         let free = (self.rules.upload_slots + 1).saturating_sub(served.count());
-        let waiting = self.peers.iter().filter(|(_, peer)| is_waiting(peer));
+        let waiting = self.peers.iter().filter(|(key, peer)| {
+            peer.connection.is_peer_interested()
+                && peer.connection.is_choking_peer()
+                // When we want nothing any more, nobody owes us anything.
+                && (self.is_seeding || !self.choker.is_snubbed(**key, now))
+        });
         let lucky: Vec<PeerKey> = waiting.map(|(key, _)| *key).take(free).collect();
         for key in lucky {
             self.say(key, &Message::Unchoke);
@@ -1378,6 +1383,69 @@ mod tests {
         table.say(keys[last], &[Message::Request(bad)], seconds(1));
         assert_eq!(table.swarm.output.gone.len(), 1);
         assert_eq!(table.swarm.output.gone[0].why, Why::Broke);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_keeps_us_waiting_gets_nothing_but_a_trial() {
+        let mut have = Bitfield::none(PIECES);
+        have.set(0);
+        let mut table = Table::new(&have);
+        let mut keys = Vec::new();
+        for number in 1..=3 {
+            let key = table.join(number, FAST, seconds(0)).await;
+            // All but the first piece, which is what they want of us.
+            let hello = [
+                Message::Bitfield(&[0x7f]),
+                Message::Unchoke,
+                Message::Interested,
+            ];
+            table.say(key, &hello, seconds(0));
+            keys.push(key);
+        }
+        let served = |table: &Table| -> Vec<PeerKey> {
+            let peers = table.swarm.peers.iter();
+            let served = peers.filter(|(_, peer)| !peer.connection.is_choking_peer());
+            served.map(|(key, _)| *key).collect()
+        };
+        table.swarm.settle(seconds(0));
+        assert_eq!(served(&table), keys);
+
+        let mut unchokes = 0;
+        for second in 1..=100 {
+            let now = seconds(second);
+            table.swarm.tick(now);
+            for key in &keys {
+                let (words, _) = table.heard(*key, now);
+                unchokes += words.iter().filter(|word| *word == "Unchoke").count();
+            }
+            // The first round after a minute without a block, and all later
+            // ones.
+            if second >= 70 {
+                let trial = table.swarm.choker.optimistic();
+                assert_eq!(served(&table), Vec::from_iter(trial), "second {second}");
+            }
+        }
+        // Three at the start, and then a trial takes half a minute.
+        assert!((4..=5).contains(&unchokes), "{unchokes}");
+
+        // A block, and all is well between us.
+        let choked = |table: &Table| {
+            let served = served(table);
+            keys.iter().copied().find(|key| !served.contains(key))
+        };
+        let better = choked(&table).unwrap();
+        let block = table.swarm.picker.requested(better).next().unwrap();
+        table.say(better, &[piece(block)], seconds(101));
+        table.swarm.settle(seconds(101));
+        assert!(served(&table).contains(&better));
+        // Nor does it matter who gave what once we have all we want.
+        assert!(choked(&table).is_some());
+        table
+            .swarm
+            .set_files(&[Priority::Skip], false, seconds(102))
+            .unwrap();
+        table.swarm.settle(seconds(102));
+        assert_eq!(served(&table), keys);
     }
 
     #[tokio::test]
