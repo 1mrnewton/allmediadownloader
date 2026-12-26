@@ -12,5 +12,9 @@ repository.workspace = true
 readme = "README.md"
 publish = false
 
+[dependencies]
+# Says in the log that notifications are not shown.
+tracing.workspace = true
+
 [lints]
 workspace = true

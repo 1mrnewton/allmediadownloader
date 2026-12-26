@@ -3,7 +3,9 @@
 
 mod batch;
 mod note;
+mod notifier;
 mod text;
 
 pub use batch::{Batches, Event, LONGEST, QUIET};
 pub use note::Note;
+pub use notifier::{Notifier, Shows, Unavailable, WAITING};
