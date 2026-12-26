@@ -175,7 +175,6 @@ struct Shared {
     log: Mutex<Vec<Request>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
-    sent: AtomicUsize,
 }
 
 /// A running server. It stops when this is dropped.
@@ -239,11 +238,6 @@ impl Server {
             .iter()
             .filter(|request| request.target == target)
             .count()
-    }
-
-    /// How many answers have been sent to their last byte.
-    pub fn sent(&self) -> usize {
-        self.shared.sent.load(Ordering::SeqCst)
     }
 
     /// The most requests that were being answered at the same moment.
@@ -312,7 +306,6 @@ async fn answer(
     let written = write(&mut socket, &reply).await;
     shared.active.fetch_sub(1, Ordering::SeqCst);
     written?;
-    shared.sent.fetch_add(1, Ordering::SeqCst);
     socket.shutdown().await
 }
 

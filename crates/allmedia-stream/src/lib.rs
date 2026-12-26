@@ -68,6 +68,11 @@ pub use request::StreamRequest;
 /// The URL type of this crate's API, from the `url` crate.
 pub use url::Url;
 
+/// The server of the tests in `tests/`, for those that need to see inside.
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 /// The example in the README is compiled with the doc tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
