@@ -220,8 +220,10 @@ order than they are stored in, that can't be told, and the input is refused.
 picture or the sound it is of. Every PES packet waits for the next one of its
 stream, which says whether the clock has gone to a new place or the time was
 wrong. In the second case it is put between its neighbours. The first sound of a
-stream gets its time from the next one and from its own length. Less than 50 ms
-is not noticed, and refuses nothing. A wrong time to show a picture at is
+stream gets its time from the next one and from its own length. Where the next is
+in another piece, which may have a clock of its own, the pictures of its own
+piece decide instead: a clip may have all its sound in one PES packet. Less than
+50 ms is not noticed, and refuses nothing. A wrong time to show a picture at is
 noticed when it is more than a second away from what is usual, and none of the
 16 pictures decoded after it comes that late as well. When the times of the
 pictures go back and forth all the time, the input is refused.
@@ -257,6 +259,7 @@ cases:
 | Case | What happens |
 |---|---|
 | A clock starts anew between two pieces, and a time right beside that place is wrong by less than ten seconds, or lies between the old clock and the new, or the clip after it has a first picture that is decoded early | It is taken as it is. The rest of the file may be off by about as much, or the input is refused |
+| A clip on a clock of its own is a single piece with all its sound in one PES packet, and that packet's time is wrong by less than ten seconds or so | It is taken as it is, and the clip's picture and sound are out of step by as much |
 | Among pictures that stand long, a wrong time still lies between its neighbours, or a picture says it is shown later but before the sound of its clip is over | It is taken as it is. A clip after it starts later by as much as the picture is shown after the end |
 | A clip whose first picture is decoded early is cut before its sound starts, so that its first piece has pictures alone. That takes a key picture among the first three or so | Picture and sound of that clip may be out of step, by seconds |
 | The first picture of slides is decoded early, and the time it is shown at is wrong | It is shown when it is decoded, and the sound starts after it by as much as that is early |

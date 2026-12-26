@@ -1451,6 +1451,58 @@ fn clips_with_their_sound_in_one_packet_stay_in_step_on_any_clock() {
 }
 
 #[test]
+fn a_wrong_time_of_sound_in_one_packet_moves_only_that() {
+    let mut cases = Vec::new();
+    for fixture in ["plain", "h264", "hevc"] {
+        for early in [false, true] {
+            for long in [2.0, f64::MAX] {
+                for clock in [1.4, 60.0] {
+                    cases.push((fixture, early, long, clock));
+                }
+            }
+        }
+    }
+    each(&cases, |(fixture, early, long, clock)| {
+        let clip = |clock| Clip {
+            pictures: moving(0.0, 6.0),
+            end: 6.0,
+            clock,
+            long: *long,
+            ahead: 0.0,
+            early: *early,
+        };
+        let clips = [clip(1.4), clip(*clock), clip(1.4)];
+        let (mut whole, _) = pieces_of(fixture, &clips);
+        whole.gather_sound();
+        let name = format!("ts-one-wrong-{fixture}-{early}-{}-{clock}", *long < 9.0);
+        let shown = |name: &str, pieces: &Pieces| {
+            let dir = support::scratch(name);
+            let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let got = read(&output.path).expect("read back");
+            std::fs::remove_dir_all(&dir).expect("clean up");
+            [got.video().shown(), got.audio().shown()]
+        };
+        let want = shown(&name, &whole);
+        for number in 0..whole.count_of(ts::SOUND) {
+            // When the whole clip has one packet, nothing but its pictures says
+            // where that is, to within ten seconds.
+            for bit in if *long < 9.0 { 12 } else { 21 }..33 {
+                let mut pieces = whole.clone();
+                assert!(pieces.damage_time(ts::SOUND, number, true, bit));
+                let name = format!("{name}-{number}-{bit}");
+                let got = shown(&name, &pieces);
+                for (got, want) in got.iter().zip(&want) {
+                    assert_eq!(got.len(), want.len(), "{name}");
+                    let off = got.iter().zip(want).map(|(got, want)| (got - want).abs());
+                    let most = off.fold(0f64, f64::max);
+                    assert!(most < 0.1, "{name}: off by {most}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn a_wrong_time_moves_nothing_but_what_it_is_of() {
     // Pictures in the middle of a piece, and the last, first and second of
     // one; and all PES packets of sound but the last, after which nothing

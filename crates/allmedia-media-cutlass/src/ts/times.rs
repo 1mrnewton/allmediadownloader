@@ -809,80 +809,84 @@ impl Times {
     /// The next sound may be in another file. That may have a clock of its own,
     /// so then the pictures have to say it.
     fn holds_by_lengths(&self, around: &Around, line: &Line) -> Told {
-        let (Some(lasts), Some(next)) = (around.lasts, around.next) else {
+        let begins = around.lasts_until_next();
+        if around.is_last_of_file() && !begins.is_some_and(|begins| fits(begins, around.time)) {
+            return self.holds_by_pictures(around, line);
+        }
+        let Some(begins) = begins else {
             return Told::Nothing;
         };
-        let begins = moved(next, -lasts);
-        if around.is_last_of_file() && !fits(begins, around.time) {
-            return self.holds_by_pictures(around, begins, line);
-        }
         if !self.may_start(around, begins) || !self.may_start(around, around.time) {
             return Told::Nothing;
         }
         if fits(begins, around.time) {
             return Told::Is(true);
         }
-        match around.after {
+        match around.is_next_right() {
             None => Told::Later,
-            Some(after)
-                if around
-                    .next_lasts
-                    .is_some_and(|l| fits(moved(next, l), after)) =>
-            {
-                Told::Is(false)
-            }
-            Some(_) => Told::Nothing,
+            Some(true) => Told::Is(false),
+            Some(false) => Told::Nothing,
         }
     }
 
-    /// Whether the time of the last sound of a file is right that does not go
-    /// on into the next file, where it would have to start at `begins` for
-    /// that. It is when it lies among the times of the pictures that belong to
-    /// it.
-    fn holds_by_pictures(&self, around: &Around, begins: u64, line: &Line) -> Told {
+    /// Whether the time of the last sound of a file is right that goes on
+    /// neither from the sound before it nor into that of the next file. It is
+    /// when it lies among the times of the pictures that belong to it.
+    fn holds_by_pictures(&self, around: &Around, line: &Line) -> Told {
         if !self.may_start(around, around.time) {
             return Told::Nothing;
         }
         let file = around.sign.file;
         let is_among =
             |time, slack| line.covers(Which::Picture, file, |pictures| pictures.has(time, slack));
-        let goes_on = |from, to| line.link(Which::Picture, from, to) == Link::On;
-        let is_steady = around
-            .next_sign
-            .is_some_and(|next| goes_on(file, next.file));
-        if is_steady && is_among(begins, SECOND) {
-            // The pictures go on as if the sound did too. One wrong bit is
-            // damage then, and anything else is a gap in the sound.
-            let is_flipped =
-                (0..33).any(|bit| distance(around.time ^ (1 << bit), begins).abs() <= EXACT);
-            if is_flipped || !is_among(around.time, SECOND) {
-                return Told::Is(false);
-            }
-            if self.at.is_some() && goes_on(self.file, file) {
-                return Told::Nothing;
-            }
+        let places = self.places(around, line);
+        if places.iter().flatten().next().is_some() && !is_among(around.time, SECOND) {
+            return Told::Is(false);
         }
-        match is_among(around.time, NEAR) {
-            true => Told::Is(true),
+        // The pictures go on as if the sound did too. One wrong bit is damage
+        // then, and anything else is a gap in the sound.
+        let [before, after] = places.map(|place| {
+            place.is_some_and(|place| {
+                is_one_bit_off(around.time, |time| distance(time, place).abs() <= EXACT)
+            })
+        });
+        match around.is_next_right() {
+            _ if after => return Told::Is(false),
+            None if before && !around.over => return Told::Later,
+            Some(true) if before => return Told::Is(false),
+            _ => {}
+        }
+        if let [Some(_), Some(_)] = places {
+            return Told::Nothing;
+        }
+        if is_among(around.time, NEAR) {
+            return Told::Is(true);
+        }
+        let was_among = around.over && is_one_bit_off(around.time, |time| is_among(time, SECOND));
+        match was_among {
+            true => Told::Is(false),
             false => Told::Nothing,
         }
     }
 
-    /// Where the last sound of a file belongs whose time is wrong: before that
-    /// of the next file or after that of the last, if the pictures went on
-    /// there, and otherwise where they start.
-    fn placed_by_pictures(&self, around: &Around, begins: u64, line: &Line) -> Option<u64> {
+    /// Where the last sound of a file would be if it went on into the next
+    /// file, and if it went on from the last, as far as the pictures went on
+    /// there.
+    fn places(&self, around: &Around, line: &Line) -> [Option<u64>; 2] {
         let file = around.sign.file;
-        let pictures = line.span(Which::Picture, file)?;
+        let is_there = |place: &u64| {
+            line.covers(Which::Picture, file, |pictures| {
+                pictures.has(*place, SECOND)
+            })
+        };
         let goes_on = |from, to| line.link(Which::Picture, from, to) == Link::On;
-        let next = around.next_sign.map(|next| next.file);
-        let before = next.filter(|next| goes_on(file, *next)).map(|_| begins);
+        let is_steady = around
+            .next_sign
+            .is_some_and(|next| goes_on(file, next.file));
+        let before = around.lasts_until_next().filter(|_| is_steady);
         let due = self.at.zip(self.step).map(|(at, step)| moved(at, step));
         let after = due.filter(|_| goes_on(self.file, file));
-        let mut places = [before, after].into_iter().flatten();
-        places
-            .find(|place| pictures.has(*place, SECOND))
-            .or(Some(pictures.opens()))
+        [before, after].map(|place| place.filter(is_there))
     }
 
     /// Whether sound with this time does not go on from the last, and need
@@ -1066,17 +1070,24 @@ impl Times {
     /// A PES packet whose time is wrong, with the one it may have had.
     fn mended(&mut self, pes: RawPes, short: bool, around: &Around, line: &mut Line) -> Part<Pes> {
         let step = self.step.unwrap_or(USUAL);
-        if let (Which::Sound, Some(next), Some(lasts)) = (self.which, around.next, around.lasts) {
-            // The next one says when this one was, if a clock starts here.
-            let mut begins = moved(next, -lasts);
-            if around.is_last_of_file() {
-                begins = self
-                    .placed_by_pictures(around, begins, line)
-                    .unwrap_or(begins);
-            }
-            if self.may_start(around, begins) {
+        if self.which == Which::Sound {
+            // The next one says when this one was, if a clock starts here, or
+            // the pictures of its file.
+            let begins = match around.is_last_of_file() {
+                true if self.at.is_some() && !around.is_new_file => None,
+                true => {
+                    let [before, after] = self.places(around, line);
+                    let pictures = line.span(Which::Picture, around.sign.file);
+                    let opens = pictures.map(Span::opens);
+                    before.or(after).or(opens).or(around.lasts_until_next())
+                }
+                false => around
+                    .lasts_until_next()
+                    .filter(|begins| self.may_start(around, *begins)),
+            };
+            if let Some(begins) = begins {
                 self.goes_to(begins, pes.position);
-                self.step = Some(lasts);
+                self.step = around.lasts;
                 let at = Some(line.place(begins));
                 let pes = with(pes, at, at);
                 return Part::Pes { pes, short };
@@ -1170,8 +1181,9 @@ fn is_early(this: &Sign, at: u64, next: u64, sound: Option<&Span>) -> bool {
         let show = this.show.filter(|_| !sound.covers(this.time, NEAR));
         show.is_some_and(|show| sound.covers(show, SECOND))
     };
-    let mut others = (0..33).map(|bit| this.time ^ (1 << bit));
-    let is_flipped = others.any(|time| distance(at, time) >= 0 && distance(time, next) >= 0);
+    let is_flipped = is_one_bit_off(this.time, |time| {
+        distance(at, time) >= 0 && distance(time, next) >= 0
+    });
     sound.is_some_and(is_shown) && !is_flipped
 }
 
@@ -1197,10 +1209,22 @@ impl Around {
         self.sign.others().next().is_none()
     }
 
-    /// Whether the next time is in another file.
+    /// Whether the next time is in another file, or there is none.
     fn is_last_of_file(&self) -> bool {
-        self.next_sign
-            .is_some_and(|next| next.file != self.sign.file)
+        let next = self.next_sign;
+        next.is_none_or(|next| next.file != self.sign.file)
+    }
+
+    /// Whether the next sound goes on into the one after it, once that is here.
+    fn is_next_right(&self) -> Option<bool> {
+        let after = self.after?;
+        let ends = self.next.zip(self.next_lasts);
+        Some(ends.is_some_and(|(next, lasts)| fits(moved(next, lasts), after)))
+    }
+
+    /// When this one would start if it lasted until the next.
+    fn lasts_until_next(&self) -> Option<u64> {
+        Some(moved(self.next?, -self.lasts?))
     }
 }
 
@@ -1242,6 +1266,11 @@ fn stated(part: &Part<RawPes>) -> Option<u64> {
         Part::Pes { pes, .. } => pes.dts.or(pes.pts),
         Part::Break => None,
     }
+}
+
+/// Whether one bit is wrong in a time that would be right without that.
+fn is_one_bit_off(time: u64, is_right: impl Fn(u64) -> bool) -> bool {
+    (0..33).any(|bit| is_right(time ^ (1 << bit)))
 }
 
 /// Whether two times of sound are the same but for their rounding.
