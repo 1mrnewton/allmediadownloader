@@ -1,9 +1,11 @@
 //! The thread that shows notifications, so that nobody waits for the system.
 
 use std::{
+    any::Any,
     collections::VecDeque,
     error::Error,
     fmt,
+    panic::{self, AssertUnwindSafe},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::Instant,
@@ -18,7 +20,8 @@ pub const WAITING: usize = 4;
 /// Shows a notification: [`System`](crate::System), or a closure in tests.
 pub trait Shows {
     /// May take as long as the system takes; the [`Notifier`] calls it on a
-    /// thread of its own.
+    /// thread of its own. If it panics, the notification counts as not shown, and
+    /// the next one is tried as usual.
     fn show(&self, note: Note) -> Result<(), Unavailable>;
 }
 
@@ -153,7 +156,7 @@ impl Shared {
             let now = Instant::now();
             if let Some(note) = state.next(now) {
                 drop(state);
-                let shown = shows.show(note);
+                let shown = show(shows, note);
                 if let Err(why) = &shown
                     && !failing
                 {
@@ -177,6 +180,21 @@ impl Shared {
             };
         }
     }
+}
+
+/// A panic must not end the thread: every later notification would be lost, and
+/// nobody would hear of it.
+fn show(shows: &impl Shows, note: Note) -> Result<(), Unavailable> {
+    // What a panic leaves half done is in `shows`, not in the notifier, and the
+    // next call finds out whether it still works.
+    panic::catch_unwind(AssertUnwindSafe(|| shows.show(note)))
+        .unwrap_or_else(|panic| Err(Unavailable::System(message(&*panic).to_owned())))
+}
+
+fn message(panic: &(dyn Any + Send)) -> &str {
+    let text = panic.downcast_ref::<&str>().copied();
+    text.or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("showing it panicked")
 }
 
 impl State {
@@ -322,5 +340,42 @@ mod tests {
         assert_eq!(system.takes(), "3");
         assert_eq!(notifier.unavailable(), None);
         system.answers(Ok(()));
+    }
+
+    #[test]
+    fn a_system_that_panics_is_tried_again() {
+        let (take, taken) = mpsc::channel();
+        let (panics, panicked) = mpsc::channel::<Box<dyn Any + Send>>();
+        let notifier = Notifier::start(move |_| {
+            take.send(()).expect("the test listens");
+            match panicked.recv() {
+                // Not `panic!`, which would print it among the results.
+                Ok(with) => panic::resume_unwind(with),
+                Err(_) => Ok(()),
+            }
+        });
+        let ways: [(Box<dyn Any + Send>, &str); 3] = [
+            (Box::new("no thread"), "no thread"),
+            (Box::new("no thread".to_owned()), "no thread"),
+            (Box::new(3), "showing it panicked"),
+        ];
+        notifier.show(note("first"));
+        assert_eq!(taken.recv_timeout(LIMIT), Ok(()));
+        for (with, why) in ways {
+            // What became of one is known when the next one is taken.
+            notifier.show(note("next"));
+            panics.send(with).expect("the thread is there");
+            assert_eq!(taken.recv_timeout(LIMIT), Ok(()));
+            let why = Unavailable::System(why.to_owned());
+            assert_eq!(notifier.unavailable(), Some(why));
+        }
+
+        // From here on it works again.
+        drop(panics);
+        notifier.show(note("last"));
+        assert_eq!(taken.recv_timeout(LIMIT), Ok(()));
+        notifier.show(note("the one after"));
+        assert_eq!(taken.recv_timeout(LIMIT), Ok(()));
+        assert_eq!(notifier.unavailable(), None);
     }
 }
