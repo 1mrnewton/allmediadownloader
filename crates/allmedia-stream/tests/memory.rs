@@ -551,7 +551,8 @@ async fn plan_and_fetch(name: &str, address: usize, body: Vec<u8>) -> [(String, 
     .await;
     let around = server.url("/").as_str().len() + "/i.mpd".len();
     let link = server.url(&format!("/{}/i.mpd", "d".repeat(address - around)));
-    let folder = support::folder("memory-dash");
+    // The tests here run side by side, and each case has a name of its own.
+    let folder = support::folder(&format!("memory-{}", name.replace([' ', ','], "-")));
     let mut measured = Vec::new();
     for (what, folder) in [("plan", None), ("fetch", Some(folder.clone()))] {
         let link = link.clone();
