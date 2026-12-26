@@ -193,11 +193,32 @@ fn manifest(link: &str, body: impl Into<Vec<u8>>) -> Page {
     Page::new(link, "application/x-mpegurl", body)
 }
 
-/// Whether every quality has this note, and no sound track has it.
-fn is_noted(info: &MediaInfo, note: Option<&str>) -> bool {
-    let has = |f: &Format| f.note.as_deref() == note;
+/// The notes of the videos and those of the sound tracks, each once, and the
+/// bitrates of the sound tracks.
+type Notes = (Vec<String>, Vec<String>, Vec<Option<u32>>);
+
+fn notes(info: &MediaInfo) -> Notes {
     let (videos, sounds): (Vec<_>, Vec<_>) = info.formats.iter().partition(|f| f.kind.has_video());
-    !videos.is_empty() && videos.iter().all(|f| has(f)) && !sounds.iter().any(|f| has(f))
+    let once = |formats: &[&Format]| {
+        let notes = formats.iter().map(|f| f.note.as_deref().unwrap_or(""));
+        let mut notes: Vec<_> = notes.map(str::to_owned).collect();
+        notes.dedup();
+        notes
+    };
+    (
+        once(&videos),
+        once(&sounds),
+        sounds.iter().map(|f| f.tbr_kbps).collect(),
+    )
+}
+
+/// The [`notes`] of a video of which there is nothing but the streams.
+fn streams_alone() -> Notes {
+    (
+        vec!["no sound".into()],
+        vec!["audio 0".into()],
+        vec![Some(64), Some(128)],
+    )
 }
 
 #[tokio::test]
@@ -346,10 +367,10 @@ async fn a_stream_that_cannot_be_read() {
     }
 }
 
-/// The embed page of a crosspost only names the video, so what the original
-/// post offers beyond its streams is missing, and the note says so.
+/// The embed page of a crosspost only names the video. Its streams have all
+/// the qualities, and sound: nothing sends anybody to the original post.
 #[tokio::test]
-async fn crosspost_says_where_its_files_are() {
+async fn a_crosspost_that_only_names_the_video() {
     let pages = vec![
         Page::new("/embed/r/otters/comments/1cross1/", "text/html", CROSSPOST),
         manifest(HLS, master("one")),
@@ -357,8 +378,8 @@ async fn crosspost_says_where_its_files_are() {
     let link = "https://www.reddit.com/r/otters/comments/1cross1/look_at_this/";
     let info = media(from_pages(link, pages).await);
     assert_eq!(info.id, "1cross1");
-    let note = "crosspost; the original post's link offers files with sound";
-    assert!(is_noted(&info, Some(note)), "{:?}", info.formats);
+    assert_eq!(notes(&info), streams_alone());
+    assert_eq!(default_choice(&info), "hls-1080p-3057+hls-audio-audio-0-2");
 }
 
 #[tokio::test]
@@ -400,7 +421,7 @@ async fn missing_and_refused_posts() {
 }
 
 /// Reddit doesn't tell every network which post a video belongs to. The
-/// streams are there without it, and their note says where the files are.
+/// streams are there without it, with their sound.
 #[tokio::test]
 async fn video_link_without_its_post() {
     let link = "https://v.redd.it/vid0example1";
@@ -414,8 +435,7 @@ async fn video_link_without_its_post() {
     assert_eq!(info.title, "Reddit video vid0example1");
     assert_eq!(info.webpage_url.as_str(), link);
     assert_eq!(default_choice(&info), "hls-1080p-3057+hls-audio-audio-0-2");
-    let note = "the post's own link offers files with sound";
-    assert!(is_noted(&info, Some(note)), "{:?}", info.formats);
+    assert_eq!(notes(&info), streams_alone());
 
     assert!(matches!(
         from_pages(link, Vec::new()).await,
