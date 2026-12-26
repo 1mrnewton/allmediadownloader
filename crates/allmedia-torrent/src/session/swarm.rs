@@ -336,6 +336,22 @@ impl Swarm {
         self.peers.values().filter(same).count()
     }
 
+    /// True if it is of use to dial an address: `id` was there the last time,
+    /// and `is_seed` if it had every piece. `others` are being dialled from
+    /// the same IP address, and `per_ip` may be.
+    pub(super) fn may_dial(
+        &self,
+        address: SocketAddr,
+        id: Option<PeerId>,
+        is_seed: bool,
+        others: usize,
+        per_ip: usize,
+    ) -> bool {
+        !(is_seed && self.is_complete())
+            && id.is_none_or(|id| !self.is_connected_to(id))
+            && others + self.count_from(address.ip(), false) < per_ip
+    }
+
     pub(super) fn infos(&self, now: Duration) -> Vec<PeerInfo> {
         let info = |(key, peer): (&PeerKey, &Peer)| PeerInfo {
             address: peer.address,
@@ -1456,6 +1472,30 @@ mod tests {
             .unwrap();
         table.swarm.settle(seconds(102));
         assert_eq!(served(&table), keys);
+    }
+
+    #[tokio::test]
+    async fn some_addresses_are_of_no_use_now() {
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        table.join(1, FAST, seconds(0)).await;
+        let known = |number| Some(PeerId::new([number; 20]));
+        let there = SocketAddr::from(([10, 0, 0, 1], 9));
+        let elsewhere = SocketAddr::from(([10, 0, 0, 9], 9));
+        let swarm = &mut table.swarm;
+        assert!(swarm.may_dial(elsewhere, None, false, 0, 1));
+        assert!(swarm.may_dial(elsewhere, known(2), true, 0, 1));
+        // Another address of a peer that is connected,
+        assert!(!swarm.may_dial(elsewhere, known(1), false, 0, 1));
+        // one too many from there,
+        assert!(!swarm.may_dial(there, None, false, 0, 1));
+        assert!(swarm.may_dial(there, None, false, 0, 2));
+        assert!(!swarm.may_dial(there, None, false, 1, 2));
+        // and a seed when nothing is wanted.
+        swarm
+            .set_files(&[Priority::Skip], false, seconds(0))
+            .unwrap();
+        assert!(!swarm.may_dial(elsewhere, known(2), true, 0, 1));
+        assert!(swarm.may_dial(elsewhere, known(2), false, 0, 1));
     }
 
     #[tokio::test]

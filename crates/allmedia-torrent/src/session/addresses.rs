@@ -231,11 +231,20 @@ impl Addresses {
         self.entries.values().filter(is_claimed).count()
     }
 
-    /// True if an address could be dialled now or within a short time.
-    pub(super) fn has_ready(&self, now: Duration) -> bool {
-        self.entries
-            .values()
-            .any(|entry| entry.state == State::Idle && entry.not_before <= now)
+    /// True if [`next`](Self::next) would give an address, if there were room
+    /// for one.
+    pub(super) fn has_ready(
+        &self,
+        now: Duration,
+        mut may: impl FnMut(SocketAddr, Option<PeerId>, bool) -> bool,
+    ) -> bool {
+        let is_claimed_full = self.claimed_dials() >= MOST_CLAIMED;
+        self.entries.iter().any(|(address, entry)| {
+            entry.state == State::Idle
+                && entry.not_before <= now
+                && !(is_claimed_full && entry.source == PeerSource::Incoming)
+                && may(*address, entry.id, entry.is_seed)
+        })
     }
 
     /// How many addresses there are, without those that are banned.
@@ -380,7 +389,7 @@ mod tests {
         assert_eq!(addresses.next(2, at(0), all), [address(3), address(1)]);
         assert_eq!(addresses.next(9, at(0), all), [address(2)]);
         assert!(addresses.next(9, at(0), all).is_empty());
-        assert!(!addresses.has_ready(at(1_000)));
+        assert!(!addresses.has_ready(at(1_000), all));
     }
 
     #[test]
@@ -412,7 +421,7 @@ mod tests {
             assert_eq!(addresses.next(1, now, all), [address(1)]);
             addresses.ended(address(1), now, false);
             let start = now;
-            while addresses.count() == 1 && !addresses.has_ready(now) {
+            while addresses.count() == 1 && !addresses.has_ready(now, all) {
                 now += at(5);
             }
             pauses.push((now - start).as_secs());
@@ -432,11 +441,11 @@ mod tests {
         addresses.connected(address(1), PeerId::new([1; 20]));
         assert_eq!(addresses.next(9, at(100), all), [address(2)]);
         addresses.ended(address(1), at(100), true);
-        assert!(!addresses.has_ready(at(109)));
+        assert!(!addresses.has_ready(at(109), all));
         assert_eq!(addresses.next(9, at(110), all), [address(1)]);
         // Nobody's fault: at once.
         addresses.released(address(1), at(111));
-        assert!(addresses.has_ready(at(111)));
+        assert!(addresses.has_ready(at(111), all));
     }
 
     #[test]
@@ -463,6 +472,9 @@ mod tests {
             known != Some(id)
         });
         assert_eq!(next, [address(2), address(3)]);
+        // The one that is left is of no use to a caller who says no to it.
+        assert!(!addresses.has_ready(at(50), |_, known, _| known != Some(id)));
+        assert!(addresses.has_ready(at(50), all));
         assert_eq!(addresses.next(9, at(50), all), [address(1)]);
     }
 
@@ -513,7 +525,9 @@ mod tests {
         }
         assert_eq!(addresses.next(20, at(0), all).len(), MOST_CLAIMED - 1);
         assert!(addresses.next(20, at(0), all).is_empty());
+        assert!(!addresses.has_ready(at(0), all));
         addresses.add(address(7), PeerSource::Tracker);
+        assert!(addresses.has_ready(at(0), all));
         assert_eq!(addresses.next(20, at(0), all), [address(7)]);
         addresses.ended(address(1), at(0), false);
         assert_eq!(addresses.next(20, at(0), all).len(), 1);

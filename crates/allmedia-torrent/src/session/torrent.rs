@@ -654,12 +654,18 @@ impl Torrent {
             return;
         };
         let max = self.shared.max_peers;
+        let per_ip = self.shared.max_peers_per_ip;
         let is_full = swarm.count() + self.dials.len() >= max
             || self.shared.connections.available_permits() == 0;
         // A seed that nobody uses has to make room for the other torrents.
         let is_needed = match swarm.is_complete() {
             true => self.shared.connections.available_permits() == 0,
-            false => is_full && self.addresses.has_ready(now),
+            false => {
+                is_full
+                    && self.addresses.has_ready(now, |address, id, is_seed| {
+                        swarm.may_dial(address, id, is_seed, 0, per_ip)
+                    })
+            }
         };
         if is_needed && now >= self.next_eviction {
             self.next_eviction = now + EVICT_EVERY;
@@ -669,14 +675,11 @@ impl Torrent {
         let room = room
             .min(MOST_DIALS.saturating_sub(self.dials.len()))
             .min(self.shared.connections.available_permits());
-        let per_ip = self.shared.max_peers_per_ip;
         let mut chosen: Vec<SocketAddr> = Vec::new();
         let next = self.addresses.next(room, now, |address, id, is_seed| {
             let ip = address.ip();
             let same = chosen.iter().filter(|other| other.ip() == ip).count();
-            let may = !(is_seed && swarm.is_complete())
-                && id.is_none_or(|id| !swarm.is_connected_to(id))
-                && same + swarm.count_from(ip, false) < per_ip;
+            let may = swarm.may_dial(address, id, is_seed, same, per_ip);
             if may {
                 chosen.push(address);
             }
@@ -978,6 +981,21 @@ impl Torrent {
         self.swarm.as_ref().is_some_and(Swarm::is_complete)
     }
 
+    /// True if there are few peers, and nobody that is worth dialling now.
+    fn is_hungry(&self) -> bool {
+        let Some(swarm) = &self.swarm else {
+            return false;
+        };
+        let per_ip = self.shared.max_peers_per_ip;
+        !swarm.is_complete()
+            && swarm.count() + self.dials.len() < FEW_PEERS.min(self.shared.max_peers)
+            && !self
+                .addresses
+                .has_ready(self.now(), |address, id, is_seed| {
+                    swarm.may_dial(address, id, is_seed, 0, per_ip)
+                })
+    }
+
     /// Lets the others know how it is going: those who hold a handle, and the
     /// task that talks to the trackers.
     fn publish(&self) {
@@ -993,12 +1011,9 @@ impl Torrent {
         };
         self.publish_as(state);
 
-        let connected = self.swarm.as_ref().map_or(0, Swarm::count);
         let wish = Wish {
             active: matches!(self.phase, Phase::Active),
-            hungry: !self.is_complete()
-                && connected + self.dials.len() < FEW_PEERS.min(self.shared.max_peers)
-                && !self.addresses.has_ready(self.now()),
+            hungry: self.is_hungry(),
             progress: Progress {
                 uploaded: self.counters.uploaded,
                 downloaded: self.counters.downloaded,
