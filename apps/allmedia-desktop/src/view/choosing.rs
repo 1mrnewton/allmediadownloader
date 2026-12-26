@@ -195,7 +195,7 @@ impl MainView {
             let found = core.choices(id).await;
             let _ = this.update(cx, |this, cx| match quality::found(found) {
                 Ok(Found::Sheet(offer)) => {
-                    this.note_title(id, &offer, cx);
+                    this.note_media(id, &offer, cx);
                     this.leave_to_user(id, cx);
                 }
                 Ok(Found::Take(answer)) => this.take(id, answer, cx),
@@ -205,13 +205,11 @@ impl MainView {
         self.choosing.looks.insert(id, look);
     }
 
-    /// The core names a download by its link until it begins. The page's own
-    /// title tells those that wait apart.
-    fn note_title(&mut self, id: JobId, offer: &Offer, cx: &mut Context<Self>) {
-        if let Some(title) = quality::title(offer) {
-            self.list.note_title(id, title);
-            cx.notify();
-        }
+    /// The core knows what the page calls it, and not whether it is a video or
+    /// a sound.
+    fn note_media(&mut self, id: JobId, offer: &Offer, cx: &mut Context<Self>) {
+        self.list.note_media(id, quality::media(offer));
+        cx.notify();
     }
 
     fn leave_to_user(&mut self, id: JobId, cx: &mut Context<Self>) {
@@ -358,7 +356,7 @@ impl MainView {
         }
         let offer = match quality::found(found) {
             Ok(Found::Sheet(offer)) => {
-                self.note_title(id, &offer, cx);
+                self.note_media(id, &offer, cx);
                 *offer
             }
             Ok(Found::Take(answer)) => {

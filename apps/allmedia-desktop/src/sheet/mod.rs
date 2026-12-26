@@ -23,7 +23,7 @@ pub(crate) use {
     choice::Choice,
     offer::{
         Answers, Contents, FormatOffer, Offer, Picture, Preset, PresetOffer, Reason, Size,
-        SoundOffer, SubtitleOffer, Take, VideoOffer,
+        SoundOffer, SubtitleOffer, Take, VideoOffer, one_line,
     },
     view::{FormatSheet, Message, Options, SheetEvent},
     words::media_length,

@@ -12,18 +12,11 @@ use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
 use super::{failures, words};
 use crate::{
     format::{self, Day},
-    sheet::media_length,
+    sheet::{media_length, one_line},
     theme::{
         COL_PROGRESS_NARROW_W, COL_PROGRESS_W, FileKind, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS,
     },
 };
-
-/// What a page calls its video or sound.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Title {
-    pub(super) text: String,
-    pub(super) kind: FileKind,
-}
 
 /// One line in the list.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,9 +30,8 @@ pub(super) struct Row {
     /// asked about a list: all of it is taken. Until it is known, the media
     /// is still being found.
     unopened: bool,
-    /// Shown in place of the name while the core has none but the link's:
-    /// it names a download once it knows what becomes of it.
-    title: Option<Title>,
+    /// What the page has, if the window has looked: its title does not say.
+    media: Option<FileKind>,
     /// The download completed while the window was watching it: its bar
     /// shows the completion step until the view ends it.
     pub(super) completing: bool,
@@ -59,7 +51,7 @@ impl Row {
             eta: None,
             connections: 0,
             unopened: false,
-            title: None,
+            media: None,
             completing: false,
             changed: None,
             remove_moved: None,
@@ -85,7 +77,6 @@ impl Row {
         let waited = State::of(&self.job) == State::ChooseQuality;
         self.change(|row| {
             row.unopened = waits && (row.unopened || !waited);
-            row.title.take_if(|_| row.job.name != job.name);
             row.job = job;
         });
     }
@@ -112,19 +103,34 @@ impl Row {
         }
     }
 
+    /// What the page calls it, as long as that is all there is to tell it by:
+    /// the core names a download by its link until it has a file for it.
+    fn page_title(&self) -> Option<&str> {
+        let title = self.job.details.title.as_deref()?;
+        self.job.dest.is_none().then_some(title)
+    }
+
     /// The name to show, in the window and in a report. The core's own can
-    /// be a link with a login and a query.
+    /// be a link with a login and a query, and so can a title.
     pub(super) fn name(&self) -> Cow<'_, str> {
-        match &self.title {
-            Some(title) => Cow::Borrowed(&title.text),
-            None => words::shown_name(&self.job.name, &self.job.url),
+        let link = &self.job.url;
+        match self.page_title().and_then(one_line) {
+            Some(title) => Cow::Owned(words::shown_name(&title, link).into_owned()),
+            None => words::shown_name(&self.job.name, link),
         }
     }
 
     /// What the file is or will be.
     pub(super) fn kind(&self) -> FileKind {
-        let named = || FileKind::from_name(&self.name());
-        self.title.as_ref().map_or_else(named, |title| title.kind)
+        let named = FileKind::from_name(&words::shown_name(&self.job.name, &self.job.url));
+        match self.page_title() {
+            None => named,
+            // A title has no file type, and may end as if it had one.
+            Some(_) => self.media.unwrap_or(match named {
+                FileKind::Audio => FileKind::Audio,
+                _ => FileKind::Video,
+            }),
+        }
     }
 
     pub(super) fn state(&self) -> State {
@@ -972,7 +978,7 @@ impl Downloads {
     /// The download an event reports as failed, if it had not failed
     /// before: its name as it is shown and the technical text of the failure.
     /// Asked before the event is applied.
-    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(Cow<'a, str>, &'a str)> {
+    pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(String, &'a str)> {
         let (CoreEvent::Added(job) | CoreEvent::Changed(job)) = event else {
             return None;
         };
@@ -981,7 +987,7 @@ impl Downloads {
             .is_some_and(|i| self.rows[i].failure_detail().is_some());
         match &job.state {
             JobState::Failed { reason } if !known => {
-                Some((words::shown_name(&job.name, &job.url), reason))
+                Some((Row::new(job.clone()).name().into_owned(), reason))
             }
             _ => None,
         }
@@ -1146,10 +1152,10 @@ impl Downloads {
         }
     }
 
-    /// Notes what the page calls what the download is about.
-    pub(super) fn note_title(&mut self, id: JobId, title: Title) {
+    /// Notes what there is on the page the download is about.
+    pub(super) fn note_media(&mut self, id: JobId, media: FileKind) {
         if let Some(i) = self.position(id) {
-            self.rows[i].title = Some(title);
+            self.rows[i].media = Some(media);
         }
     }
 
@@ -1292,7 +1298,10 @@ impl Downloads {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     use allmedia_core::{FailureKind, JobDetails};
 
@@ -2266,32 +2275,47 @@ mod tests {
     }
 
     #[test]
-    fn the_title_stands_for_a_name_until_there_is_one() {
+    fn the_title_stands_for_a_name_until_there_is_a_file() {
         let mut list = Downloads::default();
         let mut page = waiting();
         page.name = "talk.html".to_owned();
+        page.details.title = Some("A talk,\n  part 1.zip".to_owned());
+        // As after a restart, when nobody has looked at the page yet.
         list.reset(vec![page.clone()]);
         let shown = |list: &Downloads| {
             let row = list.get(page.id).unwrap();
             (row.name().into_owned(), row.kind())
         };
-        assert_eq!(shown(&list), ("talk.html".to_owned(), FileKind::Other));
-        let title = Title {
-            text: "A talk, part 1.5".to_owned(),
-            kind: FileKind::Video,
-        };
-        list.note_title(page.id, title.clone());
-        assert_eq!(shown(&list), (title.text.clone(), FileKind::Video));
+        let title = "A talk, part 1.zip".to_owned();
+        assert_eq!(shown(&list), (title.clone(), FileKind::Video));
+        list.note_media(page.id, FileKind::Audio);
+        assert_eq!(shown(&list), (title.clone(), FileKind::Audio));
         // Chosen, and not begun.
         let mut next = page.clone();
         next.state = JobState::Queued;
         next.details.awaiting_choice = false;
         list.apply(CoreEvent::Changed(next.clone()));
-        assert_eq!(shown(&list).0, title.text);
+        assert_eq!(shown(&list), (title, FileKind::Audio));
         next.state = JobState::Downloading;
-        next.name = "A talk, part 1.5.mp4".to_owned();
+        next.name = "A talk, part 1.zip.mp4".to_owned();
+        next.dest = Some(PathBuf::from("/downloads").join(&next.name));
         list.apply(CoreEvent::Changed(next.clone()));
         assert_eq!(shown(&list), (next.name, FileKind::Video));
+    }
+
+    #[test]
+    fn a_page_without_a_title_is_named_by_its_link() {
+        let mut page = waiting();
+        (page.name, page.url) = ("song.mp3".into(), "https://example.com/song.mp3".into());
+        for title in [None, Some(" \n".to_owned())] {
+            page.details.title = title;
+            let row = Row::new(page.clone());
+            assert_eq!(row.name(), "song.mp3");
+            assert_eq!(row.kind(), FileKind::Audio);
+        }
+        // Some are called by their address, with all that is in it.
+        page.details.title = Some("https://me:pw@example.com/a?key=1".to_owned());
+        assert_eq!(Row::new(page).name(), "https://example.com/a");
     }
 
     #[test]
@@ -2874,7 +2898,7 @@ mod tests {
         let ids: Vec<_> = list.rows().iter().map(|row| row.job.id).collect();
         let (logged, _) = list.newly_failed(&event).unwrap();
         for said in [
-            logged.into_owned(),
+            logged,
             list.rows()[0].name().into_owned(),
             list.remove_question(&ids[1..]).unwrap().title,
             list.delete_question(&ids[..1]).title,

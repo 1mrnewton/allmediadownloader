@@ -610,7 +610,7 @@ fn host(link: &str) -> Option<SharedString> {
 }
 
 /// A name from a page without its line breaks, if anything is left of it.
-fn one_line(text: &str) -> Option<SharedString> {
+pub(crate) fn one_line(text: &str) -> Option<SharedString> {
     let words: Vec<&str> = text.split_whitespace().collect();
     (!words.is_empty()).then(|| words.join(" ").into())
 }

@@ -11,7 +11,7 @@ use allmedia_core::{
     Inspection, MediaInfo, Preset as CorePreset, Protocol, Selection, Selector,
 };
 
-use super::{model::Title, words};
+use super::words;
 use crate::{
     sheet::{Answers, Choice, Contents, Offer, Preset, Reason, Take},
     theme::FileKind,
@@ -96,20 +96,17 @@ fn is_dash(format: &Format) -> bool {
     format.protocol == Protocol::Dash || format.track.is_some()
 }
 
-/// What the page calls it, as the sheet has it.
-pub(super) fn title(offer: &Offer) -> Option<Title> {
+/// What there is on the page.
+pub(super) fn media(offer: &Offer) -> FileKind {
     let has_picture = match &offer.contents {
         Contents::One { formats, .. } => formats.iter().any(|format| format.kind.has_video()),
         Contents::Several(_) => true,
     };
-    Some(Title {
-        text: offer.title.as_ref()?.to_string(),
-        kind: if has_picture {
-            FileKind::Video
-        } else {
-            FileKind::Audio
-        },
-    })
+    if has_picture {
+        FileKind::Video
+    } else {
+        FileKind::Audio
+    }
 }
 
 /// What the sheet offers for one video or sound. `None` for a file.

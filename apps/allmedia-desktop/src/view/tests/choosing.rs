@@ -23,7 +23,7 @@ use gpui::{FocusHandle, MouseDownEvent, MouseUpEvent, Point};
 use super::*;
 use crate::{
     sheet::{Choice, FormatSheet, Preset},
-    theme::{SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
+    theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
 };
 
 /// Far enough apart for two links not to count as added together.
@@ -107,6 +107,19 @@ impl Site {
                 webpage_url: page.clone(),
                 entries: links.iter().map(entry).collect(),
             }))
+        });
+    }
+
+    /// What the pages offer from now on, under titles that their links don't
+    /// have.
+    fn offer_titled(&self, formats: Vec<Format>) {
+        self.set(move |page| {
+            let mut info = media(page, formats.clone());
+            info.title = match page.path() {
+                "/watch/one/talk.html" => "A talk on the sea".to_owned(),
+                _ => "A talk on the stars".to_owned(),
+            };
+            Ok(Extraction::Media(Box::new(info)))
         });
     }
 
@@ -540,27 +553,45 @@ fn cancel_takes_away_only_what_opened_by_itself(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_restart_changes_nothing_for_a_download_that_waits(cx: &mut TestAppContext) {
+    const PAGES: [&str; 2] = ["one/talk.html", "two/talk.html"];
+    fn names(screen: &mut Screen) -> Vec<(String, FileKind)> {
+        screen.read(|view| {
+            let rows = view.list.rows().iter();
+            rows.map(|row| (row.name().into_owned(), row.kind()))
+                .collect()
+        })
+    }
+
     let (mut screen, site) = open_site("choose-restart", cx);
+    let high = screen.server.url_for("/high.mp4");
+    site.offer_titled(vec![format("high", 1080, &high)]);
     screen.write("the next link");
-    screen.hand_over("talk");
-    let id = screen.until_waits("talk");
+    for page in PAGES {
+        screen.hand_over(page);
+    }
+    let [id, _] = PAGES.map(|page| screen.until_waits(page));
+    // Their links end the same.
+    let titles = ["A talk on the sea", "A talk on the stars"];
+    let shown = titles.map(|title| (title.to_owned(), FileKind::Video));
+    assert_eq!(names(&mut screen), shown);
     let ground = screen.quit();
 
     // The page has another quality by now.
     let small = ground.server.add_file("/small.mp4", 30_000, "\"v1\"");
     let link = ground.server.url_for("/small.mp4");
-    site.offer(vec![format("small", 240, &link)]);
+    site.offer_titled(vec![format("small", 240, &link)]);
     let looks = site.looks.load(Ordering::SeqCst);
     let config = site.config(&ground);
     let mut screen = open_on(ground, config, cx);
-    assert_eq!(screen.until_waits("talk"), id);
+    assert_eq!(screen.until_waits(PAGES[0]), id);
     screen.a_while();
     assert!(!screen.read(|view| view.choosing.is_open()));
-    assert_eq!(screen.counted(), Some(1));
+    assert_eq!(screen.counted(), Some(2));
+    assert_eq!(names(&mut screen), shown);
     assert_eq!(site.looks.load(Ordering::SeqCst), looks, "nobody has asked");
 
-    screen.click("choose talk");
-    screen.until_sheet("talk");
+    screen.press_banner();
+    screen.until_sheet(titles[0]);
     screen.keys("enter");
     assert!(screen.file(id) == *small);
 }
