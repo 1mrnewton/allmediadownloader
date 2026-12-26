@@ -1,0 +1,332 @@
+//! What a manifest says about its sound tracks beyond their names: how many
+//! channels one has, its bitrate, and what tells two of them apart.
+//!
+//! Nothing here is a guess. A number counts as a bitrate only when what is
+//! written around it says so, and a track of which nothing is stated keeps
+//! its fields empty.
+
+use std::collections::HashMap;
+
+use allmedia_types::{Format, FormatKind};
+use url::Url;
+
+use super::{Candidate, codec_kind, joined_note};
+
+/// The bitrates a sound track can have, in kbit/s. A smaller number with a
+/// `k` is a picture's width (`4k`) and a larger one the bitrate of a video.
+const RATES: std::ops::RangeInclusive<u32> = 16..=1536;
+
+/// How a packager names the playlists of its sound tracks: `HLS_AUDIO_128`,
+/// with the kbit/s. The DASH manifest beside them states the same rates.
+const NAMED_BY_RATE: &str = "HLS_AUDIO_";
+
+/// The note of a sound track: its name and its channels, unless the name says
+/// those already.
+pub(super) fn note(name: Option<&str>, channels: Option<u32>) -> Option<String> {
+    let channels = channels.and_then(layout);
+    let is_said = |channels: &String| {
+        let name = name.unwrap_or_default().to_lowercase();
+        name.contains(channels.as_str())
+    };
+    let channels = channels.filter(|channels| !is_said(channels));
+    joined_note([name, channels.as_deref()])
+}
+
+/// The usual words for a number of channels.
+fn layout(channels: u32) -> Option<String> {
+    Some(match channels {
+        0 => return None,
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n} channels"),
+    })
+}
+
+/// What a codec is called, for telling two tracks apart.
+fn codec_name(codec: &str) -> String {
+    let codec = codec.to_ascii_lowercase();
+    match codec.as_str() {
+        "mp4a.40.5" | "mp4a.40.29" => "HE-AAC",
+        "mp4a.40.34" | "mp4a.69" | "mp4a.6b" | "mp3" => "MP3",
+        "ac-3" => "AC-3",
+        "ec-3" => "E-AC-3",
+        "opus" => "Opus",
+        "flac" => "FLAC",
+        "alac" => "ALAC",
+        other if other == "mp4a" || other.starts_with("mp4a.40") => "AAC",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// The bitrate of a track where its name, its link or the id of its group
+/// states it. In a link that is the number after a codec (`/mp4a/128000/`),
+/// or one with its unit in a name that says it is sound (`audio_128k.m3u8`).
+pub(super) fn stated_kbps(name: Option<&str>, url: &Url, group: &str) -> Option<u32> {
+    let in_group = || says_sound(group).then(|| with_unit(group)).flatten();
+    name.and_then(with_unit)
+        .or_else(|| in_link(url))
+        .or_else(in_group)
+}
+
+fn in_link(url: &Url) -> Option<u32> {
+    let parts: Vec<&str> = url.path_segments()?.collect();
+    let after_codec = parts.windows(2).find_map(|pair| {
+        let bits: u32 = match codec_kind(pair[0]) {
+            Some(FormatKind::AudioOnly) => pair[1].parse().ok()?,
+            _ => return None,
+        };
+        Some(bits / 1000).filter(|kbps| RATES.contains(kbps))
+    });
+    let last = parts.last()?;
+    after_codec.or_else(|| named_by_rate(last)).or_else(|| {
+        let mut named = parts.iter().rev().filter(|part| says_sound(part));
+        named.find_map(|part| with_unit(part))
+    })
+}
+
+/// `HLS_AUDIO_128.m3u8`, `HLS_AUDIO_160_K_v4.m3u8`.
+fn named_by_rate(file: &str) -> Option<u32> {
+    let rest = file.strip_prefix(NAMED_BY_RATE)?;
+    let digits = rest.split(['.', '_']).next()?;
+    digits.parse().ok().filter(|kbps| RATES.contains(kbps))
+}
+
+/// Whether one of the words in a name says that it is of sound.
+fn says_sound(text: &str) -> bool {
+    let is_sound = |(_, word): &(usize, &str)| {
+        ["audio", "aac", "sound"]
+            .iter()
+            .any(|one| word.eq_ignore_ascii_case(one))
+    };
+    words(text).iter().any(is_sound)
+}
+
+/// The number of a text that has kbit/s for its unit: `128k`, `128 kbps`,
+/// `160_K`. `None` if there are several and they differ: one of them is
+/// something else.
+fn with_unit(text: &str) -> Option<u32> {
+    let words = words(text);
+    let mut found = None;
+    for (at, pair) in words.windows(2).enumerate() {
+        let [(number_at, number), (unit_at, unit)] = *pair else {
+            continue;
+        };
+        let Ok(kbps) = number.parse::<u32>() else {
+            continue;
+        };
+        let is_unit = match unit.to_ascii_lowercase().as_str() {
+            // These are also sampling rates: 44.1 and 48 kHz.
+            "k" => !matches!(kbps, 44 | 48),
+            "kb" | "kbit" | "kbits" | "kbps" => true,
+            _ => false,
+        };
+        let is_beside = unit_at - (number_at + number.len()) <= 1;
+        let next = words.get(at + 2);
+        let is_whole = next.is_none_or(|(next_at, _)| *next_at > unit_at + unit.len());
+        if !(is_unit && is_beside && is_whole && RATES.contains(&kbps)) {
+            continue;
+        }
+        if found.is_some_and(|other| other != kbps) {
+            return None;
+        }
+        found = Some(kbps);
+    }
+    found
+}
+
+/// The runs of letters and the runs of digits in a text, and where each is.
+fn words(text: &str) -> Vec<(usize, &str)> {
+    let class = |byte: u8| match byte {
+        b'0'..=b'9' => 1,
+        b'a'..=b'z' | b'A'..=b'Z' => 2,
+        _ => 0,
+    };
+    let mut words = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    for end in 1..=bytes.len() {
+        let kind = class(bytes[start]);
+        if end < bytes.len() && class(bytes[end]) == kind {
+            continue;
+        }
+        if kind != 0 {
+            words.push((start, &text[start..end]));
+        }
+        start = end;
+    }
+    words
+}
+
+/// Keeps a track from being taken for its bitrate alone. The selector prefers
+/// the track with more bits, and here only some tracks may state theirs: a
+/// dub that does would win over the main track that does not. So a rate that
+/// is higher than any of the main track's language moves into the note.
+pub(super) fn keep_the_main_track(sounds: &mut [Candidate]) {
+    let Some(main) = sounds.iter().rev().max_by_key(|sound| sound.rank()) else {
+        return;
+    };
+    let (preference, language) = (main.preference, main.format.language.clone());
+    let is_main =
+        |sound: &Candidate| sound.preference == preference && sound.format.language == language;
+    let rates = sounds.iter().filter(|sound| is_main(sound));
+    let highest = rates.filter_map(|sound| sound.format.tbr_kbps).max();
+    for sound in sounds.iter_mut().filter(|sound| !is_main(sound)) {
+        if sound.format.tbr_kbps > highest {
+            let rate = sound.format.tbr_kbps.take();
+            let rate = rate.map(|kbps| format!("{kbps} kbit/s"));
+            sound.format.note = joined_note([sound.format.note.as_deref(), rate.as_deref()]);
+        }
+    }
+}
+
+/// Lets the notes of sound tracks that look the same say what tells them
+/// apart: their codecs, or else the ids of their groups.
+pub(super) fn tell_apart(candidates: &mut [Candidate]) {
+    let codec = |sound: &Candidate| sound.format.acodec.as_deref().map(codec_name);
+    let group = |sound: &Candidate| sound.group.clone();
+    name_equals(candidates, codec);
+    name_equals(candidates, group);
+}
+
+/// Adds `what` to the notes of those tracks that look the same, where it is
+/// not the same for all of them.
+fn name_equals(candidates: &mut [Candidate], what: impl Fn(&Candidate) -> Option<String>) {
+    let looks = |format: &Format| {
+        (
+            format.note.clone(),
+            format.language.clone(),
+            format.tbr_kbps,
+        )
+    };
+    let mut alike: HashMap<_, Vec<usize>> = HashMap::new();
+    for (at, candidate) in candidates.iter().enumerate() {
+        if candidate.format.kind == FormatKind::AudioOnly {
+            alike.entry(looks(&candidate.format)).or_default().push(at);
+        }
+    }
+    for same in alike.into_values() {
+        let words: Vec<_> = same.iter().map(|at| what(&candidates[*at])).collect();
+        if words.iter().all(|word| *word == words[0]) {
+            continue;
+        }
+        for (at, word) in same.into_iter().zip(words) {
+            let note = &mut candidates[at].format.note;
+            *note = joined_note([note.as_deref(), word.as_deref()]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_in_words() {
+        for (name, channels, want) in [
+            (Some("English"), Some(2), Some("English, stereo")),
+            (Some("English"), Some(6), Some("English, 5.1")),
+            (Some("English (5.1)"), Some(6), Some("English (5.1)")),
+            (Some("Stereo"), Some(2), Some("Stereo")),
+            (Some("English"), Some(16), Some("English, 16 channels")),
+            (Some("English"), None, Some("English")),
+            (Some("English"), Some(0), Some("English")),
+            (None, Some(1), Some("mono")),
+            (None, Some(8), Some("7.1")),
+            (None, None, None),
+        ] {
+            assert_eq!(note(name, channels).as_deref(), want, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_with_a_unit() {
+        for (text, want) in [
+            ("English 128k", Some(128)),
+            ("English (128 kbps)", Some(128)),
+            ("320 kbit/s", Some(320)),
+            ("192 kb/s", Some(192)),
+            ("audio_160_K_v4", Some(160)),
+            ("audio-96k-96kbps", Some(96)),
+            // Nothing says what these are.
+            ("128", None),
+            ("audio 0", None),
+            ("audio_2", None),
+            ("English 2 k", None),
+            // A picture, a video's rate, sampling rates.
+            ("4k", None),
+            ("5000k", None),
+            ("48k", None),
+            ("44.1 kHz", None),
+            ("48 kHz", None),
+            ("48 kbps", Some(48)),
+            // One of the two is something else.
+            ("aac_96k_128k", None),
+            // Letters of a code.
+            ("f128k9", None),
+            ("128  k", None),
+            ("é128ké", Some(128)),
+            ("", None),
+            ("99999999999k", None),
+        ] {
+            assert_eq!(with_unit(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn bitrates_in_links() {
+        for (path, want) in [
+            ("/pl/mp4a/128000/token.m3u8", Some(128)),
+            ("/pl/mp4a/32000/token.m3u8", Some(32)),
+            // The part of a video: its start and its end.
+            ("/pl/mp4a/0/3000/128000/token.m4s", None),
+            ("/pl/avc1/128000/token.m3u8", None),
+            ("/pl/mp4a/12/token.m3u8", None),
+            ("/v/HLS_AUDIO_64.m3u8", Some(64)),
+            ("/v/HLS_AUDIO_160_K_v4.m3u8", Some(160)),
+            ("/v/HLS_AUDIO_2.m3u8", None),
+            ("/v/HLS_AUDIO.m3u8", None),
+            ("/v/HLS_128.m3u8", None),
+            ("/v/audio_128k.m3u8", Some(128)),
+            ("/v/audio_128k/index.m3u8", Some(128)),
+            ("/v/aac-lc-96k/index.m3u8", Some(96)),
+            // Nothing says that this number is the sound's.
+            ("/v/audio_128.m3u8", None),
+            ("/show_800k/audio/index.m3u8", None),
+            ("/show_800k/en.m3u8", None),
+            ("/", None),
+        ] {
+            let url = Url::parse(&format!("https://cdn.example{path}")).expect("url");
+            assert_eq!(stated_kbps(None, &url, "a"), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn bitrates_in_the_ids_of_groups() {
+        let url = Url::parse("https://cdn.example/a.m3u8").expect("url");
+        assert_eq!(stated_kbps(None, &url, "audio-64k"), Some(64));
+        assert_eq!(stated_kbps(None, &url, "audio-64"), None);
+        // A group for videos of this rate.
+        assert_eq!(stated_kbps(None, &url, "800k"), None);
+        // The name speaks of the track itself.
+        assert_eq!(stated_kbps(Some("96 kbps"), &url, "audio-64k"), Some(96));
+    }
+
+    #[test]
+    fn names_of_codecs() {
+        for (codec, want) in [
+            ("mp4a.40.2", "AAC"),
+            ("mp4a", "AAC"),
+            ("mp4a.40.5", "HE-AAC"),
+            ("mp4a.40.34", "MP3"),
+            ("ec-3", "E-AC-3"),
+            ("Opus", "Opus"),
+            ("fLaC", "FLAC"),
+            ("mhm1.0x0d", "mhm1.0x0d"),
+        ] {
+            assert_eq!(codec_name(codec), want);
+        }
+    }
+}

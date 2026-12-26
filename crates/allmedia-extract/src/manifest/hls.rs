@@ -7,7 +7,8 @@ use allmedia_types::{Format, FormatKind, Protocol};
 use url::Url;
 
 use super::{
-    Candidate, Codecs, MAX_TEXT, clean_text, finish, fps, is_web, kbps, language, short_side,
+    Candidate, Codecs, MAX_TEXT, NO_SOUND, clean_text, finish, fps, is_web, kbps, language,
+    short_side, sound,
 };
 use crate::util::new_format;
 
@@ -15,8 +16,8 @@ use crate::util::new_format;
 /// variants that name it.
 #[derive(Default)]
 struct Group {
-    /// A rendition has a playlist of its own.
-    linked: bool,
+    /// How many renditions have a playlist of their own.
+    linked: usize,
     /// A rendition is inside the variants' own segments.
     inside: bool,
     /// A variant plays with it.
@@ -25,6 +26,8 @@ struct Group {
     codec: Option<String>,
     /// The bitrate of the best of those variants.
     kbps: u32,
+    /// The bitrate of a variant that plays nothing but a track of this group.
+    sound_kbps: Option<u32>,
 }
 
 impl Group {
@@ -33,7 +36,13 @@ impl Group {
     /// A rendition without a link is in the variants' segments. A stream with
     /// its main language there and only the others apart is not silent.
     fn is_apart(&self) -> bool {
-        self.linked && !self.inside
+        self.linked > 0 && !self.inside
+    }
+
+    /// The bitrate of its track, where a variant states it: one without a
+    /// picture, for a group with a single track.
+    fn stated_kbps(&self) -> Option<u32> {
+        self.sound_kbps.filter(|_| self.linked == 1 && !self.inside)
     }
 }
 
@@ -46,8 +55,10 @@ impl Group {
 ///   when that is apart, because the playlist gives it so.
 /// - A playlist that is listed several times, once with each group of sound
 ///   tracks, is one format.
-/// - A sound track is in the list when a variant plays with it. Its `note` is
-///   its name. The playlist states no bitrate for it.
+/// - A sound track is in the list when a variant plays with it. It has a
+///   bitrate only where one is stated: by a variant that is this sound alone,
+///   by its name, its link or its group's id. Its `note` is its name and its
+///   channels.
 ///
 /// See the [module](super) for ids, order and limits.
 pub fn hls_formats(master: &MasterPlaylist) -> Vec<Format> {
@@ -69,12 +80,13 @@ pub fn hls_formats(master: &MasterPlaylist) -> Vec<Format> {
             // One sound track, listed both ways. The rendition has its name,
             // the variant its bitrate and its codec.
             let sound = &mut sounds[*index].format;
-            sound.tbr_kbps = sound.tbr_kbps.or(candidate.format.tbr_kbps);
+            sound.tbr_kbps = candidate.format.tbr_kbps.or(sound.tbr_kbps);
             sound.acodec = candidate.format.acodec.or(sound.acodec.take());
         } else if seen.insert(&variant.uri) {
             candidates.push(candidate);
         }
     }
+    sound::keep_the_main_track(&mut sounds);
     candidates.append(&mut sounds);
     finish(candidates)
 }
@@ -84,7 +96,7 @@ fn groups(master: &MasterPlaylist) -> HashMap<&str, Group> {
     for rendition in audio(master) {
         let group = groups.entry(&rendition.group_id).or_default();
         match rendition.uri {
-            Some(_) => group.linked = true,
+            Some(_) => group.linked += 1,
             None => group.inside = true,
         }
     }
@@ -92,9 +104,14 @@ fn groups(master: &MasterPlaylist) -> HashMap<&str, Group> {
         let group = variant.audio.as_deref().and_then(|id| groups.get_mut(id));
         if let Some(group) = group {
             group.used = true;
-            group.kbps = group.kbps.max(bitrate(variant).unwrap_or(0));
+            let kbps = bitrate(variant);
+            group.kbps = group.kbps.max(kbps.unwrap_or(0));
+            let codecs = Codecs::of(&variant.codecs);
+            if is_sound(variant, &codecs) {
+                group.sound_kbps = group.sound_kbps.max(kbps);
+            }
             if group.codec.is_none() {
-                group.codec = Codecs::of(&variant.codecs).audio;
+                group.codec = codecs.audio;
             }
         }
     }
@@ -123,7 +140,12 @@ fn sounds<'a>(
             continue;
         }
         at.insert(uri, sounds.len());
+        let name = rendition.name.as_deref().and_then(clean_text);
+        let tbr_kbps = group
+            .stated_kbps()
+            .or_else(|| sound::stated_kbps(name.as_deref(), uri, &rendition.group_id));
         sounds.push(Candidate {
+            group: clean_text(&rendition.group_id),
             preference: match rendition {
                 Rendition { default: true, .. } => 2,
                 Rendition {
@@ -137,7 +159,8 @@ fn sounds<'a>(
                 protocol: Protocol::Hls,
                 acodec: group.codec.clone(),
                 language: language(rendition.language.as_deref()),
-                note: rendition.name.as_deref().and_then(clean_text),
+                note: sound::note(name.as_deref(), rendition.channel_count()),
+                tbr_kbps,
                 ..new_format(sound_id(rendition), uri.clone(), "m4a")
             },
         });
@@ -151,7 +174,7 @@ fn from_variant(variant: &Variant, groups: &HashMap<&str, Group>) -> Candidate {
         .resolution
         .filter(|size| size.width > 0 && size.height > 0);
     let group = variant.audio.as_deref().and_then(|id| groups.get(id));
-    let kind = if codecs.audio.is_some() && codecs.video.is_none() && size.is_none() {
+    let kind = if is_sound(variant, &codecs) {
         FormatKind::AudioOnly
     } else if group.is_some_and(Group::is_apart)
         || (codecs.video.is_some() && codecs.audio.is_none())
@@ -174,6 +197,7 @@ fn from_variant(variant: &Variant, groups: &HashMap<&str, Group>) -> Candidate {
     Candidate {
         preference: 0,
         weight: tbr_kbps.unwrap_or(0),
+        group: None,
         format: Format {
             kind,
             protocol: Protocol::Hls,
@@ -183,9 +207,18 @@ fn from_variant(variant: &Variant, groups: &HashMap<&str, Group>) -> Candidate {
             height,
             fps: fps(variant.frame_rate),
             tbr_kbps,
+            note: (kind == FormatKind::VideoOnly).then(|| NO_SOUND.to_owned()),
             ..new_format(id, variant.uri.clone(), ext)
         },
     }
+}
+
+/// Whether a variant holds nothing but sound.
+fn is_sound(variant: &Variant, codecs: &Codecs) -> bool {
+    let has_size = variant
+        .resolution
+        .is_some_and(|size| size.width > 0 && size.height > 0);
+    codecs.audio.is_some() && codecs.video.is_none() && !has_size
 }
 
 /// The average when it is given: a size worked out from the peak is too big.
@@ -250,6 +283,10 @@ mod tests {
             .collect()
     }
 
+    fn notes(formats: &[Format]) -> Vec<&str> {
+        formats.iter().filter_map(|f| f.note.as_deref()).collect()
+    }
+
     #[test]
     fn kinds_of_variants() {
         use FormatKind::{AudioOnly, Muxed, VideoOnly};
@@ -266,6 +303,8 @@ mod tests {
             let got = &list(&variant(&format!("BANDWIDTH=900000,{attributes}"), "v"))[0];
             assert_eq!((got.kind, got.ext.as_str()), (kind, ext), "{attributes}");
             assert_eq!(got.acodec.is_some(), attributes.contains("mp4a"));
+            let silent = (kind == VideoOnly).then_some("no sound");
+            assert_eq!(got.note.as_deref(), silent, "{attributes}");
         }
     }
 
@@ -343,8 +382,59 @@ mod tests {
         ]
         .concat();
         let formats = list(&text);
-        let notes: Vec<_> = formats.iter().filter_map(|f| f.note.as_deref()).collect();
-        assert_eq!(notes, ["Talk", "Dub", "Main"]);
+        assert_eq!(notes(&formats), ["no sound", "Talk", "Dub", "Main"]);
+    }
+
+    #[test]
+    fn the_bitrate_of_a_sound() {
+        let rates = |text: &[String]| -> Vec<Option<u32>> {
+            let formats = list(&text.concat());
+            let sounds = formats
+                .iter()
+                .filter(|f| f.kind == FormatKind::AudioOnly && f.id.contains("audio"));
+            sounds.map(|f| f.tbr_kbps).collect()
+        };
+        let video = variant(
+            "BANDWIDTH=900000,CODECS=\"avc1,mp4a.40.2\",AUDIO=\"a\"",
+            "v",
+        );
+        let alone = variant(
+            "BANDWIDTH=130000,CODECS=\"mp4a.40.2\",AUDIO=\"a\"",
+            "sound-only",
+        );
+        let one = sound("NAME=\"One\",URI=\"one\"");
+        let two = sound("NAME=\"Two\",URI=\"two\"");
+        // The rate of a video is not that of its sound.
+        assert_eq!(rates(&[one.clone(), video.clone()]), [None]);
+        // A variant of nothing but this sound states it.
+        assert_eq!(
+            rates(&[one.clone(), video.clone(), alone.clone()]),
+            [Some(130)]
+        );
+        // Of which of two tracks, it does not say.
+        assert_eq!(rates(&[one, two, video, alone]), [None, None]);
+    }
+
+    #[test]
+    fn a_dub_does_not_win_by_its_bitrate() {
+        let text = [
+            sound("NAME=\"Main\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"main\""),
+            sound("NAME=\"Dub\",LANGUAGE=\"es\",URI=\"audio_128k\""),
+            sound("NAME=\"Comment\",LANGUAGE=\"en\",URI=\"audio_64k\""),
+            variant("BANDWIDTH=1000000,AUDIO=\"a\"", "v"),
+        ]
+        .concat();
+        let formats = list(&text);
+        assert_eq!(
+            notes(&formats),
+            ["no sound", "Comment, 64 kbit/s", "Dub, 128 kbit/s", "Main"]
+        );
+        assert!(formats[1..].iter().all(|f| f.tbr_kbps.is_none()));
+
+        // Nothing to fear when the main track states a higher one.
+        let text = text.replace("\"main\"", "\"audio_192k\"");
+        let rates: Vec<_> = list(&text)[1..].iter().map(|f| f.tbr_kbps).collect();
+        assert_eq!(rates, [Some(64), Some(128), Some(192)]);
     }
 
     #[test]

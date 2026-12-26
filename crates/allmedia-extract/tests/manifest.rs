@@ -5,8 +5,9 @@ use std::collections::HashSet;
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Extractor, Generic, Selection, Selector, Url,
-    manifest::{MAX_FORMATS, dash_formats, hls_formats, read},
+    manifest::{MAX_FORMATS, NO_SOUND, dash_formats, hls_formats, read},
     types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
+    util::is_noted,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
@@ -252,6 +253,122 @@ fn a_dash_manifest_with_video_and_sound() {
     assert_eq!(
         (dub.ext.as_str(), dub.note.as_deref()),
         ("webm", Some("dub"))
+    );
+}
+
+/// The id, the bitrate, the codec and the note of each sound track.
+type Sound<'a> = (&'a str, Option<u32>, &'a str, &'a str);
+
+fn sounds(formats: &[Format]) -> Vec<Sound<'_>> {
+    let sounds = formats.iter().filter(|f| f.kind == FormatKind::AudioOnly);
+    sounds
+        .map(|f| {
+            let codec = f.acodec.as_deref().unwrap_or_default();
+            let note = f.note.as_deref().unwrap_or_default();
+            (f.id.as_str(), f.tbr_kbps, codec, note)
+        })
+        .collect()
+}
+
+/// How real sites list the sound tracks of a video, one group for each. The
+/// names alone do not tell one from another.
+#[test]
+fn sound_tracks_with_one_name() {
+    let video = |kbps: u32, codec: &str, group: &str| {
+        format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={kbps}000,RESOLUTION=640x360,\
+             CODECS=\"avc1.4d401e,{codec}\",AUDIO=\"{group}\"\nv{kbps}.m3u8\n"
+        )
+    };
+
+    // The number in the path is the bitrate, in bit/s.
+    let mut text = "#EXTM3U\n".to_owned();
+    for (kbps, rate) in [(300, 32), (900, 64), (2500, 128)] {
+        text += &format!(
+            "#EXT-X-MEDIA:NAME=\"Audio\",TYPE=AUDIO,GROUP-ID=\"audio-{rate}000\",\
+             AUTOSELECT=YES,URI=\"/pu/pl/mp4a/{rate}000/token.m3u8\"\n"
+        );
+        text += &video(kbps, "mp4a.40.2", &format!("audio-{rate}000"));
+    }
+    assert_eq!(
+        sounds(&hls(&text)),
+        [
+            ("hls-audio-audio", Some(32), "mp4a.40.2", "Audio"),
+            ("hls-audio-audio-2", Some(64), "mp4a.40.2", "Audio"),
+            ("hls-audio-audio-3", Some(128), "mp4a.40.2", "Audio"),
+        ]
+    );
+
+    // Two generations of one packager, which write kbit/s in the file's name.
+    let text = "#EXTM3U\n\
+        #EXT-X-MEDIA:URI=\"HLS_AUDIO_160_K_v4.m3u8\",TYPE=AUDIO,GROUP-ID=\"audio-0\",\
+        NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES\n\
+        #EXT-X-MEDIA:URI=\"HLS_AUDIO_64_K_v4.m3u8\",TYPE=AUDIO,GROUP-ID=\"audio-1\",\
+        NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES\n"
+        .to_owned()
+        + &video(900, "mp4a.40.2", "audio-0")
+        + &video(300, "mp4a.40.5", "audio-1");
+    assert_eq!(
+        sounds(&hls(&text)),
+        [
+            ("hls-audio-default-2", Some(64), "mp4a.40.5", "Default"),
+            ("hls-audio-default", Some(160), "mp4a.40.2", "Default"),
+        ]
+    );
+    let text = text.replace("_K_v4", "").replace("160", "128");
+    let rates: Vec<_> = sounds(&hls(&text)).iter().map(|s| s.1).collect();
+    assert_eq!(rates, [Some(64), Some(128)]);
+
+    // Channels are stated, and the codecs by the videos. No bitrate is.
+    let mut text = "#EXTM3U\n".to_owned();
+    for (group, channels, codec) in [("a1", 2, "mp4a.40.2"), ("a2", 6, "ac-3"), ("a3", 6, "ec-3")] {
+        text += &format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{group}\",NAME=\"English\",\
+             LANGUAGE=\"en-US\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"{channels}\",\
+             URI=\"{group}/prog_index.m3u8\"\n"
+        );
+        text += &video(2500, codec, group);
+    }
+    assert_eq!(
+        sounds(&hls(&text)),
+        [
+            ("hls-audio-en-us-3", None, "ec-3", "English, 5.1, E-AC-3"),
+            ("hls-audio-en-us-2", None, "ac-3", "English, 5.1, AC-3"),
+            ("hls-audio-en-us", None, "mp4a.40.2", "English, stereo"),
+        ]
+    );
+
+    // Nothing is stated at all: what is left is the id of the group.
+    let text = text
+        .replace("ac-3", "mp4a.40.2")
+        .replace("ec-3", "mp4a.40.2");
+    let text = text
+        .replace(",CHANNELS=\"2\"", "")
+        .replace(",CHANNELS=\"6\"", "");
+    let formats = hls(&text);
+    let notes: Vec<_> = sounds(&formats).iter().map(|s| s.3).collect();
+    assert_eq!(notes, ["English, a3", "English, a2", "English, a1"]);
+}
+
+#[test]
+fn channels_of_a_dash_manifest() {
+    let one = |id: &str, codec: &str, channels: &str| {
+        format!(
+            "<Representation id=\"{id}\" bandwidth=\"128000\" codecs=\"{codec}\">\
+             <AudioChannelConfiguration \
+             schemeIdUri=\"urn:mpeg:dash:23003:3:audio_channel_configuration:2011\" \
+             value=\"{channels}\"/><BaseURL>f</BaseURL></Representation>"
+        )
+    };
+    let tracks = one("1", "mp4a.40.2", "2") + &one("2", "ac-3", "6") + &one("3", "ec-3", "6");
+    let formats = dash(&mpd(&[set("audio/mp4", &tracks)]));
+    assert_eq!(
+        sounds(&formats),
+        [
+            ("dash-3", Some(128), "ec-3", "5.1, E-AC-3"),
+            ("dash-2", Some(128), "ac-3", "5.1, AC-3"),
+            ("dash-1", Some(128), "mp4a.40.2", "stereo"),
+        ]
     );
 }
 
@@ -603,6 +720,42 @@ async fn a_page_with_streams() {
     assert_eq!((info.duration_ms, info.is_live), (Some(10_500), false));
     let again = page(&server).await.expect("media");
     assert_eq!(again, info);
+}
+
+/// A video whose sound is a track of its own says so, whatever it is listed
+/// in. One with its sound in it does not.
+#[tokio::test]
+async fn a_video_without_sound_says_so() {
+    let joined = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,\
+        CODECS=\"avc1.4d401e,mp4a.40.2\"\nlow.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\nhigh.m3u8\n";
+    let whole = set(
+        "video/mp4",
+        &representation("v", r#"bandwidth="800000" codecs="avc1.4d401e,mp4a.40.2""#),
+    );
+    for (manifest, kind, text, silent, with_sound) in [
+        ("/apart.m3u8", HLS, master("s=1"), 4, 0),
+        ("/joined.m3u8", HLS, joined.to_owned(), 0, 2),
+        ("/apart.mpd", DASH, five(""), 3, 0),
+        ("/joined.mpd", DASH, mpd(&[whole]), 0, 1),
+    ] {
+        let markup = format!("<title>Show</title><video src=\"{manifest}\"></video>");
+        let server = serve_pages_logged(vec![
+            Page::new("/watch", "text/html", markup),
+            Page::new(manifest, kind, text),
+        ])
+        .await;
+        let info = page(&server).await.expect("media");
+        let mut found = (0, 0);
+        for f in &info.formats {
+            let says_so = is_noted(f, NO_SOUND);
+            assert_eq!(says_so, f.kind == FormatKind::VideoOnly, "{f:?}");
+            found.0 += usize::from(says_so);
+            found.1 += usize::from(f.kind == FormatKind::Muxed);
+        }
+        assert_eq!(found, (silent, with_sound), "{manifest}");
+    }
 }
 
 #[tokio::test]

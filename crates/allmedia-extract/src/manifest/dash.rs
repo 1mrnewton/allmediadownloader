@@ -6,7 +6,10 @@ use allmedia_dash::{AdaptationSet, ContentType, Manifest, Period, Representation
 use allmedia_types::{Format, FormatKind, Protocol};
 use url::Url;
 
-use super::{Candidate, Codecs, MAX_TEXT, clean_text, finish, fps, kbps, language, real_duration};
+use super::{
+    Candidate, Codecs, MAX_TEXT, NO_SOUND, clean_text, finish, fps, joined_note, kbps, language,
+    real_duration, sound,
+};
 use crate::util::new_format;
 
 /// The longest representation id taken, in bytes. It is kept as written,
@@ -58,6 +61,8 @@ pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
         candidates.push(Candidate {
             preference: u8::from(is_main(set)),
             weight: tbr_kbps.unwrap_or(0),
+            // The format's id shows this one's own.
+            group: None,
             format: Format {
                 kind,
                 protocol: Protocol::Dash,
@@ -74,7 +79,7 @@ pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
                     .content_length
                     .filter(|bytes| *bytes > 0 && others.is_empty()),
                 language: language(set.language.as_deref()),
-                note: note(set),
+                note: note(kind, set, representation),
                 ..new_format(
                     format_id(id),
                     manifest_url.clone(),
@@ -198,11 +203,17 @@ fn is_main(set: &AdaptationSet) -> bool {
     set.roles.iter().any(|role| role == "main")
 }
 
-/// The set's own name, or what it is for when that is not the obvious.
-fn note(set: &AdaptationSet) -> Option<String> {
+/// The set's own name, or what it is for when that is not the obvious. Then
+/// that a video has no sound, or how many channels a sound track has.
+fn note(kind: FormatKind, set: &AdaptationSet, representation: &Representation) -> Option<String> {
     let role = || set.roles.iter().find(|role| *role != "main");
     let label = set.label.as_deref().and_then(clean_text);
-    label.or_else(|| clean_text(role()?))
+    let name = label.or_else(|| clean_text(role()?));
+    match kind {
+        FormatKind::VideoOnly => joined_note([name.as_deref(), Some(NO_SOUND)]),
+        FormatKind::AudioOnly => sound::note(name.as_deref(), representation.channels),
+        FormatKind::Muxed => name,
+    }
 }
 
 /// `dash-` and the representation's id, in characters that need no quoting
