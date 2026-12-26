@@ -384,6 +384,7 @@ export function isLike(master, variant, url) {
   // "film1_720p.m3u8" is a quality of "film1.m3u8", and "film2.m3u8" is the next film.
   const named = mine !== null && startsWithName(first, mine + known.name);
   if (named && !startsWithName(first, theirs + other.name)) return false;
+  if (named && isNext(first, (theirs + other.name).slice(first.name.length), [variant])) return false;
   if (carriesName(first, known) && !carriesName(first, other)) return false;
   // If the known one is called like a sibling as well, its number does not count the videos.
   if (isSibling(first, (theirs ?? other.folder) + other.name) && !isSibling(first, (mine ?? known.folder) + known.name)) return false;
@@ -407,11 +408,22 @@ function carriesName(master, { folder, name }) {
   return !!own && [...folder.split("/"), name].some((part) => part === master.name || startsWithName(master, part) || ownPart(part) === own);
 }
 
-/** Whether a number behind a master's name counts the videos, for a known quality has its size there: "film-2" beside "film_720p". */
+/** The usual bitrates of a sound track. Beside bitrates of a video, "film_64" is no 64th film. */
+const SOUND_RATE = /^(?:24|32|40|48|56|64|80|96)$/;
+
+/**
+ * Whether a number behind a master's name counts the videos, for a known
+ * quality has its size or its bitrate there: "film-2" beside "film_720p".
+ */
 function isNext(master, tail, variants) {
-  const isCounted = (text) => /^\d{1,2}$/.test(wordsOf(text)[0] ?? "");
-  const tails = variants.map(place).filter((one) => one.origin === master.origin && one.folder === master.folder && startsWithName(master, one.name));
-  return tail[0] !== "/" && isCounted(tail) && tails.some(({ name }) => saysSize(name.slice(master.name.length))) && !tails.some(({ name }) => isCounted(name.slice(master.name.length)));
+  const tails = variants.map(place).filter((one) => one.origin === master.origin && one.folder === master.folder && startsWithName(master, one.name)).map(({ name }) => name.slice(master.name.length));
+  const isSized = tails.some(saysSize);
+  const isRated = !isSized && tails.some((one) => wordsOf(one).some((word) => BITRATE.test(word)));
+  const isCounted = (text) => {
+    const word = wordsOf(text)[0] ?? "";
+    return /^\d{1,2}$/.test(word) && !(isRated && SOUND_RATE.test(word));
+  };
+  return tail[0] !== "/" && (isSized || isRated) && isCounted(tail) && !tails.some(isCounted);
 }
 
 /** The length of a master's name if a folder or the name of the playlist `url` begins with it, else 0. */

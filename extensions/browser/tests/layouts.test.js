@@ -311,6 +311,8 @@ describe("a second video beside a master with a known quality is one of its own"
     ["the same name and a number with a size", "/v/film.m3u8", "/v/film_720p.m3u8", "/v/film-2_720p.m3u8"],
     ["another name", "/videos/intro.m3u8", "/videos/intro_720p.m3u8", "/videos/film_720p.m3u8"],
     ["another number", "/videos/film.m3u8", "/videos/film_720.m3u8", "/videos/film-2.m3u8"],
+    ["another number, beside a bare bitrate", "/v/film.m3u8", "/v/film_2500.m3u8", "/v/film-2.m3u8"],
+    ["another number and a bare bitrate", "/v/film.m3u8", "/v/film_2500.m3u8", "/v/film-2_2500.m3u8"],
     ["a name where the known one has a size", "/v/film.m3u8", "/v/720p/index.m3u8", "/v/trailer/index.m3u8"],
     ["a name where the known one has a word", "/v/film.m3u8", "/v/source/index.m3u8", "/v/trailer/index.m3u8"],
     ["a1 where the known one has a size", "/v/film.m3u8", "/v/720p/index.m3u8", "/v/a1/index.m3u8"],
@@ -326,6 +328,18 @@ describe("a second video beside a master with a known quality is one of its own"
   ])("%s", async (_, master, known, second) => {
     for (const gap of GAPS.slice(1)) expect(await play([master, known, second], SOON, gap)).toEqual([2, whole([second])[0]]);
   });
+});
+
+test("a small bitrate beside bigger ones is a sound track, in whichever order they come", async () => {
+  for (const tails of [["2500", "64", "5000"], ["64", "2500", "96"], ["2500", "5000", "96"]]) {
+    const urls = ["film", ...tails.map((tail) => `film_${tail}`)].map((name) => `/v/${name}.m3u8`);
+    for (const gap of [SOON, 4000]) expect(await play(urls, gap, gap, gap)).toEqual([1, HOME + urls[0]]);
+  }
+});
+
+test("after a film with bare bitrates comes the next, with bitrates of its own", async () => {
+  const urls = ["film", "film_2500", "film_5000", "film-2", "film-2_2500"].map((name) => `/v/${name}.m3u8`);
+  for (const next of [4000, 10 * 60_000]) expect(await play(urls, SOON, 45_000, next, SOON)).toEqual([2, `${HOME}/v/film-2.m3u8`]);
 });
 
 describe("a master whose name ends in a number", () => {
