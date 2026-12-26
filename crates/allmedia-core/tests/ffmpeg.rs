@@ -10,7 +10,7 @@ mod support;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
-use allmedia_core::{AddRequest, Change, Core, CoreHandle, JobId, JobState};
+use allmedia_core::{AddRequest, Change, Core, CoreHandle, Ffmpeg, FfmpegProgram, JobId, JobState};
 use allmedia_extract::types::Format;
 use allmedia_testkit::{ServerConfig, serve};
 use support::{av::*, *};
@@ -108,5 +108,49 @@ async fn another_ffmpeg_counts_at_once_and_a_running_job_keeps_its_own() {
     second.has_made(&core, next).await;
     let joined = [&first, &second].map(|program| program.starts("-progress"));
     assert_eq!(joined, [1, 1]);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_told_which_ffmpeg_is_used() {
+    let dir = temp_dir("ffmpeg-told");
+    let usual = dir.join("usual");
+    fs::create_dir_all(&usual).unwrap();
+    let mut cfg = config(&dir);
+    cfg.media = None;
+    cfg.ffmpeg_folders = Some(vec![usual.clone()]);
+    let core = Core::spawn(cfg).await.unwrap();
+    assert_eq!(core.ffmpeg(false).await.unwrap(), Ffmpeg::default());
+
+    // A file that is something else.
+    let other = dir.join("notes.txt");
+    fs::write(&other, "no program").unwrap();
+    let set = |path: PathBuf| core.change_setting(Change::Ffmpeg(Some(path)));
+    set(other.clone()).await.unwrap();
+    let found = core.ffmpeg(false).await.unwrap();
+    assert_eq!(found.used, None);
+    assert_eq!(found.passed_over[0].program, other);
+
+    // One that has been installed since is found by a look that is asked for.
+    let is = |program: &Program| {
+        Some(FfmpegProgram {
+            path: program.0.clone(),
+            version: "7.1".into(),
+        })
+    };
+    let installed = Program::new(&dir, "usual/ffmpeg");
+    assert_eq!(core.ffmpeg(false).await.unwrap().used, None);
+    let found = core.ffmpeg(true).await.unwrap();
+    assert_eq!(found.used, is(&installed));
+    assert_eq!(found.passed_over[0].program, other);
+
+    // The one that is set comes first, and one that is gone is not kept.
+    let own = Program::new(&dir, "own");
+    set(own.0.clone()).await.unwrap();
+    let found = core.ffmpeg(false).await.unwrap();
+    assert_eq!((found.used, found.passed_over.len()), (is(&own), 0));
+    fs::remove_file(&own.0).unwrap();
+    fs::remove_file(&installed.0).unwrap();
+    assert_eq!(core.ffmpeg(true).await.unwrap().used, None);
     core.shutdown().await.unwrap();
 }

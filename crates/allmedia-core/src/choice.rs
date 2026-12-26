@@ -179,6 +179,7 @@ mod tests {
         BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Registry,
         types::{Format, FormatKind, Headers, Protocol},
     };
+    use allmedia_media_ffmpeg::Discovery;
     use allmedia_net::{Net, NetConfig, Url};
 
     use super::*;
@@ -251,7 +252,7 @@ mod tests {
         let mut registry = Registry::new();
         registry.add(site.clone());
         let engine = Engine::new(net.clone());
-        let tools = Tools::new(engine.clone(), net.clone(), None, None);
+        let tools = Tools::new(engine.clone(), net.clone(), None, Discovery::new(), None);
         let media = Media::new(
             ExtractCx::new(net),
             registry,

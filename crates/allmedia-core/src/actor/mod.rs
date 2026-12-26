@@ -73,6 +73,7 @@ use std::{
 
 use allmedia_engine::{Engine, SourceRequest, SpeedMeter};
 use allmedia_extract::ExtractCx;
+use allmedia_media_ffmpeg::Discovery;
 use allmedia_net::{Net, Url};
 use allmedia_settings::{Change, Field, Quality};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
@@ -300,7 +301,14 @@ impl Actor {
         let engine = Engine::new(net.clone());
         engine.global_limit().set_rate(preferences.speed_limit());
         let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
-        let tools = Tools::new(engine.clone(), net.clone(), config.media.clone(), ffmpeg);
+        let places = match config.ffmpeg_folders.clone() {
+            Some(folders) => Discovery::new()
+                .with_search_path(None)
+                .with_folders(folders),
+            None => Discovery::new(),
+        };
+        let given = config.media.clone();
+        let tools = Tools::new(engine.clone(), net.clone(), given, places, ffmpeg);
         // Nobody waits for them here: by the time a page has been read they
         // are there, as a rule.
         tools.look();
@@ -494,6 +502,13 @@ impl Actor {
             Command::SetFolder(id, folder, reply) => {
                 let _ = reply.send(self.set_folder(id, folder).await);
             }
+            Command::Ffmpeg(look_again, reply) => {
+                if look_again && let Some(tools) = self.media.tools().anew() {
+                    self.media.set_tools(tools);
+                }
+                let tools = self.media.tools().clone();
+                tokio::spawn(async move { reply.send(tools.kit().await.ffmpeg.clone()) });
+            }
             Command::Settings(reply) => {
                 let _ = reply.send(self.preferences.saved().clone());
             }
@@ -573,7 +588,7 @@ impl Actor {
     /// Looks for ffmpeg again if there was none: it can have been installed
     /// since. For a job that is of no use without it.
     fn look_for_ffmpeg(&mut self) {
-        if let Some(tools) = self.media.tools().again() {
+        if let Some(tools) = self.media.tools().if_missing() {
             self.media.set_tools(tools);
         }
     }
