@@ -140,6 +140,13 @@ async fn a_state_that_nobody_looked_at_stays_as_it_was() {
     let given = giver.add(asked).unwrap();
     assert_eq!(given.resume_state().await.unwrap(), state);
     assert_eq!(given.stop().await.unwrap(), state);
+    // Nor is it lost when the end comes in the middle of the first look.
+    for _ in 0..10 {
+        let mut asked = request(&torrent, &folder);
+        asked.resume = state.clone();
+        let given = giver.add(asked).unwrap();
+        assert_eq!(given.stop().await.unwrap(), state);
+    }
     stop([giver]).await;
 }
 

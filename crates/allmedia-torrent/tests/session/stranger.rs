@@ -101,6 +101,7 @@ pub(crate) struct Strangers {
 impl Strangers {
     pub(crate) async fn start<F>(
         info_hash: InfoHash,
+        reserved: Reserved,
         behaviour: impl Fn(Stranger) -> F + Send + 'static,
     ) -> Self
     where
@@ -115,7 +116,7 @@ impl Strangers {
             let mut peers = JoinSet::new();
             while let Ok((socket, _)) = listener.accept().await {
                 count.fetch_add(1, Ordering::Relaxed);
-                if let Some(peer) = Stranger::greet(socket, info_hash, FAST).await {
+                if let Some(peer) = Stranger::greet(socket, info_hash, reserved).await {
                     peers.spawn(behaviour(peer));
                 }
             }

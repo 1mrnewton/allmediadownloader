@@ -56,9 +56,9 @@ async fn a_download_among_bad_peers() {
     let torrent = Torrent::single("film.mkv", 64 * KIB, 8 * MIB);
     let info_hash = torrent.info.info_hash();
     let (giver, _, _folder) = seed(&torrent, |request| request.up = rate(3 * MIB)).await;
-    let liar = Strangers::start(info_hash, lies).await;
-    let silent = Strangers::start(info_hash, never_answers).await;
-    let babbler = Strangers::start(info_hash, babbles).await;
+    let liar = Strangers::start(info_hash, FAST, lies).await;
+    let silent = Strangers::start(info_hash, FAST, never_answers).await;
+    let babbler = Strangers::start(info_hash, FAST, babbles).await;
 
     let folder = Folder::new();
     let taker = Session::start(impatient()).await.unwrap();
@@ -448,7 +448,7 @@ async fn a_slow_disk_makes_the_peers_wait() {
 async fn a_seed_that_goes_silent_is_replaced() {
     let torrent = Torrent::single("a", 32 * KIB, MIB);
     let info_hash = torrent.info.info_hash();
-    let silent = Strangers::start(info_hash, never_answers).await;
+    let silent = Strangers::start(info_hash, FAST, never_answers).await;
     let taker = host(&torrent, false, impatient()).await;
     let taken = taker.torrents().remove(0);
     let first = [silent.address];
@@ -461,4 +461,80 @@ async fn a_seed_that_goes_silent_is_replaced() {
     downloaded(&taken).await;
     drop(silent);
     stop([giver, taker]).await;
+}
+
+/// Peers that know nothing but the first version of the protocol, and keep
+/// to it.
+#[tokio::test]
+async fn plain_old_peers_are_served_and_serve() {
+    let torrent = Arc::new(Torrent::single("a", 64 * KIB, MIB + 5));
+    let info_hash = torrent.info.info_hash();
+    let whole = Bitfield::all(torrent.info.piece_count() as u32);
+
+    let session = host(&torrent, true, config()).await;
+    let mut peer = Stranger::connect(address(&session), info_hash, Reserved::NONE)
+        .await
+        .unwrap();
+    let theirs = peer.hear(|message| match message {
+        Message::Bitfield(bytes) => Some(bytes.to_vec()),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(theirs.await.unwrap(), whole.as_bytes());
+    peer.say(Message::Interested).await;
+    peer.hear(|message| matches!(message, Message::Unchoke).then_some(()))
+        .await
+        .unwrap();
+    for block in torrent.pieces().flat_map(|piece| torrent.blocks(piece)) {
+        peer.say(Message::Request(block)).await;
+        let data = peer.hear(|message| match message {
+            Message::Piece { index, begin, data } => {
+                assert_eq!((index, begin), (block.index, block.begin));
+                Some(data.to_vec())
+            }
+            other => panic!("{other:?}"),
+        });
+        assert!(data.await.unwrap() == torrent.data_of(block));
+    }
+    stop([session]).await;
+
+    let source = torrent.clone();
+    let gives = move |mut peer: Stranger| {
+        let (torrent, whole) = (source.clone(), whole.clone());
+        async move {
+            peer.say(Message::Bitfield(whole.as_bytes())).await;
+            peer.hear(|message| matches!(message, Message::Interested).then_some(()))
+                .await
+                .unwrap();
+            let mut given = 0;
+            peer.say(Message::Unchoke).await;
+            let request = |message: Message<'_>| match message {
+                Message::Request(block) => Some(block),
+                _ => None,
+            };
+            while let Some(block) = peer.hear(request).await {
+                given += 1;
+                // Now and then it has enough, and forgets what was asked.
+                if given % 20 == 0 {
+                    peer.say(Message::Choke).await;
+                    peer.say(Message::Unchoke).await;
+                    continue;
+                }
+                let piece = Message::Piece {
+                    index: block.index,
+                    begin: block.begin,
+                    data: torrent.data_of(block),
+                };
+                peer.say(piece).await;
+            }
+        }
+    };
+    let giver = Strangers::start(info_hash, Reserved::NONE, gives).await;
+    let taker = host(&torrent, false, impatient()).await;
+    let taken = taker.torrents().remove(0);
+    let peers = [giver.address];
+    taken.add_peers(PeerSource::Caller, peers).await.unwrap();
+    downloaded(&taken).await;
+    println!("{} bytes wasted", taken.stats().wasted);
+    drop(giver);
+    stop([taker]).await;
 }

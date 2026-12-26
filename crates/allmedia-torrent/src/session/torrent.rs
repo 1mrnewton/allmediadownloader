@@ -147,8 +147,10 @@ pub(super) struct Torrent {
 
     disk: Disk<Special>,
     checks: u64,
-    /// What an earlier run knew. Taken by the first check.
+    /// What an earlier run knew. It holds until the storage has heard of it,
+    /// in the first check.
     saved: Vec<u8>,
+    has_looked: Arc<AtomicBool>,
     /// Not before the first check, and not after a failure.
     swarm: Option<Swarm>,
     /// The pieces that the chosen files need, and how many bytes they have.
@@ -230,6 +232,7 @@ impl Torrent {
             upload_slots: request.upload_slots,
             checks: 0,
             saved: saved.storage,
+            has_looked: Arc::default(),
             swarm: None,
             wanted: Bitfield::none(pieces),
             bytes_wanted: 0,
@@ -348,20 +351,24 @@ impl Torrent {
         let number = check.number;
         let selection = selection(&check.files);
         let (progress, cancel) = (check.progress.clone(), check.cancel.clone());
-        // Later ones know from the storage what the earlier ones have found.
-        let saved = (number == 1).then(|| std::mem::take(&mut self.saved));
+        let (saved, has_looked) = (self.saved.clone(), self.has_looked.clone());
         self.disk.alone(move |storage| {
             let found = || {
                 storage.get().set_selection(selection)?;
-                let saved = match saved {
-                    Some(saved) => saved,
-                    None => storage.save()?,
+                // A later check goes on where an earlier one was broken off.
+                let saved = match has_looked.load(Ordering::Relaxed) {
+                    true => storage.save()?,
+                    false => saved,
                 };
                 let mut note = |at: storage::CheckProgress| {
                     progress[0].store(at.done, Ordering::Relaxed);
                     progress[1].store(at.total, Ordering::Relaxed);
                 };
-                let have = storage.resume(&saved, &mut note, &cancel)?;
+                let have = storage.resume(&saved, &mut note, &cancel);
+                if matches!(have, Ok(_) | Err(storage::Error::Cancelled)) {
+                    has_looked.store(true, Ordering::Relaxed);
+                }
+                let have = have?;
                 let wanted = storage.get().wanted();
                 Ok(Found { have, wanted })
             };
@@ -530,9 +537,8 @@ impl Torrent {
             seeding: self.seeding,
             storage: self.saved.clone(),
         };
-        if self.checks == 0 {
-            // Nobody has looked at the files, so what the last run knew
-            // still holds.
+        if !self.has_looked.load(Ordering::Relaxed) {
+            // Nobody has looked at the files.
             let _ = answer.send(Ok(state.to_bytes(info_hash)));
             return;
         }
@@ -824,14 +830,16 @@ impl Torrent {
                     Err(error) => self.fail(error.into()),
                 }
             }
-            Done::Read { peer, result } => match result {
-                Ok(blocks) => {
-                    if let Some(swarm) = &mut self.swarm {
-                        swarm.filled(peer, blocks);
-                    }
+            Done::Read { peer, result } => {
+                // After a failure this is old news.
+                let Some(swarm) = &mut self.swarm else {
+                    return;
+                };
+                match result {
+                    Ok(blocks) => swarm.filled(peer, blocks),
+                    Err(error) => self.fail(error.into()),
                 }
-                Err(error) => self.fail(error.into()),
-            },
+            }
             Done::Other(Special::Checked(number, result)) => self.checked(number, result),
             Done::Other(Special::Selected(result)) => self.chosen(result),
             Done::Other(Special::Synced(Err(error))) => self.fail(error.into()),

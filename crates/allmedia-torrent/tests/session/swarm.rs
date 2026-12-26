@@ -2,11 +2,14 @@
 
 use std::time::Duration;
 
+use allmedia_torrent::InfoHash;
+use allmedia_torrent::bencode::Item;
 use allmedia_torrent::session::{Error, PeerSource, TorrentRequest, TorrentState};
 use allmedia_torrent::storage::{MemoryStorage, Selection, Storage};
 use tokio::time::Instant;
 
 use crate::storage_support::{Folder, Torrent};
+use crate::stranger::{FAST, Stranger};
 use crate::support::*;
 
 /// Files of all sizes in pieces of 32 KiB: none in one, two in one piece,
@@ -258,7 +261,7 @@ async fn both_dial_at_the_same_moment() {
 
 #[tokio::test]
 async fn dropping_a_session_leaves_nothing_behind() {
-    let torrent = Torrent::single("film.mkv", 64 * KIB, 4 * 1024 * KIB);
+    let torrent = Torrent::single("dropped", 64 * KIB, 4 * 1024 * KIB);
     let (giver, _, _folder) = seed(&torrent, |request| request.up = rate(1024 * KIB)).await;
     let folder = Folder::new();
     let taker = session().await;
@@ -271,7 +274,67 @@ async fn dropping_a_session_leaves_nothing_behind() {
     assert_no_tasks(0).await;
     assert!(matches!(handle.downloaded().await, Err(Error::Stopped)));
     assert!(matches!(handle.stop().await, Err(Error::Stopped)));
+    // Another test may have one of the ports by now, but not this torrent.
     for address in addresses {
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        let info_hash = torrent.info.info_hash();
+        assert!(Stranger::connect(address, info_hash, FAST).await.is_none());
     }
+}
+
+#[tokio::test]
+async fn several_torrents_share_a_port() {
+    let torrents: Vec<Torrent> = (1..=4)
+        .map(|number| Torrent::single(&format!("file {number}"), 32 * KIB, number * 200 * KIB))
+        .collect();
+    let (giver, taker) = (session().await, session().await);
+    let (there, here) = (Folder::new(), Folder::new());
+    let mut handles = Vec::new();
+    for torrent in &torrents {
+        torrent.save(&there.root());
+        giver.add(request(torrent, &there)).unwrap();
+        let mut request = request(torrent, &here);
+        request.peers.push(address(&giver));
+        handles.push(taker.add(request).unwrap());
+    }
+    assert_eq!(taker.torrents().len(), 4);
+    for (handle, torrent) in handles.iter().zip(&torrents) {
+        downloaded(handle).await;
+        assert_eq!(handle.info_hash(), torrent.info.info_hash());
+    }
+    assert_eq!(taker.stop().await.len(), 4);
+    stop([giver]).await;
+    for torrent in &torrents {
+        let path = here.root().join(torrent.info.name());
+        assert!(std::fs::read(path).unwrap() == torrent.data);
+    }
+}
+
+#[tokio::test]
+async fn a_private_torrent_takes_no_address_from_strangers() {
+    let info = Item::dict([
+        ("length", Item::from(3)),
+        ("name", Item::from("a")),
+        ("piece length", Item::from(16_384)),
+        ("pieces", Item::from(InfoHash::of(b"abc").as_bytes())),
+        ("private", Item::from(1)),
+    ]);
+    let bytes = Item::dict([("info", info)]).encode();
+    let metainfo = allmedia_torrent::Metainfo::from_bytes(&bytes).unwrap();
+    let storage = MemoryStorage::new(metainfo.info(), Selection::all()).unwrap();
+    let session = session().await;
+    let request = TorrentRequest::new(metainfo, std::sync::Arc::new(storage));
+    let handle = session.add(request).unwrap();
+    let nobody = |port: u16| [std::net::SocketAddr::from(([127, 0, 0, 1], port))];
+    for source in [PeerSource::Dht, PeerSource::PeerExchange] {
+        handle.add_peers(source, nobody(1)).await.unwrap();
+    }
+    handle.peers().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(handle.stats().addresses, 0);
+    handle
+        .add_peers(PeerSource::Tracker, nobody(1))
+        .await
+        .unwrap();
+    until(&handle, "known", |stats| stats.addresses == 1).await;
+    stop([session]).await;
 }

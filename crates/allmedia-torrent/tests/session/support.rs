@@ -130,12 +130,10 @@ pub(crate) async fn assert_no_tasks(own: usize) {
     panic!("{} tasks are left", alive() - own);
 }
 
-/// Stops them all. No task is left, and nobody listens.
+/// Stops them all. No task is left, and with them all sockets are gone.
 pub(crate) async fn stop(sessions: impl IntoIterator<Item = Session>) {
     for session in sessions {
-        let address = session.local_addr();
         timeout(LIMIT, session.stop()).await.unwrap();
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
         assert!(session.torrents().is_empty());
     }
     assert_no_tasks(0).await;

@@ -16,6 +16,9 @@ mod servers;
 #[path = "storage/support.rs"]
 #[allow(dead_code, reason = "each test file uses its own part of this")]
 mod storage_support;
+#[path = "session/stranger.rs"]
+#[allow(dead_code, reason = "each test file uses its own part of this")]
+mod stranger;
 #[path = "session/support.rs"]
 #[allow(dead_code, reason = "each test file uses its own part of this")]
 mod support;
