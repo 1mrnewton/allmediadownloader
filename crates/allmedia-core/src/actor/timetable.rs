@@ -35,7 +35,8 @@ impl Entry {
 
     /// What keeps it in the queue, if that is the time of day.
     pub(super) fn scheduled(&self, timetable: &Timetable) -> Option<Scheduled> {
-        let is_free = !self.is_waiting() || self.meta.start_now || self.is_to_ask(timetable);
+        let is_free =
+            !self.is_waiting() || self.meta.is_free_of_times() || self.is_to_ask(timetable);
         timetable.scheduled().filter(|_| !is_free)
     }
 
@@ -148,8 +149,8 @@ impl Actor {
 
     /// Whether this is not the time for the download of this job.
     pub(super) fn is_out_of_time(&self, id: JobId) -> bool {
-        let is_started = |entry: &Entry| entry.meta.start_now;
-        !self.timetable.is_open() && !self.jobs.get(&id).is_some_and(is_started)
+        let is_free = |entry: &Entry| entry.meta.is_free_of_times();
+        !self.timetable.is_open() && !self.jobs.get(&id).is_some_and(is_free)
     }
 
     /// Everything about a job was found out before its time. It waits in the
@@ -181,11 +182,13 @@ impl Actor {
     }
 
     /// The user has paused the job, and with that taken back that they had
-    /// started it outside of the times.
+    /// started it, or its list, outside of the times.
     pub(super) async fn forget_start_now(&mut self, id: JobId) {
         if let Some(entry) = self.jobs.get_mut(&id)
-            && std::mem::take(&mut entry.meta.start_now)
+            && entry.meta.is_free_of_times()
         {
+            entry.meta.start_now = false;
+            entry.meta.any_time = false;
             self.save_meta(id).await;
         }
     }

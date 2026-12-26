@@ -110,9 +110,19 @@ pub(crate) struct JobMeta {
     /// ([`crate::CoreHandle::start_now`]), and not paused it since.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) start_now: bool,
+    /// It is an item of a list that the user has started like that, and not
+    /// paused since. The times are nothing to it either, but it waits for a
+    /// free slot: a list can have thousands of items.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) any_time: bool,
 }
 
 impl JobMeta {
+    /// Whether it runs whatever the time is, because the user said so.
+    pub(crate) fn is_free_of_times(&self) -> bool {
+        self.start_now || self.any_time
+    }
+
     /// Reads what [`JobMeta::to_json`] wrote. Unknown fields are ignored and
     /// missing ones are empty. A field that cannot be read is empty too and
     /// logged, and so is the whole text if it is not a JSON object: a job
@@ -160,6 +170,7 @@ impl JobMeta {
             wanted_name: field(id, &mut map, "wanted_name"),
             sort_in: field(id, &mut map, "sort_in"),
             start_now: field(id, &mut map, "start_now").unwrap_or_default(),
+            any_time: field(id, &mut map, "any_time").unwrap_or_default(),
         }
     }
 
@@ -247,6 +258,7 @@ mod tests {
             wanted_name: Some("clip.mp4".into()),
             sort_in: Some("/home/ama/Downloads".into()),
             start_now: true,
+            any_time: true,
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

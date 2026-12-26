@@ -14,7 +14,7 @@ use allmedia_core::{
         Category, Days, Slot, Time, WhenAllDone, WhenDone, read_sites, read_types, standard,
     },
 };
-use allmedia_extract::types::Format;
+use allmedia_extract::{Url, types::Format};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::{clock::Fed, *};
 use tokio::sync::broadcast::Receiver;
@@ -411,6 +411,90 @@ async fn what_the_user_paused_starts_only_when_the_user_says_so() {
     core.resume(ids[1]).await.unwrap();
     assert!(waits_until(&job(&core, ids[1]).await, evening));
     core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_is_started_by_hand_runs_to_its_end_a_few_at_a_time() {
+    const ITEMS: usize = 5;
+    const AT_ONCE: usize = 2;
+    let running = |jobs: &[JobView]| jobs.iter().filter(|j| j.state.is_active()).count();
+    // With and without a choice of its items. The first item is a list too.
+    for (name, chooses) in [("start-list", false), ("start-chosen-list", true)] {
+        let dir = temp_dir(name);
+        let server = serve(ServerConfig::new(300 * KIB)).await;
+        let mut gates = Vec::new();
+        let mut links = Vec::new();
+        for i in 0..ITEMS {
+            let path = format!("/{i}.bin");
+            server.add_file(&path, 300 * KIB, "\"f\"");
+            gates.push(server.hold(&path, 100 * KIB as u64));
+            links.push(server.url_for(&path));
+        }
+        let site = Site::new(move |url| {
+            let inner = Url::parse("https://site.example/watch/inner").unwrap();
+            let (inside, rest) = links.split_at(2);
+            let entries = match url.path().ends_with("inner") {
+                true => inside.iter().map(link).collect(),
+                false => std::iter::once(&inner).chain(rest).map(link).collect(),
+            };
+            list(url, Some("All"), entries)
+        });
+        let clock = Fed::new(MONDAY + 9 * HOUR, berlin);
+        let mut cfg = by(&clock, &dir);
+        cfg.extractors = site.registry();
+        cfg.max_active = Some(AT_ONCE);
+        cfg.database = Some(dir.join("amd.sqlite3"));
+        let core = outside_of_the_times(cfg.clone()).await;
+        let request = AddRequest {
+            ask: if chooses { Ask::Always } else { Ask::Never },
+            // Until it is started by hand nothing is to happen.
+            paused: true,
+            ..AddRequest::new("https://site.example/watch/all")
+        };
+        let id = core.add(request).await.unwrap();
+        core.start_now(id).await.unwrap();
+        if chooses {
+            wait_for(&core, id, "the question", |j| j.details.awaiting_choice).await;
+            let choice = Choice::Items {
+                items: (0..ITEMS - 1).collect(),
+                selector: None,
+            };
+            core.choose(id, choice).await.unwrap();
+        }
+        let is_begun = |jobs: &[JobView]| {
+            let begun = |j: &&JobView| j.state == JobState::Downloading && j.downloaded > 0;
+            jobs.len() == ITEMS && jobs.iter().filter(begun).count() == AT_ONCE
+        };
+        let jobs = wait_for_list(&core, "the first items", is_begun).await;
+        assert_eq!(running(&jobs), AT_ONCE, "{jobs:#?}");
+        // The others wait for a slot, and not for the evening.
+        assert!(jobs.iter().all(|j| !j.details.scheduled), "{jobs:#?}");
+
+        // The evening begins and ends, and the app is started again.
+        clock.pass_to(MONDAY + 23 * HOUR).await;
+        assert!(is_begun(&core.list().await.unwrap()));
+        core.shutdown().await.unwrap();
+        let core = Core::spawn(cfg).await.unwrap();
+        wait_for_list(&core, "going on", is_begun).await;
+
+        // One that is paused goes by the times again.
+        let last = jobs[ITEMS - 1].id;
+        core.pause(last).await.unwrap();
+        core.resume(last).await.unwrap();
+        let tomorrow = Some(MONDAY + DAY + 20 * HOUR);
+        assert!(waits_until(&job(&core, last).await, tomorrow));
+        for gate in gates {
+            gate.open();
+        }
+        let is_over = |jobs: &[JobView]| {
+            assert!(running(jobs) <= AT_ONCE, "{jobs:#?}");
+            let done = jobs.iter().filter(|j| j.state == JobState::Completed);
+            done.count() == ITEMS - 1
+        };
+        let jobs = wait_for_list(&core, "all but that one", is_over).await;
+        assert!(waits_until(&jobs[ITEMS - 1], tomorrow));
+        core.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

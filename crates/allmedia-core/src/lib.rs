@@ -796,6 +796,10 @@ impl CoreHandle {
     /// after a failure and a restart too, unless it is paused. After that it
     /// goes by the times like the others.
     ///
+    /// The items of a list that is started like this don't go by the times
+    /// either. But each waits for its turn, for a list can be long: no more
+    /// of them start than are to run at once.
+    ///
     /// A job that is paused or has failed is resumed with this. One that runs
     /// is not stopped any more when the time is over.
     /// [`CoreError::NotAllowed`] for one that is complete or waits for a
