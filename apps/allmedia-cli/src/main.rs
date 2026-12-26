@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             ui::message(format_args!("error: {e}\n\nRun `amd --help` for usage."));
-            return ExitCode::from(2);
+            return ExitCode::from(Stop::usage(e).code());
         }
     };
     let result = match command {
