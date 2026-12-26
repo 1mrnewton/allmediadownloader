@@ -265,3 +265,131 @@ impl Actor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+        },
+        time::Duration,
+    };
+
+    use allmedia_settings::{Change, Days, Limit, Slot, Time};
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::{Clock, CoreConfig};
+
+    /// Shows UTC, and never wakes anybody: the test looks by itself.
+    #[derive(Debug, Default)]
+    struct Shown(AtomicI64);
+
+    impl Clock for Shown {
+        fn now(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn offset(&self, _: i64) -> i32 {
+            0
+        }
+        fn sleep(&self, _: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_smaller_of_the_two_limits_is_in_force_after_every_change() {
+        const KB: u64 = 1024;
+        let clock = Arc::new(Shown::default());
+        let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
+        config.clock = clock.clone();
+        let mut actor = Actor::load(config, broadcast::channel(16).0).await.unwrap();
+        let slot = |start, stop, limit| Slot {
+            days: Days::EVERY,
+            start: Time::parse(start).unwrap(),
+            stop: Time::parse(stop).unwrap(),
+            limit,
+        };
+        let general = |on, kbs| Change::LimitDownload(Limit { on, kbs });
+        let rows = vec![
+            slot("01:00", "02:00", Some(500)),
+            slot("02:00", "03:00", Some(2000)),
+            slot("03:00", "04:00", None),
+        ];
+        let at = |hour: i64| (Some(hour), None);
+        let set = |change| (None, Some(change));
+        // Either the clock shows another hour, or a setting is changed.
+        for (step, ((hour, change), limit)) in [
+            // No schedule yet, and no limit.
+            (at(1), 0),
+            (set(general(true, 900)), 900),
+            (set(Change::Times(rows)), 900),
+            (set(Change::Scheduled(true)), 500),
+            (at(2), 900),
+            (at(3), 900),
+            // Outside of the times it is for what was started by hand.
+            (at(5), 900),
+            (set(general(false, 900)), 0),
+            (at(1), 500),
+            (at(2), 2000),
+            (at(3), 0),
+            (set(general(true, 3000)), 3000),
+            (at(2), 2000),
+            (set(general(true, 1000)), 1000),
+            (set(general(true, 2000)), 2000),
+            (set(Change::Scheduled(false)), 2000),
+            (at(1), 2000),
+            (set(Change::Scheduled(true)), 500),
+            (
+                set(Change::Times(vec![slot("01:00", "02:00", Some(100))])),
+                100,
+            ),
+            (set(Change::Times(vec![])), 2000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(hour) = hour {
+                clock.0.store(hour * 60 * 60, Ordering::SeqCst);
+                actor.look_at_the_clock().await;
+            }
+            if let Some(change) = change {
+                actor.change_setting(change).await.unwrap();
+            }
+            let in_force = actor.engine.global_limit().rate();
+            assert_eq!(in_force, limit * KB, "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_named_by_what_is_known_of_it() {
+        let expected = |link: &str, name: Option<&str>, label: Option<&str>| {
+            let mut rec = JobRecord::new(link, "/");
+            rec.filename = name.map(str::to_owned);
+            let format = label.map(|label| crate::FormatPick {
+                ids: vec![],
+                label: label.into(),
+            });
+            let meta = JobMeta {
+                format,
+                ..JobMeta::default()
+            };
+            expected_name(&rec, &meta)
+        };
+        let page = "https://a.example/watch/file.html";
+        assert_eq!(expected(page, None, None), "file.html");
+        for (label, name) in [
+            ("1080p mp4", "media.mp4"),
+            ("1080p webm, no sound", "media.webm"),
+            ("audio m4a", "media.m4a"),
+            ("", "file.html"),
+        ] {
+            assert_eq!(expected(page, None, Some(label)), name);
+        }
+        assert_eq!(expected(page, Some("a.zip"), Some("720p mp4")), "a.zip");
+    }
+}
