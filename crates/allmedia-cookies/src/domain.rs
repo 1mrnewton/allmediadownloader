@@ -113,7 +113,9 @@ pub(crate) fn site_of(domain: &str) -> &str {
 /// what is left would be another site: `www.localhost` is one of its own.
 pub(crate) fn named(site: &str) -> Option<String> {
     let site = site.trim();
-    let url = if site.contains("://") {
+    // Further back, `://` is part of the page's address: a link in its query.
+    let (start, rest) = site.split_at(site.find(['/', '?', '#']).unwrap_or(site.len()));
+    let url = if start.ends_with(':') && rest.starts_with("//") {
         Url::parse(site)
     } else {
         Url::parse(&format!("http://{}", site.trim_start_matches('.')))
@@ -263,6 +265,12 @@ mod tests {
             ("www.localhost:8080", "www.localhost"),
             ("http://a.www.localhost/", "a.www.localhost"),
             ("www.www.localhost", "www.localhost"),
+            // The one it leads to is not meant.
+            ("example.com/?next=https://evil.test/", "example.com"),
+            ("example.com?next=https://evil.test/", "example.com"),
+            ("example.com#https://evil.test/", "example.com"),
+            ("localhost:8080//a://b", "localhost"),
+            ("https://example.com/?next=http://evil.test/", "example.com"),
             // A site that is called that.
             ("www.com", "www.com"),
         ] {
@@ -277,6 +285,7 @@ mod tests {
             "https://",
             "two words",
             "data:,a",
+            "://example.com",
         ] {
             assert_eq!(named(typed), None, "{typed}");
         }
