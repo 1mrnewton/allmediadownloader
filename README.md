@@ -42,6 +42,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-media-parity` | Test suite: the same jobs through both media backends, outputs compared |
 | `crates/allmedia-torrent` | BitTorrent: `.torrent` files, magnet links, trackers, the peer protocol, pieces on disk |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
+| `crates/allmedia-thumbs` | Fetches thumbnails safely and keeps them in a folder with a cap |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
 | `crates/allmedia-ipc` | One running app: a lock and a local socket that hands links to it |
 | `crates/allmedia-cookies` | Cookies you hand over, per site: `cookies.txt` files and a small jar |
