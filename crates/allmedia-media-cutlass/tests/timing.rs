@@ -1098,6 +1098,11 @@ fn pieces_of(fixture: &str, clips: &[Clip]) -> (Pieces, Vec<usize>) {
 /// was there.
 fn off(name: &str, fixture: &str, clips: &[Clip]) -> Vec<(f64, f64)> {
     let (pieces, sounds) = pieces_of(fixture, clips);
+    off_in(name, &pieces, sounds, clips)
+}
+
+/// The same of clips that are pieces already.
+fn off_in(name: &str, pieces: &Pieces, sounds: Vec<usize>, clips: &[Clip]) -> Vec<(f64, f64)> {
     let dir = support::scratch(name);
     let output = pieces.join(&dir);
     let output = output.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1350,6 +1355,98 @@ fn clips_of_any_pace_and_on_any_clock_stay_in_step() {
     }
     each(&cases, |(number, fixture, clips)| {
         stay_in_step(&format!("ts-any-{number}-{fixture}"), fixture, clips);
+    });
+}
+
+/// The same for clips that have all sound of a piece in one PES packet.
+fn stay_in_step_gathered(name: &str, fixture: &str, clips: &[Clip]) {
+    let (mut pieces, sounds) = pieces_of(fixture, clips);
+    pieces.gather_sound();
+    for (at, off) in off_in(name, &pieces, sounds, clips) {
+        assert!(
+            off.abs() < 0.1,
+            "{name}: the picture at {at} is off by {off}"
+        );
+    }
+}
+
+#[test]
+fn a_clip_with_its_sound_in_one_packet_stays_with_it() {
+    let mut cases = Vec::new();
+    for fixture in ["plain", "h264", "hevc"] {
+        for seconds in [0.2, 0.5, 1.0, 2.0, 4.0, 6.0] {
+            for clock in [1.4, 30.0, 51.4, 4000.0] {
+                for early in [false, true] {
+                    cases.push((fixture, seconds, clock, early));
+                }
+            }
+        }
+    }
+    each(&cases, |(fixture, seconds, clock, early)| {
+        let clip = |length, clock| Clip {
+            pictures: moving(0.0, length),
+            end: length,
+            clock,
+            long: if length < 6.0 { f64::MAX } else { 2.0 },
+            ahead: 0.0,
+            early: *early,
+        };
+        let short = || clip(*seconds, *clock);
+        for (place, clips) in [
+            ("before", vec![short(), clip(6.0, 1.4)]),
+            ("after", vec![clip(6.0, 1.4), short()]),
+            (
+                "between",
+                vec![clip(6.0, 1.4), short(), clip(6.0, 7.4), clip(6.0, 13.4)],
+            ),
+            // The main clip has gone on in the meantime.
+            (
+                "instead",
+                vec![clip(6.0, 1.4), short(), clip(6.0, 7.4 + seconds)],
+            ),
+            ("twice", vec![short(), short(), clip(6.0, 1.4)]),
+        ] {
+            let name = format!("ts-one-{fixture}-{seconds}-{clock}-{early}-{place}");
+            stay_in_step_gathered(&name, fixture, &clips);
+        }
+    });
+}
+
+#[test]
+fn clips_with_their_sound_in_one_packet_stay_in_step_on_any_clock() {
+    let mut random = Random::new();
+    let mut cases = Vec::new();
+    for number in 0..1500 {
+        let mut ended = f64::MAX;
+        let clips: Vec<Clip> = (0..random.next(2..=4))
+            .map(|_| {
+                let length = random.next(1..=8) as f64;
+                let mut clock = 1.4;
+                // No overlap of a second or so, which can't be told from one
+                // clock.
+                while clock == 1.4 || (clock - ended).abs() < 1.5 {
+                    clock = random.next(0..=100_000) as f64 / 1000.0;
+                    if random.next(0..=1) == 0 && (1.4 - ended).abs() > 1.5 {
+                        clock = 1.4;
+                        break;
+                    }
+                }
+                ended = clock + length;
+                Clip {
+                    pictures: moving(0.0, length),
+                    end: length,
+                    clock,
+                    long: [2.0, 6.0, f64::MAX][random.next(0..=2) as usize],
+                    ahead: random.next(-500..=500) as f64 / 1000.0,
+                    early: random.next(0..=1) == 0,
+                }
+            })
+            .collect();
+        let fixture = ["plain", "h264", "hevc"][number % 3];
+        cases.push((number, fixture, clips));
+    }
+    each(&cases, |(number, fixture, clips)| {
+        stay_in_step_gathered(&format!("ts-one-any-{number}"), fixture, clips);
     });
 }
 

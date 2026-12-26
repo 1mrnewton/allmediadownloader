@@ -214,3 +214,52 @@ fn a_clock_that_goes_back_between_the_still_pictures_of_an_encoder_moves_none() 
     }
     all_right(cases);
 }
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn a_piece_with_its_sound_in_one_packet_keeps_it() {
+    let mut cases = Vec::new();
+    for (encoder, (name, _)) in ENCODERS.iter().enumerate() {
+        let long = moving(encoder, 14.0);
+        // An encoder puts so little sound into one packet by itself.
+        for seconds in [0.2, 0.4, 2.0, 4.0, 6.0] {
+            let mut short = moving(encoder, seconds);
+            short.gather_sound();
+            for clock in [0.0, 50.0, 3000.0] {
+                let short = at(&short, clock);
+                let name = format!("{name}-{seconds}-{clock}");
+                let clips = vec![short.clone(), long.clone()];
+                cases.push((format!("{name}-before"), clips));
+                let clips = vec![long.clone(), short.clone(), long.clone()];
+                cases.push((format!("{name}-between"), clips));
+                // A clock that jumps ahead by less than ten seconds leaves a
+                // hole.
+                if clock > 0.0 {
+                    let clips = vec![long.clone(), short.clone(), at(&long, 14.0)];
+                    cases.push((format!("{name}-into"), clips));
+                }
+                let clips = vec![short.clone(), short, long.clone()];
+                cases.push((format!("{name}-twice"), clips));
+            }
+        }
+    }
+    all_right(cases);
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn an_advert_after_the_first_slides_moves_none_of_them() {
+    let mut cases = Vec::new();
+    for (encoder, (name, _)) in ENCODERS.iter().enumerate() {
+        for every in [5, 12] {
+            let slides = slides(encoder, every, 2);
+            for (length, clock) in [(6.0, 60.0), (6.0, 100.0), (6.0, 400.0), (0.2, 100.0)] {
+                let advert = at(&moving(encoder, length), clock);
+                let name = format!("{name}-{every}-{length}-{clock}");
+                let after = at(&slides, f64::from(2 * every));
+                cases.push((name, vec![slides.clone(), advert, after]));
+            }
+        }
+    }
+    all_right(cases);
+}

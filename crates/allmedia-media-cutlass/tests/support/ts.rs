@@ -332,6 +332,31 @@ impl Pieces {
         }
     }
 
+    /// Puts all sound of a piece into one PES packet, where the first was.
+    pub(crate) fn gather_sound(&mut self) {
+        let mut count = 0;
+        for piece in &mut self.0 {
+            let mut all = pes_of(piece, SOUND).into_iter();
+            let Some(mut pes) = all.next() else {
+                continue;
+            };
+            // It is longer than the header can say.
+            pes[4..6].copy_from_slice(&[0, 0]);
+            for more in all {
+                pes.extend(&more[9 + usize::from(more[8])..]);
+            }
+            let mut gathered = Some(packets(SOUND, &pes, &mut count));
+            let mut out = Vec::new();
+            for packet in packets_of(piece) {
+                match pid(packet) {
+                    SOUND => out.extend(gathered.take().unwrap_or_default()),
+                    _ => out.extend(packet),
+                }
+            }
+            *piece = out;
+        }
+    }
+
     /// The whole stream as one piece.
     pub(crate) fn whole(&self) -> Vec<u8> {
         self.0.concat()
