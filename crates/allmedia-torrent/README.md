@@ -109,6 +109,7 @@ Whatever is slow makes the others wait instead of filling the memory:
 | Bytes of a torrent that wait for the disk | 16 MiB, then nothing new is asked for; twice that, then nothing is read |
 | Bytes of blocks between the disk and one peer | 256 KiB |
 | Disk jobs of a session, and of a torrent | 8 and 4 |
+| Torrents whose files are looked through at the start, at the same time | 4, beside the disk jobs |
 | Addresses of peers kept for a torrent | 2 000 |
 
 The first line, the disk queue, the number of jobs and all times are in

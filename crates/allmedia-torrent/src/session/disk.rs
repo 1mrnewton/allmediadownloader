@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::pending;
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinSet, spawn_blocking};
 
 use super::TorrentStorage;
@@ -15,10 +15,39 @@ use crate::storage;
 /// How many jobs of one torrent run at a time, at most.
 const MOST_JOBS: usize = 4;
 
+/// How many jobs run at a time in all torrents of a session.
+///
+/// A look through all files of a torrent can take minutes. Such checks have
+/// places of their own, or a few of them would leave no thread to all other
+/// torrents, and these could not even end.
+#[derive(Debug, Clone)]
+pub(super) struct Places {
+    jobs: Arc<Semaphore>,
+    checks: Arc<Semaphore>,
+}
+
+impl Places {
+    /// So many for jobs, and half as many for checks.
+    pub(super) fn new(jobs: usize) -> Self {
+        let jobs = jobs.clamp(1, Semaphore::MAX_PERMITS);
+        Self {
+            jobs: Arc::new(Semaphore::new(jobs)),
+            checks: Arc::new(Semaphore::new(jobs.div_ceil(2))),
+        }
+    }
+}
+
+/// Held by whoever wants the result of a check. A check that waits for its
+/// place gives up waiting when this is dropped.
+#[derive(Debug)]
+pub(super) struct Interest {
+    _sender: oneshot::Sender<()>,
+}
+
 /// A block and its bytes.
 type Filled = (Block, Vec<u8>);
 
-/// What a job of [`Disk::apart`] or [`Disk::alone`] is.
+/// What a job of [`Disk::apart`], [`Disk::alone`] or [`Disk::check`] is.
 type Work<T> = Box<dyn FnOnce(&TorrentStorage) -> T + Send>;
 
 /// What has become of a job.
@@ -67,13 +96,14 @@ enum Task<T> {
     Piece(u32),
     Read(PeerKey, Vec<Block>),
     Alone(Work<T>),
+    Check(Work<T>, oneshot::Receiver<()>),
 }
 
 /// The jobs of one torrent. `T` is what the special ones give.
 pub(super) struct Disk<T> {
     storage: TorrentStorage,
     /// Shared by all torrents of the session.
-    permits: Arc<Semaphore>,
+    places: Places,
     jobs: JoinSet<(Kind, Done<T>)>,
     queue: VecDeque<Task<T>>,
     pieces: HashMap<u32, Pending>,
@@ -86,10 +116,10 @@ pub(super) struct Disk<T> {
 }
 
 impl<T: Send + 'static> Disk<T> {
-    pub(super) fn new(storage: TorrentStorage, permits: Arc<Semaphore>) -> Self {
+    pub(super) fn new(storage: TorrentStorage, places: Places) -> Self {
         Self {
             storage,
-            permits,
+            places,
             jobs: JoinSet::new(),
             queue: VecDeque::new(),
             pieces: HashMap::new(),
@@ -136,13 +166,27 @@ impl<T: Send + 'static> Disk<T> {
         self.start();
     }
 
-    /// Runs `work` beside everything else, at once.
-    pub(super) fn apart(&mut self, work: impl FnOnce(&TorrentStorage) -> T + Send + 'static) {
-        self.spawn(Kind::Apart, move |storage| Done::Other(work(storage)));
+    /// Like [`alone`](Self::alone), for a look through all files. If the
+    /// interest is dropped before that begins, `work` runs at once: it has to
+    /// see that nobody wants it any more.
+    pub(super) fn check(
+        &mut self,
+        work: impl FnOnce(&TorrentStorage) -> T + Send + 'static,
+    ) -> Interest {
+        let (sender, is_unwanted) = oneshot::channel();
+        self.queue
+            .push_back(Task::Check(Box::new(work), is_unwanted));
+        self.start();
+        Interest { _sender: sender }
     }
 
-    /// Forgets what has not begun. Works to be done [`alone`](Self::alone)
-    /// are dropped as well.
+    /// Runs `work` beside everything else, at once.
+    pub(super) fn apart(&mut self, work: impl FnOnce(&TorrentStorage) -> T + Send + 'static) {
+        self.spawn(Kind::Apart, None, move |storage| Done::Other(work(storage)));
+    }
+
+    /// Forgets what has not begun, with works to be done
+    /// [`alone`](Self::alone) and checks.
     pub(super) fn clear(&mut self) {
         self.queue.clear();
         self.pieces.retain(|_, piece| {
@@ -158,7 +202,9 @@ impl<T: Send + 'static> Disk<T> {
     fn start(&mut self) {
         while self.running < MOST_JOBS && !self.is_alone {
             // It waits until those before it are done.
-            if matches!(self.queue.front(), Some(Task::Alone(_))) && self.running > 0 {
+            let is_next_alone =
+                matches!(self.queue.front(), Some(Task::Alone(_) | Task::Check(..)));
+            if is_next_alone && self.running > 0 {
                 return;
             }
             let Some(task) = self.queue.pop_front() else {
@@ -174,13 +220,14 @@ impl<T: Send + 'static> Disk<T> {
                     let blocks = std::mem::take(&mut piece.blocks);
                     let complete = std::mem::take(&mut piece.complete);
                     let bytes = blocks.iter().map(|(_, data)| data.len()).sum();
-                    self.spawn(Kind::Piece(index, bytes), move |storage| Done::Written {
+                    let kind = Kind::Piece(index, bytes);
+                    self.spawn(kind, None, move |storage| Done::Written {
                         piece: index,
                         result: write(storage, index, &blocks, complete),
                     });
                 }
                 Task::Read(peer, blocks) => {
-                    self.spawn(Kind::Read, move |storage| {
+                    self.spawn(Kind::Read, None, move |storage| {
                         let storage = storage.get();
                         let read = |block| Ok((block, storage.read_block(block)?));
                         let result = blocks.into_iter().map(read).collect();
@@ -189,22 +236,37 @@ impl<T: Send + 'static> Disk<T> {
                 }
                 Task::Alone(work) => {
                     self.is_alone = true;
-                    self.spawn(Kind::Alone, move |storage| Done::Other(work(storage)));
+                    self.spawn(Kind::Alone, None, move |storage| Done::Other(work(storage)));
+                }
+                Task::Check(work, is_unwanted) => {
+                    self.is_alone = true;
+                    let is_unwanted = Some(is_unwanted);
+                    self.spawn(Kind::Alone, is_unwanted, move |storage| {
+                        Done::Other(work(storage))
+                    });
                 }
             }
             self.running += 1;
         }
     }
 
+    /// `is_unwanted` is there for a check, and ends when nobody wants it.
     fn spawn(
         &mut self,
         kind: Kind,
+        is_unwanted: Option<oneshot::Receiver<()>>,
         work: impl FnOnce(&TorrentStorage) -> Done<T> + Send + 'static,
     ) {
         let storage = self.storage.clone();
-        let permits = self.permits.clone();
+        let Places { jobs, checks } = self.places.clone();
         self.jobs.spawn(async move {
-            let permit = permits.acquire_owned().await;
+            let permit = match is_unwanted {
+                None => jobs.acquire_owned().await.ok(),
+                Some(is_unwanted) => tokio::select! {
+                    permit = checks.acquire_owned() => permit.ok(),
+                    _ = is_unwanted => None,
+                },
+            };
             let job = spawn_blocking(move || {
                 // Given back when the work is done, also if nobody waits for
                 // it any more.
@@ -292,8 +354,7 @@ mod tests {
         ]);
         let info = Info::from_bytes(&info.encode()).unwrap();
         let storage = Arc::new(MemoryStorage::new(&info, Selection::all()).unwrap());
-        let permits = Arc::new(Semaphore::new(2));
-        (Disk::new(storage.clone().into(), permits), storage)
+        (Disk::new(storage.clone().into(), Places::new(2)), storage)
     }
 
     fn half(piece: u8, second: bool) -> Block {
@@ -388,6 +449,46 @@ mod tests {
         // And it goes on.
         disk.alone(|_| "later");
         assert_eq!(all(&mut disk).await, ["later"]);
+    }
+
+    #[tokio::test]
+    async fn checks_do_not_hold_up_others() {
+        // One place for jobs and one for checks.
+        let places = Places::new(1);
+        let mut disks: Vec<_> = (0..3)
+            .map(|_| {
+                let (mut disk, _) = disk(1);
+                disk.places = places.clone();
+                disk
+            })
+            .collect();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (begin, begun) = oneshot::channel();
+        let _interest = disks[0].check(move |_| {
+            begin.send(()).unwrap();
+            // Until the test says so.
+            let _ = finished.recv();
+            "checked"
+        });
+        begun.await.unwrap();
+        // The torrent itself can be asked what it knows, and others work.
+        disks[0].apart(|_| "saved");
+        assert!(matches!(disks[0].next().await, Done::Other("saved")));
+        disks[1].write(half(0, false), vec![0; PIECE / 2], false);
+        disks[1].write(half(0, true), vec![0; PIECE / 2], true);
+        disks[1].alone(|_| "alone");
+        let done = all(&mut disks[1]).await;
+        assert_eq!(done, ["0 None", "0 Some(true)", "alone"]);
+
+        // A second check has to wait, but not when nobody wants it.
+        let interest = disks[2].check(|_| "given up");
+        disks[2].apart(|_| "saved");
+        assert!(matches!(disks[2].next().await, Done::Other("saved")));
+        assert!(!disks[2].is_idle());
+        drop(interest);
+        assert_eq!(all(&mut disks[2]).await, ["given up"]);
+        finish.send(()).unwrap();
+        assert_eq!(all(&mut disks[0]).await, ["checked"]);
     }
 
     #[tokio::test]

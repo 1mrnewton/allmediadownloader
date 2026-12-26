@@ -15,7 +15,7 @@ use tracing::debug;
 
 use super::addresses::{Addresses, Offenders, PeerSource, usable};
 use super::config::{SeedLimit, Timing, TorrentRequest};
-use super::disk::{Disk, Done};
+use super::disk::{Disk, Done, Interest, Places};
 use super::handle::{Command, TorrentState, TorrentStats};
 use super::listener::{Arrival, OFFERED, Place};
 use super::saved::Saved;
@@ -59,7 +59,7 @@ pub(super) struct Shared {
     pub(super) peer_id: PeerId,
     pub(super) port: u16,
     pub(super) connections: Arc<Semaphore>,
-    pub(super) disk_jobs: Arc<Semaphore>,
+    pub(super) disk: Places,
     pub(super) max_peers: usize,
     pub(super) max_peers_per_ip: usize,
     pub(super) disk_queue: usize,
@@ -100,6 +100,8 @@ struct Check {
     files: Vec<Priority>,
     progress: Arc<[AtomicU32; 2]>,
     cancel: Arc<AtomicBool>,
+    /// Goes after `cancel` is set.
+    _interest: Interest,
 }
 
 impl Drop for Check {
@@ -219,7 +221,7 @@ impl Torrent {
             addresses.add(peer, PeerSource::Caller);
         }
         Self {
-            disk: Disk::new(request.storage, shared.disk_jobs.clone()),
+            disk: Disk::new(request.storage, shared.disk.clone()),
             place,
             channels,
             phase: Phase::Paused,
@@ -343,17 +345,17 @@ impl Torrent {
     /// written.
     fn check(&mut self) {
         self.checks += 1;
-        let check = Check {
-            number: self.checks,
-            files: self.files.clone(),
-            progress: Arc::new([AtomicU32::new(0), AtomicU32::new(self.wanted.pieces())]),
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
-        let number = check.number;
-        let selection = selection(&check.files);
-        let (progress, cancel) = (check.progress.clone(), check.cancel.clone());
+        let number = self.checks;
+        let total = self.wanted.pieces();
+        let progress = Arc::new([AtomicU32::new(0), AtomicU32::new(total)]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let selection = selection(&self.files);
+        let (note, is_cancelled) = (progress.clone(), cancel.clone());
         let (saved, has_looked) = (self.saved.clone(), self.has_looked.clone());
-        self.disk.alone(move |storage| {
+        let interest = self.disk.check(move |storage| {
+            if is_cancelled.load(Ordering::Relaxed) {
+                return Special::Nothing;
+            }
             let found = || {
                 storage.get().set_selection(selection)?;
                 // A later check goes on where an earlier one was broken off.
@@ -362,10 +364,10 @@ impl Torrent {
                     false => saved,
                 };
                 let mut note = |at: storage::CheckProgress| {
-                    progress[0].store(at.done, Ordering::Relaxed);
-                    progress[1].store(at.total, Ordering::Relaxed);
+                    note[0].store(at.done, Ordering::Relaxed);
+                    note[1].store(at.total, Ordering::Relaxed);
                 };
-                let have = storage.resume(&saved, &mut note, &cancel);
+                let have = storage.resume(&saved, &mut note, &is_cancelled);
                 if matches!(have, Ok(_) | Err(storage::Error::Cancelled)) {
                     has_looked.store(true, Ordering::Relaxed);
                 }
@@ -375,7 +377,13 @@ impl Torrent {
             };
             Special::Checked(number, found())
         });
-        self.phase = Phase::Checking(check);
+        self.phase = Phase::Checking(Check {
+            number,
+            files: self.files.clone(),
+            progress,
+            cancel,
+            _interest: interest,
+        });
     }
 
     fn checked(&mut self, number: u64, result: Result<Found, storage::Error>) {

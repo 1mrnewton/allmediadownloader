@@ -87,6 +87,7 @@ use tokio::task::JoinSet;
 
 pub use self::addresses::PeerSource;
 pub use self::config::{SeedLimit, SessionConfig, Timing, TorrentRequest};
+use self::disk::Places;
 pub use self::error::Error;
 pub use self::handle::{PeerInfo, TorrentHandle, TorrentState, TorrentStats};
 use self::listener::Torrents;
@@ -142,8 +143,11 @@ impl Session {
         let shared = Shared {
             peer_id,
             port: local_addr.port(),
-            connections: Arc::new(Semaphore::new(limit(config.max_connections))),
-            disk_jobs: Arc::new(Semaphore::new(limit(config.disk_jobs))),
+            // At least one, or nothing would ever happen.
+            connections: Arc::new(Semaphore::new(
+                config.max_connections.clamp(1, Semaphore::MAX_PERMITS),
+            )),
+            disk: Places::new(config.disk_jobs),
             max_peers: config.max_peers.max(1),
             max_peers_per_ip: config.max_peers_per_ip.max(1),
             disk_queue: config.disk_queue.max(1),
@@ -290,11 +294,6 @@ impl Session {
     fn tasks(&self) -> MutexGuard<'_, Option<Tasks>> {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// At least one, or nothing would ever happen.
-fn limit(permits: usize) -> usize {
-    permits.clamp(1, Semaphore::MAX_PERMITS)
 }
 
 /// True if a storage was made for this torrent, as far as can be seen.

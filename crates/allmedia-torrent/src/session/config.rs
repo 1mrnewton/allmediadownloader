@@ -32,6 +32,11 @@ pub struct SessionConfig {
     pub max_peers_per_ip: usize,
     /// How many threads may read, write and check pieces at the same time,
     /// for all torrents together. The default is 8.
+    ///
+    /// Beside them, half as many may look through all files of a torrent,
+    /// as each does at its start. Further torrents wait for their turn in
+    /// [`Checking`](super::TorrentState::Checking); those that are past it
+    /// are not held up.
     pub disk_jobs: usize,
     /// How many bytes of one torrent may wait to be written before peers are
     /// asked for no more. If they send what they were asked for before and

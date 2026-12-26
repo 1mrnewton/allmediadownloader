@@ -14,12 +14,14 @@ mod stranger;
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
 use allmedia_torrent::peer::{Bitfield, Block, Handshake, Message, Reserved};
-use allmedia_torrent::session::{PeerSource, Session, SessionConfig, TorrentRequest, TorrentStats};
+use allmedia_torrent::session::{
+    PeerSource, Session, SessionConfig, TorrentRequest, TorrentState, TorrentStats,
+};
 use allmedia_torrent::storage::{CheckProgress, Error, Layout, MemoryStorage, Selection, Storage};
 use storage_support::{Folder, Torrent};
 use stranger::{FAST, Stranger, Strangers, babbles, lies, never_answers};
@@ -27,7 +29,7 @@ use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 const MIB: usize = 1024 * KIB;
 
@@ -109,7 +111,7 @@ async fn a_download_among_bad_peers() {
             break;
         }
         let failed = matches!(
-            tokio::time::timeout(Duration::from_millis(50), taken.wait()).await,
+            timeout(Duration::from_millis(50), taken.wait()).await,
             Ok(Err(_))
         );
         assert!(!failed, "{stats:?}");
@@ -168,7 +170,7 @@ async fn whoever_asks_for_something_else_gets_no_answer() {
         let mut socket = TcpStream::connect(address(&session)).await.unwrap();
         socket.write_all(&bytes).await.unwrap();
         let mut answer = Vec::new();
-        let end = tokio::time::timeout(SOON, socket.read_to_end(&mut answer)).await;
+        let end = timeout(SOON, socket.read_to_end(&mut answer)).await;
         // The end can be a reset: not all that was sent has been read.
         let _ = end.unwrap();
         assert!(answer.is_empty());
@@ -198,7 +200,7 @@ async fn those_who_say_nothing_do_not_keep_others_out() {
     // Their time is up at some point.
     let info_hash = torrent.info.info_hash();
     let get_in = async { while Stranger::connect(there, info_hash, FAST).await.is_none() {} };
-    tokio::time::timeout(LIMIT, get_in).await.unwrap();
+    timeout(LIMIT, get_in).await.unwrap();
     stop([session]).await;
 }
 
@@ -392,7 +394,7 @@ async fn one_that_asks_for_everything_and_reads_nothing() {
         Message::Choke | Message::Reject(_) => panic!("{message:?}"),
         _ => None,
     });
-    tokio::time::timeout(LIMIT, all).await.unwrap().unwrap();
+    timeout(LIMIT, all).await.unwrap().unwrap();
     stop([session]).await;
 }
 
@@ -462,6 +464,84 @@ async fn a_slow_disk_makes_the_peers_wait() {
     println!("{} KiB buffered", most / KIB);
     // Twice the queue, what one look at the peers brings in, and the rest.
     assert!(most < 4 * MIB, "{most}");
+    stop([giver, taker]).await;
+}
+
+/// A storage that looks at its files until nobody wants to know any more.
+#[derive(Debug)]
+struct Endless(MemoryStorage);
+
+impl Storage for Endless {
+    fn layout(&self) -> &Layout {
+        self.0.layout()
+    }
+
+    fn have(&self) -> Bitfield {
+        self.0.have()
+    }
+
+    fn wanted(&self) -> Bitfield {
+        self.0.wanted()
+    }
+
+    fn set_selection(&self, selection: Selection) -> Result<(), Error> {
+        self.0.set_selection(selection)
+    }
+
+    fn write_block(&self, block: Block, data: &[u8]) -> Result<(), Error> {
+        self.0.write_block(block, data)
+    }
+
+    fn read_block(&self, block: Block) -> Result<Vec<u8>, Error> {
+        self.0.read_block(block)
+    }
+
+    fn verify(&self, piece: u32) -> Result<bool, Error> {
+        self.0.verify(piece)
+    }
+
+    fn check(
+        &self,
+        progress: &mut dyn FnMut(CheckProgress),
+        cancel: &AtomicBool,
+    ) -> Result<Bitfield, Error> {
+        while !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.check(progress, cancel)
+    }
+}
+
+#[tokio::test]
+async fn torrents_that_are_checked_hold_up_no_others() {
+    let torrent = Torrent::single("a", 64 * KIB, MIB);
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    let taker = host(&torrent, false, config()).await;
+    let taken = taker.torrents().remove(0);
+    // More than there are threads for the disk.
+    let mut checked = Vec::new();
+    for number in 1..=20 {
+        let other = Torrent::single(&format!("other {number}"), 32 * KIB, number * KIB);
+        let storage = MemoryStorage::new(&other.info, Selection::all()).unwrap();
+        let endless: Arc<dyn Storage> = Arc::new(Endless(storage));
+        let request = TorrentRequest::new(metainfo(&other, &[]), endless);
+        checked.push(taker.add(request).unwrap());
+    }
+    for handle in &checked {
+        let is_checking =
+            |stats: &TorrentStats| matches!(stats.state, TorrentState::Checking { .. });
+        until(handle, "checking", is_checking).await;
+    }
+    let peers = [address(&giver)];
+    taken.add_peers(PeerSource::Caller, peers).await.unwrap();
+    downloaded(&taken).await;
+    timeout(LIMIT, taken.resume_state()).await.unwrap().unwrap();
+    timeout(LIMIT, taken.stop()).await.unwrap().unwrap();
+    // Those whose turn has not come can end as well.
+    for handle in checked.iter().rev() {
+        timeout(LIMIT, handle.pause()).await.unwrap().unwrap();
+        timeout(LIMIT, handle.stop()).await.unwrap().unwrap();
+    }
     stop([giver, taker]).await;
 }
 
