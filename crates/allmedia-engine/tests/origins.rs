@@ -19,6 +19,10 @@ use allmedia_engine::{
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
 use allmedia_testkit::{RequestRecord, Server, ServerConfig, serve};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -308,4 +312,76 @@ async fn a_file_the_server_packed_is_saved_under_a_name_that_says_so() {
         assert_eq!(std::fs::read(&path).unwrap(), b"mine");
         assert!(second != path && gunzip(&second) == original);
     }
+}
+
+/// A server that packs every answer of at least `from` bytes anew, also each
+/// range by itself. `Content-Range` counts the bytes of the file, and no answer
+/// says how long it is. Returns the link to its `/table.csv`.
+async fn packing_each_answer(original: Arc<Vec<u8>>, from: usize) -> Url {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!("http://{}/table.csv", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let original = original.clone();
+            tokio::spawn(async move {
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    match socket.read_buf(&mut asked).await {
+                        Ok(n) if n > 0 => {}
+                        _ => return,
+                    }
+                }
+                let asked = String::from_utf8(asked).unwrap().to_ascii_lowercase();
+                let range = asked
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="))
+                    .and_then(|range| range.split_once('-'))
+                    .map(|(from, to)| (from.parse().unwrap(), to.parse().unwrap()));
+                let total = original.len();
+                let (first, last): (usize, usize) = range.unwrap_or((0, total - 1));
+                let mut head = match range {
+                    Some(_) => {
+                        format!("HTTP/1.1 206 -\r\nContent-Range: bytes {first}-{last}/{total}\r\n")
+                    }
+                    None => "HTTP/1.1 200 -\r\n".to_owned(),
+                };
+                let mut body = original[first..=last].to_vec();
+                if body.len() >= from {
+                    body = gzip(&body);
+                    head.push_str("Content-Encoding: gzip\r\n");
+                }
+                head.push_str("Content-Type: text/csv\r\nConnection: close\r\n\r\n");
+                // The client may have seen enough.
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    Url::parse(&link).unwrap()
+}
+
+#[tokio::test]
+async fn a_server_that_packs_each_range_by_itself_damages_no_file() {
+    let original = Arc::new(table(900 * KIB));
+    let link = packing_each_answer(original.clone(), 0).await;
+    let source = SourceRequest::new(link);
+    let info = engine().probe(&UrlSource(source.clone())).await.unwrap();
+    assert_eq!((info.ranges, info.total), (false, None));
+    assert_eq!(info.filename, "table.csv.gz");
+    let folder = Folder::new();
+    let handle = engine().start(request(source, folder.0.join("table.csv")));
+    let path = saved(handle.wait().await.unwrap());
+    assert_eq!(folder.names(), ["table.csv.gz"]);
+    assert!(gunzip(&path) == *original);
+
+    // One that sends a single byte as it is shows it only later.
+    let link = packing_each_answer(original, 100).await;
+    let folder = Folder::new();
+    let mut request = request(SourceRequest::new(link), folder.0.join("table.csv"));
+    request.options.max_retries = 1;
+    let error = engine().start(request).wait().await.unwrap_err();
+    assert!(error.to_string().contains("packs each part"), "{error}");
+    assert!(!folder.0.join("table.csv").exists());
 }

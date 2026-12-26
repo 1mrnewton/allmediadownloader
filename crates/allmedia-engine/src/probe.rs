@@ -46,6 +46,9 @@ pub struct ProbeInfo {
     /// are what is downloaded, and [`ProbeInfo::total`] counts them.
     /// `None`: what is sent is the file.
     pub packed: Option<Packing>,
+    /// The packing the answer named, whoever did it. With
+    /// [`ProbeInfo::ranges`], a range is known to be one of the packed bytes.
+    pub(crate) encoding: Option<Packing>,
 }
 
 impl ProbeInfo {
@@ -180,6 +183,10 @@ pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, E
 
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
 /// support and the full size in one round trip; a `200` means no ranges.
+///
+/// So does a `206` that brings something else than one byte: a server that
+/// packs each range by itself ([`Packing`]). What the file is without ranges
+/// takes another question.
 async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     let to = Target {
         url: &req.url,
@@ -190,7 +197,15 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
         net.send_with(request.build()?, &options).await
     };
     let res = match send(Some("bytes=0-0")).await {
-        Ok(res) => res,
+        Ok(mut res) => {
+            let info = info_from_response(&res);
+            if !info.ranges || info.encoding.is_none() || is_one_byte(&mut res).await? {
+                return Ok(info);
+            }
+            debug!("server packs each range by itself; going on without ranges");
+            drop(res);
+            send(None).await?
+        }
         // An empty file has no byte 0, so a correct server answers 416.
         // Ask again without a range.
         Err(NetError::Status { status, .. }) if status == StatusCode::RANGE_NOT_SATISFIABLE => {
@@ -201,6 +216,22 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     // Dropping `res` closes the connection, so a server that ignored the range
     // and started sending the whole file costs us nothing more.
     Ok(info_from_response(&res))
+}
+
+/// Whether the body of an answer is a single byte. Reads no more of it than
+/// that takes.
+async fn is_one_byte(res: &mut NetResponse) -> Result<bool, NetError> {
+    if let Some(length) = res.content_length() {
+        return Ok(length == 1);
+    }
+    let mut length = 0;
+    while length <= 1 {
+        match res.chunk().await? {
+            Some(chunk) => length += chunk.len(),
+            None => break,
+        }
+    }
+    Ok(length == 1)
 }
 
 pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
@@ -234,11 +265,8 @@ pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
         .unwrap_or_else(|| "download".to_owned());
     let content_type = text(header::CONTENT_TYPE);
     let filename = with_extension(filename, content_type.as_deref());
-    let packed = Packing::of(
-        &filename,
-        content_type.as_deref(),
-        text(header::CONTENT_ENCODING).as_deref(),
-    );
+    let encoding = text(header::CONTENT_ENCODING).and_then(|v| Packing::named_by(&v));
+    let packed = encoding.filter(|p| p.is_the_servers(&filename, content_type.as_deref()));
     let filename = match packed {
         Some(packed) => shorten(
             &format!("{filename}{}", packed.extension()),
@@ -256,6 +284,7 @@ pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
         last_modified: text(header::LAST_MODIFIED),
         filename,
         packed,
+        encoding,
     }
 }
 
@@ -268,6 +297,14 @@ pub(crate) fn content_range_total(value: &str) -> Option<u64> {
 pub(crate) fn content_range_start(value: &str) -> Option<u64> {
     let rest = value.trim().strip_prefix("bytes")?.trim_start();
     rest.split_once('-')?.0.trim().parse().ok()
+}
+
+/// `bytes 100-199/1000` → `Some(100)`, the number of bytes in the range.
+pub(crate) fn content_range_len(value: &str) -> Option<u64> {
+    let (range, _) = value.split_once('/')?;
+    let last: u64 = range.rsplit_once('-')?.1.trim().parse().ok()?;
+    last.checked_sub(content_range_start(value)?)?
+        .checked_add(1)
 }
 
 /// The text of a name that doesn't say what charset it is in: one in a header
@@ -567,6 +604,16 @@ mod tests {
         assert_eq!(content_range_start("bytes 100-199/1000"), Some(100));
         assert_eq!(content_range_start("bytes  7-8/9"), Some(7));
         assert_eq!(content_range_start("items 1-2/3"), None);
+        assert_eq!(content_range_len("bytes 100-199/1000"), Some(100));
+        assert_eq!(content_range_len("bytes 0-0/*"), Some(1));
+        for odd in [
+            "bytes 5-4/9",
+            "bytes */9",
+            "bytes 5",
+            "bytes 0-18446744073709551615/*",
+        ] {
+            assert_eq!(content_range_len(odd), None, "{odd}");
+        }
     }
 
     /// The name taken from a header, before it is made safe.

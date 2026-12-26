@@ -48,7 +48,8 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   its packing a `Content-Encoding`. A file that the server packs by itself,
   though it was asked not to, is saved packed under a name that says so
   (`table.csv.gz`, see `ProbeInfo::packed`), so that its size, its ranges and a
-  resume are always about the same bytes.
+  resume are always about the same bytes. From a server that packs each range
+  by itself, the file is downloaded without ranges.
 - **Safe file names**: `sanitize_filename` gives a name that works on every
   OS, at most 240 bytes, with its extension kept (`.tar.gz`, `.tar.xz`,
   `.tar.zst` and `.tar.bz2` whole). `ProbeInfo::filename` without an extension

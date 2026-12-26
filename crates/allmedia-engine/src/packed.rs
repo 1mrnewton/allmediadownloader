@@ -20,6 +20,12 @@
 //! and to go on after a crash; and an answer for bytes that turn out not to be
 //! packed, which happens. The name needs none of it, and what is saved is
 //! never less or other than what the server has.
+//!
+//! There are servers that have the file as it is and pack every answer anew,
+//! each range by itself, while they count the bytes of the file. No range of
+//! theirs is what it says, and put together they are no file. The probe asks
+//! for one byte and sees it by the length of the answer. The file is then
+//! downloaded without ranges.
 
 use std::path::{Path, PathBuf};
 
@@ -54,7 +60,7 @@ impl Packing {
     /// around the others. `None` also for one that isn't known, and for texts
     /// some servers put there that are no packing (`utf-8`, `binary`). The log
     /// tells of those: the file is saved under a name that says nothing of it.
-    fn named_by(encoding: &str) -> Option<Self> {
+    pub(crate) fn named_by(encoding: &str) -> Option<Self> {
         let outermost = encoding
             .rsplit(',')
             .map(str::trim)
@@ -103,17 +109,10 @@ impl Packing {
         types.iter().any(|t| t.eq_ignore_ascii_case(essence))
     }
 
-    /// How the server packed the file called `name` on its own, from the
-    /// headers of its answer. `None` if it didn't.
-    pub(crate) fn of(
-        name: &str,
-        content_type: Option<&str>,
-        content_encoding: Option<&str>,
-    ) -> Option<Self> {
-        let packing = Self::named_by(content_encoding?)?;
-        let by_itself =
-            packing.is_in_name(name) || content_type.is_some_and(|t| packing.is_in_type(t));
-        (!by_itself).then_some(packing)
+    /// Whether the server that names this packing in its answer did it to the
+    /// file called `name` on its own. If not, the file is packed by itself.
+    pub(crate) fn is_the_servers(self, name: &str, content_type: Option<&str>) -> bool {
+        !self.is_in_name(name) && !content_type.is_some_and(|t| self.is_in_type(t))
     }
 
     /// Where a file packed this way is saved: `dest`, whose name gets the
@@ -162,13 +161,14 @@ mod tests {
             ("a.csv", "text/csv", "gzip, lzma", None),
             ("a.csv", "text/csv", "", None),
         ] {
+            let named = Packing::named_by(encoding);
             assert_eq!(
-                Packing::of(name, Some(content_type), Some(encoding)),
+                named.filter(|p| p.is_the_servers(name, Some(content_type))),
                 packed,
                 "{name} {content_type} {encoding}"
             );
         }
-        assert_eq!(Packing::of("a.csv", None, None), None);
+        assert!(Gzip.is_the_servers("a.csv", None));
     }
 
     #[test]
