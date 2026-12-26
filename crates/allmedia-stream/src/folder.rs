@@ -88,12 +88,13 @@ impl Made {
     /// Creates `folder` and what is missing above it, like
     /// [`fs::create_dir_all`], and remembers what was missing.
     fn create(&mut self, folder: &Path) -> io::Result<()> {
+        // The parent of a plain name: the folder the process runs in.
+        if folder.as_os_str().is_empty() {
+            return Ok(());
+        }
         match self.create_one(folder) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let above = folder.parent().ok_or(error)?;
-                if !above.as_os_str().is_empty() {
-                    self.create(above)?;
-                }
+                self.create(folder.parent().ok_or(error)?)?;
                 self.create_one(folder)
             }
             created => created,
