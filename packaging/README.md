@@ -1,7 +1,8 @@
 # Packaging
 
-What turns a release build into something people can install. macOS is built;
-Windows and Linux have a list of what they will need.
+What turns a release build into something people can install. macOS is built
+and tried. The packages for Linux are built, and not tried there yet. Windows
+has a list of what it will need.
 
 | File | What it is |
 |---|---|
@@ -10,6 +11,13 @@ Windows and Linux have a list of what they will need.
 | `macos/Info.plist` | What macOS reads about the app |
 | `macos/opens/` | Links and files the app may offer to open, each a part of its own, none in use yet |
 | `macos/icon/` | The icon: two drawings, the PNGs and the `.icns` made from them |
+| `linux/package.sh` | Makes the `.deb` and the AppImage from programs that were built on Linux |
+| `linux/test.py` | Tests all of `linux/` with stand-ins for the programs, on any system |
+| `linux/stand_in.py` | Writes those stand-ins |
+| `linux/programs.py` | Reads from the programs which libraries they need |
+| `linux/deb.py` | Puts a folder into a `.deb` |
+| `linux/app.desktop`, `linux/AppRun`, `linux/firefox.json` | The app in the menu, the start of the AppImage, and the native host's manifest for Firefox |
+| `linux/icon/` | The icon: a drawing, five more for small sizes, and the PNGs made from them |
 | `licences.py` | Writes the licences of everything in the shipped programs |
 | `test_licences.py` | Its tests: `python3 packaging/test_licences.py` |
 
@@ -76,7 +84,9 @@ one text file with their names, licences, links and texts. It stops, and names
 every crate that is in the way, when one
 
 - names no licence;
-- is under a licence that is not in `KNOWN`, the list in the script;
+- is under a licence that is not in `KNOWN`, the list in the script. Where a
+  crate leaves the choice, one choice that lies wholly in `KNOWN` is enough:
+  `Apache-2.0 OR GPL-2.0-only` is Apache-2.0 for us, and the file says so;
 - brings licence files, and they are not the texts of what it names: all of
   them for an `AND`, one of them for an `OR`. A notice is added, and does not
   count as a text;
@@ -180,20 +190,242 @@ Nothing is built. It will need:
 
 ## Linux
 
-Nothing is built. It will need:
+```sh
+packaging/linux/package.sh <folder with the programs> <x86_64 | aarch64>
+```
 
-- an AppImage and a `.deb`, with `allmedia` and `allmedia-native-host` in one
-  folder;
-- a `.desktop` file named after `APP_ID`, because Wayland finds the icon of a
-  window by that name, with `x-scheme-handler/magnet` and
-  `application/x-bittorrent` when the app takes them;
-- **another `APP_ID` before that.** A part of a D-Bus name must not begin with
-  a digit, and `1mrnewton` does; the
-  [specification](https://dbus.freedesktop.org/doc/dbus-specification.html)
-  writes `_1mrnewton`. Flatpak uses the same names. macOS allows no `_`, so
-  one name for all needs another domain;
-- the icon as PNGs from the mark on a full square, and the SVG;
-- the native host's manifests in each browser's folder;
-- a build on an old enough distribution, since glibc only works upwards;
-- the debug file of each release, and `licences.py --target
-  x86_64-unknown-linux-gnu`.
+The programs come from a Linux machine. The script only reads them and puts
+files together, so it runs on any system. It needs Python, Rust with the
+standard library for that target, for the licences, and `appimagetool` for the
+AppImage. It installs nothing and downloads nothing. All of it goes to
+`target/package/<version>-linux-<arch>`:
+
+| Result | What it is |
+|---|---|
+| `allmediadownloader_<version>_<amd64 or arm64>.deb` | For Debian, Ubuntu and what is made from them |
+| `AllMediaDownloader-<version>-<arch>.AppDir` | The folder that the AppImage is made of |
+| `AllMediaDownloader-<version>-<arch>.AppImage` | One file for every other distribution |
+
+Without `appimagetool` it makes the first two, says where to get it, and ends
+with an error. Set `APPIMAGETOOL` to its path, or have it on the `PATH`. That
+program in turn fetches the small runtime that starts an AppImage, unless
+`APPIMAGETOOL_RUNTIME_FILE` names one.
+
+The same programs at the same commit give the same `.deb`, byte for byte.
+`SOURCE_DATE_EPOCH` sets another date than the commit's.
+
+To see it work without Linux:
+
+```sh
+packaging/linux/stand_in.py x86_64 target/stand-ins
+packaging/linux/package.sh target/stand-ins x86_64
+```
+
+### In the packages
+
+```text
+/usr/lib/allmediadownloader/allmedia              the app
+/usr/lib/allmediadownloader/allmedia-native-host  started by the browser, finds the app beside it
+/usr/bin/allmedia                                 a link to the app
+/usr/share/applications/<id>.desktop
+/usr/share/icons/hicolor/…/apps/<id>.png, .svg
+/usr/share/doc/allmediadownloader/copyright       the licences
+/usr/lib/mozilla/native-messaging-hosts/app.allmedia.host.json    only in the .deb
+```
+
+- **The id** is `io.github._1mrnewton.allmediadownloader`, `LINUX_ID` in
+  `apps/allmedia-desktop/src/main.rs`; the script reads it there. The other
+  systems have it without the `_`. A part of a
+  [D-Bus name](https://dbus.freedesktop.org/doc/dbus-specification.html) must
+  not begin with a digit, and the
+  [rules for the `.desktop` file](https://specifications.freedesktop.org/desktop-entry/latest/file-naming.html)
+  want a `_` before it. Wayland finds the icon of a window by the name of that
+  file, and X11 by its `StartupWMClass`: gpui gives both the app's id.
+- **It claims no links and no files**, as on macOS. When the app can take
+  them, the words go into `OPENS`, the same as there: `magnet`, `torrent`,
+  `amd`. With the torrents, `P2P;` belongs in the `Categories` of
+  `app.desktop`.
+- **No script runs when it is installed.** Debian refreshes its lists of apps
+  and icons by itself.
+- **The maintainer** is `MAINTAINER` in `package.sh`. Debian wants an address;
+  the one that is there takes no mail.
+- **There is no page for software shops** (AppStream), so `appimagetool` is
+  told not to look for one. It belongs with Flatpak, which wants it too.
+
+### What it needs from the system
+
+`programs.py` reads the libraries out of the programs, and the oldest glibc
+they start with, and writes `Depends` from that. One that is not in its table
+stops the script. The table says where each comes from:
+
+| Debian package | Who needs it | Source |
+|---|---|---|
+| `libc6`, `libgcc-s1` | Rust's standard library | the programs |
+| `libxcb1` | gpui on X11 | gpui's feature `x11`: x11rb. `ci.yml` installs its `-dev` |
+| `libxkbcommon0`, `libxkbcommon-x11-0` | gpui's keyboard | gpui's features `x11` and `wayland`: xkbcommon. `ci.yml`, too |
+| `libfreetype6` or `libstdc++6` | gpui's fonts: the system's FreeType where the build finds 24.3.18 or later, otherwise a copy built in, as C++ | zed-font-kit: `build.rs` of freetype-sys |
+| `libwayland-client0` | gpui on Wayland, opened when it starts | gpui's `Cargo.toml`: wayland-backend with `dlopen` |
+| `libvulkan1` | gpui draws with it, opened when it starts | blade-graphics: ash |
+| `ca-certificates` | every `https` link | reqwest: rustls-platform-verifier, rustls-native-certs |
+
+The last three don't show in the programs, so they are a list in the script.
+`Recommends` has what the app works without, though not well: a Vulkan driver
+(`mesa-vulkan-drivers` or another; a machine can bring its own), and
+`xdg-desktop-portal` and `xdg-utils`, by which gpui shows the file dialog and
+opens links. `Suggests` has `ffmpeg`.
+
+An AppImage leaves to the system what is on
+[the list of what every desktop has](https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist).
+`libxkbcommon.so.0`, `libxkbcommon-x11.so.0` and `libxcb-xkb.so.1`, which the
+second needs, are not on it, so they come along: from the folder `lib` beside
+the programs, each with its licence as `<library>.copyright`. The programs look
+there because they are linked with an `rpath`. libvulkan is not on the list
+either and is left to the system, because it comes with the driver.
+
+### The browsers
+
+The `.deb` has the native host's manifest **for Firefox**. Our add-on has an
+id of its own (`allmedia@1mrnewton.github.io`), and the host is always in the
+same place, so one file is right for everybody.
+
+**Chrome, Chromium and Edge get none yet.** They let an extension in by an id
+that comes from its key in the store, or from its folder when it is loaded
+unpacked. There is no key yet, so no file could name the right one. Once the
+extension is in the store, its id goes into a file in
+`/etc/opt/chrome/native-messaging-hosts`,
+`/etc/chromium/native-messaging-hosts` and
+`/etc/opt/edge/native-messaging-hosts`. Until then the host writes it for one
+user:
+
+```sh
+/usr/lib/allmediadownloader/allmedia-native-host install --browser chrome --id <extension id>
+```
+
+**An AppImage** lies in another folder each time it runs, and a manifest needs
+a path that stays. So a link to the AppImage with the name of the host is the
+host:
+
+```sh
+ln -s ~/Apps/AllMediaDownloader-….AppImage ~/.local/bin/allmedia-native-host
+~/.local/bin/allmedia-native-host install --browser firefox \
+    --id allmedia@1mrnewton.github.io --host-path ~/.local/bin/allmedia-native-host
+```
+
+### Not tried on Linux
+
+Nobody has built, installed or started any of this on Linux. What was done on a
+Mac, with stand-ins: the `.deb` was read with `ar` and `tar`, its entry for the
+menu was compared with the specification, and the AppDir with what
+`appimagetool` looks for in its source. `dpkg`, `desktop-file-validate` and
+`appimagetool` have not seen them. The `Depends` come from reading the crates.
+
+These are the steps, one by one, in this repository. A glibc only works
+upwards, so build on the oldest system that is to be served: Ubuntu 22.04 has
+2.35. Build on each kind of processor for itself.
+
+1. What the build needs, and Rust from <https://rustup.rs>:
+
+   ```sh
+   sudo apt install build-essential git python3 file desktop-file-utils \
+       libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+   ```
+
+2. The tests of this folder, now with the tools of Linux:
+
+   ```sh
+   python3 packaging/test_licences.py
+   python3 packaging/linux/test.py
+   ```
+
+3. The programs. The first line keeps what turns a crash report into lines of
+   code, and the second replaces the paths of this machine and lets the
+   programs look for libraries beside themselves:
+
+   ```sh
+   export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+   export RUSTFLAGS="--remap-path-prefix=$PWD=/allmedia --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust -C link-arg=-Wl,--disable-new-dtags,-rpath,\$ORIGIN/lib"
+   cargo build --release --locked --bins -p allmedia-desktop -p allmedia-native-host
+   ```
+
+4. What a crash report needs goes into a file of its own. **Keep
+   `allmedia.debug` for every release**, as the `.dSYM` on macOS:
+
+   ```sh
+   mkdir -p target/linux/lib
+   for program in allmedia allmedia-native-host; do
+       objcopy --only-keep-debug target/release/$program target/linux/$program.debug
+       objcopy --strip-all --add-gnu-debuglink=target/linux/$program.debug \
+           target/release/$program target/linux/$program
+   done
+   ```
+
+   `nm target/linux/allmedia.debug | grep on_panic` and
+   `addr2line -Cife target/linux/allmedia.debug 0x…` then stand for `nm` and
+   `atos` in `crates/allmedia-log/README.md`.
+
+5. The libraries for the AppImage, with their licences:
+
+   ```sh
+   for pair in libxkbcommon.so.0:libxkbcommon0 libxkbcommon-x11.so.0:libxkbcommon-x11-0 \
+       libxcb-xkb.so.1:libxcb-xkb1; do
+       cp -L "/usr/lib/$(uname -m)-linux-gnu/${pair%:*}" target/linux/lib/
+       cp "/usr/share/doc/${pair#*:}/copyright" "target/linux/lib/${pair%:*}.copyright"
+   done
+   ```
+
+6. `appimagetool` for this processor from
+   <https://github.com/AppImage/appimagetool/releases>, and then the packages:
+
+   ```sh
+   chmod +x ~/Downloads/appimagetool-$(uname -m).AppImage
+   APPIMAGETOOL=~/Downloads/appimagetool-$(uname -m).AppImage \
+       packaging/linux/package.sh target/linux "$(uname -m)"
+   cd target/package/*-linux-"$(uname -m)"
+   ```
+
+   If it says that a program has a path of this machine in it, the flags of
+   step 3 miss one: add a `--remap-path-prefix` for it.
+
+7. What Debian says about the package, before it is installed:
+
+   ```sh
+   dpkg-deb --info allmediadownloader_*.deb
+   dpkg-deb --contents allmediadownloader_*.deb
+   desktop-file-validate AllMediaDownloader-*.AppDir/*.desktop
+   ldd AllMediaDownloader-*.AppDir/usr/lib/allmediadownloader/allmedia
+   ```
+
+   `ldd` must name no library as "not found", and the three of step 5 in the
+   AppDir.
+
+8. Install it and start it. It is right when the app is in the menu with its
+   icon, the window shows the same icon in the dock or the task bar, on Wayland
+   and on X11, a file dialog opens in the settings, and an `https` file
+   downloads:
+
+   ```sh
+   sudo apt install ./allmediadownloader_*.deb
+   allmedia
+   ```
+
+9. The manifest for Firefox: load the extension there, and it finds the app
+   without `install`. Firefox as a Snap or a Flatpak may not be allowed to.
+
+10. Take it off again. `dpkg -L allmediadownloader` must know nothing any more,
+    and the downloads and the data folder must still be there:
+
+    ```sh
+    sudo apt remove allmediadownloader
+    dpkg -L allmediadownloader
+    ```
+
+11. The AppImage, on this system and on one that is no Debian. The second line
+    starts the native host through a link and must print its help:
+
+    ```sh
+    ./AllMediaDownloader-*.AppImage
+    ln -s "$PWD"/AllMediaDownloader-*.AppImage /tmp/allmedia-native-host && /tmp/allmedia-native-host --help
+    ```
+
+Nothing is signed: a `.deb` for download has no signature that `apt` would look
+at, and an AppImage needs none.

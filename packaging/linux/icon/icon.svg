@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- The ground is a full square, and the mark 10 to a unit of its 18 x 18
+       grid: 160 wide, 62 % of it. Its edges are whole pixels from 128 px up;
+       each smaller size has a drawing of its own. -->
+  <rect fill="#1C1B19" width="256" height="256" rx="8"/>
+  <path fill="#3A3835" d="M48 118h160v20H48z"/>
+  <path fill="#35C2D6" d="M48 118h60v20H48zM148 118h30v20H148z"/>
+  <path fill="#EDEAE4" d="M108 78h20v100h-20zM178 78h20v100h-20z"/>
+</svg>

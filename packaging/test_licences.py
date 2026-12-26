@@ -193,6 +193,40 @@ class Licences(unittest.TestCase):
         self.assertIn("b 1.0.0 is under SSPL-1.0", said)
         self.assertIn("c 1.0.0 names no licence", said)
 
+    def test_a_choice_that_the_app_may_not_take_is_left_out(self):
+        for expression, name in (
+            ("GPL-3.0 OR MIT", "MIT"),
+            ("MIT/GPL-3.0", "MIT"),
+            ("Apache-2.0 OR GPL-2.0-only", "Apache-2.0"),
+            ("(GPL-3.0 OR MIT) AND (SSPL-1.0 OR MIT)", "MIT"),
+        ):
+            files = {"LICENSE": text(name), "LICENSE-GPL": "copyleft"}
+            listed, _ = self.part(self.crate("a", expression, files=files))
+            self.assertIn("    %s\n" % expression, listed)
+            self.assertIn("\n    In the app under %s" % name, listed)
+            # Also where the text has to be filled in.
+            _, texts = self.part(self.crate("bare", expression))
+            self.assertIn("Text 1, of bare 1.0.0", texts)
+        listed, _ = self.part(self.crate("b", "MIT OR Apache-2.0"))
+        self.assertNotIn("In the app under", listed)
+
+    def test_only_a_choice_that_is_left_counts(self):
+        for expression, unknown in (
+            ("GPL-3.0-only", "GPL-3.0-only"),
+            ("GPL-3.0 OR SSPL-1.0", "GPL-3.0, SSPL-1.0"),
+            ("MIT AND GPL-2.0-only", "GPL-2.0-only"),
+            ("GPL-2.0-only WITH Classpath-exception-2.0", "Classpath-exception-2.0, GPL-2.0-only"),
+        ):  # fmt: skip
+            self.refused(
+                self.crate("a", expression, files={"LICENSE": text("MIT")}),
+                "is under %s, which is not in KNOWN" % unknown,
+            )
+        # It offers MIT and brings another text than that.
+        self.refused(
+            self.crate("b", "GPL-3.0 OR MIT", files={"LICENSE": "copyleft"}),
+            "the text of none that we know",
+        )
+
     def test_a_licence_of_its_own_is_in_it_once_somebody_has_read_it(self):
         crate = self.crate(
             "a", None, files={"legal/terms": "own terms"}, license_file="legal/terms"
