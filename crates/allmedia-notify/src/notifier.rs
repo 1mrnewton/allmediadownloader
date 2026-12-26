@@ -15,7 +15,7 @@ use crate::{Batches, Event, Note};
 /// takes the place of the oldest.
 pub const WAITING: usize = 4;
 
-/// Shows a notification: the system, or a closure in tests.
+/// Shows a notification: [`System`](crate::System), or a closure in tests.
 pub trait Shows {
     /// May take as long as the system takes; the [`Notifier`] calls it on a
     /// thread of its own.

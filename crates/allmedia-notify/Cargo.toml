@@ -16,5 +16,22 @@ publish = false
 # Says in the log that notifications are not shown.
 tracing.workspace = true
 
+# Notifications of the system, one interface for three of them: ours would need
+# `unsafe`. Without `default-features` it brings no D-Bus where there is none.
+#
+# On macOS `preview-macos-un` picks the notification centre of today
+# (`UNUserNotificationCenter`). The other way in goes through one that has been
+# deprecated since macOS 11, never says that a notification was refused, and
+# changes how the whole program reads its bundle identifier.
+[target.'cfg(target_os = "macos")'.dependencies]
+notify-rust = { version = "4.19.1", default-features = false, features = ["preview-macos-un"] }
+
+# `z`: D-Bus in Rust, `zbus`, instead of the C library.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+notify-rust = { version = "4.19.1", default-features = false, features = ["z"] }
+
+[target.'cfg(windows)'.dependencies]
+notify-rust = { version = "4.19.1", default-features = false }
+
 [lints]
 workspace = true

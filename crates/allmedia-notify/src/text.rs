@@ -61,6 +61,14 @@ pub(crate) fn cut_end(text: &str, max: usize) -> String {
     head.chain(['…']).collect()
 }
 
+/// `text` for a reader of markup, who then shows it as it is.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+pub(crate) fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// A size in units of 1024: whole numbers under 1 KB, three significant digits
 /// from there up. `512 B`, `1.50 KB`, `700 MB`, `1.42 GB`.
 pub(crate) fn size(bytes: u64) -> String {
@@ -162,6 +170,14 @@ mod tests {
     fn a_long_sentence_is_cut_at_its_end() {
         assert_eq!(cut_end("No peers were found.", 20), "No peers were found.");
         assert_eq!(cut_end("No peers were found.", 9), "No peers…");
+    }
+
+    #[test]
+    fn markup_is_escaped() {
+        assert_eq!(
+            escape("Failed · <a href=\"x\">R&D</a> &amp;"),
+            "Failed · &lt;a href=\"x\"&gt;R&amp;D&lt;/a&gt; &amp;amp;"
+        );
     }
 
     #[test]
