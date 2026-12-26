@@ -150,7 +150,7 @@ impl Net {
         loop {
             // Keep a copy for the next attempt; `None` means this is the last
             // try (out of attempts, or the body can't be cloned).
-            let next = if attempt < self.retry.max_attempts {
+            let next = if attempt < self.retry.max_attempts && !options.once {
                 current.try_clone()
             } else {
                 None

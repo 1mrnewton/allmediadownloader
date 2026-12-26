@@ -18,6 +18,7 @@ pub struct SendOptions {
     pub(crate) https_only: bool,
     pub(crate) kind: Kind,
     pub(crate) each_hop: HopHeaders,
+    pub(crate) once: bool,
 }
 
 /// What the reply is, which decides about the connection it comes over.
@@ -61,6 +62,16 @@ impl SendOptions {
     /// request has from the start.
     pub fn each_hop(mut self, headers: &HopHeaders) -> Self {
         self.each_hop = headers.clone();
+        self
+    }
+
+    /// The request is not repeated, whatever the [`RetryPolicy`] says: the
+    /// first failure is returned. For something that is not worth the waits.
+    /// Redirects are followed as always.
+    ///
+    /// [`RetryPolicy`]: crate::RetryPolicy
+    pub fn once(mut self) -> Self {
+        self.once = true;
         self
     }
 

@@ -458,11 +458,15 @@ async fn a_repeated_request_gets_them_again() {
     let options = SendOptions::new().each_hop(&cookies());
     let link = server.redirect(503, "nowhere");
     let request = net.get(link).build().unwrap();
+    let again = request.try_clone().unwrap();
     assert!(net.send_with(request, &options).await.is_err());
     assert_eq!(server.count(), 2);
     for asked in [server.nth_last(1), server.last()] {
         assert_eq!(asked.0.matches("at=").count(), 1);
     }
+    // Unless it is to be sent once.
+    assert!(net.send_with(again, &options.once()).await.is_err());
+    assert_eq!(server.count(), 3);
 }
 
 #[tokio::test]
