@@ -78,6 +78,11 @@ Nothing else fails, and the next one is tried as usual.
 - **A click on macOS** is not heard of, because the library would have to ask
   the notification centre every half second whether the notification is still
   there. The app sees that it became active.
+- **GNOME** takes the notifications of an app away when the connection closes that
+  the first of them was sent over. The connections of the last 16 stay open for
+  that, so in a long session some old ones can go early, and all go when the app
+  ends. This is read from the source of GNOME Shell (`notificationDaemon.js`, on
+  2026-12-26).
 
 Compiled for all three. Nothing was shown on any of them yet: on macOS because
 the first one asks the user a question, on Windows and Linux for want of a

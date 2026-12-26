@@ -28,10 +28,6 @@ tracing.workspace = true
 # changes how the whole program reads its bundle identifier.
 [target.'cfg(target_os = "macos")'.dependencies]
 notify-rust = { version = "4.19.1", default-features = false, features = ["preview-macos-un"] }
-# Waits for the notification centre's answer on the thread that sends: what
-# `notify-rust` itself waits with depends on what the main thread is doing.
-# Already in the tree through `mac-usernotifications`.
-futures-lite = { version = "2.7", default-features = false, features = ["std"] }
 
 # `z`: D-Bus in Rust, `zbus`, instead of the C library.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
@@ -39,6 +35,12 @@ notify-rust = { version = "4.19.1", default-features = false, features = ["z"] }
 
 [target.'cfg(windows)'.dependencies]
 notify-rust = { version = "4.19.1", default-features = false }
+
+# Waits for the system's answer on the thread that asked. The waiting calls of
+# `notify-rust` won't do: on macOS they depend on what the main thread is doing,
+# and on Linux they close the connection. Already in the tree through it.
+[target.'cfg(unix)'.dependencies]
+futures-lite = { version = "2.7", default-features = false, features = ["std"] }
 
 # The run loop of the example's main thread, which an app has by itself. Already
 # in the tree through `mac-usernotifications`.

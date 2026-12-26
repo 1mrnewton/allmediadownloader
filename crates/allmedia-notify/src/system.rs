@@ -227,10 +227,21 @@ mod os {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod os {
-    use notify_rust::{Hint, Notification};
+    use futures_lite::future::block_on;
+    use notify_rust::{Hint, Notification, NotificationHandle};
 
     use super::{App, Clicked, Note, Unavailable, click, failed};
-    use crate::text;
+    use crate::{latest::Latest, text};
+
+    /// Each notification is sent over a connection of its own, which closes when
+    /// its handle is dropped. GNOME groups the notifications of an app, and takes
+    /// the whole group away once the connection closes that its first one came
+    /// over. So the latest connections stay open, also after a click and where
+    /// nobody waits for one. GNOME itself keeps ten notifications of an app.
+    ///
+    /// The oldest connection is closed before the next notification is sent, so
+    /// that the one just shown is never among those it takes away.
+    static SHOWN: Latest<NotificationHandle, 16> = Latest::new();
 
     pub(super) fn show(
         note: &Note,
@@ -258,9 +269,10 @@ mod os {
             // The action of a click on the notification itself.
             shown.action("default", "Open");
         }
-        let handle = shown.show().map_err(failed)?;
+        let handle = SHOWN.keep(|| shown.show()).map_err(failed)?;
         if let Some(click) = click {
-            click.wait(handle);
+            // Not `wait_for_response`, which closes the connection at the end.
+            click.wait(move |heard| block_on(handle.wait_for_action_async(heard)));
         }
         Ok(())
     }
@@ -285,7 +297,11 @@ mod os {
             .body(note.body());
         let handle = shown.show().map_err(failed)?;
         if let Some(click) = clicked.and_then(click::Click::expect) {
-            click.wait(handle);
+            click.wait(move |heard| {
+                if let Err(error) = handle.wait_for_response(heard) {
+                    tracing::debug!(%error, "couldn't wait for a click");
+                }
+            });
         }
         Ok(())
     }
@@ -303,7 +319,7 @@ mod click {
         thread,
     };
 
-    use notify_rust::{NotificationHandle, NotificationResponse};
+    use notify_rust::NotificationResponse;
 
     use super::Clicked;
 
@@ -329,19 +345,21 @@ mod click {
             (TAKEN.fetch_add(1, Ordering::Relaxed) < MOST).then_some(click)
         }
 
-        pub(super) fn wait(self, handle: NotificationHandle) {
-            let wait = move || {
-                let answered = handle.wait_for_response(|response: &NotificationResponse| {
+        /// `wait` returns once the notification was clicked or is gone, and tells
+        /// the function it gets which of the two.
+        pub(super) fn wait(
+            self,
+            wait: impl FnOnce(&dyn Fn(&NotificationResponse)) + Send + 'static,
+        ) {
+            let run = move || {
+                wait(&|response| {
                     if response.is_default_action() {
                         (self.clicked)();
                     }
                 });
-                if let Err(error) = answered {
-                    tracing::debug!(%error, "couldn't wait for a click");
-                }
             };
             let thread = thread::Builder::new().name("allmedia-click".to_owned());
-            if let Err(error) = thread.spawn(wait) {
+            if let Err(error) = thread.spawn(run) {
                 tracing::debug!(%error, "couldn't start waiting for a click");
             }
         }

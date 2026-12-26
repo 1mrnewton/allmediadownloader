@@ -3,6 +3,8 @@
 
 mod awake;
 mod batch;
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+mod latest;
 mod note;
 mod notifier;
 mod system;
