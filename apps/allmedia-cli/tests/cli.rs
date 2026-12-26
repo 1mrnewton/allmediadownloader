@@ -1765,6 +1765,49 @@ mod waiting {
         }
     }
 
+    /// The progress of one after the other in one line, and one line that
+    /// stays for each at the end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn several_items_on_a_terminal() {
+        let (media, link, _) = five_clips(2 * MIB).await;
+        for n in [1, 3] {
+            // Time to draw something.
+            media.set_chunk_delay(&format!("/clip-{n}.mp4"), Duration::from_millis(20));
+        }
+        let gate = media.hold("/clip-4.mp4", MIB as u64);
+        let sandbox = Sandbox::new("items-terminal");
+        let args = ["get", &link, "--items", "1,3-4", "-c", "1"];
+        let run = Watched::start(sandbox.command(&args), true);
+        run.until("Item 4: downloading ").await;
+        gate.holds(1).await;
+        run.until("\r3 of 3   50.0%").await;
+        let text = run.text();
+        for place in ["\r1 of 3  ", "\r2 of 3  "] {
+            assert!(text.contains(place), "{text:?}");
+        }
+        let progress = text
+            .split(['\r', '\n'])
+            .filter(|line| line.contains(" of 3  "));
+        for line in progress {
+            assert!(line.replace("\x1b[K", "").chars().count() < 80, "{line:?}");
+        }
+        let lines = run.stop().await;
+        let starts = [
+            "Item 1: downloading ",
+            "Item 3: downloading ",
+            "Item 4: downloading ",
+            "Pausing… ",
+            "Item 1: saved ",
+            "Item 3: saved ",
+            "Item 4: stopped at 1.0 MiB of 2.0 MiB",
+            "Paused. Run the same command again to go on from here.",
+        ];
+        assert_eq!(lines.len(), starts.len(), "{lines:#?}");
+        for (line, start) in lines.iter().zip(starts) {
+            assert!(line.starts_with(start), "{lines:#?}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_server_that_stops_sending() {
         let mut runs = Vec::new();

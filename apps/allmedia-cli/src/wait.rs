@@ -186,7 +186,13 @@ impl Meter {
             // Everything is there, so nothing arrives any more.
             screen.passing(format_args!("{place}{amount}  putting the file together…"));
         } else if let Some(silence) = silence {
-            screen.passing(format_args!("{place}{amount}  {silence}"));
+            // On a line of 80 characters there is room for two of the three.
+            let place = if place.is_empty() {
+                format!("{amount}  ")
+            } else {
+                place.to_owned()
+            };
+            screen.passing(format_args!("{place}{silence}"));
         } else if place.is_empty() {
             screen.lasting(ui::status(p));
         } else {
