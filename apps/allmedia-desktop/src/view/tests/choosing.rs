@@ -1152,6 +1152,77 @@ fn a_list_is_taken_whole_without_a_question(cx: &mut TestAppContext) {
     assert_eq!(screen.typed(), "the next link");
 }
 
+/// The names in the list, the newest at the top.
+fn listed(screen: &mut Screen) -> Vec<String> {
+    let name = |view: &MainView, id| view.list.get(id).unwrap().name().into_owned();
+    screen.read(|view| {
+        let order = view.order().into_iter();
+        order.map(|id| name(view, id)).collect()
+    })
+}
+
+#[gpui::test]
+fn the_items_of_a_list_stand_where_its_link_did(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-list-place", cx);
+    let file = |screen: &Screen, name: &str| {
+        let path = format!("/{name}.bin");
+        screen.server.add_file(&path, 4_000, "\"v1\"");
+        screen.server.url_for(&path)
+    };
+    // The second of them is a list itself.
+    let outer = vec![
+        file(&screen, "one"),
+        screen.server.url_for("/watch/inner"),
+        file(&screen, "four"),
+    ];
+    let inner = vec![file(&screen, "two"), file(&screen, "three")];
+    site.set(move |page| {
+        let links = match page.path() {
+            "/watch/list" => &outer,
+            _ => &inner,
+        };
+        let entry = |url: &Url| PlaylistEntry::Url { url: url.clone() };
+        Ok(Extraction::Playlist(Playlist {
+            extractor: "testsite".into(),
+            id: "list".into(),
+            title: None,
+            webpage_url: page.clone(),
+            entries: links.iter().map(entry).collect(),
+        }))
+    });
+    // Its page answers only after another link was added.
+    site.silence(&["list", "inner"]);
+    let core = screen.read_core();
+    let add = |link: Url| wait_for(core.add(AddRequest::new(link)), PATIENCE).unwrap();
+    add(file(&screen, "before")).unwrap();
+    screen.hand_over("list");
+    add(file(&screen, "after")).unwrap();
+    screen.until("the three links", |view| view.list.rows().len() == 3);
+    site.silence(&["inner"]);
+    screen.until("the outer list", |view| view.list.rows().len() == 5);
+    let shown = ["after.bin", "four.bin", "inner", "one.bin", "before.bin"];
+    assert_eq!(listed(&mut screen), shown);
+    site.silence(&[]);
+    screen.until("the inner list", |view| view.list.rows().len() == 6);
+    let shown = [
+        "after.bin",
+        "four.bin",
+        "three.bin",
+        "two.bin",
+        "one.bin",
+        "before.bin",
+    ];
+    assert_eq!(listed(&mut screen), shown);
+
+    // As after a restart.
+    drop(core);
+    let ground = screen.quit();
+    let config = site.config(&ground);
+    let mut screen = open_on(ground, config, cx);
+    screen.until("the list", |view| view.list.rows().len() == 6);
+    assert_eq!(listed(&mut screen), shown);
+}
+
 #[gpui::test]
 fn a_video_added_together_with_a_list_is_asked_about(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-list-and-video", cx);
