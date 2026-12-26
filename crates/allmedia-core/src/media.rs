@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Registry, Selector,
+    ExtractCx, ExtractError, Extraction, Selector,
     types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_media::Container;
@@ -19,6 +19,7 @@ use crate::{
     CoreError, Failure, FailureKind, FormatPick,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
+    live::Sites,
     naming::name_from_path,
     pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
@@ -102,8 +103,7 @@ pub struct FormatOffer {
 /// What the core needs to find media behind links. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Media {
-    cx: ExtractCx,
-    registry: Registry,
+    sites: Sites,
     selector: Arc<Selector>,
     tools: Tools,
 }
@@ -227,10 +227,9 @@ impl Facts {
 
 impl Media {
     /// `selector` is for the jobs without one of their own.
-    pub(crate) fn new(cx: ExtractCx, registry: Registry, selector: Selector, tools: Tools) -> Self {
+    pub(crate) fn new(sites: Sites, selector: Selector, tools: Tools) -> Self {
         Self {
-            cx,
-            registry,
+            sites,
             selector: Arc::new(selector),
             tools,
         }
@@ -244,6 +243,11 @@ impl Media {
     /// As for the selector.
     pub(crate) fn set_tools(&mut self, tools: Tools) {
         self.tools = tools;
+    }
+
+    /// What pages are read with.
+    pub(crate) fn sites(&self) -> &Sites {
+        &self.sites
     }
 
     /// The media backends.
@@ -265,7 +269,7 @@ impl Media {
     /// can be made a file. Without that the answer is the hopeful one: for a
     /// look that only asks what there is, or where the links are now.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
-        let looked = match self.extract(link).await {
+        let looked = match self.sites.extract(link).await {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
                     // A post can lose items until a single one is left.
@@ -439,12 +443,6 @@ impl Media {
         (qualities, formats.collect())
     }
 
-    /// Looks at `link` with the headers that came with it.
-    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
-        let cx = self.cx.with_link_headers(&link.url, &link.headers);
-        self.registry.extract(&cx, &link.url).await
-    }
-
     /// What is behind `link`, without downloading it, and what `selector`
     /// would take of it.
     pub(crate) async fn inspect(
@@ -466,7 +464,7 @@ impl Media {
 
     /// The same without a word about the formats of a media.
     pub(crate) async fn look(&self, engine: &Engine, link: SourceRequest) -> Result<Look, Failure> {
-        let found = match self.extract(&link).await {
+        let found = match self.sites.extract(&link).await {
             Ok(Extraction::Media(info)) => return Ok(Look::Media(info)),
             Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
@@ -497,7 +495,7 @@ pub(crate) enum Look {
 impl std::fmt::Debug for Media {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Media")
-            .field("registry", &self.registry)
+            .field("sites", &self.sites)
             .finish_non_exhaustive()
     }
 }
