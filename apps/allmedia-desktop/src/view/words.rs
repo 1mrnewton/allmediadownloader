@@ -113,6 +113,17 @@ pub(super) fn removed(count: usize) -> String {
     format!("Removed {} downloads.", format::count(count))
 }
 
+/// The banner over the list while downloads wait for their quality.
+pub(super) fn waiting(count: usize) -> String {
+    match count {
+        1 => "1 download is waiting for your choice.".to_owned(),
+        _ => format!(
+            "{} downloads are waiting for your choice.",
+            format::count(count)
+        ),
+    }
+}
+
 /// The banner over the list while the folder can't be written to.
 pub(super) fn folder_blocked(folder: &str) -> String {
     format!("Can’t write to {folder}.")

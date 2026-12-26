@@ -5,12 +5,16 @@
 //! which formats the app can download at all, is told by the caller
 //! ([`Answers`]); this module only puts it into rows.
 
-use std::{cmp::Reverse, path::PathBuf, sync::Arc, time::Duration};
+use std::{cmp::Reverse, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use allmedia_core::{Format, FormatKind, Inspection, MediaInfo, Playlist, PlaylistEntry};
 use gpui::{Image, SharedString};
 
-use super::words;
+use super::{
+    choice::{Choice, Row},
+    names::{Names, has_file_name},
+    words,
+};
 use crate::format;
 
 /// The qualities a person can ask for without knowing about formats.
@@ -83,6 +87,7 @@ impl Reason {
 }
 
 /// The picture of a video. Loading it from the network is the caller's part.
+#[allow(dead_code)] // For the thumbnails the core is to keep as files.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Picture {
     File(PathBuf),
@@ -120,7 +125,7 @@ pub(crate) enum Contents {
 pub(crate) struct PresetOffer {
     pub(crate) preset: Preset,
     /// What it gives, without the size: "1080p · MP4". Empty for several
-    /// videos, of which each gets its own.
+    /// videos, of which each gets its own, and when it is not known.
     pub(crate) facts: SharedString,
     pub(crate) size: Size,
     /// `None` when it can be chosen.
@@ -134,11 +139,29 @@ pub(crate) struct FormatOffer {
     /// "1080p60". Sound has none.
     pub(crate) quality: Option<SharedString>,
     pub(crate) kind: FormatKind,
-    /// "MP4 · H.264 · AAC"
+    /// "MP4 · H.264 · AAC", or the whole name of the file.
     pub(crate) format: SharedString,
+    /// The names its own is one of, where that is all there is to tell it by.
+    pub(crate) names: Option<Rc<Names>>,
     pub(crate) bitrate_kbps: Option<u32>,
     pub(crate) size: Size,
     pub(crate) reason: Option<Reason>,
+}
+
+impl FormatOffer {
+    /// Whether the two can't be told apart, because the page says nothing of
+    /// either.
+    fn looks_like(&self, other: &Self) -> bool {
+        let unknown = |of: &Self| {
+            of.quality.is_none() && of.bitrate_kbps.is_none() && of.size == Size::Unknown
+        };
+        let is_named = self.names.is_some() || other.names.is_some();
+        unknown(self)
+            && unknown(other)
+            && !is_named
+            && self.kind == other.kind
+            && self.format == other.format
+    }
 }
 
 /// A language the video is spoken in.
@@ -180,6 +203,9 @@ pub(crate) enum Take {
         /// first one.
         container: Option<String>,
     },
+    /// It can be chosen, and nobody can say yet what it would take. The row
+    /// tells nothing then, rather than something that may be wrong.
+    Untold,
     Nothing(Reason),
 }
 
@@ -209,8 +235,20 @@ impl Offer {
             false => (answers.reason)(format),
         };
         let several_sounds = sounds(info).len() > 1;
-        let mut formats: Vec<&Format> = info.formats.iter().collect();
+        // Of equals the core takes the last one, so that stands first.
+        let mut formats: Vec<&Format> = info.formats.iter().rev().collect();
         formats.sort_by_key(|format| Reverse(rank(format)));
+        let rows = formats.iter().map(|format| FormatOffer {
+            id: format.id.clone(),
+            quality: quality(format).map(Into::into),
+            kind: format.kind,
+            format: words::format_facts(format, several_sounds).into(),
+            names: None,
+            bitrate_kbps: format.tbr_kbps.filter(|kbps| *kbps > 0),
+            size: Size::of(format, info.duration_ms),
+            reason: reason(format),
+        });
+        let rows = rows.collect();
         Self {
             title: Some(title(info)),
             uploader: info.uploader.as_ref().and_then(|by| one_line(&by.name)),
@@ -224,18 +262,7 @@ impl Offer {
                 .collect(),
             contents: Contents::One {
                 duration: duration(info),
-                formats: formats
-                    .into_iter()
-                    .map(|format| FormatOffer {
-                        id: format.id.clone(),
-                        quality: quality(format).map(Into::into),
-                        kind: format.kind,
-                        format: words::format_facts(format, several_sounds).into(),
-                        bitrate_kbps: format.tbr_kbps.filter(|kbps| *kbps > 0),
-                        size: Size::of(format, info.duration_ms),
-                        reason: reason(format),
-                    })
-                    .collect(),
+                formats: told_apart(rows, &formats),
                 sounds: sounds(info),
                 subtitles: subtitles(info),
             },
@@ -273,6 +300,7 @@ impl Offer {
     }
 
     /// The offer for the videos of several links that were added together.
+    #[allow(dead_code)] // For the shared sheet (§5.10.2).
     pub(crate) fn from_batch<'a>(
         infos: impl IntoIterator<Item = &'a MediaInfo>,
         answers: &Answers,
@@ -316,6 +344,28 @@ impl Offer {
         }
     }
 
+    /// Notes why `choice` can't be had after all, in its row. Returns the
+    /// row.
+    pub(super) fn bar(&mut self, choice: &Choice, reason: Reason) -> Option<Row> {
+        let (at, row) = match choice {
+            Choice::Preset(preset) => {
+                let ix = self.presets.iter().position(|p| p.preset == *preset)?;
+                (&mut self.presets[ix].reason, Row::Preset(ix))
+            }
+            Choice::Format(id) => {
+                let Contents::One { formats, .. } = &mut self.contents else {
+                    return None;
+                };
+                let ix = formats.iter().position(|format| format.id == *id)?;
+                (&mut formats[ix].reason, Row::Format(ix))
+            }
+            // It is of several videos, and any of them can be the reason.
+            Choice::Items { .. } => return None,
+        };
+        *at = Some(reason);
+        Some(row)
+    }
+
     pub(super) fn is_several(&self) -> bool {
         matches!(self.contents, Contents::Several(_))
     }
@@ -346,17 +396,19 @@ impl Offer {
 }
 
 fn preset_offer(info: &MediaInfo, preset: Preset, answers: &Answers) -> PresetOffer {
-    let none = |reason| PresetOffer {
+    let bare = |reason| PresetOffer {
         preset,
         facts: SharedString::default(),
         size: Size::Unknown,
-        reason: Some(reason),
+        reason,
     };
+    let none = |reason| bare(Some(reason));
     if info.drm {
         return none(Reason::Protected);
     }
     match (answers.takes)(info, preset) {
         Take::Nothing(reason) => none(reason),
+        Take::Untold => bare(None),
         Take::Formats { ids, container } => {
             let Some(formats) = by_id(info, &ids) else {
                 return none(Reason::not_offered());
@@ -423,7 +475,7 @@ fn video_offer(info: &MediaInfo, answers: &Answers) -> VideoOffer {
             Take::Formats { ids, .. } => by_id(info, &ids).map_or(Size::Unknown, |formats| {
                 size_of_all(&formats, info.duration_ms)
             }),
-            Take::Nothing(_) => Size::Unknown,
+            Take::Untold | Take::Nothing(_) => Size::Unknown,
         })
         .collect();
     VideoOffer {
@@ -477,6 +529,30 @@ fn quality(format: &Format) -> Option<String> {
         Some(fps) => format!("{side}p{fps}"),
         None => format!("{side}p"),
     })
+}
+
+/// The rows of these formats. Those that would look the same go by the names
+/// of their files.
+fn told_apart(mut rows: Vec<FormatOffer>, formats: &[&Format]) -> Vec<FormatOffer> {
+    for first in 0..rows.len() {
+        let alike: Vec<usize> = (first..rows.len())
+            .filter(|at| rows[*at].looks_like(&rows[first]))
+            .collect();
+        if alike.len() < 2 {
+            continue;
+        }
+        let named: Vec<usize> = alike
+            .into_iter()
+            .filter(|at| has_file_name(formats[*at]))
+            .collect();
+        let links: Vec<_> = named.iter().map(|at| &formats[*at].url).collect();
+        let names = Rc::new(Names::of(&links));
+        for (at, name) in named.into_iter().zip(names.whole()) {
+            rows[at].format = name.clone();
+            rows[at].names = Some(names.clone());
+        }
+    }
+    rows
 }
 
 /// The languages of the sounds, each once, in the site's order.
@@ -544,14 +620,14 @@ fn host(link: &str) -> Option<SharedString> {
 }
 
 /// A name from a page without its line breaks, if anything is left of it.
-fn one_line(text: &str) -> Option<SharedString> {
+pub(crate) fn one_line(text: &str) -> Option<SharedString> {
     let words: Vec<&str> = text.split_whitespace().collect();
     (!words.is_empty()).then(|| words.join(" ").into())
 }
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{Author, Subtitle, Url};
+    use allmedia_core::{Author, Protocol, Subtitle, Url};
 
     use super::*;
 
@@ -715,6 +791,71 @@ mod tests {
     }
 
     #[test]
+    fn formats_nothing_is_told_of_are_known_by_their_files() {
+        let bare = |name: &str| {
+            let mut format = format(name, FormatKind::Muxed);
+            format.url = url(&format!("https://cdn.example.com/talk/{name}?token=secret"));
+            (format.width, format.height) = (None, None);
+            (format.tbr_kbps, format.filesize) = (None, None);
+            format
+        };
+        let shown = |formats: &[Format]| -> Vec<String> {
+            let offer = offer(&media(formats.to_vec()));
+            offer
+                .formats()
+                .iter()
+                .map(|f| f.format.to_string())
+                .collect()
+        };
+        const FACTS: &str = "MP4 · H.264 · AAC";
+        let [low, high] = ["low.mp4", "high.mp4"].map(bare);
+        assert_eq!(shown(&[low.clone(), high.clone()]), ["high.mp4", "low.mp4"]);
+        assert_eq!(
+            shown(std::slice::from_ref(&low)),
+            [FACTS],
+            "alone it needs no name"
+        );
+
+        // One word of the page is enough.
+        let mut told = high;
+        told.tbr_kbps = Some(800);
+        assert_eq!(shown(&[told, low]), [FACTS, FACTS]);
+        // The same file name in two folders.
+        let folders = ["hd/talk.mp4", "sd/talk.mp4"].map(bare);
+        assert_eq!(shown(&folders), ["sd/talk.mp4", "hd/talk.mp4"]);
+        // And without a name there is nothing to go by.
+        assert_eq!(shown(&["play", "watch"].map(bare)), [FACTS, FACTS]);
+        let streams = ["a.m3u8", "b.m3u8"].map(|name| Format {
+            protocol: Protocol::Hls,
+            ..bare(name)
+        });
+        assert_eq!(shown(&streams), [FACTS, FACTS]);
+    }
+
+    #[test]
+    fn a_file_is_known_by_all_of_its_name() {
+        let named = |name: &str| {
+            let mut format = format(name, FormatKind::Muxed);
+            format.url = url(&format!("https://cdn.example.com/{name}"));
+            (format.width, format.height) = (None, None);
+            (format.tbr_kbps, format.filesize) = (None, None);
+            format
+        };
+        let links = [
+            "talk-part-one-1080p-final.mp4",
+            "talk-part-two-1080p-final.mp4",
+            "Talk%20one.mp4",
+            "%C6%90y%C9%9B%20Bm%20360p.mp4",
+        ];
+        let offer = offer(&media(links.map(named).to_vec()));
+        let names: Vec<&str> = offer.formats().iter().map(|f| f.format.as_ref()).collect();
+        assert_eq!(
+            names,
+            ["Ɛyɛ Bm 360p.mp4", "Talk one.mp4", links[1], links[0]]
+        );
+    }
+
+    #[test]
     fn two_tracks_of_one_manifest_stay_two_rows() {
         let track = |id: &str| {
             let mut format = format(id, FormatKind::VideoOnly);
@@ -725,7 +866,7 @@ mod tests {
         };
         let offer = offer(&media(vec![track("v1"), track("v2")]));
         let ids: Vec<_> = offer.formats().iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["v1", "v2"]);
+        assert_eq!(ids, ["v2", "v1"], "the one the core takes stands first");
     }
 
     #[test]
@@ -791,6 +932,20 @@ mod tests {
         assert_eq!(compatible.reason, Some(Reason::NeedsFfmpeg));
         assert_eq!(audio.facts, "M4A · 128 kbps");
         assert_eq!(audio.reason, None);
+    }
+
+    #[test]
+    fn a_preset_nobody_can_tell_of_makes_nothing_up() {
+        let answers = Answers {
+            takes: &|_, _| Take::Untold,
+            ..first_format()
+        };
+        let info = media(vec![format("a", FormatKind::Muxed)]);
+        for preset in Offer::from_media(&info, &answers).presets {
+            assert!(preset.facts.is_empty());
+            assert_eq!(preset.size, Size::Unknown);
+            assert_eq!(preset.reason, None, "it can be chosen all the same");
+        }
     }
 
     #[test]

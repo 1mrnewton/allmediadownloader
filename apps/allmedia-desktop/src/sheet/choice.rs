@@ -103,6 +103,14 @@ impl Choosing {
         self.table_open |= matches!(row, Row::Format(_));
     }
 
+    /// `row` has turned out not to be available, as `offer` says by now.
+    /// Nothing takes its place: that would be a choice nobody made.
+    pub(super) fn bar(&mut self, row: Row) {
+        if self.row == Some(row) {
+            self.row = None;
+        }
+    }
+
     /// The rows in sight that can be chosen: those of the table count while
     /// it is open.
     fn rows(&self, offer: &Offer) -> impl Iterator<Item = Row> {
