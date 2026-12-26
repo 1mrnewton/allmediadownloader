@@ -79,9 +79,11 @@ fn is_out_of_reach(info: &MediaInfo, why: FailureKind) -> bool {
         // are one stream: they share its link.
         return are_all_one(left().map(|format| &format.url));
     }
-    // It has tried every stream that is whole. A picture and a sound can still
-    // be taken without each other.
+    // It has tried every stream that is whole, and every one there is where all
+    // are pictures or all are sounds. A picture and a sound can still be taken
+    // without each other.
     left().all(|format| format.kind == FormatKind::Muxed)
+        || are_all_one(info.formats.iter().map(|format| format.kind))
 }
 
 /// Whether it can be otherwise in a minute.
@@ -424,6 +426,19 @@ mod tests {
         ]);
         assert!(is_out_of_reach(&streams, FailureKind::NeedsFfmpeg));
         assert!(is_out_of_reach(&media(Vec::new()), FailureKind::NoMedia));
+        // Or that have no sound at all, or no picture.
+        for kind in [FormatKind::VideoOnly, FormatKind::AudioOnly] {
+            let alike = media_of(&[(Protocol::Hls, kind); 2]);
+            assert!(is_out_of_reach(&alike, FailureKind::NeedsFfmpeg));
+            // It does not take these in place of what it can't read. So
+            // nobody has asked whether they can be had.
+            let other = match kind {
+                FormatKind::VideoOnly => FormatKind::AudioOnly,
+                _ => FormatKind::VideoOnly,
+            };
+            let beside = media_of(&[(Protocol::Hls, kind), (Protocol::Dash, other)]);
+            assert!(!is_out_of_reach(&beside, FailureKind::NeedsStreams));
+        }
         // It can't join these, but may take one of them.
         let parts = media_of(&[
             (Protocol::Hls, FormatKind::VideoOnly),

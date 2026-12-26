@@ -877,6 +877,44 @@ fn no_sheet_opens_for_what_cannot_be_downloaded_at_all(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn streams_that_all_turn_out_protected_fail_in_their_row(cx: &mut TestAppContext) {
+    const PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+        #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",\
+        KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"\n\
+        #EXTINF:4,\n0.ts\n#EXT-X-ENDLIST\n";
+    let ground = Ground::new("choose-protected-streams");
+    let stream = |id: &str, kind| {
+        let path = format!("/{id}.m3u8");
+        ground.server.add_body(&path, PLAYLIST.into(), "\"v1\"");
+        Format {
+            kind,
+            protocol: Protocol::Hls,
+            height: (kind != FormatKind::AudioOnly).then_some(720),
+            ..format(id, 720, &ground.server.url_for(&path))
+        }
+    };
+    let kinds = [
+        ("sounds", FormatKind::AudioOnly),
+        ("pictures", FormatKind::VideoOnly),
+        ("videos", FormatKind::Muxed),
+    ];
+    let pages = kinds.map(|(name, kind)| (name, ["low", "high"].map(|id| stream(id, kind))));
+    let site = Site::with(Vec::new());
+    let mut config = site.config(&ground);
+    config.media = None;
+    let mut screen = open_on(ground, config, cx);
+    for (name, formats) in pages {
+        // The page itself says nothing of it.
+        site.offer(formats.into());
+        let id = screen.hand_over(name);
+        screen.until_state(id, "Failed");
+        let sentence = "This video is DRM-protected and can’t be downloaded.";
+        assert_eq!(screen.why(id), sentence, "{name}");
+        assert!(!screen.read(|view| view.choosing.is_open()), "{name}");
+    }
+}
+
+#[gpui::test]
 fn a_file_beside_a_stream_on_a_dead_server_can_be_chosen(cx: &mut TestAppContext) {
     let ground = Ground::new("choose-dead-stream");
     let stream = Format {
