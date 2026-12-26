@@ -1359,7 +1359,9 @@ mod tests {
             let url = Url::parse(&link).expect("a link");
             let request = net.get(url).build().expect("a request");
             let reply = net.send_once(request, |address| !is_private(address));
-            let error = reply.await.err().expect("no reply");
+            let Err(error) = reply.await else {
+                panic!("{link} was asked");
+            };
             assert_eq!(fault(&error), why);
         }
         assert_eq!(*paths.lock().expect("the notes"), ["/t"]);
