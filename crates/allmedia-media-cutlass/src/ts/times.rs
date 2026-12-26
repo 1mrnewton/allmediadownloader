@@ -61,8 +61,10 @@ const EXACT: i64 = 180;
 const SAME: i64 = 90;
 
 /// A time that is wrong by one bit is due no further from where that bit put
-/// right brings it than this share of what the bit is worth.
-const SHARE: i64 = 32;
+/// right brings it than this share of what the bit is worth. Three seconds, and
+/// twice that and so on, are a 32nd more than a bit, and pictures often stand
+/// for that long.
+pub(crate) const SHARE: i64 = 64;
 
 const SECOND: i64 = 90_000;
 
@@ -1263,6 +1265,8 @@ impl Times {
             next.is_some_and(|until| (0..=AHEAD).contains(&until))
         };
         let is_led = leads(around.time);
+        // Nor is a picture that is where the sound is taken away from that.
+        let is_beside = self.which == Which::Picture && !is_told && is_with_other(around.time);
         let flipped = (0..33).filter_map(|bit| {
             let worth = 1_i64 << bit;
             let time = around.time ^ (1 << bit);
@@ -1272,7 +1276,7 @@ impl Times {
             let is_due = is_told
                 || off <= (worth / SHARE).max(SAME)
                 || (worth > NEAR && is_with_other(time));
-            let is_apart = is_led && !leads(time);
+            let is_apart = (is_led && !leads(time)) || (is_beside && !is_with_other(time));
             (bounds.has(time) && is_due && !is_apart).then_some((off, time))
         });
         Some(flipped.min()?.1)

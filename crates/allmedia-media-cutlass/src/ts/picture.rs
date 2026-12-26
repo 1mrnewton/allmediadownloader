@@ -44,11 +44,13 @@ use cutlass_isobmff::{Packet, Timescale};
 use cutlass_mpegts::{
     TIMESCALE,
     es::{Framer, Pes, Unit, bits::find_start_code},
+    time,
 };
 
 use super::{
     Frame, LARGEST,
     sets::{Codec, Description, Opening, Place, Refused, Sets},
+    times::SHARE,
 };
 
 /// The length of a picture when nothing says how long it is: a thirtieth
@@ -255,8 +257,21 @@ impl Picture {
             let is_told = |sound: i64| silent > 1 || (sound - before).abs() > SECOND;
             let in_order = show <= before
                 || (show - before <= MINUTE && !self.is_in_step() && sound.is_none_or(is_told));
-            self.decide(at, is_heard(show) || in_order);
+            let is_right = is_heard(show) || in_order || !self.is_flipped(at);
+            self.decide(at, is_right);
         }
+    }
+
+    /// Whether one wrong bit explains that a picture waits so long to be shown,
+    /// or it says that it does so for longer than any may.
+    fn is_flipped(&self, at: usize) -> bool {
+        let Packet { dts, pts, .. } = self.held[at].frame.packet;
+        let usual = dts.saturating_add(self.delay.unwrap_or(0));
+        let is_there = |(worth, show): (i64, i64)| {
+            // Others may be shown before it that are decoded later.
+            (show - usual).abs() <= ROUNDING.max(worth / SHARE)
+        };
+        pts.saturating_sub(dts) > MINUTE || one_bit_off(pts).any(is_there)
     }
 
     /// Whether a picture that waits would be shown after this time.
@@ -288,17 +303,41 @@ impl Picture {
         if held.passed.take().is_none() {
             return;
         }
-        let packet = &mut held.frame.packet;
-        if is_right {
-            let delay = packet.pts.saturating_sub(packet.dts);
+        let packet = &held.frame.packet;
+        let (decode, show, is_key) = (packet.dts, packet.pts, packet.keyframe);
+        let show = if is_right {
+            let delay = show.saturating_sub(decode);
             self.reordered |= *self.delay.get_or_insert(delay) != delay;
-            self.shown = self.shown.max(Some(packet.pts));
+            self.shown = self.shown.max(Some(show));
+            show
         } else {
-            packet.pts = usual_show(packet.dts, self.delay, self.opened, packet.keyframe);
+            self.right_show(decode, show, is_key)
+        };
+        self.held[at].frame.packet.pts = show;
+        if is_key {
+            self.opened = Some(show);
         }
-        if packet.keyframe {
-            self.opened = Some(packet.pts);
+    }
+
+    /// When a picture is shown whose time for that is wrong. That is the time
+    /// without the one bit that makes it wrong, where there is such a bit.
+    /// Otherwise it is as long after it is decoded as the first was, which
+    /// holds for all as long as they are stored in the order they are shown in.
+    /// It is not before the last key picture, which it needs.
+    fn right_show(&self, decode: i64, wrong: i64, is_key: bool) -> i64 {
+        let usual = decode.saturating_add(self.delay.unwrap_or(0));
+        let after = self.opened.filter(|_| !is_key);
+        let usual = usual.max(after.map_or(usual, |opened| opened.saturating_add(USUAL)));
+        if !self.reordered {
+            return usual;
         }
+        let least = after.map_or(decode, |opened| decode.max(opened));
+        let most = usual.saturating_add(longest_wait(self.delay));
+        let right = one_bit_off(wrong).map(|(_, show)| show);
+        let right = right.filter(|show| (least..=most).contains(show));
+        right
+            .min_by_key(|show| (show - usual).abs())
+            .unwrap_or(usual)
     }
 
     /// Has a picture that is decoded at this time say what it can of those
@@ -368,7 +407,10 @@ impl Picture {
             self.held.push_back(last);
             // A key picture is shown after all that are decoded before it.
             let is_before = unit.keyframe && self.is_waiting_beyond(show.at());
-            if step < -ROUNDING || (is_new && !is_due && is_before) {
+            // The same goes for a clock that jumps ahead: by its times a picture
+            // of the last clip might be shown at any time in between.
+            let is_far = step > LONGEST;
+            if step < -ROUNDING || (is_new && !is_due && (is_before || is_far)) {
                 // The clock starts anew, and this one says nothing of those
                 // before it.
                 self.close(self.sound);
@@ -409,11 +451,7 @@ impl Picture {
         if let (Some(decode), Some(show)) = (unit.dts, unit.pts) {
             let delay = show.saturating_sub(decode);
             // Further apart, the others have to say whether they are right.
-            let most = self.delay.map_or(SECOND, |first| {
-                let most = first.saturating_mul(4).saturating_add(SECOND);
-                most.min(LONGEST.max(first))
-            });
-            if delay > most {
+            if delay > longest_wait(self.delay) {
                 return Ok(Some((decode, Show::Perhaps(show))));
             }
             let delay = if delay >= 0 {
@@ -422,7 +460,7 @@ impl Picture {
             } else {
                 // The wrong way round, they are not both right. Then it is
                 // shown as long after it as the first picture was.
-                usual_show(decode, self.delay, self.opened, unit.keyframe) - decode
+                self.right_show(decode, show, unit.keyframe) - decode
             };
             return Ok(Some((decode, Show::At(decode.saturating_add(delay)))));
         }
@@ -443,13 +481,21 @@ impl Picture {
     }
 }
 
-/// When a picture is shown whose time for that is wrong: as long after it is
-/// decoded as the first was, and not before the last key picture, which it
-/// needs.
-fn usual_show(decode: i64, delay: Option<i64>, opened: Option<i64>, is_key: bool) -> i64 {
-    let usual = decode.saturating_add(delay.unwrap_or(0));
-    let after = opened.filter(|_| !is_key);
-    usual.max(after.map_or(usual, |opened| opened.saturating_add(USUAL)))
+/// How long a picture may wait to be shown for its time to need no proof.
+fn longest_wait(first: Option<i64>) -> i64 {
+    first.map_or(SECOND, |first| {
+        let most = first.saturating_mul(4).saturating_add(SECOND);
+        most.min(LONGEST.max(first))
+    })
+}
+
+/// The times that differ from one in a single bit of the 33 that a stream has,
+/// each with what the bit is worth.
+fn one_bit_off(time: i64) -> impl Iterator<Item = (i64, i64)> {
+    // Both are on a line that goes on, where a bit may have led over a turn.
+    let turns = [-time::WRAP, 0, time::WRAP];
+    let worth = (0..33).map(|bit| 1_i64 << bit);
+    worth.flat_map(move |worth| turns.map(|turn| (worth, (time ^ worth).saturating_add(turn))))
 }
 
 /// When a picture is shown.
@@ -616,7 +662,7 @@ mod tests {
         // pictures are stored in another order.
         let got = read(vec![
             picture(true, Some((0, 0))),
-            picture(false, Some((500_000, 3600))),
+            picture(false, Some((3600 ^ (1 << 19), 3600))),
             picture(false, Some((3600, 7200))),
             picture(false, None),
         ]);
@@ -668,9 +714,13 @@ mod tests {
         // One alone is taken for damaged when the sound ends with the
         // pictures before it, and not when it was over earlier or goes on.
         let end = &stands[..4];
+        // But only when one bit explains it.
         let mut early = end.to_vec();
-        early[3].0 = 18_000;
+        early[3].0 = far ^ (1 << 20);
         assert_eq!(shown(end, Some(30_000)), early);
+        let mut unusual = end.to_vec();
+        unusual[3].0 = far + 90_000;
+        assert_eq!(shown(&unusual, Some(30_000)), unusual);
         for sound in [None, Some(-100_000), Some(200_000), Some(far)] {
             assert_eq!(shown(end, sound), end, "{sound:?}");
         }
