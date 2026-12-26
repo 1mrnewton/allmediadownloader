@@ -690,11 +690,11 @@ impl MainView {
                     return;
                 };
                 warn!("a quality was refused: {e}");
-                match quality::refusal(&e) {
+                match quality::refusal(&e, &choice) {
                     Refusal::PickAnother(reason, text) => {
                         sheet.update(cx, |sheet, cx| sheet.refuse(&choice, reason, text, cx));
                     }
-                    Refusal::TooMany(text) => sheet.update(cx, |sheet, cx| {
+                    Refusal::Stay(text) => sheet.update(cx, |sheet, cx| {
                         sheet.set_message(Some(Message::Refused(text.into())), cx);
                     }),
                     Refusal::ReadAgain => sheet.update(cx, |sheet, cx| {
@@ -753,7 +753,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut outcome = quality::outcome(answers);
+        let mut outcome = quality::outcome(preset, answers);
         for text in std::mem::take(&mut outcome.told) {
             self.complain(text, cx);
         }

@@ -9,12 +9,12 @@
 use std::{borrow::Cow, sync::LazyLock};
 
 use allmedia_core::{
-    Choice as CoreChoice, CoreError, DEFAULT_FORMAT, Failure, FailureFacts, FailureKind, Format,
-    FormatKind, FormatPick, Inspection, LeftOutReason, MediaInfo, Playlist, PlaylistEntry,
-    Preset as CorePreset, Protocol, Selection, Selector,
+    Choice as CoreChoice, CoreError, DEFAULT_FORMAT, DiskProblem, Failure, FailureFacts,
+    FailureKind, Format, FormatKind, FormatPick, Inspection, LeftOutReason, MediaInfo, Playlist,
+    PlaylistEntry, Preset as CorePreset, Protocol, Selection, Selector,
 };
 
-use super::words;
+use super::{failures, words};
 use crate::{
     format,
     sheet::{Answers, Choice, Contents, Offer, Preset, Reason, Take},
@@ -408,22 +408,32 @@ pub(super) enum Refusal {
     /// The choice can't be had, and another may be. The first is for its
     /// row, the second for the top of the sheet.
     PickAnother(Reason, &'static str),
-    /// Too many of a list, in these words for the top of the sheet.
-    TooMany(String),
+    /// It is not the quality that is in the way. The sheet stays as it is,
+    /// with these words at its top, and can be answered again.
+    Stay(String),
     /// What the sheet shows is not what the page offers by now.
     ReadAgain,
     /// There is nothing left to choose for, for this reason.
     Over(String),
 }
 
-pub(super) fn refusal(error: &CoreError) -> Refusal {
+/// What to do after the core refused this choice.
+pub(super) fn refusal(error: &CoreError, choice: &Choice) -> Refusal {
     match error {
+        // The core looks at no quality before it has made downloads of the
+        // items, so that is never what it refuses a list for.
+        CoreError::Failed(why) if matches!(choice, Choice::Items { .. }) => {
+            Refusal::Stay(not_made(why))
+        }
         CoreError::Failed(why) => match why.kind {
             FailureKind::LinkExpired | FailureKind::FormatGone => Refusal::ReadAgain,
-            kind => Refusal::PickAnother(reason(kind), pick_another(kind)),
+            kind if is_about_a_format(kind) => {
+                Refusal::PickAnother(reason(kind), pick_another(kind))
+            }
+            _ => Refusal::Stay(in_words(why)),
         },
         CoreError::InvalidFormat(_) | CoreError::InvalidItems(_) => Refusal::ReadAgain,
-        CoreError::TooManyItems { max } => Refusal::TooMany(format!(
+        CoreError::TooManyItems { max } => Refusal::Stay(format!(
             "One link can become {} downloads at most. Untick some of these.",
             format::count(*max)
         )),
@@ -432,6 +442,39 @@ pub(super) fn refusal(error: &CoreError) -> Refusal {
         }
         other => Refusal::Over(words::error_text(other)),
     }
+}
+
+/// Whether a download that failed so may do with another format.
+fn is_about_a_format(kind: FailureKind) -> bool {
+    is_for_now(kind)
+        || matches!(
+            kind,
+            FailureKind::NeedsFfmpeg
+                | FailureKind::NeedsStreams
+                | FailureKind::Drm
+                | FailureKind::NoMedia
+                | FailureKind::Unsupported
+                | FailureKind::Other
+        )
+}
+
+/// Why no downloads were made of the items of a list.
+fn not_made(why: &Failure) -> String {
+    let is_full = matches!(why.facts.disk, Some(DiskProblem::Full { .. }));
+    if why.facts.list_too_long {
+        "This list is too long to download at once. Untick some of these.".to_owned()
+    } else if why.kind == FailureKind::Disk && !is_full {
+        // They go into the app's own list. The folder has nothing to do
+        // with it yet.
+        words::NOT_SAVED.to_owned()
+    } else {
+        in_words(why)
+    }
+}
+
+/// What the row of a download that failed so would say.
+fn in_words(why: &Failure) -> String {
+    failures::sentence(Some(why.kind), &why.facts, "", None, "the download folder")
 }
 
 fn pick_another(kind: FailureKind) -> &'static str {
@@ -453,8 +496,8 @@ fn pick_another(kind: FailureKind) -> &'static str {
 /// the same quality (§5.10.2).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Outcome {
-    /// Those that have gone on, or have nothing left to choose. They leave
-    /// the sheet.
+    /// Those that have gone on, or that another quality would not help. They
+    /// leave the sheet.
     pub(super) settled: Vec<usize>,
     /// Those that can't be had in this quality. They stay in the sheet and
     /// say why.
@@ -474,18 +517,20 @@ pub(super) struct Refused {
     pub(super) text: &'static str,
 }
 
-/// Whoever is refused stays in the sheet, and the others go on without it.
-pub(super) fn outcome(answers: &[(usize, Result<(), CoreError>)]) -> Outcome {
+/// Whoever is refused this quality stays in the sheet, and the others go on
+/// without it.
+pub(super) fn outcome(preset: Preset, answers: &[(usize, Result<(), CoreError>)]) -> Outcome {
+    let choice = Choice::Preset(preset);
     let mut outcome = Outcome::default();
     for (item, answer) in answers {
         let item = *item;
-        match answer.as_ref().map_err(refusal) {
+        match answer.as_ref().map_err(|e| refusal(e, &choice)) {
             Ok(()) => outcome.settled.push(item),
             Err(Refusal::PickAnother(reason, text)) => {
                 outcome.refused.push(Refused { item, reason, text });
             }
             Err(Refusal::ReadAgain) => outcome.is_stale = true,
-            Err(Refusal::Over(text) | Refusal::TooMany(text)) => {
+            Err(Refusal::Over(text) | Refusal::Stay(text)) => {
                 outcome.settled.push(item);
                 if !outcome.told.contains(&text) {
                     outcome.told.push(text);
@@ -1005,7 +1050,10 @@ mod tests {
     #[test]
     fn those_that_are_refused_stay_and_the_others_go() {
         let of = |answers: Vec<Result<(), CoreError>>| {
-            outcome(&answers.into_iter().enumerate().collect::<Vec<_>>())
+            outcome(
+                Preset::Best,
+                &answers.into_iter().enumerate().collect::<Vec<_>>(),
+            )
         };
         assert_eq!(
             of(vec![Ok(()), Ok(())]),
@@ -1039,7 +1087,7 @@ mod tests {
         let text = |kinds: &[FailureKind], started: usize| {
             let refused = kinds.iter().map(|kind| failed(*kind));
             let answers = refused.chain((0..started).map(|_| Ok(())));
-            outcome(&answers.enumerate().collect::<Vec<_>>()).text()
+            outcome(Preset::Best, &answers.enumerate().collect::<Vec<_>>()).text()
         };
         assert_eq!(
             text(&[Drm], 2),
@@ -1070,6 +1118,7 @@ mod tests {
 
     #[test]
     fn a_refusal_says_what_to_do_next() {
+        let refusal = |e: &CoreError| refusal(e, &Choice::Preset(Preset::Best));
         let not_waiting = refusal(&CoreError::NotAllowed("it isn't waiting"));
         assert!(matches!(not_waiting, Refusal::Over(_)));
         let gone = refusal(&CoreError::NoSuchJob(JobId::new()));
@@ -1080,7 +1129,7 @@ mod tests {
         assert_eq!(shorter, Refusal::ReadAgain);
         let too_many = refusal(&CoreError::TooManyItems { max: 10_000 });
         let text = "One link can become 10,000 downloads at most. Untick some of these.";
-        assert_eq!(too_many, Refusal::TooMany(text.into()));
+        assert_eq!(too_many, Refusal::Stay(text.into()));
         for kind in [
             FailureKind::NeedsFfmpeg,
             FailureKind::NeedsStreams,
@@ -1089,7 +1138,10 @@ mod tests {
             FailureKind::NoMedia,
             FailureKind::Network,
         ] {
-            let text = pick_another(kind);
+            let Refusal::PickAnother(why, text) = refusal(&failed(kind).unwrap_err()) else {
+                panic!("{kind:?} is about a format");
+            };
+            assert_eq!(why, reason(kind));
             assert!(text.ends_with("Pick another one."), "{text}");
             assert!(
                 !text.contains('\'') && text.chars().count() <= 100,
@@ -1098,5 +1150,67 @@ mod tests {
         }
         assert_eq!(reason(FailureKind::NeedsFfmpeg), Reason::NeedsFfmpeg);
         assert_eq!(reason(FailureKind::Drm), Reason::Protected);
+    }
+
+    #[test]
+    fn what_no_other_quality_would_help_is_said_as_it_is() {
+        let of = |choice: &Choice, kind, facts| {
+            let why = Failure {
+                kind,
+                message: "the core's words, which go to the log".into(),
+                facts,
+            };
+            match refusal(&CoreError::Failed(why), choice) {
+                Refusal::Stay(text) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        let list = Choice::Items {
+            items: vec![0, 1],
+            preset: Preset::Best,
+        };
+        // What the core says of a list whose items it could not save.
+        let disk = |problem| {
+            let mut facts = FailureFacts::default();
+            facts.disk = Some(problem);
+            facts
+        };
+        assert_eq!(
+            of(&list, FailureKind::Disk, disk(DiskProblem::Other)),
+            "Couldn’t save the download list. Open the log for details."
+        );
+        assert_eq!(
+            of(
+                &list,
+                FailureKind::Disk,
+                disk(DiskProblem::Full { room: None })
+            ),
+            "Not enough space on the disk. Free up some space, then retry."
+        );
+        let mut too_long = FailureFacts::default();
+        too_long.list_too_long = true;
+        assert_eq!(
+            of(&list, FailureKind::Unsupported, too_long),
+            "This list is too long to download at once. Untick some of these."
+        );
+        // One that is in itself, or too deep in others.
+        assert_eq!(
+            of(&list, FailureKind::Unsupported, FailureFacts::default()),
+            "The app can’t download from this link yet."
+        );
+        // Of a single video nearly everything is about its format, but not
+        // all of it.
+        let one = Choice::Preset(Preset::Best);
+        for choice in [&one, &list] {
+            for kind in [
+                FailureKind::Disk,
+                FailureKind::Internal,
+                FailureKind::Refused,
+            ] {
+                let text = of(choice, kind, FailureFacts::default());
+                assert!(!text.contains("quality"), "{text}");
+                assert!(!text.contains("the core's words"), "{text}");
+            }
+        }
     }
 }
