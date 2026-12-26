@@ -6,8 +6,8 @@ use crate::{
     categories::{Category, read_name, read_sites, read_types},
     schedule::{Days, Slot},
     values::{
-        CONNECTIONS, Change, DOWNLOADS_AT_ONCE, Field, LINES, MAX_CATEGORIES, MAX_TIMES, Quality,
-        SPEED,
+        CONNECTIONS, Change, DOWNLOADS_AT_ONCE, Field, LINES, MAX_CATEGORIES, MAX_TIMES, PORTS,
+        Quality, RATIO, SEED_MINUTES, SPEED, UPLOAD_SLOTS,
     },
 };
 
@@ -106,6 +106,15 @@ pub(crate) fn change(change: &Change) -> Checked {
             let mut names = Names::default();
             categories.iter().try_for_each(|one| names.category(one))
         }
+        Change::TorrentPort(Some(port)) => within(&PORTS, *port),
+        Change::SeedRatio(limit) => {
+            let tenths = |n: u32| format!("{}.{}", n / 10, n % 10);
+            let (least, most) = (tenths(*RATIO.start()), tenths(*RATIO.end()));
+            let why = format!("it goes from {least} to {most}");
+            ensure(RATIO.contains(&limit.tenths), &tenths(limit.tenths), &why)
+        }
+        Change::SeedTime(limit) => within(&SEED_MINUTES, limit.minutes),
+        Change::UploadSlots(number) => within(&UPLOAD_SLOTS, *number),
         // These have no value that would be wrong.
         Change::Theme(_)
         | Change::Density(_)
@@ -121,6 +130,8 @@ pub(crate) fn change(change: &Change) -> Checked {
         | Change::Subtitles(None)
         | Change::Ffmpeg(None)
         | Change::Scheduled(_)
+        | Change::TorrentPort(None)
+        | Change::FindPeers(_)
         | Change::CheckUpdates(_) => Ok(()),
     }
 }
@@ -181,7 +192,7 @@ pub(crate) fn few(entries: usize, most: usize) -> Checked {
     ensure(entries <= most, &format!("{entries} entries"), &why)
 }
 
-fn within(numbers: &RangeInclusive<u32>, number: u32) -> Checked {
+fn within<T: PartialOrd + fmt::Display>(numbers: &RangeInclusive<T>, number: T) -> Checked {
     let why = format!("it goes from {} to {}", numbers.start(), numbers.end());
     ensure(numbers.contains(&number), &number.to_string(), &why)
 }

@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 use allmedia_settings::{
     AskQuality, CONNECTIONS, Category, Change, DOWNLOADS_AT_ONCE, Days, Density, Field, FileKind,
-    LINES, Limit, OnClose, Quality, SPEED, Slot, ThemeChoice, Time, WhenAllDone, WhenDone, moved,
-    read_name, read_sites, read_types, standard,
+    LINES, Limit, OnClose, PORTS, Quality, RATIO, RatioLimit, SEED_MINUTES, SPEED, Slot,
+    ThemeChoice, Time, TimeLimit, UPLOAD_SLOTS, WhenAllDone, WhenDone, moved, read_name,
+    read_sites, read_types, standard,
 };
 
 /// A xorshift generator.
@@ -224,6 +225,20 @@ pub(crate) fn change(field: Field, random: &mut Random) -> Change {
         Field::Scheduled => Change::Scheduled(flag),
         Field::Times => Change::Times(schedule(random, 5)),
         Field::Categories => Change::Categories(categories(random)),
+        Field::TorrentPort => Change::TorrentPort(flag.then(|| {
+            let (least, most) = PORTS.into_inner();
+            u16::try_from(random.within(u32::from(least)..=u32::from(most))).unwrap_or(most)
+        })),
+        Field::SeedRatio => Change::SeedRatio(RatioLimit {
+            on: flag,
+            tenths: random.within(RATIO),
+        }),
+        Field::SeedTime => Change::SeedTime(TimeLimit {
+            on: flag,
+            minutes: random.within(SEED_MINUTES),
+        }),
+        Field::UploadSlots => Change::UploadSlots(random.within(UPLOAD_SLOTS)),
+        Field::FindPeers => Change::FindPeers(flag),
         Field::CheckUpdates => Change::CheckUpdates(flag),
     }
 }

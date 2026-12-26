@@ -61,6 +61,8 @@ asks what is wrong with its values, in `src/check.rs`.
   in the selector's language, and whether a selector is one, is for the caller:
   `allmedia_extract::Preset` and `Selector`.
 - **Speeds** are in KB/s, and a KB has 1024 bytes.
+- **Torrents.** `torrent_port` is `None` until somebody chooses a port and saves
+  it. The ratio of `seed_ratio` is in tenths, so that settings can be compared.
 
 ## The JSON
 

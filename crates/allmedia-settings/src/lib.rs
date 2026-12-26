@@ -32,7 +32,8 @@ pub use schedule::{DAY_NAMES, Days, Moment, Slot, Time, clash, next_change, slot
 pub use settings::Settings;
 pub use values::{
     AskQuality, CONNECTIONS, Change, DOWNLOADS_AT_ONCE, Density, Field, LINES, Limit,
-    MAX_CATEGORIES, MAX_TIMES, OnClose, Quality, SPEED, ThemeChoice, Values, WhenAllDone, WhenDone,
+    MAX_CATEGORIES, MAX_TIMES, OnClose, PORTS, Quality, RATIO, RatioLimit, SEED_MINUTES, SPEED,
+    ThemeChoice, TimeLimit, UPLOAD_SLOTS, Values, WhenAllDone, WhenDone,
 };
 
 /// The example in the README is compiled and run with the doc tests.

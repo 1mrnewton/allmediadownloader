@@ -9,7 +9,9 @@ use std::{path::PathBuf, time::Duration};
 use allmedia_core::{
     AddRequest, AskQuality, Change, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, JobState,
     Limit, Quality, Settings,
-    settings::{Density, OnClose, Slot, ThemeChoice, Time, WhenAllDone, WhenDone},
+    settings::{
+        Density, OnClose, RatioLimit, Slot, ThemeChoice, Time, TimeLimit, WhenAllDone, WhenDone,
+    },
 };
 use allmedia_store::Store;
 use allmedia_testkit::{ServerConfig, serve};
@@ -67,6 +69,17 @@ fn all_changes(dir: &TestDir) -> Vec<Change> {
             limit: None,
         }]),
         Change::Categories(Vec::new()),
+        Change::TorrentPort(Some(51_413)),
+        Change::SeedRatio(RatioLimit {
+            on: true,
+            tenths: 25,
+        }),
+        Change::SeedTime(TimeLimit {
+            on: true,
+            minutes: 30,
+        }),
+        Change::UploadSlots(9),
+        Change::FindPeers(false),
         Change::CheckUpdates(false),
     ]
 }

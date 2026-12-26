@@ -8,8 +8,9 @@ use std::path::Path;
 
 use allmedia_settings::{
     AskQuality, CONNECTIONS, Category, Change, DOWNLOADS_AT_ONCE, Days, Density, Field, FileKind,
-    LINES, Limit, MAX_CATEGORIES, MAX_TIMES, OnClose, Quality, SPEED, Settings, Slot, ThemeChoice,
-    Time, WhenAllDone, WhenDone, read_name, read_sites, read_types,
+    LINES, Limit, MAX_CATEGORIES, MAX_TIMES, OnClose, Quality, RATIO, RatioLimit, SEED_MINUTES,
+    SPEED, Settings, Slot, ThemeChoice, Time, TimeLimit, UPLOAD_SLOTS, WhenAllDone, WhenDone,
+    read_name, read_sites, read_types,
 };
 use common::{Random, change, whole};
 
@@ -79,6 +80,15 @@ fn a_new_install_has_the_defaults_of_the_design() {
             "Programs"
         ]
     );
+    assert_eq!(new.torrent_port, None);
+    assert_eq!(new.seed_ratio.ratio(), Some(1.0));
+    let hour = TimeLimit {
+        on: false,
+        minutes: 60,
+    };
+    assert_eq!(new.seed_time, hour);
+    assert_eq!(new.upload_slots, 4);
+    assert!(new.find_peers);
     assert!(new.check_updates);
 }
 
@@ -92,6 +102,9 @@ fn the_defaults_can_be_set() {
         Change::LimitDownload(new.limit_download),
         Change::LimitUpload(new.limit_upload),
         Change::ThenRun(new.then_run.clone()),
+        Change::SeedRatio(new.seed_ratio),
+        Change::SeedTime(new.seed_time),
+        Change::UploadSlots(new.upload_slots),
         Change::Categories(new.categories.clone()),
     ] {
         assert!(accepted(change.clone()), "{change:?}");
@@ -141,6 +154,13 @@ fn numbers_have_limits() {
         (CONNECTIONS, Change::Connections),
         (SPEED, download),
         (SPEED, time),
+        (RATIO, |tenths| {
+            Change::SeedRatio(RatioLimit { on: true, tenths })
+        }),
+        (SEED_MINUTES, |minutes| {
+            Change::SeedTime(TimeLimit { on: false, minutes })
+        }),
+        (UPLOAD_SLOTS, Change::UploadSlots),
         (LINES, |lines| Change::DefaultQuality(Quality::UpTo(lines))),
     ] {
         let (least, most) = numbers.into_inner();
@@ -160,6 +180,17 @@ fn numbers_have_limits() {
         refused(Change::LimitUpload(on(0))),
         "`limit_upload` can't be 0: it goes from 1 to 999999"
     );
+    assert_eq!(
+        refused(Change::TorrentPort(Some(80))),
+        "`torrent_port` can't be 80: it goes from 1024 to 65535"
+    );
+    assert_eq!(
+        refused(Change::SeedRatio(RatioLimit {
+            on: true,
+            tenths: 1001
+        })),
+        "`seed_ratio` can't be 100.1: it goes from 0.1 to 100.0"
+    );
 }
 
 #[test]
@@ -174,6 +205,24 @@ fn a_limit_keeps_its_number_while_it_is_off() {
         kbs: *SPEED.end(),
     };
     assert_eq!(most.bytes_per_second(), Some(1_023_998_976));
+}
+
+#[test]
+fn the_limits_of_seeding_keep_their_numbers_while_they_are_off() {
+    let mut ratio = RatioLimit {
+        on: true,
+        tenths: 15,
+    };
+    assert_eq!(ratio.ratio(), Some(1.5));
+    ratio.on = false;
+    assert_eq!((ratio.ratio(), ratio.tenths), (None, 15));
+    let mut time = TimeLimit {
+        on: true,
+        minutes: 90,
+    };
+    assert_eq!(time.time().map(|time| time.as_secs()), Some(5400));
+    time.on = false;
+    assert_eq!((time.time(), time.minutes), (None, 90));
 }
 
 #[test]
