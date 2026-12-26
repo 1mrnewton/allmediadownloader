@@ -382,12 +382,7 @@ impl Actor {
                     }
                 },
                 Some(msg) = self.irx.recv() => self.internal(msg).await,
-                _ = progress.tick() => {
-                    self.note_finishing().await;
-                    self.emit_progress();
-                    self.announce_news();
-                    self.announce_queue();
-                }
+                _ = progress.tick() => self.tell().await,
                 _ = save.tick() => self.save_progress().await,
                 () = sleep_until(deadline), if deadline.is_some() => {
                     self.give_up_waiting().await;

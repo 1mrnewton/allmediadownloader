@@ -124,7 +124,7 @@ pub(crate) enum Ended {
 pub(crate) struct RunControl {
     download: Running,
     /// What was told last: see [`RunControl::watch`].
-    ranges: Option<Arc<[JobRange]>>,
+    pub(crate) ranges: Option<Arc<[JobRange]>>,
     /// Raised to end a look for a fresh link, which the engine waits for
     /// without watching for a pause.
     stop: watch::Sender<bool>,
