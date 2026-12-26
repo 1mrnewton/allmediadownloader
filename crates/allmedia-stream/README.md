@@ -238,14 +238,30 @@ A state file with another version in its first line counts as no state file.
 
 `FetchOptions::cancel` stops a fetch within moments, also in the middle of a
 piece. It ends with `StreamError::Cancelled` once all its disk work has
-ended: the folder then holds the recorded pieces, those two files and nothing
-else, and can be fetched into again or deleted. Dropping the future stops a
-fetch too, but nobody waits for the disk work then.
+ended: the folder then holds the recorded pieces, the beginnings described
+below, the files that list them and nothing else, and can be fetched into again
+or deleted. Dropping the future stops a fetch too, but nobody waits for the
+disk work then.
 
-A fetch that ends before its first piece is complete, whether it was
-cancelled, dropped or failed, leaves nothing. It removes its two files again,
-and every folder it created. A folder that was there before stays. There are
-two exceptions:
+**The beginning of a piece.** What a cancelled or failed fetch has of the
+pieces it was in the middle of stays too, if there is a way to go on from it:
+the server sends parts of files (it answered with 206, or said
+`Accept-Ranges: bytes`), told the length, did not pack the answer, and named
+the file by a strong `ETag` or a `Last-Modified`. `stream.parts` lists these
+beginnings. The next fetch asks for the rest alone, with `If-Range`. If the file
+is another one by now, or the server sends all of it after all, the piece
+starts over, and that costs no retry. Of an encrypted piece the encrypted bytes
+are kept, and all of it is decrypted at the end; one that is stopped while it
+is being decrypted starts over. A process that is killed writes no such list,
+and loses the pieces it was in the middle of.
+
+`kept` says how much is in a folder, without a fetch: after a kill, for
+instance.
+
+A fetch that ends with next to nothing, whether it was cancelled, dropped or
+failed, leaves nothing. That is one without a complete piece and with less than
+512 KiB of beginnings. It removes its files again, and every folder it
+created. A folder that was there before stays. There are two exceptions:
 
 - When several fetches start on a missing folder at the same moment and none
   of them brings a piece, the folder may stay, empty and unlocked. One of them
@@ -277,7 +293,35 @@ is missing.
 | 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |
 | A server that breaks the rules (see the limits) | `StreamError::Piece` after one try |
 
-A failed or cancelled fetch keeps the complete pieces for the next one.
+A failed or cancelled fetch keeps the complete pieces for the next one, and the
+[beginnings](#stopping-and-carrying-on) of others.
+
+## Progress, and what a fetch shares with others
+
+**The size.** A stream does not say how large it is. `Progress::total` is
+worked out from the playing time: the bytes per second of the pieces whose size
+is known, times the seconds of the others. The size of a piece is known as soon
+as its answer begins. The stated bandwidth (`FetchOptions::bandwidth`, or the
+manifest's) is where that starts, and weighs as much as one piece.
+`Progress::estimated` is set until the size of the last piece is known.
+`Sizes` is the same sum for other uses. `bytes` counts everything that has
+arrived, `kept` only what a crash would leave.
+
+**The speed limit.** `FetchOptions::throttle` is asked for everything: the
+playlist or manifest, the index, and at most 16 KiB of a piece at a time,
+before they are counted or written. So there is never more than it has let
+through. Only a fetch that is stopped keeps the 16 KiB that each connection was
+waiting for.
+
+**Connections.** Fetches that are given clones of one `Connections` never have
+more requests open than that allows, all together. Without it each fetch has
+`FetchOptions::parallel`.
+
+**Room on the disk.** `FetchOptions::room` is asked before the first piece, and
+again when the estimate has grown by a fiftieth and 1 MiB. While less than a
+tenth of the playing time is measured, half of what is only guessed counts: a
+bandwidth is often stated too high, and a download that fits must not be
+refused for it. A refusal is `StreamError::NoRoom`.
 
 ## Not yet, and never
 
@@ -320,7 +364,7 @@ numbers; these are the defaults.
 | Entries in a master playlist | 10 000 (the parser's own limit) | `Playlist` |
 | One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
 | The whole stream | none by default (`max_total_bytes`) | `TooLarge` |
-| Requests at the same time | 6 (`FetchOptions::parallel`), and the client's limit per host | they wait |
+| Requests at the same time | 6 (`FetchOptions::parallel`), those of `FetchOptions::connections`, and the client's limit per host | they wait |
 | Tries for one piece | 4 (`piece_retries` + 1), each with at most the client's redirects (10) | `Piece` |
 
 **Memory.** A playlist's links are kept as full addresses, so `seg-0.ts` at
