@@ -84,6 +84,9 @@ pub(super) struct Seeker {
     crowd: Crowd,
     channels: Channels,
     phase: Phase,
+    /// The caller has asked for a pause and not for the end of it. So the
+    /// torrent does not go on when it has all it needs to start.
+    is_paused: bool,
     /// The names of peers in the link, on their way to addresses.
     names: JoinSet<Vec<SocketAddr>>,
     /// The storage in the folder that the caller named.
@@ -97,6 +100,7 @@ impl Seeker {
             crowd,
             channels,
             phase: Phase::Paused,
+            is_paused: false,
             names: JoinSet::new(),
             storage: JoinSet::new(),
         }
@@ -105,6 +109,7 @@ impl Seeker {
     /// Runs until the torrent is stopped, and all of its life if it starts.
     pub(super) async fn run(mut self, is_paused: bool) {
         self.name_peers();
+        self.is_paused = is_paused;
         if !is_paused {
             self.look();
         }
@@ -153,8 +158,9 @@ impl Seeker {
         match next {
             Next::Stop(answer) => self.finish(answer).await,
             Next::Start(storage, files) => {
+                let is_paused = self.is_paused;
                 if let Some(torrent) = self.into_torrent(storage, files) {
-                    torrent.run(false).await;
+                    torrent.run(is_paused).await;
                 }
             }
         }
@@ -278,20 +284,28 @@ impl Seeker {
     fn command(&mut self, command: Command) {
         match command {
             Command::Pause(answer) => {
-                if let Phase::Looking = self.phase {
-                    self.leave();
-                    self.phase = Phase::Paused;
+                self.is_paused = true;
+                match self.phase {
+                    Phase::Looking => {
+                        self.leave();
+                        self.phase = Phase::Paused;
+                    }
+                    // Trackers hear that nobody is there now.
+                    Phase::Opening => self.leave(),
+                    Phase::Paused | Phase::Waiting | Phase::Failed(_) => {}
                 }
                 self.publish();
                 let _ = answer.send(());
             }
             Command::Resume(answer) => {
+                self.is_paused = false;
                 match self.phase {
                     // The same details would be of no more use.
                     Phase::Failed(Error::Details(_)) => {}
                     Phase::Failed(_) if self.channels.metainfo.get().is_some() => self.open(),
                     Phase::Failed(_) | Phase::Paused => self.look(),
-                    Phase::Looking | Phase::Waiting | Phase::Opening => {}
+                    Phase::Opening => self.crowd.hold(),
+                    Phase::Looking | Phase::Waiting => {}
                 }
                 self.publish();
                 let _ = answer.send(());
@@ -326,6 +340,7 @@ impl Seeker {
             Phase::Looking => TorrentState::GettingDetails(self.search()),
             Phase::Paused => TorrentState::Paused,
             Phase::Waiting => TorrentState::WaitingForChoice,
+            Phase::Opening if self.is_paused => TorrentState::Paused,
             // It is about to be checked what is there.
             Phase::Opening => TorrentState::Checking { done: 0, total: 0 },
             Phase::Failed(error) => TorrentState::Failed(error.clone()),

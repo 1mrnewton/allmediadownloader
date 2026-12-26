@@ -253,7 +253,8 @@ impl TorrentHandle {
     /// order of [`Info::files`](crate::Info::files). An empty list means that
     /// all of them are.
     ///
-    /// If this gives an error, the torrent goes on waiting.
+    /// If it was [paused](Self::pause) meanwhile, it begins with the pause. If
+    /// this gives an error, the torrent goes on waiting.
     pub async fn choose(
         &self,
         storage: impl Into<TorrentStorage>,
@@ -282,7 +283,8 @@ impl TorrentHandle {
 
     /// Closes all connections and asks for nothing until
     /// [`resume`](Self::resume). A check is broken off and goes on then. What
-    /// has arrived is still written.
+    /// has arrived is still written. A torrent that waits for the choice of
+    /// its files goes on waiting, and does not start with the choice.
     pub async fn pause(&self) -> Result<(), Error> {
         self.ask(Command::Pause).await
     }

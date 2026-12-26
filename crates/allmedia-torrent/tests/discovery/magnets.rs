@@ -1,11 +1,13 @@
 //! Torrents that come as a magnet link.
 
 use std::fs;
+use std::time::Duration;
 
 use allmedia_torrent::picker::Priority;
 use allmedia_torrent::session::{DetailsSearch, Error, Session, TorrentRequest, TorrentState};
 use allmedia_torrent::storage::{DiskStorage, Selection};
 use allmedia_torrent::{Magnet, Metainfo};
+use tokio::time::sleep;
 
 use crate::storage_support::{Folder, Torrent};
 use crate::support::*;
@@ -150,6 +152,62 @@ async fn it_says_how_the_search_is_going() {
     assert!(matches!(beside.stats().state, TorrentState::Stopped));
     assert!(matches!(beside.details().await, Err(Error::Stopped)));
     stop([giver, taker, other]).await;
+}
+
+#[tokio::test]
+async fn a_pause_before_the_start_holds() {
+    let torrent = album();
+    let (giver, _, _given) = seed(&torrent, |_| {}).await;
+    let taker = session().await;
+    let link = link(&torrent, &[&giver]);
+    let is_paused = |state: &TorrentState| matches!(state, TorrentState::Paused);
+    for has_folder in [true, false] {
+        let folder = Folder::new();
+        let request = match has_folder {
+            true => TorrentRequest::magnet_into(link.clone(), folder.root()),
+            false => TorrentRequest::magnet(link.clone()),
+        };
+        let handle = taker.add(request).unwrap();
+        let details = tokio::time::timeout(LIMIT, handle.details()).await;
+        details.unwrap().unwrap();
+        // With a folder the files are being opened at this moment, or the
+        // torrent has just begun.
+        handle.pause().await.unwrap();
+        if !has_folder {
+            assert!(is_waiting(&handle.stats().state));
+            // It was only a thought.
+            handle.resume().await.unwrap();
+            handle.pause().await.unwrap();
+            let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::all());
+            handle.choose(storage.unwrap(), Vec::new()).await.unwrap();
+            until(&handle, "paused", |stats| is_paused(&stats.state)).await;
+        }
+        // Time enough to start all the same.
+        for _ in 0..40 {
+            sleep(Duration::from_millis(10)).await;
+            let stats = handle.stats();
+            assert!(
+                is_paused(&stats.state) && (has_folder || stats.bytes_have == 0),
+                "{stats:?}"
+            );
+        }
+        handle.resume().await.unwrap();
+        downloaded(&handle).await;
+        assert_same(&torrent, &folder);
+        handle.stop().await.unwrap();
+    }
+
+    // A pause that is over does not hold.
+    let folder = Folder::new();
+    let handle = taker.add(TorrentRequest::magnet(link)).unwrap();
+    let details = tokio::time::timeout(LIMIT, handle.details()).await;
+    details.unwrap().unwrap();
+    handle.pause().await.unwrap();
+    handle.resume().await.unwrap();
+    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::all());
+    handle.choose(storage.unwrap(), Vec::new()).await.unwrap();
+    downloaded(&handle).await;
+    stop([giver, taker]).await;
 }
 
 #[tokio::test]
