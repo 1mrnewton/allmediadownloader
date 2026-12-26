@@ -181,6 +181,13 @@ impl FormatSheet {
         self.since
     }
 
+    /// The presets that can be chosen.
+    pub(crate) fn offered(&self) -> Vec<Preset> {
+        let presets = self.offer.presets.iter();
+        let free = presets.filter(|preset| preset.reason.is_none());
+        free.map(|preset| preset.preset).collect()
+    }
+
     /// What each preset says it gives.
     pub(crate) fn facts(&self) -> Vec<String> {
         let presets = self.offer.presets.iter();

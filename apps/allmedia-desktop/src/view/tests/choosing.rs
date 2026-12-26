@@ -4,6 +4,7 @@
 use std::{
     fs,
     net::TcpListener,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -207,6 +208,42 @@ fn media(page: &Url, formats: Vec<Format>) -> MediaInfo {
         drm: false,
         is_live: false,
     }
+}
+
+/// Where a server was that is gone.
+fn dead_link(path: &str) -> Url {
+    // Nobody listens there once this is closed.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let link = format!("http://{}{path}", listener.local_addr().unwrap());
+    Url::parse(&link).unwrap()
+}
+
+/// The stream the core is tested with, served at `/film.mpd`, as an extractor
+/// lists it: two pictures, said to be this high, and a sound.
+fn film(server: &Server, heights: [u32; 2]) -> [Format; 3] {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/allmedia-core");
+    for file in fs::read_dir(core.join("tests/fixtures/dash")).unwrap() {
+        let file = file.unwrap();
+        let path = format!("/{}", file.file_name().to_str().unwrap());
+        server.add_body(&path, fs::read(file.path()).unwrap(), "\"v1\"");
+    }
+    let track = |id: &str, kind, height| Format {
+        kind,
+        protocol: Protocol::Dash,
+        track: Some(id.into()),
+        ..format(&format!("dash-{id}"), height, &server.url_for("/film.mpd"))
+    };
+    let picture = |id, height| Format {
+        acodec: None,
+        ..track(id, FormatKind::VideoOnly, height)
+    };
+    let sound = Format {
+        ext: "m4a".into(),
+        vcodec: None,
+        height: None,
+        ..track("2", FormatKind::AudioOnly, 0)
+    };
+    [picture("0", heights[0]), picture("1", heights[1]), sound]
 }
 
 /// The window with an empty list, and the site.
@@ -842,14 +879,9 @@ fn no_sheet_opens_for_what_cannot_be_downloaded_at_all(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_file_beside_a_stream_on_a_dead_server_can_be_chosen(cx: &mut TestAppContext) {
     let ground = Ground::new("choose-dead-stream");
-    let gone = {
-        // Nobody listens there once this is closed.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}/high.m3u8", listener.local_addr().unwrap())
-    };
     let stream = Format {
         protocol: Protocol::Hls,
-        ..format("high", 1080, &Url::parse(&gone).unwrap())
+        ..format("high", 1080, &dead_link("/high.m3u8"))
     };
     let low = ground.server.add_file("/low.mp4", 60_000, "\"v1\"");
     let file = format("low", 360, &ground.server.url_for("/low.mp4"));
@@ -875,6 +907,91 @@ fn a_file_beside_a_stream_on_a_dead_server_can_be_chosen(cx: &mut TestAppContext
     assert_eq!(chosen, Some(Choice::Format("low".into())));
     screen.keys("enter");
     assert!(screen.file(id) == *low);
+}
+
+#[gpui::test]
+fn every_quality_of_a_manifest_can_be_chosen(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-manifest");
+    let site = Site::with(film(&ground.server, [1080, 720]).into());
+    let mut config = site.config(&ground);
+    // What the app itself makes files of streams with.
+    config.media = None;
+    let mut screen = open_on(ground, config, cx);
+    let state = screen.server.state.clone();
+    let asked = |piece: &str| state.requests_to(piece).len();
+
+    for (video, keys, preset, ext) in [
+        ("sound", "down down down", Preset::Audio, "m4a"),
+        ("small", "down", Preset::UpTo(720), "mp4"),
+    ] {
+        screen.paste(video);
+        let sheet = screen.until_sheet(video);
+        let id = screen.until_waits(video);
+        let (offered, facts) =
+            sheet.read_with(screen.cx, |sheet, _| (sheet.offered(), sheet.facts()));
+        assert_eq!(offered.len(), 4, "{offered:?}");
+        // Nobody has said yet what sound alone becomes.
+        assert_eq!(facts, ["1080p · MP4", "720p · MP4", "1080p · MP4", ""]);
+        screen.keys(keys);
+        let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+        assert_eq!(chosen, Some(Choice::Preset(preset)));
+        assert_eq!(asked("/1-1.m4s"), 0, "the smaller picture");
+        screen.keys("enter");
+        assert!(!screen.file(id).is_empty());
+        let file = screen.read(|view| view.list.get(id).unwrap().job.dest.clone().unwrap());
+        assert_eq!(file.extension().unwrap(), ext);
+    }
+    let pieces = ["/0-1.m4s", "/1-1.m4s", "/2-1.m4s"].map(asked);
+    assert_eq!(pieces, [0, 1, 2], "the best, the smaller, and the sound");
+}
+
+#[gpui::test]
+fn a_manifest_beside_a_stream_on_a_dead_server_can_be_chosen(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-dead-beside-manifest");
+    let mut formats = vec![Format {
+        protocol: Protocol::Hls,
+        ..format("high", 1080, &dead_link("/high.m3u8"))
+    }];
+    formats.extend(film(&ground.server, [720, 360]));
+    let site = Site::with(formats);
+    let mut config = site.config(&ground);
+    config.media = None;
+    config.net.retry.max_attempts = 1;
+    let mut screen = open_on(ground, config, cx);
+    screen.paste("talk");
+    let sheet = screen.until_sheet("talk");
+    let id = screen.until_waits("talk");
+    let offered = sheet.read_with(screen.cx, |sheet, _| sheet.offered());
+    let all_but_the_best = [Preset::UpTo(720), Preset::Compatible, Preset::Audio];
+    assert_eq!(offered, all_but_the_best);
+    let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+    assert_eq!(chosen, Some(Choice::Preset(Preset::UpTo(720))));
+    screen.keys("enter");
+    assert!(!screen.file(id).is_empty());
+    let state = &screen.server.state;
+    let pieces = ["/0-1.m4s", "/1-1.m4s", "/2-1.m4s"].map(|piece| state.requests_to(piece).len());
+    assert_eq!(pieces, [1, 0, 1]);
+}
+
+#[gpui::test]
+fn a_manifest_on_a_dead_server_fails_in_its_row(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-dead-manifest");
+    let mut formats = film(&ground.server, [1080, 720]);
+    let gone = dead_link("/film.mpd");
+    for format in &mut formats {
+        format.url = gone.clone();
+    }
+    let site = Site::with(formats.into());
+    let mut config = site.config(&ground);
+    config.media = None;
+    config.net.retry.max_attempts = 1;
+    let mut screen = open_on(ground, config, cx);
+    let id = screen.hand_over("talk");
+    // Three formats, and one server that was asked for all of them.
+    screen.until_state(id, "Failed");
+    let sentence = "Can’t reach 127.0.0.1. Check the connection, then retry.";
+    assert_eq!(screen.why(id), sentence);
+    assert!(!screen.read(|view| view.choosing.is_open()));
 }
 
 #[gpui::test]
