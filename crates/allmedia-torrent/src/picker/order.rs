@@ -55,6 +55,8 @@ pub(super) struct Order {
     recent: BTreeMap<u64, Key>,
     /// The last number that was given to one.
     latest: u64,
+    /// How many have been taken out one by one.
+    removed: u64,
     /// Changes when the whole order is made anew.
     edition: u64,
 }
@@ -70,6 +72,7 @@ impl Order {
     pub(super) fn remove(&mut self, key: &Key) {
         if let Some(number) = self.keys.remove(key) {
             self.recent.remove(&number);
+            self.removed += 1;
         }
     }
 
@@ -124,6 +127,7 @@ const BEHIND_LIMIT: usize = 1024;
 /// This holds after that: every piece in the order that the peer has is at
 /// `from` or after it, or in `behind`.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Walk {
     edition: u64,
     /// The last number in the order that the walk has caught up with.
@@ -131,6 +135,8 @@ pub(super) struct Walk {
     from: Key,
     /// The pieces before `from` that the peer has. Some may have moved since.
     behind: BTreeSet<Key>,
+    /// What [`Order::removed`] was when none of them had moved.
+    tidy_at: u64,
     /// The walk leaves out pieces that others have begun.
     alone: bool,
 }
@@ -142,6 +148,7 @@ impl Walk {
             seen: 0,
             from: Self::start(false),
             behind: BTreeSet::new(),
+            tidy_at: 0,
             alone: false,
         }
     }
@@ -243,22 +250,29 @@ impl Walk {
         self.renew(order);
         let before_end = |key: &Key| end.is_none_or(|end| key.stage < end);
 
+        let is_tidy = self.tidy_at == order.removed;
         let mut moved = Vec::new();
-        let mut found = None;
-        for key in self.behind.iter().take_while(|key| before_end(key)) {
+        let mut stopped_at = None;
+        for key in &self.behind {
+            if !before_end(key) {
+                stopped_at = Some((*key, false));
+                break;
+            }
             *looked += 1;
-            if !order.keys.contains_key(key) {
+            if !is_tidy && !order.keys.contains_key(key) {
                 moved.push(*key);
             } else if fit(key.index) == Fit::Yes {
-                found = Some(*key);
+                stopped_at = Some((*key, true));
                 break;
             }
         }
         for key in &moved {
             self.withdraw(key);
         }
-        if found.is_some() {
-            return found;
+        match stopped_at {
+            Some((key, true)) => return Some(key),
+            Some(_) => {}
+            None => self.tidy_at = order.removed,
         }
         for (key, _) in order.keys.range(self.from..) {
             if !before_end(key) {
@@ -427,6 +441,8 @@ mod tests {
         assert_eq!((found.map(|key| key.index), looked), (Some(50), 2));
         assert!(walk.behind.is_empty());
         assert_eq!(walk.catch_up(&order, |_| true), 0);
+        // It has found the end of `behind`, where nothing has moved since.
+        assert_eq!(walk.tidy_at, order.removed);
     }
 
     #[test]

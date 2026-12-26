@@ -133,10 +133,22 @@
 //!
 //! The pieces are kept in order, so `next` looks at the best ones only. A
 //! peer passes over those it does not have, and remembers how far it has
-//! come: a piece is passed over once and not again in the next call. All
-//! pieces are gone through when a peer with many of them joins or leaves,
+//! come: a piece is passed over once and not again in the next call. When a
+//! piece moves in the order, that is one step more for each peer that is asked
+//! after it, and none for the others. Only when a peer finds nothing else, all
+//! pieces are looked at that are on their way.
+//!
+//! How many peers are connected makes no difference to a call, whether they
+//! are silent, choke us or have nothing we want. What each of them has and may
+//! be asked for is kept piece by piece as well, one bit for a peer. So whether
+//! somebody else could send a piece is one step for every 512 peers. When a
+//! peer may be asked again for a piece it did not send in time, that is a step
+//! of its own, once.
+//!
+//! All pieces are gone through when a peer with many of them joins or leaves,
 //! when files are chosen, when the mode changes and when the fourth piece is
-//! complete. [`Picker::looked_at`] counts.
+//! complete. [`Picker::steps`] counts what the calls of `next` have cost, and
+//! [`Picker::looked_at`] the pieces alone.
 //!
 //! # Whom to serve
 //!
@@ -395,6 +407,7 @@ mod order;
 mod pieces;
 mod random;
 mod rate;
+mod reach;
 mod selection;
 
 use std::fmt;
