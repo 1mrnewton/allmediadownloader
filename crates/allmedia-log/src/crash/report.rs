@@ -24,6 +24,9 @@ const TITLE: usize = 80;
 const FIRST_LINE: &str = " crash report";
 const ENDED: &str = "\nEnded the app: ";
 const MESSAGE: &str = "\nMessage: ";
+/// Start the two parts behind the facts.
+pub(super) const TRACE: &str = "\nBacktrace, counted from allmedia_log::crash::on_panic:\n";
+pub(super) const LOG: &str = "\nThe last lines of the log:\n";
 
 /// Both have the same length, so that one can be written over the other.
 fn answer(ended: bool) -> &'static str {
@@ -139,16 +142,27 @@ fn list(folder: &Path) -> Vec<Name> {
 pub(super) fn of_run(folder: &Path, run: &str) -> Vec<Report> {
     let names = list(folder).into_iter().filter(|name| name.run == run);
     names
-        .filter_map(|name| Report::read(folder, name))
+        .filter_map(|name| Report::read(folder, &name))
         .collect()
 }
 
-/// Removes the oldest reports, seen or not.
-pub(super) fn remove_old(folder: &Path) {
-    let names = list(folder);
-    let old = names.len().saturating_sub(KEPT);
-    for name in &names[..old] {
-        let _ = fs::remove_file(folder.join(name.file()));
+/// Removes the oldest reports, seen or not, but none of the runs in `crashed`:
+/// nobody had a chance to see those yet, and if many threads failed at once,
+/// one of the older ones has the reason.
+///
+/// Files that cannot be read as a report are counted by themselves, so that
+/// they do not push out any that can. They may be reports, too: a second copy
+/// of the app may be writing one right now.
+pub(super) fn remove_old(folder: &Path, crashed: &[String]) {
+    let names = list(folder).into_iter();
+    let (reports, others): (Vec<Name>, Vec<Name>) =
+        names.partition(|name| Report::read(folder, name).is_some());
+    for names in [reports, others] {
+        let old = names.len().saturating_sub(KEPT);
+        let old = names[..old].iter();
+        for name in old.filter(|name| !crashed.contains(&name.run)) {
+            let _ = fs::remove_file(folder.join(name.file()));
+        }
     }
 }
 
@@ -160,7 +174,7 @@ pub(super) fn remove_old(folder: &Path) {
 pub fn unseen(folder: impl AsRef<Path>) -> Vec<Report> {
     let folder = folder.as_ref();
     let new = list(folder).into_iter().filter(|name| name.new);
-    new.filter_map(|name| Report::read(folder, name)).collect()
+    new.filter_map(|name| Report::read(folder, &name)).collect()
 }
 
 /// A panic that was written down.
@@ -172,16 +186,22 @@ pub struct Report {
 }
 
 impl Report {
-    fn read(folder: &Path, name: Name) -> Option<Self> {
+    fn read(folder: &Path, name: &Name) -> Option<Self> {
         let path = folder.join(name.file());
         // Only a real file: opening a pipe would wait for its other end.
         let about = fs::symlink_metadata(&path).ok()?;
         if !about.is_file() || about.len() > MAX_SIZE {
             return None;
         }
-        let mut text = String::new();
+        let mut text = Vec::new();
         let file = File::open(&path).ok()?;
-        file.take(MAX_SIZE).read_to_string(&mut text).ok()?;
+        file.take(MAX_SIZE).read_to_end(&mut text).ok()?;
+        // A full disk may have cut its end, in the middle of a character.
+        Self::parse(path, String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// `None` if the text is no report of ours.
+    pub(super) fn parse(path: PathBuf, text: String) -> Option<Self> {
         let after = |mark: &str| text.split_once(mark).map(|(_, after)| after);
         let is_ours = text.lines().next()?.ends_with(FIRST_LINE);
         let ended_the_app = match after(ENDED)?.lines().next()?.trim_end() {
@@ -238,8 +258,10 @@ impl Report {
     /// The link to a new issue on GitHub with this report filled in. Nothing
     /// is opened or sent: the user reads it there, and posts it or does not.
     ///
-    /// `repository` is `owner/name`, or its address as `Cargo.toml` has it. A
-    /// long report is cut, and then asks for the rest from the file.
+    /// `repository` is `owner/name`, or its address as `Cargo.toml` has it. The
+    /// link has at most 3500 characters, on Windows 2000. Of a report that is
+    /// too long for that, the middle of the backtrace is left out, and older
+    /// lines of the log. The text says so and asks for the file.
     pub fn issue_url(&self, repository: &str) -> String {
         // By then it has been seen.
         let path = self.seen_path();
@@ -284,6 +306,11 @@ mod tests {
             message,
         };
         facts.text()
+    }
+
+    /// The name of a run, by the day it started.
+    fn run(day: u64) -> String {
+        run_name(UNIX_EPOCH + Duration::from_secs(day * 86_400), 7)
     }
 
     fn texts(reports: &[Report]) -> Vec<&str> {
@@ -388,14 +415,13 @@ mod tests {
         let folder = Folder::new("old");
         let other = folder.path().join("notes.txt");
         fs::write(&other, "").unwrap();
-        let run = |n: u64| run_name(UNIX_EPOCH + Duration::from_secs(n * 86_400), 7);
         for n in 0..15 {
             let new = path(folder.path(), &run(n), 1);
             // Seen or not makes no difference.
             let seen = new.with_file_name(format!("crash-{}-1.txt", run(n)));
             fs::write(if n % 2 == 0 { new } else { seen }, facts("x")).unwrap();
         }
-        remove_old(folder.path());
+        remove_old(folder.path(), &[]);
         let left = list(folder.path());
         assert_eq!(
             left.iter().map(|name| name.run.clone()).collect::<Vec<_>>(),
@@ -405,11 +431,59 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_crashed_keeps_all_of_its_reports() {
+        let folder = Folder::new("crashed");
+        // Two of the runs panicked on many threads at once.
+        for (n, reports) in [(0, 1), (1, 20), (2, 20), (3, 1)] {
+            for number in 1..=reports {
+                fs::write(path(folder.path(), &run(n), number), facts("x")).unwrap();
+            }
+        }
+        let left = || -> Vec<usize> {
+            let of_run = |n| of_run(folder.path(), &run(n)).len();
+            (0..4).map(of_run).collect()
+        };
+        remove_old(folder.path(), &[run(1)]);
+        assert_eq!(left(), [0, 20, 9, 1]);
+        // At the start after that it is a run like the others.
+        remove_old(folder.path(), &[]);
+        assert_eq!(left(), [0, 0, 9, 1]);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_cost_no_report() {
+        let folder = Folder::new("litter");
+        for n in 0..3 {
+            fs::write(path(folder.path(), &run(n), 1), facts("good")).unwrap();
+        }
+        // Newer, and more than are kept.
+        for n in 3..60 {
+            fs::write(path(folder.path(), &run(n), 1), "").unwrap();
+        }
+        remove_old(folder.path(), &[]);
+        assert_eq!(texts(&unseen(folder.path())), [&facts("good"); 3]);
+        // A second copy of the app may be about to write into the newest.
+        assert_eq!(list(folder.path()).len(), 3 + KEPT);
+        assert!(path(folder.path(), &run(59), 1).exists());
+    }
+
+    /// Of a report that did not get all of its room on the disk.
+    #[test]
+    fn an_end_that_is_cut_inside_a_character_costs_no_report() {
+        let folder = Folder::new("torn-report");
+        let text = format!("{}\nThe last lines of the log:\né", facts("x"));
+        let torn = &text.as_bytes()[..text.len() - 1];
+        fs::write(path(folder.path(), RUN, 1), torn).unwrap();
+        let read = unseen(folder.path()).remove(0);
+        assert!(read.text().starts_with(&facts("x")), "{}", read.text());
+    }
+
+    #[test]
     fn the_issue_has_a_short_title_and_names_the_file() {
         let folder = Folder::new("issue");
         let file = path(folder.path(), RUN, 1);
         let read = |message: &str| {
-            let text = format!("{}\nBacktrace:\n{}", facts(message), "1: a\n".repeat(2000));
+            let text = format!("{}{TRACE}{}", facts(message), "1: a\n".repeat(2000));
             fs::write(&file, text).unwrap();
             let link = unseen(folder.path())[0].issue_url("ama/app");
             assert!(link.len() <= link::MAX_LINK);
@@ -425,13 +499,34 @@ mod tests {
         );
         // The name it has after it was seen.
         assert!(
-            body.contains(&format!("the file crash-{RUN}-1.txt.")),
+            body.contains(&format!("the file crash-{RUN}-1.txt,")),
             "{body}"
         );
         let (title, _) = read(&"é".repeat(100));
         assert_eq!(title, format!("Crash: {}…", "é".repeat(TITLE)));
-        for row in [255, 600, 900, 1100] {
-            read(&"`".repeat(row));
+    }
+
+    #[test]
+    fn no_report_makes_an_issue_link_too_long() {
+        // The longest name that GitHub gives.
+        let repository = format!("{}/{}", "a".repeat(39), "b".repeat(100));
+        let repository = format!("https://github.com/{repository}");
+        for part in ["`", "%", "\n", "é", "日本 ", "🎬", "\u{202e}", "x"] {
+            for bytes in [100, 300, 1024, 20_000] {
+                let text = part.repeat(bytes / part.len());
+                for rest in [
+                    String::new(),
+                    format!("{TRACE}{text}"),
+                    format!("{TRACE}{}{LOG}{text}", "1: +0x1f a::b\n".repeat(500)),
+                ] {
+                    let text = format!("{}{rest}", facts(&text));
+                    let name = format!("crash-{RUN}-4294967295-new.txt");
+                    let report = Report::parse(PathBuf::from(name), text).unwrap();
+                    let link = report.issue_url(&repository);
+                    assert!(link.len() <= link::MAX_LINK, "{}: {part}", link.len());
+                    url::Url::parse(&link).unwrap();
+                }
+            }
         }
     }
 }

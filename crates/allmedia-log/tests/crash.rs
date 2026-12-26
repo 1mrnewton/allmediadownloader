@@ -49,7 +49,7 @@ const NO_ABORT: i32 = 134;
 /// The name of the user, whose home folder has a space in it.
 const USER: &str = "ama owusu";
 
-const CHECKS: [(&str, fn()); 15] = [
+const CHECKS: &[(&str, fn())] = &[
     ("the_arguments_choose_checks", the_arguments_choose_checks),
     ("a_panic_on_the_main_thread", a_panic_on_the_main_thread),
     ("a_panic_on_another_thread", a_panic_on_another_thread),
@@ -66,6 +66,8 @@ const CHECKS: [(&str, fn()); 15] = [
     ("nothing_private_is_left", nothing_private_is_left),
     ("many_panics_make_few_files", many_panics_make_few_files),
     ("a_crash_after_many_panics", a_crash_after_many_panics),
+    #[cfg(unix)]
+    ("a_full_disk_leaves_no_files", a_full_disk_leaves_no_files),
     ("a_folder_that_was_deleted", a_folder_that_was_deleted),
     ("a_folder_that_cannot_be_made", a_folder_that_cannot_be_made),
 ];
@@ -289,6 +291,16 @@ fn role(name: &str, folder: &Path) {
                 file.display()
             );
             let _ = thread.spawn(move || panic!("{text}")).unwrap().join();
+            // Over many lines, with the value below the name.
+            let sent = Sent {
+                url: LINK,
+                cookie: Some("sid=COOKIE"),
+            };
+            let run = move || panic!("unexpected answer to {sent:#?}");
+            assert!(thread::spawn(run).join().is_err());
+            // Where the header's name is a word of the message.
+            let run = || assert_eq!(Some("sid=COOKIE"), None, "{LINK} wants no cookie");
+            assert!(thread::spawn(run).join().is_err());
             // As most of them are: a value in its debug form.
             let download = || Err::<(), _>(Box::new((link, PRIVATE, file)));
             download().unwrap();
@@ -314,6 +326,27 @@ fn role(name: &str, folder: &Path) {
             let _ = thread::spawn(|| callback()).join();
             println!("goes on");
         }
+        "late and replaced" => {
+            struct MoreFail;
+            impl Drop for MoreFail {
+                fn drop(&mut self) {
+                    fail_downloads(5..8);
+                }
+            }
+            fn fail() {
+                // Dropped between the panic and what ends the app.
+                let _more = MoreFail;
+                panic!("the reason");
+            }
+            extern "C" fn callback() {
+                fail();
+            }
+            exit_before_abort();
+            let _installed = start();
+            fail_downloads(0..5);
+            let _ = thread::spawn(|| callback()).join();
+            println!("goes on");
+        }
         "late in hook" => {
             panic::set_hook(Box::new(|info| {
                 if info.to_string().contains("the reason") {
@@ -327,6 +360,12 @@ fn role(name: &str, folder: &Path) {
             fail_downloads(0..5);
             let _ = thread::spawn(|| panic!("the reason")).join();
             println!("goes on");
+        }
+        "many caught" => {
+            let installed = start();
+            fail_downloads(0..50);
+            println!("goes on");
+            installed.ended();
         }
         "deleted" => {
             let installed = start();
@@ -360,6 +399,13 @@ fn exit_before_abort() {
             process::exit(NO_ABORT);
         }
     }));
+}
+
+#[derive(Debug)]
+#[expect(dead_code, reason = "only printed")]
+struct Sent {
+    url: &'static str,
+    cookie: Option<&'static str>,
 }
 
 struct Broken;
@@ -398,7 +444,10 @@ impl App {
     }
 
     fn command(&self, role: &str) -> Command {
-        let mut command = Command::new(env::current_exe().unwrap());
+        self.prepare(Command::new(env::current_exe().unwrap()), role)
+    }
+
+    fn prepare(&self, mut command: Command, role: &str) -> Command {
         command
             .env(ROLE, role)
             .env(FOLDER, &self.0)
@@ -411,6 +460,19 @@ impl App {
 
     fn run(&self, role: &str) -> Run {
         Run(self.command(role).output().unwrap())
+    }
+
+    /// In a process that can make files, and cannot write a byte to them. It
+    /// can still say something, through a pipe.
+    #[cfg(unix)]
+    fn run_on_a_full_disk(&self, role: &str) -> Run {
+        let mut shell = Command::new("/bin/sh");
+        // The signal that comes with the limit would end the process; a full
+        // disk sends none.
+        shell
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\""])
+            .arg(env::current_exe().unwrap());
+        Run(self.prepare(shell, role).output().unwrap())
     }
 
     /// The start after a crash: what does it find?
@@ -549,12 +611,15 @@ fn a_panic_on_the_main_thread() {
         let rights = fs::metadata(report.path()).unwrap().permissions().mode();
         assert_eq!(rights & 0o777, 0o600);
     }
-    // The link has the report from its start.
+    // The link has the start of the report, and its end.
     let body = issue(&report);
     let shown = body.strip_prefix("```text\n").unwrap();
     let shown = shown.split_once("\n```\n").unwrap().0;
-    assert!(text.starts_with(shown), "{shown}\n---\n{text}");
-    assert!(shown.contains("not 42"), "{shown}");
+    let cut = shown.split_once("(lines left out");
+    let start = cut.map_or(shown, |(start, _)| start);
+    assert!(text.starts_with(start), "{shown}\n---\n{text}");
+    assert!(start.contains("not 42") && start.contains("0x"), "{shown}");
+    assert!(shown.ends_with("the app has started"), "{shown}");
 
     // It is told once and offered once.
     assert_eq!(app.last_run(), "Panicked");
@@ -690,7 +755,7 @@ fn nothing_private_is_left() {
     let run = app.run("private");
     assert_eq!(run.0.status.code(), Some(101), "{run}");
     let reports = app.reports();
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 4);
     for report in &reports {
         let body = issue(report);
         for text in [report.text(), &body] {
@@ -699,12 +764,14 @@ fn nothing_private_is_left() {
             }
             // What is left says what happened all the same.
             assert!(text.contains("https://media.test"), "{text}");
-            assert!(text.contains("<link>"), "{text}");
         }
         assert!(report.text().contains("last lines of the log"));
     }
-    let [first, last] = [&reports[0], &reports[1]].map(Report::text);
+    let [first, wrapped, compared, last] = [0, 1, 2, 3].map(|n| reports[n].text());
+    assert!(first.contains("<link>\n<link>\n"), "{first}");
     assert!(first.contains("can't open ~"), "{first}");
+    assert!(wrapped.contains("\n    cookie: …\n"), "{wrapped}");
+    assert!(compared.contains(" wants no cookie\n  …\n"), "{compared}");
     assert!(last.contains("on an `Err` value: (<link>, "), "{last}");
 }
 
@@ -733,7 +800,7 @@ fn many_panics_make_few_files() {
 fn a_crash_after_many_panics() {
     // Neither is on the main thread: each looks like the ones before it until
     // the process ends.
-    for role in ["late", "late in hook"] {
+    for role in ["late", "late and replaced", "late in hook"] {
         let app = App::new("late");
         let run = app.run(role);
         assert!(run.aborted() && !run.went_on(), "{run}");
@@ -745,10 +812,40 @@ fn a_crash_after_many_panics() {
             "{role}: {}",
             last.text()
         );
+        // It is all there, also where it had to be written a second time.
+        assert!(last.text().contains("\nBacktrace, "), "{role}: {last:?}");
         assert!((2..=3).contains(&reports.len()), "{role}: {reports:?}");
         assert!(!reports.iter().any(Report::ended_the_app));
         assert_eq!(app.last_run(), "Panicked", "{role}");
     }
+}
+
+#[cfg(unix)]
+fn a_full_disk_leaves_no_files() {
+    let app = App::new("full");
+    let texts = || -> Vec<String> {
+        let reports = app.reports().into_iter();
+        reports.map(|r| r.text().to_owned()).collect()
+    };
+    for _ in 0..3 {
+        assert!(app.run("thread").went_on());
+    }
+    let before = texts();
+    assert_eq!(before.len(), 3);
+
+    let run = app.run_on_a_full_disk("many caught");
+    assert!(run.went_on(), "{run}");
+    assert_eq!(fs::read_dir(app.crashes()).unwrap().count(), 3);
+    // The one that ends the app has no more room than the others.
+    let run = app.run_on_a_full_disk("main");
+    assert_eq!(run.0.status.code(), Some(101), "{run}");
+    assert_eq!(fs::read_dir(app.crashes()).unwrap().count(), 3);
+
+    assert_eq!(app.last_run(), "Clean");
+    assert_eq!(texts(), before);
+    // There is room again.
+    assert!(app.run("many caught").went_on());
+    assert_eq!(texts().len(), 6);
 }
 
 fn a_folder_that_was_deleted() {

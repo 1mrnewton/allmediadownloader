@@ -12,9 +12,9 @@
 //!
 //! - yes, if it was on the thread that called [`install`]: nobody catches it
 //!   there, so call it on the main thread;
-//! - yes, if it could not unwind, as in a callback of the system, or if
-//!   something panicked while the panic was dealt with. Both end the process
-//!   on any thread;
+//! - yes, if it could not unwind, as in a callback of the system (with one
+//!   exception, see [`LastRun::Killed`]), or if something panicked while the
+//!   panic was dealt with. Both end the process on any thread;
 //! - no, on every other thread;
 //! - no, if the app then ended as it should ([`Installed::ended`]): somebody
 //!   did catch it.
@@ -28,7 +28,7 @@ mod trace;
 use std::{
     backtrace::Backtrace,
     cell::Cell,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     panic::{self, PanicHookInfo},
     path::{self, Path, PathBuf},
@@ -80,12 +80,20 @@ pub enum LastRun {
     /// Without a word: it was killed, it used memory that is not its own, or
     /// the power went. There is no report to show.
     ///
-    /// Two rare panics look the same. One in the middle of putting a panic's
-    /// message together ends the process before any hook is called. One in
-    /// the destructor of a thread-local value has a report, which says that
-    /// the app went on.
+    /// Three rare panics look the same. One in the middle of putting a panic's
+    /// message together ends the process before any hook is called. The others
+    /// have a report, which says that the app went on: one in the destructor
+    /// of a thread-local value, and one in a callback of the system on a
+    /// thread other than the main one, if the callback itself has a value to
+    /// drop. Rust ends the process without a second panic there.
     Killed,
     /// With a panic. [`unseen`] has its report.
+    ///
+    /// In one rare case it is the report of another panic. No hook is called
+    /// for one that [`panic::resume_unwind`] passes on. If that reaches a
+    /// callback of the system, on a thread that caught a panic of its own
+    /// before, the older one is taken for the reason: message, time and
+    /// backtrace are those of the older one.
     Panicked,
 }
 
@@ -159,14 +167,48 @@ struct Written {
     replaceable: bool,
 }
 
+/// The last panic of a thread. All of its report is kept: if it turns out to
+/// end the app, other threads may have replaced the file by then.
+struct Last {
+    /// `None` if it could not be written.
+    report: Option<Written>,
+    start: String,
+    rest: String,
+}
+
 thread_local! {
-    /// The report on this thread's last panic.
-    static LAST: Cell<Option<Written>> = const { Cell::new(None) };
+    static LAST: Cell<Option<Last>> = const { Cell::new(None) };
 }
 
 impl Run {
-    fn path(&self, report: Written) -> PathBuf {
-        report::path(&self.folder, &self.name, report.number)
+    fn path(&self, number: u32) -> PathBuf {
+        report::path(&self.folder, &self.name, number)
+    }
+
+    /// Makes the file of a report and writes the start of it.
+    fn make_file(&self, number: u32, start: &str) -> io::Result<File> {
+        let path = self.path(number);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let options = for_owner_only(&mut options);
+        let mut file = options.open(&path).or_else(|e| {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+            // Somebody cleaned up while the app was running. Only this folder
+            // is ours to make: the one it is in may be on a disk that was
+            // taken out. Another thread may have made it a moment ago.
+            let _ = fs::create_dir(&self.folder);
+            options.open(&path)
+        })?;
+        if let Err(e) = file.write_all(start.as_bytes()) {
+            // A full disk mostly, which still has room for a name. Without
+            // its start the file is no report, and would only be in the way.
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(file)
     }
 
     fn kind(&self, fatal: bool) -> &Kind {
@@ -177,28 +219,36 @@ impl Run {
     /// it known that the app goes on: a panic in a hook ends the process.
     fn settle(&self, report: Written) {
         if !report.fatal {
-            let _ = report::set_ended(&self.path(report), false);
+            let _ = report::set_ended(&self.path(report.number), false);
         }
         if report.replaceable {
             let newest = &self.kind(report.fatal).newest;
             let number = newest.swap(report.number, Ordering::Relaxed);
             if number > 0 {
-                let _ = fs::remove_file(self.path(Written { number, ..report }));
+                let _ = fs::remove_file(self.path(number));
             }
         }
     }
 
-    /// The app ends with the panic of this report after all. `false` if the
-    /// report is gone.
-    fn ends_with(&self, report: Written) -> bool {
-        // Another thread may panic right now. It must not replace this one.
-        let newest = &self.kind(report.fatal).newest;
-        let relaxed = Ordering::Relaxed;
-        let kept = !report.replaceable
-            || newest
-                .compare_exchange(report.number, 0, relaxed, relaxed)
-                .is_ok();
-        kept && report::set_ended(&self.path(report), true).is_ok()
+    /// The app ends with this panic after all. If its report is gone, it is
+    /// written once more.
+    fn ends_with(&self, last: &Last) {
+        let is_there = last.report.is_some_and(|report| {
+            // Another thread may panic right now. It must not replace this one.
+            let newest = &self.kind(report.fatal).newest;
+            let relaxed = Ordering::Relaxed;
+            let kept = !report.replaceable
+                || newest
+                    .compare_exchange(report.number, 0, relaxed, relaxed)
+                    .is_ok();
+            kept && report::set_ended(&self.path(report.number), true).is_ok()
+        });
+        if !is_there {
+            let number = self.number.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut file) = self.make_file(number, &last.start) {
+                let _ = file.write_all(last.rest.as_bytes());
+            }
+        }
     }
 }
 
@@ -214,8 +264,9 @@ pub fn install(folder: impl Into<PathBuf>, about: About) -> Installed {
     // The app may change its current folder.
     let folder = path::absolute(&folder).unwrap_or(folder);
     let _ = fs::create_dir_all(&folder);
-    let last_run = last_run(&folder);
-    report::remove_old(&folder);
+    let crashed = marker::left_behind(&folder);
+    let last_run = last_run(&folder, &crashed);
+    report::remove_old(&folder, &crashed);
 
     let name = report::run_name(SystemTime::now(), process::id());
     let run = Arc::new(Run {
@@ -242,8 +293,8 @@ pub fn install(folder: impl Into<PathBuf>, about: About) -> Installed {
     Installed { run, last_run }
 }
 
-fn last_run(folder: &Path) -> LastRun {
-    let runs = marker::left_behind(folder);
+/// How the last run ended, given the runs that did not end as they should.
+fn last_run(folder: &Path, runs: &[String]) -> LastRun {
     let how = |run: &String| {
         let reports = report::of_run(folder, run);
         if reports.iter().any(Report::ended_the_app) {
@@ -266,25 +317,40 @@ fn on_panic(run: &Run, info: &PanicHookInfo<'_>) -> Option<Written> {
     let last = LAST.try_with(Cell::take).unwrap_or(None);
     if let Some(last) = last
         && is_aftermath(message)
-        && run.ends_with(last)
     {
         // The panic of a moment ago reached a place it cannot pass. Its own
         // report has the reason.
+        run.ends_with(&last);
         return None;
     }
     let fatal = cfg!(panic = "abort")
         || thread::current().id() == run.main
         || is_aftermath(message)
         || message.starts_with(UNSAFE);
-    let count = run.kind(fatal).count.fetch_add(1, Ordering::Relaxed);
-    let report = Written {
-        number: run.number.fetch_add(1, Ordering::Relaxed),
-        fatal,
-        replaceable: count >= PER_RUN - 1,
+    let number = run.number.fetch_add(1, Ordering::Relaxed);
+    // First what is known. If the process does not survive what follows, this
+    // much is there.
+    let start = start_of_report(run, info, message);
+    let mut rest = String::new();
+    let report = run.make_file(number, &start).ok().map(|mut file| {
+        rest = rest_of_report(run);
+        // A report without its end is still a report.
+        let _ = file.write_all(rest.as_bytes());
+        // Only one that is there counts.
+        let count = run.kind(fatal).count.fetch_add(1, Ordering::Relaxed);
+        Written {
+            number,
+            fatal,
+            replaceable: count >= PER_RUN - 1,
+        }
+    });
+    let last = Last {
+        report,
+        start,
+        rest,
     };
-    write_report(run, &run.path(report), info, message).ok()?;
-    let _ = LAST.try_with(|last| last.set(Some(report)));
-    Some(report)
+    let _ = LAST.try_with(|kept| kept.set(Some(last)));
+    report
 }
 
 fn message<'a>(info: &'a PanicHookInfo<'_>) -> &'a str {
@@ -310,7 +376,8 @@ fn is_aftermath(message: &str) -> bool {
     .contains(&message)
 }
 
-fn write_report(run: &Run, path: &Path, info: &PanicHookInfo<'_>, message: &str) -> io::Result<()> {
+/// What is known without looking any further.
+fn start_of_report(run: &Run, info: &PanicHookInfo<'_>, message: &str) -> String {
     let thread = thread::current();
     let mut name = one_line(&clean(thread.name().unwrap_or("unnamed"), &run.home));
     cut(&mut name, MAX_NAME);
@@ -325,38 +392,24 @@ fn write_report(run: &Run, path: &Path, info: &PanicHookInfo<'_>, message: &str)
         place: &place,
         message: &message,
     };
+    facts.text()
+}
 
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    let options = for_owner_only(&mut options);
-    let mut file = options.open(path).or_else(|e| {
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(e);
-        }
-        // Somebody cleaned up while the app was running. Only this folder is
-        // ours to make: the one it is in may be on a disk that was taken out.
-        fs::create_dir(&run.folder)?;
-        options.open(path)
-    })?;
-    // First what is known. If the process does not survive what follows, this
-    // much is there.
-    file.write_all(facts.text().as_bytes())?;
-
+/// The backtrace, and the last lines of the log.
+fn rest_of_report(run: &Run) -> String {
     let origin = on_panic as fn(&Run, &PanicHookInfo<'_>) -> Option<Written>;
     let trace = format!("{:#}", Backtrace::force_capture());
     let trace = run.home.hide(&trace::compact(&trace, origin as usize));
-    let mut rest = format!("\nBacktrace, counted from allmedia_log::crash::on_panic:\n{trace}");
+    let mut rest = format!("{}{trace}", report::TRACE);
     if rest.len() > MAX_TRACE {
         cut(&mut rest, MAX_TRACE);
         rest.push('\n');
     }
     if let Some(log) = crate::FILE.get() {
-        rest.push_str("\nThe last lines of the log:\n");
+        rest.push_str(report::LOG);
         rest.push_str(&end_of_log(log, &run.home));
     }
-    // A report without its end is still a report.
-    let _ = file.write_all(rest.as_bytes());
-    Ok(())
+    rest
 }
 
 /// The start of a text that may be endless. The last word is left out if the
