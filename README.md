@@ -34,6 +34,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-assemble` | One download made of several parts, put together at the end |
 | `crates/allmedia-signed` | One envelope for signed files, checked with ed25519, no I/O |
 | `crates/allmedia-patches` | Fetches, checks and caches signed values that fix a site without a release |
+| `crates/allmedia-scripts` | Site extractors as signed scripts: runs them step by step in the sandbox and makes their requests |
 | `crates/allmedia-update` | Finds, downloads and checks a new version of the app; installs nothing |
 | `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
@@ -50,7 +51,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
 | `apps/allmedia-native-host` | The small program a browser starts to hand links to the app |
-| `apps/allmedia-sign` | The maintainer's tool that signs patch files and update manifests; not shipped |
+| `apps/allmedia-sign` | The maintainer's tool that signs patch files, update manifests and extractor scripts; not shipped |
 | `ROADMAP.md` | Milestones and what's next |
 
 More crates arrive milestone by milestone; see [ROADMAP.md](ROADMAP.md).

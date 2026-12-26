@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-sign"
-description = "The maintainer's tool: makes the signing keys, signs patch files and update manifests. Not shipped."
+description = "The maintainer's tool: makes the signing keys, signs patch files, update manifests and extractor scripts. Not shipped."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,10 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-# These two read a payload as the app will, before it is signed.
+# With `allmedia-update`, these read a payload as the app will, before it is
+# signed.
 allmedia-patches = { path = "../../crates/allmedia-patches" }
+allmedia-scripts = { path = "../../crates/allmedia-scripts" }
 allmedia-signed = { path = "../../crates/allmedia-signed", features = ["sign"] }
 allmedia-update = { path = "../../crates/allmedia-update" }
 serde_json.workspace = true

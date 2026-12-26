@@ -329,6 +329,7 @@ version = "0.1.0"
 dependencies = [
  "allmedia-net",
  "allmedia-patches",
+ "allmedia-scripts",
  "allmedia-signed",
  "allmedia-testkit",
  "allmedia-update",
