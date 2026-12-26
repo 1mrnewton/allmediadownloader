@@ -61,7 +61,11 @@ async fn a_download_among_bad_peers() {
     let babbler = Strangers::start(info_hash, FAST, babbles).await;
 
     let folder = Folder::new();
-    let taker = Session::start(impatient()).await.unwrap();
+    // Not less, or a busy machine makes the good one look silent, and then its
+    // pieces are not asked for again for half a minute.
+    let mut config = impatient();
+    config.timing.request = Duration::from_secs(5);
+    let taker = Session::start(config).await.unwrap();
     let mut request = request(&torrent, &folder);
     request.peers = vec![
         liar.address,
