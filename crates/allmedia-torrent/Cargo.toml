@@ -38,6 +38,10 @@ tokio = { workspace = true, features = ["io-util", "net"] }
 name = "tracker_net"
 required-features = ["net"]
 
+[[test]]
+name = "session"
+required-features = ["net"]
+
 [[example]]
 name = "tracker-announce"
 required-features = ["net"]
