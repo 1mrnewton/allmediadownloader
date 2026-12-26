@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
-use allmedia_types::{Format, MediaInfo, Playlist, PlaylistEntry};
+use allmedia_types::{Format, LeftOut, MediaInfo, Playlist, PlaylistEntry};
 use serde_json::{Map, Value};
 use tracing::debug;
 use url::Url;
@@ -380,9 +380,11 @@ impl Page {
     }
 
     /// The page's media: one video, or a playlist of several. A video without
-    /// formats is left out, or stands for the page that shows it.
+    /// formats is left out, or stands for the page that shows it. The playlist
+    /// says why one is not in it, unless it is no video at all.
     pub(super) fn describe(&self, videos: Vec<Video>) -> Result<Extraction, ExtractError> {
         let mut entries = Vec::new();
+        let mut left_out = Vec::new();
         let mut refusal = None;
         let titles = self.titles(&videos);
         let standing = match videos.as_slice() {
@@ -396,6 +398,11 @@ impl Page {
                 let info = self.media(video, title, standing, main == Some(i));
                 entries.push(PlaylistEntry::Media(Box::new(info)));
             } else if let Some(error) = video.refusal.take() {
+                if !matches!(error, ExtractError::NoMedia(_)) {
+                    let index = entries.len() + left_out.len();
+                    let (reason, message) = ((&error).into(), error.to_string());
+                    left_out.push(LeftOut::new(video.id, index, reason, message));
+                }
                 keep_worse(&mut refusal, error);
             } else if let Some(url) = video.embed {
                 // Whichever extractor knows that site takes it.
@@ -409,7 +416,7 @@ impl Page {
                 title: Some(self.title()),
                 webpage_url: self.address.url.clone(),
                 entries,
-                left_out: vec![],
+                left_out,
             }));
         }
         match entries.pop() {

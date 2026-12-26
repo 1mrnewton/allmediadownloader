@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Extractor, Generic, Url,
-    types::{MediaInfo, PlaylistEntry, Protocol},
+    types::{LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
@@ -278,17 +278,22 @@ async fn a_page_cannot_ask_for_endless_requests() {
     // The limit is for the page, not for each of its videos.
     let players = sources.replace("source", "video");
     let server = site(&players, vec![]).await;
-    let list = several(&server).await;
+    let list = videos(whole(&server).await);
     assert_eq!(list.len(), 16);
     assert_eq!(paths(&server).len(), 17);
 }
 
-/// The videos of `/watch`, which has more than one.
-async fn several(server: &PageServer) -> Vec<MediaInfo> {
+/// What is on `/watch`, which has more than one video.
+async fn whole(server: &PageServer) -> Playlist {
     let url = Url::parse(&format!("{}/watch", server.base)).expect("url");
-    let Ok(Extraction::Playlist(list)) = Generic.extract(&cx(), &url).await else {
-        panic!("expected a playlist");
-    };
+    match Generic.extract(&cx(), &url).await {
+        Ok(Extraction::Playlist(list)) => list,
+        other => panic!("expected a playlist, got {other:?}"),
+    }
+}
+
+/// The videos of `/watch`.
+fn videos(list: Playlist) -> Vec<MediaInfo> {
     let media = |entry| match entry {
         PlaylistEntry::Media(info) => *info,
         PlaylistEntry::Url { url } => panic!("expected media, got {url}"),
@@ -321,18 +326,26 @@ async fn protected_videos_among_others() {
 
     // Those that stay keep their numbers.
     let server = site(
-        &format!("{film}{trailer}<video src=/a.mp4></video>"),
+        &format!("<video src=/junk.m3u8></video>{trailer}{film}<video src=/a.mp4></video>"),
         pages(),
     )
     .await;
-    let list = several(&server).await;
+    let list = whole(&server).await;
+    // The film is said to be missing, and what is no video isn't.
+    let [film] = list.left_out.as_slice() else {
+        panic!("{:?}", list.left_out);
+    };
+    assert_eq!((film.id.as_str(), film.index), ("/film.m3u8", 1));
+    assert_eq!(film.reason, LeftOutReason::Protected);
+    assert_eq!(film.message, ExtractError::Drm.to_string());
+    let list = videos(list);
     let names: Vec<_> = list
         .iter()
         .map(|m| (m.id.as_str(), m.title.as_str()))
         .collect();
     assert_eq!(
         names,
-        [("/trailer.m3u8", "Trailer"), ("/a.mp4", "Film (3)")]
+        [("/trailer.m3u8", "Trailer"), ("/a.mp4", "Film (4)")]
     );
 
     // Nothing but protected ones, and one that is no video at all.
