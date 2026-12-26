@@ -3,12 +3,16 @@
 //! `cargo run -p allmedia-desktop --example format_sheet` lists the states;
 //! a press opens one. After `--` the first word is the state to open at once
 //! and the rest are keys, so that a state can be looked at without a hand on
-//! the keyboard: `-- formats tab space`.
+//! the keyboard: `-- formats tab space`. Each time a sheet opens the example
+//! prints how long that took.
 //!
 //! `ALLMEDIA_THEME=dark` or `light` sets the theme. `ALLMEDIA_WINDOW=min`
 //! opens the smallest window the app can have.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     App, AppContext, Application, Bounds, Context, DismissEvent, Entity, FocusHandle, Keystroke,
@@ -92,10 +96,25 @@ impl Gallery {
             can_remember: true,
             can_change_folder: true,
         };
+        let begun = Instant::now();
+        let offer = (sample.offer)();
+        let offered = begun.elapsed();
         let sheet = cx.new(|cx| {
-            let mut sheet = FormatSheet::new((sample.offer)(), options, window, cx);
+            let mut sheet = FormatSheet::new(offer, options, window, cx);
             sheet.set_message((sample.message)(), cx);
+            (sample.then)(&mut sheet, cx);
             sheet
+        });
+        // The first is called before the frame with the sheet is drawn, and
+        // the second before the one after it.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, _| {
+                let shown = begun.elapsed();
+                println!(
+                    "{}: {offered:.1?} for the offer, {shown:.1?} in all",
+                    sample.name
+                );
+            });
         });
         let heard = cx.subscribe_in(&sheet, window, move |this, sheet, event, window, cx| {
             this.hear(sample, sheet, event, window, cx);

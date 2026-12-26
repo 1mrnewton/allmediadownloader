@@ -3,17 +3,20 @@
 use std::sync::Arc;
 
 use allmedia_core::{
-    Author, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Protocol, Subtitle, Url,
+    Author, Format, FormatKind, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry,
+    Protocol, Subtitle, Url,
 };
-use gpui::{Image, ImageFormat};
+use gpui::{Context, Image, ImageFormat};
 
-use crate::sheet::{Answers, Message, Offer, Picture, Preset, Reason, Size, Take};
+use crate::sheet::{Answers, FormatSheet, Message, Offer, Picture, Preset, Reason, Size, Take};
 
 /// A state of the sheet to look at.
 pub(crate) struct Sample {
     pub(crate) name: &'static str,
     pub(crate) offer: fn() -> Offer,
     pub(crate) message: fn() -> Option<Message>,
+    /// What has become of the sheet by the time it is looked at.
+    pub(crate) then: fn(&mut FormatSheet, &mut Context<FormatSheet>),
 }
 
 const fn sample(name: &'static str, offer: fn() -> Offer) -> Sample {
@@ -21,6 +24,7 @@ const fn sample(name: &'static str, offer: fn() -> Offer) -> Sample {
         name,
         offer,
         message: || None,
+        then: |_, _| {},
     }
 }
 
@@ -33,43 +37,68 @@ pub(crate) const SAMPLES: &[Sample] = &[
     sample("unavailable", unavailable),
     sample("protected", protected),
     sample("batch", batch),
-    sample("playlist", || playlist(40)),
-    sample("playlist-2000", || playlist(2000)),
+    sample("playlist", || {
+        Offer::from_playlist(&playlist(40), &answers())
+    }),
+    sample("playlist-5000", || {
+        Offer::from_playlist(&playlist(5000), &answers())
+    }),
+    sample("playlist-partly", playlist_partly),
+    // Two of the batch were refused, and the others are on their way.
+    Sample {
+        name: "batch-refused",
+        then: |sheet, cx| {
+            sheet.keep(&[1, 4], cx);
+            sheet.refuse_some(
+                Preset::Best,
+                vec![(1, Reason::NeedsFfmpeg), (4, Reason::not_reached())],
+                "2 videos can’t be downloaded in this quality. The others have started. Pick \
+                 another quality.",
+                cx,
+            );
+        },
+        ..sample("", batch)
+    },
+    Sample {
+        name: "batch-expired",
+        message: || Some(Message::Expired),
+        ..sample("", batch)
+    },
     Sample {
         name: "needs-ffmpeg",
-        offer: needs_ffmpeg,
         message: || Some(Message::NeedsFfmpeg),
+        ..sample("", needs_ffmpeg)
     },
     Sample {
         name: "expired",
-        offer: formats,
         message: || Some(Message::Expired),
+        ..sample("", formats)
     },
     Sample {
         name: "no-space",
-        offer: formats,
         message: || {
             Some(Message::NoSpace {
                 disk: "Macintosh HD".into(),
                 free: 90 * MB,
             })
         },
+        ..sample("", formats)
     },
     // The best was refused and has no size. For the others it is told how
     // much is missing.
     Sample {
         name: "no-space-unknown",
-        offer: || {
-            let mut offer = formats();
-            offer.presets[0].size = Size::Unknown;
-            offer
-        },
         message: || {
             Some(Message::NoSpace {
                 disk: "Macintosh HD".into(),
                 free: 90 * MB,
             })
         },
+        ..sample("", || {
+            let mut offer = formats();
+            offer.presets[0].size = Size::Unknown;
+            offer
+        })
     },
 ];
 
@@ -243,11 +272,13 @@ fn takes(info: &MediaInfo, preset: Preset) -> Take {
 
 // ---- several videos ---------------------------------------------------------------
 
+/// Links from three sites. One leads to a video under protection, and one
+/// has no sound of its own.
 fn batch() -> Offer {
     let links = [
         ("https://youtube.com/1", "What a scheduler does all day"),
         ("https://x.com/2", "The queue, explained with cups"),
-        ("https://youtube.com/3", "Reading a flame graph"),
+        ("https://vimeo.com/3", "Reading a flame graph"),
         ("https://x.com/4", "Three ways to say no to a request"),
         ("https://youtube.com/5", "Backpressure in one drawing"),
     ];
@@ -261,11 +292,14 @@ fn batch() -> Offer {
         })
         .collect();
     infos[3].drm = true;
+    infos[2]
+        .formats
+        .retain(|format| format.kind != FormatKind::AudioOnly);
     let offers: Vec<Offer> = infos.iter().map(one).collect();
     Offer::from_batch(offers.iter().map(|offer| (String::new(), offer)))
 }
 
-fn playlist(count: usize) -> Offer {
+fn playlist(count: usize) -> Playlist {
     const TITLES: [&str; 5] = [
         "Opening words",
         "What we learned from a year of failed deploys",
@@ -281,17 +315,40 @@ fn playlist(count: usize) -> Offer {
         info.duration_ms = Some(90_000 + ix as u64 * 97_000 % 5_000_000);
         PlaylistEntry::Media(Box::new(info))
     });
-    let mut list = Playlist {
+    Playlist {
         extractor: "example".into(),
         id: "p".into(),
         title: Some("All talks of the autumn conference".into()),
         webpage_url: url("https://example.com/list"),
         entries: entries.collect(),
         left_out: vec![],
-    };
-    if let Some(PlaylistEntry::Media(info)) = list.entries.get_mut(4) {
+    }
+}
+
+/// Some can't be had, for every reason there is.
+fn playlist_partly() -> Offer {
+    let mut list = playlist(12);
+    if let Some(PlaylistEntry::Media(info)) = list.entries.get_mut(1) {
         info.drm = true;
     }
+    if let Some(PlaylistEntry::Media(info)) = list.entries.get_mut(2) {
+        info.formats.clear();
+    }
+    // Known by its link alone.
+    list.entries[4] = PlaylistEntry::Url {
+        url: url("https://recordings.archive.conference.example.com/2026/keynotes/closing.html"),
+    };
+    let whys = [
+        LeftOutReason::Protected,
+        LeftOutReason::NoAnswer,
+        LeftOutReason::Refused,
+        LeftOutReason::Gone,
+        LeftOutReason::Other,
+    ];
+    let gone = whys.into_iter().enumerate();
+    list.left_out = gone
+        .map(|(ix, why)| LeftOut::new(format!("gone-{ix}"), 4 + 2 * ix, why, "left out"))
+        .collect();
     Offer::from_playlist(&list, &answers())
 }
 
