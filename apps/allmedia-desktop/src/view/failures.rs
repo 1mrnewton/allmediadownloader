@@ -1,12 +1,11 @@
 //! What a failed row says: one sentence for each kind of failure (§8.5),
 //! what happened and then what to do.
 //!
-//! The core gives the kind and a technical text. That text is for the log and
-//! for "Copy details" and never shown. Only three facts are read out of it,
-//! because the core has no other place for them yet: the status a server
-//! answered with, whether a disk was full, and whether a list was too long.
+//! The core gives the kind, the facts that go with it, and a technical text.
+//! That text is for the log and for "Copy details", and nothing here gets to
+//! see it.
 
-use allmedia_core::FailureKind;
+use allmedia_core::{DiskProblem, FailureFacts, FailureKind};
 
 /// Said when there is nothing better to say.
 pub(super) const UNKNOWN: &str = "Couldn’t finish this download. Open the log for details.";
@@ -16,11 +15,11 @@ const LONGEST: usize = 100;
 /// The most of a host or a folder that leaves room for the sentence.
 const NAME_MAX: usize = 28;
 
-/// The sentence for a failure. `reason` is the core's technical text, `host`
-/// the server the link names, and `folder` where files are saved, as shown.
+/// The sentence for a failure. `host` is the server the link names, and
+/// `folder` where files are saved, as shown.
 pub(super) fn sentence(
     kind: Option<FailureKind>,
-    reason: &str,
+    facts: &FailureFacts,
     host: Option<&str>,
     folder: &str,
 ) -> String {
@@ -31,7 +30,7 @@ pub(super) fn sentence(
             let who = host.map_or_else(|| "the server".to_owned(), short);
             format!("Can’t reach {who}. Check the connection, then retry.")
         }
-        Some(K::Server) => return answered(status(reason), &who),
+        Some(K::Server) => return answered(facts.status, &who),
         Some(K::NotFound) => "The file isn’t at this link any more.".to_owned(),
         Some(K::Refused) => {
             format!("{who} refused the download. The link may have expired or need a login.")
@@ -51,7 +50,7 @@ pub(super) fn sentence(
         Some(K::Drm) => "This video is DRM-protected and can’t be downloaded.".to_owned(),
         Some(K::SignInNeeded) => "This post is private or needs a login.".to_owned(),
         Some(K::GeoBlocked) => "This video isn’t available in your country.".to_owned(),
-        Some(K::Unsupported) if is_list_too_long(reason) => {
+        Some(K::Unsupported) if facts.list_too_long => {
             "This list is too long to download at once. Add a shorter one, or links to single \
              items."
                 .to_owned()
@@ -66,15 +65,19 @@ pub(super) fn sentence(
         Some(K::FileChanged) => {
             "The file changed on the server. Retry downloads it again from the start.".to_owned()
         }
-        // Which disk, and how much is missing, the core does not say.
-        Some(K::Disk) if is_disk_full(reason) => {
-            "Not enough space on the disk. Free up some space, then retry.".to_owned()
-        }
-        Some(K::Disk) => format!(
-            "Can’t write to {}. Choose another folder in Settings.",
-            short(folder)
-        ),
-        Some(K::Internal) if is_page_unread(reason) => {
+        Some(K::Disk) => match facts.disk {
+            Some(DiskProblem::Full { room }) => {
+                // There can be room again: then nobody knows what to free.
+                let missing = room.map(|room| room.missing()).filter(|bytes| *bytes > 0);
+                let space = missing.map_or_else(|| "some space".to_owned(), at_least);
+                format!("Not enough space on the disk. Free up {space}, then retry.")
+            }
+            _ => format!(
+                "Can’t write to {}. Choose another folder in Settings.",
+                short(folder)
+            ),
+        },
+        Some(K::Internal) if facts.page_not_understood => {
             "Couldn’t read this page. The site may have changed; check for an app update."
                 .to_owned()
         }
@@ -97,44 +100,25 @@ fn answered(status: Option<u16>, who: &str) -> String {
     }
 }
 
-/// The status in "server returned 403 Forbidden for …".
-fn status(reason: &str) -> Option<u16> {
-    let (_, rest) = reason.split_once("server returned ")?;
-    rest.split(' ').next()?.parse().ok()
-}
-
-/// The systems number the ways a disk can be full: 28 on macOS and Linux,
-/// 39 and 112 on Windows; 69 and 122 are a used-up quota.
-fn is_disk_full(reason: &str) -> bool {
-    let codes: &[u16] = if cfg!(windows) {
-        &[39, 112]
-    } else if cfg!(target_os = "macos") {
-        &[28, 69]
-    } else {
-        &[28, 122]
-    };
-    codes
-        .iter()
-        .any(|code| reason.contains(&format!("(os error {code})")))
-}
-
 /// Whether the folder the files go to can't be written to. A full disk is
 /// another matter: it has room for one file and none for the next.
-pub(super) fn is_about_folder(kind: Option<FailureKind>, reason: &str) -> bool {
-    kind == Some(FailureKind::Disk) && !is_disk_full(reason)
+pub(super) fn is_about_folder(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
+    kind == Some(FailureKind::Disk) && !matches!(facts.disk, Some(DiskProblem::Full { .. }))
 }
 
-/// Whether a list holds more than the core makes downloads of. It says so in
-/// one way when it is to take the whole list, and in another when all of the
-/// items were chosen.
-fn is_list_too_long(reason: &str) -> bool {
-    reason.contains("one link can't become more than") || reason.contains("choose no more than")
-}
-
-/// Whether an extractor did not understand its site, or several handed the
-/// link round. The other failures of this kind are the app's own.
-fn is_page_unread(reason: &str) -> bool {
-    reason.contains("unexpected response from the site") || reason.contains("too many redirects")
+/// A size to free: `340 MB`, `1.2 GB`. Rounded up, so that whoever frees as
+/// much as it says has done enough.
+fn at_least(bytes: u64) -> String {
+    const MB: u64 = 1 << 20;
+    const UNITS: [(u64, &str); 2] = [(1 << 40, "TB"), (1 << 30, "GB")];
+    for (unit, name) in UNITS {
+        // 1023.5 MB would be 1024 MB: that is 1.0 GB.
+        if bytes > unit - unit / 1024 {
+            let tenths = (u128::from(bytes) * 10).div_ceil(u128::from(unit));
+            return format!("{}.{} {name}", tenths / 10, tenths % 10);
+        }
+    }
+    format!("{} MB", bytes.div_ceil(MB))
 }
 
 /// A host or a folder, with its middle left out when it is long. The end of
@@ -153,159 +137,226 @@ fn short(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use allmedia_core::DiskFull;
+
     use super::*;
 
     const HOST: Option<&str> = Some("example.com");
 
-    fn said(kind: FailureKind, reason: &str) -> String {
-        sentence(Some(kind), reason, HOST, "~/Downloads")
+    fn said(kind: FailureKind, facts: &FailureFacts) -> String {
+        sentence(Some(kind), facts, HOST, "~/Downloads")
     }
 
-    /// Every kind with a text the core gives it, and its sentence.
-    fn every_kind() -> Vec<(FailureKind, String, &'static str)> {
+    fn facts(learn: impl FnOnce(&mut FailureFacts)) -> FailureFacts {
+        let mut facts = FailureFacts::default();
+        learn(&mut facts);
+        facts
+    }
+
+    fn status(code: u16) -> FailureFacts {
+        facts(|facts| facts.status = Some(code))
+    }
+
+    fn disk(problem: DiskProblem) -> FailureFacts {
+        facts(|facts| facts.disk = Some(problem))
+    }
+
+    /// Every kind with the facts it comes with, and its sentence.
+    fn every_kind() -> Vec<(FailureKind, FailureFacts, &'static str)> {
         use FailureKind as K;
-        let full = if cfg!(windows) { 112 } else { 28 };
-        [
+        let none = FailureFacts::default;
+        let room = Some(DiskFull {
+            needed: 5_000 << 20,
+            free: 3_800 << 20,
+        });
+        vec![
             (
                 K::Network,
-                "network error: connection refused (https://example.com/a)",
+                none(),
                 "Can’t reach example.com. Check the connection, then retry.",
             ),
             (
                 K::Server,
-                "server returned 404 Not Found for https://example.com/a",
+                status(404),
                 "The file isn’t at this link any more (404).",
             ),
-            (
-                K::NotFound,
-                "what this link leads to is private, deleted or doesn't exist",
-                "The file isn’t at this link any more.",
-            ),
+            (K::NotFound, none(), "The file isn’t at this link any more."),
             (
                 K::Server,
-                "server returned 403 Forbidden for https://example.com/a",
+                status(403),
                 "example.com refused the download (403). The link may have expired or need a login.",
             ),
             (
                 K::Refused,
-                "the site refused: the quota for this file is used up",
+                none(),
                 "example.com refused the download. The link may have expired or need a login.",
             ),
             (
                 K::Server,
-                "server returned 503 Service Unavailable for https://example.com/a",
+                status(503),
                 "example.com couldn’t send the file (503). Retry later.",
             ),
             (
                 K::Server,
-                "server error: wrong Content-Range",
+                none(),
                 "example.com couldn’t send the file. Retry later.",
             ),
             (
                 K::LinkExpired,
-                "the download link expired and couldn't be refreshed",
+                none(),
                 "This link has expired. Get a fresh link from the page and add it again.",
             ),
             (
                 K::NoMedia,
-                "no video or audio found on https://example.com/a",
+                none(),
                 "No video or audio was found on this page.",
             ),
             (
                 K::NeedsStreams,
-                "this video needs merging",
+                none(),
                 "This video comes in a form the app can’t download yet.",
             ),
             (
                 K::NeedsFfmpeg,
-                "needs ffmpeg to join the video and sound. Install ffmpeg, or pick a format \
-                 marked “Video + sound”",
+                none(),
                 "Needs ffmpeg to join the video and sound. Install ffmpeg, or pick a format \
                  marked “Video + sound”.",
             ),
             (
                 K::Drm,
-                "this content is DRM-protected and can't be downloaded",
+                none(),
                 "This video is DRM-protected and can’t be downloaded.",
             ),
             (
                 K::Internal,
-                "site: unexpected response from the site (no data); the extractor may need an update",
+                facts(|facts| facts.page_not_understood = true),
                 "Couldn’t read this page. The site may have changed; check for an app update.",
             ),
             (
                 K::SignInNeeded,
-                "this media requires signing in",
+                none(),
                 "This post is private or needs a login.",
             ),
             (
                 K::Disk,
-                "FULL",
+                disk(DiskProblem::Full { room }),
+                "Not enough space on the disk. Free up 1.2 GB, then retry.",
+            ),
+            (
+                K::Disk,
+                disk(DiskProblem::Full { room: None }),
                 "Not enough space on the disk. Free up some space, then retry.",
             ),
             (
                 K::Disk,
-                "disk error: Permission denied (os error 13)",
+                disk(DiskProblem::NoPermission),
+                "Can’t write to ~/Downloads. Choose another folder in Settings.",
+            ),
+            (
+                K::Disk,
+                disk(DiskProblem::MissingFolder),
+                "Can’t write to ~/Downloads. Choose another folder in Settings.",
+            ),
+            (
+                K::Disk,
+                disk(DiskProblem::Other),
                 "Can’t write to ~/Downloads. Choose another folder in Settings.",
             ),
             (
                 K::FileChanged,
-                "the file changed on the server during the download: size",
+                none(),
                 "The file changed on the server. Retry downloads it again from the start.",
             ),
             (
                 K::GeoBlocked,
-                "this media isn't available in your country",
+                none(),
                 "This video isn’t available in your country.",
             ),
             (
                 K::Unsupported,
-                "this link isn't supported: https://example.com/a",
+                none(),
                 "The app can’t download from this link yet.",
             ),
             (
                 K::Unsupported,
-                "this list has 10001 items, and one link can't become more than 10000 downloads",
-                "This list is too long to download at once. Add a shorter one, or links to \
-                 single items.",
-            ),
-            (
-                K::Unsupported,
-                "choose no more than 10000 items",
+                facts(|facts| facts.list_too_long = true),
                 "This list is too long to download at once. Add a shorter one, or links to \
                  single items.",
             ),
             (
                 K::RateLimited,
-                "the site is limiting requests right now; try again later",
+                status(429),
                 "example.com is limiting downloads at the moment. Retry later.",
             ),
             (
                 K::FormatGone,
-                "the format you chose is not offered here",
+                none(),
                 "The quality chosen isn’t offered any more. Add the link again.",
             ),
-            (
-                K::Internal,
-                "the app hit an internal error with this download; try again",
-                UNKNOWN,
-            ),
-            (K::Other, "no format matches the chosen quality", UNKNOWN),
+            (K::Internal, none(), UNKNOWN),
+            (K::Other, none(), UNKNOWN),
         ]
-        .map(|(kind, reason, text)| {
-            let full = format!("disk error: No space left on device (os error {full})");
-            (kind, reason.replace("FULL", &full), text)
-        })
-        .into()
     }
 
     #[test]
     fn every_kind_has_the_sentence_of_the_design() {
-        for (kind, reason, text) in every_kind() {
-            assert_eq!(said(kind, &reason), text, "{kind:?}: {reason}");
+        for (kind, facts, text) in every_kind() {
+            assert_eq!(said(kind, &facts), text, "{kind:?}: {facts:?}");
         }
         // Saved by a version that did not know kinds.
-        assert_eq!(sentence(None, "anything", HOST, "~/Downloads"), UNKNOWN);
+        let none = FailureFacts::default();
+        assert_eq!(sentence(None, &none, HOST, "~/Downloads"), UNKNOWN);
+    }
+
+    #[test]
+    fn a_full_disk_says_how_much_to_free() {
+        const MB: u64 = 1 << 20;
+        let said = |needed, free| {
+            let room = Some(DiskFull { needed, free });
+            said(FailureKind::Disk, &disk(DiskProblem::Full { room }))
+        };
+        for (missing, space) in [
+            // To the safe side: a little more is no harm.
+            (1, "1 MB"),
+            (340 * MB, "340 MB"),
+            (340 * MB + 1, "341 MB"),
+            (1023 * MB, "1023 MB"),
+            (1023 * MB + 1, "1.0 GB"),
+            (1024 * MB, "1.0 GB"),
+            (1024 * MB + 1, "1.1 GB"),
+            (3 << 40, "3.0 TB"),
+        ] {
+            let text = format!("Not enough space on the disk. Free up {space}, then retry.");
+            assert_eq!(said(9 * MB + missing, 9 * MB), text);
+        }
+    }
+
+    #[test]
+    fn a_full_disk_without_numbers_says_to_free_some() {
+        let text = "Not enough space on the disk. Free up some space, then retry.";
+        let none = disk(DiskProblem::Full { room: None });
+        assert_eq!(said(FailureKind::Disk, &none), text);
+        // Something else had filled it for a moment.
+        let room = Some(DiskFull { needed: 5, free: 9 });
+        let over = disk(DiskProblem::Full { room });
+        assert_eq!(said(FailureKind::Disk, &over), text);
+    }
+
+    #[test]
+    fn a_full_disk_is_not_the_folders_fault() {
+        let is_folder = |kind, facts: FailureFacts| is_about_folder(Some(kind), &facts);
+        for problem in [
+            DiskProblem::NoPermission,
+            DiskProblem::MissingFolder,
+            DiskProblem::Other,
+        ] {
+            assert!(is_folder(FailureKind::Disk, disk(problem)));
+        }
+        // From a version that said no more.
+        assert!(is_folder(FailureKind::Disk, FailureFacts::default()));
+        let full = disk(DiskProblem::Full { room: None });
+        assert!(!is_folder(FailureKind::Disk, full));
+        assert!(!is_folder(FailureKind::Server, status(404)));
     }
 
     /// The compiler can't say that a kind is missing above: the enum is open
@@ -331,17 +382,14 @@ mod tests {
     }
 
     #[test]
-    fn no_sentence_shows_a_query_a_login_or_the_technical_text() {
+    fn no_sentence_shows_a_query_or_a_login() {
         let link = "https://bob:hunter2@media.example.com/watch?token=tok3n#frag";
         let host = crate::format::host(link);
-        for (kind, reason, _) in every_kind() {
-            // Even if the core let the link through whole.
-            let reason = format!("{reason} {link}");
-            let text = sentence(Some(kind), &reason, host.as_deref(), "~/Downloads");
+        for (kind, facts, _) in every_kind() {
+            let text = sentence(Some(kind), &facts, host.as_deref(), "~/Downloads");
             for secret in ["bob", "hunter2", "tok3n", "token", "frag", "?", "@", "://"] {
                 assert!(!text.contains(secret), "{text}");
             }
-            assert!(!text.contains(&reason), "{text}");
         }
     }
 
@@ -349,9 +397,9 @@ mod tests {
     fn every_sentence_fits_the_row_and_keeps_the_rules() {
         let host = format!("{}.cdn.example.com", "a".repeat(200));
         let folder = format!("/Volumes/{}/Downloads", "Müller ".repeat(40));
-        for (kind, reason, _) in every_kind() {
+        for (kind, facts, _) in every_kind() {
             for host in [HOST, Some(host.as_str()), None] {
-                let text = sentence(Some(kind), &reason, host, &folder);
+                let text = sentence(Some(kind), &facts, host, &folder);
                 assert!(text.chars().count() <= LONGEST, "too long: {text}");
                 assert!(text.ends_with('.'), "{text}");
                 assert!(!text.contains('\'') && !text.contains('!'), "{text}");

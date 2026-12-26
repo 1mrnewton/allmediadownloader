@@ -16,10 +16,11 @@
 //! 1. Only the actor changes job state or calls the store. A job's task
 //!    sends [`Internal`] messages and never sees an [`Entry`].
 //! 2. Every `Internal` message carries the generation of its run; a message
-//!    from an earlier run is ignored.
+//!    from an earlier run is ignored. Only [`Internal::Tried`] is of no run.
 //! 3. State changes go through `set_state`, which updates memory, saves and
 //!    tells the UIs. What is written about a job after it was added goes
-//!    through `save`, which remembers what failed.
+//!    through `save`, which remembers what failed. Only `save` knows when
+//!    the database can be written to: see there.
 //! 4. A job holds a queue slot exactly while `entry.run` is set. Whatever
 //!    clears `run` is followed by `schedule()` (by the command dispatcher,
 //!    for commands) and, during shutdown, by `check_shutdown()`.
@@ -57,9 +58,12 @@ mod save;
 mod schedule;
 mod shutdown;
 
+pub(crate) use save::Tried;
+
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -79,14 +83,15 @@ use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureKind, Inspection, JobDetails,
-    JobView, PlaylistPlace, Settings,
+    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
+    JobDetails, JobRange, JobView, PlaylistPlace, Settings,
     choice::Offer,
     failure::RunFailure,
     media::{Media, link_request},
     meta::JobMeta,
     naming::name_from_url,
     pick::Playlists,
+    ranges::{held, share},
     saved::Saved,
     source::raised,
     task::{Internal, RunControl},
@@ -105,6 +110,9 @@ struct Entry {
     /// What the core has learned about the job. `rec.meta` is its saved
     /// form.
     meta: JobMeta,
+    /// What `rec.resume` says is on disk. The list of jobs is told often, and
+    /// the text is not read again for it.
+    ranges: Option<Arc<[JobRange]>>,
     /// What there is to choose, while the job waits for that choice.
     offer: Offer,
     run: Option<Run>,
@@ -112,6 +120,9 @@ struct Entry {
     /// A file at the place the user named is to be replaced
     /// ([`crate::AddRequest::replace`]).
     replace: bool,
+    /// Its name is still to be given back, because the database could not be
+    /// told so: `release` waits for that, with this for its `is_ours`.
+    to_release: Option<bool>,
     /// The user removed this job while it was downloading; the removal
     /// completes once the download has stopped. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
@@ -124,17 +135,36 @@ struct Entry {
 
 impl Entry {
     fn new(rec: JobRecord, meta: JobMeta) -> Self {
-        Self {
+        let mut entry = Self {
             rec,
             meta,
+            ranges: None,
             offer: Offer::default(),
             run: None,
             meter: SpeedMeter::new(),
             replace: false,
+            to_release: None,
             removing: None,
             told_position: None,
             is_told: true,
-        }
+        };
+        entry.read_ranges();
+        entry
+    }
+
+    /// After every change of `rec.resume`.
+    fn read_ranges(&mut self) {
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok()?.ranges();
+        share(&mut self.ranges, saved());
+    }
+
+    /// See [`JobDetails::ranges`]. What was saved can be away with its disk,
+    /// and then the job has nothing.
+    fn ranges(&self) -> Option<Arc<[JobRange]>> {
+        let ranges = self.ranges.as_ref()?;
+        let is_all = held(ranges) == self.rec.downloaded;
+        let is_complete = self.rec.state == JobState::Completed;
+        (is_all && !is_complete).then(|| ranges.clone())
     }
 
     /// Waiting in the queue for a free slot.
@@ -150,6 +180,12 @@ impl Entry {
     /// Complete, and what it was made with is there still.
     fn has_leftovers(&self) -> bool {
         self.rec.state == JobState::Completed && self.rec.resume.is_some()
+    }
+
+    /// Where its file is, or will be.
+    fn folder(&self) -> &Path {
+        let of_file = self.rec.dest.as_deref().and_then(Path::parent);
+        of_file.unwrap_or(&self.rec.dir)
     }
 
     /// Whether a file at `part`, where the partial file of this job goes, is
@@ -223,8 +259,9 @@ pub(crate) struct Actor {
     grace: Duration,
     /// What the database lacks because writing it failed.
     unsaved: Unsaved,
-    /// Raised when a shutdown begins, for the looks at links that belong to
-    /// no job ([`Actor::inspect`]).
+    /// Raised when a shutdown is asked for: it ends the looks at links that
+    /// belong to no job ([`Actor::inspect`]), and the waiting for answers
+    /// ([`crate::CoreHandle`]).
     closing: watch::Sender<bool>,
     done: bool,
 }
@@ -263,7 +300,12 @@ impl Actor {
         let rows = store.list_jobs().await?.into_iter();
         let mut rows: Vec<(JobRecord, JobMeta)> = rows
             .map(|rec| {
-                let meta = JobMeta::read(rec.id, rec.meta.as_deref());
+                let mut meta = JobMeta::read(rec.id, rec.meta.as_deref());
+                if let (JobState::Failed { reason }, Some(kind)) = (&rec.state, meta.failure)
+                    && meta.facts == FailureFacts::default()
+                {
+                    meta.facts = FailureFacts::from_old_words(kind, reason);
+                }
                 (rec, meta)
             })
             .collect();
@@ -333,6 +375,10 @@ impl Actor {
         Ok(actor)
     }
 
+    pub(crate) fn closing(&self) -> watch::Sender<bool> {
+        self.closing.clone()
+    }
+
     pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut progress = interval(self.config.progress_interval);
         progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -343,6 +389,8 @@ impl Actor {
         self.schedule().await;
         while !self.done {
             let deadline = self.shutdown.as_ref().map(|closing| closing.deadline);
+            // A shutdown makes a last try of its own.
+            let retry = self.unsaved.due().filter(|_| deadline.is_none());
             tokio::select! {
                 cmd = commands.recv(), if commands_open => match cmd {
                     Some(cmd) => self.command(cmd).await,
@@ -353,13 +401,12 @@ impl Actor {
                     }
                 },
                 Some(msg) = self.irx.recv() => self.internal(msg).await,
-                _ = progress.tick() => {
-                    self.note_finishing().await;
-                    self.emit_progress();
-                    self.announce_news();
-                    self.announce_queue();
+                _ = progress.tick() => self.tell().await,
+                _ = save.tick() => {
+                    self.save_progress().await;
+                    self.release_the_rest().await;
                 }
-                _ = save.tick() => self.save_progress().await,
+                () = sleep_until(retry), if retry.is_some() => self.try_again(),
                 () = sleep_until(deadline), if deadline.is_some() => {
                     self.give_up_waiting().await;
                 }
@@ -677,12 +724,12 @@ impl Actor {
     /// Ends a job as failed: the kind goes into its details, the words into
     /// its state.
     async fn fail(&mut self, id: JobId, failure: impl Into<RunFailure>) {
-        let RunFailure {
-            failure, disk_full, ..
-        } = failure.into();
+        let RunFailure { failure, .. } = failure.into();
         if let Some(entry) = self.jobs.get_mut(&id) {
+            let mut facts = failure.facts;
+            facts.disk = facts.disk.map(|problem| problem.of_folder(entry.folder()));
             entry.meta.failure = Some(failure.kind);
-            entry.meta.disk_full = disk_full;
+            entry.meta.facts = facts;
         }
         self.save_meta(id).await;
         let reason = failure.message;
@@ -726,18 +773,12 @@ impl Actor {
             return;
         }
         let completed = state == JobState::Completed;
+        if completed {
+            entry.rec.completed_at = Some(now_ms());
+        }
         entry.rec.state = state;
         self.save(id, Part::State).await;
         if completed {
-            // The store stamps the time; read it back so the view shows
-            // the same moment now as after a restart.
-            let saved = match self.store.get_job(id).await {
-                Ok(job) => job.and_then(|j| j.completed_at),
-                Err(_) => None,
-            };
-            if let Some(entry) = self.jobs.get_mut(&id) {
-                entry.rec.completed_at = saved.or_else(|| Some(now_ms()));
-            }
             self.drop_work(id).await;
         }
         self.announce(id);
@@ -773,8 +814,12 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
             failure: meta.failure.filter(|_| has_failed),
-            disk_full: meta.disk_full.filter(|_| has_failed),
+            facts: match has_failed {
+                true => meta.facts.clone(),
+                false => FailureFacts::default(),
+            },
             out_of_reach: entry.out_of_reach(),
+            ranges: entry.ranges(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {
@@ -1043,6 +1088,8 @@ mod tests {
         let handle = CoreHandle {
             tx,
             events: actor.events.clone(),
+            closing: actor.closing(),
+            timer: tokio::runtime::Handle::current(),
             runtime: None,
         };
         let core = tokio::spawn(actor.run(commands));

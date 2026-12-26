@@ -1,8 +1,8 @@
 //! Several parts' progress as one.
 
-use allmedia_engine::Segment;
+use allmedia_engine::{RangeProgress, Segment};
 
-use crate::record::StreamProgress;
+use crate::record::{Saved, StreamProgress};
 
 /// What an assembly is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,9 +36,9 @@ pub struct Progress {
     pub finished: Option<f32>,
     /// What is there of each range, for a segment bar: the ranges of all
     /// parts, laid end to end in the order of the parts. As in the engine, a
-    /// range holds its `end`. `None` when a part
-    /// is a stream, or while a part's size is not known.
-    pub ranges: Option<Vec<Segment>>,
+    /// range holds its `end`. What they hold adds up to `downloaded`. `None`
+    /// when a part is a stream, or while a part's size is not known.
+    pub ranges: Option<Vec<RangeProgress>>,
 }
 
 impl Progress {
@@ -59,34 +59,59 @@ pub(crate) struct PartProgress {
     pub(crate) total: Option<u64>,
     pub(crate) estimated: bool,
     pub(crate) connections: u16,
-    pub(crate) ranges: Option<Vec<Segment>>,
+    pub(crate) ranges: Option<Vec<RangeProgress>>,
 }
 
 impl PartProgress {
+    /// A part that stands still.
+    pub(crate) fn resting(saved: &Saved, is_stream: bool) -> Self {
+        match saved {
+            Saved::Nothing => Self::default(),
+            Saved::File(state) => {
+                let at_rest = |segment: &Segment| RangeProgress {
+                    segment: *segment,
+                    is_receiving: false,
+                };
+                let ranges = state.segments.iter().map(at_rest).collect();
+                Self::file(0, Some(state.total), Some(ranges), 0)
+            }
+            Saved::Stream(now) => Self::stream(*now, 0),
+            Saved::Complete { bytes } => Self::complete(*bytes, is_stream),
+        }
+    }
+
     /// A part of which everything is there.
     pub(crate) fn complete(bytes: u64, is_stream: bool) -> Self {
         Self::file(bytes, Some(bytes), None, 0).without_ranges(is_stream)
     }
 
-    /// A file. Without `ranges` of its own it counts as one, filled from the
-    /// start.
+    /// A file. Its `ranges` say how many bytes there are, and without any it
+    /// counts as one that is filled from the start with `downloaded`.
     pub(crate) fn file(
         downloaded: u64,
         total: Option<u64>,
-        ranges: Option<Vec<Segment>>,
+        ranges: Option<Vec<RangeProgress>>,
         connections: u16,
     ) -> Self {
         // The last byte is a part of a range, so nothing has no range.
         let whole = |total: u64| {
             let end = total.checked_sub(1);
-            end.map(|end| Segment {
-                start: 0,
-                end,
-                downloaded: downloaded.min(total),
+            end.map(|end| RangeProgress {
+                segment: Segment {
+                    start: 0,
+                    end,
+                    downloaded: downloaded.min(total),
+                },
+                is_receiving: connections > 0,
             })
             .into_iter()
             .collect()
         };
+        let held = |ranges: &Vec<RangeProgress>| {
+            let held = ranges.iter().map(|range| range.segment.downloaded);
+            held.fold(0, u64::saturating_add)
+        };
+        let downloaded = ranges.as_ref().map_or(downloaded, held);
         Self {
             downloaded,
             total,
@@ -146,17 +171,21 @@ pub(crate) fn sum(parts: &[PartProgress], phase: Phase, finished: Option<f32>) -
     }
 }
 
-fn end_to_end(parts: &[PartProgress]) -> Option<Vec<Segment>> {
+pub(crate) fn end_to_end(parts: &[PartProgress]) -> Option<Vec<RangeProgress>> {
     let mut all = Vec::new();
     let mut offset = 0;
     for part in parts {
         let ranges = part.ranges.as_ref()?;
-        all.extend(ranges.iter().map(|range| Segment {
-            start: range.start + offset,
-            end: range.end + offset,
-            downloaded: range.downloaded,
+        all.extend(ranges.iter().map(|range| RangeProgress {
+            // Nobody has checked what a database holds.
+            segment: Segment {
+                start: range.segment.start.saturating_add(offset),
+                end: range.segment.end.saturating_add(offset),
+                downloaded: range.segment.downloaded,
+            },
+            ..*range
         }));
-        offset += part.total?;
+        offset = part.total?.saturating_add(offset);
     }
     Some(all)
 }
@@ -165,11 +194,14 @@ fn end_to_end(parts: &[PartProgress]) -> Option<Vec<Segment>> {
 mod tests {
     use super::*;
 
-    fn range(start: u64, end: u64, downloaded: u64) -> Segment {
-        Segment {
-            start,
-            end,
-            downloaded,
+    fn range(start: u64, end: u64, downloaded: u64) -> RangeProgress {
+        RangeProgress {
+            segment: Segment {
+                start,
+                end,
+                downloaded,
+            },
+            is_receiving: false,
         }
     }
 
@@ -183,9 +215,14 @@ mod tests {
 
     #[test]
     fn files_add_up_and_their_ranges_follow_each_other() {
-        let ranges = vec![range(0, 59, 20), range(60, 99, 5)];
+        let receiving = RangeProgress {
+            is_receiving: true,
+            ..range(60, 99, 5)
+        };
+        let ranges = vec![range(0, 59, 20), receiving];
         let parts = [
-            PartProgress::file(25, Some(100), Some(ranges), 2),
+            // The ranges were read a moment later than the number.
+            PartProgress::file(24, Some(100), Some(ranges), 2),
             PartProgress::complete(40, false),
         ];
         let all = sum(&parts, Phase::Downloading, None);
@@ -193,11 +230,7 @@ mod tests {
         assert_eq!((all.connections, all.estimated), (2, false));
         assert_eq!(
             all.ranges,
-            Some(vec![
-                range(0, 59, 20),
-                range(60, 99, 5),
-                range(100, 139, 40)
-            ])
+            Some(vec![range(0, 59, 20), receiving, range(100, 139, 40)])
         );
         assert!((all.fraction().expect("a total") - 65.0 / 140.0).abs() < 1e-9);
     }

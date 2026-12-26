@@ -33,8 +33,12 @@ pub enum Error {
     },
     /// The file has the right size and another content. It was deleted.
     WrongHash,
-    /// Another download into this folder is going on, perhaps by another
-    /// process.
+    /// A manifest that came after the release was offered has another file or
+    /// version, or took it back. [`Updates::check`](crate::Updates::check)
+    /// says what is offered now.
+    Replaced,
+    /// Another call is at work on the downloads in this folder, perhaps in
+    /// another process: a download, or for a moment one that deletes files.
     Busy,
     /// The caller stopped it.
     Cancelled,
@@ -62,7 +66,8 @@ impl fmt::Display for Error {
                 }
             }
             Self::WrongHash => f.write_str("the update is not the file that was published"),
-            Self::Busy => f.write_str("the update is being downloaded already"),
+            Self::Replaced => f.write_str("this update is no longer the one that is offered"),
+            Self::Busy => f.write_str("something else is at work on the downloaded update"),
             Self::Cancelled => f.write_str("the download of the update was stopped"),
             Self::Folder { path, source } => write!(f, "{}: {source}", path.display()),
         }

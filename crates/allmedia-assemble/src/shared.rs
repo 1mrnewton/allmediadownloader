@@ -69,7 +69,7 @@ impl PartState {
     fn progress(&self) -> PartProgress {
         if let Some(Live::File(control)) = &self.live {
             let now = control.progress();
-            let ranges = control.resume_state().map(|state| state.segments);
+            let ranges = control.ranges();
             if ranges.is_some() || now.downloaded > 0 {
                 return PartProgress::file(now.downloaded, now.total, ranges, now.connections);
             }
@@ -77,17 +77,7 @@ impl PartState {
         if let Some(Live::Stream { now, parallel }) = &self.live {
             return PartProgress::stream(*now, *parallel);
         }
-        match &self.saved {
-            Saved::Nothing => PartProgress::default(),
-            Saved::File(state) => PartProgress::file(
-                state.downloaded(),
-                Some(state.total),
-                Some(state.segments.clone()),
-                0,
-            ),
-            Saved::Stream(now) => PartProgress::stream(*now, 0),
-            Saved::Complete { bytes } => PartProgress::complete(*bytes, self.is_stream),
-        }
+        PartProgress::resting(&self.saved, self.is_stream)
     }
 }
 

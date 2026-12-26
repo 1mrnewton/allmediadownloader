@@ -22,24 +22,44 @@ connections, so it also runs on a machine without network.
 
 ## Once: make the keys
 
+Make two: one for patches and scripts, and one for updates. Two are better than
+one, because they are needed at different times and are not worth the same. The
+first comes out whenever a site changes, perhaps every week and in a hurry; the
+second only for a release. Whoever has the first can change where the app looks
+for things. Whoever has the second can offer everybody another program in place
+of the app. With two keys, losing the one that is used all the time does not
+cost the other. Patches and scripts share one, as they are signed on the same
+occasions.
+
 1. On a machine you trust, best one that is offline, with a USB stick or an
-   encrypted disk image as the place for the key:
+   encrypted disk image as the place for each key, and not the same one for
+   both:
 
    ```
    allmedia-sign keygen --out /Volumes/KEYS/allmedia-patches.key
+   allmedia-sign keygen --out /Volumes/RELEASE/allmedia-updates.key
    ```
 
-   It prints the public key (64 hexadecimal digits) and its id. The file is the
-   secret half, in PKCS#8 and **not encrypted**. Only your user can read it
-   (mode 0600). On Windows it gets the permissions of its folder, so choose the
-   folder with care.
-2. Make a second copy and keep it somewhere else. If the key is lost, new
-   patches need a release of the app with a new key.
-3. Never put the key into the repository, a chat, a cloud folder or CI. Whoever
-   has it can change where the app looks for things.
-4. Put the public key into the app, into `Config::keys` of `allmedia-patches`,
-   together with the address of the file in `Config::source`. The public key is
-   no secret. `allmedia-sign public <KEYFILE>` prints it again.
+   Each prints its public key (64 hexadecimal digits) and the id of that. The
+   file is the secret half, in PKCS#8 and **not encrypted**. Only your user can
+   read it (mode 0600). On Windows it gets the permissions of its folder, so
+   choose the folder with care.
+2. Make a second copy of each and keep it somewhere else. If the first key is
+   lost, new patches and scripts need a release of the app with a new key. If the
+   key for updates is lost, installed apps can't be told of that release either:
+   people have to find it and install it by hand.
+3. Never put a key into the repository, a chat, a cloud folder or CI.
+4. Put the public halves into the app, each with the address of its file. They
+   are no secret, and `allmedia-sign public <KEYFILE>` prints them again.
+
+   | Public half of | goes into | address of |
+   |---|---|---|
+   | `allmedia-patches.key` | `Config::keys` for `Patches`, in `allmedia-patches` | `patches.signed`, in `Config::source` |
+   | the same one | `Config::keys` for `ScriptFetcher`, in `allmedia-scripts` | `scripts.signed`, in `Config::source` |
+   | `allmedia-updates.key` | `Config::keys` for `Updates`, in `allmedia-update` | `update.signed`, in `Config::sources` |
+
+   Give no crate the key of another row. A key can sign every kind of file, so
+   what keeps the two apart is only which one the app trusts for what.
 
 ## Each patch: sign and publish
 
@@ -139,22 +159,24 @@ To take the scripts back, publish `{"scripts": []}` under a new, higher number.
    ```
 
    It fills in size and SHA-256. The address of a file is the base, which ends
-   with a slash, plus its name. Add `--direct-from 0.1.5` if older versions than
-   that can't go to this one directly.
+   with a slash, plus its name. So two different files with one name, from two
+   folders, are refused: only one of them can be there. Add
+   `--direct-from 0.1.5` if older versions than that can't go to this one
+   directly.
 4. Read `update.json`, then sign it, with a serial number higher than in every
    manifest before:
 
    ```
    allmedia-sign sign --kind update --serial 2026122501 \
-       --key /Volumes/KEYS/allmedia-updates.key update.json --out update.signed
+       --key /Volumes/RELEASE/allmedia-updates.key update.json --out update.signed
    ```
 
    A manifest the app could not use is not signed, nor one with a name that this
    tool does not know.
 5. Check it as the app will: `allmedia-sign verify --public <public key>
    update.signed`. It says for which version and systems it is.
-6. Download one of the files from its address and compare its SHA-256 with the
-   one in `update.json`.
+6. Download every one of the files from its address and compare its SHA-256 with
+   the one in `update.json`.
 7. Publish `update.signed` at the address the app asks. From then on it is
    offered to everybody.
 
@@ -164,9 +186,11 @@ not brought back by that.
 
 ## If the key is stolen
 
-Make a new one, and ship a release with only the new public key in it. The
+Make a new one, and ship a release with only the new public key in its place. The
 serial numbers of the old key stop counting with it. Installations that are not
-updated go on trusting the old key.
+updated go on trusting the old key. If it is the key for updates, sign the
+manifest of that release with the old key, at once and with a higher number than
+any seen, as installed apps know no other.
 
 For a planned change, ship a release with both keys first, and sign with the
 new one once most people have it. Go on counting where the old key left off.

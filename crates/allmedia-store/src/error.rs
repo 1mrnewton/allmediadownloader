@@ -21,6 +21,19 @@ pub enum StoreError {
     Closed,
 }
 
+impl StoreError {
+    /// Another program holds the database, which has been waited for in
+    /// vain. The next write would wait as long.
+    pub fn is_locked(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+
+        let Self::Sqlite(e) = self else {
+            return false;
+        };
+        matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

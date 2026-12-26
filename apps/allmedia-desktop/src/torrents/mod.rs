@@ -8,10 +8,6 @@
 //!
 //! `cargo run -p allmedia-desktop --example torrent_sheet` shows it.
 
-// Nothing opens the sheet yet, only the example and the tests do. Remove this
-// when the window does.
-#![allow(dead_code)]
-
 mod names;
 mod offer;
 mod parts;
@@ -21,7 +17,7 @@ mod tree;
 mod view;
 mod words;
 
-#[allow(unused_imports)] // As above.
+#[allow(unused_imports)] // Until the window opens the sheet: only the example does.
 pub(crate) use {
     offer::{DiskSpace, Options, Torrent, TorrentFile},
     view::{Message, TorrentEvent, TorrentSheet},

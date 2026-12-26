@@ -1,12 +1,17 @@
 //! What is kept between two starts.
 
-use allmedia_engine::ResumeState;
+use allmedia_engine::{RangeProgress, ResumeState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::progress::{PartProgress, end_to_end};
 
 /// The format of the record, and of the work folder it describes. Raised
 /// when either changes in a way older code can't read.
 const VERSION: u32 = 1;
+
+/// How the [`Part::shape`](crate::Part) of a stream begins.
+pub(crate) const STREAM: &str = "stream";
 
 /// How far an assembly is: what
 /// [`Assembler::start`](crate::Assembler::start) needs to carry on, also
@@ -97,6 +102,18 @@ impl ResumeRecord {
         let parts = self.parts.as_deref().unwrap_or_default();
         parts.iter().map(|part| part.saved.downloaded()).sum()
     }
+
+    /// What was there of each range when the record was made, as
+    /// [`Progress::ranges`](crate::Progress::ranges) tells it of an assembly
+    /// that runs.
+    pub fn ranges(&self) -> Option<Vec<RangeProgress>> {
+        let progress = |part: &PartRecord| {
+            let is_stream = part.shape.starts_with(STREAM);
+            PartProgress::resting(&part.saved, is_stream)
+        };
+        let parts: Vec<_> = self.parts.as_ref()?.iter().map(progress).collect();
+        end_to_end(&parts)
+    }
 }
 
 impl From<Value> for ResumeRecord {
@@ -172,6 +189,31 @@ mod tests {
         assert_eq!(read.clone().into_parts(&shapes[..2]), None);
         let other = ["file VP9", "stream AAC", "file AAC"].map(String::from);
         assert_eq!(read.into_parts(&other), None);
+    }
+
+    #[test]
+    fn the_ranges_of_files_are_told_and_a_stream_has_none() {
+        assert_eq!(record().ranges(), None);
+        let mut files = record();
+        if let Some(parts) = &mut files.parts {
+            parts.remove(1);
+        }
+        let range = |start, end, downloaded| RangeProgress {
+            segment: Segment {
+                start,
+                end,
+                downloaded,
+            },
+            is_receiving: false,
+        };
+        let ranges = vec![range(0, 999, 300), range(1000, 1006, 7)];
+        assert_eq!(files.ranges(), Some(ranges));
+
+        // Complete or not, a stream is a stream.
+        if let Some(part) = files.parts.as_mut().and_then(|parts| parts.last_mut()) {
+            part.shape = "stream AAC".into();
+        }
+        assert_eq!(files.ranges(), None);
     }
 
     /// Downloads that were begun before there was DASH go on. This is what the

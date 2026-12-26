@@ -7,6 +7,7 @@
 //! if the signed file allows it, and calls again with the reply.
 //!
 //! - [`Scripts::open`] checks a signed file and reads it.
+//! - [`ScriptFetcher`] fetches the published one and keeps it for the next start.
 //! - [`with_scripts`] puts its [`ScriptedExtractor`]s in front of the built-in
 //!   extractors. When a script fails, the built-in one is tried.
 //! - [`Limits`] bounds what one script may use for one link.
@@ -25,11 +26,11 @@ mod run;
 pub use extractor::{ScriptedExtractor, extractors, with_scripts};
 pub use fault::{Failure, Fault};
 pub use limits::Limits;
-pub use payload::{BadPayload, Error, Payload, Scripts};
+pub use payload::{Error, Payload, ScriptFetcher, Scripts};
 
 // Part of this crate's interface.
 pub use allmedia_js::JsError;
-pub use allmedia_patches::Version;
+pub use allmedia_patches::{BadPayload, Config, Error as FetchError, Published, Refresh, Version};
 pub use allmedia_signed::{PublicKey, Refusal};
 
 /// Compiles the Rust in the README.
