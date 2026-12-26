@@ -1,7 +1,10 @@
 //! `ExtractCx` requests over real HTTP, against local servers.
 
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, Extractor, Generic, Url};
-use allmedia_net::{Net, NetConfig, RetryPolicy};
+use allmedia_net::{
+    HopHeaders, Net, NetConfig, RetryPolicy,
+    header::{COOKIE, HeaderMap},
+};
 use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
 use serde_json::{Value, json};
 use tokio::{
@@ -162,6 +165,37 @@ async fn a_redirect_leaves_the_links_headers_on_its_origin() {
     assert!(start.requests_to("/start").iter().all(all));
     assert!(back.requests_to("/back").iter().all(none));
     assert!(none(&first.requests_to("/page")[1]));
+}
+
+#[tokio::test]
+async fn headers_made_for_a_link_go_to_that_one() {
+    let second = serve_pages_logged(vec![Page::new("/page", "text/html", "second")]).await;
+    let first = serve_pages_logged(vec![Page::redirect(
+        "/away",
+        &format!("{}/page", second.base),
+    )])
+    .await;
+    // As cookies are added to those that a request has already.
+    let cx = cx().with_hop_headers(HopHeaders::new(|url, headers| {
+        let own = headers.get(COOKIE).map(|own| own.to_str().expect("text"));
+        let both = format!("{};{}", own.unwrap_or_default(), url.port().expect("port"));
+        HeaderMap::from_iter([(COOKIE, both.parse().expect("value"))])
+    }));
+    let away = Url::parse(&format!("{}/away", first.base)).expect("url");
+    let own = [("Cookie", "own=1")];
+    cx.get(&away, &own).await.expect("page");
+    cx.get_any(&away, &own).await.expect("page");
+    cx.head(&away, &own).await.expect("page");
+    cx.post(&away, &own, "a").await.expect("page");
+    cx.post_any(&away, &own, "a").await.expect("page");
+    for (server, path, own) in [(&first, "/away", "own=1"), (&second, "/page", "")] {
+        let port = server.base.rsplit(':').next().expect("port");
+        let asked = server.requests_to(path);
+        assert_eq!(asked.len(), 5);
+        for asked in asked {
+            assert_eq!(asked.header("cookie"), Some(&*format!("{own};{port}")));
+        }
+    }
 }
 
 #[tokio::test]
