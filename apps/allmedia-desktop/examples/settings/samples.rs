@@ -7,7 +7,7 @@ use allmedia_core::{
     settings::{Category, Change, Days, Limit, SPEED, Slot, Time},
 };
 
-use crate::settings::{Facts, Ffmpeg, Row, Update};
+use crate::settings::{Facts, Ffmpeg, Row, ffmpeg::FfmpegState, view::Update};
 
 /// What the window is opened with.
 pub(crate) struct Sample {
@@ -38,9 +38,20 @@ impl Sample {
 }
 
 pub(crate) fn found(path: &str) -> Ffmpeg {
-    Ffmpeg::Found {
-        version: "7.1".into(),
-        path: path.into(),
+    Ffmpeg {
+        state: FfmpegState::Found {
+            version: "7.1".into(),
+            path: path.into(),
+        },
+        problem: None,
+    }
+}
+
+/// The file that was chosen is another program.
+pub(crate) fn not_ffmpeg() -> Ffmpeg {
+    Ffmpeg {
+        state: FfmpegState::NotFound,
+        problem: Some("The chosen file is not ffmpeg.".into()),
     }
 }
 
@@ -67,12 +78,15 @@ pub(crate) type State = (&'static str, fn(&mut Sample));
 
 pub(crate) const STATES: &[State] = &[
     ("no-ffmpeg", |sample| {
-        sample.facts.ffmpeg = Ffmpeg::NotFound;
+        sample.facts.ffmpeg = Ffmpeg {
+            state: FfmpegState::NotFound,
+            problem: None,
+        };
     }),
     ("other-file", |sample| {
         let path = PathBuf::from("/Applications/Utilities/Video Tools.app/Contents/MacOS/convert");
-        sample.set(Change::Ffmpeg(Some(path.clone())));
-        sample.facts.ffmpeg = Ffmpeg::OtherFile { path };
+        sample.set(Change::Ffmpeg(Some(path)));
+        sample.facts.ffmpeg = not_ffmpeg();
     }),
     ("by-system", |sample| {
         sample.facts.update = Update::BySystem;

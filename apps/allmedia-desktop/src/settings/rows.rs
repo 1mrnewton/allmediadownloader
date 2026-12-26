@@ -4,12 +4,12 @@
 use std::path::PathBuf;
 
 use allmedia_core::settings::{Change, Limit};
-use gpui::{AnyElement, Context, Div, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use super::{
     parts::{is_narrow, note},
     values::Row,
-    view::{Ffmpeg, PathKind, SettingsEvent, SettingsView, Update},
+    view::{PathKind, SettingsEvent, SettingsView, Update},
     words::{Choices, System},
 };
 use crate::{
@@ -17,10 +17,7 @@ use crate::{
         CONTROL_MD, CONTROL_SM, FeaturesExt, SETTINGS_HELP_W, SETTINGS_LABEL_W, SP_2, SP_4, SP_8,
         SP_12, TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
     },
-    ui::{
-        Button, ButtonKind, ButtonSize, Checkbox, IconButton, Segmented, mark, path_field,
-        path_line,
-    },
+    ui::{Button, ButtonKind, ButtonSize, Checkbox, Segmented, path_field},
 };
 
 /// A row of the form.
@@ -56,6 +53,11 @@ impl FormRow {
     fn help(mut self, help: impl Into<SharedString>) -> Self {
         self.help = Some(help.into());
         self
+    }
+
+    /// Help that says something of another row, which may not be there.
+    fn help_if(self, holds: bool, help: &'static str) -> Self {
+        if holds { self.help(help) } else { self }
     }
 
     fn error(mut self, error: Option<SharedString>) -> Self {
@@ -188,7 +190,10 @@ impl SettingsView {
                 )
                 .max_w_full(),
             )
-            .help("Categories can send some kinds of file to other folders."),
+            .help_if(
+                self.is_shown(Row::Categories),
+                "Categories can send some kinds of file to other folders.",
+            ),
             Row::DownloadsAtOnce => FormRow::new("Downloads at once", self.field(row).clone())
                 .help("The rest wait in the queue."),
             Row::Connections => {
@@ -217,8 +222,8 @@ impl SettingsView {
                     cx,
                 )
                 .help(
-                    "Applies to all downloads together. The meter in the main window shows and \
-                     changes the same limit.",
+                    "Applies to all downloads together. The meter in the main window shows the \
+                     same limit.",
                 ),
             Row::LimitUpload => self
                 .limit_row(
@@ -270,15 +275,23 @@ impl SettingsView {
             // Drawn by themselves.
             Row::Scheduled | Row::Times | Row::Categories => FormRow::new("", div()),
         };
-        let error = match row {
+        drawn.error(self.error(row, cx))
+    }
+
+    /// What is said to be wrong with the value of this row.
+    pub(crate) fn error(&self, row: Row, cx: &App) -> Option<SharedString> {
+        match row {
             Row::DownloadsAtOnce
             | Row::Connections
             | Row::ThenRun
             | Row::LimitDownload
             | Row::LimitUpload => self.field(row).read(cx).error().cloned(),
+            Row::Ffmpeg => {
+                let problem = || self.facts.ffmpeg.problem.clone();
+                self.refusal(row).or_else(problem)
+            }
             row => self.refusal(row),
-        };
-        drawn.error(error)
+        }
     }
 
     fn segmented<T: Choices>(
@@ -361,75 +374,6 @@ impl SettingsView {
         Button::new(label, label)
             .kind(ButtonKind::Quiet)
             .on_press(cx.listener(move |_, _, _, cx| cx.emit(event.clone())))
-    }
-
-    /// What is known of ffmpeg, then the choice of another one.
-    fn ffmpeg(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let (glyph, ink, text, path) = match &self.facts.ffmpeg {
-            Ffmpeg::Found { version, path } => (
-                "mark-done",
-                t.state_done,
-                format!("Found: version {version}"),
-                Some(path),
-            ),
-            Ffmpeg::NotFound => ("mark-warning", t.state_warning, "Not found".into(), None),
-            Ffmpeg::OtherFile { path } => (
-                "mark-warning",
-                t.state_warning,
-                "This file is not ffmpeg".into(),
-                Some(path),
-            ),
-        };
-        let status = div()
-            .flex()
-            .items_center()
-            .gap(px(SP_4))
-            .text(TEXT_MD)
-            .text_color(t.text_primary)
-            .child(mark(glyph, ink))
-            .child(text);
-        let chosen = self.values.ffmpeg.as_deref();
-        // One that was chosen is in the path field.
-        let path = path.filter(|_| chosen.is_none()).map(|path| {
-            div()
-                .text(TEXT_SM)
-                .text_color(t.text_secondary)
-                .features(features_data())
-                .child(path_line("ffmpeg path", path))
-        });
-        let is_automatic = chosen.is_none();
-        let none = match &self.facts.ffmpeg {
-            Ffmpeg::Found { .. } => "Found automatically",
-            Ffmpeg::NotFound | Ffmpeg::OtherFile { .. } => "No file chosen",
-        };
-        let buttons = div()
-            .flex()
-            .items_center()
-            .gap(px(SP_4))
-            .child(self.choose(
-                "choose ffmpeg",
-                PathKind::Program,
-                |path| Change::Ffmpeg(Some(path)),
-                cx,
-            ))
-            .when(!is_automatic, |buttons| {
-                buttons.child(
-                    IconButton::new("find ffmpeg", "close", "Find it automatically").on_press(
-                        cx.listener(|view, _, _, cx| {
-                            view.change(Change::Ffmpeg(None), cx);
-                        }),
-                    ),
-                )
-            });
-        div()
-            .flex()
-            .flex_col()
-            // Not only as wide as the texts: the path under the status is cut
-            // where the row ends.
-            .w_full()
-            .child(status)
-            .children(path)
-            .child(path_field(chosen, none, buttons, t).mt(px(SP_4)))
     }
 
     /// The version, what is known of a newer one, and the button that looks.

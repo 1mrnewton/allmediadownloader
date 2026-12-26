@@ -40,6 +40,7 @@ mod input;
 mod paths;
 #[path = "settings/samples.rs"]
 mod samples;
+#[allow(dead_code, unused_imports)]
 #[path = "../src/settings/mod.rs"]
 mod settings;
 #[path = "../src/theme.rs"]
@@ -48,9 +49,9 @@ mod theme;
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
-use samples::{STATES, Sample, found};
+use samples::{STATES, Sample, found, not_ffmpeg};
 use settings::{
-    Facts, Ffmpeg, Options, Row, SettingsEvent, SettingsView, Update, system_picker, window_options,
+    Facts, Options, Row, SettingsEvent, SettingsView, system_picker, view::Update, window_options,
 };
 use theme::{ReduceMotion, SETTINGS_MIN, Theme, ThemeChoice};
 
@@ -164,7 +165,9 @@ impl Owner {
                 let checked = "just now".into();
                 self.tell(|facts| facts.update = Update::UpToDate { checked }, cx);
             }
-            SettingsEvent::OpenDataFolder | SettingsEvent::OpenCrashReports => {}
+            SettingsEvent::LookForFfmpeg
+            | SettingsEvent::OpenDataFolder
+            | SettingsEvent::OpenCrashReports => {}
         }
     }
 
@@ -178,7 +181,7 @@ impl Owner {
                     None => found("/opt/homebrew/bin/ffmpeg"),
                     // The file is not looked into.
                     Some(path) if path.ends_with("ffmpeg") => found(&path.to_string_lossy()),
-                    Some(path) => Ffmpeg::OtherFile { path: path.clone() },
+                    Some(_) => not_ffmpeg(),
                 };
                 self.tell(|facts| facts.ffmpeg = ffmpeg, cx);
             }

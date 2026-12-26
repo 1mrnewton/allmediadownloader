@@ -21,6 +21,7 @@ use gpui::{
 use super::{
     category_table::CategoryTable,
     dialog::CategoryDialog,
+    ffmpeg::Ffmpeg,
     licences::Licences,
     parts::ReturnHeld,
     reveal::Reveal,
@@ -133,6 +134,7 @@ pub(crate) struct Facts {
 
 /// What is known of a newer version (§5.23).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Only the first comes up until the app updates itself.
 pub(crate) enum Update {
     /// The system's package manager updates the app. Nothing is shown.
     BySystem,
@@ -155,19 +157,6 @@ pub(crate) enum Update {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Ffmpeg {
-    Found {
-        version: SharedString,
-        path: PathBuf,
-    },
-    NotFound,
-    /// The user chose a file, and it is something else.
-    OtherFile {
-        path: PathBuf,
-    },
-}
-
 /// What the window tells its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsEvent {
@@ -181,6 +170,8 @@ pub(crate) enum SettingsEvent {
     CheckForUpdates,
     DownloadUpdate,
     Restart,
+    /// The user may have installed one since the last look.
+    LookForFfmpeg,
     OpenDataFolder,
     OpenCrashReports,
 }
@@ -267,6 +258,8 @@ pub(crate) struct SettingsView {
     pub(super) schedule: Schedule,
     pub(super) categories: CategoryTable,
     pub(super) is_picking: bool,
+    /// The line that installs ffmpeg has just been copied.
+    pub(super) is_line_copied: bool,
     pub(super) return_held: ReturnHeld,
     pub(super) over: Option<(Over, Vec<Subscription>)>,
     scroll: ScrollHandle,
@@ -340,6 +333,7 @@ impl SettingsView {
             schedule: Schedule::new(cx),
             categories: CategoryTable::new(cx),
             is_picking: false,
+            is_line_copied: false,
             return_held: ReturnHeld::default(),
             over: None,
             scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
@@ -398,6 +392,7 @@ impl SettingsView {
 
     pub(crate) fn set_facts(&mut self, facts: Facts, cx: &mut Context<Self>) {
         self.facts = facts;
+        self.is_line_copied = false;
         cx.notify();
     }
 
@@ -808,7 +803,7 @@ impl SettingsView {
 
     // ---- sections ---------------------------------------------------------------
 
-    fn is_shown(&self, row: Row) -> bool {
+    pub(super) fn is_shown(&self, row: Row) -> bool {
         // Where the system updates the app, there is nothing to look for.
         let is_moot = row == Row::CheckUpdates && self.facts.update == Update::BySystem;
         !is_moot && !self.hidden.contains(&row)
@@ -849,6 +844,7 @@ impl SettingsView {
         self.settle(window, cx);
         self.section = ix;
         self.refused.clear();
+        self.is_line_copied = false;
         for row in self.fields.keys().copied().collect::<Vec<_>>() {
             if !self.wishes.has(row) {
                 self.sync_field(row, window, cx);

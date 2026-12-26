@@ -8,12 +8,9 @@
 //!
 //! `cargo run -p allmedia-desktop --example settings` shows it.
 
-// Nothing opens the window yet, only the example and the tests do. Remove
-// this when the app does.
-#![allow(dead_code)]
-
 mod category_table;
 mod dialog;
+pub(crate) mod ffmpeg;
 mod licences;
 pub(crate) mod overlay;
 mod parts;
@@ -24,14 +21,16 @@ mod schedule;
 #[cfg(test)]
 mod tests;
 mod values;
-mod view;
+pub(crate) mod view;
+mod waiting;
 mod words;
 
-#[allow(unused_imports)] // As above.
 pub(crate) use {
+    ffmpeg::Ffmpeg,
     values::{ChangeId, Row},
     view::{
-        Facts, Ffmpeg, Options, PathKind, PickPath, SettingsEvent, SettingsView, Update, save_to,
-        system_picker, window_options,
+        Facts, Options, PathKind, PickPath, SettingsEvent, SettingsView, save_to, system_picker,
+        window_options,
     },
+    waiting::{NO_UPDATES, WAITING},
 };

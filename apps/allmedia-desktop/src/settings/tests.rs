@@ -20,7 +20,7 @@ use gpui::{
     px, size,
 };
 
-use super::{dialog::CategoryDialog, *};
+use super::{dialog::CategoryDialog, ffmpeg::FfmpegState, view::Update, *};
 use crate::{
     input,
     theme::{FONT_UI, KeyboardNav, ReduceMotion, SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
@@ -66,7 +66,10 @@ fn facts() -> Facts {
     Facts {
         version: "1.0".into(),
         update: Update::NotChecked,
-        ffmpeg: Ffmpeg::NotFound,
+        ffmpeg: Ffmpeg {
+            state: FfmpegState::NotFound,
+            problem: None,
+        },
     }
 }
 
@@ -339,7 +342,7 @@ fn tab_reaches_every_control_and_comes_round(cx: &mut TestAppContext) {
         ("General", 7),
         ("Downloads", 7),
         ("Speed", 5),
-        ("Media", 6),
+        ("Media", 8),
         ("Schedule", 8),
         ("Categories", 9),
         ("About", 6),
@@ -447,6 +450,13 @@ fn media_and_speed_are_set_with_keys_alone(cx: &mut TestAppContext) {
     };
     assert_eq!(first, words::LANGUAGES[0].0);
     window.picks.replace(Some("/opt/ffmpeg".into()));
+    window.keys("tab enter");
+    assert_eq!(window.events(), [SettingsEvent::LookForFfmpeg]);
+    window.keys("tab");
+    // The line to install it with, which can be copied.
+    window.keys("enter");
+    let copied = window.cx.update(|_, cx| cx.read_from_clipboard());
+    assert_eq!(copied.unwrap().text().unwrap(), super::ffmpeg::INSTALL);
     window.keys("tab enter");
     assert_eq!(
         window.changes(),
