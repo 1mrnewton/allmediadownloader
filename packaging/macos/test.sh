@@ -15,8 +15,8 @@ failed=0
 fresh() {
     rm -rf "$bin"
     mkdir -p "$bin"
-    for real in awk cargo codesign dirname dwarfdump env hdiutil lipo otool plutil python3 \
-        rustc sed strings uname vtool xcrun; do
+    for real in awk cargo codesign dirname dwarfdump env hdiutil lipo mkdir otool plutil \
+        python3 rm rustc sed strings uname vtool xcrun; do
         ln -s "$(command -v "$real")" "$bin/$real"
     done
 }
@@ -28,7 +28,7 @@ fake() {
     chmod +x "$bin/$1"
 }
 
-# stops <what is wrong> <what it should say> [words for package.sh]
+# stops <what is wrong> <the last thing it should say> [words for package.sh]
 stops() {
     what=$1
     expected=$2
@@ -36,7 +36,7 @@ stops() {
     if said=$(PATH=$bin /bin/sh packaging/macos/package.sh "$@" 2>&1 </dev/null); then
         printf 'FAILED  %s: it did not stop\n' "$what"
         failed=1
-    elif [ "$said" != "package: $expected" ]; then
+    elif [ "$(printf '%s\n' "$said" | tail -n 1)" != "$expected" ]; then
         printf 'FAILED  %s: it said\n%s\n' "$what" "$said"
         failed=1
     else
@@ -46,42 +46,48 @@ stops() {
 
 fresh
 fake uname 'echo Linux'
-stops "another system" "this makes a macOS bundle and needs macOS, not Linux"
+stops "another system" "package: this makes a macOS bundle and needs macOS, not Linux"
 
 for tool in hdiutil codesign python3; do
     fresh
     rm "$bin/$tool"
-    stops "no $tool" "$tool is missing; it comes with macOS or with Xcode"
+    stops "no $tool" "package: $tool is missing; it comes with macOS or with Xcode"
 done
 
 for tool in cargo rustc; do
     fresh
     rm "$bin/$tool"
-    stops "no $tool" "$tool is missing: install Rust from https://rustup.rs"
+    stops "no $tool" "package: $tool is missing: install Rust from https://rustup.rs"
 done
 
 fresh
 fake rustc 'exit 1'
 stops "a toolchain that is not there" \
-    "rustc does not start; the toolchain is the one in rust-toolchain.toml"
+    "package: rustc does not start; the toolchain is the one in rust-toolchain.toml"
 
 fresh
 fake rustc 'echo "rustc 1.102.0-nightly (abc 2026-12-01)"'
 stops "a toolchain that is no release" \
-    "a release needs a stable toolchain, and this is rustc 1.102.0-nightly (abc 2026-12-01)"
+    "package: a release needs a stable toolchain, and this is rustc 1.102.0-nightly (abc 2026-12-01)"
 
 fresh
-stops "an unknown kind of Mac" "unknown kind of Mac 'ppc': arm64, x86_64 or universal" ppc
+stops "an unknown kind of Mac" "package: unknown kind of Mac 'ppc': arm64, x86_64 or universal" ppc
 
 fresh
 fake rustc 'case $1 in --version) echo "rustc 1.100.0" ;; *) echo /nowhere ;; esac'
 stops "a kind of Mac that Rust can't build for" \
-    "Rust can't build for x86_64-apple-darwin yet: rustup target add x86_64-apple-darwin" x86_64
+    "package: Rust can't build for x86_64-apple-darwin yet: rustup target add x86_64-apple-darwin" x86_64
 
 fresh
 fake xcrun 'exit 1'
 stops "no Metal compiler" \
-    "Xcode's Metal compiler is missing: xcodebuild -downloadComponent MetalToolchain"
+    "package: Xcode's Metal compiler is missing: xcodebuild -downloadComponent MetalToolchain"
 
-rm -rf "$bin"
+fresh
+fake python3 'echo "licences: a 1.0.0 has no licence text (it says: nothing)" >&2; exit 1'
+# Should it go on after that, it must not get far.
+fake cargo 'case $1 in pkgid) echo "path+file:///a#0.1.0" ;; *) echo "building"; exit 1 ;; esac'
+stops "a crate without a licence" "licences: a 1.0.0 has no licence text (it says: nothing)"
+
+rm -rf "$bin" target/package/new.noindex
 exit "$failed"
