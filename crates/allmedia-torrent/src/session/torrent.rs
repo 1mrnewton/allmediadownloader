@@ -909,9 +909,10 @@ impl Torrent {
                 if self.addresses.add(address, PeerSource::Incoming)
                     && let Some(address) = usable(address)
                 {
-                    self.addresses.connected(address, id);
-                    if let Some(swarm) = &mut self.swarm {
-                        swarm.set_dial(key, address);
+                    // It can have left in the meantime.
+                    let swarm = self.swarm.as_mut();
+                    if swarm.is_some_and(|swarm| swarm.set_dial(key, address)) {
+                        self.addresses.connected(address, id);
                     }
                 }
             }
@@ -939,6 +940,10 @@ impl Torrent {
         match gone.why {
             Why::Broke | Why::BadPiece => self.addresses.ban(address),
             Why::Leaving => self.addresses.released(address, now),
+            // It has all we have. When more is wanted it is welcome again.
+            Why::Useless if gone.is_seed && self.is_complete() => {
+                self.addresses.released(address, now);
+            }
             _ => self.addresses.ended(address, now, gone.was_good),
         }
     }

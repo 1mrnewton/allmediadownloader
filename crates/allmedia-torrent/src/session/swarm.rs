@@ -50,6 +50,10 @@ const MOST_TIMEOUTS: u32 = 3;
 /// else its peer sends.
 const LAST_LIMIT: u32 = 10;
 
+/// So many requests of ours a peer may leave open, with those taken back. It
+/// has to answer them all if it knows the fast extension.
+const MOST_UNANSWERED: usize = 4096;
+
 /// How many peers that have left are remembered. One of them can turn out to
 /// have sent a bad piece.
 const MOST_DEPARTED: usize = 512;
@@ -428,11 +432,11 @@ impl Swarm {
         }
     }
 
-    /// Says where a peer that connected to us can be dialled.
-    pub(super) fn set_dial(&mut self, key: PeerKey, address: SocketAddr) {
-        if let Some(peer) = self.peers.get_mut(&key) {
-            peer.dial = Some(address);
-        }
+    /// Says where a peer that connected to us can be dialled. False if it has
+    /// gone.
+    pub(super) fn set_dial(&mut self, key: PeerKey, address: SocketAddr) -> bool {
+        let peer = self.peers.get_mut(&key);
+        peer.map(|peer| peer.dial = Some(address)).is_some()
     }
 
     /// Ends a connection.
@@ -824,6 +828,10 @@ impl Swarm {
         let Some(peer) = self.peers.get_mut(&key) else {
             return;
         };
+        if peer.connection.requested().len() > MOST_UNANSWERED {
+            self.close(key, Why::Silent);
+            return;
+        }
         let limit = self.rules.timing.request;
         if peer.link.held.load(Ordering::Relaxed) {
             peer.last_block = now;
@@ -1074,5 +1082,298 @@ impl Swarm {
         if peer.control > MOST_CONTROL {
             self.close(key, Why::Silent);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::Semaphore;
+    use tokio::task::JoinSet;
+
+    use super::*;
+    use crate::InfoHash;
+    use crate::bencode::Item;
+    use crate::peer::{BLOCK_SIZE, Reserved};
+
+    /// A swarm and the other ends of its connections. Pieces have two blocks
+    /// of zeros.
+    struct Table {
+        swarm: Swarm,
+        places: Arc<Semaphore>,
+        tasks: JoinSet<()>,
+        ends: BTreeMap<PeerKey, mpsc::Receiver<Packet>>,
+    }
+
+    const PIECES: u32 = 8;
+
+    fn seconds(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    impl Table {
+        fn new(have: &Bitfield) -> Self {
+            let length = BLOCK_SIZE as usize * 2;
+            let hash = InfoHash::of(&vec![0; length]);
+            let info = Item::dict([
+                ("length", Item::from(length as i64 * i64::from(PIECES))),
+                ("name", Item::from("a")),
+                ("piece length", Item::from(length as i64)),
+                (
+                    "pieces",
+                    Item::from(hash.as_bytes().repeat(PIECES as usize)),
+                ),
+            ]);
+            let info = Info::from_bytes(&info.encode()).unwrap();
+            let rules = Rules {
+                timing: Timing::default(),
+                upload_slots: 2,
+                port: 7,
+            };
+            let swarm = Swarm::new(info, have, &[Priority::Normal], rules, 1).unwrap();
+            Self {
+                swarm,
+                places: Arc::new(Semaphore::new(100)),
+                tasks: JoinSet::new(),
+                ends: BTreeMap::new(),
+            }
+        }
+
+        /// Somebody without the extension protocol joins.
+        async fn join(&mut self, number: u8, reserved: Reserved, now: Duration) -> PeerKey {
+            let key = PeerKey(u64::from(number));
+            let (packets, end) = mpsc::channel(1_000);
+            self.ends.insert(key, end);
+            let newcomer = Newcomer {
+                address: SocketAddr::from(([10, 0, 0, number], 1)),
+                source: PeerSource::Tracker,
+                is_incoming: false,
+                handshake: Handshake {
+                    reserved,
+                    info_hash: self.swarm.info.info_hash(),
+                    peer_id: PeerId::new([number; 20]),
+                },
+                link: Link {
+                    packets,
+                    tasks: [(); 2].map(|()| self.tasks.spawn(async {})),
+                    held: Arc::default(),
+                    _permit: self.places.clone().acquire_owned().await.unwrap(),
+                },
+            };
+            self.swarm.join(key, newcomer, now);
+            key
+        }
+
+        fn say(&mut self, key: PeerKey, messages: &[Message<'_>], now: Duration) {
+            let mut bytes = Vec::new();
+            for message in messages {
+                message.encode_into(&mut bytes);
+            }
+            self.swarm.bytes(key, &bytes, now);
+        }
+
+        /// What the peer gets to hear, one word each, and the blocks we ask
+        /// for or take back.
+        fn heard(&mut self, key: PeerKey, now: Duration) -> (Vec<String>, Vec<Block>) {
+            self.swarm.settle(now);
+            let (mut words, mut blocks) = (Vec::new(), Vec::new());
+            let mut decoder = Decoder::new(Some(PIECES));
+            while let Ok(packet) = self.ends.get_mut(&key).unwrap().try_recv() {
+                let mut input = &packet.bytes[..];
+                while let Some(message) = decoder.decode(&mut input).unwrap() {
+                    let word = format!("{message:?}");
+                    let end = word.find(|c: char| !c.is_alphabetic());
+                    words.push(word[..end.unwrap_or(word.len())].to_owned());
+                    if let Message::Request(block) | Message::Cancel(block) = message {
+                        blocks.push(block);
+                    }
+                }
+            }
+            (words, blocks)
+        }
+    }
+
+    fn piece(block: Block) -> Message<'static> {
+        Message::Piece {
+            index: block.index,
+            begin: block.begin,
+            data: &[0; BLOCK_SIZE as usize],
+        }
+    }
+
+    const FAST: Reserved = Reserved::NONE.with_fast();
+
+    #[tokio::test]
+    async fn a_refusal_of_what_was_taken_back_is_no_refusal() {
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        let key = table.join(1, FAST, seconds(0)).await;
+        // One piece short of a seed: that one would be sent away as soon as
+        // nothing is wanted.
+        let has = [Message::Bitfield(&[0xfe]), Message::Unchoke];
+        table.say(key, &has, seconds(0));
+        let (words, first) = table.heard(key, seconds(0));
+        assert_eq!(words[..3], ["HaveNone", "Interested", "Request"]);
+
+        // Nothing is wanted, and then everything again.
+        let files = |table: &mut Table, priority| {
+            table.swarm.set_files(&[priority], seconds(0)).unwrap();
+            table.heard(key, seconds(0)).1
+        };
+        let cancelled = files(&mut table, Priority::Skip);
+        assert_eq!(cancelled.len(), first.len());
+        let second = files(&mut table, Priority::Normal);
+        assert_eq!(second.len(), first.len());
+        // The answers to the first requests, and to the second ones.
+        let refusals: Vec<Message<'_>> = first.iter().copied().map(Message::Reject).collect();
+        table.say(key, &refusals, seconds(1));
+        assert_eq!(table.swarm.picker.requested(key).len(), second.len());
+        let pieces: Vec<Message<'_>> = second.iter().copied().map(piece).collect();
+        table.say(key, &pieces, seconds(1));
+        assert_eq!(table.swarm.output.writes.len(), second.len());
+        assert_eq!(table.swarm.take_counters().wasted, 0);
+        assert!(table.swarm.output.gone.is_empty());
+
+        // A real one is taken for what it is: that piece is left alone.
+        let (_, third) = table.heard(key, seconds(1));
+        table.say(key, &[Message::Reject(third[0])], seconds(1));
+        let (_, fourth) = table.heard(key, seconds(1));
+        assert!(fourth.iter().all(|block| block.index != third[0].index));
+    }
+
+    #[tokio::test]
+    async fn requests_nobody_answers_go_elsewhere_and_then_the_peer_goes() {
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        let silent = table.join(1, FAST, seconds(0)).await;
+        table.say(silent, &[Message::HaveAll, Message::Unchoke], seconds(0));
+        let (_, asked) = table.heard(silent, seconds(0));
+        assert!(!asked.is_empty());
+        table.swarm.tick(seconds(59));
+        assert!(table.heard(silent, seconds(59)).1.is_empty());
+        // The time is up.
+        table.swarm.tick(seconds(60));
+        let (words, _) = table.heard(silent, seconds(60));
+        let cancels = words.iter().filter(|word| *word == "Cancel").count();
+        assert_eq!(cancels, asked.len());
+        let now = seconds(61);
+        let good = table.join(2, FAST, now).await;
+        table.say(good, &[Message::HaveAll, Message::Unchoke], now);
+        assert!(!table.heard(good, now).1.is_empty());
+        for minute in 2..10 {
+            // It is still there, but gives nothing.
+            table.say(silent, &[Message::KeepAlive], seconds(minute * 60));
+            table.swarm.tick(seconds(minute * 60 + 30));
+            table.swarm.settle(seconds(minute * 60 + 30));
+        }
+        let gone = &table.swarm.output.gone;
+        assert!(
+            gone.iter()
+                .any(|gone| gone.ip == IpAddr::from([10, 0, 0, 1]))
+        );
+        assert!(
+            gone.iter()
+                .all(|gone| gone.why == Why::Silent && !gone.was_good)
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_while_the_disk_is_busy() {
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        table.swarm.set_disk_busy(true);
+        let key = table.join(1, FAST, seconds(0)).await;
+        table.say(key, &[Message::HaveAll, Message::Unchoke], seconds(0));
+        assert_eq!(table.heard(key, seconds(0)).0, ["HaveNone", "Interested"]);
+        table.swarm.set_disk_busy(false);
+        assert!(!table.heard(key, seconds(0)).1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_we_keep_waiting_ourselves_is_not_to_blame() {
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        let key = table.join(1, FAST, seconds(0)).await;
+        table.say(key, &[Message::HaveAll, Message::Unchoke], seconds(0));
+        table.heard(key, seconds(0));
+        let held = table.swarm.peers[&key].link.held.clone();
+        held.store(true, Ordering::Relaxed);
+        for minute in 1..5 {
+            table.swarm.tick(seconds(minute * 60));
+        }
+        held.store(false, Ordering::Relaxed);
+        table.swarm.tick(seconds(299));
+        assert_eq!(table.swarm.count(), 1);
+        assert!(
+            !table
+                .heard(key, seconds(299))
+                .0
+                .contains(&"Cancel".to_owned())
+        );
+        table.swarm.tick(seconds(300));
+        assert!(
+            table
+                .heard(key, seconds(300))
+                .0
+                .contains(&"Cancel".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn slots_are_given_at_once_and_taken_back_with_an_answer() {
+        let mut table = Table::new(&Bitfield::all(PIECES));
+        let mut keys = Vec::new();
+        for number in 1..=4 {
+            let key = table.join(number, FAST, seconds(0)).await;
+            table.say(key, &[Message::HaveNone, Message::Interested], seconds(0));
+            keys.push(key);
+        }
+        let is_served = |table: &mut Table, key, now| {
+            let words = table.heard(key, now).0;
+            words.contains(&"Unchoke".to_owned())
+        };
+        let served = keys
+            .iter()
+            .map(|key| is_served(&mut table, *key, seconds(0)));
+        let served: Vec<bool> = served.collect();
+        // Two, and one on trial.
+        assert_eq!(served.iter().filter(|served| **served).count(), 3);
+        // One goes, and the last one gets its place.
+        let first = served.iter().position(|served| *served).unwrap();
+        let last = served.iter().position(|served| !*served).unwrap();
+        table.say(keys[first], &[Message::NotInterested], seconds(1));
+        assert!(is_served(&mut table, keys[last], seconds(1)));
+        // A block past the end of a piece is the end.
+        let bad = Block {
+            index: 0,
+            begin: BLOCK_SIZE,
+            length: BLOCK_SIZE + 1,
+        };
+        table.say(keys[last], &[Message::Request(bad)], seconds(1));
+        assert_eq!(table.swarm.output.gone.len(), 1);
+        assert_eq!(table.swarm.output.gone[0].why, Why::Broke);
+    }
+
+    #[tokio::test]
+    async fn of_two_connections_both_sides_close_the_same() {
+        let (small, great) = (PeerId::new([1; 20]), PeerId::new([2; 20]));
+        let address = SocketAddr::from(([10, 0, 0, 2], 5));
+        // We are the small one and have dialled the great one: its own
+        // connection is the one that stays.
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        table.join(2, FAST, seconds(0)).await;
+        let swarm = &mut table.swarm;
+        assert!(swarm.is_connected_to(great));
+        // Not from elsewhere, and not later,
+        let elsewhere = SocketAddr::from(([10, 0, 0, 3], 5));
+        assert!(!swarm.settle_double(small, great, elsewhere, true, seconds(1)));
+        assert!(!swarm.settle_double(small, great, address, true, seconds(60)));
+        // nor a second one of the same kind.
+        assert!(!swarm.settle_double(small, great, address, false, seconds(1)));
+        assert!(swarm.settle_double(small, great, address, true, seconds(1)));
+        assert_eq!((swarm.count(), swarm.output.gone[0].why), (0, Why::Double));
+
+        // The other side: we are the great one, and the small one's comes.
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        table.join(1, FAST, seconds(0)).await;
+        let address = SocketAddr::from(([10, 0, 0, 1], 5));
+        let swarm = &mut table.swarm;
+        assert!(!swarm.settle_double(great, small, address, true, seconds(1)));
+        assert_eq!(swarm.count(), 1);
     }
 }
