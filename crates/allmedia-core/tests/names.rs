@@ -8,11 +8,15 @@ mod support;
 use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle, JobId, JobState, JobView};
+use allmedia_extract::ExtractError;
 use allmedia_testkit::{Server, ServerConfig, body_salted, serve};
 use support::{av::*, *};
 
 /// Long enough for [`hold_back`] with one connection.
 const LONG: usize = 2048 * KIB;
+
+/// More than the sound of [`Setup::with_parts`], which is there in no time.
+const SOME_OF_PARTS: u64 = 512 * KIB as u64;
 
 struct Setup {
     dir: TestDir,
@@ -35,6 +39,36 @@ impl Setup {
             server,
             core,
         }
+    }
+
+    /// Its page `/watch/1` has a video and a sound that are joined.
+    async fn with_parts(name: &str) -> (Self, Site) {
+        let mut s = Self::new(name).await;
+        let site = Site::new(|_| Err(ExtractError::NotFound));
+        s.serve_parts(&site);
+        s.cfg.extractors = site.registry();
+        s.core.shutdown().await.unwrap();
+        s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+        (s, site)
+    }
+
+    fn serve_parts(&self, site: &Site) {
+        let pair = vec![
+            h264("v", 1080, self.server.url_for("/v.mp4")),
+            aac("a", self.server.url_for("/a.m4a")),
+        ];
+        site.set(move |url| page(url, "Sunset", pair.clone()));
+        let video = padded(fixture("h264.mp4"), 4 * LONG);
+        self.server.add_body("/v.mp4", video, "\"v\"");
+        self.server.add_body("/a.m4a", fixture("aac.m4a"), "\"a\"");
+    }
+
+    async fn half_way_of_parts(&self) -> JobId {
+        hold_back(&self.server);
+        let id = self.add("/watch/1").await;
+        let some = |j: &JobView| j.downloaded > SOME_OF_PARTS;
+        wait_for(&self.core, id, "some of it", some).await;
+        id
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -453,23 +487,9 @@ async fn a_job_that_stops_with_nothing_leaves_no_file() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_name_of_a_file_made_of_parts_is_reserved_while_it_runs() {
-    let mut s = Setup::new("names-of-parts").await;
-    let video = padded(fixture("h264.mp4"), 4 * LONG);
-    s.server.add_body("/v.mp4", video, "\"v\"");
-    s.server.add_body("/a.m4a", fixture("aac.m4a"), "\"a\"");
-    let pair = vec![
-        h264("v", 1080, s.server.url_for("/v.mp4")),
-        aac("a", s.server.url_for("/a.m4a")),
-    ];
-    let site = Site::new(move |url| page(url, "Sunset", pair.clone()));
-    s.cfg.extractors = site.registry();
-    s.core.shutdown().await.unwrap();
-    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
-    hold_back(&s.server);
-
-    let id = s.add("/watch/1").await;
-    let some = 512 * KIB as u64;
-    wait_for(&s.core, id, "some of it", |j| j.downloaded > some).await;
+    let (mut s, _site) = Setup::with_parts("names-of-parts").await;
+    let id = s.half_way_of_parts().await;
+    let some = SOME_OF_PARTS;
     let (work, name) = (format!(".amd-{id}"), "Sunset.mp4.amdpart".to_owned());
     assert_eq!(s.files(), [work.clone(), name.clone()]);
     assert_eq!(s.read(&name), b"");
@@ -492,4 +512,58 @@ async fn the_name_of_a_file_made_of_parts_is_reserved_while_it_runs() {
     assert_eq!(s.files(), ["Sunset (1).mp4", name.as_str()]);
     assert_eq!(s.read(&name), b"theirs");
     s.core.shutdown().await.unwrap();
+}
+
+/// The partial file of a download made of parts only keeps the name, so one
+/// with something in it is never its own, however the download ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_file_with_data_is_not_that_of_a_download_made_of_parts() {
+    let name = "Sunset.mp4.amdpart";
+    for without_folder in [false, true] {
+        for end in ["remove", "pause", "failure", "shutdown"] {
+            let what = format!("{end}, folder deleted: {without_folder}");
+            let (mut s, site) = Setup::with_parts("names-parts-swapped").await;
+            let id = s.half_way_of_parts().await;
+            if without_folder {
+                // In one step, because the download goes on writing.
+                let deleted = s.dir.join("deleted");
+                std::fs::rename(s.dir.join("downloads"), &deleted).unwrap();
+                std::fs::remove_dir_all(deleted).unwrap();
+                std::fs::create_dir(s.dir.join("downloads")).unwrap();
+            } else {
+                std::fs::remove_file(s.path(name)).unwrap();
+            }
+            std::fs::write(s.path(name), "theirs").unwrap();
+            match end {
+                "remove" => s.core.remove(id, true).await.unwrap(),
+                "pause" => drop(s.pauses(id).await),
+                "failure" => {
+                    site.set(|_| Err(ExtractError::NotFound));
+                    s.server.expire("/v.mp4");
+                    s.server.cut_connections();
+                    wait_for_failure(&s.core, id).await;
+                }
+                _ => {}
+            }
+            // By then a removal is through as well.
+            s.core.shutdown().await.unwrap();
+            assert_eq!(s.read(name), b"theirs", "{what}");
+            if end == "remove" {
+                assert_eq!(s.files(), [name], "{what}");
+                continue;
+            }
+
+            let_through(&s.server);
+            s.serve_parts(&site);
+            s.cfg.resume_on_start = false;
+            s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+            s.core.resume(id).await.unwrap();
+            let done = s.completes(id).await;
+            assert_eq!(done.name, "Sunset (1).mp4", "{what}");
+            assert_eq!(movie(&s.read(&done.name)), joined(), "{what}");
+            assert_eq!(s.files(), ["Sunset (1).mp4", name], "{what}");
+            assert_eq!(s.read(name), b"theirs", "{what}");
+            s.core.shutdown().await.unwrap();
+        }
+    }
 }

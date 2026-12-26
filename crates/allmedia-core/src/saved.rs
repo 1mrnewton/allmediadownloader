@@ -7,7 +7,7 @@ use allmedia_engine::ResumeState;
 use allmedia_store::JobId;
 use serde::{Deserialize, Serialize};
 
-use crate::naming::{part_path, work_path};
+use crate::naming::{is_empty_file, part_path, work_path};
 
 /// How far a download is. The store keeps it as text in its `resume`
 /// column.
@@ -79,18 +79,20 @@ impl Saved {
         if is_gone { OnDisk::Gone } else { OnDisk::There }
     }
 
-    /// Whether the partial file this describes is not the one at `part`, or
-    /// there is none. Always `false` for parts, which have a folder of their
-    /// own.
+    /// Whether the partial file of this download is not the one at `part`, or
+    /// there is none.
     ///
-    /// The engine gives the file its full length at once, and that is what
-    /// tells. So another download's file of the very same length passes for
-    /// this one: somebody would have to delete the partial file of a stopped
-    /// download, and have another process fetch a file of that size under
-    /// the same name.
+    /// Parts have a folder of their own, and their partial file only keeps
+    /// the name: one with something in it is another download's.
+    ///
+    /// The engine gives a single file its full length at once, and that is
+    /// what tells. So another download's file of the very same length passes
+    /// for this one: somebody would have to delete the partial file of a
+    /// stopped download, and have another process fetch a file of that size
+    /// under the same name.
     pub(crate) fn is_not_at(&self, part: &Path) -> bool {
         let Self::File(state) = self else {
-            return false;
+            return !is_empty_file(part);
         };
         match std::fs::metadata(part) {
             // No bytes are claimed, so there is nothing it could lack.

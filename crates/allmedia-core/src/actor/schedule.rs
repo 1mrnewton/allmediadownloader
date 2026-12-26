@@ -52,6 +52,14 @@ impl Left {
                 is_ours: false,
             };
         }
+        // The file of parts only keeps the name. With something in it, it is
+        // another download's.
+        let has_parts = match phase {
+            Phase::Downloading(control) => control.has_parts(),
+            Phase::Probing | Phase::Starting => matches!(saved, Some(Saved::Parts(_))),
+        };
+        let part = rec.dest.as_deref().map(part_path);
+        let is_anothers = has_parts && !part.is_some_and(|part| is_empty_file(&part));
         // One that has no bytes has no use for its file.
         let saved = saved.filter(|saved| saved.downloaded() > 0);
         let found = rec
@@ -67,12 +75,12 @@ impl Left {
             // server that knows no ranges any more: then it is not what was
             // saved, and still the job's.
             Phase::Downloading(control) if control.saved().is_none() => (found, true),
-            Phase::Downloading(control) => match found {
+            Phase::Downloading(_) => match found {
                 OnDisk::There => (found, true),
                 // The run had its file open. Writing to one that is deleted
                 // goes on as if nothing had happened, so it may be only here
                 // that the folder turns out to be gone.
-                OnDisk::Gone | OnDisk::Away => (OnDisk::Gone, control.has_parts()),
+                OnDisk::Gone | OnDisk::Away => (OnDisk::Gone, has_parts),
             },
         };
         Self {
@@ -81,7 +89,7 @@ impl Left {
                 _ => found,
             },
             downloaded,
-            is_ours,
+            is_ours: is_ours && !is_anothers,
         }
     }
 }
