@@ -33,15 +33,19 @@
 //! ```
 
 mod cache;
+mod content;
 mod error;
 mod patches;
 mod payload;
+mod range;
 mod version;
 
+pub use content::{BadPayload, Content};
 pub use error::Error;
 pub use patches::{Config, Patches, Refresh};
-pub use payload::{BadPayload, Payload};
+pub use payload::Payload;
+pub use range::AppRange;
 pub use version::{BadVersion, Version};
 
 // Part of this crate's interface.
-pub use allmedia_signed::{PublicKey, Refusal};
+pub use allmedia_signed::{Kind, PublicKey, Refusal};

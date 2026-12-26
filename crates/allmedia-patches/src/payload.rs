@@ -1,13 +1,14 @@
-use std::{collections::HashSet, fmt, marker::PhantomData};
+use std::{collections::HashSet, fmt, marker::PhantomData, sync::Arc};
 
 use allmedia_extract::PatchSet;
+use allmedia_signed::Kind;
 use serde::{
     Deserialize, Deserializer,
-    de::{Error as _, MapAccess, Visitor},
+    de::{Error as _, MapAccess, SeqAccess, Visitor},
 };
-use serde_json::Value;
+use serde_json::{Map, Number, Value};
 
-use crate::Version;
+use crate::{AppRange, BadPayload, Content, Version};
 
 /// The most extractors in a file, and the most values of one extractor.
 const MAX_ENTRIES: usize = 256;
@@ -36,16 +37,9 @@ const MAX_DEPTH: usize = 4;
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Payload {
-    app: Range,
-    patches: PatchSet,
+    app: AppRange,
+    patches: Arc<PatchSet>,
     len: usize,
-}
-
-/// `from` is the first version, `before` the first that is too new.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct Range {
-    from: Option<Version>,
-    before: Option<Version>,
 }
 
 impl Payload {
@@ -56,36 +50,31 @@ impl Payload {
     /// `app`. So is a name that comes twice, of which one would be lost.
     /// Everything has a largest size.
     pub fn parse(json: &[u8]) -> Result<Self, BadPayload> {
-        let file: File = serde_json::from_slice(json).map_err(|e| BadPayload(e.to_string()))?;
-        let app = match file.app {
-            Some(app) => app.range()?,
-            None => Range::default(),
-        };
+        let file: File = serde_json::from_slice(json).map_err(|e| bad(e.to_string()))?;
         let mut patches = PatchSet::new();
         let mut len = 0;
         for (extractor, values) in file.patches.0 {
-            for (name, value) in values.0 {
-                check(&value, 0)
-                    .map_err(|what| BadPayload(format!("{extractor}.{name} {what}")))?;
+            for (name, Strict(value)) in values.0 {
+                check(&value, 0).map_err(|what| bad(format!("{extractor}.{name} {what}")))?;
                 patches.set(&extractor, &name, value);
                 len += 1;
             }
         }
-        Ok(Self { app, patches, len })
+        Ok(Self {
+            app: file.app,
+            patches: Arc::new(patches),
+            len,
+        })
     }
 
     /// Whether the values are meant for this version of the app.
     pub fn is_for(&self, app: Version) -> bool {
-        self.app.from.is_none_or(|from| from <= app)
-            && self.app.before.is_none_or(|before| app < before)
+        self.app.contains(app)
     }
 
-    pub fn patches(&self) -> &PatchSet {
+    /// The values, for [`ExtractCx::with_patches`](allmedia_extract::ExtractCx).
+    pub fn patches(&self) -> &Arc<PatchSet> {
         &self.patches
-    }
-
-    pub fn into_patches(self) -> PatchSet {
-        self.patches
     }
 
     /// How many values there are, of all extractors.
@@ -100,54 +89,28 @@ impl Payload {
     }
 }
 
-/// Why the JSON of a patch file can't be used.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BadPayload(String);
+impl Content for Payload {
+    const KIND: Kind = Kind::Patches;
 
-impl fmt::Display for BadPayload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "not a usable set of patches: {}", self.0)
+    fn parse(payload: &[u8]) -> Result<Self, BadPayload> {
+        Self::parse(payload)
+    }
+
+    fn is_for(&self, app: Version) -> bool {
+        self.is_for(app)
     }
 }
 
-impl std::error::Error for BadPayload {}
+fn bad(why: String) -> BadPayload {
+    BadPayload::new(Kind::Patches, why)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    app: Option<App>,
-    patches: Table<Table<Value>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct App {
-    from: Option<String>,
-    before: Option<String>,
-}
-
-impl App {
-    fn range(self) -> Result<Range, BadPayload> {
-        let version = |text: Option<String>| match text {
-            None => Ok(None),
-            // The three numbers and nothing else, which `parse` alone allows.
-            Some(text) => match text.parse::<Version>() {
-                Ok(version) if version.to_string() == text => Ok(Some(version)),
-                _ => Err(BadPayload(format!("{text:?} is not a version (1.2.3)"))),
-            },
-        };
-        let range = Range {
-            from: version(self.from)?,
-            before: version(self.before)?,
-        };
-        match (range.from, range.before) {
-            (None, None) => Err(BadPayload("`app` names no version".into())),
-            (Some(from), Some(before)) if from >= before => Err(BadPayload(format!(
-                "no version is from {from} and before {before}"
-            ))),
-            _ => Ok(range),
-        }
-    }
+    #[serde(default)]
+    app: AppRange,
+    patches: Table<Table<Strict>>,
 }
 
 /// A JSON object with usable names, none of them twice.
@@ -191,6 +154,77 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for TableVisitor<T> {
             entries.push((name, map.next_value()?));
         }
         Ok(Table(entries))
+    }
+}
+
+/// Any value, in which no object has a name twice. `Value` alone would keep
+/// the last one and say nothing.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor).map(Self)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        // JSON has no other numbers.
+        Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut list = Vec::new();
+        while let Some(Strict(item)) = seq.next_element()? {
+            list.push(item);
+        }
+        Ok(Value::Array(list))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = Map::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if object.contains_key(&name) {
+                return Err(A::Error::custom(format_args!(
+                    "`{name:.MAX_NAME$}` is there twice"
+                )));
+            }
+            let Strict(value) = map.next_value()?;
+            object.insert(name, value);
+        }
+        Ok(Value::Object(object))
     }
 }
 
@@ -247,7 +281,7 @@ mod tests {
         }}))
         .unwrap();
         assert_eq!(payload.len(), 4);
-        let patches = payload.into_patches();
+        let patches = payload.patches();
         assert_eq!(patches.str("x", "query_id", "0"), "abc");
         assert_eq!(patches.get("x", "limit"), Some(&json!(5)));
         assert_eq!(patches.get("x", "on"), Some(&json!(true)));
@@ -259,51 +293,20 @@ mod tests {
     fn a_file_may_take_everything_back() {
         let payload = parse(&json!({"patches": {}})).unwrap();
         assert!(payload.is_empty());
-        assert_eq!(payload.patches(), &PatchSet::new());
+        assert_eq!(**payload.patches(), PatchSet::new());
     }
 
     #[test]
     fn a_file_may_be_for_some_versions_only() {
-        for (app, inside, outside) in [
-            (
-                json!({"from": "0.2.0"}),
-                vec!["0.2.0", "9.0.0"],
-                vec!["0.1.9"],
-            ),
-            (
-                json!({"before": "0.4.0"}),
-                vec!["0.0.0", "0.3.9"],
-                vec!["0.4.0"],
-            ),
-            (
-                json!({"from": "0.2.0", "before": "0.4.0"}),
-                vec!["0.2.0", "0.3.0", "0.3.7-beta"],
-                vec!["0.1.0", "0.4.0", "1.0.0"],
-            ),
-        ] {
-            let payload = parse(&json!({"app": app, "patches": {}})).unwrap();
-            for version in inside {
-                assert!(payload.is_for(version.parse().unwrap()), "{version} {app}");
-            }
-            for version in outside {
-                assert!(!payload.is_for(version.parse().unwrap()), "{version} {app}");
-            }
+        let app = json!({"from": "0.2.0", "before": "0.4.0"});
+        let payload = parse(&json!({"app": app, "patches": {}})).unwrap();
+        for (version, inside) in [("0.1.9", false), ("0.2.0", true), ("0.4.0", false)] {
+            assert_eq!(payload.is_for(version.parse().unwrap()), inside);
         }
         let all = parse(&json!({"patches": {}})).unwrap();
         assert!(all.is_for("0.0.0".parse().unwrap()));
-    }
-
-    #[test]
-    fn versions_that_make_no_sense_are_refused() {
-        for app in [
-            json!({}),
-            json!({"from": "0.2"}),
-            json!({"from": "0.2.0-beta"}),
-            json!({"from": "00.2.0"}),
-            json!({"from": 2}),
-            json!({"from": "0.2.0", "to": "0.3.0"}),
-            json!({"from": "0.2.0", "before": "0.2.0"}),
-        ] {
+        // An empty field is not a file for every version.
+        for app in [json!(null), json!({}), json!({"from": null})] {
             assert!(parse(&json!({"app": app, "patches": {}})).is_err(), "{app}");
         }
     }
@@ -334,6 +337,35 @@ mod tests {
         assert!(twice.contains("`x` is there twice"), "{twice}");
         let twice = refused(r#"{"patches": {"x": {"a": 1, "a": 2}}}"#);
         assert!(twice.contains("`a` is there twice"), "{twice}");
+        // Also deep within a value.
+        for value in [
+            r#"{"k": 1, "k": 1}"#,
+            r#"[0, {"b": {"k": 1, "l": 2, "k": 3}}]"#,
+        ] {
+            let twice = refused(&format!(r#"{{"patches": {{"x": {{"a": {value}}}}}}}"#));
+            assert!(twice.contains("`k` is there twice"), "{twice}");
+        }
+        let apart = r#"{"patches": {"x": {"a": [{"k": 1}, {"k": 2, "a": {"k": 3}}]}}}"#;
+        assert!(Payload::parse(apart.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_value_arrives_as_it_is() {
+        for value in [
+            "null",
+            "true",
+            "-5",
+            "18446744073709551615",
+            "1.5",
+            "1e3",
+            r#""a\"\u00e9""#,
+            r#"{"b": [1, -1, {"c": null}], "a": "x"}"#,
+        ] {
+            let json = format!(r#"{{"patches": {{"x": {{"a": {value}}}}}}}"#);
+            let payload = Payload::parse(json.as_bytes()).unwrap();
+            let expected: Value = serde_json::from_str(value).unwrap();
+            assert_eq!(payload.patches().get("x", "a"), Some(&expected));
+        }
     }
 
     #[test]

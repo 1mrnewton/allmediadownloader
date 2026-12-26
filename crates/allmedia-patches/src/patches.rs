@@ -306,7 +306,7 @@ impl Inner {
     fn take_into_use(&self, file: Checked) -> bool {
         let new = Current {
             serial: Some(file.serial),
-            values: Arc::new(file.payload.into_patches()),
+            values: file.payload.patches().clone(),
         };
         let mut current = lock(&self.current);
         let changed = *current != new;
