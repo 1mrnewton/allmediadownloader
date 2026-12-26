@@ -78,6 +78,9 @@ pub(crate) struct MainView {
     /// Where files are saved, and how that is shown.
     folder: PathBuf,
     folder_name: String,
+    /// Whether the last look for ffmpeg found one. It is only known once it
+    /// has been asked for.
+    has_ffmpeg: bool,
     /// Asks the user for a folder, one time after the other.
     pick_path: PickPath,
     is_picking: bool,
@@ -235,6 +238,7 @@ impl MainView {
             folder,
             pick_path: system_picker(),
             is_picking: false,
+            has_ffmpeg: false,
             input,
             not_a_link: None,
             adding: None,
@@ -327,6 +331,10 @@ impl MainView {
         self.selection.follow(&before, &self.order());
         let list = &self.list;
         self.selection.keep(|id| list.position(id).is_some());
+        if self.list.need_ffmpeg() > 0 {
+            // They failed in another run, and it may have come since.
+            self.look_for_ffmpeg(cx);
+        }
         self.note_all_stages(cx);
         cx.notify();
     }

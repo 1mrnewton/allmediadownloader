@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::{CoreError, JobId};
+use allmedia_core::{CoreError, FailureKind, JobId};
 use gpui::{
     Context, DismissEvent, Div, Entity, SharedString, Subscription, Window, div, prelude::*,
 };
@@ -18,7 +18,7 @@ use tracing::warn;
 use super::{
     MainView, each, failures,
     keys::{TabPlace, TabPlaceExt},
-    model::{self, Question},
+    model::Question,
     words,
 };
 use crate::{
@@ -172,13 +172,32 @@ impl MainView {
     /// written to, the next download will fail as well, and the window says
     /// so until it is over.
     pub(super) fn note_failure(&mut self, id: JobId, cx: &mut Context<Self>) {
-        let of_folder = self.list.get(id).is_some_and(|row: &model::Row| {
-            let details = &row.job.details;
-            failures::is_about_folder(details.failure, &details.facts)
-        });
+        let Some(row) = self.list.get(id) else {
+            return;
+        };
+        let details = &row.job.details;
+        let of_folder = failures::is_about_folder(details.failure, &details.facts);
+        if details.failure == Some(FailureKind::NeedsFfmpeg) {
+            // Whatever was found before.
+            self.has_ffmpeg = false;
+        }
         if of_folder && self.folder_watch.is_none() {
             self.watch_folder(cx);
         }
+    }
+
+    pub(super) fn look_for_ffmpeg(&self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            // It is an error if the core is stopping.
+            if let Ok(found) = core.ffmpeg(false).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.has_ffmpeg = found.used.is_some();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Looks whether files can be saved, until they can.
@@ -250,7 +269,9 @@ impl MainView {
             let choose = Button::new("choose-folder", "Choose folder…")
                 .on_press(cx.listener(|this, _, window, cx| this.choose_folder(window, cx)));
             Banner::new("folder", BannerKind::Error, text).button(choose)
-        } else if let count @ 1.. = self.list.need_ffmpeg() {
+        } else if let count @ 1.. = self.list.need_ffmpeg()
+            && !self.has_ffmpeg
+        {
             let settings = Button::new("ffmpeg-settings", "Settings…")
                 .on_press(|_, _, cx| settings_window::open(Some(Row::Ffmpeg), cx));
             Banner::new("ffmpeg", BannerKind::Warning, words::need_ffmpeg(count)).button(settings)

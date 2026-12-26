@@ -821,7 +821,7 @@ impl SettingsView {
     }
 
     /// The rows of the section on show, group by group.
-    pub(super) fn shown_groups(&self) -> Vec<Vec<Row>> {
+    pub(crate) fn shown_groups(&self) -> Vec<Vec<Row>> {
         let groups = SECTIONS[self.section].groups.iter();
         groups
             .map(|group| {
@@ -1044,8 +1044,25 @@ impl SettingsView {
             .child(self.reveal.keeper(&self.scroll, &self.scrollbar))
     }
 
+    /// What counts, once every change has its answer.
     #[cfg(test)]
-    pub(super) fn section_names(&self) -> Vec<&'static str> {
+    pub(crate) fn settled(&self) -> Option<&Settings> {
+        let mut unanswered = self.wishes.changes();
+        unanswered.next().is_none().then_some(&self.values)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ffmpeg_shown(&self) -> &Ffmpeg {
+        &self.facts.ffmpeg
+    }
+
+    #[cfg(test)]
+    pub(crate) fn version_number(&self) -> SharedString {
+        self.facts.version.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn section_names(&self) -> Vec<&'static str> {
         self.shown_sections().map(|ix| SECTIONS[ix].name).collect()
     }
 

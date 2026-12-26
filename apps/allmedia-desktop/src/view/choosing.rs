@@ -20,6 +20,7 @@ use gpui::{
     App, Context, DismissEvent, Entity, FocusHandle, Focusable, Subscription, Task, Window,
     prelude::*,
 };
+use tokio::sync::oneshot;
 use tracing::warn;
 
 use super::{
@@ -567,22 +568,34 @@ impl MainView {
         };
         let (core, choice) = (self.core.clone(), choice.clone());
         let elsewhere = (folder != self.folder_of(id)).then(|| folder.to_owned());
-        self.await_answer(
-            window,
-            cx,
-            async move || {
+        let default = match choice {
+            Choice::Preset(preset) if remember => Some(preset),
+            _ => None,
+        };
+        // The download may be on its way before the answer is here, and the
+        // sheet is closed then. All of this is done nevertheless.
+        let (answered, chosen) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let chosen = async {
                 if let Some(folder) = elsewhere {
                     core.set_folder(id, folder).await?;
                 }
                 core.choose(id, answer).await
-            },
+            };
+            let chosen = chosen.await;
+            if let (Ok(()), Some(preset)) = (&chosen, default) {
+                let _ = this.update(cx, |this, cx| this.remember_quality(preset, cx));
+            }
+            // Nobody listens once the sheet is closed.
+            let _ = answered.send(chosen);
+        })
+        .detach();
+        self.await_answer(
+            window,
+            cx,
+            async move || chosen.await.unwrap_or(Err(CoreError::Shutdown)),
             move |this, sheet, result, window, cx| match result.as_ref().map_err(quality::refusal) {
-                Ok(()) => {
-                    if let (Choice::Preset(preset), true) = (&choice, remember) {
-                        this.remember_quality(*preset, cx);
-                    }
-                    sheet.update(cx, |sheet, cx| sheet.close(window, cx));
-                }
+                Ok(()) => sheet.update(cx, |sheet, cx| sheet.close(window, cx)),
                 Err(refusal) => {
                     if let Err(e) = &result {
                         warn!("a quality was refused: {e}");
@@ -629,13 +642,26 @@ impl MainView {
         .detach();
     }
 
-    /// There is an ffmpeg now, and there was none. A sheet that has nothing to
-    /// offer for want of it looks again.
-    pub(crate) fn ffmpeg_is_there(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The core has looked for ffmpeg, and this is what came of it. Where there
+    /// is one now, the banner goes, and a sheet that offers less for want
+    /// of it looks again.
+    pub(crate) fn ffmpeg_was_looked_for(
+        &mut self,
+        is_there: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::replace(&mut self.has_ffmpeg, is_there) == is_there {
+            return;
+        }
+        cx.notify();
         self.choosing.forget_found();
+        if !is_there {
+            return;
+        }
         let open = self.choosing.open.as_ref();
         if let Some((id, sheet)) = open.map(|open| (open.id, open.sheet.clone()))
-            && sheet.read(cx).lacks_ffmpeg()
+            && sheet.read(cx).wants_ffmpeg()
         {
             sheet.update(cx, |sheet, cx| sheet.set_busy(true, cx));
             self.read_again(id, window, cx);

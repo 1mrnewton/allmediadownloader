@@ -222,6 +222,7 @@ fn open_anew(keeper: &Entity<Keeper>, row: Option<Row>, cx: &mut App) -> gpui::R
     };
     let window = cx.open_window(window_options, |window, cx| {
         follow_appearance(window, cx);
+        window.activate_window();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new((*now).clone(), facts, options, window, cx);
             if let Some(row) = row {
@@ -382,7 +383,6 @@ impl Keeper {
 
     /// Asks the core about ffmpeg. With `again` it looks anew.
     fn look(&mut self, again: bool, cx: &mut Context<Self>) {
-        let was_found = self.facts.ffmpeg.is_found();
         self.know(Ffmpeg::LOOKING, cx);
         let core = self.setup.core.clone();
         self.look = Some(cx.spawn(async move |this, cx| {
@@ -392,9 +392,10 @@ impl Keeper {
             };
             let _ = this.update(cx, |this, cx| {
                 this.know(Ffmpeg::of(&found, this.now.ffmpeg.as_deref()), cx);
-                if this.facts.ffmpeg.is_found() && !was_found {
-                    let _ = this.main.update(cx, MainView::ffmpeg_is_there);
-                }
+                let is_there = this.facts.ffmpeg.is_found();
+                let _ = this.main.update(cx, |main, window, cx| {
+                    main.ffmpeg_was_looked_for(is_there, window, cx);
+                });
             });
         }));
     }

@@ -40,7 +40,7 @@ type Answer = Box<dyn Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync
 
 /// A site whose pages are under `/watch/`, each with one video.
 #[derive(Clone)]
-struct Site {
+pub(super) struct Site {
     answer: Arc<Mutex<Answer>>,
     looks: Arc<AtomicUsize>,
     /// The pages that don't answer, by how their names begin.
@@ -50,7 +50,7 @@ struct Site {
 impl Site {
     /// Each page has the video in three qualities, whose files are the
     /// server's.
-    fn new(server: &Server) -> Self {
+    pub(super) fn new(server: &Server) -> Self {
         let formats: Vec<Format> = QUALITIES
             .iter()
             .map(|(id, height, len)| {
@@ -62,7 +62,7 @@ impl Site {
         Self::with(formats)
     }
 
-    fn with(formats: Vec<Format>) -> Self {
+    pub(super) fn with(formats: Vec<Format>) -> Self {
         let site = Self {
             answer: Arc::new(Mutex::new(Box::new(|_| Err(ExtractError::NotFound)))),
             looks: Arc::default(),
@@ -73,7 +73,7 @@ impl Site {
     }
 
     /// What the pages offer from now on.
-    fn offer(&self, formats: Vec<Format>) {
+    pub(super) fn offer(&self, formats: Vec<Format>) {
         self.set(move |page| Ok(Extraction::Media(Box::new(media(page, formats.clone())))));
     }
 
@@ -132,7 +132,7 @@ impl Site {
         *self.answer.lock().unwrap() = Box::new(answer);
     }
 
-    fn config(&self, ground: &Ground) -> CoreConfig {
+    pub(super) fn config(&self, ground: &Ground) -> CoreConfig {
         let mut registry = Registry::new();
         registry.add(self.clone());
         registry.set_fallback(Generic);
@@ -170,7 +170,7 @@ impl Extractor for Site {
     }
 }
 
-fn format(id: &str, height: u32, url: &Url) -> Format {
+pub(super) fn format(id: &str, height: u32, url: &Url) -> Format {
     Format {
         id: id.into(),
         kind: FormatKind::Muxed,
@@ -261,7 +261,7 @@ fn open_site<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Site) {
 
 impl Screen<'_> {
     /// Types a link of the site into the link field and presses Return.
-    fn paste(&mut self, video: &str) {
+    pub(super) fn paste(&mut self, video: &str) {
         let link = self.server.url_for(&format!("/watch/{video}"));
         self.paste_link(link.as_str());
     }
@@ -320,7 +320,7 @@ impl Screen<'_> {
         self.keys("secondary-l secondary-v");
     }
 
-    fn until_waits(&mut self, video: &'static str) -> JobId {
+    pub(super) fn until_waits(&mut self, video: &'static str) -> JobId {
         let link = format!("/watch/{video}");
         let find = move |view: &MainView| {
             let mut rows = view.list.rows().iter();
@@ -331,7 +331,7 @@ impl Screen<'_> {
         self.read(|view| find(view).unwrap())
     }
 
-    fn until_sheet(&mut self, video: &str) -> Entity<FormatSheet> {
+    pub(super) fn until_sheet(&mut self, video: &str) -> Entity<FormatSheet> {
         self.until("the sheet", |view| view.choosing.is_open());
         assert_eq!(self.sheet_title().as_deref(), Some(video));
         let sheet = self.read(|view| view.choosing.sheet().unwrap());
@@ -352,11 +352,11 @@ impl Screen<'_> {
         self.read(|view| view.waiting_banner().map(|waiting| waiting.count))
     }
 
-    fn state(&mut self, id: JobId) -> Option<&'static str> {
+    pub(super) fn state(&mut self, id: JobId) -> Option<&'static str> {
         self.read(|view| view.list.get(id).map(|row| row.state().word()))
     }
 
-    fn until_state(&mut self, id: JobId, word: &'static str) {
+    pub(super) fn until_state(&mut self, id: JobId, word: &'static str) {
         self.until(word, |view| {
             let row = view.list.get(id);
             row.is_some_and(|row| row.state().word() == word)
@@ -369,7 +369,7 @@ impl Screen<'_> {
     }
 
     /// The bytes of the file, once it is complete.
-    fn file(&mut self, id: JobId) -> Vec<u8> {
+    pub(super) fn file(&mut self, id: JobId) -> Vec<u8> {
         self.until("the file", |view| {
             view.list.get(id).is_some_and(|row| row.is_done())
         });
@@ -378,7 +378,7 @@ impl Screen<'_> {
     }
 
     /// The banner's button is at its end.
-    fn press_banner(&mut self) {
+    pub(super) fn press_banner(&mut self) {
         let banner = self.place("banner");
         let at = point(banner.right() - px(48.), banner.center().y);
         self.cx.simulate_mouse_move(at, None, Modifiers::default());
@@ -406,7 +406,7 @@ impl Screen<'_> {
         self.cx.run_until_parked();
     }
 
-    fn focused(&mut self) -> Option<FocusHandle> {
+    pub(super) fn focused(&mut self) -> Option<FocusHandle> {
         self.cx.update(|window, cx| window.focused(cx))
     }
 
