@@ -33,6 +33,12 @@
 //! middle of a download, the page is looked at again and the download goes
 //! on with the fresh link, if it leads to the same file.
 //!
+//! Sites change, and then their extractor has to. With
+//! [`CoreConfig::live_fixes`] it can be repaired without a release of the
+//! app: the core fetches signed files with newer values and scripts, and a
+//! page that an extractor doesn't understand any more is tried once more when
+//! there is something new.
+//!
 //! ## What a job knows
 //!
 //! [`JobView::details`] carries what the core has learned about a job: the
@@ -131,6 +137,7 @@ mod choice;
 mod error;
 mod failure;
 mod list;
+mod live;
 mod media;
 mod meta;
 mod naming;
@@ -167,6 +174,7 @@ pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Setting
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use error::CoreError;
 pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
+pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
 pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
@@ -215,6 +223,9 @@ pub struct CoreConfig {
     pub save_interval: Duration,
     /// Extractors that find the media behind a link.
     pub extractors: Registry,
+    /// Repairs for them that come without a release of the app. `None`:
+    /// nothing is fetched, and they stay as they are.
+    pub live_fixes: Option<LiveFixes>,
     /// Which format to download, in the selector language of
     /// [`allmedia_extract::Selector`]. Instead of
     /// [`settings::Values::default_quality`].
@@ -272,6 +283,7 @@ impl CoreConfig {
             progress_interval: Duration::from_millis(100),
             save_interval: Duration::from_secs(2),
             extractors: allmedia_extractors::registry(),
+            live_fixes: None,
             format: None,
             ffmpeg: None,
             media: None,
@@ -674,11 +686,13 @@ impl Core {
         let (events, _) = broadcast::channel(4096);
         let actor = actor::Actor::load(config, events.clone()).await?;
         let closing = actor.closing();
+        let sites = actor.sites();
         tokio::spawn(actor.run(cmd_rx));
         Ok(CoreHandle {
             tx: cmd_tx,
             events,
             closing,
+            sites,
             timer: tokio::runtime::Handle::current(),
             runtime: None,
         })
@@ -706,6 +720,7 @@ pub struct CoreHandle {
     /// Raised by the first call of [`CoreHandle::shutdown`], for the actor
     /// may be busy at that moment.
     closing: watch::Sender<bool>,
+    sites: live::Sites,
     /// Where the core runs: a UI may ask from a thread without a timer.
     timer: tokio::runtime::Handle,
     runtime: Option<Arc<RuntimeGuard>>,
@@ -1036,6 +1051,12 @@ impl CoreHandle {
     /// when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
         self.ask(Command::ResumeAll).await?
+    }
+
+    /// Which repairs for site extractors are in use, and when newer ones were
+    /// last looked for. Nothing of either without [`CoreConfig::live_fixes`].
+    pub fn live_fixes(&self) -> LiveStatus {
+        self.sites.status()
     }
 
     /// Pauses running downloads, saves their progress and stops the core.

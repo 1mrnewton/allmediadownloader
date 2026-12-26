@@ -68,8 +68,9 @@ string and finds a number uses its default.
 A file is used only if all of this holds, and a cached one is checked again on
 every load.
 
-1. It came over `https`. A redirect to `http` is refused. Loopback addresses
-   (`127.0.0.1`, `[::1]`) may use `http`, for tests, if the source itself is one.
+1. It came over `https`, every step of a redirect included: a step over `http`
+   is not taken. Loopback addresses (`127.0.0.1`, `[::1]`) may use `http`, for
+   tests, if the source itself is one.
 2. It is no longer than a signed file can be, and arrived within
    `Config::timeout`, 60 seconds unless set.
 3. It is signed as patches by one of the keys.
@@ -80,7 +81,8 @@ every load.
 5. What it says can be read, and is for this version of the app.
 
 If not, the values in use stay in use, the cached file stays as it is, and the
-caller is told why. Nothing here is fatal.
+caller is told why. Nothing here is fatal. A server that says no and when to
+ask again (`Retry-After`) gives `Error::NotNow`; it is the caller who waits.
 
 If another process brought a newer file while this one waited for its reply,
 that is no error: the newer file is taken from the cache.
@@ -89,9 +91,6 @@ Limits of this:
 
 - Whoever controls the network can keep a newer file away. The app then goes on
   with what it has.
-- Redirects are followed by the HTTP client, and only the last link is checked.
-  A detour over `http` that ends at `https` is not noticed. The signature
-  decides in any case.
 - A new file with the serial number of the last one is accepted, so that a
   slip can be corrected. Between those two there is no older one. Give every
   file a number of its own.
