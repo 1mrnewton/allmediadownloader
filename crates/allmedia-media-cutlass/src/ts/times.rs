@@ -759,7 +759,8 @@ impl Times {
             // where the sound did not.
             (Order::No, Order::Yes) => match self.at.zip(next) {
                 Some((at, next)) if distance(at, next) >= -ROUNDING => {
-                    Told::Is(around.is_new_file && is_early(sign, at, next, sound))
+                    let due = self.step.map(|step| moved(at, step));
+                    Told::Is(around.is_new_file && is_early(sign, at, next, due, sound))
                 }
                 _ => Told::Nothing,
             },
@@ -1523,13 +1524,20 @@ enum Told {
 /// Whether a time before that of the last picture is the start of a clip whose
 /// first picture is decoded long before it is shown. It is shown with the
 /// sound of its file then, and no single wrong bit makes its time what it is.
-fn is_early(this: &Sign, at: u64, next: u64, sound: Option<&Span>) -> bool {
+/// A small one has to put it where a picture was `due`: a clock may well go back
+/// by a second or two, and there is always a bit that is worth about that.
+fn is_early(this: &Sign, at: u64, next: u64, due: Option<u64>, sound: Option<&Span>) -> bool {
     let is_shown = |sound: &Span| {
-        let show = this.show.filter(|_| !sound.covers(this.time, NEAR));
-        show.is_some_and(|show| sound.covers(show, SECOND))
+        let opens = |show: u64| distance(sound.first, show).abs() <= ROUNDING;
+        let is_far = !sound.covers(this.time, NEAR);
+        this.show
+            .is_some_and(|show| opens(show) || (is_far && sound.covers(show, SECOND)))
     };
     let is_flipped = is_one_bit_off(this.time, |time| {
-        distance(at, time) >= 0 && distance(time, next) >= 0
+        let is_due = |due: u64| distance(due, time).abs() <= ROUNDING;
+        distance(at, time) >= 0
+            && distance(time, next) >= 0
+            && (distance(this.time, time) > NEAR || due.is_none_or(is_due))
     });
     sound.is_some_and(is_shown) && !is_flipped
 }
