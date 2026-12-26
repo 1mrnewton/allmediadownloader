@@ -8,9 +8,15 @@ use std::{
     thread,
 };
 
-use allmedia_extract::{ExtractCx, ExtractError, Extraction, PatchSet, Url, types::PlaylistEntry};
-use allmedia_net::{Net, NetConfig, RetryPolicy};
-use allmedia_testkit::{Page, serve_pages};
+use allmedia_extract::{
+    ExtractCx, ExtractError, Extraction, PatchSet, Url,
+    types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
+};
+use allmedia_net::Net;
+use allmedia_testkit::{Page, PageServer, serve_pages, serve_pages_logged};
+
+mod common;
+use common::{UNREADABLE, default_choice, ids, no_retries};
 
 const CARD_PLAYER: &str = include_str!("fixtures/x-card-player.json");
 const GONE: &str = include_str!("fixtures/x-gone.json");
@@ -33,14 +39,7 @@ fn cx(base: &str) -> ExtractCx {
     ] {
         patches.set("x", name, value.into());
     }
-    let config = NetConfig {
-        retry: RetryPolicy {
-            max_attempts: 1,
-            ..RetryPolicy::default()
-        },
-        ..NetConfig::default()
-    };
-    ExtractCx::new(Net::new(&config).expect("net")).with_patches(Arc::new(patches))
+    ExtractCx::new(Net::new(&no_retries()).expect("net")).with_patches(Arc::new(patches))
 }
 
 /// The address the extractor asks for post `id` at, under those patches.
@@ -54,17 +53,25 @@ fn query_path(id: &str) -> String {
 }
 
 /// A stand-in API: hands out a guest token and answers the post query for
-/// each `(post id, reply)`. Returns its base address.
+/// each `(post id, reply)`. Returns its base address. The videos' own server
+/// is another one that has nothing, so their playlists can't be read.
 async fn api(replies: &[(&str, &str)]) -> String {
+    api_with_videos(replies, Vec::new()).await.0
+}
+
+/// [`api`], with these pages on the server the videos are on.
+async fn api_with_videos(replies: &[(&str, &str)], videos: Vec<Page>) -> (String, PageServer) {
+    let videos = serve_pages_logged(videos).await;
     let mut pages = vec![Page::new(
         "/1.1/guest/activate.json",
         "application/json",
         r#"{"guest_token":"1700000000000000999"}"#,
     )];
     for (id, reply) in replies {
-        pages.push(Page::new(&query_path(id), "application/json", *reply));
+        let reply = reply.replace("https://video.twimg.com", &videos.base);
+        pages.push(Page::new(&query_path(id), "application/json", reply));
     }
-    serve_pages(pages).await
+    (serve_pages(pages).await, videos)
 }
 
 /// A server that answers every request the same way and keeps what it was
@@ -119,8 +126,7 @@ async fn a_video_post_through_the_registry() {
     assert_eq!(info.id, "1700000000000000001");
     assert_eq!(info.title, "Morning walk by the lagoon & back 🌅🌅");
     assert_eq!(info.duration_ms, Some(15_488));
-    let ids: Vec<&str> = info.formats.iter().map(|f| f.id.as_str()).collect();
-    assert_eq!(ids, ["hls", "http-288", "http-832", "http-2176"]);
+    assert_eq!(ids(&info), ["http-288", "http-832", "http-2176"]);
 
     // The same post by its other addresses, and read a second time: the
     // same media with the same format ids.
@@ -349,4 +355,177 @@ async fn refusals_by_status() {
         .await
         .expect_err("no token");
     assert!(matches!(err, ExtractError::Parse { .. }), "{err}");
+}
+
+/// The playlist of [`VIDEO`], where the fixture says it is.
+const PLAYLIST: &str = "/amplify_video/1700000000000000101/pl/Pl0101aaaaBBBB.m3u8?tag=14&v=cfc";
+const POST: &str = "1700000000000000001";
+
+/// A playlist as the site writes them, with a quality above the files. Its
+/// links carry `token`.
+fn master(token: &str) -> String {
+    let sound = |kbps: u32| {
+        format!(
+            "#EXT-X-MEDIA:NAME=\"Audio\",TYPE=AUDIO,GROUP-ID=\"audio-{kbps}000\",\
+             AUTOSELECT=YES,URI=\"/pl/mp4a/{kbps}000/{token}.m3u8\"\n"
+        )
+    };
+    let quality = |average: u32, frame: &str, codec: &str, sound: u32| {
+        format!(
+            "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH={average},BANDWIDTH={},RESOLUTION={frame},\
+             CODECS=\"mp4a.40.2,{codec}\",FRAME-RATE=30.000,AUDIO=\"audio-{sound}000\"\n\
+             /pl/avc1/{frame}/{token}.m3u8\n",
+            average * 2
+        )
+    };
+    [
+        "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n".to_owned(),
+        sound(32),
+        sound(64),
+        sound(128),
+        quality(191_874, "272x270", "avc1.4D400D", 32),
+        quality(343_101, "364x360", "avc1.4D4015", 64),
+        // Bigger than the best file, although it has fewer bits.
+        quality(716_185, "728x720", "avc1.64001F", 128),
+        quality(1_402_250, "1092x1080", "avc1.640028", 128),
+    ]
+    .concat()
+}
+
+fn playlist(body: impl Into<Vec<u8>>) -> Page {
+    Page::new(PLAYLIST, "application/x-mpegURL", body)
+}
+
+/// Extracts the video post with these pages on the videos' server.
+async fn video_post(
+    reply: &str,
+    videos: Vec<Page>,
+) -> (Result<MediaInfo, ExtractError>, PageServer) {
+    let (base, videos) = api_with_videos(&[(POST, reply)], videos).await;
+    let link = url(&format!("https://x.com/sample_creator/status/{POST}"));
+    let found = allmedia_extractors::registry()
+        .extract(&cx(&base), &link)
+        .await;
+    let info = found.map(|found| match found {
+        Extraction::Media(info) => *info,
+        other => panic!("expected media, got {other:?}"),
+    });
+    (info, videos)
+}
+
+#[tokio::test]
+async fn the_qualities_inside_the_stream() {
+    let (info, videos) = video_post(VIDEO, vec![playlist(master("one"))]).await;
+    let info = info.expect("extract");
+    // The sizes the files have are not listed twice.
+    assert_eq!(
+        ids(&info),
+        [
+            "hls-1080p-1402",
+            "hls-audio-audio",
+            "hls-audio-audio-2",
+            "hls-audio-audio-3",
+            "http-288",
+            "http-832",
+            "http-2176"
+        ]
+    );
+    let best = &info.formats[0];
+    assert_eq!(
+        (best.kind, best.protocol),
+        (FormatKind::VideoOnly, Protocol::Hls)
+    );
+    assert_eq!((best.width, best.height), (Some(1092), Some(1080)));
+    assert_eq!((best.fps, best.tbr_kbps), (Some(30.0), Some(1402)));
+    assert_eq!(best.vcodec.as_deref(), Some("avc1.640028"));
+    assert_eq!(best.ext, "mp4");
+    assert!(best.url.as_str().ends_with("/pl/avc1/1092x1080/one.m3u8"));
+    let sound = &info.formats[3];
+    assert_eq!(
+        (sound.kind, sound.protocol),
+        (FormatKind::AudioOnly, Protocol::Hls)
+    );
+    assert_eq!(sound.acodec.as_deref(), Some("mp4a.40.2"));
+    assert_eq!(sound.url.path(), "/pl/mp4a/128000/one.m3u8");
+    assert_eq!(default_choice(&info), "hls-1080p-1402+hls-audio-audio-3");
+    assert_eq!(videos.requests_to(PLAYLIST).len(), 1);
+
+    // The links are new each time, the ids are not.
+    let (again, _) = video_post(VIDEO, vec![playlist(master("two"))]).await;
+    let again = again.expect("again");
+    assert_eq!(ids(&again), ids(&info));
+    assert_ne!(again.formats[0].url.path(), best.url.path());
+}
+
+/// With nothing above them in the stream, the files are the choice, although
+/// the stream states a frame rate and they don't.
+#[tokio::test]
+async fn a_file_goes_before_a_stream_of_its_size() {
+    let master = master("one");
+    let (up_to_720p, _) = master.rsplit_once("#EXT-X-STREAM-INF").expect("four");
+    let (info, _) = video_post(VIDEO, vec![playlist(up_to_720p)]).await;
+    let info = info.expect("extract");
+    assert_eq!(default_choice(&info), "http-2176");
+    let is_video_stream = |f: &&Format| f.kind.has_video() && f.protocol != Protocol::Http;
+    assert_eq!(info.formats.iter().find(is_video_stream), None);
+}
+
+/// One file without a size says nothing about the others, or the stream.
+#[tokio::test]
+async fn a_file_whose_link_does_not_tell_its_size() {
+    let reply = VIDEO.replace("/avc1/272x270/", "/avc1/");
+    assert_ne!(reply, VIDEO);
+    let (info, videos) = video_post(&reply, vec![playlist(master("one"))]).await;
+    let info = info.expect("extract");
+    assert!(ids(&info).starts_with(&["hls-270p-192", "hls-1080p-1402"]));
+    assert!(ids(&info).ends_with(&["http-288", "http-832", "http-2176"]));
+    assert_eq!(default_choice(&info), "hls-1080p-1402+hls-audio-audio-3");
+    // It is not the best file, so it is not asked for its size.
+    let log = videos.request_log.lock().expect("log");
+    assert!(log.iter().all(|r| !r.path.contains(".mp4")), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_stream_that_cannot_be_read() {
+    let mut only_stream: serde_json::Value = serde_json::from_str(VIDEO).expect("json");
+    let removed = keep_streams(&mut only_stream);
+    assert!(removed > 0);
+    let only_stream = only_stream.to_string();
+
+    for case in &UNREADABLE {
+        let name = case.name;
+        let page = || vec![playlist(case.body).with_status(case.status)];
+        let (info, _) = video_post(VIDEO, page()).await;
+        let info = info.expect(name);
+        assert_eq!(ids(&info), ["http-288", "http-832", "http-2176"], "{name}");
+        assert_eq!(default_choice(&info), "http-2176", "{name}");
+
+        let (error, _) = video_post(&only_stream, page()).await;
+        let error = error.expect_err(name);
+        assert!((case.is_reported)(&error), "{name}: {error:?}");
+    }
+}
+
+/// Takes the files out of every list of variants. Returns how many.
+fn keep_streams(value: &mut serde_json::Value) -> usize {
+    let mut removed = 0;
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                match value.as_array_mut().filter(|_| key == "variants") {
+                    Some(variants) => {
+                        let before = variants.len();
+                        variants.retain(|v| v["content_type"] != "video/mp4");
+                        removed += before - variants.len();
+                    }
+                    None => removed += keep_streams(value),
+                }
+            }
+        }
+        serde_json::Value::Array(list) => {
+            removed += list.iter_mut().map(keep_streams).sum::<usize>()
+        }
+        _ => {}
+    }
+    removed
 }
