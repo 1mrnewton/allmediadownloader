@@ -262,8 +262,7 @@ impl Picture {
         }
     }
 
-    /// Whether one wrong bit explains that a picture waits so long to be shown,
-    /// or it says that it does so for longer than any may.
+    /// Whether one wrong bit explains that a picture waits so long to be shown.
     fn is_flipped(&self, at: usize) -> bool {
         let Packet { dts, pts, .. } = self.held[at].frame.packet;
         let usual = dts.saturating_add(self.delay.unwrap_or(0));
@@ -271,7 +270,7 @@ impl Picture {
             // Others may be shown before it that are decoded later.
             (show - usual).abs() <= ROUNDING.max(worth / SHARE)
         };
-        pts.saturating_sub(dts) > MINUTE || one_bit_off(pts).any(is_there)
+        one_bit_off(pts).any(is_there)
     }
 
     /// Whether a picture that waits would be shown after this time.
@@ -328,7 +327,8 @@ impl Picture {
         let usual = decode.saturating_add(self.delay.unwrap_or(0));
         let after = self.opened.filter(|_| !is_key);
         let usual = usual.max(after.map_or(usual, |opened| opened.saturating_add(USUAL)));
-        if !self.reordered {
+        // Just before it is decoded, that may be the time that is wrong.
+        if !self.reordered || (0..=SECOND).contains(&(decode - wrong)) {
             return usual;
         }
         let least = after.map_or(decode, |opened| decode.max(opened));
@@ -407,9 +407,9 @@ impl Picture {
             self.held.push_back(last);
             // A key picture is shown after all that are decoded before it.
             let is_before = unit.keyframe && self.is_waiting_beyond(show.at());
-            // The same goes for a clock that jumps ahead: by its times a picture
-            // of the last clip might be shown at any time in between.
-            let is_far = step > LONGEST;
+            // The same goes for a clock that jumps far ahead: by its times a
+            // picture of the last clip might be shown at any time in between.
+            let is_far = step > MINUTE;
             if step < -ROUNDING || (is_new && !is_due && (is_before || is_far)) {
                 // The clock starts anew, and this one says nothing of those
                 // before it.
@@ -655,8 +655,11 @@ mod tests {
 
     #[test]
     fn a_picture_is_not_shown_long_after_it_is_decoded() {
-        let got = read(vec![picture(true, Some((6_000_000, 3600)))]);
+        let got = read(vec![picture(true, Some((3600 ^ (1 << 23), 3600)))]);
         assert_eq!(got.expect("read"), [(3600, 3600, 3000)]);
+        // Unless no single wrong bit explains it.
+        let got = read(vec![picture(true, Some((9_000_000, 3600)))]);
+        assert_eq!(got.expect("read"), [(3600, 9_000_000, 3000)]);
 
         // One that differs from all others is wrong, and no sign that the
         // pictures are stored in another order.

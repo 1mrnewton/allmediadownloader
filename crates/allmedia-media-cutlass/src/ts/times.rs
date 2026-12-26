@@ -887,7 +887,8 @@ impl Times {
         let is_with_it = |show| distance(show, sound).abs() <= ROUNDING;
         let is_wrong = distance(show, sound).abs() > NEAR && is_one_bit_off(show, is_with_it);
         // When the next picture is with this one, it is the sound that is wrong.
-        let is_led = around.next.is_some_and(|next| {
+        let next = around.next_sign.map(|next| next.show.unwrap_or(next.time));
+        let is_led = next.is_some_and(|next| {
             distance(show, next).abs() < distance(sound, next).abs()
                 && !(-SECOND..=AHEAD).contains(&distance(sound, next))
         });
