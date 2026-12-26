@@ -83,6 +83,42 @@ async fn a_bad_link_is_answered_by_its_place_and_the_others_arrive() {
     );
 }
 
+/// The app counts what it got, and the client what it sent.
+#[tokio::test]
+async fn what_the_app_did_not_take_is_answered_by_its_place_too() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+    let app = async {
+        let Some(Event::Request { request, answer }) = listener.next().await else {
+            panic!("no request came");
+        };
+        assert_eq!(request, Request::add(["b", "d", "e", "g"]));
+        assert!(answer.accept_without([(0, "Not b."), (2, "Not e."), (3, "Not g.")]));
+    };
+    let request = Request::add(["\0", "b", "\0", "d", "e", "\0", "g", "\0"]);
+    let ((), reply) = tokio::join!(app, send(&client, &request));
+    let Reply::AcceptedWithout(left_out) = reply else {
+        panic!("{reply:?}");
+    };
+    let bad = "a link is not valid";
+    assert_eq!(
+        left_out
+            .iter()
+            .map(|link| (link.number, link.message.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, bad),
+            (2, "Not b."),
+            (3, bad),
+            (5, "Not e."),
+            (6, bad),
+            (7, "Not g."),
+            (8, bad),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn the_app_can_say_no_and_why() {
     let folder = Folder::new();

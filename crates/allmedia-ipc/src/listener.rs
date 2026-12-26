@@ -78,9 +78,29 @@ impl Answer {
     /// Tells the client that the app has taken the request, without the links
     /// that were left out. `false` if it no longer waits.
     pub fn accept(self) -> bool {
-        let reply = match self.left_out {
-            none if none.is_empty() => Reply::Accepted,
-            left_out => Reply::AcceptedWithout(left_out),
+        self.accept_without([])
+    }
+
+    /// As [`Answer::accept`], for a request of which the app has not taken
+    /// every link: `refused` has the index of each of the others among the
+    /// links that the app got, and why, in a sentence of the app's own. An
+    /// app that has taken none refuses the request instead.
+    pub fn accept_without(self, refused: impl IntoIterator<Item = (usize, &'static str)>) -> bool {
+        // Those that never reached the app moved the others up.
+        let number = |index: usize| {
+            let gone = self.left_out.iter();
+            gone.fold(index + 1, |at, link| at + usize::from(link.number <= at))
+        };
+        let refused = refused.into_iter().map(|(index, why)| LeftOut {
+            number: number(index),
+            message: why.to_owned(),
+        });
+        let mut all: Vec<_> = refused.collect();
+        all.extend(self.left_out);
+        all.sort_by_key(|link| link.number);
+        let reply = match all.is_empty() {
+            true => Reply::Accepted,
+            false => Reply::AcceptedWithout(all),
         };
         self.reply.send(reply).is_ok()
     }

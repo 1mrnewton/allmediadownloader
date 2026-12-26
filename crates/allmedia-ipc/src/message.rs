@@ -57,12 +57,12 @@ pub enum Reply {
     Refused(Refusal),
 }
 
-/// A link of the request that breaks a limit, so that the app never saw it.
+/// A link of the request that breaks a limit, or that the app did not take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftOut {
     /// Its place in the request. The first link is 1.
     pub number: usize,
-    /// What is wrong, for people. Repeats nothing of the link.
+    /// What is wrong, for people. Has nothing of the link in it.
     pub message: String,
 }
 

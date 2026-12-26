@@ -128,7 +128,8 @@ app     {"reply":"accepted"}
   it, and the reply names it by its place in the request, the first being 1,
   without repeating it:
   `{"reply":"accepted","left_out":[{"number":3,"message":"a link is not valid"}]}`.
-  In Rust that is `Reply::AcceptedWithout`.
+  In Rust that is `Reply::AcceptedWithout`. The app adds the links that it
+  refused itself while it took others, with `Answer::accept_without`.
 - A request that is not taken gets
   `{"reply":"refused","reason":"…","message":"…"}`. The reasons are `declined`
   (the app said no), `invalid` (it breaks a limit, lacks something or has not
