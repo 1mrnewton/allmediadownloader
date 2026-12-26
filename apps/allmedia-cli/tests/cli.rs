@@ -356,7 +356,8 @@ async fn a_stream_link_with_headers_is_not_saved_as_the_video() {
         for &args in ways {
             let ran = sandbox.run(args);
             if path == "/dash.mpd" {
-                ran.fails_with("only offered as a DASH stream");
+                // Its one file is missing, and asked for all the same.
+                ran.fails_with("404");
             } else {
                 // Its only segment is missing, and where there is no ffmpeg
                 // nobody asks for it.
@@ -370,6 +371,103 @@ async fn a_stream_link_with_headers_is_not_saved_as_the_video() {
             assert!(sandbox.files("out").is_empty(), "{args:?}");
         }
     }
+}
+
+/// The DASH stream that allmedia-core keeps for its tests, on a server of its
+/// own, and a page with a link to its manifest: two pictures, 720 and 180
+/// high, and one sound.
+async fn dash_page() -> (Server, String) {
+    let server = serve(ServerConfig::new(10)).await;
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/allmedia-core/tests/fixtures/dash");
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let path = format!("/film/{}", entry.file_name().to_str().unwrap());
+        let body = std::fs::read(entry.path()).unwrap();
+        server.add_body(&path, body, "\"piece\"");
+    }
+    let manifest = server.url_for("/film/film.mpd");
+    let link = page(format!("<title>Bars</title><video src=\"{manifest}\">")).await;
+    (server, link)
+}
+
+/// The height of the picture in an MP4 file, if it has one, and whether it
+/// has sound. Both are read from the descriptions of its tracks.
+fn tracks_in(file: &Path) -> (Option<u16>, bool) {
+    let bytes = std::fs::read(file).unwrap();
+    let find = |name: &[u8]| bytes.windows(4).position(|four| four == name);
+    let height = find(b"avc1").map(|at| u16::from_be_bytes([bytes[at + 30], bytes[at + 31]]));
+    (height, find(b"mp4a").is_some())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dash_stream_becomes_one_file_in_the_quality_asked_for() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash");
+    let ran = sandbox.run(&["info", &link]).ok();
+    assert!(ran.out.contains("1280x720"), "{}", ran.out);
+    assert!(ran.out.contains("dash"), "{}", ran.out);
+
+    let file = sandbox.path("out/Bars.mp4");
+    let smaller = "b[height<=360]/bv[height<=360]+ba";
+    for (format, height, other) in [
+        (None, 720, "/film/1-1.m4s"),
+        (Some(smaller), 180, "/film/0-1.m4s"),
+    ] {
+        let mut args = vec!["get", &link];
+        args.extend(format.iter().flat_map(|format| ["-f", format]));
+        let before = server.state.requests_to(other).len();
+        sandbox.run(&args).ok();
+        assert_eq!(tracks_in(&file), (Some(height), true));
+        assert_eq!(server.state.requests_to(other).len(), before);
+        assert_eq!(sandbox.files(""), ["out/Bars.mp4"]);
+        std::fs::remove_file(&file).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dash_download_that_was_killed_is_gone_on_with() {
+    let (server, link) = dash_page().await;
+    // The last piece of the picture never ends.
+    let last = "/film/0-4.m4s";
+    let folder = "../../crates/allmedia-core/tests/fixtures/dash/0-4.m4s";
+    let mut body = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(folder)).unwrap();
+    let empty = 1024 * KIB as u32;
+    body.extend(empty.to_be_bytes());
+    body.extend(b"free");
+    body.resize(body.len() + empty as usize - 8, 0);
+    server.add_body(last, body, "\"piece\"");
+    server.set_chunk_delay(last, Duration::from_secs(3600));
+
+    let sandbox = Sandbox::new("dash-killed");
+    let mut child = sandbox.command(&["get", &link]).spawn().unwrap();
+    // Progress is saved every two seconds. The record says how many pieces of
+    // the picture there are, and that the sound is complete.
+    let is_saved = || {
+        let files = sandbox.files("data");
+        let mut saved = files.iter().filter(|file| file.contains(".sqlite3"));
+        saved.any(|file| {
+            let bytes = std::fs::read(sandbox.path("data").join(file)).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            text.contains(r#""pieces":4,"#) && text.contains(r#""complete":"#)
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !is_saved() {
+        assert!(Instant::now() < deadline, "{:?}", sandbox.files("data"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    server.set_chunk_delay(last, Duration::ZERO);
+    let asked = |file: &str| server.state.requests_to(&format!("/film/{file}")).len();
+    let pieces = ["init-0.m4s", "0-1.m4s", "0-3.m4s", "init-2.m4s", "2-5.m4s"];
+    let before = pieces.map(asked);
+    sandbox.run(&["get", &link]).ok();
+    assert_eq!(pieces.map(asked), before, "only what was missing");
+    assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
+    assert_eq!(sandbox.files(""), ["out/Bars.mp4"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -487,6 +585,7 @@ async fn help_and_refused_arguments() {
 #[tokio::test(flavor = "multi_thread")]
 async fn info_marks_only_what_can_be_downloaded() {
     let sandbox = Sandbox::new("info");
+    // A manifest that is not there: nobody knows what is in it.
     let link = page("<title>Live</title><video src=\"/live.mpd\"></video>".into()).await;
     let ran = sandbox.run(&["info", &link]).ok();
     assert!(ran.out.contains("dash"), "{}", ran.out);
