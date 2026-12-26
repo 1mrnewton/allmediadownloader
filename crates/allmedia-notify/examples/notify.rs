@@ -5,7 +5,10 @@
 //! `examples/bundle.sh` makes a bundle of this one. The first time, macOS asks
 //! whether "Notify Example" may show notifications.
 
-use std::{sync::mpsc, thread, time::Duration};
+use std::{
+    sync::mpsc::{self, TryRecvError},
+    time::Duration,
+};
 
 use allmedia_notify::{App, Awake, Event, Note, Notifier, Shows, System};
 
@@ -30,13 +33,36 @@ fn main() {
         name: "ubuntu-26.04-desktop-amd64.iso".to_owned(),
         size: Some(1_524_713_390),
     });
-    match said.recv() {
-        Ok(Ok(())) => println!("Shown."),
-        Ok(Err(why)) => println!("Not shown: {why}."),
-        Err(_) => println!("Not shown: the thread is gone."),
+    loop {
+        match said.try_recv() {
+            Ok(Ok(())) => println!("Shown."),
+            Ok(Err(why)) => println!("Not shown: {why}."),
+            Err(TryRecvError::Disconnected) => println!("Not shown: the thread is gone."),
+            Err(TryRecvError::Empty) => {
+                main_thread_runs_for(Duration::from_millis(100));
+                continue;
+            }
+        }
+        break;
     }
 
     println!("Awake for ten seconds. On macOS `pmset -g assertions` lists it.");
-    thread::sleep(Duration::from_secs(10));
+    main_thread_runs_for(Duration::from_secs(10));
     drop(guard);
+}
+
+/// The main thread of an app runs a loop that takes the system's calls. macOS
+/// makes one there before it shows a notification of the program in front, and
+/// doesn't show it without an answer.
+#[cfg(target_os = "macos")]
+fn main_thread_runs_for(time: Duration) {
+    use objc2_foundation::{NSDate, NSRunLoop};
+
+    let until = NSDate::dateWithTimeIntervalSinceNow(time.as_secs_f64());
+    NSRunLoop::mainRunLoop().runUntilDate(&until);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main_thread_runs_for(time: Duration) {
+    std::thread::sleep(time);
 }

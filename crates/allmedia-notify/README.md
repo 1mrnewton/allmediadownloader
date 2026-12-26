@@ -63,6 +63,12 @@ notification could not be shown, the log says so once and
 - **macOS without a bundle** (`cargo run`, the command line tool): every
   notification is `Unavailable::NoBundle`, and the notification centre is not
   touched. It would end the program.
+- **The main thread on macOS** has no part in sending: permission and request are
+  waited for on the notifier's own thread. `Notification::show` of `notify-rust`
+  is not used for it, because outside the main thread it sends nothing unless
+  the main thread's run loop sleeps at that very moment. The run loop, which an
+  app has, is needed for one thing: macOS asks there before it shows a
+  notification of the program that is in front.
 - **Why not the older `NSUserNotificationCenter`**, the default of
   `notify-rust`: it is deprecated since macOS 11, reports neither a refusal nor
   a missing permission, changes how the whole program reads its bundle

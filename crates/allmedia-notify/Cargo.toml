@@ -40,5 +40,10 @@ notify-rust = { version = "4.19.1", default-features = false, features = ["z"] }
 [target.'cfg(windows)'.dependencies]
 notify-rust = { version = "4.19.1", default-features = false }
 
+# The run loop of the example's main thread, which an app has by itself. Already
+# in the tree through `mac-usernotifications`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDate", "NSRunLoop"] }
+
 [lints]
 workspace = true

@@ -293,6 +293,7 @@ dependencies = [
  "futures-lite 2.7.0",
  "keepawake",
  "notify-rust",
+ "objc2-foundation",
  "tracing",
 ]
 
