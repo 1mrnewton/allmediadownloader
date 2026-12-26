@@ -1641,6 +1641,48 @@ fn a_wrong_time_of_the_first_slides_refuses_nothing() {
 }
 
 #[test]
+fn a_wrong_time_at_the_end_of_a_clip_leaves_no_hole_up_to_the_next_clock() {
+    // The clock of the next clip is so far ahead that a wrong time lies between
+    // the two.
+    let mut cases = Vec::new();
+    for fixture in ["plain", "h264", "hevc"] {
+        for clock in [600.0, 3000.0] {
+            for early in [false, true] {
+                cases.push((fixture, clock, early));
+            }
+        }
+    }
+    each(&cases, |(fixture, clock, early)| {
+        let clip = |clock| Clip {
+            pictures: moving(0.0, 6.0),
+            end: 6.0,
+            clock,
+            long: 2.0,
+            ahead: 0.0,
+            early: *early,
+        };
+        let (whole, _) = pieces_of(fixture, &[clip(1.4), clip(*clock)]);
+        let name = format!("ts-last-{fixture}-{clock}-{early}");
+        let want = shown(&name, &whole);
+        for before in 1..=17 {
+            for bit in 20..33 {
+                let mut pieces = whole.clone();
+                let number = moving(0.0, 6.0).len() - before;
+                assert!(pieces.damage_time(ts::PICTURE, number, true, bit));
+                let name = format!("{name}-{before}-{bit}");
+                let got = shown(&name, &pieces);
+                for of in [0, 1] {
+                    assert_eq!(got[of].len(), want[of].len(), "{name}");
+                    let off = got[of].iter().zip(&want[of]).map(|(got, want)| got - want);
+                    let off = off.fold(0f64, |most, off| most.max(off.abs()));
+                    assert!(off < 0.1, "{name}: {of} is off by {off}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn a_wrong_time_moves_nothing_but_what_it_is_of() {
     // Pictures in the middle of a piece, and the last, first and second of
     // one; and all PES packets of sound but the last, after which nothing
