@@ -127,7 +127,8 @@ pub struct Timing {
     /// A web seed that says nothing for so long is given up for a while, or
     /// already after the
     /// [`read_timeout`](allmedia_net::NetConfig::read_timeout) of the
-    /// client. That is shorter by default, 30 seconds.
+    /// client. That is shorter by default, 30 seconds. One that sends less
+    /// than 64 KiB in this time makes room if others wait for its place.
     pub request: Duration,
     /// A connection on which nothing arrives for so long is closed. Peers
     /// that have nothing to say send a keep-alive every two minutes. 3

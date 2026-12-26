@@ -102,6 +102,8 @@ pub enum Fault {
     Cut,
     /// Nothing came for a long time.
     Silent,
+    /// It sends next to nothing while others wait for its place.
+    Slow,
     /// There is no connection to it.
     Unreachable,
 }
@@ -116,7 +118,12 @@ impl Fault {
             | Self::NoRanges
             | Self::BadRedirect
             | Self::NotAllowed => true,
-            Self::BadPiece | Self::Busy(_) | Self::Cut | Self::Silent | Self::Unreachable => false,
+            Self::BadPiece
+            | Self::Busy(_)
+            | Self::Cut
+            | Self::Silent
+            | Self::Slow
+            | Self::Unreachable => false,
         }
     }
 }
@@ -133,6 +140,7 @@ impl fmt::Display for Fault {
             Self::Busy(status) => write!(f, "the server is busy (HTTP {status})"),
             Self::Cut => f.write_str("the server has stopped in the middle of a file"),
             Self::Silent => f.write_str("the server does not answer"),
+            Self::Slow => f.write_str("the server is much slower than others"),
             Self::Unreachable => f.write_str("the server cannot be reached"),
         }
     }

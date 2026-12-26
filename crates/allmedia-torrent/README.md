@@ -175,6 +175,13 @@ Other kinds of address are passed over.
   peers.
 - **How many requests.** One at a time for each web seed, and four for a
   torrent. Of the web seeds that a torrent names, 32 are used.
+- **Everybody gets a turn.** Whoever was asked longest ago is next. While
+  another web seed waits for one of the four places, one that sends less than
+  64 KiB in a minute makes room. Only the time in which we wait for the server
+  counts, not that for the speed limit, for the disk or for a free connection to
+  its host. A minute can turn out half as long again if the server says nothing
+  at its end. So a request for 1 MiB holds its place for 24 minutes at most
+  while others wait, and a longer one for so much longer.
 - **Files that are not wanted** are not asked for. Only where a wanted file
   shares a piece with its neighbour, those bytes of the neighbour are needed to
   check the piece, and no others.
@@ -207,6 +214,7 @@ both cases others get what it was asked for.
 | It leads elsewhere more than five times, or to something that is not HTTP | Dropped |
 | It is at a private address | Dropped without a request. If only its name leads there, it rests |
 | 429, 503, any other 5xx, 408 or 425 | It rests, and for as long as `Retry-After` says if that is longer, up to an hour |
+| It sends less than 64 KiB in a minute while another web seed waits for its place | It rests. What has come is kept |
 | It cannot be reached, says nothing for 30 seconds (`NetConfig::read_timeout`, or `Timing::request` if that is less), or breaks off | It rests. What has come is kept |
 
 ### How it is built

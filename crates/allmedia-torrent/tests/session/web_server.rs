@@ -47,6 +47,8 @@ pub(crate) enum Does {
     Cut(usize),
     /// It sends so many bytes, and then nothing until the other side goes.
     Stall(usize),
+    /// It sends one good byte after another, with this pause between them.
+    Trickle(Duration),
     /// It sends other bytes than those of the file.
     Spoil,
 }
@@ -231,6 +233,13 @@ async fn answer(mut socket: TcpStream, all: &Shared) -> std::io::Result<()> {
         Does::Stall(after) => {
             serve(&mut socket, file, range, false, after, false).await?;
             let _ = socket.read(&mut [0; 1]).await?;
+        }
+        Does::Trickle(pause) => {
+            serve(&mut socket, file, range.clone(), false, 0, false).await?;
+            for byte in &file.unwrap()[range] {
+                socket.write_all(&[*byte]).await?;
+                sleep(pause).await;
+            }
         }
         Does::Spoil => serve(&mut socket, file, range, false, usize::MAX, true).await?,
         Does::Serve | Does::Wait(_) => {

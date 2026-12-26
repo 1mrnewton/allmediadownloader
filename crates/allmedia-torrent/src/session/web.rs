@@ -19,7 +19,7 @@ use allmedia_net::header::{
 use allmedia_net::{Method, Net, NetError, Request, Url, shown};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tracing::debug;
 
 use super::Throttle;
@@ -35,6 +35,10 @@ const MOST_SEEDS: usize = 32;
 
 /// So many of them are asked at the same time, each for one part of a file.
 const MOST_LOADING: usize = 4;
+
+/// Whoever sends less than this in the time of [`Timing::request`] makes room
+/// for others that wait for one of those places.
+const LEAST: u64 = 64 * 1024;
 
 /// After so many bad pieces a web seed is not asked again.
 const MOST_BAD: u32 = 3;
@@ -177,8 +181,10 @@ pub(super) struct News {
 
 #[derive(Debug)]
 pub(super) enum What {
-    /// The next bytes of the part.
-    Bytes(Vec<u8>),
+    /// The next bytes of the part, and how long the server has let us wait
+    /// for them. Waiting for anything else does not count: for the speed
+    /// limit, for a place among the connections to its host, or for the disk.
+    Bytes(Vec<u8>, Duration),
     /// All of the part has come.
     Done,
     /// No more will come of it. If the server has said for how long it wants
@@ -193,9 +199,34 @@ struct Load {
     run: Run,
     since: Duration,
     bytes: u64,
+    pace: Pace,
     /// A request is under way.
     is_asking: bool,
     task: Option<AbortHandle>,
+}
+
+/// Whether a server sends enough to keep its place. Time is cut into
+/// stretches, or one that was fast at first could rest on that.
+#[derive(Debug, Default)]
+struct Pace {
+    /// What has come in this stretch, and the time it took.
+    bytes: u64,
+    waited: Duration,
+    /// How the last one was.
+    is_slow: bool,
+}
+
+impl Pace {
+    fn add(&mut self, bytes: u64, waited: Duration, stretch: Duration) {
+        self.bytes += bytes;
+        self.waited += waited;
+        if self.waited >= stretch {
+            *self = Self {
+                is_slow: self.bytes < LEAST,
+                ..Self::default()
+            };
+        }
+    }
 }
 
 impl Drop for Load {
@@ -239,6 +270,22 @@ struct Seed {
     look: Duration,
     downloaded: u64,
     down: Rate<SPEED_WINDOW>,
+}
+
+impl Seed {
+    /// True if it can be asked for something now.
+    fn is_waiting(&self, now: Duration) -> bool {
+        matches!(self.state, State::Ready)
+            && self.look <= now
+            // Not more from somebody unknown before it is found out whether
+            // that is any good.
+            && (self.is_proven || self.unchecked.is_empty())
+    }
+
+    /// True if it holds a place and sends next to nothing.
+    fn is_slow(&self) -> bool {
+        matches!(&self.state, State::Loading(load) if load.pace.is_slow)
+    }
 }
 
 /// See the [module](self).
@@ -348,13 +395,15 @@ impl WebSeeds {
 
     /// Something has come from a web seed, or will not come.
     pub(super) fn take(&mut self, news: News, swarm: &mut Swarm, now: Duration) {
+        let stretch = self.timing.request;
         // It can have been broken off since.
         let Some((at, load)) = self.load(news.number) else {
             return;
         };
         match news.what {
-            What::Bytes(bytes) => {
+            What::Bytes(bytes, waited) => {
                 load.bytes += bytes.len() as u64;
+                load.pace.add(bytes.len() as u64, waited, stretch);
                 load.run.push(&bytes);
                 self.seeds[at].downloaded += bytes.len() as u64;
                 self.seeds[at].down.add(bytes.len() as u64, now);
@@ -476,16 +525,18 @@ impl WebSeeds {
         }
         // Everybody gets a turn.
         let mut ready: Vec<usize> = (0..self.seeds.len())
-            .filter(|at| {
-                let seed = &self.seeds[*at];
-                matches!(seed.state, State::Ready)
-                    && seed.look <= now
-                    // Not more from somebody unknown before it is found out
-                    // whether that is any good.
-                    && (seed.is_proven || seed.unchecked.is_empty())
-            })
+            .filter(|at| self.seeds[*at].is_waiting(now))
             .collect();
         ready.sort_by_key(|at| self.seeds[*at].asked);
+        // As many of the slow ones go as others wait for a place.
+        let places = MOST_LOADING - self.count_loading();
+        let slow: Vec<usize> = (0..self.seeds.len())
+            .filter(|at| self.seeds[*at].is_slow())
+            .take(ready.len().saturating_sub(places))
+            .collect();
+        for at in slow {
+            self.failed(at, Fault::Slow, None, swarm, now);
+        }
         for at in ready {
             if self.count_loading() == MOST_LOADING {
                 break;
@@ -528,6 +579,7 @@ impl WebSeeds {
             run,
             since: now,
             bytes: 0,
+            pace: Pace::default(),
             is_asking: false,
             task: None,
         });
@@ -706,6 +758,7 @@ async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
         .build()
         .map_err(|_| Fault::BadRedirect)?;
 
+    let mut waited = Duration::ZERO;
     for _ in 0..=MOST_REDIRECTS {
         let url = request.url().clone();
         if !matches!(url.scheme(), "http" | "https") {
@@ -718,7 +771,9 @@ async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
         let slot = net.limiter().acquire(&url).await;
         let slot = slot.map_err(|_| Fault::BadRedirect)?;
         let reply = slot.offer(net.send_once(request, allowed));
+        let since = Instant::now();
         let reply = timeout(loader.patience, reply).await;
+        waited += since.elapsed();
         let mut reply = reply
             .map_err(|_| Fault::Silent)?
             .map_err(|error| fault(&error))?;
@@ -746,7 +801,9 @@ async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
 
         let mut left = range.end - range.start;
         while left > 0 {
+            let since = Instant::now();
             let chunk = timeout(loader.patience, reply.chunk()).await;
+            waited += since.elapsed();
             let chunk = match chunk {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Err(error)) if is_silence(&error) => return Err(Fault::Silent.into()),
@@ -758,7 +815,8 @@ async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
                 if let Some(limit) = &loader.limit {
                     limit.take(bytes.len() as u64).await;
                 }
-                tell(loader, order, What::Bytes(bytes.to_vec())).await?;
+                let bytes = What::Bytes(bytes.to_vec(), std::mem::take(&mut waited));
+                tell(loader, order, bytes).await?;
             }
             left -= some as u64;
         }
@@ -879,7 +937,7 @@ mod tests {
         fn deliver(&mut self, order: &Order, took: Duration) {
             self.now += took;
             let length = bytes(order);
-            self.say(order, What::Bytes(vec![0; length as usize]));
+            self.say(order, What::Bytes(vec![0; length as usize], took));
             self.say(order, What::Done);
             for (block, _, is_last) in std::mem::take(&mut self.swarm.output.writes) {
                 if is_last {
@@ -954,6 +1012,96 @@ mod tests {
         }
     }
 
+    /// Four web seeds that send a byte every half a second, and one that waits.
+    /// The time for those bytes counts if `is_their_fault`. Returns how long
+    /// it was until the fifth one was asked, if it was within ten minutes.
+    fn wait_for_a_place(stage: &mut Stage, is_their_fault: bool) -> Option<(Duration, Order)> {
+        let slow = stage.settle();
+        assert_eq!(slow.len(), MOST_LOADING);
+        for _ in 0..1200 {
+            stage.now += ms(500);
+            let waited = ms(if is_their_fault { 500 } else { 0 });
+            for order in &slow {
+                stage.say(order, What::Bytes(vec![0], waited));
+            }
+            if let Some(order) = stage.settle().pop() {
+                return Some((stage.now, order));
+            }
+        }
+        None
+    }
+
+    const FIVE: [&str; 5] = [
+        "http://a.example/t",
+        "http://b.example/t",
+        "http://c.example/t",
+        "http://d.example/t",
+        "http://good.example/t",
+    ];
+
+    #[test]
+    fn four_that_send_next_to_nothing_do_not_keep_a_good_one_out() {
+        let pieces = 128;
+        let mut stage = Stage::new(pieces, &FIVE, public());
+        let (waited, order) = wait_for_a_place(&mut stage, true).expect("a place");
+        assert_eq!(waited, Timing::default().request);
+        assert_eq!(order.url.host_str(), Some("good.example"));
+        // Only one had to go.
+        assert_eq!(stage.rest(0), Some((Fault::Slow, ms(15_000))));
+        assert_eq!(stage.seeds.count_loading(), MOST_LOADING);
+
+        // From then on the good one is asked again and again until it has
+        // given everything, though the others come back.
+        let mut open = vec![order];
+        for _ in 0..1000 {
+            stage.now += ms(1000);
+            for order in std::mem::take(&mut open) {
+                if order.url.host_str() == Some("good.example") {
+                    stage.deliver(&order, ms(0));
+                } else {
+                    stage.say(&order, What::Bytes(vec![0], ms(1000)));
+                    open.push(order);
+                }
+            }
+            open.extend(stage.settle());
+            if stage.swarm.is_complete() {
+                break;
+            }
+        }
+        assert!(
+            stage.swarm.is_complete(),
+            "{:#?}",
+            stage.seeds.infos(stage.now)
+        );
+    }
+
+    #[test]
+    fn time_that_is_not_the_servers_fault_does_not_count_against_it() {
+        let mut stage = Stage::new(128, &FIVE, public());
+        assert!(wait_for_a_place(&mut stage, false).is_none());
+    }
+
+    #[test]
+    fn a_slow_one_goes_on_while_nobody_waits_for_its_place() {
+        let mut stage = Stage::new(128, &FIVE[..4], public());
+        assert!(wait_for_a_place(&mut stage, true).is_none());
+        assert_eq!(stage.seeds.count_loading(), MOST_LOADING);
+    }
+
+    #[test]
+    fn one_cannot_rest_on_what_it_sent_at_first() {
+        let stretch = ms(60_000);
+        let mut pace = Pace::default();
+        pace.add(100 * LEAST, stretch, stretch);
+        assert!(!pace.is_slow);
+        pace.add(LEAST - 1, stretch - ms(1), stretch);
+        assert!(!pace.is_slow);
+        pace.add(0, ms(1), stretch);
+        assert!(pace.is_slow);
+        pace.add(LEAST, stretch, stretch);
+        assert!(!pace.is_slow);
+    }
+
     #[test]
     fn a_rest_doubles_and_ends_when_something_comes() {
         let mut stage = Stage::new(100, &["http://h.example/t"], public());
@@ -997,7 +1145,7 @@ mod tests {
         ] {
             let mut stage = Stage::new(100, &["http://h.example/t"], public());
             let order = stage.order();
-            stage.say(&order, What::Bytes(vec![0; PIECE as usize]));
+            stage.say(&order, What::Bytes(vec![0; PIECE as usize], ms(1)));
             let asked = Duration::from_secs(asked);
             stage.say(&order, What::Failed(busy, Some(asked)));
             stage.now += ms(5000);
@@ -1014,7 +1162,7 @@ mod tests {
         stage.seeds.close(&mut stage.swarm);
         let new = stage.order();
         assert_ne!((old.number, old.key), (new.number, new.key));
-        stage.say(&old, What::Bytes(vec![0; 100]));
+        stage.say(&old, What::Bytes(vec![0; 100], ms(1)));
         stage.say(&old, What::Failed(Fault::OtherSize, None));
         let info = stage.seeds.infos(stage.now).remove(0);
         assert_eq!((info.state, info.downloaded), (WebSeedState::Loading, 0));
@@ -1083,6 +1231,84 @@ mod tests {
         // A public name does not become one of the house by being a tracker.
         assert_eq!(allows(&rule, "http://t.example/t"), Some(false));
         assert_eq!(allows(&rule, "http://h.example/t"), Some(false));
+    }
+
+    /// Lets so little through at a time that it takes longer than the server.
+    #[derive(Debug)]
+    struct Steps(Duration);
+
+    impl Throttle for Steps {
+        fn take(&self, _: u64) -> crate::session::Taken<'_> {
+            Box::pin(tokio::time::sleep(self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_wait_for_the_server_is_counted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("an address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("a connection");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.expect("a request"));
+            }
+            let length = 4 * PIECE;
+            let last = length - 1;
+            let whole = length + PIECE;
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{last}/{whole}\r\n\
+                Content-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            let mut reply = head.into_bytes();
+            reply.resize(reply.len() + length as usize, 0);
+            socket.write_all(&reply).await.expect("a reply");
+        });
+        let link = format!("http://{address}/t");
+        let rule = Rule::new(true, [""; 0]);
+        let mut stage = Stage::new(4, &[&link], rule.clone());
+        let order = stage.order();
+        let (owner, mut news) = mpsc::channel(99);
+        let net = Net::new(&NetConfig::default()).expect("a client");
+        let (for_slot, for_limit) = (ms(200), ms(20));
+        let loader = Loader {
+            net: net.clone(),
+            rule,
+            limit: Some(Arc::new(Steps(for_limit))),
+            patience: Duration::from_secs(30),
+            owner,
+        };
+
+        let since = Instant::now();
+        let mut slots = Vec::new();
+        for _ in 0..net.limiter().max_per_host() {
+            let slot = net.limiter().acquire(&order.url).await;
+            slots.push(slot.expect("a slot"));
+        }
+        let release = async {
+            tokio::time::sleep(for_slot).await;
+            drop(slots);
+        };
+        let (end, ()) = tokio::join!(fetch(&loader, &order), release);
+        assert!(end.is_ok());
+        let all = since.elapsed();
+        drop(loader);
+        let (mut steps, mut length, mut counted) = (0, 0, Duration::ZERO);
+        while let Some((_, FromPeer::Web(news))) = news.recv().await {
+            if let What::Bytes(bytes, waited) = news.what {
+                steps += 1;
+                length += bytes.len() as u64;
+                counted += waited;
+            }
+        }
+        assert_eq!(length, bytes(&order));
+        // However long each of these took, they were one after another.
+        assert!(counted > Duration::ZERO);
+        assert!(
+            counted + for_slot + for_limit * steps <= all,
+            "{counted:?} of {all:?}"
+        );
+        server.await.expect("a server");
     }
 
     #[tokio::test]

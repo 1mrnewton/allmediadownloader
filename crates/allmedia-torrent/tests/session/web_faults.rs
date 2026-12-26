@@ -184,6 +184,30 @@ async fn one_that_goes_silent_in_the_middle_is_not_cut_off() {
 }
 
 #[tokio::test]
+async fn four_that_trickle_do_not_keep_a_good_one_out() {
+    let torrent = Torrent::single("t", 64 * KIB, 8192 * KIB);
+    let pause = Duration::from_millis(50);
+    let slow = WebServer::of(&torrent, move |_, _| Does::Trickle(pause)).await;
+    let good = WebServer::good(&torrent).await;
+    let mut links: Vec<String> = (0..4).map(|at| slow.link(&format!("/t?{at}"))).collect();
+    links.push(good.link("/t"));
+    let mut config = web_config();
+    config.timing.request = Duration::from_secs(1);
+    let folder = Folder::new();
+    let session = Session::start(config).await.unwrap();
+    let handle = session.add(web_request(&torrent, &folder, &links)).unwrap();
+    // All that the four do not hold. The picker gives that to others as well,
+    // but takes its time.
+    until_web(&handle, 4, "at work", |web| {
+        web.downloaded >= 4 * 1024 * KIB as u64
+    })
+    .await;
+    slow.stop();
+    good.stop();
+    stop([session]).await;
+}
+
+#[tokio::test]
 async fn one_that_sends_a_bad_piece_gets_another_chance() {
     let torrent = torrent();
     let server = WebServer::of(&torrent, |number, _| match number {
