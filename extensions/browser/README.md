@@ -266,11 +266,12 @@ One video is listed more than once:
    same goes for "quality", "rendition", "layer" and the like, for `/v/video1`, `/v/1/video1`, `/v/1/video2`, and for
    `/v/video2`, `/v/1/video1`, `/v/1/audio1`, where `/v/1/video1` is sent.
    A folder with a word that nobody knows makes another video of such a name if
-   the path has nothing else, or only a size or one digit behind the name, or a
-   bitrate or a short word before it: `/v/track-1`, `/v/streams/track-1`, or
-   `/v/streams/track-1/720p`, or `/v/streams/lo/track-1`,
-   `/v/streams/hi/track-1`. With `/v/streams/track-1/128` or
-   `/v/streams/720p/track-1` it is one video.
+   the path has nothing else, or only a size, a number of one or two digits or a
+   word such as "audio" or "index" behind the name, or a bitrate or a short word
+   before it: `/v/track-1`, `/v/streams/track-1`, or `/v/streams/track-1/720p`,
+   `/v/streams/track-1/10`, `/v/streams/track-1/audio`, or
+   `/v/streams/lo/track-1`, `/v/streams/hi/track-1`. With
+   `/v/streams/track-1/128` or `/v/streams/720p/track-1` it is one video.
 10. A number may count the qualities or the videos. `/hls/10` beside `/hls/1234`
     is taken for the next video, and only one digit for a quality. `/v/film_2`
     after `/v/film` and `/v/film_2500` is taken for the next film.

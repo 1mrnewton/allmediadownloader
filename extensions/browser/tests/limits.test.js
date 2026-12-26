@@ -74,6 +74,8 @@ const LAYOUTS = [
   [9, "/v/video2 /v/1/video1 /v/1/audio1", 2, "/v/1/video1"],
   [9, "/v/track-1 /v/streams/track-1", 2, "/v/streams/track-1"],
   [9, "/v/track-1 /v/streams/track-1/720p", 2, "/v/track-1"],
+  [9, "/v/track-1 /v/streams/track-1/10", 2, "/v/track-1"],
+  [9, "/v/track-1 /v/streams/track-1/audio", 2, "/v/track-1"],
   [9, "/v/track-1 /v/streams/lo/track-1 /v/streams/hi/track-1", 3, "/v/streams/hi/track-1"],
   [10, "/hls/1234 /hls/10", 2, "/hls/10"],
   [10, "/v/film /v/film_2500 late /v/film_2", 2, "/v/film_2"],
