@@ -2021,6 +2021,27 @@ mod interrupted {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_went_away_before_the_stop_is_named() {
+        let server = slow_server(16 * MIB).await;
+        let sandbox = Sandbox::new("stop-folder-gone");
+        let out = sandbox.path("out");
+        let args = ["get", server.url().as_str()].map(str::to_owned);
+        let child = sandbox.command(&args).spawn().unwrap();
+        until("some data", || {
+            server.state.bytes_served.load(Ordering::SeqCst) > MIB as u64
+        })
+        .await;
+        std::fs::remove_dir_all(&out).unwrap();
+        interrupt(&child);
+        let ran = finish(child).stopped();
+        let folder = format!("Stopped. The folder {} ", out.display());
+        assert!(ran.err.contains(&folder), "{}", ran.err);
+        server.set_chunk_delay("/file.bin", Duration::ZERO);
+        sandbox.run(&args).ok();
+        assert!(std::fs::read(out.join("file.bin")).unwrap() == *server.body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn cancelling_before_the_start_leaves_nothing() {
         // A server that accepts and never answers.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

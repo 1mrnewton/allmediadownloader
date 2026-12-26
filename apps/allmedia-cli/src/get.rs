@@ -88,6 +88,7 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     let events = core.subscribe();
     let limit = args.limit.unwrap_or(0);
     let mut run = Run {
+        had_folder: dest.folder().is_dir(),
         core,
         stopped: false,
         unsaved: None,
@@ -174,6 +175,9 @@ struct Run {
     flow: Flow,
     /// Some of the file was there, now or from an earlier run.
     had_data: bool,
+    /// The folder to save into was there at some time. One that isn't is
+    /// made when the download starts.
+    had_folder: bool,
     last_draw: Option<Instant>,
 }
 
@@ -244,6 +248,7 @@ impl Run {
                         continue;
                     };
                     self.had_data |= p.downloaded > 0;
+                    self.had_folder |= p.downloaded > 0;
                     if let Some(before) = saved
                         && let Some(lost) = started_over(before, p)
                     {
@@ -326,6 +331,16 @@ impl Run {
                 let folder = self.dest.folder().display();
                 self.screen.say(format_args!(
                     "Stopped. The folder {folder} isn't there now. {next}"
+                ));
+            }
+            // It went away in the middle of the download, and what was
+            // downloaded with it.
+            _ if left == Left::Nothing && self.had_folder && !self.dest.folder().is_dir() => {
+                let folder = self.dest.folder().display();
+                self.screen.say(format_args!(
+                    "Stopped. The folder {folder} is gone, so nothing could be kept, and the \
+                     same command starts over. If the folder is on a disk that is not \
+                     connected, connect that first."
                 ));
             }
             Some(why) if left == Left::There || was_running => self.screen.say(format_args!(
