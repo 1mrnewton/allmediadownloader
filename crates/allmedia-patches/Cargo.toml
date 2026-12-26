@@ -23,6 +23,12 @@ tracing.workspace = true
 
 [dev-dependencies]
 allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
+# For the server with TLS of `allmedia-engine`'s tests.
+h2 = "0.4"
+http = "1"
+ring.workspace = true
+rustls.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]
