@@ -401,6 +401,18 @@ test("the next video of a series gets its own qualities, also where they come la
   expect((await play(elsewhere, SOON, SOON, 60_000, 45_000))[1]).toBe(`${HOME}/v/film-2.m3u8`);
 });
 
+test("two masters of a series, both loaded before any quality", async () => {
+  for (const [one, two] of [["film-1", "film-2"], ["quality-1", "quality-2"], ["film-1-master", "film-2-master"]]) {
+    for (const word of ["source", "chunked"]) {
+      for (const folder of ["", "/v"]) {
+        const urls = [one, two].map((name) => `${folder}/${name}.m3u8`);
+        for (const name of [one, two]) for (const quality of [word, "720p"]) urls.push(`${folder}/hls/${name}/${quality}.m3u8`);
+        expect([urls, (await play(urls, SOON, SOON, SOON, SOON, SOON))[1]]).toEqual([urls, HOME + urls[1]]);
+      }
+    }
+  }
+});
+
 describe("the button keeps to the master where its qualities are entries of their own", () => {
   test.each(["/lists/42", "/video/42", "/media/42", "/v2/42", "/api/v1/master", "/video/master"])("%s", async (name) => {
     const urls = [`${name}.m3u8`, "/hls/42/720p.m3u8", "/hls/42/1080p.m3u8", "/hls/42/480p.m3u8"];

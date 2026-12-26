@@ -329,7 +329,8 @@ const isPieceOfStream = (tab, frame) => tab.pieces.includes(frame) || manifestsO
  */
 function ofNext(masters, url) {
   if (!masters.some(({ entry, parts }) => parts.some((one) => isLikeOfNext(entry.url, one, url)))) return undefined;
-  return masters.findLast(({ entry }) => sharedName(entry.url, url));
+  // The first, for "hls/film-1/source" may be an entry as well, and has its name in common with "hls/film-2/source".
+  return masters.find(({ entry }) => sharedName(entry.url, url));
 }
 
 /**
