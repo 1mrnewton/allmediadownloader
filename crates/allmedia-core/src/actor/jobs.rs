@@ -200,6 +200,55 @@ impl Actor {
         Ok(())
     }
 
+    /// Another folder for a job that has nothing on disk yet.
+    pub(super) async fn set_folder(&mut self, id: JobId, folder: PathBuf) -> Result<(), CoreError> {
+        if !folder.is_absolute() {
+            return Err(CoreError::InvalidFolder(folder));
+        }
+        let entry = self.visible_mut(id)?;
+        if entry.rec.state == JobState::Completed {
+            return Err(CoreError::NotAllowed(
+                "this download is complete, and its file stays where it is",
+            ));
+        }
+        // It was given back, with the name, by a job that had nothing in it.
+        let had_place = entry.rec.dest.is_some();
+        let has_begun = had_place
+            && (entry.run.is_some()
+                || !entry.meta.released
+                || entry.rec.downloaded > 0
+                || entry.out_of_reach().is_some());
+        if has_begun {
+            return Err(CoreError::NotAllowed(
+                "this download has begun, and stays in its folder",
+            ));
+        }
+        if entry.folder() == folder {
+            return Ok(());
+        }
+        // An older place that is written late would undo this.
+        if self.unsaved.has(id, Part::Destination) {
+            return Err(CoreError::NotAllowed(
+                "the download list can't be saved at the moment",
+            ));
+        }
+        self.store.set_folder(id, folder.clone()).await?;
+        let entry = self.visible_mut(id)?;
+        entry.rec.dir = folder;
+        if let Some(old) = entry.rec.dest.take() {
+            entry.meta.released = false;
+            let had_parts = entry.rec.resume.take().is_some();
+            entry.read_ranges();
+            self.save_meta(id).await;
+            if had_parts {
+                self.save(id, Part::Progress).await;
+                remove_work_folder(work_path(&old, id)).await;
+            }
+        }
+        self.announce(id);
+        Ok(())
+    }
+
     pub(super) async fn remove(&mut self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
         let entry = self.visible_mut(id)?;
         match &mut entry.run {

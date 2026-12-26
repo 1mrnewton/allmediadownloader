@@ -267,6 +267,20 @@ impl Store {
             .await
     }
 
+    /// Records another folder for a job that has no file yet. A destination
+    /// that was chosen for it is forgotten: it was in the old folder.
+    pub async fn set_folder(&self, id: JobId, dir: PathBuf) -> Result<(), StoreError> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE jobs SET dir = ?2, dest = NULL, updated_at = ?3 WHERE id = ?1",
+                    params![id.to_string(), path_str(&dir), now_ms()],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Saves progress for several jobs in one transaction (one disk sync).
     pub async fn save_progress(
         &self,

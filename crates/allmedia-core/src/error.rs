@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, path::PathBuf};
 
 use allmedia_settings::Invalid;
 use allmedia_store::{JobId, StoreError};
@@ -34,6 +34,9 @@ pub enum CoreError {
     },
     /// A setting can't have this value ([`crate::CoreHandle::change_setting`]).
     InvalidSetting(Invalid),
+    /// A download can't go to this folder ([`crate::CoreHandle::set_folder`]):
+    /// it isn't a whole path.
+    InvalidFolder(PathBuf),
     NoSuchJob(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a
     /// completed download).
@@ -73,6 +76,9 @@ impl fmt::Display for CoreError {
             Self::InvalidItems(e) => f.write_str(e),
             Self::TooManyItems { max } => write!(f, "choose no more than {max} items"),
             Self::InvalidSetting(e) => e.fmt(f),
+            Self::InvalidFolder(folder) => {
+                write!(f, "{} isn't a whole path to a folder", folder.display())
+            }
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::NotAllowed(why) => f.write_str(why),
             Self::SomeRefused {

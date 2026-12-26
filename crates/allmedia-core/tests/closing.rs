@@ -72,6 +72,12 @@ fn every_call(core: &CoreHandle, id: JobId, link: &str) -> Vec<(&'static str, Ca
             ),
         ),
         (
+            "set_folder",
+            call(core, move |core| async move {
+                core.set_folder(id, "/tmp/elsewhere").await
+            }),
+        ),
+        (
             "settings",
             call(core, |core| async move { core.settings().await }),
         ),

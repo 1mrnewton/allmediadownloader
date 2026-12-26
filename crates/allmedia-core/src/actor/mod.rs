@@ -31,7 +31,8 @@
 //!    changes only when something that is not the job's turns up there
 //!    before the job's own file is complete (`other_dest`, `reserve_place`
 //!    and the engine's numbering). The folder never changes, because the
-//!    parts are in it.
+//!    parts are in it; only a job that has nothing on disk can be given
+//!    another one, and loses `rec.dest` with that (`set_folder`).
 //!    What keeps the name from other processes is the partial file: it is
 //!    there from the moment the name is chosen, also for a download made of
 //!    parts, and no run goes without it. A job that stops with nothing in
@@ -466,6 +467,9 @@ impl Actor {
                 self.schedule().await;
                 let _ = reply.send(r);
             }
+            Command::SetFolder(id, folder, reply) => {
+                let _ = reply.send(self.set_folder(id, folder).await);
+            }
             Command::Settings(reply) => {
                 let _ = reply.send(self.preferences.saved().clone());
             }
@@ -836,6 +840,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             ranges: entry.ranges(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
+            folder: Some(entry.folder().to_owned()),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {
                 title: m.title.clone(),
                 index: m.path.last().copied().unwrap_or_default(),

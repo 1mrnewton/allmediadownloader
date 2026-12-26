@@ -437,6 +437,9 @@ pub struct JobDetails {
     /// The job's page has been read and the job, which is
     /// [`JobState::Paused`], waits for [`CoreHandle::choose`].
     pub awaiting_choice: bool,
+    /// The folder the file is in, or will be. [`CoreHandle::set_folder`]
+    /// changes it for a job that has not begun.
+    pub folder: Option<PathBuf>,
     /// The list this job is an item of.
     pub playlist: Option<PlaylistPlace>,
     /// When the download completed, in Unix milliseconds.
@@ -511,6 +514,7 @@ pub(crate) enum Command {
     },
     Choices(JobId, oneshot::Sender<Result<Inspection, CoreError>>),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
+    SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
     Settings(oneshot::Sender<Arc<Settings>>),
     ChangeSetting(Change, oneshot::Sender<Result<(), CoreError>>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
@@ -739,6 +743,21 @@ impl CoreHandle {
     /// A job that doesn't wait is [`CoreError::NotAllowed`].
     pub async fn choose(&self, id: JobId, choice: Choice) -> Result<(), CoreError> {
         self.ask(|r| Command::Choose(id, choice, r)).await?
+    }
+
+    /// Has the file of a job go to another folder, which is made if it is not
+    /// there. Of a list that waits for a choice it is the folder for all of
+    /// its items. When this returns, it is saved, and told with
+    /// [`CoreEvent::Changed`] ([`JobDetails::folder`]).
+    ///
+    /// Only for a job that has not begun to write: one that waits for a
+    /// choice or in the queue, is still being read, or was paused or has
+    /// failed with nothing on disk. Any other is refused with
+    /// [`CoreError::NotAllowed`], and neither its file nor its parts move.
+    /// [`CoreError::InvalidFolder`]: `folder` is not a whole path.
+    pub async fn set_folder(&self, id: JobId, folder: impl Into<PathBuf>) -> Result<(), CoreError> {
+        let folder = folder.into();
+        self.ask(|r| Command::SetFolder(id, folder, r)).await?
     }
 
     /// The settings as they are saved. What the app gave in its

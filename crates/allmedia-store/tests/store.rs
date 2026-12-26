@@ -297,3 +297,22 @@ async fn any_kind_of_damage_skips_only_that_job() {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
+
+#[tokio::test]
+async fn another_folder_takes_the_place_of_a_destination() {
+    let store = Store::in_memory().unwrap();
+    let job = JobRecord::new("https://a.test/file.zip", "/dl");
+    let id = job.id;
+    store.insert_job(job).await.unwrap();
+    store.set_folder(id, "/other".into()).await.unwrap();
+    let got = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!((got.dir, got.dest), (PathBuf::from("/other"), None));
+
+    let dest = PathBuf::from("/other/file.zip");
+    let name = "file.zip".to_owned();
+    store.set_destination(id, name.clone(), dest).await.unwrap();
+    store.set_folder(id, "/third".into()).await.unwrap();
+    let got = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!((got.dir, got.dest), (PathBuf::from("/third"), None));
+    assert_eq!(got.filename, Some(name));
+}
