@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use allmedia_net::{
-    Method, Net, NetResponse, RequestBuilder, decode_text,
+    Method, Net, NetError, NetResponse, RequestBuilder, SendOptions, decode_text,
     header::{CONTENT_TYPE, HeaderValue},
 };
 use serde::de::DeserializeOwned;
@@ -143,9 +143,10 @@ impl ExtractCx {
     /// them, and neither do requests made with [`ExtractCx::net`] directly.
     /// Headers that [`ExtractCx::forwards`] refuses are dropped.
     ///
-    /// When the link's own server redirects such a request to another
-    /// origin, the HTTP client takes `Cookie` and `Authorization` out and
-    /// writes a `Referer` of its own; other headers go along.
+    /// When a redirect takes such a request to another origin, they are all
+    /// left behind, and a redirect back does not bring them again. Of the
+    /// headers the request sets itself, `Referer` and those that
+    /// [`is_credential`](allmedia_net::is_credential) recognises stay behind.
     pub fn with_link_headers(&self, link: &Url, headers: &[(String, String)]) -> ExtractCx {
         let headers: Vec<_> = headers
             .iter()
@@ -189,7 +190,7 @@ impl ExtractCx {
         headers: &[(&str, &str)],
     ) -> Result<NetResponse, ExtractError> {
         let request = self.with_headers(self.net.get(url.clone()), url, headers);
-        Ok(self.net.send_builder(request).await?)
+        Ok(send(&self.net, request).await?)
     }
 
     /// Like [`ExtractCx::get`], but returns the reply whatever its status, for
@@ -203,7 +204,7 @@ impl ExtractCx {
         headers: &[(&str, &str)],
     ) -> Result<NetResponse, ExtractError> {
         let request = self.with_headers(self.net.get(url.clone()), url, headers);
-        Ok(self.net.send_builder_any(request).await?)
+        Ok(send_any(&self.net, request).await?)
     }
 
     /// Asks for the headers of a file and not for the file. For a server that
@@ -216,7 +217,7 @@ impl ExtractCx {
     ) -> Result<NetResponse, ExtractError> {
         let request = self.net.request(Method::HEAD, url.clone());
         let request = self.with_headers(request, url, headers);
-        Ok(self.net.send_builder(request).await?)
+        Ok(send(&self.net, request).await?)
     }
 
     /// Sends a POST with extra headers and a body. The caller reads the
@@ -233,7 +234,7 @@ impl ExtractCx {
             .request(Method::POST, url.clone())
             .body(body.into());
         let request = self.with_headers(request, url, headers);
-        Ok(self.net.send_builder(request).await?)
+        Ok(send(&self.net, request).await?)
     }
 
     /// Like [`ExtractCx::post`], but returns the reply whatever its status.
@@ -249,7 +250,7 @@ impl ExtractCx {
             .request(Method::POST, url.clone())
             .body(body.into());
         let request = self.with_headers(request, url, headers);
-        Ok(self.net.send_builder_any(request).await?)
+        Ok(send_any(&self.net, request).await?)
     }
 
     /// POSTs `body` as JSON and parses the JSON reply.
@@ -333,18 +334,19 @@ impl ExtractCx {
     }
 
     /// Adds a request's own headers, and those of the user's link if the
-    /// request goes to its origin.
+    /// request goes to its origin. The options keep them there.
     fn with_headers(
         &self,
         mut request: RequestBuilder,
         url: &Url,
         headers: &[(&str, &str)],
-    ) -> RequestBuilder {
+    ) -> Prepared {
+        let mut options = SendOptions::new();
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
         let Some(link) = self.link.as_ref().filter(|l| l.origin == url.origin()) else {
-            return request;
+            return (request, options);
         };
         for (name, value) in &link.headers {
             let name = name.trim();
@@ -353,10 +355,24 @@ impl ExtractCx {
                 .any(|(own, _)| own.eq_ignore_ascii_case(name))
             {
                 request = request.header(name, value);
+                options = options.for_origin([name]);
             }
         }
-        request
+        (request, options)
     }
+}
+
+/// A request, and how it is to be sent.
+type Prepared = (RequestBuilder, SendOptions);
+
+/// See [`Net::send`].
+async fn send(net: &Net, (request, options): Prepared) -> Result<NetResponse, NetError> {
+    net.send_with(request.build()?, &options).await
+}
+
+/// See [`Net::send_any`].
+async fn send_any(net: &Net, (request, options): Prepared) -> Result<NetResponse, NetError> {
+    net.send_any_with(request.build()?, &options).await
 }
 
 #[cfg(test)]
@@ -382,6 +398,7 @@ mod tests {
         let to = url(to);
         let request = cx
             .with_headers(cx.net.get(to.clone()), &to, own)
+            .0
             .build()
             .expect("request");
         request
