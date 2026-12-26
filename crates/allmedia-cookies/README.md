@@ -134,13 +134,17 @@ instead. A domain belongs to many if it is
   network. `localhost` is the exception.
 - `ac`, `co`, `com`, `edu`, `gob`, `gouv`, `gov`, `mil`, `net`, `nom`, `org` or
   `sch` under a country's two letters: `co.uk`, `com.gh`.
-- `go`, `ne` or `or` in the countries that use them that way: `ci`, `cr`, `id`,
-  `jp`, `ke`, `kr`, `th`, `tz`, `ug`.
+- `go`, `ne` or `or`, each in the countries that use it that way. `go` under
+  `ci`, `cr`, `id`, `jp`, `ke`, `kr`, `th`, `tj`, `tz` and `ug`; `ne` under
+  `jp`, `ke`, `kr`, `tz` and `ug`; `or` under `at`, `bi`, `ci`, `cr`, `id`,
+  `jp`, `ke`, `kr`, `mu`, `th`, `tz` and `ug`. Checked against the list on
+  2026-12-26.
 
 **What it misses**: regions and towns (`tokyo.jp`, `oslo.no`, `k12.ca.us`),
-less common words (`info.pl`), countries that are not written in two Latin
-letters, and services that give each customer a name (`github.io`,
-`blogspot.com`, `herokuapp.com`). A cookie for all hosts of one of these would
+among them the provinces of Italy and the states of the USA (`go.it`, `or.it`,
+`ne.us`, `or.us` and all others), less common words (`info.pl`), countries that
+are not written in two Latin letters, and services that give each customer a
+name (`github.io`, `blogspot.com`, `herokuapp.com`). A cookie for all hosts of one of these would
 go to strangers. Browsers refuse such a cookie and have none to hand over, so it
 can only come from a file somebody made by hand. The other effect is that
 `sites()` lists the names under it as one site, and `remove_site` removes them

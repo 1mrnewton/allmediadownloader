@@ -80,9 +80,14 @@ fn is_public_suffix(host: &str) -> bool {
         "ac" | "co" | "com" | "edu" | "gob" | "gouv" | "gov" | "mil" | "net" | "nom" | "org"
         | "sch" => true,
         // Short enough to be somebody's own name elsewhere.
-        "go" | "ne" | "or" => matches!(
+        "go" => matches!(
             rest,
-            "ci" | "cr" | "id" | "jp" | "ke" | "kr" | "th" | "tz" | "ug"
+            "ci" | "cr" | "id" | "jp" | "ke" | "kr" | "th" | "tj" | "tz" | "ug"
+        ),
+        "ne" => matches!(rest, "jp" | "ke" | "kr" | "tz" | "ug"),
+        "or" => matches!(
+            rest,
+            "at" | "bi" | "ci" | "cr" | "id" | "jp" | "ke" | "kr" | "mu" | "th" | "tz" | "ug"
         ),
         _ => false,
     }
@@ -170,7 +175,7 @@ mod tests {
     fn names_shared_by_strangers_are_refused() {
         for written in [
             "com", ".com", "uk", "nas", "co.uk", ".co.uk", "com.gh", "Edu.GH", "com.au", "or.jp",
-            "go.ke",
+            "go.ke", "ne.jp", ".or.at", "or.bi", "or.mu", "go.tj",
         ] {
             assert_eq!(canonical(written), Err(Reason::PublicSuffix), "{written}");
         }
@@ -182,6 +187,10 @@ mod tests {
             "go.com",
             "a.co.uk",
             "or.example",
+            "a.or.at",
+            "go.at",
+            "ne.id",
+            "or.tj",
         ] {
             assert!(canonical(written).is_ok(), "{written}");
         }
@@ -239,6 +248,8 @@ mod tests {
             ("a.b.c.example.com", "example.com"),
             ("example.co.uk", "example.co.uk"),
             ("www.example.co.uk", "example.co.uk"),
+            ("www.example.or.at", "example.or.at"),
+            ("www.go.at", "go.at"),
             ("127.0.0.1", "127.0.0.1"),
             ("[::1]", "[::1]"),
             ("localhost", "localhost"),
