@@ -91,7 +91,7 @@ pub(crate) fn disguise(file: &Path) -> Option<Disguise> {
     if !promises_no_page(file) {
         return None;
     }
-    let (ext, head) = (extension(file), head(file).ok()?);
+    let (ext, head) = (extension(file), from_utf16(head(file).ok()?));
     // Of the media, `ts` is code as well.
     let is_never_text = NEVER_TEXT.contains(&&*ext) || (is_media(&ext) && ext != "ts");
     if is_page(&head) {
@@ -133,6 +133,21 @@ fn head(file: &Path) -> io::Result<Vec<u8>> {
     Ok(head)
 }
 
+/// A text in UTF-16 that says so in its first two bytes, as UTF-8. The same
+/// bytes, if they are anything else.
+fn from_utf16(head: Vec<u8>) -> Vec<u8> {
+    let unit = match head[..] {
+        [0xff, 0xfe, ..] => u16::from_le_bytes,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => return head,
+    };
+    let (units, _) = head[2..].as_chunks();
+    let mut units: Vec<u16> = units.iter().map(|bytes| unit(*bytes)).collect();
+    // The last letter can be cut off after its first half.
+    units.pop_if(|unit| (0xd800..0xdc00).contains(unit));
+    String::from_utf16(&units).map_or(head, String::into_bytes)
+}
+
 fn is_page(head: &[u8]) -> bool {
     let mut rest = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
     loop {
@@ -157,17 +172,14 @@ fn is_page(head: &[u8]) -> bool {
     })
 }
 
-/// Whether the file begins with text and nothing else. Every other file has
-/// one of the bytes that the standard above calls binary, most of them soon.
+/// Whether the file begins with text and nothing else, in whatever encoding:
+/// many servers have one of their own for French, Russian or Chinese. Those
+/// don't use the bytes that the standard above calls binary, and every other
+/// file has one of them, most of them soon.
 fn is_text(head: &[u8]) -> bool {
-    let is_utf8 = match std::str::from_utf8(head) {
-        Ok(_) => true,
-        // Only the last letter is cut off.
-        Err(e) => e.error_len().is_none(),
-    };
     let is_binary = |b: &u8| matches!(b, 0..=8 | 0x0b | 0x0e..=0x1a | 0x1c..=0x1f);
     // A PDF can be written in letters alone.
-    !head.is_empty() && is_utf8 && !head.iter().any(is_binary) && !has(head, b"%PDF-")
+    !head.is_empty() && !head.iter().any(is_binary) && !has(head, b"%PDF-")
 }
 
 fn has(head: &[u8], text: &[u8]) -> bool {
@@ -198,6 +210,12 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         test(&folder);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// As a file in UTF-16 begins, in the usual order of the bytes.
+    fn utf16le(text: &str) -> Vec<u8> {
+        let units = "\u{feff}".encode_utf16().chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect()
     }
 
     #[test]
@@ -232,6 +250,13 @@ mod tests {
         let long = [b"Not here. ".repeat(500), b"\0".into()].concat();
         // The last letter that is read is cut in half.
         let cut = [vec![b'x'; HEAD as usize - 1], "é".into()].concat();
+        // An answer in German, a page, and a text of which only half of the
+        // last letter is read.
+        let utf16 = utf16le("Größe unbekannt.\r\n");
+        let utf16_be: Vec<_> = utf16.chunks(2).flat_map(|u| [u[1], u[0]]).collect();
+        let utf16_page = utf16le("<html lang=\"de\">");
+        let utf16_cut = utf16le(&("xx".to_owned() + &"\u{1f512}".repeat(2000)));
+        let utf16_binary = [&utf16[..], b"\x01\x00"].concat();
         with_folder("text", |folder| {
             for (name, body, want) in [
                 ("a.zip", b"File not found.".as_slice(), text),
@@ -243,6 +268,21 @@ mod tests {
                 ("a.pdf", b"File not found.", text),
                 ("a.jpg", &long, text),
                 ("a.jpg", &cut, text),
+                // French, Russian and Chinese in encodings of their own, the
+                // last without one letter of ASCII.
+                ("a.zip", b"Fichier non trouv\xe9.", text),
+                ("a.zip", b"<pre>Fichier non trouv\xe9</pre>", text),
+                (
+                    "a.mp4",
+                    b"\xd4\xe0\xe9\xeb \xed\xe5 \xed\xe0\xe9\xe4\xe5\xed",
+                    text,
+                ),
+                ("a.rar", b"\xce\xc4\xbc\xfe\xb2\xbb\xb4\xe6\xd4\xda", text),
+                ("a.zip", &utf16, text),
+                ("a.zip", &utf16_be, text),
+                ("a.zip", &utf16_cut, text),
+                ("a.zip", &utf16_page, page),
+                ("a.csv", &utf16_page, page),
                 ("a.zip", b"<h2>Your link has expired</h2>", page),
                 ("a.csv", b"<h2>Your link has expired</h2>", page),
                 ("a.html", b"<h2>Your link has expired</h2>", None),
@@ -256,8 +296,13 @@ mod tests {
                 // These are what they say.
                 ("a.zip", b"", None),
                 ("a.zip", b"PK\x03\x04", None),
-                ("a.bz2", b"BZh91AY&SY\xe3\xd1", None),
-                ("a.mp3", b"\xff\xfb\x90d", None),
+                ("a.bz2", b"BZh91AY&SY\x19\x93\x9bk\0\0\0\x01", None),
+                ("a.mp3", b"\xff\xfb\x90d\0\x0f\xf0", None),
+                ("a.aac", b"\xff\xf1P@!?\xfc\xde\x02\0Lavc", None),
+                ("a.gz", b"\x1f\x8b\x08\x08\xb0O", None),
+                ("a.jpg", b"\xff\xd8\xff\xe0\0\x10JFIF", None),
+                ("a.mp3", b"\xff\xfe", None),
+                ("a.mp3", &utf16_binary, None),
                 ("a.pdf", b"%PDF-1.4\n1 0 obj", None),
                 ("a.mp4", b"\0\0\0\x20ftypisom", None),
             ] {

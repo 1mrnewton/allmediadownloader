@@ -1278,8 +1278,14 @@ async fn a_web_page_in_place_of_the_file_is_told_and_kept() {
         Page::new(path, "text/html", login).with_header("Content-Disposition", &disposition)
     };
     let html = |path, body: &str| Page::new(path, "text/html", body);
+    let latin = "text/html; charset=iso-8859-1";
+    let not_found = "\u{feff}Not found".encode_utf16();
+    let not_found: Vec<u8> = not_found.flat_map(u16::to_le_bytes).collect();
     let base = serve_pages(vec![
         html("/login.zip", login),
+        Page::new("/latin.zip", latin, b"Fichier non trouv\xe9."),
+        Page::new("/pre.zip", latin, b"<pre>Fichier non trouv\xe9</pre>"),
+        Page::new("/utf16.zip", "text/html; charset=utf-16", not_found),
         page("/video", "clip.mp4"),
         page("/page", "page.html"),
         html("/text.zip", "File not found."),
@@ -1300,6 +1306,9 @@ async fn a_web_page_in_place_of_the_file_is_told_and_kept() {
         ("video", "clip.mp4", Some("a web page")),
         ("page", "page.html", None),
         ("text.zip", "text.zip", Some("text")),
+        ("latin.zip", "latin.zip", Some("text")),
+        ("pre.zip", "pre.zip", Some("text")),
+        ("utf16.zip", "utf16.zip", Some("text")),
         ("meta.zip", "meta.zip", Some("a web page")),
         ("center.zip", "center.zip", Some("a web page")),
         ("h2.mp4", "h2.mp4", Some("a web page")),
