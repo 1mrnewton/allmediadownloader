@@ -5,7 +5,7 @@ use std::time::Duration;
 use allmedia_torrent::InfoHash;
 use allmedia_torrent::bencode::Item;
 use allmedia_torrent::session::{Error, PeerSource, TorrentRequest, TorrentState};
-use allmedia_torrent::storage::{MemoryStorage, Selection, Storage};
+use allmedia_torrent::storage::{DiskStorage, MemoryStorage, Selection, Storage};
 use tokio::time::Instant;
 
 use crate::storage_support::{Folder, Torrent};
@@ -190,8 +190,9 @@ async fn a_torrent_is_there_once_and_ends_once() {
     assert!(matches!(again, Err(Error::AlreadyAdded(_))), "{again:?}");
 
     let other = Torrent::single("other", 32 * KIB, 5);
-    let mut wrong = request(&other, &folder);
-    wrong.metainfo = metainfo(&Torrent::single("third", 32 * KIB, 6), &[]);
+    let storage = DiskStorage::open(folder.root(), &other.info, Selection::all()).unwrap();
+    let third = Torrent::single("third", 32 * KIB, 6);
+    let wrong = TorrentRequest::new(metainfo(&third, &[]), storage);
     assert!(matches!(session.add(wrong), Err(Error::OtherStorage)));
 
     let state = handle.stop().await.unwrap();
@@ -318,7 +319,8 @@ async fn a_private_torrent_takes_no_address_from_strangers() {
         ("pieces", Item::from(InfoHash::of(b"abc").as_bytes())),
         ("private", Item::from(1)),
     ]);
-    let bytes = Item::dict([("info", info)]).encode();
+    let tracker = Item::from("http://127.0.0.1:9/announce");
+    let bytes = Item::dict([("announce", tracker), ("info", info)]).encode();
     let metainfo = allmedia_torrent::Metainfo::from_bytes(&bytes).unwrap();
     let storage = MemoryStorage::new(metainfo.info(), Selection::all()).unwrap();
     let session = session().await;

@@ -33,7 +33,7 @@ use crate::dht::Dht;
 use crate::peer::{Block, Handshake};
 use crate::picker::PeerKey;
 use crate::tracker::{Announcer, Progress};
-use crate::{InfoHash, PeerId};
+use crate::{Info, InfoHash, PeerId, metainfo};
 
 /// News from peers that wait to be read. Each has 32 KiB at most.
 const EVENTS: usize = 64;
@@ -108,6 +108,8 @@ pub(super) enum News {
 pub(super) struct Work {
     pub(super) writes: Vec<(Block, Vec<u8>, bool)>,
     pub(super) reads: Vec<(PeerKey, Vec<Block>)>,
+    /// What is in the torrent, or why it is of no use.
+    pub(super) details: Option<Result<Box<Info>, metainfo::Error>>,
 }
 
 /// See the [module](self).
@@ -122,6 +124,8 @@ pub(super) struct Crowd {
     started: Instant,
     /// Peers are wanted.
     is_open: bool,
+    /// They will be in a moment, so nobody is told that we have left.
+    is_held: bool,
 
     /// None before the first check, and none after a failure.
     pub(super) swarm: Option<Swarm>,
@@ -194,6 +198,7 @@ impl Crowd {
             up: setup.up,
             started: Instant::now(),
             is_open: false,
+            is_held: false,
             swarm: None,
             peers_made: 0,
             wires: JoinSet::new(),
@@ -250,7 +255,7 @@ impl Crowd {
 
     /// Closes all connections and lets nobody in.
     pub(super) fn close(&mut self) -> Work {
-        self.is_open = false;
+        (self.is_open, self.is_held) = (false, false);
         self.place.open(false);
         // With the attempts go the connections that have come about and that
         // nobody has looked at yet.
@@ -263,6 +268,22 @@ impl Crowd {
             swarm.close_all(Why::Leaving);
         }
         self.settle(false)
+    }
+
+    /// To be called after [`close`](Self::close) if it will be open again in
+    /// a moment. Those who look for peers go on.
+    pub(super) fn hold(&mut self) {
+        self.is_held = true;
+    }
+
+    /// The torrent has turned out to be private. Whatever strangers have said
+    /// is forgotten, and none of them is asked again.
+    pub(super) fn make_private(&mut self) {
+        self.is_private = true;
+        self.dht = None;
+        self.dht_tasks = JoinSet::new();
+        self.place.show_dht(false);
+        self.addresses.keep(PeerSource::is_for_private);
     }
 
     // News.
@@ -361,6 +382,7 @@ impl Crowd {
             self.counters.wasted += counters.wasted;
             work.writes = output.writes;
             work.reads = output.reads;
+            work.details = output.details;
             for (key, address, id) in output.listening {
                 self.listens(key, address, id);
             }
@@ -674,21 +696,22 @@ impl Crowd {
         self.swarm.as_ref().is_some_and(Swarm::is_complete)
     }
 
-    /// True if there are few peers, and nobody that is worth dialling now.
+    /// True if there are few peers that are of use, and nobody that is worth
+    /// dialling now.
     fn is_hungry(&self) -> bool {
-        let Some(swarm) = &self.swarm else {
-            return false;
-        };
-        !swarm.is_complete()
-            && swarm.count() + self.dials.len() < FEW_PEERS.min(self.shared.max_peers)
-            && !self.has_candidate(swarm)
+        self.swarm.as_ref().is_some_and(|swarm| {
+            let few = FEW_PEERS.min(self.shared.max_peers);
+            !swarm.is_complete()
+                && (swarm.count() + self.dials.len() < few || swarm.needs_peers())
+                && !self.has_candidate(swarm)
+        })
     }
 
-    /// True if there is nobody at all, now or soon.
+    /// True if there is nobody at all who can help, now or soon.
     fn is_lonely(&self) -> bool {
         self.dials.is_empty()
             && self.is_hungry()
-            && self.swarm.as_ref().is_some_and(Swarm::is_empty)
+            && self.swarm.as_ref().is_some_and(Swarm::needs_peers)
     }
 
     /// True if there is an address that is worth dialling now.
@@ -706,7 +729,7 @@ impl Crowd {
     /// missing of the torrent, in bytes.
     pub(super) fn tell(&self, left: u64) {
         let wish = Wish {
-            active: self.is_open,
+            active: self.is_open || self.is_held,
             hungry: self.is_hungry(),
             lonely: self.is_lonely(),
             progress: Progress {

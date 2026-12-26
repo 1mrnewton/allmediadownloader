@@ -1,6 +1,7 @@
 //! What a session and a torrent are started with.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use allmedia_net::Net;
 use super::{Throttle, TorrentStorage};
 use crate::dht::AddressRules;
 use crate::picker::{Choker, Priority};
-use crate::{Metainfo, PeerId};
+use crate::{Magnet, Metainfo, PeerId};
 
 /// How a [`Session`](super::Session) is set up.
 #[derive(Debug, Clone)]
@@ -147,14 +148,16 @@ impl Default for Timing {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TorrentRequest {
-    /// The torrent, with its trackers.
-    pub metainfo: Metainfo,
-    /// Where its pieces are kept. Nobody else may write there meanwhile.
-    pub storage: TorrentStorage,
+    /// What it is.
+    pub source: TorrentSource,
     /// How much each file is wanted, in the order of
     /// [`Info::files`](crate::Info::files). Empty, the default, means that
     /// all of them are. What the storage was opened with is replaced by
     /// this.
+    ///
+    /// For a magnet link this counts only if it starts at once. If the
+    /// torrent turns out to have another number of files, it waits for the
+    /// choice after all.
     pub files: Vec<Priority>,
     /// What [`resume_state`](super::TorrentHandle::resume_state) or
     /// [`stop`](super::TorrentHandle::stop) gave the last time. Without it,
@@ -177,12 +180,55 @@ pub struct TorrentRequest {
     pub upload_slots: usize,
 }
 
+/// What a [`TorrentRequest`] knows of its torrent.
+#[derive(Debug, Clone)]
+pub enum TorrentSource {
+    /// Everything, from a `.torrent` file.
+    Known {
+        /// The torrent, with its trackers.
+        metainfo: Metainfo,
+        /// Where its pieces are kept. Nobody else may write there meanwhile.
+        storage: TorrentStorage,
+    },
+    /// A magnet link. The details come from peers. The link's trackers and
+    /// the peers in it are used.
+    Magnet {
+        /// The link.
+        link: Magnet,
+        /// Where the files go, if the download starts without another
+        /// question as soon as the details are here.
+        folder: Option<PathBuf>,
+    },
+}
+
 impl TorrentRequest {
     /// The whole torrent, without limits.
     pub fn new(metainfo: Metainfo, storage: impl Into<TorrentStorage>) -> Self {
-        Self {
+        Self::of(TorrentSource::Known {
             metainfo,
             storage: storage.into(),
+        })
+    }
+
+    /// A torrent of which only the link is known. Its details come from
+    /// peers. Then it waits for [`choose`](super::TorrentHandle::choose), and
+    /// before that nothing is written.
+    pub fn magnet(link: Magnet) -> Self {
+        Self::of(TorrentSource::Magnet { link, folder: None })
+    }
+
+    /// The same, but it starts by itself when the details are here, and its
+    /// files go into this folder. It is made if it is not there.
+    pub fn magnet_into(link: Magnet, folder: impl Into<PathBuf>) -> Self {
+        Self::of(TorrentSource::Magnet {
+            link,
+            folder: Some(folder.into()),
+        })
+    }
+
+    fn of(source: TorrentSource) -> Self {
+        Self {
+            source,
             files: Vec::new(),
             resume: Vec::new(),
             sequential: false,

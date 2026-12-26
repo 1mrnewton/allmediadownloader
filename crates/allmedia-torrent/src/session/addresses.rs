@@ -211,6 +211,11 @@ impl Addresses {
         self.entries.values().filter(is_same).count()
     }
 
+    /// Forgets the addresses of all other sources.
+    pub(super) fn keep(&mut self, is_welcome: impl Fn(PeerSource) -> bool) {
+        self.entries.retain(|_, entry| is_welcome(entry.source));
+    }
+
     /// How many of them have not been dialled yet.
     pub(super) fn waiting(&self, source: PeerSource) -> usize {
         let is_waiting = |entry: &&Entry| entry.source == source && entry.state == State::Idle;

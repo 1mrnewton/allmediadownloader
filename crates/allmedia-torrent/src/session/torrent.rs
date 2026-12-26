@@ -17,20 +17,71 @@ use super::handle::{Command, TorrentState, TorrentStats};
 use super::saved::Saved;
 use super::swarm::{Counters, Rules, Swarm};
 use super::{Error, TorrentStorage};
-use crate::Info;
 use crate::peer::Bitfield;
 use crate::peer_id::random_bytes;
-use crate::picker::Priority;
-use crate::storage::{self, Selection};
+use crate::picker::{PickerError, Priority};
+use crate::storage::{self, Layout, Selection};
+use crate::{Info, Metainfo};
 
 /// How often the time is looked at.
-const TICK: Duration = Duration::from_millis(250);
+pub(super) const TICK: Duration = Duration::from_millis(250);
+
+/// Looks at whether a torrent can be downloaded as the caller wants it.
+pub(super) fn check(
+    metainfo: &Metainfo,
+    storage: &TorrentStorage,
+    files: &[Priority],
+) -> Result<(), Error> {
+    let info = metainfo.info();
+    can_have_peers(metainfo)?;
+    if !is_for(storage.get().layout(), info) {
+        return Err(Error::OtherStorage);
+    }
+    pieces(info)?;
+    let (expected, actual) = (info.files().len(), files.len());
+    if actual != 0 && actual != expected {
+        return Err(PickerError::FileCount { expected, actual }.into());
+    }
+    Ok(())
+}
+
+/// Nobody but a tracker may name the peers of a private torrent.
+pub(super) fn can_have_peers(metainfo: &Metainfo) -> Result<(), Error> {
+    if metainfo.info().is_private() && metainfo.tracker_tiers().is_empty() {
+        return Err(Error::PrivateWithoutTracker);
+    }
+    Ok(())
+}
+
+/// The number of pieces, if peers can speak of so many.
+pub(super) fn pieces(info: &Info) -> Result<u32, Error> {
+    u32::try_from(info.piece_count()).map_err(|_| {
+        let error = PickerError::TooLarge {
+            pieces: info.piece_count(),
+            piece_length: info.piece_length(),
+        };
+        error.into()
+    })
+}
+
+/// True if a storage was made for this torrent, as far as can be seen.
+fn is_for(layout: &Layout, info: &Info) -> bool {
+    let files = info.files();
+    layout.piece_count() as usize == info.piece_count()
+        && layout.piece_size(0) == info.piece_size(0)
+        && layout.file_count() == files.len()
+        && files
+            .iter()
+            .enumerate()
+            .all(|(at, file)| layout.file_length(at) == file.length())
+}
 
 /// The ends of the channels that belong to the owner.
 pub(super) struct Channels {
     pub(super) commands: mpsc::Receiver<Command>,
     pub(super) stats: watch::Sender<TorrentStats>,
     pub(super) last_state: Arc<OnceLock<Vec<u8>>>,
+    pub(super) metainfo: Arc<OnceLock<Metainfo>>,
 }
 
 /// What a torrent is made of.
@@ -416,6 +467,9 @@ impl Torrent {
                         .map(|swarm| swarm.pieces().clone()),
                 );
             }
+            Command::Choose(_, _, answer) => {
+                let _ = answer.send(Err(Error::AlreadyStarted));
+            }
             // The loop has taken it.
             Command::Stop(_) => {}
         }
@@ -454,7 +508,7 @@ impl Torrent {
     /// picker learns what is new.
     fn choose(&mut self, choice: Choice) {
         if choice.files.len() != self.files.len() {
-            let error = crate::picker::PickerError::FileCount {
+            let error = PickerError::FileCount {
                 expected: self.files.len(),
                 actual: choice.files.len(),
             };

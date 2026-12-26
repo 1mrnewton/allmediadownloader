@@ -6,18 +6,25 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::Error;
 use super::addresses::PeerSource;
 use super::config::SeedLimit;
 use super::trackers::TrackerInfo;
-use crate::InfoHash;
+use super::{Error, TorrentStorage};
 use crate::peer::Bitfield;
 use crate::picker::Priority;
+use crate::{InfoHash, Metainfo};
 
 /// What a torrent is doing.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum TorrentState {
+    /// It came as a magnet link, and asks peers what is in it. It goes on
+    /// with that until it is stopped or paused, however long it takes.
+    GettingDetails(DetailsSearch),
+    /// The details are here ([`metainfo`](TorrentHandle::metainfo)), and it
+    /// waits for [`choose`](TorrentHandle::choose), without connections.
+    /// Nothing was written.
+    WaitingForChoice,
     /// It finds out which pieces are on the disk.
     Checking {
         /// The pieces about which it is known.
@@ -38,6 +45,27 @@ pub enum TorrentState {
     Stopped,
 }
 
+/// How far a torrent is with getting its details from peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DetailsSearch {
+    /// Nobody is connected.
+    NoPeers,
+    /// There are peers, but none that has the details and gives them.
+    PeersWithoutDetails {
+        /// How many are connected.
+        peers: usize,
+    },
+    /// Peers are asked.
+    Asking {
+        /// How many of them say that they have the details.
+        peers: usize,
+        /// How much has arrived, from 0 to 99. It can go back when somebody
+        /// has sent something false.
+        percent: u8,
+    },
+}
+
 /// How a torrent is doing. It is brought up to date four times a second.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -47,7 +75,7 @@ pub struct TorrentStats {
     /// True if every chosen file is complete, as far as is known: not before
     /// the first check.
     pub is_complete: bool,
-    /// All pieces of the torrent.
+    /// All pieces of the torrent; 0 as long as the details are not known.
     pub pieces: u32,
     /// The pieces that are there and good.
     pub pieces_have: u32,
@@ -159,6 +187,12 @@ pub(super) enum Command {
     Peers(oneshot::Sender<Vec<PeerInfo>>),
     Trackers(oneshot::Sender<Vec<TrackerInfo>>),
     Pieces(oneshot::Sender<Option<Bitfield>>),
+    /// Where the files go, and how much each is wanted.
+    Choose(
+        TorrentStorage,
+        Vec<Priority>,
+        oneshot::Sender<Result<(), Error>>,
+    ),
     Stop(oneshot::Sender<()>),
 }
 
@@ -175,6 +209,8 @@ pub struct TorrentHandle {
     pub(super) stats: watch::Receiver<TorrentStats>,
     /// The resume state at the end.
     pub(super) last_state: Arc<OnceLock<Vec<u8>>>,
+    /// Empty until the details are known.
+    pub(super) metainfo: Arc<OnceLock<Metainfo>>,
 }
 
 impl TorrentHandle {
@@ -186,6 +222,46 @@ impl TorrentHandle {
     /// How it is doing now.
     pub fn stats(&self) -> TorrentStats {
         self.stats.borrow().clone()
+    }
+
+    /// What is in the torrent, with its trackers. `None` as long as a torrent
+    /// that came as a magnet link gets its details.
+    ///
+    /// Keep [`Metainfo::to_bytes`]: with it the next run need not ask peers
+    /// again.
+    pub fn metainfo(&self) -> Option<&Metainfo> {
+        self.metainfo.get()
+    }
+
+    /// Waits until it is known what is in the torrent. There is no time
+    /// limit: peers that have the details can come at any time. How it is
+    /// going is in [`TorrentState::GettingDetails`]. An error says that the
+    /// torrent has failed, or was stopped before.
+    pub async fn details(&self) -> Result<&Metainfo, Error> {
+        self.wait_for(|stats| match &stats.state {
+            _ if self.metainfo.get().is_some() => Some(Ok(())),
+            TorrentState::Failed(error) => Some(Err(error.clone())),
+            TorrentState::Stopped => Some(Err(Error::Stopped)),
+            _ => None,
+        })
+        .await?;
+        self.metainfo.get().ok_or(Error::NoDetails)
+    }
+
+    /// Starts a torrent that [waits](TorrentState::WaitingForChoice) for it:
+    /// says where its files go, and how much each of them is wanted, in the
+    /// order of [`Info::files`](crate::Info::files). An empty list means that
+    /// all of them are.
+    ///
+    /// If this gives an error, the torrent goes on waiting.
+    pub async fn choose(
+        &self,
+        storage: impl Into<TorrentStorage>,
+        files: Vec<Priority>,
+    ) -> Result<(), Error> {
+        let storage = storage.into();
+        self.ask(|answer| Command::Choose(storage, files, answer))
+            .await?
     }
 
     async fn send(&self, command: Command) -> Result<(), Error> {
@@ -211,7 +287,8 @@ impl TorrentHandle {
         self.ask(Command::Pause).await
     }
 
-    /// Goes on after a pause, or tries again after a failure. The files that
+    /// Goes on after a pause, or tries again after a failure. A torrent that
+    /// waits for the choice of its files goes on waiting. The files that
     /// have changed since are checked again after a failure.
     pub async fn resume(&self) -> Result<(), Error> {
         self.ask(Command::Resume).await
@@ -219,7 +296,9 @@ impl TorrentHandle {
 
     /// Says how much each file is wanted, in the order of
     /// [`Info::files`](crate::Info::files). Comes back when the storage has
-    /// taken it over; if it could not, everything stays as it was.
+    /// taken it over; if it could not, everything stays as it was. Before the
+    /// torrent has started this is [`Error::NoDetails`]; see
+    /// [`choose`](Self::choose).
     pub async fn set_files(&self, files: Vec<Priority>) -> Result<(), Error> {
         self.ask(|answer| Command::SetFiles(files, answer)).await?
     }
@@ -265,7 +344,8 @@ impl TorrentHandle {
         self.ask(Command::Peers).await
     }
 
-    /// The trackers, in the order of the torrent.
+    /// The trackers, in the order of the torrent, and then the DHT if the
+    /// torrent uses it.
     pub async fn trackers(&self) -> Result<Vec<TrackerInfo>, Error> {
         self.ask(Command::Trackers).await
     }
@@ -291,6 +371,9 @@ impl TorrentHandle {
 
     /// Waits until every chosen file is complete. An error says that the
     /// torrent has failed, or was stopped before.
+    ///
+    /// This does not end by itself while the torrent waits for its details
+    /// or for the [choice](Self::choose).
     pub async fn downloaded(&self) -> Result<(), Error> {
         self.wait_for(|stats| match &stats.state {
             TorrentState::Failed(error) => Some(Err(error.clone())),

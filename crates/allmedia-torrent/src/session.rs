@@ -65,6 +65,7 @@ mod addresses;
 mod bans;
 mod config;
 mod crowd;
+mod details;
 mod dht;
 mod disk;
 mod error;
@@ -91,21 +92,22 @@ use tokio::task::JoinSet;
 
 pub use self::addresses::PeerSource;
 use self::bans::Bans;
-pub use self::config::{DhtSettings, SeedLimit, SessionConfig, Timing, TorrentRequest};
+pub use self::config::{
+    DhtSettings, SeedLimit, SessionConfig, Timing, TorrentRequest, TorrentSource,
+};
 use self::crowd::{Crowd, Setup, Shared};
+use self::details::{Seeker, Wanted};
 use self::disk::Places;
 pub use self::error::Error;
-pub use self::handle::{PeerInfo, TorrentHandle, TorrentState, TorrentStats};
+pub use self::handle::{DetailsSearch, PeerInfo, TorrentHandle, TorrentState, TorrentStats};
 use self::listener::Torrents;
 pub use self::place::TorrentStorage;
 pub use self::throttle::{Taken, Throttle};
 use self::torrent::{Channels, Options, Torrent, What};
 pub use self::trackers::{PeerFinder, TrackerInfo, TrackerState};
 use crate::dht::{Dht, DhtConfig, Stats};
-use crate::picker::PickerError;
-use crate::storage::Layout;
 use crate::tracker::{Announcer, Tiers};
-use crate::{Info, InfoHash, PeerId};
+use crate::{InfoHash, PeerId};
 
 /// Requests of handles that wait for the owner of a torrent.
 const COMMANDS: usize = 16;
@@ -252,19 +254,20 @@ impl Session {
     /// The same torrent can only be there once. It may come back after its
     /// [`stop`](TorrentHandle::stop) is done.
     pub fn add(&self, request: TorrentRequest) -> Result<TorrentHandle, Error> {
-        let info = request.metainfo.info();
-        let info_hash = info.info_hash();
-        if !is_for(request.storage.get().layout(), info) {
-            return Err(Error::OtherStorage);
-        }
-        let pieces = u32::try_from(info.piece_count()).map_err(|_| PickerError::TooLarge {
-            pieces: info.piece_count(),
-            piece_length: info.piece_length(),
-        })?;
-        let (expected, actual) = (info.files().len(), request.files.len());
-        if actual != 0 && actual != expected {
-            return Err(PickerError::FileCount { expected, actual }.into());
-        }
+        let (info_hash, tiers, pieces, is_private) = match &request.source {
+            TorrentSource::Known { metainfo, storage } => {
+                torrent::check(metainfo, storage, &request.files)?;
+                let info = metainfo.info();
+                let tiers = Tiers::shuffled(metainfo.tracker_tiers());
+                let pieces = torrent::pieces(info)?;
+                (info.info_hash(), tiers, pieces, info.is_private())
+            }
+            TorrentSource::Magnet { link, .. } => {
+                // As in the metainfo that will come of it.
+                let tiers = Tiers::shuffled(link.trackers().iter().map(|tracker| [tracker]));
+                (link.info_hash(), tiers, 0, false)
+            }
+        };
 
         let mut tasks = self.tasks();
         let Some(tasks) = tasks.as_mut() else {
@@ -276,59 +279,72 @@ impl Session {
         let (to_arrivals, arrivals) = mpsc::channel(ARRIVALS);
         let stats = watch::Sender::new(TorrentStats::new(TorrentState::Paused, pieces));
         let last_state = Arc::new(OnceLock::new());
+        let known = Arc::new(OnceLock::new());
         let handle = TorrentHandle {
             info_hash,
             commands: to_commands,
             stats: stats.subscribe(),
             last_state: last_state.clone(),
+            metainfo: known.clone(),
         };
         let place = self
             .torrents
             .enter(info_hash, handle.clone(), to_arrivals)
             .ok_or(Error::AlreadyAdded(info_hash))?;
-        let announcer = self.announcer(&request, info_hash)?;
         let channels = Channels {
             commands,
             stats,
             last_state,
+            metainfo: known,
         };
-        let is_paused = request.paused;
-        let info = request.metainfo.info().clone();
         let setup = Setup {
             info_hash,
-            is_private: info.is_private(),
+            is_private,
             peers: request.peers,
             down: request.down,
             up: request.up,
-            announcer,
+            announcer: self.announcer(tiers, info_hash)?,
             dht: tasks.dht.clone(),
         };
-        let what = What {
-            info,
-            storage: request.storage,
-            files: request.files,
-            resume: request.resume,
-            options: Options {
-                is_sequential: request.sequential,
-                seed_limit: request.seeding,
-                upload_slots: request.upload_slots,
-            },
+        let options = Options {
+            is_sequential: request.sequential,
+            seed_limit: request.seeding,
+            upload_slots: request.upload_slots,
         };
+        let is_paused = request.paused;
         // The caller may be on a thread of its own.
         let _runtime = self.runtime.enter();
         let crowd = Crowd::new(setup, self.shared.clone(), place, arrivals);
-        let torrent = Torrent::new(what, crowd, channels);
-        tasks.torrents.spawn(torrent.run(is_paused));
+        match request.source {
+            TorrentSource::Known { metainfo, storage } => {
+                let what = What {
+                    info: metainfo.info().clone(),
+                    storage,
+                    files: request.files,
+                    resume: request.resume,
+                    options,
+                };
+                let _ = channels.metainfo.set(metainfo);
+                let torrent = Torrent::new(what, crowd, channels);
+                tasks.torrents.spawn(torrent.run(is_paused));
+            }
+            TorrentSource::Magnet { link, folder } => {
+                let wanted = Wanted {
+                    link,
+                    folder,
+                    files: request.files,
+                    resume: request.resume,
+                    options,
+                };
+                let seeker = Seeker::new(wanted, crowd, channels);
+                tasks.torrents.spawn(seeker.run(is_paused));
+            }
+        }
         Ok(handle)
     }
 
     /// The client for the trackers of a torrent, if it has any.
-    fn announcer(
-        &self,
-        request: &TorrentRequest,
-        info_hash: InfoHash,
-    ) -> Result<Option<Announcer>, Error> {
-        let tiers = Tiers::shuffled(request.metainfo.tracker_tiers());
+    fn announcer(&self, tiers: Tiers, info_hash: InfoHash) -> Result<Option<Announcer>, Error> {
         if tiers.is_empty() {
             return Ok(None);
         }
@@ -400,16 +416,4 @@ impl Session {
     fn tasks(&self) -> MutexGuard<'_, Option<Tasks>> {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// True if a storage was made for this torrent, as far as can be seen.
-fn is_for(layout: &Layout, info: &Info) -> bool {
-    let files = info.files();
-    layout.piece_count() as usize == info.piece_count()
-        && layout.piece_size(0) == info.piece_size(0)
-        && layout.file_count() == files.len()
-        && files
-            .iter()
-            .enumerate()
-            .all(|(at, file)| layout.file_length(at) == file.length())
 }
