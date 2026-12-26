@@ -400,6 +400,10 @@ fn what_every_encoding_repeats_is_dropped_when_it_is_long() {
     // Empty entries are none.
     assert_eq!(read("codecs=',,,,,,,,,,,,,,,,,,,,vp9,'").codecs, ["vp9"]);
 
+    // A number is read again for every encoding, zeros in front included.
+    let width = |digits: usize| read(&format!("width='{:0>digits$}'", 7)).width;
+    assert_eq!((width(1024), width(1025)), (Some(7), None));
+
     let long = "x".repeat(1025);
     for set in [
         format!("contentType='{long}'"),

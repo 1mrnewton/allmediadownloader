@@ -263,7 +263,9 @@ impl Parser<'_> {
         set_channels: Option<u32>,
     ) -> Result<Representation, DashError> {
         let outer = outer.inside(node, &mut self.room)?;
+        // What the set says is read again for every encoding in it.
         let inherited = |name| node.attribute(name).or_else(|| set.attribute(name));
+        let short = |name| described(inherited(name));
         let id = node.attribute("id");
         let bandwidth = node.attribute("bandwidth").and_then(whole);
         let mime_type = inherited("mimeType");
@@ -295,10 +297,10 @@ impl Parser<'_> {
             content_type: stated.cloned().or_else(|| content_type(mime_type, codecs)),
             mime_type: self.room.copy(described(mime_type))?,
             codecs: codec_list(codecs, &mut self.room)?,
-            width: number(inherited("width")),
-            height: number(inherited("height")),
-            frame_rate: inherited("frameRate").and_then(FrameRate::from_text),
-            audio_sampling_rate: number(inherited("audioSamplingRate")),
+            width: number(short("width")),
+            height: number(short("height")),
+            frame_rate: short("frameRate").and_then(FrameRate::from_text),
+            audio_sampling_rate: number(short("audioSamplingRate")),
             channels: channels(node).or(set_channels),
             content_length: content_length.and_then(whole),
             depends_on,
