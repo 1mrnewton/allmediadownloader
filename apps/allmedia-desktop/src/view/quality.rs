@@ -10,8 +10,8 @@ use std::{borrow::Cow, sync::LazyLock};
 
 use allmedia_core::{
     Choice as CoreChoice, CoreError, DEFAULT_FORMAT, Failure, FailureFacts, FailureKind, Format,
-    FormatKind, FormatPick, Inspection, MediaInfo, Playlist, Preset as CorePreset, Protocol,
-    Selection, Selector,
+    FormatKind, FormatPick, Inspection, LeftOutReason, MediaInfo, Playlist, PlaylistEntry,
+    Preset as CorePreset, Protocol, Selection, Selector,
 };
 
 use super::words;
@@ -154,12 +154,10 @@ fn offer(found: &Inspection) -> Option<Offer> {
 /// What the sheet offers for a list. An error when nothing in it can be had,
 /// as far as the list tells.
 fn offer_of_list(list: &Playlist) -> Result<Offer, CoreError> {
-    let is_file = |format: &Format| format.protocol == Protocol::Http;
     let answers = Answers {
         presets: &PRESETS,
         // The core has picked nothing for its entries.
-        takes: &|info, preset| match info.is_live && !info.formats.iter().any(is_file) {
-            // It takes no stream of a live page.
+        takes: &|info, preset| match is_only_live(info) {
             true => Take::Nothing(reason(FailureKind::Unsupported)),
             false => foretold(info, preset, None),
         },
@@ -167,19 +165,75 @@ fn offer_of_list(list: &Playlist) -> Result<Offer, CoreError> {
     };
     let offer = Offer::from_playlist(list, &answers);
     if offer.has_some() {
-        return Ok(offer);
-    }
-    let mut whys = offer.videos().iter().map(|video| &video.reason);
-    let is_protected =
-        !offer.videos().is_empty() && whys.all(|why| *why == Some(Reason::Protected));
-    Err(CoreError::Failed(if is_protected {
-        failure(FailureKind::Drm, "everything in this list is DRM-protected")
+        Ok(offer)
     } else {
-        failure(
-            FailureKind::NoMedia,
-            "nothing in this list can be downloaded",
-        )
-    }))
+        Err(CoreError::Failed(why_nothing(list)))
+    }
+}
+
+/// Whether this is a live page with nothing but its streams, of which the core
+/// takes none.
+fn is_only_live(info: &MediaInfo) -> bool {
+    let mut formats = info.formats.iter();
+    info.is_live && !formats.any(|format| format.protocol == Protocol::Http)
+}
+
+/// Why nothing in this list can be had. Its row has room for one reason: one
+/// that may be over in a minute, because then it is worth another try, and
+/// otherwise the one that most of the items have.
+fn why_nothing(list: &Playlist) -> Failure {
+    let entries = list.entries.iter().filter_map(|entry| match entry {
+        PlaylistEntry::Media(info) => why_never(info),
+        // What is behind it shows when it is followed.
+        PlaylistEntry::Url { .. } => None,
+    });
+    let left_out = list.left_out.iter();
+    let left_out = left_out.map(|gone| (kind_of(gone.reason), gone.message.as_str()));
+    let mut whys: Vec<(FailureKind, &str, usize)> = Vec::new();
+    for (kind, words) in entries.chain(left_out) {
+        match whys.iter_mut().find(|why| why.0 == kind) {
+            Some((.., count)) => *count += 1,
+            None => whys.push((kind, words, 1)),
+        }
+    }
+    let for_now = whys.iter().find(|why| is_for_now(why.0));
+    // The first of those that as many have.
+    let most = || whys.iter().rev().max_by_key(|why| why.2);
+    match for_now.or_else(most) {
+        Some((kind, words, _)) => failure(
+            *kind,
+            format!("nothing in this list can be downloaded: {words}"),
+        ),
+        None => failure(FailureKind::NoMedia, "there is nothing in this list"),
+    }
+}
+
+/// Why this item of a list can't be had in any quality, if it can't.
+fn why_never(info: &MediaInfo) -> Option<(FailureKind, &'static str)> {
+    if info.drm {
+        Some((FailureKind::Drm, "it is DRM-protected"))
+    } else if info.formats.is_empty() {
+        Some((FailureKind::NoMedia, "it has no video or audio"))
+    } else if is_only_live(info) {
+        Some((FailureKind::Unsupported, "it is a live stream"))
+    } else if info.formats.iter().all(is_whole_manifest) {
+        Some((FailureKind::NeedsStreams, "its manifest could not be read"))
+    } else {
+        None
+    }
+}
+
+/// What the download of an item would have failed with that is not in its
+/// list for this reason.
+fn kind_of(why: LeftOutReason) -> FailureKind {
+    match why {
+        LeftOutReason::Protected => FailureKind::Drm,
+        LeftOutReason::NoAnswer => FailureKind::Network,
+        LeftOutReason::ServerError => FailureKind::Server,
+        LeftOutReason::Refused => FailureKind::Refused,
+        LeftOutReason::Gone => FailureKind::NotFound,
+        _ => FailureKind::Other,
+    }
 }
 
 /// A failure of this window's own.
@@ -472,7 +526,7 @@ impl Outcome {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{Headers, JobId, LeftOut, LeftOutReason, PlaylistEntry, Url};
+    use allmedia_core::{Headers, JobId, LeftOut, Url};
 
     use super::*;
 
@@ -875,23 +929,73 @@ mod tests {
         assert!(offer.presets.iter().all(|preset| preset.reason.is_none()));
     }
 
+    /// Why no sheet opens for this list.
+    fn why_not(list: Playlist) -> Failure {
+        match found(Ok(Inspection::Playlist(list))) {
+            Err(CoreError::Failed(why)) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn protected() -> MediaInfo {
+        MediaInfo {
+            drm: true,
+            ..media(vec![muxed("film", 1080)])
+        }
+    }
+
     #[test]
     fn a_list_of_which_nothing_can_be_had_opens_no_sheet() {
-        let why = |list: Playlist| match found(Ok(Inspection::Playlist(list))) {
-            Err(CoreError::Failed(why)) => why.kind,
-            other => panic!("{other:?}"),
-        };
-        let mut protected = media(vec![muxed("film", 1080)]);
-        protected.drm = true;
-        let mut all = list(vec![protected.clone(), protected.clone()]);
-        assert_eq!(why(all.clone()), FailureKind::Drm);
-        all.left_out = vec![LeftOut::new("gone", 0, LeftOutReason::Gone, "gone")];
-        assert_eq!(why(all), FailureKind::NoMedia);
-        assert_eq!(why(list(vec![media(Vec::new())])), FailureKind::NoMedia);
-        assert_eq!(why(list(Vec::new())), FailureKind::NoMedia);
+        let why = |entries| why_not(list(entries)).kind;
+        assert_eq!(why(vec![protected(), protected()]), FailureKind::Drm);
+        assert_eq!(why(vec![media(Vec::new())]), FailureKind::NoMedia);
+        assert_eq!(why(Vec::new()), FailureKind::NoMedia);
         // One is enough.
-        let some = list(vec![protected, media(vec![muxed("film", 1080)])]);
+        let some = list(vec![protected(), media(vec![muxed("film", 1080)])]);
         assert!(found(Ok(Inspection::Playlist(some))).is_ok());
+    }
+
+    #[test]
+    fn a_list_fails_with_the_reason_its_items_have() {
+        let live = MediaInfo {
+            is_live: true,
+            ..media_of(&[(Protocol::Hls, FormatKind::Muxed)])
+        };
+        let unread = media_of(&[(Protocol::Dash, FormatKind::Muxed)]);
+        let of = |entries: &[&MediaInfo], left_out: &[LeftOutReason]| {
+            let mut list = list(entries.iter().copied().cloned().collect());
+            let gone = left_out.iter().enumerate();
+            let gone = gone.map(|(at, why)| LeftOut::new("gone", at, *why, format!("{why:?}")));
+            list.left_out = gone.collect();
+            why_not(list)
+        };
+        use {FailureKind as Kind, LeftOutReason as Gone};
+        // As a page with one of them does.
+        assert_eq!(of(&[&live, &live], &[]).kind, Kind::Unsupported);
+        assert_eq!(of(&[&unread, &unread], &[]).kind, Kind::NeedsStreams);
+        for (left_out, kind) in [
+            (Gone::Protected, Kind::Drm),
+            (Gone::NoAnswer, Kind::Network),
+            (Gone::ServerError, Kind::Server),
+            (Gone::Refused, Kind::Refused),
+            (Gone::Gone, Kind::NotFound),
+            (Gone::Other, Kind::Other),
+        ] {
+            let why = of(&[], &[left_out, left_out]);
+            assert_eq!(why.kind, kind);
+            // What was said of it is for the log.
+            let words = format!("{left_out:?}");
+            assert!(why.message.ends_with(&words), "{}", why.message);
+        }
+
+        // Where they have several, the one of the most.
+        let film = protected();
+        assert_eq!(of(&[&film, &film], &[Gone::Gone]).kind, Kind::Drm);
+        assert_eq!(of(&[&film], &[Gone::Gone; 2]).kind, Kind::NotFound);
+        assert_eq!(of(&[&film, &live], &[]).kind, Kind::Drm, "the first");
+        // But not where another try may help.
+        let why = of(&[&film, &film], &[Gone::Gone, Gone::ServerError]);
+        assert_eq!(why.kind, Kind::Server);
     }
 
     fn failed(kind: FailureKind) -> Result<(), CoreError> {
