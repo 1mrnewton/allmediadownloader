@@ -505,7 +505,8 @@ fn deleting_a_file_asks_first(cx: &mut TestAppContext) {
     ask(&mut screen);
     screen.keys("tab enter");
     screen.until("the row to go", |view| view.list.get(id).is_none());
-    assert!(!file.exists());
+    // The core says that it is gone before it deletes it.
+    screen.until("the file to go", |_| !file.exists());
 }
 
 #[gpui::test]
