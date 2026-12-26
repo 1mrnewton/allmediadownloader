@@ -1585,3 +1585,25 @@ mod interrupted {
         assert!(sandbox.files("").is_empty());
     }
 }
+
+/// Six requests or so, and nothing is downloaded. Run with
+/// `cargo test -p allmedia-cli --test cli -- --ignored`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "talks to github.com and mediafire.com"]
+async fn info_shows_the_size_of_shared_files() {
+    let sandbox = Sandbox::new("live-sizes");
+    for (link, size) in [
+        (
+            "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/\
+             ripgrep-14.1.1-x86_64-apple-darwin.tar.gz",
+            "(2082672 bytes)",
+        ),
+        (
+            "https://www.mediafire.com/file/jbbbncd27n5mukh/test.zip",
+            "(882 bytes)",
+        ),
+    ] {
+        let ran = sandbox.run(&["info", link]).ok();
+        assert!(ran.out.contains(size), "{}", ran.out);
+    }
+}

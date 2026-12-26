@@ -2,12 +2,14 @@
 //!
 //! Links are printed whole, queries and all: they are what was asked for.
 
-use std::{fmt::Write, path::PathBuf};
+use std::{fmt::Write, path::PathBuf, time::Duration};
 
 use allmedia_core::{
-    Core, CoreConfig, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind, Inspection, MediaInfo,
-    Playlist, PlaylistEntry, Protocol, Url,
+    Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind,
+    Inspection, MediaInfo, Playlist, PlaylistEntry, Protocol, Url,
 };
+
+use tokio::time::timeout;
 
 use crate::{
     Result,
@@ -20,6 +22,9 @@ use crate::{
 /// How many entries of a playlist are printed.
 const MAX_ENTRIES: usize = 20;
 
+/// How long to wait for a size that the site didn't tell.
+const SIZE_WAIT: Duration = Duration::from_secs(10);
+
 /// Looks at the link and returns the text to print.
 pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     let mut interrupts = interrupts()?;
@@ -28,7 +33,7 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     // Everything stays in memory, and the download folder is never used:
     // this core only looks.
     let core = Core::spawn(CoreConfig::new(PathBuf::new())).await?;
-    let answer = core.inspect_with(url.as_str(), args.headers);
+    let answer = look_at(&core, &url, args.headers);
     let found = tokio::select! {
         found = look.wait_for(&mut screen, answer) => found,
         // Nothing is lost, so there is nothing to say.
@@ -54,6 +59,42 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
             return Err(Stop::failed(why));
         }
     })
+}
+
+async fn look_at(
+    core: &CoreHandle,
+    url: &Url,
+    headers: Vec<(String, String)>,
+) -> std::result::Result<Inspection, CoreError> {
+    let mut found = core.inspect_with(url.as_str(), headers.clone()).await?;
+    if let Inspection::File(file) = &mut found
+        && file.size.is_none()
+        // Otherwise it is the site that would be asked again.
+        && file.url != *url
+    {
+        let answer = size_on_server(core, url, headers, file);
+        file.size = timeout(SIZE_WAIT, answer).await.ok().flatten();
+    }
+    Ok(found)
+}
+
+/// Asks the server that has the file for its size. Many a site shows only a
+/// rounded one, or none.
+async fn size_on_server(
+    core: &CoreHandle,
+    url: &Url,
+    headers: Vec<(String, String)>,
+    file: &FileInfo,
+) -> Option<u64> {
+    let mut all: Vec<_> = file.http_headers.clone().into_iter().collect();
+    // What the user gave is for the server in the link, and may be a login.
+    if file.url.origin() == url.origin() {
+        all.extend(headers);
+    }
+    match core.inspect_with(file.url.as_str(), all).await {
+        Ok(Inspection::Plain { size, .. }) => size,
+        _ => None,
+    }
 }
 
 /// `pick` holds the ids of the formats a download takes, or why there is
@@ -197,8 +238,11 @@ fn plain_file(url: &Url, name: &str, size: Option<u64>, resumable: bool, last: &
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use allmedia_core::FailureKind;
     use allmedia_extract::util::{new_format, new_media};
+    use allmedia_testkit::{ServerConfig, serve};
 
     use super::*;
 
@@ -228,6 +272,34 @@ mod tests {
             kind: FailureKind::NeedsStreams,
             message: message.to_owned(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_server_is_asked_for_the_size_and_told_no_secrets() {
+        let server = serve(ServerConfig::new(1536)).await;
+        let mut file = FileInfo::new("site", "a.bin", server.url(), url("https://x.test/a"));
+        file.http_headers.insert("Referer".into(), "r".into());
+        let core = Core::spawn(CoreConfig::new(PathBuf::new())).await.unwrap();
+        let mine = || vec![("Cookie".to_owned(), "a=b".to_owned())];
+        for (link, cookie) in [
+            (url("https://x.test/a"), None),
+            // The page and the file are on one server.
+            (server.url_for("/page"), Some("a=b")),
+        ] {
+            let before = server.state.requests_to("/file.bin").len();
+            let size = size_on_server(&core, &link, mine(), &file).await;
+            assert_eq!(size, Some(1536));
+            let asked = server.state.requests_to("/file.bin").split_off(before);
+            assert!(!asked.is_empty());
+            for request in asked {
+                assert_eq!(request.header("referer"), Some("r"));
+                assert_eq!(request.header("cookie"), cookie);
+            }
+        }
+        file.url = server.url_for("/nothing");
+        let size = size_on_server(&core, &server.url(), mine(), &file).await;
+        assert_eq!(size, None);
+        core.shutdown().await.unwrap();
     }
 
     #[test]
