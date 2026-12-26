@@ -34,6 +34,7 @@ pub(super) mod key {
     pub(in crate::view) const COPY: &str = on_mac("⌘C", "Ctrl+C");
     pub(in crate::view) const REMOVE: &str = on_mac("Delete", "Del");
     pub(in crate::view) const PAUSE_ALL: &str = on_mac("⇧⌘P", "Ctrl+Shift+P");
+    pub(in crate::view) const SETTINGS: &str = on_mac("⌘,", "Ctrl+,");
     pub(in crate::view) const ROW_MENU: &str = on_mac("⌥Return", "Alt+Enter");
     pub(in crate::view) const CLEAR: &str = on_mac("Escape", "Esc");
 }
@@ -121,6 +122,14 @@ pub(super) fn waiting(count: usize) -> String {
             "{} downloads are waiting for your choice.",
             format::count(count)
         ),
+    }
+}
+
+/// The banner over the list while some have failed for want of ffmpeg.
+pub(super) fn need_ffmpeg(count: usize) -> String {
+    match count {
+        1 => "1 download needs ffmpeg.".to_owned(),
+        _ => format!("{} downloads need ffmpeg.", format::count(count)),
     }
 }
 
@@ -470,6 +479,7 @@ mod tests {
             check(&refused::Refused::new(links, count).unwrap().toast());
         }
         check(&folder_blocked("~/Downloads"));
+        check(&need_ffmpeg(2));
         check(&removed(3));
         check(NO_COPIED_LINK);
     }

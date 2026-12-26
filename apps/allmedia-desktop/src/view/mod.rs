@@ -2,7 +2,7 @@
 //! field, and the download list.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -27,6 +27,7 @@ use crate::{
     instance::add_each,
     paths,
     refused::Refused,
+    settings::{PickPath, system_picker},
     theme::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
         SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
@@ -57,6 +58,10 @@ mod toolbar;
 mod words;
 
 use keys::TabPlace;
+pub(crate) use keys::{
+    CloseWindow, HideApp, HideOtherApps, MinimiseWindow, OpenSettings, ShowWindow,
+    ToggleFullScreen, ZoomWindow,
+};
 use model::{Columns, Downloads, Filter, Selection, Toggle};
 pub(crate) use words::error_text;
 
@@ -66,9 +71,16 @@ pub(crate) struct MainView {
     /// The interface font's family: the bundled one, or the system's if it
     /// could not be registered.
     font: SharedString,
+    settings: Arc<Settings>,
+    /// The system's folder for downloads. Files are saved there until the
+    /// settings name another one.
+    system_folder: PathBuf,
     /// Where files are saved, and how that is shown.
     folder: PathBuf,
     folder_name: String,
+    /// Asks the user for a folder, one time after the other.
+    pick_path: PickPath,
+    is_picking: bool,
     input: Entity<TextInput>,
     /// What the core refused of what was in the field, which is marked for as
     /// long as it holds exactly this.
@@ -217,8 +229,12 @@ impl MainView {
             core,
             window: window.window_handle(),
             font: font.into(),
+            settings: Arc::default(),
             folder_name: paths::shown(&folder),
+            system_folder: folder.clone(),
             folder,
+            pick_path: system_picker(),
+            is_picking: false,
             input,
             not_a_link: None,
             adding: None,
@@ -300,6 +316,7 @@ impl MainView {
             Ok((jobs, settings)) => {
                 self.list.reset(jobs);
                 self.list.set_settings(&settings);
+                self.follow_settings(settings, cx);
             }
             // Said in the list's own place, for as long as it is so.
             Err(e) => {
@@ -319,6 +336,9 @@ impl MainView {
         // to the log. The core's own line there has no name to look for.
         if let Some((name, reason)) = self.list.newly_failed(&event) {
             info!(%name, "couldn't finish: {reason}");
+        }
+        if let CoreEvent::Settings(settings) = &event {
+            self.follow_settings(settings.clone(), cx);
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
@@ -372,6 +392,24 @@ impl MainView {
         }
         if let Some(id) = about {
             self.note_stage(id, cx);
+        }
+    }
+
+    /// What the window itself has of the settings. The list has its own.
+    fn follow_settings(&mut self, now: Arc<Settings>, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.settings, now);
+        if before.default_quality != self.settings.default_quality {
+            // They offer what the default was then.
+            self.choosing.forget_found();
+        }
+        let folder = self.settings.download_folder(&self.system_folder);
+        if self.folder != folder {
+            self.folder = folder.to_owned();
+            self.folder_name = paths::shown(&self.folder);
+            if self.folder_watch.is_some() {
+                self.watch_folder(cx);
+            }
+            cx.notify();
         }
     }
 
@@ -521,9 +559,35 @@ impl MainView {
         if ids.is_empty() {
             return;
         }
+        // One whose folder can't be written to goes to the one that has been
+        // chosen since, or it would fail as before.
+        let stuck: HashMap<JobId, PathBuf> = ids
+            .iter()
+            .filter_map(|id| Some((*id, self.stuck_in(*id)?)))
+            .collect();
+        let (folder, background) = (self.folder.clone(), cx.background_executor().clone());
         self.run(cx, async move |core| {
-            each(ids, "resumed", async |id| core.resume(id).await).await
+            let resume = async |id| {
+                if let Some(own) = stuck.get(&id).cloned() {
+                    let can = background.spawn(async move { messages::can_write(&own) });
+                    if !can.await
+                        && let Err(e) = core.set_folder(id, &folder).await
+                    {
+                        warn!("a download stays in its folder: {e}");
+                    }
+                }
+                core.resume(id).await
+            };
+            each(ids, "resumed", resume).await
         });
+    }
+
+    /// The folder that this download could not write to, if that is not where
+    /// files are saved now.
+    fn stuck_in(&self, id: JobId) -> Option<PathBuf> {
+        let details = &self.list.get(id)?.job.details;
+        let own = details.folder.as_ref().filter(|own| **own != self.folder)?;
+        failures::is_about_folder(details.failure, &details.facts).then(|| own.clone())
     }
 
     /// Pauses all while anything can be paused, else resumes all.

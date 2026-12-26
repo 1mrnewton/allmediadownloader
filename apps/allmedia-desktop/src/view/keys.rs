@@ -68,9 +68,9 @@ actions!(
         OpenHelp,
         ReportProblem,
         OpenDataFolder,
-        // Nothing runs these yet, so their menu items are disabled. Whatever
-        // brings one to life puts its handler on the window.
         OpenSettings,
+        /// Nothing runs this yet, so its menu item is disabled. Whatever
+        /// brings it to life puts its handler on the window.
         StartSelectedNow,
     ]
 );

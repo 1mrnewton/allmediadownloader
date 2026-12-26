@@ -16,7 +16,7 @@ const LONGEST: usize = 100;
 const NAME_MAX: usize = 28;
 
 /// The sentence for a failure. `host` is the server the `link` names, and
-/// `folder` where files are saved, as shown.
+/// `folder` the one its file was to go to, as shown.
 pub(super) fn sentence(
     kind: Option<FailureKind>,
     facts: &FailureFacts,
@@ -76,8 +76,10 @@ pub(super) fn sentence(
                 let space = missing.map_or_else(|| "some space".to_owned(), at_least);
                 format!("Not enough space on the disk. Free up {space}, then retry.")
             }
-            // Nothing in the app can choose another folder yet.
-            _ => format!("Can’t write to {}.", short(folder)),
+            _ => format!(
+                "Can’t write to {}. Choose another folder in Settings.",
+                short(folder)
+            ),
         },
         Some(K::Internal) if facts.page_not_understood => {
             "Couldn’t read this page. The site may have changed.".to_owned()
@@ -300,17 +302,17 @@ mod tests {
             (
                 K::Disk,
                 disk(DiskProblem::NoPermission),
-                "Can’t write to ~/Downloads.",
+                "Can’t write to ~/Downloads. Choose another folder in Settings.",
             ),
             (
                 K::Disk,
                 disk(DiskProblem::MissingFolder),
-                "Can’t write to ~/Downloads.",
+                "Can’t write to ~/Downloads. Choose another folder in Settings.",
             ),
             (
                 K::Disk,
                 disk(DiskProblem::Other),
-                "Can’t write to ~/Downloads.",
+                "Can’t write to ~/Downloads. Choose another folder in Settings.",
             ),
             (
                 K::FileChanged,

@@ -7,11 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{CoreEvent, FailureFacts, JobId, JobProgress, JobState, JobView, Settings};
+use allmedia_core::{
+    CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobState, JobView, Settings,
+};
 
 use super::{failures, words};
 use crate::{
     format::{self, Day},
+    paths,
     sheet::{media_length, one_line},
     theme::{
         COL_PROGRESS_NARROW_W, COL_PROGRESS_W, FileKind, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS,
@@ -216,17 +219,19 @@ impl Row {
         known.or_else(|| format::host(&self.job.url))
     }
 
-    /// What a failed row says after its state word. `folder` is where files
-    /// are saved, as it is shown.
+    /// What a failed row says after its state word. It names the folder of
+    /// this download, which can be another than that of the next one; only
+    /// where the core has not said which it is, it names `folder`.
     pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
         self.failure_detail()?;
         let (details, host) = (&self.job.details, self.host());
+        let own = details.folder.as_deref().map(paths::shown);
         Some(failures::sentence(
             details.failure,
             &details.facts,
             &self.job.url,
             host.as_deref(),
-            folder,
+            own.as_deref().unwrap_or(folder),
         ))
     }
 
@@ -1289,6 +1294,15 @@ impl Downloads {
             })
             .collect();
         reports.join("\n\n")
+    }
+
+    /// How many can't be finished without ffmpeg.
+    pub(super) fn need_ffmpeg(&self) -> usize {
+        let needs = |row: &&Row| {
+            row.failure_detail().is_some()
+                && row.job.details.failure == Some(FailureKind::NeedsFfmpeg)
+        };
+        self.rows.iter().filter(needs).count()
     }
 
     fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {

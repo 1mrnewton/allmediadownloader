@@ -1237,10 +1237,10 @@ fn tab_goes_through_the_window_in_the_order_it_is_read(cx: &mut TestAppContext) 
     };
     assert!(screen.field_has_focus());
     screen.cx.simulate_input("x");
-    // Download, Pause all.
+    // Download, Pause all, Settings.
     screen.keys("tab");
     assert!(!screen.field_has_focus() && !nav(&mut screen));
-    screen.keys("tab tab");
+    screen.keys("tab tab tab");
     assert!(nav(&mut screen));
     // The arrows move the ring, and Return chooses.
     screen.keys("down down");
@@ -1281,9 +1281,9 @@ fn tab_lands_on_the_first_row_of_a_list_at_rest(cx: &mut TestAppContext) {
     let mut screen = open("tab-idle", cx);
     screen.show("b.zip", JobState::Completed);
     let first = screen.show("a.zip", failed());
-    // Neither Download nor Pause all has anything to do: the filters, and
-    // then the list.
-    screen.keys("tab");
+    // Neither Download nor Pause all has anything to do: the settings, the
+    // filters, and then the list.
+    screen.keys("tab tab");
     assert!(screen.has_drawn("ring All") && !screen.has_drawn("ring a.zip"));
     screen.keys("tab");
     assert!(screen.list_has_focus());
@@ -1309,7 +1309,7 @@ fn tab_lands_on_the_first_row_of_a_list_at_rest(cx: &mut TestAppContext) {
 fn tab_comes_back_to_the_chosen_filter(cx: &mut TestAppContext) {
     let mut screen = open("tab-filters", cx);
     screen.show("a.zip", JobState::Completed);
-    screen.keys("tab down down");
+    screen.keys("tab tab down down");
     assert_eq!(screen.read(|view| view.nav_at), Filter::Paused);
     // Before it comes back: what changes on the way in is not drawn.
     screen.keys("tab");

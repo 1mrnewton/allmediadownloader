@@ -1359,10 +1359,10 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
             // Every preset is in sight without scrolling.
             assert!(screen.place("preset 3").bottom() <= body.bottom());
 
-            // The quality, the table's button, Cancel and Download, one after
-            // the other, and round again either way.
+            // The quality, the table's button, the folder's, the box, Cancel
+            // and Download, one after the other, and round again either way.
             let mut stops = vec![screen.focused()];
-            for _ in 1..4 {
+            for _ in 1..6 {
                 screen.keys("tab");
                 let now = screen.focused();
                 assert!(!stops.contains(&now), "a new stop each time");
@@ -1371,7 +1371,7 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
             screen.keys("tab");
             assert_eq!(screen.focused(), stops[0]);
             screen.keys("shift-tab");
-            assert_eq!(screen.focused(), stops[3]);
+            assert_eq!(screen.focused(), stops[5]);
             screen.keys("tab");
 
             // The table, and down to its last row, which comes into sight.

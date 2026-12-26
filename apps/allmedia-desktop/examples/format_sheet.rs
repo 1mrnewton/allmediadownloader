@@ -89,8 +89,6 @@ impl Gallery {
         let options = Options {
             folder: self.folder.clone(),
             preset: Preset::Best,
-            can_remember: true,
-            can_change_folder: true,
         };
         let sheet = cx.new(|cx| {
             let mut sheet = FormatSheet::new((sample.offer)(), options, window, cx);

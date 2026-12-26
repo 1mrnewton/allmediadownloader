@@ -18,11 +18,13 @@ use tracing::warn;
 use super::{
     MainView, each, failures,
     keys::{TabPlace, TabPlaceExt},
-    model::{Question, Row},
+    model::{self, Question},
     words,
 };
 use crate::{
     refused::Refused,
+    settings::{PathKind, Row, save_to},
+    settings_window,
     ui::{Banner, BannerKind, Button, Dialog, DialogEvent, DialogText, Toast, ToastKind},
 };
 
@@ -170,13 +172,17 @@ impl MainView {
     /// written to, the next download will fail as well, and the window says
     /// so until it is over.
     pub(super) fn note_failure(&mut self, id: JobId, cx: &mut Context<Self>) {
-        let of_folder = self.list.get(id).is_some_and(|row: &Row| {
+        let of_folder = self.list.get(id).is_some_and(|row: &model::Row| {
             let details = &row.job.details;
             failures::is_about_folder(details.failure, &details.facts)
         });
-        if !of_folder || self.folder_watch.is_some() {
-            return;
+        if of_folder && self.folder_watch.is_none() {
+            self.watch_folder(cx);
         }
+    }
+
+    /// Looks whether files can be saved, until they can.
+    pub(super) fn watch_folder(&mut self, cx: &mut Context<Self>) {
         let folder = self.folder.clone();
         self.folder_watch = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -202,13 +208,52 @@ impl MainView {
         }));
     }
 
+    /// Asks for a folder with the system's picker, and does `then` with the one
+    /// that was chosen. While the picker is open there is no second one.
+    pub(super) fn pick_folder(
+        &mut self,
+        then: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_picking {
+            return;
+        }
+        self.is_picking = true;
+        let picked = (self.pick_path.clone())(PathKind::Folder, window, cx);
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_picking = false;
+                if let Some(folder) = picked {
+                    then(this, folder, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Has files saved in another folder from now on.
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let set = |this: &mut Self, folder, cx: &mut Context<Self>| {
+            let change = save_to(folder, &this.system_folder);
+            this.run(cx, async move |core| core.change_setting(change).await);
+        };
+        self.pick_folder(set, window, cx);
+    }
+
     /// The one lasting matter of the whole app, under the toolbar: a problem
     /// before downloads that wait for their quality.
     pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let banner = if self.folder_blocked {
-            // Nothing can change the folder yet, so there is no button.
             let text = words::folder_blocked(&self.folder_name);
-            Banner::new("folder", BannerKind::Error, text)
+            let choose = Button::new("choose-folder", "Choose folder…")
+                .on_press(cx.listener(|this, _, window, cx| this.choose_folder(window, cx)));
+            Banner::new("folder", BannerKind::Error, text).button(choose)
+        } else if let count @ 1.. = self.list.need_ffmpeg() {
+            let settings = Button::new("ffmpeg-settings", "Settings…")
+                .on_press(|_, _, cx| settings_window::open(Some(Row::Ffmpeg), cx));
+            Banner::new("ffmpeg", BannerKind::Warning, words::need_ffmpeg(count)).button(settings)
         } else {
             let waiting = self.waiting_banner()?;
             let choose = Button::new("choose-waiting", "Choose…")
@@ -231,7 +276,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// Whether a new file can be made in the folder. The way to know is to make
 /// one: rights, a full table of files and a disk that was pulled out all look
 /// different from outside.
-fn can_write(folder: &Path) -> bool {
+pub(super) fn can_write(folder: &Path) -> bool {
     let probe: PathBuf = folder.join(format!(".allmedia-write-test-{}", process::id()));
     let made = fs::create_dir_all(folder).and_then(|()| {
         fs::OpenOptions::new()

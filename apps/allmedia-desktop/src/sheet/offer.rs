@@ -299,6 +299,29 @@ impl Offer {
         }
     }
 
+    /// Whether nothing at all can be downloaded, and with ffmpeg something
+    /// could.
+    pub(crate) fn lacks_ffmpeg(&self) -> bool {
+        let presets = self.presets.iter().map(|preset| &preset.reason);
+        let formats = self.formats().iter().map(|format| &format.reason);
+        let videos = self.videos().iter().map(|video| &video.reason);
+        let mut is_wanted = false;
+        // Of several videos each has its own reason, and the presets none.
+        let mut all_barred = |rows: &mut dyn Iterator<Item = &Option<Reason>>| {
+            let mut all = true;
+            for reason in rows {
+                all &= reason.is_some();
+                is_wanted |= *reason == Some(Reason::NeedsFfmpeg);
+            }
+            all
+        };
+        let all_barred = match &self.contents {
+            Contents::One { .. } => all_barred(&mut presets.chain(formats)),
+            Contents::Several(_) => all_barred(&mut { videos }),
+        };
+        all_barred && is_wanted
+    }
+
     /// The offer for the videos of several links that were added together.
     #[allow(dead_code)] // For the shared sheet (§5.10.2).
     pub(crate) fn from_batch<'a>(

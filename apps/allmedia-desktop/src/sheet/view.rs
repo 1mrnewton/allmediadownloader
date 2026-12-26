@@ -94,12 +94,6 @@ pub(crate) struct Options {
     pub(crate) folder: PathBuf,
     /// The default from the settings, chosen when the sheet opens.
     pub(crate) preset: Preset,
-    /// Whether there is a place to keep a default in. Without one the sheet
-    /// does not offer to remember the quality.
-    pub(crate) can_remember: bool,
-    /// Whether the download can go to another folder. If not, the folder is
-    /// only shown.
-    pub(crate) can_change_folder: bool,
 }
 
 /// The top of a group of rows in the body, as if the body were not scrolled.
@@ -109,10 +103,8 @@ pub(crate) struct FormatSheet {
     offer: Offer,
     default: Preset,
     chosen: Choosing,
-    can_remember: bool,
     remember: bool,
     folder: PathBuf,
-    can_change_folder: bool,
     message: Option<Message>,
     /// The choice is the one the message was about, whatever is known of its
     /// size.
@@ -233,11 +225,9 @@ impl FormatSheet {
         let mut sheet = Self {
             chosen,
             default: options.preset,
-            can_remember: options.can_remember,
             remember: false,
             folder: options.folder,
-            can_change_folder: options.can_change_folder,
-            message: None,
+            message: offer.lacks_ffmpeg().then_some(Message::NeedsFfmpeg),
             refused: false,
             busy: false,
             closing: false,
@@ -272,9 +262,9 @@ impl FormatSheet {
         self.chosen = self.chosen.renewed(&self.offer, &offer, self.default);
         let (sound, subtitles) = self.languages(cx);
         let same_languages = self.offer.languages() == offer.languages();
+        self.message = offer.lacks_ffmpeg().then_some(Message::NeedsFfmpeg);
         self.offer = offer;
         self.since = Instant::now();
-        self.message = None;
         self.busy = false;
         self.cursor = 0;
         self.to_reveal = true;
@@ -314,7 +304,10 @@ impl FormatSheet {
         if let Some(row) = self.offer.bar(choice, reason) {
             self.chosen.bar(row);
         }
-        if has_moved_on {
+        if self.offer.lacks_ffmpeg() {
+            // Another one is of no use.
+            self.set_message(Some(Message::NeedsFfmpeg), cx);
+        } else if has_moved_on {
             // The words are about the choice before. Its row has them.
             self.set_busy(false, cx);
         } else {
@@ -322,12 +315,16 @@ impl FormatSheet {
         }
     }
 
+    /// Whether there is nothing to choose for want of ffmpeg.
+    pub(crate) fn lacks_ffmpeg(&self) -> bool {
+        self.offer.lacks_ffmpeg()
+    }
+
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();
     }
 
-    #[allow(dead_code)] // For a core that can change where a waiting job saves.
     pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.folder = folder;
         cx.notify();
@@ -476,7 +473,7 @@ impl FormatSheet {
     /// this one video, so the box is off and out of use while one is chosen,
     /// and comes back as it was.
     fn may_remember(&self) -> bool {
-        self.can_remember && matches!(self.chosen.row(), Some(Row::Preset(_)))
+        matches!(self.chosen.row(), Some(Row::Preset(_)))
     }
 
     fn remembers(&self) -> bool {
@@ -1122,20 +1119,18 @@ impl FormatSheet {
     }
 
     fn footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let remember = self.can_remember.then(|| {
-            let label = "Use this quality from now on";
-            let remember = Checkbox::new("remember", label, self.remembers())
-                .disabled(!self.may_remember())
-                .on_change(cx.listener(|sheet, on: &bool, _, cx| {
-                    sheet.remember = *on;
-                    cx.notify();
-                }));
-            div().flex().h(px(CONTROL_SM)).child(
-                div()
-                    .debug_selector(|| "remember box".into())
-                    .child(remember),
-            )
-        });
+        let label = "Use this quality from now on";
+        let remember = Checkbox::new("remember", label, self.remembers())
+            .disabled(!self.may_remember())
+            .on_change(cx.listener(|sheet, on: &bool, _, cx| {
+                sheet.remember = *on;
+                cx.notify();
+            }));
+        let remember = div().flex().h(px(CONTROL_SM)).child(
+            div()
+                .debug_selector(|| "remember box".into())
+                .child(remember),
+        );
         let cancel = Button::new("cancel", "Cancel")
             .size(ButtonSize::Large)
             .min_width(BUTTON_MIN_W)
@@ -1160,7 +1155,7 @@ impl FormatSheet {
             .py(px(SP_12))
             .border_t(px(BORDER))
             .border_color(t.border_hairline)
-            .children(remember)
+            .child(remember)
             .child(
                 div()
                     .flex()
@@ -1214,14 +1209,12 @@ impl FormatSheet {
                     .text_color(t.text_secondary)
                     .features(features_data()),
             )
-            .when(self.can_change_folder, |line| {
-                line.child(
-                    Button::new("change-folder", "Change…")
-                        .kind(ButtonKind::Quiet)
-                        .size(ButtonSize::Small)
-                        .on_press(cx.listener(|_, _, _, cx| cx.emit(SheetEvent::ChangeFolder))),
-                )
-            })
+            .child(
+                Button::new("change-folder", "Change…")
+                    .kind(ButtonKind::Quiet)
+                    .size(ButtonSize::Small)
+                    .on_press(cx.listener(|_, _, _, cx| cx.emit(SheetEvent::ChangeFolder))),
+            )
     }
 
     pub(super) fn primary_label(&self) -> String {

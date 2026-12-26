@@ -8,7 +8,7 @@
 
 use allmedia_core::{
     Choice as CoreChoice, CoreError, DEFAULT_FORMAT, FailureKind, Format, FormatKind, FormatPick,
-    Inspection, MediaInfo, Preset as CorePreset, Protocol, Selection, Selector,
+    Inspection, MediaInfo, Preset as CorePreset, Protocol, Quality, Selection, Selector,
 };
 
 use super::words;
@@ -17,13 +17,36 @@ use crate::{
     theme::FileKind,
 };
 
-/// The presets, in the order of their rows.
-const PRESETS: [Preset; 4] = [
-    Preset::Best,
-    Preset::UpTo(720),
-    Preset::Compatible,
-    Preset::Audio,
-];
+/// The presets, in the order of their rows. The height is the one that the
+/// user has set as the default, if that is a height.
+fn presets(default: &Quality) -> [Preset; 4] {
+    let height = match preset(default) {
+        up_to @ Preset::UpTo(_) => up_to,
+        _ => Preset::UpTo(720),
+    };
+    [Preset::Best, height, Preset::Compatible, Preset::Audio]
+}
+
+/// The preset that a sheet begins with where this is the default.
+pub(super) fn preset(default: &Quality) -> Preset {
+    match default {
+        // One in the core's own language has no row.
+        Quality::Best | Quality::Selector(_) => Preset::Best,
+        Quality::UpTo(lines) => Preset::UpTo(*lines),
+        Quality::Compatible => Preset::Compatible,
+        Quality::Audio => Preset::Audio,
+    }
+}
+
+/// The default that this preset becomes.
+pub(super) fn default(preset: Preset) -> Quality {
+    match preset {
+        Preset::Best => Quality::Best,
+        Preset::UpTo(lines) => Quality::UpTo(lines),
+        Preset::Compatible => Quality::Compatible,
+        Preset::Audio => Quality::Audio,
+    }
+}
 
 /// What becomes of a download that waits for an answer.
 #[derive(Debug)]
@@ -36,7 +59,10 @@ pub(super) enum Found {
 
 /// What to do about what the core found. An error is why there is nothing to
 /// be done: no sheet opens for something that can't be downloaded at all.
-pub(super) fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreError> {
+pub(super) fn found(
+    found: Result<Inspection, CoreError>,
+    default: &Quality,
+) -> Result<Found, CoreError> {
     Ok(match found? {
         Inspection::Media {
             info,
@@ -51,7 +77,7 @@ pub(super) fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreE
         }),
         // A file is what it is. It only gets here if the link led to
         // something else before.
-        found => match offer(&found) {
+        found => match offer(&found, default) {
             Some(offer) => Found::Sheet(Box::new(offer)),
             None => Found::Take(CoreChoice::Selector(DEFAULT_FORMAT.to_owned())),
         },
@@ -124,12 +150,12 @@ pub(super) fn media(offer: &Offer) -> FileKind {
 }
 
 /// What the sheet offers for one video or sound. `None` for a file.
-fn offer(found: &Inspection) -> Option<Offer> {
+fn offer(found: &Inspection, default: &Quality) -> Option<Offer> {
     let Inspection::Media { info, pick, .. } = found else {
         return None;
     };
     let answers = Answers {
-        presets: &PRESETS,
+        presets: &presets(default),
         takes: &|info, preset| match (preset, pick) {
             (Preset::Best, Ok(pick)) => Picked::of(pick).take(),
             (Preset::Best, Err(why)) => Take::Nothing(reason(why.kind)),
@@ -688,8 +714,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_begins_with_the_default_and_a_preset_can_become_it() {
+        for height in [2160, 1080, 720, 480] {
+            let default = Quality::UpTo(height);
+            assert!(presets(&default).contains(&Preset::UpTo(height)));
+        }
+        for preset in presets(&Quality::Best) {
+            let own = super::default(preset);
+            assert_eq!(super::preset(&own), preset);
+            assert!(presets(&own).contains(&preset));
+        }
+        // It has no row, and the best is what it is most likely near.
+        let own = Quality::Selector("22".into());
+        assert_eq!(super::preset(&own), Preset::Best);
+    }
+
+    #[test]
     fn every_preset_is_a_selector_the_core_reads() {
-        for preset in PRESETS {
+        for preset in presets(&Quality::Best) {
             let Some(CoreChoice::Selector(text)) = for_core(&Choice::Preset(preset)) else {
                 panic!("{preset:?}");
             };

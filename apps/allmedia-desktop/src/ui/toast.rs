@@ -79,7 +79,6 @@ impl Toast {
     }
 
     /// One thing to do about it: "Undo", "Show". It closes the toast.
-    #[allow(dead_code)] // As above. None has something to do about it yet.
     pub(crate) fn action(
         mut self,
         label: impl Into<SharedString>,

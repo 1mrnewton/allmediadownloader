@@ -8,12 +8,13 @@
 
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use allmedia_core::{
-    Choice as CoreChoice, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
-    JobId, JobState,
+    AskQuality, Change, Choice as CoreChoice, CoreError, CoreEvent, Failure, FailureFacts,
+    FailureKind, Inspection, JobId, JobState,
 };
 use gpui::{
     App, Context, DismissEvent, Entity, FocusHandle, Focusable, Subscription, Task, Window,
@@ -23,11 +24,15 @@ use tracing::warn;
 
 use super::{
     MainView, keys,
-    model::State,
+    model::{Row, State},
     quality::{self, Found, Refusal},
     questions::{Around, Cancelled, Opened, Questions, Stage},
 };
-use crate::sheet::{Choice, FormatSheet, Message, Offer, Options, Preset, SheetEvent};
+use crate::{
+    settings, settings_window,
+    sheet::{Choice, FormatSheet, Message, Offer, Options, Preset, SheetEvent},
+    ui::{Toast, ToastKind},
+};
 
 /// How long what a look found is good for a sheet. The core goes by what a
 /// page told for as long, and then reads it again.
@@ -100,6 +105,11 @@ impl Choosing {
         self.reading
             .as_ref()
             .is_some_and(|reading| reading.id == id)
+    }
+
+    /// What was found is no longer what a sheet is to offer.
+    pub(super) fn forget_found(&mut self) {
+        self.found.clear();
     }
 
     /// What the look into this download has found a while ago at most. Once:
@@ -225,14 +235,16 @@ impl MainView {
         let core = self.core.clone();
         let look = cx.spawn(async move |this, cx| {
             let found = core.choices(id).await;
-            let _ = this.update(cx, |this, cx| match quality::found(found) {
-                Ok(Found::Sheet(offer)) => {
-                    this.note_media(id, &offer, cx);
-                    this.choosing.found.insert(id, (Instant::now(), offer));
-                    this.leave_to_user(id, cx);
+            let _ = this.update(cx, |this, cx| {
+                match quality::found(found, &this.settings.default_quality) {
+                    Ok(Found::Sheet(offer)) => {
+                        this.note_media(id, &offer, cx);
+                        this.choosing.found.insert(id, (Instant::now(), offer));
+                        this.leave_to_user(id, cx);
+                    }
+                    Ok(Found::Take(answer)) => this.take(id, answer, cx),
+                    Err(e) => this.cannot_ask(id, &e, cx),
                 }
-                Ok(Found::Take(answer)) => this.take(id, answer, cx),
-                Err(e) => this.cannot_ask(id, &e, cx),
             });
         });
         self.choosing.looks.insert(id, look);
@@ -404,7 +416,7 @@ impl MainView {
             self.next_sheet(window, cx);
             return;
         }
-        let offer = match quality::found(found) {
+        let offer = match quality::found(found, &self.settings.default_quality) {
             Ok(Found::Sheet(offer)) => {
                 self.note_media(id, &offer, cx);
                 *offer
@@ -429,12 +441,8 @@ impl MainView {
 
     fn open_sheet(&mut self, id: JobId, offer: Offer, window: &mut Window, cx: &mut Context<Self>) {
         let options = Options {
-            folder: self.folder.clone(),
-            preset: Preset::Best,
-            // The core has no setting for a default, and can't send a
-            // download that waits to another folder.
-            can_remember: false,
-            can_change_folder: false,
+            folder: self.folder_of(id),
+            preset: quality::preset(&self.settings.default_quality),
         };
         let sheet = cx.new(|cx| FormatSheet::new(offer, options, window, cx));
         let events = [
@@ -459,6 +467,13 @@ impl MainView {
             answer: None,
             _events: events,
         });
+    }
+
+    /// The folder that the file of this download goes to.
+    fn folder_of(&self, id: JobId) -> PathBuf {
+        let own = |row: &Row| row.job.details.folder.clone();
+        let own = self.list.get(id).and_then(own);
+        own.unwrap_or_else(|| self.folder.clone())
     }
 
     /// Goes on to the next download of the round, if there is one and nothing
@@ -515,15 +530,26 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            SheetEvent::Download { choice, .. } => self.send_choice(id, choice, window, cx),
+            SheetEvent::Download {
+                choice,
+                remember,
+                folder,
+                ..
+            } => self.send_choice(id, choice, *remember, folder, window, cx),
             SheetEvent::ReadAgain => self.read_again(id, window, cx),
             SheetEvent::Cancel => match self.choosing.questions.cancel() {
                 Cancelled::Remove(id) => self.remove(&[id], false, cx),
                 Cancelled::KeepWaiting => {}
             },
-            // Their buttons are not there: see the options above, and nothing
-            // sends the message that has one.
-            SheetEvent::ChangeFolder | SheetEvent::OpenSettings => {}
+            SheetEvent::ChangeFolder => {
+                let show = |this: &mut Self, folder, cx: &mut Context<Self>| {
+                    if let Some(sheet) = this.choosing.sheet() {
+                        sheet.update(cx, |sheet, cx| sheet.set_folder(folder, cx));
+                    }
+                };
+                self.pick_folder(show, window, cx);
+            }
+            SheetEvent::OpenSettings => settings_window::open(Some(settings::Row::Ffmpeg), cx),
         }
     }
 
@@ -531,6 +557,8 @@ impl MainView {
         &mut self,
         id: JobId,
         choice: &Choice,
+        remember: bool,
+        folder: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -538,12 +566,23 @@ impl MainView {
             return;
         };
         let (core, choice) = (self.core.clone(), choice.clone());
+        let elsewhere = (folder != self.folder_of(id)).then(|| folder.to_owned());
         self.await_answer(
             window,
             cx,
-            async move || core.choose(id, answer).await,
+            async move || {
+                if let Some(folder) = elsewhere {
+                    core.set_folder(id, folder).await?;
+                }
+                core.choose(id, answer).await
+            },
             move |this, sheet, result, window, cx| match result.as_ref().map_err(quality::refusal) {
-                Ok(()) => sheet.update(cx, |sheet, cx| sheet.close(window, cx)),
+                Ok(()) => {
+                    if let (Choice::Preset(preset), true) = (&choice, remember) {
+                        this.remember_quality(*preset, cx);
+                    }
+                    sheet.update(cx, |sheet, cx| sheet.close(window, cx));
+                }
                 Err(refusal) => {
                     if let Err(e) = &result {
                         warn!("a quality was refused: {e}");
@@ -565,6 +604,44 @@ impl MainView {
         );
     }
 
+    /// Every single video has this quality from now on, and no sheet.
+    fn remember_quality(&mut self, preset: Preset, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let saved = async {
+                let quality = Change::DefaultQuality(quality::default(preset));
+                core.change_setting(quality).await?;
+                core.change_setting(Change::AskQuality(AskQuality::Playlists))
+                    .await
+            };
+            let saved = saved.await;
+            let _ = this.update(cx, |this, cx| match saved {
+                Ok(()) => {
+                    let text = "Quality saved. Single videos now start at once.";
+                    let toast = Toast::new(ToastKind::Done, text).action("Settings", |_, cx| {
+                        settings_window::open(Some(settings::Row::AskQuality), cx);
+                    });
+                    this.toasts.update(cx, |toasts, cx| toasts.show(toast, cx));
+                }
+                Err(e) => this.show_error(&e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// There is an ffmpeg now, and there was none. A sheet that has nothing to
+    /// offer for want of it looks again.
+    pub(crate) fn ffmpeg_is_there(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choosing.forget_found();
+        let open = self.choosing.open.as_ref();
+        if let Some((id, sheet)) = open.map(|open| (open.id, open.sheet.clone()))
+            && sheet.read(cx).lacks_ffmpeg()
+        {
+            sheet.update(cx, |sheet, cx| sheet.set_busy(true, cx));
+            self.read_again(id, window, cx);
+        }
+    }
+
     fn read_again(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
         let core = self.core.clone();
         self.await_answer(
@@ -572,7 +649,7 @@ impl MainView {
             cx,
             async move || core.choices(id).await,
             move |this, sheet, found, window, cx| {
-                match quality::found(found) {
+                match quality::found(found, &this.settings.default_quality) {
                     Ok(Found::Sheet(offer)) => {
                         sheet.update(cx, |sheet, cx| sheet.set_offer(*offer, cx));
                         return;

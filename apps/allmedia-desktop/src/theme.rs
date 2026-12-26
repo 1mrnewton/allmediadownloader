@@ -258,6 +258,9 @@ pub(crate) enum ThemeChoice {
     Dark,
 }
 
+/// The choice that all windows follow.
+impl Global for ThemeChoice {}
+
 impl ThemeChoice {
     /// The environment variable that forces a theme: `light` or `dark`.
     /// Anything else, or nothing, follows the system. It lets both themes be

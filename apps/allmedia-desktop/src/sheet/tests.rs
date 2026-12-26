@@ -17,10 +17,7 @@ use gpui::{
 
 use super::{names::Names, *};
 use crate::{
-    theme::{
-        BORDER, CONTROL_LG, PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, SP_12, TABLE_ROW_H,
-        Theme, WINDOW_MIN,
-    },
+    theme::{PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, TABLE_ROW_H, Theme, WINDOW_MIN},
     ui::keyboard_root,
 };
 
@@ -85,8 +82,6 @@ fn open_as<'a>(
     let mut options = Options {
         folder: PathBuf::from("/downloads"),
         preset,
-        can_remember: true,
-        can_change_folder: true,
     };
     change(&mut options);
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -349,8 +344,6 @@ fn what_a_sheet_offers_is_new_as_it_comes_up_and_as_it_changes(cx: &mut TestAppC
     let options = Options {
         folder: PathBuf::from("/downloads"),
         preset: Preset::Best,
-        can_remember: true,
-        can_change_folder: true,
     };
     let fresh = sheet.cx.update(|window, cx| {
         let fresh = cx.new(|cx| FormatSheet::new(one(&["a"]), options, window, cx));
@@ -906,30 +899,6 @@ fn a_choice_that_is_refused_says_why_and_nothing_takes_its_place(cx: &mut TestAp
     sheet.events();
     assert_eq!(sheet.message(), None);
     assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::Audio)));
-}
-
-#[gpui::test]
-fn what_cannot_be_done_is_not_offered(cx: &mut TestAppContext) {
-    let limits = |options: &mut Options| {
-        options.can_remember = false;
-        options.can_change_folder = false;
-    };
-    let mut sheet = open_as(one(&["a"]), Preset::Best, limits, cx);
-    assert!(sheet.cx.debug_bounds("remember box").is_none());
-    // One line is left of the footer.
-    let line = 2. * SP_12 + CONTROL_LG + BORDER;
-    assert_eq!(sheet.bounds("footer").size.height, px(line));
-    // The quality, the table's button, Cancel and Download.
-    let first = sheet.focused();
-    let mut seen = vec![first.clone()];
-    for _ in 1..4 {
-        sheet.keys("tab");
-        let now = sheet.focused();
-        assert!(!seen.contains(&now));
-        seen.push(now);
-    }
-    sheet.keys("tab");
-    assert_eq!(sheet.focused(), first);
 }
 
 #[gpui::test]
