@@ -166,19 +166,22 @@ fn parts(log: &[Asked]) -> Vec<&Asked> {
 /// restart of the app. Returns whether it went on where it was: nothing that
 /// was there already is asked for again.
 async fn goes_on_after_a_pause(server: &Odd, dest: &Path) -> (bool, ResumeState) {
-    // The whole takes three seconds like this, and the pause comes after half
-    // of one.
-    server.change(|m| m.chunk_delay = Duration::from_millis(100));
+    // Two write buffers for each of the eight connections, a quarter of the
+    // file: enough to see progress, and the pause can't come too late.
+    server.change(|m| m.held_at = 128 * KIB);
     let handle = engine().start(request(server.url("/file.bin"), dest));
     until("some progress", || {
-        handle.progress().downloaded > 512 * 1024
+        handle.progress().downloaded > 512 * KIB as u64
     })
     .await;
     handle.pause();
     let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
         panic!("expected a pause that can be resumed");
     };
-    server.change(|m| m.chunk_delay = Duration::ZERO);
+    server.change(|m| {
+        m.held_at = usize::MAX;
+        m.chunk_delay = Duration::ZERO;
+    });
     let before = server.log().len();
     // As the apps keep it.
     let saved = serde_json::to_string(&state).unwrap();
@@ -290,10 +293,10 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
                     if_range,
                     // Every range is longer, also those of eight connections
                     // (256 KiB). So after the change each connection has to
-                    // ask again, and until then the old file takes more than
-                    // five seconds.
+                    // ask again. Before it none does: the server holds them
+                    // where it cuts them, which is a full write buffer.
                     cut_after: 64 * KIB,
-                    chunk_delay: Duration::from_millis(400),
+                    held_at: 64 * KIB,
                     ..Manners::default()
                 };
                 let server = Odd::serve(2 * MIB, manners).await;
@@ -302,7 +305,7 @@ async fn a_file_that_changed_is_refused_however_the_server_treats_if_range() {
                     server.change(|m| {
                         m.version = 100;
                         m.etag = Etag::Fixed("\"v2\"");
-                        m.chunk_delay = Duration::ZERO;
+                        m.held_at = usize::MAX;
                     });
                 };
                 let dest = dir.path("out.bin");
