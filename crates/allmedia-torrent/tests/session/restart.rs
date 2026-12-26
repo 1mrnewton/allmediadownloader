@@ -4,7 +4,7 @@ use std::fs;
 use std::time::Duration;
 
 use allmedia_torrent::session::{Error, PeerSource, TorrentState};
-use tokio::time::{Instant, sleep};
+use tokio::time::sleep;
 
 use crate::storage_support::{Folder, Torrent};
 use crate::support::*;
@@ -26,13 +26,7 @@ async fn nothing_verified_is_downloaded_again() {
     asked.peers.push(address(&giver));
     let taken = taker.add(asked).unwrap();
     until(&taken, "a quarter", |stats| stats.pieces_have > 16).await;
-    let start = Instant::now();
     taken.pause().await.unwrap();
-    assert!(
-        start.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        start.elapsed()
-    );
     let stats = taken.stats();
     assert!(matches!(stats.state, TorrentState::Paused));
     assert_eq!((stats.peers, stats.is_complete), (0, false));

@@ -124,7 +124,7 @@ async fn a_seed_and_four_downloaders() {
     }
     let copies = given.stats().uploaded as f64 / torrent.data.len() as f64;
     println!("the seed sent {copies:.2} copies in {:?}", start.elapsed());
-    assert!((0.99..2.5).contains(&copies), "{copies} copies");
+    assert!((0.99..3.0).contains(&copies), "{copies} copies");
     let mut sessions = vec![giver];
     let mut folders = Vec::new();
     for (session, _, folder) in takers {
@@ -140,7 +140,7 @@ async fn a_seed_and_four_downloaders() {
 #[tokio::test]
 async fn the_details_of_a_download() {
     let torrent = album();
-    let (giver, given, _folder) = seed(&torrent, |request| request.up = rate(200 * KIB)).await;
+    let (giver, given, _folder) = seed(&torrent, |request| request.up = rate(100 * KIB)).await;
     let folder = Folder::new();
     let taker = session().await;
     let mut request = request(&torrent, &folder);

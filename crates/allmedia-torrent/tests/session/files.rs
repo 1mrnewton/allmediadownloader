@@ -52,7 +52,7 @@ async fn only_what_was_chosen() {
     );
     assert_eq!(stats.downloaded, stats.bytes_wanted);
 
-    // One more: only what is missing comes.
+    // One more: only what is missing comes, and at once.
     taken
         .set_files(vec![SKIP, NORMAL, SKIP, NORMAL])
         .await

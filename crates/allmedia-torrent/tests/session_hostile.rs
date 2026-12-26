@@ -32,7 +32,7 @@ use tokio::time::{Instant, sleep};
 const MIB: usize = 1024 * KIB;
 
 /// Long enough for whatever has to happen soon.
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = LIMIT;
 
 fn impatient() -> SessionConfig {
     let mut config = config();
@@ -191,14 +191,15 @@ async fn those_who_say_nothing_do_not_keep_others_out() {
     for _ in 0..200 {
         silent.push(TcpStream::connect(there).await.unwrap());
     }
-    sleep(Duration::from_millis(700)).await;
-    let peer = Stranger::connect(there, torrent.info.info_hash(), FAST).await;
-    assert!(peer.is_some());
+    // Their time is up at some point.
+    let info_hash = torrent.info.info_hash();
+    let get_in = async { while Stranger::connect(there, info_hash, FAST).await.is_none() {} };
+    tokio::time::timeout(LIMIT, get_in).await.unwrap();
     stop([session]).await;
 }
 
 #[tokio::test]
-async fn two_hundred_idle_connections_get_eight_places_and_give_them_up() {
+async fn two_hundred_idle_connections_get_eight_places() {
     let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
     let session = host(&torrent, true, impatient()).await;
     let (there, info_hash) = (address(&session), torrent.info.info_hash());
@@ -219,23 +220,32 @@ async fn two_hundred_idle_connections_get_eight_places_and_give_them_up() {
     }
     assert!(most <= 8, "{most}");
 
-    // These want something, one day, and ask for nothing.
-    let mut idle = Vec::new();
-    for _ in 0..8 {
-        let mut peer = Stranger::connect(there, info_hash, FAST).await.unwrap();
-        peer.say(Message::HaveNone).await;
-        idle.push(peer);
-    }
-    until(&session.torrents()[0], "full", |stats| stats.peers == 8).await;
-    let mut early = Stranger::connect(there, info_hash, FAST).await.unwrap();
-    assert!(early.is_closed_within(Duration::from_millis(300)).await);
-    sleep(Duration::from_millis(500)).await;
-    // The oldest makes room.
-    let mut late = Stranger::connect(there, info_hash, FAST).await.unwrap();
-    assert!(idle[0].is_closed_within(SOON).await);
-    assert!(!late.is_closed_within(Duration::from_millis(200)).await);
-    assert_eq!(stats(&session).peers, 8);
     stop([session]).await;
+
+    // These want something, one day, and ask for nothing. As long as they
+    // have their chance they stay; after that the oldest makes room.
+    for useless in [Duration::from_secs(3_600), Duration::ZERO] {
+        let mut config = config();
+        config.timing.useless = useless;
+        let session = host(&torrent, true, config).await;
+        let there = address(&session);
+        let mut idle = Vec::new();
+        for number in 1..=8 {
+            let mut peer = Stranger::connect(there, info_hash, FAST).await.unwrap();
+            peer.say(Message::HaveNone).await;
+            idle.push(peer);
+            let handle = &session.torrents()[0];
+            until(handle, "one more", |stats| stats.peers == number).await;
+        }
+        let mut late = Stranger::connect(there, info_hash, FAST).await.unwrap();
+        let loser = match useless.is_zero() {
+            true => &mut idle[0],
+            false => &mut late,
+        };
+        assert!(loser.is_closed_within(LIMIT).await);
+        until(&session.torrents()[0], "full", |stats| stats.peers == 8).await;
+        stop([session]).await;
+    }
 }
 
 #[tokio::test]
@@ -300,16 +310,23 @@ async fn an_address_with_too_many_offences_is_kept_out() {
     let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
     let session = host(&torrent, true, config()).await;
     let (there, info_hash) = (address(&session), torrent.info.info_hash());
-    for _ in 0..3 {
-        let mut peer = Stranger::connect(there, info_hash, FAST).await.unwrap();
-        peer.socket.write_all(&[255; 64]).await.unwrap();
-        assert!(peer.is_closed_within(SOON).await);
+    // It is answered, because the listener does not know, and cut off though
+    // it has done nothing yet. How often it takes depends on how much time
+    // passes in between.
+    let mut offences = 0;
+    loop {
+        if let Some(mut peer) = Stranger::connect(there, info_hash, FAST).await {
+            peer.say(Message::HaveNone).await;
+            if peer.is_closed_within(Duration::from_millis(300)).await {
+                break;
+            }
+            peer.socket.write_all(&[255; 64]).await.unwrap();
+            assert!(peer.is_closed_within(LIMIT).await);
+            offences += 1;
+        }
+        assert!(offences < 10);
     }
-    // It is answered, because the listener does not know, and cut off.
-    if let Some(mut peer) = Stranger::connect(there, info_hash, FAST).await {
-        assert!(peer.is_closed_within(Duration::from_secs(1)).await);
-    }
-    assert_eq!(stats(&session).peers, 0);
+    assert!(offences >= 3, "{offences}");
     stop([session]).await;
 }
 

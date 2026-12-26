@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use allmedia_torrent::PeerId;
 use allmedia_torrent::bencode::Item;
-use allmedia_torrent::session::{TorrentHandle, TrackerState};
+use allmedia_torrent::session::{Session, TorrentHandle, TrackerState};
 use allmedia_torrent::tracker::udp::{Request, Response};
 use allmedia_torrent::tracker::{Announce, Event};
+use tokio::time::{sleep, timeout};
 
 use crate::servers::{HttpTracker, UdpTracker, ok, parameter, proper};
 use crate::storage_support::{Folder, Torrent};
@@ -120,7 +122,7 @@ async fn whoever_leaves_at_once_has_completed_all_the_same() {
         .add(request_with(&torrent, &folder, &trackers))
         .unwrap();
     while tracker.asked().is_empty() || given.trackers().await.unwrap().is_empty() {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        sleep(Duration::from_millis(5)).await;
     }
     for round in 0..5 {
         let folder = Folder::new();
@@ -141,7 +143,7 @@ async fn whoever_leaves_at_once_has_completed_all_the_same() {
         .events()
         .ends_with(&["stopped".to_owned(), "started".to_owned()])
     {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        sleep(Duration::from_millis(5)).await;
     }
     giver.stop().await;
     assert_no_tasks(1).await;
@@ -186,25 +188,32 @@ async fn over_a_udp_tracker() {
     assert_no_tasks(1).await;
 }
 
+/// Longer than any test takes: whoever waits for it is noticed.
+const FOR_EVER: Duration = Duration::from_secs(3_600);
+
 #[tokio::test]
 async fn a_tracker_that_never_answers_holds_up_nobody() {
     let torrent = album();
     let silent = UdpTracker::start(|_, _| Vec::new()).await;
     let trackers = [silent.link("/announce")];
     let folder = Folder::new();
-    let session = session().await;
-    let handle = session
-        .add(request_with(&torrent, &folder, &trackers))
-        .unwrap();
-    until(&handle, "there", |stats| stats.bytes_wanted > 0).await;
-    while silent.asked().is_empty() {
-        tokio::task::yield_now().await;
+    for goodbye in [FOR_EVER, Duration::from_millis(100)] {
+        let mut config = config();
+        config.timing.goodbye = goodbye;
+        let session = Session::start(config).await.unwrap();
+        let request = request_with(&torrent, &folder, &trackers);
+        let handle = session.add(request).unwrap();
+        let asked = silent.asked().len();
+        while silent.asked().len() == asked {
+            sleep(Duration::from_millis(5)).await;
+        }
+        // It is being asked. A pause does not wait for that, however long
+        // the tracker may take, and a stop as long as it was told.
+        timeout(LIMIT, handle.pause()).await.unwrap().unwrap();
+        if goodbye < LIMIT {
+            timeout(LIMIT, handle.stop()).await.unwrap().unwrap();
+        }
+        // The first one is dropped with all it has.
     }
-    let start = tokio::time::Instant::now();
-    handle.pause().await.unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
-    handle.stop().await.unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_secs(5));
-    session.stop().await;
     assert_no_tasks(1).await;
 }

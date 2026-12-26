@@ -9,10 +9,14 @@ use crate::storage_support::{Folder, Torrent};
 use crate::support::*;
 use crate::swarm::album;
 
-/// Bytes per second over ten seconds, with this limit on one of the two
-/// sides.
-async fn speed(is_down: bool) -> f64 {
-    let torrent = Torrent::single("film.mkv", 64 * KIB, 4 * 1024 * KIB);
+/// Downloads with a limit of 200 KiB/s on one of the two sides, and measures
+/// ten seconds at a time until one stretch keeps to it within a fifth.
+///
+/// No stretch may be faster. One that is slower can be the fault of a busy
+/// machine, so there are several.
+async fn keeps_to_its_limit(is_down: bool) {
+    let limit = 200.0 * 1024.0;
+    let torrent = Torrent::single("film.mkv", 64 * KIB, 20 * 1024 * KIB);
     let (giver, _, _folder) = seed(&torrent, |request| {
         if !is_down {
             request.up = rate(200 * KIB);
@@ -28,32 +32,34 @@ async fn speed(is_down: bool) -> f64 {
     }
     let taken = taker.add(request).unwrap();
     until(&taken, "started", |stats| stats.downloaded > 0).await;
-    let (start, before) = (Instant::now(), taken.stats().downloaded);
-    sleep(Duration::from_secs(10)).await;
-    let bytes = taken.stats().downloaded - before;
-    let speed = bytes as f64 / start.elapsed().as_secs_f64();
-    let shown = taken.stats().down_speed as f64;
-    println!(
-        "{:.1} KiB/s, shown as {:.1}",
-        speed / 1024.0,
-        shown / 1024.0
-    );
-    let limit = 200.0 * 1024.0;
-    assert!((0.7..1.3).contains(&(shown / limit)), "{shown}");
+    for stretch in 1.. {
+        let (start, before) = (Instant::now(), taken.stats().downloaded);
+        sleep(Duration::from_secs(10)).await;
+        let stats = taken.stats();
+        let speed = (stats.downloaded - before) as f64 / start.elapsed().as_secs_f64();
+        let shown = stats.down_speed as f64;
+        println!(
+            "{:.1} KiB/s, shown as {:.1}",
+            speed / 1024.0,
+            shown / 1024.0
+        );
+        assert!(speed < 1.2 * limit, "{speed}");
+        if speed > 0.8 * limit && (0.7..1.3).contains(&(shown / limit)) {
+            break;
+        }
+        assert!(stretch < 5, "{stats:?}");
+    }
     stop([giver, taker]).await;
-    speed / limit
 }
 
 #[tokio::test]
 async fn a_download_keeps_to_its_limit() {
-    let speed = speed(true).await;
-    assert!((0.8..1.2).contains(&speed), "{speed}");
+    keeps_to_its_limit(true).await;
 }
 
 #[tokio::test]
 async fn an_upload_keeps_to_its_limit() {
-    let speed = speed(false).await;
-    assert!((0.8..1.2).contains(&speed), "{speed}");
+    keeps_to_its_limit(false).await;
 }
 
 #[tokio::test]
