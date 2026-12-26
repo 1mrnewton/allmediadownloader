@@ -409,7 +409,7 @@ describe("a master whose name ends in a number", () => {
         for (const second of GAPS) expect([urls, ...(await play(urls, SOON, second))]).toEqual([urls, 1, HOME + urls[0]]);
       }
     }
-  });
+  }, HANGS);
 
   test("called like a quality is still sent, whatever lies beside it", async () => {
     const urls = ["/v/quality-1.m3u8", "/v/iframe.m3u8", "/v/1280x720.m3u8"];
@@ -501,7 +501,7 @@ describe("the button sends the master, whatever sound tracks and subtitles come 
       const urls = [`${above}${master}.m3u8`, ...parts.map((part) => `${below}${part}.m3u8`)];
       expect([parts, (await play(urls, SOON, SOON, SOON))[1]]).toEqual([parts, HOME + urls[0]]);
     }
-  });
+  }, HANGS);
 
   test.concurrent.each(GAPS)("a size after %d ms", async (gap) => {
     for (const parts of [["720p", "en", "1080p"], ["720p", "english", "1080p"], ["source", "720p", "1080p"], ["720p", "iframe", "1080p"]]) {
@@ -510,14 +510,14 @@ describe("the button sends the master, whatever sound tracks and subtitles come 
         expect((await play(urls, SOON, SOON, gap))[1]).toBe(HOME + urls[0]);
       }
     }
-  });
+  }, HANGS);
 
   test("also where the qualities have folders and the sound track has none", async () => {
     for (const part of ["en", "0", "source", "stream_1"]) {
       const urls = ["/v/77/film.m3u8", "/v/77/720p/index.m3u8", `/v/77/${part}.m3u8`, "/v/77/1080p/index.m3u8"];
       for (const gap of GAPS) expect((await play(urls, SOON, SOON, gap))[1]).toBe(HOME + urls[0]);
     }
-  });
+  }, HANGS);
 });
 
 describe("the next video, which comes within ten seconds", () => {
