@@ -235,11 +235,8 @@ impl Run {
         options.throttle = Some(throttle);
         options.room = Some(Arc::new(self.space.of_part(index)));
         options.progress = Some(ProgressFn::new({
-            let (shared, space) = (Arc::clone(&self.shared), Arc::clone(&self.space));
+            let shared = Arc::clone(&self.shared);
             move |now: allmedia_stream::Progress| {
-                // It asks for its first piece now, and has not asked for room
-                // if it can't tell its size.
-                space.heard(index);
                 let live = Live::Stream {
                     now: StreamProgress {
                         bytes: now.bytes,

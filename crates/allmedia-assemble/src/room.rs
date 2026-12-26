@@ -76,8 +76,7 @@ impl Space {
         self.unheard.send_modify(|unheard| unheard.extend(streams));
     }
 
-    /// The stream at `index` has said its size, or that it does not know it,
-    /// or has ended.
+    /// The stream at `index` has said its size, or has ended.
     pub(crate) fn heard(&self, index: usize) {
         self.unheard
             .send_if_modified(|unheard| unheard.remove(&index));

@@ -147,12 +147,11 @@ pub trait Throttle: Send + Sync + fmt::Debug {
 
 /// Knows whether the disk has room for a stream.
 ///
-/// The fetch asks before it asks the server for the first piece, as far as
-/// there is an estimate of the size by then, and again whenever the estimate
-/// has grown.
+/// The fetch asks before it asks the server for the first piece, and again
+/// whenever its estimate of the size has grown.
 pub trait Room: Send + Sync + fmt::Debug {
     /// Whether a stream of `total` bytes fits, of which `there` are on the
-    /// disk already.
+    /// disk already. The two are the same while nothing tells the size.
     ///
     /// # Errors
     ///

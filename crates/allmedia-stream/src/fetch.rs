@@ -583,29 +583,27 @@ async fn put_away(disk: &Disk, job: &Arc<Job>, sizes: &[Option<u64>]) -> u64 {
 struct RoomCheck<'a> {
     room: Option<&'a dyn Room>,
     /// The size that was asked about last.
-    asked: u64,
+    asked: Option<u64>,
 }
 
 impl<'a> RoomCheck<'a> {
     fn new(room: Option<&'a dyn Room>) -> Self {
-        Self { room, asked: 0 }
+        Self { room, asked: None }
     }
 
-    /// Asks when the stream is larger than it seemed the last time.
+    /// Asks the first time, and when the stream is larger than it seemed the
+    /// last time.
     async fn look(&mut self, job: &Job) -> Result<(), StreamError> {
         let Some(room) = self.room else {
             return Ok(());
         };
         let there = job.bytes.load(Ordering::SeqCst);
         let total = job.sizes().estimate().least.max(there);
-        let enough = match self.asked {
-            0 => 0,
-            asked => asked + asked / 50 + ROOM_STEP,
-        };
-        if total <= enough {
+        let grown = |asked: u64| total > asked + asked / 50 + ROOM_STEP;
+        if !self.asked.is_none_or(grown) {
             return Ok(());
         }
-        self.asked = total;
+        self.asked = Some(total);
         let checked = room.check(total, there).await;
         checked.map_err(|NoRoom { needed, free }| StreamError::NoRoom { needed, free })
     }
