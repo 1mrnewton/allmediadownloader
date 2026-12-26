@@ -56,7 +56,7 @@ pub(crate) async fn read(
         return Err(too_long());
     }
     let request = sender.playlist(url);
-    let mut response = match sender.net().send_builder(request).await {
+    let mut response = match sender.send(request).await {
         Ok(response) => response,
         Err(error) if error.is_link_expired() => {
             return Err(StreamError::Expired {
