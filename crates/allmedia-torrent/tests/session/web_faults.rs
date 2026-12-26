@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use allmedia_net::{Net, NetConfig};
 use allmedia_torrent::session::{
     PeerSource, Session, SessionConfig, TorrentHandle, TorrentRequest, WebSeedInfo, WebSeedState,
 };
@@ -136,6 +137,25 @@ async fn one_that_never_answers_is_left_alone() {
     let mut config = web_config();
     config.timing.request = Duration::from_secs(2);
     is_left_alone(|| Does::Nothing, config, Fault::Silent, 0).await;
+}
+
+#[tokio::test]
+async fn the_client_can_lose_its_patience_first() {
+    // As it does by default, only later.
+    let mut net = NetConfig::default();
+    net.read_timeout = Duration::from_millis(300);
+    let mut config = web_config();
+    config.net = Net::new(&net).unwrap();
+    is_left_alone(|| Does::Nothing, config, Fault::Silent, 0).await;
+}
+
+#[tokio::test]
+async fn one_that_goes_silent_in_the_middle_is_not_cut_off() {
+    let mut net = NetConfig::default();
+    net.read_timeout = Duration::from_millis(300);
+    let mut config = web_config();
+    config.net = Net::new(&net).unwrap();
+    is_left_alone(|| Does::Stall(1000), config, Fault::Silent, 1000).await;
 }
 
 #[tokio::test]

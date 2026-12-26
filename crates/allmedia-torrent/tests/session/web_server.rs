@@ -45,6 +45,8 @@ pub(crate) enum Does {
     Redirect(String),
     /// It goes after so many bytes.
     Cut(usize),
+    /// It sends so many bytes, and then nothing until the other side goes.
+    Stall(usize),
     /// It sends other bytes than those of the file.
     Spoil,
 }
@@ -226,6 +228,10 @@ async fn answer(mut socket: TcpStream, all: &Shared) -> std::io::Result<()> {
         }
         Does::Whole => serve(&mut socket, file, range, true, usize::MAX, false).await?,
         Does::Cut(after) => serve(&mut socket, file, range, false, after, false).await?,
+        Does::Stall(after) => {
+            serve(&mut socket, file, range, false, after, false).await?;
+            let _ = socket.read(&mut [0; 1]).await?;
+        }
         Does::Spoil => serve(&mut socket, file, range, false, usize::MAX, true).await?,
         Does::Serve | Does::Wait(_) => {
             serve(&mut socket, file, range, false, usize::MAX, false).await?;
@@ -270,8 +276,7 @@ async fn serve(
         body.iter_mut().for_each(|byte| *byte ^= 0x55);
     }
     body.truncate(most);
-    socket.write_all(&body).await?;
-    socket.shutdown().await
+    socket.write_all(&body).await
 }
 
 fn without_escapes(path: &str) -> String {

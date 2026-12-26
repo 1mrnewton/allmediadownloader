@@ -732,8 +732,12 @@ async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
         let mut left = range.end - range.start;
         while left > 0 {
             let chunk = timeout(loader.patience, reply.chunk()).await;
-            let chunk = chunk.map_err(|_| Fault::Silent)?;
-            let chunk = chunk.ok().flatten().ok_or(Fault::Cut)?;
+            let chunk = match chunk {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Err(error)) if is_silence(&error) => return Err(Fault::Silent.into()),
+                Ok(_) => return Err(Fault::Cut.into()),
+                Err(_) => return Err(Fault::Silent.into()),
+            };
             let some = usize::try_from(left).unwrap_or(usize::MAX).min(chunk.len());
             for bytes in chunk[..some].chunks(STEP) {
                 if let Some(limit) = &loader.limit {
@@ -756,8 +760,15 @@ fn fault(error: &NetError) -> Fault {
         // later: before one has logged in to a public Wi-Fi, it often gives
         // every name an address of its own.
         NetError::AddressNotAllowed { url } if url.domain().is_none() => Fault::NotAllowed,
+        error if is_silence(error) => Fault::Silent,
         _ => Fault::Unreachable,
     }
+}
+
+/// True if there was a connection, and nothing came over it for as long as
+/// the client waits. It can have less patience than we have.
+fn is_silence(error: &NetError) -> bool {
+    matches!(error, NetError::Transport(error) if error.is_timeout() && !error.is_connect())
 }
 
 #[cfg(test)]

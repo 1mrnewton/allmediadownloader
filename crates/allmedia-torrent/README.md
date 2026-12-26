@@ -205,7 +205,7 @@ both cases others get what it was asked for.
 | It leads elsewhere more than five times, or to something that is not HTTP | Dropped |
 | It is at a private address | Dropped without a request. If only its name leads there, it rests |
 | 429, 503, any other 5xx, 408 or 425 | It rests, and for as long as `Retry-After` says if that is longer, up to an hour |
-| It cannot be reached, says nothing for 60 seconds, or breaks off | It rests. What has come is kept |
+| It cannot be reached, says nothing for 30 seconds (`NetConfig::read_timeout`, or `Timing::request` if that is less), or breaks off | It rests. What has come is kept |
 
 ### How it is built
 
