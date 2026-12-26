@@ -221,25 +221,27 @@ impl<'a> Picked<'a> {
 /// picture with its sound, only as the tools here allow. It has said so for
 /// what it picked itself, and the same goes for formats of the same kind.
 fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
-    let has = |formats: &[Format], has: fn(&FormatKind) -> bool| {
-        formats.iter().any(|format| has(&format.kind))
-    };
     let mut formats: Vec<Format> = info
         .formats
         .iter()
         .filter(|format| !is_dash(format))
         .cloned()
         .collect();
-    if preset == Preset::Audio {
-        let is_sound = |kind: &FormatKind| *kind == FormatKind::AudioOnly;
-        if !has(&info.formats, is_sound) {
-            return Take::Nothing(Reason::not_offered());
-        }
-        if !has(&formats, is_sound) {
-            return Take::Nothing(reason(FailureKind::NeedsStreams));
-        }
+    // The best of what there is may be sound alone. The others are chosen for
+    // the picture, or for not having one.
+    let is_wanted = |kind: FormatKind| match preset {
+        Preset::Best => true,
+        Preset::Audio => kind == FormatKind::AudioOnly,
+        Preset::UpTo(_) | Preset::Compatible => kind.has_video(),
+    };
+    let has_wanted = |formats: &[Format]| formats.iter().any(|format| is_wanted(format.kind));
+    if !has_wanted(&info.formats) {
+        return Take::Nothing(Reason::not_offered());
     }
-    if !has(&info.formats, |kind| kind.has_audio()) {
+    if !has_wanted(&formats) {
+        return Take::Nothing(reason(FailureKind::NeedsStreams));
+    }
+    if !info.formats.iter().any(|format| format.kind.has_audio()) {
         // The whole of a video that has none.
         for format in &mut formats {
             format.kind = FormatKind::Muxed;
@@ -403,7 +405,7 @@ mod tests {
         ]);
         assert!(is_out_of_reach(&streams, FailureKind::NeedsFfmpeg));
         assert!(is_out_of_reach(&media(Vec::new()), FailureKind::NoMedia));
-        // It joins these no more, but may take one of them.
+        // It can't join these, but may take one of them.
         let parts = media_of(&[
             (Protocol::Hls, FormatKind::VideoOnly),
             (Protocol::Hls, FormatKind::AudioOnly),
@@ -494,6 +496,26 @@ mod tests {
         // Nor when the core is asked: it looks for sound alone.
         let selector = Selector::parse(&selector(Preset::Audio)).unwrap();
         assert!(selector.select(&info.formats[..2], None).is_none());
+    }
+
+    #[test]
+    fn a_page_of_sound_alone_offers_no_picture() {
+        let sound = |id| format(id, FormatKind::AudioOnly, None);
+        let mut info = media(vec![sound("low"), sound("high")]);
+        let of = |info: &MediaInfo, preset| foretold(info, preset, None);
+        for preset in [Preset::UpTo(720), Preset::Compatible] {
+            assert_eq!(of(&info, preset), Take::Nothing(Reason::not_offered()));
+        }
+        assert!(told(&info, Preset::Audio, None).is_some());
+        // There is a picture, and the app can't take it yet.
+        let mut stream = format("stream", FormatKind::VideoOnly, Some(720));
+        stream.protocol = Protocol::Dash;
+        info.formats.push(stream);
+        let later = Take::Nothing(reason(FailureKind::NeedsStreams));
+        for preset in [Preset::UpTo(720), Preset::Compatible] {
+            assert_eq!(of(&info, preset), later);
+        }
+        assert!(told(&info, Preset::Audio, None).is_some());
     }
 
     #[test]
