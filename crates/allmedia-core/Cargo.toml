@@ -21,6 +21,10 @@ allmedia-media = { path = "../allmedia-media" }
 allmedia-media-cutlass = { path = "../allmedia-media-cutlass" }
 allmedia-media-ffmpeg = { path = "../allmedia-media-ffmpeg" }
 allmedia-net.workspace = true
+# Repairs for the extractors without a release: signed files with newer values
+# for their constants, and with extractors as scripts.
+allmedia-patches = { path = "../allmedia-patches" }
+allmedia-scripts = { path = "../allmedia-scripts" }
 # What can be set, with its rules and its JSON.
 allmedia-settings = { path = "../allmedia-settings" }
 allmedia-store.workspace = true
@@ -37,6 +41,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# Signs the files of a test, with a key that is made for it.
+allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
 allmedia-testkit.workspace = true
 # Another program that has the database open: it looks into it, or locks it.
 rusqlite.workspace = true

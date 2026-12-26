@@ -14,6 +14,9 @@ pub enum Error {
     Insecure(String),
     /// No reply, or one that says no.
     Net(NetError),
+    /// The server says no, and for how long it wants to be left alone
+    /// (`Retry-After`). That is its own figure, and there is no limit to it.
+    NotNow { after: Duration, refused: NetError },
     /// The whole fetch took longer than [`Config::timeout`](crate::Config).
     TimedOut(Duration),
     /// The reply is longer than a signed file can be.
@@ -34,6 +37,9 @@ impl fmt::Display for Error {
                 write!(f, "signed files are fetched over https only, not {link}")
             }
             Self::Net(e) => e.fmt(f),
+            Self::NotNow { after, refused } => {
+                write!(f, "{refused}, not to be asked again for {after:?}")
+            }
             Self::TimedOut(limit) => {
                 write!(f, "the signed file did not arrive within {limit:?}")
             }
@@ -49,6 +55,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Net(e) => e.source(),
+            Self::NotNow { refused, .. } => refused.source(),
             Self::Cache { source, .. } => Some(source),
             _ => None,
         }

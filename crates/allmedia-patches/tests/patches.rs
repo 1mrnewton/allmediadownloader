@@ -138,6 +138,11 @@ async fn whatever_goes_wrong_leaves_the_values_and_the_cache_alone() {
             Answer::Status("503 Service Unavailable"),
             |e| matches!(e, Error::Net(e) if e.status().is_some_and(|s| s == 503)),
         ),
+        (
+            "503 with a time",
+            Answer::Busy("7200"),
+            |e| matches!(e, Error::NotNow { after, .. } if after.as_secs() == 7200),
+        ),
         ("silence", Answer::Silence, |e| {
             matches!(e, Error::TimedOut(_))
         }),
