@@ -400,7 +400,8 @@ impl AddRequest {
 pub struct JobView {
     pub id: JobId,
     pub url: String,
-    /// Filename if known, otherwise something readable from the URL.
+    /// Filename if known, otherwise the title of the video, otherwise
+    /// something readable from the URL.
     pub name: String,
     pub dest: Option<PathBuf>,
     pub state: JobState,

@@ -75,7 +75,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_engine::{Engine, SourceRequest, SpeedMeter};
+use allmedia_engine::{Engine, SourceRequest, SpeedMeter, sanitize_filename};
 use allmedia_extract::ExtractCx;
 use allmedia_net::{Net, Url};
 use allmedia_settings::{Change, Field, Quality};
@@ -894,9 +894,11 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
     JobView {
         id: rec.id,
         url: rec.url.clone(),
-        name: rec
-            .filename
-            .clone()
+        // The title goes through the rules for filenames, as the link does:
+        // a UI may treat a name as a path or print it to a terminal.
+        name: (rec.filename.clone())
+            .or_else(|| meta.title.as_deref().map(sanitize_filename))
+            .filter(|name| !name.is_empty())
             .unwrap_or_else(|| name_from_url(&rec.url)),
         dest: rec.dest.clone(),
         state: rec.state.clone(),
