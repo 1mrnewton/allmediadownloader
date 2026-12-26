@@ -225,11 +225,11 @@ One video is listed more than once:
    `/v/hls/film-1/2500/index`; and not where the name itself is a number:
    `/v/7`, late `/v/2500/7`. On a second server names never tell for that long:
    `/v/film`, late `//edge/x/film_720p`. The button sends the quality. Once one
-   quality is known, the others belong to its master at any time.
-   So it is with the second of two videos whose masters are loaded at once, if it
-   starts later: `/v/video-1`, `/v/cats`, `/v/hls/video-1_2500`,
-   `/v/hls/video-1_5000`, late `/v/hls/cats_2500`, `/v/hls/cats_5000`. The first
-   video is one entry and the second is three, and the button sends the last.
+   quality is known, the others belong to its master at any time. So it is with
+   the second of two videos whose masters are loaded at once, if it starts later:
+   `/v/video-1`, `/v/cats`, `/v/hls/video-1_2500`, `/v/hls/video-1_5000`, late
+   `/v/hls/cats_2500`, `/v/hls/cats_5000`. The first video is one entry and the
+   second is three, and the button sends the last.
 2. The qualities lie in quite another folder of the same server: `/lists/42`,
    `/hls/42/720p`, `/hls/42/1080p`. The button sends the master if the first
    quality is not late and they have sizes or bitrates in their names or
@@ -267,8 +267,9 @@ One video is listed more than once:
    `/v/track-1/track-1`, `/v/track-2/track-2`, or `//edge/x/track-1/index`, late
    `//edge/x/track-2/index`. Of `/v/track-1-master`, `/v/1/track-1`,
    `/v/1/track-2` the master is sent, but the last one is listed as well. The
-   same goes for "quality", "rendition", "layer" and the like, for `/v/video1`, `/v/1/video1`, `/v/1/video2`, and for
-   `/v/video2`, `/v/1/video1`, `/v/1/audio1`, where `/v/1/video1` is sent.
+   same goes for "quality", "rendition", "layer" and the like, for `/v/video1`,
+   `/v/1/video1`, `/v/1/video2`, and for `/v/video2`, `/v/1/video1`,
+   `/v/1/audio1`, where `/v/1/video1` is sent.
    A folder with a word that nobody knows makes another video of such a name if
    the path has nothing else, or only a size, a number of one or two digits or a
    word such as "audio" or "index" behind the name, or a bitrate or a short word
@@ -291,11 +292,11 @@ Two videos are listed as one, and the button sends the first:
 14. The second loads no master, and its playlist lies where one more quality of
     the first would: `/v/film`, `/v/720p/index`, late `/v/1080p/index`. Within
     ten seconds any folder below the first is such a place: `/v/film`,
-    `/v/trailer/index`, or `/v/film-1`, `/v/cats/film-1`. Not where the names count a series: `/v/720p/film-2` is
-    no quality of `/v/film-1`. But a number may count the tracks of a video that
-    is called like one: `/v/track-1`, `/v/hls/track-1`, `/v/hls/track-2` are
-    taken for one video, and so are such names with "quality", "rendition" or
-    "video1".
+    `/v/trailer/index`, or `/v/film-1`, `/v/cats/film-1`. Not where the names
+    count a series: `/v/720p/film-2` is no quality of `/v/film-1`. But a number
+    may count the tracks of a video that is called like one: `/v/track-1`,
+    `/v/hls/track-1`, `/v/hls/track-2` are taken for one video, and so are such
+    names with "quality", "rendition" or "video1".
 15. The second is called like the first with a number or a word behind it:
     `/v/film`, `/v/film-2` or `/v/lesson-1`, `/v/lesson-1-extra` within ten
     seconds. A number counts the films at once where a quality is known that has
