@@ -79,6 +79,9 @@ pub(crate) enum Refused {
     Status(StatusCode, Option<Duration>),
     TooManyBytes,
     NoPicture,
+    /// What came is not a whole picture. The server did not say how long the
+    /// file is, so it may have been cut on the way.
+    PerhapsCut,
     /// More points than anybody should decode.
     TooManyPoints,
     TooSlow,
@@ -104,7 +107,7 @@ impl Refused {
                 .unwrap_or_default()
                 .min(limits.gone_for)
                 .max(limits.refused_for),
-            Self::TooSlow => limits.refused_for,
+            Self::PerhapsCut | Self::TooSlow => limits.refused_for,
             Self::Network(_) => limits.failed_for,
         }
     }
@@ -210,7 +213,9 @@ async fn ask(net: &Net, request: Request, rule: Rule, limits: &Limits) -> Result
         return Err(Refused::Status(reply.status(), reply.retry_after()));
     }
     let most = limits.file_bytes;
-    if reply.content_length().is_some_and(|n| n > most as u64) {
+    // If it is known and less arrives, that is an error of the connection.
+    let length = reply.content_length();
+    if length.is_some_and(|n| n > most as u64) {
         return Err(Refused::TooManyBytes);
     }
 
@@ -227,7 +232,10 @@ async fn ask(net: &Net, request: Request, rule: Rule, limits: &Limits) -> Result
             known = true;
         }
     }
-    let header = picture::read(&picture).ok_or(Refused::NoPicture)?;
+    let header = picture::read(&picture).ok_or(match length {
+        Some(_) => Refused::NoPicture,
+        None => Refused::PerhapsCut,
+    })?;
     if header.longest_side > limits.side || header.points > limits.points {
         return Err(Refused::TooManyPoints);
     }
@@ -260,6 +268,7 @@ mod tests {
         }
         assert!(limits.gone_for > limits.refused_for);
         assert_eq!(wait(Refused::NoPicture), limits.gone_for);
+        assert_eq!(wait(Refused::PerhapsCut), limits.refused_for);
         assert_eq!(wait(Refused::TooSlow), limits.refused_for);
 
         let not_allowed = |link: &str| {

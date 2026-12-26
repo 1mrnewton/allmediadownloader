@@ -235,6 +235,7 @@ fn gif(file: &[u8]) -> Option<(Size, Frames)> {
                 at = after_blocks(file, at + 10 + table(flags) + 1)?;
             }
             0x3b => break,
+            // Nothing else has a place here, and the window's decoder gives up.
             _ => return None,
         }
     }

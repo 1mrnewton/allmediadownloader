@@ -104,6 +104,9 @@ pub enum Odd {
     Held(&'static [u8]),
     /// Hangs up on the first request, and sends the picture to later ones.
     AwayAtFirst(&'static [u8]),
+    /// Sends half the picture at first, and all of it to later requests. It
+    /// never says how much there is.
+    CutAtFirst(&'static [u8]),
 }
 
 /// A server that does one odd thing.
@@ -203,7 +206,12 @@ async fn reply(socket: &mut TcpStream, odd: Odd, state: &State) -> std::io::Resu
         }
         Odd::Silent => Ok(()),
         Odd::AwayAtFirst(_) if state.count.load(Ordering::SeqCst) == 1 => socket.shutdown().await,
-        Odd::Held(picture) | Odd::AwayAtFirst(picture) => {
+        Odd::CutAtFirst(picture) if state.count.load(Ordering::SeqCst) == 1 => {
+            socket.write_all(HEAD).await?;
+            socket.write_all(&picture[..picture.len() / 2]).await?;
+            socket.shutdown().await
+        }
+        Odd::Held(picture) | Odd::AwayAtFirst(picture) | Odd::CutAtFirst(picture) => {
             if matches!(odd, Odd::Held(_)) {
                 state.released.acquire().await.unwrap().forget();
             }

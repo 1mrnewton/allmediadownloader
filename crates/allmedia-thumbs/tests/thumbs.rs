@@ -422,6 +422,25 @@ async fn no_reply_is_an_error_and_not_a_missing_picture() {
 }
 
 #[tokio::test]
+async fn half_a_picture_is_not_kept() {
+    for file in [PNG, JPEG, GIF, LOSSY, LOSSLESS, EXTENDED] {
+        let server = OddServer::start(Odd::CutAtFirst(file)).await;
+        let folder = TempFolder::new("half");
+        // Not as long as for a file that is no picture at all.
+        let thumbs = folder.thumbs(Limits {
+            refused_for: Duration::ZERO,
+            ..Limits::default()
+        });
+        let request = local(&server.base);
+        assert_eq!(soon(thumbs.get(request.clone())).await.unwrap(), None);
+        assert_eq!(folder.names().len(), 0);
+        let thumb = soon(thumbs.get(request)).await.unwrap().unwrap();
+        assert_eq!(fs::read(&thumb.path).unwrap(), file);
+        assert_eq!(server.count(), 2);
+    }
+}
+
+#[tokio::test]
 async fn a_folder_that_can_not_be_written_is_an_error() {
     let server = serve_pages_logged(vec![picture("/a.jpg", JPEG)]).await;
     let folder = TempFolder::new("unwritable");

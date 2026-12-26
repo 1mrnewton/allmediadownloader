@@ -36,7 +36,7 @@ match thumbs.get(request).await {
 | Answer | Means | The server is asked again |
 |---|---|---|
 | `Ok(Some(thumb))` | The file is there. It can go when room is needed: then ask again. | when the file is gone |
-| `Ok(None)` | No picture that can be used. | after an hour (404, 410, not a picture, too large, not allowed), or 5 minutes (another status, too slow) |
+| `Ok(None)` | No picture that can be used. | after an hour (404, 410, not a picture, too large, not allowed), or 5 minutes (another status, too slow, perhaps cut on the way) |
 | `Err(Error::Network)` | No reply, or half of one. This machine may be offline. | after 30 seconds |
 | `Err(Error::Folder)` | The folder can't be written. | after 30 seconds |
 
@@ -56,6 +56,9 @@ The picture comes from a stranger, and the window decodes the whole file.
 - **Format:** everything but JPEG, PNG, WebP and GIF, told by the first bytes. What
   the server calls it does not count. The window reads any file it does not know
   as SVG, so a file that is none of the four must not get there.
+- **Half a file:** one that stops before its end, also if that is all the server
+  has. When a server does not say how long a file is, nothing else tells that it
+  was cut on the way.
 - **Points:** more than 4096 on a side, more than 16 million together. The points
   of all frames of an animation count, because the window keeps every frame as a
   whole picture. A GIF of 2 MiB has room for more than 100,000 frames, and each
@@ -94,6 +97,9 @@ on the disk. What a crash leaves is removed at the next start.
 
 **The cap.** 100 MB and 5,000 files. Past it the pictures not used for longest go.
 The last use is the file's time of change, noted once a minute at most.
+
+**Damage.** Nothing is decoded here, so a file with errors inside can get through.
+If the window can't show one, delete it: the server is asked again at the next `get`.
 
 Other files in the folder are never touched. A folder belongs to one `Thumbs` (and
 its clones) at a time.

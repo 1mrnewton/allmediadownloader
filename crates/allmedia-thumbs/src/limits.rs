@@ -29,8 +29,8 @@ pub struct Limits {
     /// to something that can't be used.
     pub gone_for: Duration,
     /// How long it is not asked again if the server refused for another
-    /// reason (500, 403) or was too slow. If it says itself how long to wait,
-    /// that counts, up to [`Limits::gone_for`].
+    /// reason (500, 403), was too slow or may have sent half a picture. If it
+    /// says itself how long to wait, that counts, up to [`Limits::gone_for`].
     pub refused_for: Duration,
     /// How long an [`Error`](crate::Error) is given again without another
     /// attempt.
