@@ -476,8 +476,29 @@ mod tests {
         );
         let (title, _) = read(&"é".repeat(100));
         assert_eq!(title, format!("Crash: {}…", "é".repeat(TITLE)));
-        for row in [255, 600, 900, 1100] {
-            read(&"`".repeat(row));
+    }
+
+    #[test]
+    fn no_report_makes_an_issue_link_too_long() {
+        // The longest name that GitHub gives.
+        let repository = format!("{}/{}", "a".repeat(39), "b".repeat(100));
+        let repository = format!("https://github.com/{repository}");
+        for part in ["`", "%", "\n", "é", "日本 ", "🎬", "\u{202e}", "x"] {
+            for bytes in [100, 300, 1024, 20_000] {
+                let text = part.repeat(bytes / part.len());
+                for rest in [
+                    String::new(),
+                    format!("{TRACE}{text}"),
+                    format!("{TRACE}{}{LOG}{text}", "1: +0x1f a::b\n".repeat(500)),
+                ] {
+                    let text = format!("{}{rest}", facts(&text));
+                    let name = format!("crash-{RUN}-4294967295-new.txt");
+                    let report = Report::parse(PathBuf::from(name), text).unwrap();
+                    let link = report.issue_url(&repository);
+                    assert!(link.len() <= link::MAX_LINK, "{}: {part}", link.len());
+                    url::Url::parse(&link).unwrap();
+                }
+            }
         }
     }
 }
