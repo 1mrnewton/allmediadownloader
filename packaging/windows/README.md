@@ -218,9 +218,12 @@ On a Mac, by `test.py`, which reads the files as WiX will get them:
   and attribute in them is in the [schema](https://docs.firegiant.com/wix/schema/wxs/)
   as it was read on 26 December 2026. Ids are there once, and what is named is
   there;
-- GUIDs are well-formed, different and written down, and the `UpgradeCode` is
-  still the first one;
-- the installer takes the files that `package.ps1` makes and no others;
+- GUIDs are well-formed and different, and the `UpgradeCode` and that of each
+  component are still the first ones;
+- the installer takes the files that `package.ps1` makes and no others, and the
+  programs among them are those of the packages that it builds;
+- uninstalling calls the native host once for each browser it knows, while it is
+  still there, and a new version does not call it;
 - the version is that of the workspace, in three numbers. The id of the
   shortcut is that of the app;
 - two rules of Windows Installer for a user's own folders:
@@ -231,7 +234,8 @@ On a Mac, by `test.py`, which reads the files as WiX will get them:
 - the `.ico` has its eight sizes, each a PNG of that size and as `make.py`
   draws it;
 - `package.ps1` is plain ASCII without tabs, its brackets and strings have an
-  end, and the files it names are there;
+  end, and the files it names are there. What it says to do about WiX is in the
+  steps above;
 - a broken copy of each of these is found out.
 
 By hand: `packaging/licences.py --target x86_64-pc-windows-msvc` finds a
@@ -253,7 +257,9 @@ All the rest. Above all:
 - whether WiX takes the sources, and what its check says. Two warnings are
   expected: ICE91, because the files go to a user's own folder, and ICE61,
   because a version replaces its equal;
-- whether PowerShell takes the script;
+- whether PowerShell takes the script, and whether WiX answers it as expected
+  when its licence is not accepted or its extension is missing. That was read in
+  the source of 7.0.1;
 - the build itself, and the app: neither is known to have worked on Windows;
 - the lines for the icon and the version with Microsoft's `rc.exe`, and in the
   desktop app beside the manifest of gpui;
