@@ -450,8 +450,8 @@ test("a video without a master is none of video-1 or track-1 because of a word n
   }
 });
 
-test("two masters of a series, both loaded before any quality", async () => {
-  for (const [one, two] of [["film-1", "film-2"], ["quality-1", "quality-2"], ["film-1-master", "film-2-master"]]) {
+describe("two masters of a series, both loaded before any quality", () => {
+  test.concurrent.each([["film-1", "film-2"], ["quality-1", "quality-2"], ["film-1-master", "film-2-master"]])("%s and %s", async (one, two) => {
     for (const word of ["source", "chunked"]) {
       for (const folder of ["", "/v"]) {
         const urls = [one, two].map((name) => `${folder}/${name}.m3u8`);
@@ -459,7 +459,7 @@ test("two masters of a series, both loaded before any quality", async () => {
         expect([urls, (await play(urls, SOON, SOON, SOON, SOON, SOON))[1]]).toEqual([urls, HOME + urls[1]]);
       }
     }
-  }
+  }, HANGS);
 });
 
 describe("the button keeps to the master where its qualities are entries of their own", () => {
