@@ -299,5 +299,13 @@ async fn a_file_the_server_packed_is_saved_under_a_name_that_says_so() {
         let path = with_a_pause(&server, &link, &folder, "table.csv").await;
         assert_eq!(folder.names(), ["table.csv.gz"]);
         assert!(gunzip(&path) == original);
+
+        // To replace `table.csv` is not to replace another file.
+        let mut again = request(source, folder.0.join("table.csv"));
+        again.options.replace = true;
+        std::fs::write(&path, "mine").unwrap();
+        let second = saved(engine().start(again).wait().await.unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+        assert!(second != path && gunzip(&second) == original);
     }
 }

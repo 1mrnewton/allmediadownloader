@@ -882,8 +882,9 @@ async fn run_segmented(
     drop(workers);
     drop(ctx);
 
+    let (dest, replace) = saved_as(request, info.packed);
     let path = file
-        .finish(saved_as(request, info.packed), opts.replace)
+        .finish(dest, replace)
         .await
         // Also a new name takes a little space.
         .map_err(|e| room::write_error(e, &part_path, 0))?;
@@ -891,12 +892,16 @@ async fn run_segmented(
     Ok(Outcome::Completed { path, bytes: total })
 }
 
-/// Where the file goes: a name that says so, if the server packed it.
-fn saved_as(request: &DownloadRequest, packed: Option<Packing>) -> PathBuf {
-    match packed {
+/// Where the file goes, and whether it may replace one there. If the server
+/// packed it, that is a name that says so. What [`DownloadOptions::replace`]
+/// allows is about the name that was asked for, and not about this one.
+fn saved_as(request: &DownloadRequest, packed: Option<Packing>) -> (PathBuf, bool) {
+    let dest = match packed {
         Some(packed) => packed.dest(&request.dest),
         None => request.dest.clone(),
-    }
+    };
+    let replace = request.options.replace && dest == request.dest;
+    (dest, replace)
 }
 
 /// The connections of a download.
@@ -1912,8 +1917,9 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         )));
     }
     shared.total.store(offset, Ordering::Relaxed);
+    let (dest, replace) = saved_as(request, packed);
     let path = file
-        .finish(saved_as(request, packed), request.options.replace)
+        .finish(dest, replace)
         .await
         .map_err(|e| room::write_error(e, part_path, 0))?;
     info!(path = %path.display(), bytes = offset, "download complete");
