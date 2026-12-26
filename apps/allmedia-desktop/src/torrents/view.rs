@@ -4,7 +4,7 @@
 use std::{ops::Range, path::PathBuf, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AvailableSpace, Context, DismissEvent, Div,
+    Animation, AnimationExt, AnyElement, App, AvailableSpace, Context, DismissEvent, Div, Entity,
     EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle,
     SharedString, Stateful, Window, div, ease_out_quint, point, prelude::*, px, quadratic, size,
 };
@@ -26,8 +26,9 @@ use crate::{
         features_data, features_name,
     },
     ui::{
-        Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, TooltipExt, check_box,
-        cut_text, cycle_focus, icon, message, panel, row, rows, section, shows_ring, tab_direction,
+        Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, Scrollbar, TooltipExt,
+        check_box, cut_text, cycle_focus, icon, message, panel, row, rows, section, shows_ring,
+        tab_direction,
     },
 };
 
@@ -106,6 +107,7 @@ pub(crate) struct TorrentSheet {
     back: FocusBack,
 
     scroll: ScrollHandle,
+    scrollbar: Entity<Scrollbar>,
     list_at: Place,
     order_at: Place,
     /// The height that the message took in the last frame.
@@ -143,6 +145,7 @@ impl TorrentSheet {
         let [panel, list, order, cancel] = [(); 4].map(|()| cx.focus_handle());
         let home = home(&tree, &list, &cancel);
         let back = FocusBack::take(home, window, cx);
+        let scroll = ScrollHandle::new();
         Self {
             title: names::title(&torrent.name),
             facts: words::facts(torrent, &tree),
@@ -164,7 +167,8 @@ impl TorrentSheet {
             order,
             cancel,
             back,
-            scroll: ScrollHandle::new(),
+            scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
+            scroll,
             list_at: Place::default(),
             order_at: Place::default(),
             message_h: px(0.),
@@ -180,7 +184,7 @@ impl TorrentSheet {
         self.ticked_then = self.tree.ticked_size();
         if self.message_text().is_some() {
             // It stands at the top of the body.
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.scroll_to(px(0.), cx);
             self.to_reveal = false;
         }
         cx.notify();
@@ -347,7 +351,7 @@ impl TorrentSheet {
         cx.stop_propagation();
         if let Some(back) = tab_direction(&event.keystroke) {
             cycle_focus(&self.panel, back, window, cx);
-            self.reveal_focused(window);
+            self.reveal_focused(window, cx);
             cx.notify();
             return;
         }
@@ -379,7 +383,7 @@ impl TorrentSheet {
         if let Some(row) = self.row_at(next) {
             self.cursor = row;
         }
-        self.reveal_cursor();
+        self.reveal_cursor(cx);
         window.focus(&self.list);
         cx.notify();
     }
@@ -396,7 +400,7 @@ impl TorrentSheet {
             self.cursor = Row::Node(folder);
             cx.notify();
         }
-        self.reveal_cursor();
+        self.reveal_cursor(cx);
     }
 
     fn unfold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -404,7 +408,7 @@ impl TorrentSheet {
             && self.tree.is_open(ix) == Some(false)
         {
             self.set_open(ix, true, window, cx);
-            self.reveal_cursor();
+            self.reveal_cursor(cx);
         }
     }
 
@@ -433,29 +437,29 @@ impl TorrentSheet {
         }
     }
 
-    fn reveal_cursor(&self) {
+    fn reveal_cursor(&self, cx: &mut App) {
         let line = self.line(self.cursor);
         if line == 0 {
             // With the label and a message over it.
-            self.reveal(px(0.), px(0.));
+            self.reveal(px(0.), px(0.), cx);
         } else {
             let top = self.list_at.get() + px(TABLE_ROW_H) * line as f32;
-            self.reveal(top, top + px(TABLE_ROW_H));
+            self.reveal(top, top + px(TABLE_ROW_H), cx);
         }
     }
 
     /// Brings what has the focus into sight, when it is in the body.
-    fn reveal_focused(&self, window: &Window) {
+    fn reveal_focused(&self, window: &Window, cx: &mut App) {
         if self.list.is_focused(window) {
-            self.reveal_cursor();
+            self.reveal_cursor(cx);
         } else if self.order.is_focused(window) {
             let top = self.order_at.get();
-            self.reveal(top, top + px(CONTROL_SM + TEXT_SM.line));
+            self.reveal(top, top + px(CONTROL_SM + TEXT_SM.line), cx);
         }
     }
 
     /// Scrolls the body as little as brings this part of it into sight.
-    fn reveal(&self, top: Pixels, bottom: Pixels) {
+    fn reveal(&self, top: Pixels, bottom: Pixels, cx: &mut App) {
         let (offset, view) = (self.scroll.offset(), self.scroll.bounds().size.height);
         let margin = px(SP_8);
         let y = if top + offset.y < margin {
@@ -465,7 +469,16 @@ impl TorrentSheet {
         } else {
             return;
         };
-        self.scroll.set_offset(point(offset.x, y));
+        self.scroll_to(y, cx);
+    }
+
+    /// Moves the body, and shows by how much where it really moves.
+    fn scroll_to(&self, y: Pixels, cx: &mut App) {
+        let offset = self.scroll.offset();
+        if offset.y != y {
+            self.scroll.set_offset(point(offset.x, y));
+            self.scrollbar.update(cx, Scrollbar::show);
+        }
     }
 
     /// Whether the first row is in sight, and with it the place of a message.
@@ -487,6 +500,7 @@ impl TorrentSheet {
         });
         let change = now - std::mem::replace(&mut self.message_h, now);
         if !self.starts_in_sight() {
+            // Nothing is seen to move, so the scrollbar has nothing to show.
             let offset = self.scroll.offset();
             self.scroll.set_offset(point(offset.x, offset.y - change));
         }
@@ -495,7 +509,7 @@ impl TorrentSheet {
             place.set(place.get() + change);
         }
         if std::mem::take(&mut self.to_reveal) {
-            self.reveal_focused(window);
+            self.reveal_focused(window, cx);
         }
     }
 
@@ -548,9 +562,7 @@ impl TorrentSheet {
             )
             .child(self.list(t, window, cx))
             .child(self.order(t, cx));
-        // The scrollbar goes here, after the area and over its right edge: it
-        // is `ui::Scrollbar`, once that is there. It is to be told when the
-        // wheel or `reveal` moves the area.
+        let scrollbar = self.scrollbar.clone();
         div()
             .debug_selector(|| "body".into())
             .relative()
@@ -563,8 +575,10 @@ impl TorrentSheet {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .on_scroll_wheel(move |_, _, cx| scrollbar.update(cx, Scrollbar::show))
                     .child(content),
             )
+            .child(self.scrollbar.clone())
     }
 
     /// The message with the room under it.

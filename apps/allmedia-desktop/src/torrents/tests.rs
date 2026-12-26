@@ -4,15 +4,16 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use gpui::{
-    AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, Pixels, Render,
-    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, Window, div, point,
+    AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
+    Render, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, Window, div, point,
     prelude::*, px, size,
 };
 
 use super::*;
 use crate::{
     theme::{
-        ReduceMotion, SHEET_WINDOW_MARGIN, SP_8, TABLE_ROW_H, Theme, WINDOW_DEFAULT, WINDOW_MIN,
+        ReduceMotion, SCROLLBAR_LANE, SCROLLBAR_THUMB_W, SHEET_WINDOW_MARGIN, SP_8, TABLE_ROW_H,
+        Theme, WINDOW_DEFAULT, WINDOW_MIN,
     },
     ui::keyboard_root,
 };
@@ -574,6 +575,48 @@ fn only_the_rows_in_sight_are_drawn(cx: &mut TestAppContext) {
     assert!(sheet.is_row_in_sight(1));
     let top = sheet.bounds("body").top();
     assert_eq!(sheet.row(1).top(), top + px(SP_8), "as little as it takes");
+}
+
+#[gpui::test]
+fn the_scrollbar_goes_with_the_rows_to_the_last_one(cx: &mut TestAppContext) {
+    let mut sheet = open(many(200), cx);
+    sheet.click("arrow 0");
+    let last = 201;
+    // Nothing has moved so far.
+    assert_eq!(sheet.cx.debug_bounds("thumb"), None);
+    assert!(!sheet.is_row_in_sight(last));
+    sheet.scroll_down(1.);
+    let (body, thumb) = (sheet.bounds("body"), sheet.bounds("thumb"));
+    let edge = body.right() - px((SCROLLBAR_LANE - SCROLLBAR_THUMB_W) / 2.);
+    assert_eq!(thumb.right(), edge, "over the right edge of the body");
+    assert!(thumb.top() >= body.top() && thumb.top() < body.top() + px(1.));
+    assert!(thumb.bottom() < body.center().y);
+
+    // Further than there is, with the wheel.
+    sheet.scroll_down(300. * TABLE_ROW_H);
+    assert_eq!(sheet.bounds("thumb").bottom(), body.bottom());
+    assert!(sheet.is_row_in_sight(last));
+    assert_eq!(sheet.bounds("node 200"), sheet.row(last));
+
+    // The keys take it back to the top and down again.
+    sheet.keys("up");
+    assert_eq!(sheet.scrolled(), px(0.));
+    assert_eq!(sheet.bounds("thumb").top(), body.top());
+    sheet.press("down", last);
+    assert!(sheet.is_row_in_sight(last));
+    let thumb = sheet.bounds("thumb");
+    assert!(thumb.bottom() > body.bottom() - px(TABLE_ROW_H) && thumb.top() > body.center().y);
+
+    // Dragged to the end it shows the same.
+    let (from, none) = (thumb.center(), Modifiers::none());
+    let to = point(from.x, body.bottom() + px(50.));
+    sheet.cx.simulate_mouse_down(from, MouseButton::Left, none);
+    sheet.cx.simulate_mouse_move(to, MouseButton::Left, none);
+    sheet.cx.simulate_mouse_up(to, MouseButton::Left, none);
+    assert_eq!(sheet.bounds("thumb").bottom(), body.bottom());
+    assert!(sheet.is_row_in_sight(last));
+    // That was no press on a row.
+    assert_eq!(sheet.files().map(|files| files.len()), Some(200));
 }
 
 #[gpui::test]
