@@ -576,7 +576,6 @@ async fn read_or_note(
     };
     let why = Failure::from(e);
     playlists.put_out_of_reach(format, why.clone());
-    playlists.note_failure(format);
     // One playlist that breaks off or doesn't come says as little about the
     // others as one with an error status does.
     let origin = format.url.origin();
@@ -589,7 +588,11 @@ async fn read_or_note(
     let is_enough = status == Some(StatusCode::TOO_MANY_REQUESTS) || failed.len() >= enough;
     for other in &info.formats {
         // The tracks of a manifest have its link.
-        let is_with_it = other.url == format.url || is_enough && other.url.origin() == origin;
+        let is_same = other.url == format.url;
+        if is_same {
+            playlists.note_failure(other);
+        }
+        let is_with_it = is_same || is_enough && other.url.origin() == origin;
         if is_with_it && playlists.lack(other) {
             playlists.put_out_of_reach(other, why.clone());
         }

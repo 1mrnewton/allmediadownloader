@@ -94,8 +94,8 @@ impl Playlists {
         self.out_of_reach.push((format.id.clone(), why));
     }
 
-    /// Notes that it was the playlist of `format` itself that failed, and not
-    /// that of another on its server.
+    /// Notes that it was the playlist of `format` itself that failed, or the
+    /// manifest it is in, and not that of another on its server.
     pub(crate) fn note_failure(&mut self, format: &Format) {
         if !self.has_failed(format) {
             self.failed_before.push(format.id.clone());

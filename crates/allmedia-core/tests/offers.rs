@@ -538,6 +538,32 @@ async fn a_playlist_that_breaks_off_does_not_hide_the_others() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_that_fails_is_one_failure_however_many_tracks_it_has() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    server.state.expired_status.store(503, Ordering::SeqCst);
+    let missing = server.url_for("/missing.mpd");
+    let mut formats: Vec<_> = (1..=4)
+        .map(|n| {
+            let id = n.to_string();
+            track(&id, h264(&id, 700 + n, missing.clone()))
+        })
+        .collect();
+    formats.extend(streams(&server, &[(360, Served::Mp4)]));
+    let dir = temp_dir("offers-manifest");
+    let core = core_for(&dir, None, formats).await;
+    let id = waiting(&core, &server).await;
+    let told = told(&core, id, &[]).await;
+    let can = |name: &str| {
+        let choice = Choice::Formats(vec![name.into()]);
+        let (_, answer) = told.iter().find(|(told, _)| *told == choice).unwrap();
+        answer.is_ok()
+    };
+    let names = ["dash-1", "dash-4", "s360", "240"];
+    assert_eq!(names.map(can), [false, false, true, true]);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_silent_video_is_offered_as_it_is() {
     let server = serve(ServerConfig::new(KIB)).await;
     server.add_body("/v.mp4", fixture("h264.mp4"), "\"file\"");
