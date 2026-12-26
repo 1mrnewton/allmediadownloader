@@ -235,7 +235,8 @@ impl Offer {
             false => (answers.reason)(format),
         };
         let several_sounds = sounds(info).len() > 1;
-        let mut formats: Vec<&Format> = info.formats.iter().collect();
+        // Of equals the core takes the last one, so that stands first.
+        let mut formats: Vec<&Format> = info.formats.iter().rev().collect();
         formats.sort_by_key(|format| Reverse(rank(format)));
         let rows = formats.iter().map(|format| FormatOffer {
             id: format.id.clone(),
@@ -808,7 +809,7 @@ mod tests {
         };
         const FACTS: &str = "MP4 · H.264 · AAC";
         let [low, high] = ["low.mp4", "high.mp4"].map(bare);
-        assert_eq!(shown(&[low.clone(), high.clone()]), ["low.mp4", "high.mp4"]);
+        assert_eq!(shown(&[low.clone(), high.clone()]), ["high.mp4", "low.mp4"]);
         assert_eq!(
             shown(std::slice::from_ref(&low)),
             [FACTS],
@@ -821,7 +822,7 @@ mod tests {
         assert_eq!(shown(&[told, low]), [FACTS, FACTS]);
         // The same file name in two folders.
         let folders = ["hd/talk.mp4", "sd/talk.mp4"].map(bare);
-        assert_eq!(shown(&folders), ["hd/talk.mp4", "sd/talk.mp4"]);
+        assert_eq!(shown(&folders), ["sd/talk.mp4", "hd/talk.mp4"]);
         // And without a name there is nothing to go by.
         assert_eq!(shown(&["play", "watch"].map(bare)), [FACTS, FACTS]);
         let streams = ["a.m3u8", "b.m3u8"].map(|name| Format {
@@ -850,7 +851,7 @@ mod tests {
         let names: Vec<&str> = offer.formats().iter().map(|f| f.format.as_ref()).collect();
         assert_eq!(
             names,
-            [links[0], links[1], "Talk one.mp4", "Ɛyɛ Bm 360p.mp4"]
+            ["Ɛyɛ Bm 360p.mp4", "Talk one.mp4", links[1], links[0]]
         );
     }
 
@@ -865,7 +866,7 @@ mod tests {
         };
         let offer = offer(&media(vec![track("v1"), track("v2")]));
         let ids: Vec<_> = offer.formats().iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["v1", "v2"]);
+        assert_eq!(ids, ["v2", "v1"], "the one the core takes stands first");
     }
 
     #[test]
