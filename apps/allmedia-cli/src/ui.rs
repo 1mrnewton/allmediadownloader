@@ -135,7 +135,7 @@ impl Screen {
     /// A message, which stays.
     pub(crate) fn say(&mut self, text: impl Display) {
         self.free();
-        write(format_args!("{text}\n"));
+        message(text);
     }
 
     /// Shows what is going on at the moment.
@@ -154,7 +154,7 @@ impl Screen {
             // The end is cleared, so a shorter line leaves no leftovers.
             write(format_args!("\r{text}{CLEAR}"));
         } else {
-            write(format_args!("{text}\n"));
+            message(text);
         }
     }
 
@@ -168,8 +168,14 @@ impl Screen {
     }
 }
 
-/// Writes in one go. Nobody to tell (a reader that has gone) is no reason to
-/// stop a download, so this is not `eprint`.
+/// A message on standard error when there is no [`Screen`].
+pub(crate) fn message(text: impl Display) {
+    write(format_args!("{text}\n"));
+}
+
+/// Writes in one go. Nobody to tell (a reader that has gone, `amd … 2>&1 |
+/// head -1`) is no reason to stop a download or to end with another exit
+/// code, so this is not `eprint`, which panics.
 fn write(text: std::fmt::Arguments<'_>) {
     let _ = std::io::stderr().write_all(text.to_string().as_bytes());
 }

@@ -555,6 +555,33 @@ async fn a_script_can_go_by_the_exit_code() {
     assert_eq!(listed, ["0", "1", "2", "130"]);
 }
 
+/// As in `amd get … 2>&1 | head -1`, once `head` has its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_exit_code_is_the_same_when_nobody_reads_the_messages() {
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let sandbox = Sandbox::new("no-reader");
+    // A file stands where the data folder should be, so there is a warning
+    // about the log too.
+    let no_log = sandbox.path("no-log");
+    std::fs::write(&no_log, "").unwrap();
+    let link = server.url();
+    let gone = server.url_for("/gone");
+    for (args, data, code) in [
+        (&["info", link.as_str()][..], &no_log, 0),
+        (&["get", link.as_str()], &sandbox.path("data"), 0),
+        (&["get", gone.as_str()], &sandbox.path("data"), 1),
+        (&["get", "x.test/a"], &sandbox.path("data"), 2),
+        (&["get"], &sandbox.path("data"), 2),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut command = sandbox.command(args);
+        command.env("ALLMEDIA_DATA_DIR", data).stderr(writer);
+        let ran = finish(command.spawn().unwrap());
+        assert_eq!(ran.code, Some(code), "{args:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_without_https_is_shown_with_it() {
     let sandbox = Sandbox::new("no-https");

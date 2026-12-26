@@ -517,7 +517,10 @@ async fn delete_database(database: &Path) {
                 break;
             }
             if Instant::now() >= deadline {
-                eprintln!("Note: couldn't delete {}: {e}", path.display());
+                ui::message(format_args!(
+                    "Note: couldn't delete {}: {e}",
+                    path.display()
+                ));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

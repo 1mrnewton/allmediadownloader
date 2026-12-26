@@ -16,7 +16,7 @@ use allmedia_core::Url;
 use allmedia_log::{Config, Level, bare_link};
 use tracing::{error, info};
 
-use crate::paths;
+use crate::{paths, ui};
 
 /// The log takes everything from targets that start with `allmedia`, and
 /// from others warnings only. This crate is called `amd`.
@@ -37,7 +37,7 @@ pub(crate) fn start(command: &str, link: Option<&Url>, verbose: bool) {
     };
     if let Err(e) = allmedia_log::init(config) {
         let too = if verbose { ", so -v shows nothing" } else { "" };
-        eprintln!("warning: {e}{too}");
+        ui::message(format_args!("warning: {e}{too}"));
     }
     info!(
         target: TARGET,

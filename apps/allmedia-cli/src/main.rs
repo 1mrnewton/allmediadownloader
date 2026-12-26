@@ -3,6 +3,10 @@
 //! Both commands run a core of their own (`allmedia-core`), the same one as
 //! in the desktop app, so a link is treated the same way everywhere.
 
+// `eprintln` and `println` panic when the reader has gone: `ui::message` and
+// `print` don't.
+#![deny(clippy::print_stderr, clippy::print_stdout)]
+
 mod args;
 mod dest;
 mod failure;
@@ -26,7 +30,7 @@ fn main() -> ExitCode {
     let command = match args::parse(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: {e}\n\nRun `amd --help` for usage.");
+            ui::message(format_args!("error: {e}\n\nRun `amd --help` for usage."));
             return ExitCode::from(2);
         }
     };
@@ -54,9 +58,9 @@ fn main() -> ExitCode {
     if let Some(words) = stop.words() {
         let why = log::bare_links(&words.why);
         log::failed(&why);
-        eprintln!("error: {why}");
+        ui::message(format_args!("error: {why}"));
         if let Some(next) = &words.next {
-            eprintln!("{}", log::bare_links(next));
+            ui::message(log::bare_links(next));
         }
     }
     ExitCode::from(stop.code())
