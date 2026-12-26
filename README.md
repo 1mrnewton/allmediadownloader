@@ -50,6 +50,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-cookies` | Cookies you hand over, per site: `cookies.txt` files and a small jar |
 | `crates/allmedia-log` | The log file of the apps, and crash reports kept on this computer |
 | `crates/allmedia-notify` | System notifications, and keeping the computer awake |
+| `crates/allmedia-tray` | The icon in the menu bar or the system tray, with its menu |
 | `crates/allmedia-testkit` | Local test server used by the tests |
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
@@ -80,6 +81,13 @@ cargo test --workspace                                # offline tests
 cargo test --workspace --no-fail-fast -- --ignored    # tests that need the internet
 cargo clippy --workspace --all-targets
 cargo fmt --all
+```
+
+A plain `cargo run` uses your real data and Downloads folders. To try a build
+without touching them:
+
+```bash
+ALLMEDIA_DATA_DIR=target/try/data ALLMEDIA_DOWNLOAD_DIR=target/try/dl cargo run -p allmedia-desktop
 ```
 
 The ignored tests talk to real sites, which can refuse or change on any day. A
