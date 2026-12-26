@@ -61,7 +61,11 @@ fn failed(error: notify_rust::error::Error) -> Unavailable {
 mod os {
     use std::{env, path::Path};
 
-    use notify_rust::Notification;
+    use futures_lite::future::block_on;
+    use notify_rust::{
+        Notification,
+        error::{Error, MacOsError},
+    };
 
     use super::{App, Clicked, Note, Unavailable, failed};
 
@@ -80,16 +84,32 @@ mod os {
         if !bundled || notify_rust::check_bundle().is_err() {
             return Err(Unavailable::NoBundle);
         }
-        // Asks the user the first time and gives the answer from then on, also
-        // after it was changed in the system's settings.
-        match notify_rust::request_auth_blocking() {
-            Ok(true) => {}
-            Ok(false) => return Err(Unavailable::NotAllowed),
-            Err(error) => return Err(Unavailable::System(error.to_string())),
-        }
         let mut shown = Notification::new();
         shown.summary(note.title()).body(note.body());
-        shown.show().map(drop).map_err(failed)
+        // Not `Notification::show`: outside the main thread it sends nothing
+        // unless the main thread's run loop sleeps at that very moment, so every
+        // notification that meets a window being drawn would be lost.
+        ask_and_send(notify_rust::request_auth(), shown.show_async())
+    }
+
+    /// Waits for both answers on this thread and asks nothing of the main one,
+    /// which may be drawing meanwhile. The system may be asked from any thread,
+    /// and it answers on one in the background.
+    ///
+    /// `asked` asks the user the first time and gives the answer from then on,
+    /// also after it was changed in the system's settings. `sent` is ready once
+    /// the system has taken the notification.
+    fn ask_and_send<T>(
+        asked: impl Future<Output = Result<bool, MacOsError>>,
+        sent: impl Future<Output = Result<T, Error>>,
+    ) -> Result<(), Unavailable> {
+        block_on(async {
+            match asked.await {
+                Ok(true) => sent.await.map(drop).map_err(failed),
+                Ok(false) => Err(Unavailable::NotAllowed),
+                Err(error) => Err(Unavailable::System(error.to_string())),
+            }
+        })
     }
 
     /// Whether this is the place of a program in an app: `X.app/Contents/MacOS`.
@@ -103,7 +123,71 @@ mod os {
 
     #[cfg(test)]
     mod tests {
+        use std::{
+            future::poll_fn,
+            sync::mpsc::{self, RecvTimeoutError},
+            task::Poll,
+            thread,
+            time::Duration,
+        };
+
         use super::*;
+
+        /// Only ends a test that hangs.
+        const LIMIT: Duration = Duration::from_secs(60);
+
+        /// Gives `answer` the way the system does: once it is asked, and from
+        /// another thread.
+        fn from_the_system<T: Send + 'static>(answer: T) -> impl Future<Output = T> {
+            let (answers, answered) = mpsc::channel();
+            let mut answer = Some(answer);
+            poll_fn(move |context| {
+                if let Some(answer) = answer.take() {
+                    let (answers, waker) = (answers.clone(), context.waker().clone());
+                    thread::spawn(move || {
+                        answers.send(answer).expect("somebody waits");
+                        waker.wake();
+                    });
+                }
+                answered.try_recv().map_or(Poll::Pending, Poll::Ready)
+            })
+        }
+
+        /// What comes of the two answers on a thread that isn't the main one.
+        /// The main thread of a test only waits for its end, without a run loop.
+        fn answers(
+            asked: Result<bool, MacOsError>,
+            sent: Result<(), Error>,
+        ) -> Result<(), Unavailable> {
+            let (says, said) = mpsc::channel();
+            thread::spawn(move || {
+                let shown = ask_and_send(from_the_system(asked), from_the_system(sent));
+                says.send(shown).expect("the test listens");
+            });
+            match said.recv_timeout(LIMIT) {
+                Ok(shown) => shown,
+                Err(RecvTimeoutError::Timeout) => panic!("it waits for the main thread"),
+                Err(RecvTimeoutError::Disconnected) => panic!("it panicked"),
+            }
+        }
+
+        /// Fails if the wait asks for the main thread's run loop.
+        #[test]
+        fn it_is_sent_whatever_the_main_thread_does() {
+            assert_eq!(answers(Ok(true), Ok(())), Ok(()));
+        }
+
+        #[test]
+        fn why_it_is_not_sent() {
+            let refused = MacOsError::NotificationRejected;
+            let why = Unavailable::System(refused.to_string());
+            assert_eq!(
+                answers(Ok(true), Err(refused.clone().into())),
+                Err(why.clone())
+            );
+            assert_eq!(answers(Err(refused), Ok(())), Err(why));
+            assert_eq!(answers(Ok(false), Ok(())), Err(Unavailable::NotAllowed));
+        }
 
         #[test]
         fn programs_in_a_bundle_and_others() {

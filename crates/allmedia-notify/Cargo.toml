@@ -28,6 +28,10 @@ tracing.workspace = true
 # changes how the whole program reads its bundle identifier.
 [target.'cfg(target_os = "macos")'.dependencies]
 notify-rust = { version = "4.19.1", default-features = false, features = ["preview-macos-un"] }
+# Waits for the notification centre's answer on the thread that sends: what
+# `notify-rust` itself waits with depends on what the main thread is doing.
+# Already in the tree through `mac-usernotifications`.
+futures-lite = { version = "2.7", default-features = false, features = ["std"] }
 
 # `z`: D-Bus in Rust, `zbus`, instead of the C library.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]

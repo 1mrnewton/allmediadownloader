@@ -290,6 +290,7 @@ dependencies = [
 name = "allmedia-notify"
 version = "0.1.0"
 dependencies = [
+ "futures-lite 2.7.0",
  "keepawake",
  "notify-rust",
  "tracing",
