@@ -32,7 +32,7 @@ use crate::{
     args::GetArgs,
     dest::{Dest, options_key},
     paths,
-    stop::Stop,
+    stop::{Stop, interrupts},
     ui::{self, Screen},
     wait::{Flow, Look},
 };
@@ -81,7 +81,6 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
         *per_host = n.max(*per_host);
     }
 
-    // Whoever reads the first words can press Ctrl-C.
     let interrupts = interrupts()?;
     let mut screen = Screen::new(args.verbose);
     let look = Look::start(&mut screen);
@@ -118,24 +117,6 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
         delete_database(&database).await;
     }
     result
-}
-
-/// Every Ctrl-C from now on, as a message. It doesn't end the process any
-/// more, so there is always an exit code of our own.
-fn interrupts() -> Result<mpsc::UnboundedReceiver<()>> {
-    // Not `tokio::signal::ctrl_c`, which starts to listen at its first poll.
-    #[cfg(unix)]
-    let pressed = {
-        use tokio::signal::unix::{SignalKind, signal};
-        signal(SignalKind::interrupt())
-    };
-    #[cfg(windows)]
-    let pressed = tokio::signal::windows::ctrl_c();
-    let mut pressed =
-        pressed.map_err(|e| Stop::failed(format!("couldn't listen for Ctrl-C: {e}")))?;
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move { while pressed.recv().await.is_some() && tx.send(()).is_ok() {} });
-    Ok(rx)
 }
 
 /// How a run ended, and whether there is anything in the database that the

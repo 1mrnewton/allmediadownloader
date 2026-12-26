@@ -958,18 +958,210 @@ async fn runs_at_the_same_time_share_the_log() {
     }
 }
 
+/// Presses Ctrl-C. That can only be done with the tools at hand on Unix.
+#[cfg(unix)]
+fn interrupt(child: &Child) {
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// What there is to read while nothing arrives. Needs Ctrl-C to end, and a
+/// terminal.
+#[cfg(unix)]
+mod waiting {
+    use std::{
+        fs::File,
+        io::Read,
+        net::TcpListener,
+        os::{fd::OwnedFd, unix::ffi::OsStrExt},
+        sync::{Arc, Mutex},
+    };
+
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+    use super::*;
+
+    /// A command whose standard error is read while it runs.
+    struct Watched {
+        child: Child,
+        started: Instant,
+        seen: Arc<Mutex<Vec<u8>>>,
+        /// The end of the terminal that the command writes to. As long as it
+        /// is open, nothing written to it gets lost.
+        terminal: Option<File>,
+    }
+
+    impl Watched {
+        fn start(mut command: Command, on_terminal: bool) -> Self {
+            let mut from = None;
+            let mut terminal = None;
+            if on_terminal {
+                let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+                grantpt(&ours).unwrap();
+                unlockpt(&ours).unwrap();
+                let name = ptsname(&ours, Vec::new()).unwrap();
+                let theirs = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(OsStr::from_bytes(name.as_bytes()))
+                    .unwrap();
+                command.stderr(theirs.try_clone().unwrap());
+                terminal = Some(theirs);
+                from = Some(ours);
+            }
+            let started = Instant::now();
+            let mut child = command.spawn().unwrap();
+            let from: OwnedFd = from.unwrap_or_else(|| child.stderr.take().unwrap().into());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let to = seen.clone();
+            std::thread::spawn(move || {
+                let mut from = File::from(from);
+                let mut piece = [0; 1024];
+                // Linux ends a terminal with an error.
+                while let Ok(n @ 1..) = from.read(&mut piece) {
+                    to.lock().unwrap().extend(&piece[..n]);
+                }
+            });
+            Self {
+                child,
+                started,
+                seen,
+                terminal,
+            }
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.seen.lock().unwrap()).into_owned()
+        }
+
+        /// Waits until this has been written, and returns after how long.
+        async fn until(&self, text: &str) -> Duration {
+            until(text, || self.text().contains(text)).await;
+            self.started.elapsed()
+        }
+
+        /// Ctrl-C, and what is left to read on the screen after it.
+        async fn stop(self) -> Vec<String> {
+            interrupt(&self.child);
+            let (seen, terminal) = (self.seen, self.terminal);
+            assert_eq!(finish(self.child).code, Some(130));
+            // The reader is a moment behind.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let text = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+            assert_eq!(terminal.is_some(), text.contains('\r'), "{text:?}");
+            let line = |line: &str| {
+                let line = line.trim_end_matches('\r');
+                let last = line.rsplit('\r').next().unwrap();
+                last.replace("\x1b[K", "")
+            };
+            text.lines().map(line).collect()
+        }
+    }
+
+    /// The link to a server that takes every connection and never says a
+    /// word.
+    fn silent_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://{}/file.bin", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for connection in listener.incoming() {
+                open.push(connection);
+            }
+        });
+        link
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_never_answers() {
+        let link = silent_server();
+        let mut runs = Vec::new();
+        for command in ["get", "info"] {
+            for on_terminal in [false, true] {
+                let sandbox = Sandbox::new(&format!("silent-{command}-{on_terminal}"));
+                // The first start of a new program can take a while.
+                sandbox.run(&["--version"]).ok();
+                let run = Watched::start(sandbox.command(&[command, &link]), on_terminal);
+                let time = run.until("Looking at the link…").await;
+                assert!(time < Duration::from_secs(1), "{command}: {time:?}");
+                runs.push((command, on_terminal, run, sandbox));
+            }
+        }
+        for (command, on_terminal, run, sandbox) in runs {
+            let time = run
+                .until("Looking at the link… still waiting after 1")
+                .await;
+            assert!(time >= Duration::from_secs(10), "{command}: {time:?}");
+            let mut lines = run.stop().await;
+            if on_terminal {
+                // It was replaced.
+                assert!(!lines.concat().contains("Looking"), "{lines:?}");
+                lines.retain(|line| !line.is_empty());
+            } else {
+                let looking = ["Looking at the link…", lines[1].as_str()];
+                assert_eq!(lines[..2], looking);
+                lines.drain(..2);
+            }
+            let said: &[&str] = match command {
+                "get" => &[
+                    "Pausing… (press Ctrl-C again to stop immediately)",
+                    "Cancelled before the download started.",
+                ],
+                _ => &[],
+            };
+            assert_eq!(lines, said, "{command}");
+            assert!(sandbox.files("out").is_empty());
+            assert!(sandbox.databases().is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_stops_sending() {
+        let mut runs = Vec::new();
+        for on_terminal in [false, true] {
+            let server = serve(ServerConfig {
+                chunk_delay: Duration::from_millis(10),
+                ..ServerConfig::new(4 * MIB)
+            })
+            .await;
+            let sandbox = Sandbox::new(&format!("stall-{on_terminal}"));
+            let link = server.url();
+            let args = ["get", link.as_str(), "-c", "1"];
+            let run = Watched::start(sandbox.command(&args), on_terminal);
+            until("some data", || {
+                server.state.bytes_served_on("/file.bin") > MIB as u64
+            })
+            .await;
+            server.set_chunk_delay("/file.bin", Duration::from_secs(60));
+            runs.push((on_terminal, server, run, sandbox));
+        }
+        for (on_terminal, _server, run, _sandbox) in runs {
+            run.until("server stopped sending ").await;
+            let lines = run.stop().await;
+            let stalls: Vec<&String> = lines
+                .iter()
+                .filter(|line| line.contains("server stopped sending "))
+                .collect();
+            if on_terminal {
+                assert!(stalls.is_empty(), "{lines:?}");
+            } else {
+                // Such as `  27.0%  1.1 MiB / 4.0 MiB  server …`.
+                assert!(stalls[0].contains(" / 4.0 MiB  "), "{lines:?}");
+                assert!(stalls[0].ends_with(" s ago, still trying"), "{lines:?}");
+                assert!(!stalls[0].contains(" 0 B/s"), "{lines:?}");
+            }
+            assert!(lines.last().unwrap().starts_with("Paused at "), "{lines:?}");
+        }
+    }
+}
+
 /// Ctrl-C can only be sent with the tools at hand on Unix.
 #[cfg(unix)]
 mod interrupted {
     use super::*;
-
-    fn interrupt(child: &Child) {
-        let sent = Command::new("kill")
-            .args(["-INT", &child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
-    }
 
     /// Runs the command until the server has sent `bytes`, then Ctrl-C.
     async fn stop_after(sandbox: &Sandbox, server: &Server, args: &[&str], bytes: usize) -> Ran {

@@ -127,7 +127,7 @@ impl Screen {
     /// A message, which stays.
     pub(crate) fn say(&mut self, text: impl Display) {
         self.free();
-        eprintln!("{text}");
+        write(format_args!("{text}\n"));
     }
 
     /// Shows what is going on at the moment.
@@ -141,26 +141,29 @@ impl Screen {
     }
 
     fn draw(&mut self, text: impl Display, line: Line) {
-        let mut err = std::io::stderr().lock();
-        // Nobody to tell is no reason to stop a download.
-        let _ = if self.live {
+        if self.live {
             self.line = line;
             // The end is cleared, so a shorter line leaves no leftovers.
-            write!(err, "\r{text}{CLEAR}")
+            write(format_args!("\r{text}{CLEAR}"));
         } else {
-            writeln!(err, "{text}")
-        };
-        let _ = err.flush();
+            write(format_args!("{text}\n"));
+        }
     }
 
     /// Leaves the cursor at the start of an empty line.
     fn free(&mut self) {
         match std::mem::replace(&mut self.line, Line::Empty) {
             Line::Empty => {}
-            Line::Passing => eprint!("\r{CLEAR}"),
-            Line::Lasting => eprintln!(),
+            Line::Passing => write(format_args!("\r{CLEAR}")),
+            Line::Lasting => write(format_args!("\n")),
         }
     }
+}
+
+/// Writes in one go. Nobody to tell (a reader that has gone) is no reason to
+/// stop a download, so this is not `eprint`.
+fn write(text: std::fmt::Arguments<'_>) {
+    let _ = std::io::stderr().write_all(text.to_string().as_bytes());
 }
 
 impl Drop for Screen {

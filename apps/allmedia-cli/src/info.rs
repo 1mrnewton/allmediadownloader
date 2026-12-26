@@ -12,7 +12,7 @@ use allmedia_core::{
 use crate::{
     Result,
     args::InfoArgs,
-    stop::Stop,
+    stop::{Stop, interrupts},
     ui::{self, Screen},
     wait::Look,
 };
@@ -22,13 +22,18 @@ const MAX_ENTRIES: usize = 20;
 
 /// Looks at the link and returns the text to print.
 pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
+    let mut interrupts = interrupts()?;
     let mut screen = Screen::new(args.verbose);
     let mut look = Look::start(&mut screen);
     // Everything stays in memory, and the download folder is never used:
     // this core only looks.
     let core = Core::spawn(CoreConfig::new(PathBuf::new())).await?;
     let answer = core.inspect_with(url.as_str(), args.headers);
-    let found = look.wait_for(&mut screen, answer).await;
+    let found = tokio::select! {
+        found = look.wait_for(&mut screen, answer) => found,
+        // Nothing is lost, so there is nothing to say.
+        Some(()) = interrupts.recv() => return Err(Stop::Interrupted),
+    };
     // An error means it has stopped already.
     let _ = core.shutdown().await;
     Ok(match found? {

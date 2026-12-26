@@ -91,6 +91,7 @@ dependencies = [
  "allmedia-extract",
  "allmedia-log",
  "allmedia-testkit",
+ "rustix 1.1.6",
  "tokio",
  "tracing",
 ]
