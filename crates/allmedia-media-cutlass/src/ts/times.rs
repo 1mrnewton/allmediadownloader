@@ -741,6 +741,9 @@ impl Times {
         let goes_on = line.link(Which::Sound, self.file, sign.file) == Link::On;
         let is_among =
             |slack| line.covers(Which::Sound, sign.file, |sound| sign.is_among(sound, slack));
+        if self.is_before_the_second_sound(around, line) {
+            return Told::Later;
+        }
         match (before, after) {
             _ if self.is_shown_between(around)
                 || self.is_shown_before(around)
@@ -893,6 +896,26 @@ impl Times {
             && sound
                 .or(around.next)
                 .is_none_or(|near| distance(show, near).abs() < sign.is_off(near))
+    }
+
+    /// Whether the first picture of a clock is far from where the sound of its
+    /// file starts, and the second sound can still say which of them is wrong.
+    /// They start together, so one bit explains the one as well as the other.
+    fn is_before_the_second_sound(&self, around: &Around, line: &Line) -> bool {
+        let sign = &around.sign;
+        let is_first = self.at.is_none() || around.is_new_file;
+        let sound = line.span(Which::Sound, sign.file);
+        let is_far = |sound: &Span| {
+            let mut times = [Some(sign.time), sign.show].into_iter().flatten();
+            sound.second.is_none() && times.any(|time| distance(time, sound.first).abs() > NEAR)
+        };
+        let is_read =
+            line.heard[Which::Picture as usize].is_some_and(|last| last.file == sign.file);
+        is_first
+            && is_read
+            && !around.over
+            && self.waiting.len() < LINE
+            && sound.is_some_and(is_far)
     }
 
     /// Whether the first picture of a clock comes long after the sound of its

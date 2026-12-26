@@ -42,8 +42,13 @@ fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
 /// A clip with moving pictures and sound for so many seconds, in pieces of
 /// `long`, whose first picture is shown when the clock says `clock`.
 fn moving(fixture: &str, seconds: f64, long: f64, clock: f64, early: bool) -> Pieces {
-    let count = (seconds * 25.0).round() as u32;
-    let pictures: Vec<f64> = (0..count).map(|at| f64::from(at) / 25.0).collect();
+    paced(fixture, 25.0, seconds, long, clock, early)
+}
+
+/// The same with so many pictures a second.
+fn paced(fixture: &str, rate: f64, seconds: f64, long: f64, clock: f64, early: bool) -> Pieces {
+    let count = (seconds * rate).round() as u32;
+    let pictures: Vec<f64> = (0..count).map(|at| f64::from(at) / rate).collect();
     let mut pieces = Pieces::led(fixture, &pictures, seconds, 0.0, long, early);
     // The fixtures' clips start two seconds in.
     let by = ((clock - 2.0) * ts::SECOND as f64).round() as i64;
@@ -319,5 +324,51 @@ fn clips_with_a_stretch_of_sound_missing_keep_picture_and_sound_where_they_were(
             .collect();
         let name = format!("holes-any-{number}");
         Some(format!("{name}: {}", wrong(&name, &clips)?))
+    });
+}
+
+/// The clock of a clip, the bit of its first sound that is wrong, the fixture,
+/// the frames in a PES packet, the length of a piece, and whether the first
+/// picture is decoded early.
+type Flip = (f64, u32, &'static str, usize, f64, bool);
+
+#[test]
+fn a_wrong_bit_in_the_first_sound_of_a_clip_moves_none_of_its_pictures() {
+    let mut cases: Vec<Flip> = Vec::new();
+    for clock in [100.0, 7000.0, 40_000.0] {
+        for bit in 15..33 {
+            for fixture in FIXTURES {
+                for (packed, long) in [(8, 2.0), (8, f64::MAX), (60, f64::MAX)] {
+                    for early in [false, true] {
+                        cases.push((clock, bit, fixture, packed, long, early));
+                    }
+                }
+            }
+        }
+    }
+    none_wrong(&cases, |&(clock, bit, fixture, packed, long, early)| {
+        let mut whole = moving(fixture, 5.0, long, clock, early);
+        whole.pack_sound(packed, |_| true);
+        // As encoders have it: a picture says once when it is decoded and shown.
+        whole.drop_same_times();
+        let mut left = whole.clone();
+        assert!(left.damage_time(ts::SOUND, 0, true, bit));
+        let is_cut = long < 9.0;
+        let name = format!("first-{fixture}-{clock}-{bit}-{packed}-{is_cut}-{early}");
+        // The clip before has another pace, so that says nothing of this one,
+        // and a clock that is ahead or behind.
+        for ahead in [50.0, -90.0] {
+            let mut first = paced(fixture, 10.0, 5.0, 2.0, clock + ahead, false);
+            first.pack_sound(packed, |_| true);
+            let clip = Clip {
+                whole: whole.clone(),
+                left: left.clone(),
+                missing: 0,
+            };
+            if let Some(wrong) = wrong(&name, &[Clip::whole(first), clip]) {
+                return Some(format!("{name}-{ahead}: {wrong}"));
+            }
+        }
+        None
     });
 }
