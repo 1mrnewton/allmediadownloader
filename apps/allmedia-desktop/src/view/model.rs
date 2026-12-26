@@ -1009,6 +1009,10 @@ impl Downloads {
                 }
             }
             CoreEvent::Settings(settings) => return self.set_settings(&settings),
+            // They change nothing in the list.
+            CoreEvent::Finished { .. } | CoreEvent::AllFinished(_) | CoreEvent::MoreToDo => {
+                return false;
+            }
         }
         true
     }
