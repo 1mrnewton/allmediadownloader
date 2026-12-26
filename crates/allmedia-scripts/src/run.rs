@@ -155,7 +155,7 @@ fn object<'a>(fields: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
     Value::Object(fields.into_iter().map(owned).collect())
 }
 
-fn without_login(url: &Url) -> Url {
+pub(crate) fn without_login(url: &Url) -> Url {
     let mut url = url.clone();
     // These fail only for links that can't have one.
     let _ = url.set_username("");

@@ -16,6 +16,7 @@ use crate::{
     Failure, Fault, Limits,
     fault::cut,
     fields::{Fields, size},
+    run::without_login,
 };
 
 /// Titles and names people read, in characters.
@@ -88,13 +89,29 @@ impl Answer {
             )?))),
             "redirect" => {
                 let link = fields.link(kind)?;
-                Self::Done(Extraction::Redirect(fields.need(kind, link)?))
+                let link = fields.need(kind, link)?;
+                // It would come straight back to the script, and the user
+                // would get neither the media nor the built-in extractor.
+                if is_same_page(&link, asked.link) {
+                    return Err(fields.wrong(kind, "a link to another page").into());
+                }
+                Self::Done(Extraction::Redirect(link))
             }
             _ => return Err(failure(asked, fields.inner(kind)?)?),
         };
         fields.finish()?;
         Ok(answer)
     }
+}
+
+/// Whether both links are one request to a site, whoever makes it.
+fn is_same_page(a: &Url, b: &Url) -> bool {
+    let page = |url: &Url| {
+        let mut url = without_login(url);
+        url.set_fragment(None);
+        url
+    };
+    page(a) == page(b)
 }
 
 fn request(mut fields: Fields<'_>, limits: &Limits) -> Result<Request, Failure> {

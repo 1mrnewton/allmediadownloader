@@ -229,6 +229,9 @@ async fn what_is_no_plain_value_is_no_answer() {
         "{ error: { message: 'gone' } }",
         "{ redirect: 'file:///etc/hosts' }",
         "{ redirect: '/watch' }",
+        "{ redirect: input.url }",
+        "{ redirect: input.url + '#t=1' }",
+        "{ redirect: input.url.replace('//', '//me:pass@') }",
     ] {
         answered(answer).await;
     }
@@ -439,6 +442,7 @@ async fn whatever_a_script_does_wrong_the_built_in_extractor_answers() {
         "function step(input) { for (var all = [];;) all.push('x' + all.length); }",
         "function step(input) { return function () {}; }",
         "function step(input) { return { redirect: 'file:///etc/hosts' }; }",
+        "function step(input) { return { redirect: input.url }; }",
         "function step(input) { return { request: { url: 'https://b.example/' } }; }",
         "function step(input) { return { error: { kind: 'changed' } }; }",
         "function step(",
@@ -461,6 +465,22 @@ async fn whatever_a_script_does_wrong_the_built_in_extractor_answers() {
         matches!(&result, Ok(Extraction::File(file)) if file.name == "scripted"),
         "{result:?}"
     );
+}
+
+/// A script for short links, on the day the site shows a page of its own in
+/// place of the redirect. The link has what a user's link can have.
+#[tokio::test]
+async fn a_short_link_that_leads_nowhere_goes_to_the_built_in_extractor() {
+    let site = one_page("sign in").await;
+    let source = "function step(input) {
+        if (!input.reply) return { request: { url: input.url } };
+        return { redirect: input.reply.url };
+    }";
+    let mut link = url(&format!("{}/v#t=1", site.base));
+    link.set_username("me").unwrap();
+    let result = registry(source).extract(&cx(), &link).await;
+    assert!(is_built_in(&result), "{result:?}");
+    assert_eq!(site.requests_to("/v").len(), 1);
 }
 
 #[tokio::test]

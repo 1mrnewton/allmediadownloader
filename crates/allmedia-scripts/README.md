@@ -99,7 +99,7 @@ name are one, with commas.
 | `{ media: … }` | The item and its formats |
 | `{ playlist: … }` | Several items |
 | `{ file: … }` | An ordinary file |
-| `{ redirect: url }` | The link belongs to another site |
+| `{ redirect: url }` | What the link stands for is at another one, on this site or another |
 | `{ error: { kind, message } }` | There is nothing to get |
 
 Every step runs in a new sandbox: the script is loaded, and `step` is called
@@ -186,6 +186,13 @@ Every value is checked. Links are `http` or `https`. Numbers are whole, except
 bitrate. Titles and names are cut to 500 characters, descriptions to 10,000,
 codecs and notes to 64. Ids and languages are never cut: one that is too long
 (256 bytes, 64 for a language) is refused.
+
+A `redirect` has to lead to another page. To the link that was given, with
+another `#` part or not, it is a mistake: a script for short links that answers
+with `reply.url` makes it on the day the site stops redirecting. Then the
+built-in extractor is tried. The host can't see a longer way in circles in one
+answer. Two links that lead to each other, or a new link each time, end after
+six links at most, with an error and without the built-in extractor.
 
 ### Errors
 
