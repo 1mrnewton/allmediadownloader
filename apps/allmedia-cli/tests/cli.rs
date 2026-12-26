@@ -2871,8 +2871,16 @@ mod interrupted {
         assert!(ran.err.contains("saved by the last run"), "{}", ran.err);
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
 
-        // With it, the finished download only has to move into place.
+        // While the folder is away, nobody can tell whether the finished
+        // file is still in it.
         let before = server.state.requests.load(Ordering::SeqCst);
+        let (folder, away) = (sandbox.path("out"), sandbox.path("away"));
+        std::fs::rename(&folder, &away).unwrap();
+        let gone = format!("error: the folder {} isn't there\n", folder.display());
+        sandbox.run(&args).fails_with(&gone);
+        std::fs::rename(&away, &folder).unwrap();
+
+        // With --force, the finished download only has to move into place.
         sandbox.run(&args).ok();
         assert_eq!(server.state.requests.load(Ordering::SeqCst), before);
         assert_eq!(sandbox.files(""), ["out/a.bin"]);

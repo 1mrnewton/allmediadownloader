@@ -200,7 +200,11 @@ struct Run<'a, 'f> {
 
 impl Run<'_, '_> {
     async fn drive(&mut self, request: AddRequest) -> Answer<End> {
-        let old = self.session.core.list().await?.into_iter().next();
+        let old = self.session.core.list().await?;
+        if let Some(stop) = failure::finished_away(&old, self.dest.folder()) {
+            return Ok(End::Kept(Err(stop)));
+        }
+        let old = old.into_iter().next();
         let options = std::fs::read_to_string(self.record.note(OPTIONS));
         let same = options.is_ok_and(|saved| saved == self.options);
         let (mut job, mut saved) = match old {
