@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The app in "Default apps" of Windows. Only in the installer with a part of
+  opens/, each of which adds its line to the lists below this key.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <ComponentGroup Id="Capabilities">
+      <Component Id="Capabilities" Directory="AppFolder" Guid="A3BD910A-9D38-492D-B9D7-F6699853D695">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Capabilities" Name="ApplicationName"
+                       Type="string" Value="$(Name)" KeyPath="yes" />
+        <!-- Without a description Windows leaves the app out. -->
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Capabilities" Name="ApplicationDescription"
+                       Type="string" Value="Downloads files, videos and torrents." />
+        <!-- The name of this value has to be the ApplicationName. -->
+        <RegistryValue Root="HKCU" Key="Software\RegisteredApplications" Name="$(Name)"
+                       Type="string" Value="Software\AllMediaDownloader\Capabilities" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
