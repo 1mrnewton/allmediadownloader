@@ -57,7 +57,14 @@ impl fmt::Debug for ProgressFn {
 /// A cancelled fetch ends with [`StreamError::Cancelled`] within moments,
 /// also in the middle of a piece. Every complete piece stays in the folder
 /// and in the state file, so the next fetch into that folder carries on. If
-/// there is none, the folder is as it was before, and free for another fetch.
+/// there is none, the fetch removes what it made, and the folder is free for
+/// another one. With two exceptions it is then as it was before:
+///
+/// - Of several fetches that start on a missing folder at the same moment and
+///   are all cancelled, the empty folder may stay.
+/// - The complete pieces of another stream in the folder are given up when the
+///   fetch takes it. Their files stay, but the state file that listed them is
+///   gone, so a later fetch of that stream downloads them again.
 ///
 /// Dropping the future of a fetch stops it too, but nobody waits for it then:
 /// a thread that is taking or giving back the folder may still be at it.

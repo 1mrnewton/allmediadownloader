@@ -126,7 +126,7 @@ pub struct Fetched {
 /// the result is an error and the complete pieces wait in the folder. A fetch
 /// that ends before its first piece is complete leaves nothing: it removes
 /// its own two files again, and the folder too if it was the one to create
-/// it.
+/// it. [`Cancel`] names the two exceptions.
 ///
 /// # Errors
 ///

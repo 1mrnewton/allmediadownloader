@@ -526,6 +526,51 @@ async fn two_qualities() -> (Server, Arc<Vod>, Arc<Vod>) {
     (server, high, low)
 }
 
+/// The exception that the README and [`Cancel`] name: the folder is not as it
+/// was before when it held another stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_fetch_gives_up_the_pieces_of_another_stream() {
+    let vod = Arc::new(Vod::ts(4));
+    let server = Server::start({
+        let vod = Arc::clone(&vod);
+        move |request| {
+            let reply = vod.reply(request);
+            match segment_index(&request.target) {
+                Some(_) if request.path().starts_with("/held/") => {
+                    reply.delay(Duration::from_secs(3600))
+                }
+                _ => reply,
+            }
+        }
+    })
+    .await;
+    let folder = support::folder("given-up");
+    let net = support::net();
+    let first = StreamRequest::new(server.url("/v/index.m3u8"));
+    let fetched = fetch(&net, &first, &folder, &patient()).await.unwrap();
+    assert_byte_exact(&fetched, &vod);
+
+    server.forget();
+    let other = StreamRequest::new(server.url("/held/index.m3u8"));
+    let options = patient();
+    let (ended, ()) = tokio::join!(fetch(&net, &other, &folder, &options), async {
+        while asked(&server).is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        options.cancel.cancel();
+    });
+    assert!(matches!(ended, Err(StreamError::Cancelled)), "{ended:?}");
+    // The files are still there, and nothing that lists them.
+    let files = (0..4).map(|index| format!("seg-00000{index}.ts"));
+    assert_eq!(names(&folder), files.collect());
+
+    server.forget();
+    let fetched = fetch(&net, &first, &folder, &patient()).await.unwrap();
+    assert_eq!(asked(&server), (0..4).collect());
+    assert_byte_exact(&fetched, &vod);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_quality_with_the_same_names_and_sizes_is_downloaded_whole() {
     let (server, high, low) = two_qualities().await;

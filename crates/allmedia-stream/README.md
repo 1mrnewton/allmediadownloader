@@ -236,7 +236,18 @@ fetch too, but nobody waits for the disk work then.
 
 A fetch that ends before its first piece is complete, whether it was
 cancelled, dropped or failed, leaves nothing. It removes its two files again,
-and every folder it created. A folder that was there before stays.
+and every folder it created. A folder that was there before stays. There are
+two exceptions:
+
+- When several fetches start on a missing folder at the same moment and none
+  of them brings a piece, the folder may stay, empty and unlocked. One of them
+  created it and another held it last, and that one cannot tell it from a
+  folder that was there before.
+- When the folder holds the pieces of another stream, or of this one under
+  other links and without an identity text, the fetch gives them up as soon as
+  it has the folder: the state file starts anew without them. If it then ends
+  early, their files stay, but nothing says any more that they are complete,
+  and a fetch of that other stream downloads them again.
 
 One fetch at a time writes into a folder, across all processes: it holds a
 system lock on `stream.lock` until its last disk work has ended. Another
