@@ -11,7 +11,10 @@ out. Written from [RFC 6265](https://www.rfc-editor.org/rfc/rfc6265).
   somebody uses. `import_for` keeps those of the site the user named and drops
   the rest.
 - **Values stay secret.** No `Debug`, no `Display`, no error and no report of a
-  bad line shows the value of a cookie, or any text of the input at all.
+  refused cookie shows a value. Errors and reports have no text of the input in
+  them at all, because in a broken line nobody can tell which part is the value.
+  The `Debug` of a cookie, and of a list, does show names, domains and paths, and
+  that of a jar the sites in it.
 - **Nothing gets out of the header.** A name or value with a line break,
   another control character or a `;` is refused on its way in.
 - **Built for files you do not trust**: it never panics, and the size of a file

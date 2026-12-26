@@ -34,6 +34,21 @@ fn a_cookie_for_one_host_and_one_for_all_are_two() {
     assert_eq!(header(&jar, "http://www.example.com/"), "sid=all");
 }
 
+/// So a site that changed from one kind to the other would be sent its old
+/// cookie as well.
+#[test]
+fn an_import_starts_with_removing_the_site() {
+    let new = || cookies("example.com FALSE / FALSE 0 sid new").remove(0);
+    let mut jar = jar(".example.com TRUE / FALSE 0 sid old");
+    let mut other = jar.clone();
+    jar.add(new(), now()).unwrap();
+    assert_eq!(header(&jar, "http://example.com/"), "sid=old; sid=new");
+
+    other.remove_site("example.com");
+    other.add(new(), now()).unwrap();
+    assert_eq!(header(&other, "http://example.com/"), "sid=new");
+}
+
 const SITES: &str = "
     .example.com TRUE / FALSE 0 a 1
     www.example.com FALSE / FALSE 0 b 1

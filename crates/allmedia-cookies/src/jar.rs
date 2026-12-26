@@ -72,7 +72,12 @@ impl CookieJar {
     }
 
     /// Puts a cookie into the jar. One with the same name, domain and path
-    /// is replaced.
+    /// is replaced, if both are for one host alone or both for all hosts of
+    /// the domain: see [`Cookie::host_only`].
+    ///
+    /// So an old cookie can stay beside the new one, and both are sent. An
+    /// import should call [`remove_site`](Self::remove_site) first: what is
+    /// there then is what was imported, and nothing else.
     ///
     /// # Errors
     ///

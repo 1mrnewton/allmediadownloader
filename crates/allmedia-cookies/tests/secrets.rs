@@ -48,6 +48,11 @@ fn not_in_what_holds_it() {
 
     debug(&jar);
     debug(&jar.clone());
+    let seen = format!("{jar:?}");
+    assert!(
+        seen.contains("example.com") && !seen.contains("sid"),
+        "{seen}"
+    );
     for site in jar.sites() {
         debug(&site);
     }
