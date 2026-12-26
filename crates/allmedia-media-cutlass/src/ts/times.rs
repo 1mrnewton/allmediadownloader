@@ -56,6 +56,14 @@ const ROUNDING: i64 = 4500;
 /// Times that agree but for their own rounding: 2 ms.
 const EXACT: i64 = 180;
 
+/// The same where a wrong bit is looked for: 1 ms. Four frames of sound at
+/// 44.1 kHz last nearly as long as a bit is worth, and so do others.
+const SAME: i64 = 90;
+
+/// A time that is wrong by one bit is due no further from where that bit put
+/// right brings it than this share of what the bit is worth.
+const SHARE: i64 = 32;
+
 const SECOND: i64 = 90_000;
 
 /// How long a picture may last, one that is not known to come at a steady
@@ -589,12 +597,14 @@ impl Times {
             if let Some(place) = place {
                 self.signs.drain(..=place);
             }
-            if !holds {
+            // One that nothing explains is taken as it is.
+            let mended = (!holds).then(|| self.mended(&around, line)).flatten();
+            if let Some(mended) = mended {
                 self.count_wrong()?;
                 let Part::Pes { pes, .. } = part else {
                     continue;
                 };
-                out.push(self.mended(pes, short, &around, line));
+                out.push(self.put(pes, short, mended, &around, line));
                 continue;
             }
             // One that is a little before the first of its file is moved
@@ -606,7 +616,9 @@ impl Times {
                 let Part::Pes { pes, .. } = part else {
                     continue;
                 };
-                out.push(self.mended(pes, short, &around, line));
+                let place = self.usual_place(&around, line);
+                let mended = place.map_or(Mended::Nowhere, Mended::Follows);
+                out.push(self.put(pes, short, mended, &around, line));
                 continue;
             }
             self.held = self.held.saturating_add(1);
@@ -923,11 +935,21 @@ impl Times {
         if fits(begins, around.time) {
             return Told::Is(true);
         }
+        // Sound may be missing between the two. Only when one bit puts this one
+        // right before the next is it wrong.
+        let is_flipped = is_one_bit_off(around.time, |time| is_same(time, begins));
         match around.is_next_right() {
-            None => Told::Later,
-            Some(true) => Told::Is(false),
-            Some(false) => Told::Nothing,
+            None if is_flipped => Told::Later,
+            Some(true) if is_flipped => Told::Is(false),
+            _ if self.is_with_pictures(around, line) => Told::Is(true),
+            _ => Told::Nothing,
         }
+    }
+
+    /// Whether sound starts among the times that the pictures of its file have.
+    fn is_with_pictures(&self, around: &Around, line: &Line) -> bool {
+        let pictures = line.span(Which::Picture, around.sign.file);
+        pictures.is_some_and(|pictures| pictures.has(around.time, SECOND))
     }
 
     /// Whether the time of the last sound of a file is right that goes on
@@ -947,9 +969,7 @@ impl Times {
         // The pictures go on as if the sound did too. One wrong bit is damage
         // then, and anything else is a gap in the sound.
         let [before, after] = places.map(|place| {
-            place.is_some_and(|place| {
-                is_one_bit_off(around.time, |time| distance(time, place).abs() <= EXACT)
-            })
+            place.is_some_and(|place| is_one_bit_off(around.time, |time| is_same(time, place)))
         });
         match around.is_next_right() {
             _ if after => return Told::Is(false),
@@ -1168,8 +1188,99 @@ impl Times {
         (-ROUNDING..=most).contains(&distance(from, to))
     }
 
-    /// A PES packet whose time is wrong, with the one it may have had.
-    fn mended(&mut self, pes: RawPes, short: bool, around: &Around, line: &mut Line) -> Part<Pes> {
+    /// What the time of a PES packet was before it was damaged, if it was.
+    ///
+    /// That takes one wrong bit: with it put right, the time is where it is
+    /// due, or between its neighbours. A time that no single bit explains is
+    /// not damaged but unusual, and `None` has it taken as it is. Only when it
+    /// can't be right, because it goes back inside a file, does it count as if
+    /// there were none.
+    fn mended(&self, around: &Around, line: &Line) -> Option<Mended> {
+        let usual = self.usual_place(around, line);
+        if let Some(time) = self.restored(usual, around, line) {
+            return Some(Mended::At(time));
+        }
+        let bounds = self.bounds(around, line);
+        if bounds.has(around.time) {
+            return None;
+        }
+        // Sound that fills a hole is what was there. Otherwise nothing says
+        // which side of the hole it is on.
+        let fills = |time: u64| {
+            let due = around.lasts_until_next();
+            self.at.is_some() && !around.is_new_file && due.is_some_and(|due| fits(due, time))
+        };
+        let is_known = |time: &u64| self.which == Which::Picture || fills(*time);
+        let place = usual.filter(is_known);
+        Some(place.map_or(Mended::Nowhere, Mended::Follows))
+    }
+
+    /// The time with the one bit put right that brings it where it belongs.
+    /// Where there are several, that is the one that is closest to a place where
+    /// it is due.
+    fn restored(&self, usual: Option<u64>, around: &Around, line: &Line) -> Option<u64> {
+        let bounds = self.bounds(around, line);
+        // Between two neighbours any place will do. It is not between them.
+        let is_told = bounds.is_closed() && !bounds.has(around.time);
+        let opens = self.opens(around, line);
+        let due = self.at.zip(self.step).map(|(at, step)| moved(at, step));
+        let due = due.filter(|_| bounds.least.is_some());
+        let dues = [usual, opens, due];
+        let off = |time: u64| {
+            let dues = dues.iter().flatten();
+            dues.map(|due| distance(*due, time).abs()).min()
+        };
+        let flipped = (0..33).filter_map(|bit| {
+            let time = around.time ^ (1 << bit);
+            let off = off(time)?;
+            // The more it moves, the less likely it is that it ends up near a
+            // place by chance.
+            let near = ((1_i64 << bit) / SHARE).max(SAME);
+            (bounds.has(time) && (is_told || off <= near)).then_some((off, time))
+        });
+        Some(flipped.min()?.1)
+    }
+
+    /// When the other stream starts in the file of this one, if a clock may
+    /// start there.
+    fn opens(&self, around: &Around, line: &Line) -> Option<u64> {
+        let is_first = self.at.is_none() || around.is_new_file;
+        let file = around.sign.file;
+        match self.which {
+            _ if !is_first => None,
+            Which::Picture => Some(line.span(Which::Sound, file)?.first),
+            Which::Sound => Some(line.span(Which::Picture, file)?.opens()),
+        }
+    }
+
+    /// Between which times this one has to be: inside a file they only go
+    /// forward.
+    fn bounds(&self, around: &Around, line: &Line) -> Bounds {
+        let file = around.sign.file;
+        let goes_on = |from, to| match self.which {
+            Which::Picture => line.link(Which::Sound, from, to) == Link::On,
+            Which::Sound => from == to,
+        };
+        let is_told = self.which == Which::Picture && self.is_out_of_turn(around, line);
+        let next = around.next_sign;
+        let next = next.filter(|next| is_told || goes_on(file, next.file));
+        let last = self.at.filter(|_| is_told || goes_on(self.file, file));
+        let (before, after) = match self.which {
+            Which::Picture => (0, 0),
+            Which::Sound => (self.step.unwrap_or(0), around.lasts.unwrap_or(0)),
+        };
+        let least = last.map(|last| moved(last, before));
+        let most = next.map(|next| moved(next.time, -after));
+        match least.zip(most) {
+            // One of the neighbours is wrong, and nothing says which.
+            Some((least, most)) if distance(least, most) < -ROUNDING => Bounds::default(),
+            _ => Bounds { least, most },
+        }
+    }
+
+    /// Where a PES packet belongs as far as its neighbours say, whatever its own
+    /// time is.
+    fn usual_place(&self, around: &Around, line: &Line) -> Option<u64> {
         let step = self.step.unwrap_or(USUAL);
         if self.which == Which::Sound {
             // The next one says when this one was, if a clock starts here, or
@@ -1178,20 +1289,15 @@ impl Times {
                 true if self.at.is_some() && !around.is_new_file => None,
                 true => {
                     let [before, after] = self.places(around, line);
-                    let pictures = line.span(Which::Picture, around.sign.file);
-                    let opens = pictures.map(Span::opens);
+                    let opens = self.opens(around, line);
                     before.or(after).or(opens).or(around.lasts_until_next())
                 }
                 false => around
                     .lasts_until_next()
                     .filter(|begins| self.may_start(around, *begins)),
             };
-            if let Some(begins) = begins {
-                self.goes_to(begins, pes.position);
-                self.step = around.lasts;
-                let at = Some(line.place(begins));
-                let pes = with(pes, at, at);
-                return Part::Pes { pes, short };
+            if begins.is_some() {
+                return begins;
             }
         }
         let far = self
@@ -1209,7 +1315,7 @@ impl Times {
         // A clock that went back says that the last time is of no use.
         let is_new = self.which == Which::Picture && link(self.file, file) == Link::Back;
         let opens = line.span(Which::Sound, file).filter(|_| is_new);
-        let time = match (self.at, around.next) {
+        Some(match (self.at, around.next) {
             _ if self.which == Which::Picture && shown.is_some() => shown.unwrap_or(around.time),
             (_, None) if opens.is_some() => opens.map_or(around.time, |sound| sound.first),
             (_, Some(next)) if is_new => self.opens_with_sound(moved(next, -step), around, line),
@@ -1227,13 +1333,30 @@ impl Times {
                 self.opens_with_sound(moved(next, -step), around, line)
             }
             // Nothing says how long before the next this sound starts.
-            _ => return Part::Break,
+            _ => return None,
+        })
+    }
+
+    /// Gives a PES packet another time than its own.
+    fn put(
+        &mut self,
+        pes: RawPes,
+        short: bool,
+        mended: Mended,
+        around: &Around,
+        line: &mut Line,
+    ) -> Part<Pes> {
+        let (time, is_told) = match mended {
+            Mended::At(time) => (time, true),
+            Mended::Follows(time) => (time, false),
+            Mended::Nowhere => return Part::Break,
         };
         self.goes_to(time, pes.position);
         if self.which == Which::Sound {
-            // It follows on from the sound before it.
             self.step = around.lasts;
-            let pes = with(pes, None, None);
+            // Without a time it follows on from the sound before it.
+            let at = is_told.then(|| line.place(time));
+            let pes = with(pes, at, at);
             return Part::Pes { pes, short };
         }
         let decode = line.place(time);
@@ -1284,6 +1407,37 @@ impl Times {
             true => Some(moved(next, -self.step.unwrap_or(USUAL))),
             false => Some(sound),
         }
+    }
+}
+
+/// What becomes of a time that is not taken as it is.
+#[derive(Debug, Clone, Copy)]
+enum Mended {
+    /// It was this before one of its bits was damaged.
+    At(u64),
+    /// It counts as if there were none, and what has it comes about then: after
+    /// the one before it.
+    Follows(u64),
+    /// Nothing says where it belongs. It is left out.
+    Nowhere,
+}
+
+/// The times one has to be between, where they are known.
+#[derive(Debug, Clone, Copy, Default)]
+struct Bounds {
+    least: Option<u64>,
+    most: Option<u64>,
+}
+
+impl Bounds {
+    fn is_closed(&self) -> bool {
+        self.least.is_some() && self.most.is_some()
+    }
+
+    fn has(&self, time: u64) -> bool {
+        let is_after = |least| distance(least, time) >= -ROUNDING;
+        let is_before = |most| distance(time, most) >= -ROUNDING;
+        self.least.is_none_or(is_after) && self.most.is_none_or(is_before)
     }
 }
 
@@ -1393,6 +1547,12 @@ fn stated(part: &Part<RawPes>) -> Option<u64> {
 /// Whether one bit is wrong in a time that would be right without that.
 fn is_one_bit_off(time: u64, is_right: impl Fn(u64) -> bool) -> bool {
     (0..33).any(|bit| is_right(time ^ (1 << bit)))
+}
+
+/// Whether two times are the same but for the rounding of a writer that counts
+/// in milliseconds.
+fn is_same(a: u64, b: u64) -> bool {
+    distance(a, b).abs() <= SAME
 }
 
 /// Whether two times of sound are the same but for their rounding.
