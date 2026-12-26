@@ -543,8 +543,9 @@ async fn a_protected_stream_is_refused_as_such_and_leaves_nothing() {
     s.offer("/later/", &protected());
     s.core.resume(id).await.unwrap();
     expect_failure(&s.core, id, FailureKind::Drm).await;
-    s.core.remove(id, true).await.unwrap();
     assert_eq!(s.files(), [""; 0]);
+    // Nobody is told that there is something to go on from.
+    assert_eq!(job(&s.core, id).await.downloaded, 0);
 
     // Or in the middle of the download, when the fresh link is read.
     let id = s.half_way("/old/").await;

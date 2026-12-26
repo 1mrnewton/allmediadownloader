@@ -478,7 +478,10 @@ impl JobTask {
                     _ => None,
                 };
                 let failed = RunFailure::from(e);
-                Err(why.map_or(failed, RunFailure::from))
+                Err(match why {
+                    Some(why) => failed.because(why),
+                    None => failed,
+                })
             }
         }
     }
@@ -574,7 +577,7 @@ impl JobTask {
         };
         let mut failed = RunFailure::from(error);
         if let Some(why) = why {
-            failed.failure = why;
+            failed = failed.because(why);
         }
         if failed.data == Data::Kept && !work.exists() {
             failed.data = Data::Gone;

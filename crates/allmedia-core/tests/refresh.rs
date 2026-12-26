@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use allmedia_core::{AddRequest, Core, CoreHandle, FailureKind, JobId, JobState};
 use allmedia_extract::{ExtractError, Extraction, Url, types::FileInfo};
 use allmedia_testkit::{Server, ServerConfig, serve};
-use support::*;
+use support::{av::files_in, *};
 
 const SIZE: usize = 2048 * KIB;
 
@@ -110,6 +110,34 @@ async fn a_page_that_no_longer_answers_says_why_there_is_no_fresh_link() {
     let failed = job(&core, id).await;
     assert!(failed.downloaded > 0, "what was downloaded is kept");
     core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_kept_of_media_that_becomes_protected() {
+    // In the middle of the download, and during a pause.
+    for paused in [false, true] {
+        let server = serve(ServerConfig::new(SIZE)).await;
+        let link = Arc::new(Mutex::new(server.url()));
+        let site = site_with_link(&link);
+        let name = format!("refresh-drm-{paused}");
+        let (dir, core, id) = part_way(&name, &server, &site).await;
+        let downloads = dir.join("downloads");
+        if paused {
+            core.pause(id).await.unwrap();
+            wait_for(&core, id, "pause", is(JobState::Paused)).await;
+        }
+        assert!(!files_in(&downloads).is_empty());
+
+        site.set(|_| Err(ExtractError::Drm));
+        expire_link(&server);
+        if paused {
+            core.resume(id).await.unwrap();
+        }
+        expect_failure(&core, id, FailureKind::Drm).await;
+        assert_eq!(files_in(&downloads), [""; 0], "paused: {paused}");
+        assert_eq!(job(&core, id).await.downloaded, 0);
+        core.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

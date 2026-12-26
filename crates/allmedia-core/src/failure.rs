@@ -178,23 +178,37 @@ pub(crate) enum Data {
     Gone,
 }
 
-impl From<Failure> for RunFailure {
-    fn from(failure: Failure) -> Self {
+impl RunFailure {
+    /// What is protected is never downloaded, whoever finds it out and when:
+    /// what there is of it has no use.
+    fn new(failure: Failure, data: Data, disk_full: Option<DiskFull>) -> Self {
+        let data = match data {
+            Data::Kept if failure.kind == FailureKind::Drm => Data::Useless,
+            data => data,
+        };
         Self {
             failure,
-            data: Data::Kept,
-            disk_full: None,
+            data,
+            disk_full,
         }
+    }
+
+    /// The same with a better reason.
+    pub(crate) fn because(self, why: Failure) -> Self {
+        Self::new(why, self.data, self.disk_full)
+    }
+}
+
+impl From<Failure> for RunFailure {
+    fn from(failure: Failure) -> Self {
+        Self::new(failure, Data::Kept, None)
     }
 }
 
 impl From<EngineError> for RunFailure {
     fn from(e: EngineError) -> Self {
-        Self {
-            data: Data::after(&e),
-            disk_full: no_room(&e),
-            failure: e.into(),
-        }
+        let (data, disk_full) = (Data::after(&e), no_room(&e));
+        Self::new(e.into(), data, disk_full)
     }
 }
 
@@ -209,12 +223,6 @@ impl From<AssembleError> for RunFailure {
         };
         let disk_full = of_a_file.and_then(no_room);
         let data = match &e {
-            // What there is of it is of no use without the rest.
-            AssembleError::Part { cause, .. }
-                if matches!(**cause, PartError::Stream(StreamError::Drm { .. })) =>
-            {
-                Data::Useless
-            }
             AssembleError::Part { .. } => of_a_file.map_or(Data::Kept, Data::after),
             // Every new try would end the same way.
             AssembleError::Finish { cause, .. }
@@ -225,11 +233,7 @@ impl From<AssembleError> for RunFailure {
             AssembleError::OutOfStep { .. } => Data::Useless,
             _ => Data::Kept,
         };
-        Self {
-            data,
-            disk_full,
-            failure: e.into(),
-        }
+        Self::new(e.into(), data, disk_full)
     }
 }
 
@@ -549,6 +553,31 @@ mod tests {
 
         let other = RunFailure::from(EngineError::LinkExpired);
         assert_eq!(other.disk_full, None);
+    }
+
+    #[test]
+    fn nothing_is_kept_of_what_is_protected() {
+        let drm = || Failure::from(ExtractError::Drm);
+        assert_eq!(RunFailure::from(drm()).data, Data::Useless);
+        let gone = Failure::from(ExtractError::NotFound);
+        assert_eq!(RunFailure::from(gone).data, Data::Kept);
+        // The page said it when it was asked for a fresh link.
+        let expired = || RunFailure::from(EngineError::LinkExpired);
+        assert_eq!(expired().data, Data::Kept);
+        assert_eq!(expired().because(drm()).data, Data::Useless);
+        // The media itself said it.
+        let protected = AssembleError::Finish {
+            part: None,
+            cause: Box::new(MediaError::Protected {
+                path: "part-0".into(),
+                mark: "encv".into(),
+            }),
+        };
+        let failed = RunFailure::from(protected);
+        assert_eq!(
+            (failed.failure.kind, failed.data),
+            (FailureKind::Drm, Data::Useless)
+        );
     }
 
     #[test]
