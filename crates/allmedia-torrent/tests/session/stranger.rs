@@ -34,6 +34,16 @@ impl Stranger {
 
     /// Shakes hands with whoever is on the other side.
     pub(crate) async fn greet(
+        socket: TcpStream,
+        info_hash: InfoHash,
+        reserved: Reserved,
+    ) -> Option<Self> {
+        Self::greet_as(PeerId::random().unwrap(), socket, info_hash, reserved).await
+    }
+
+    /// The same under a name of its own choice.
+    pub(crate) async fn greet_as(
+        peer_id: PeerId,
         mut socket: TcpStream,
         info_hash: InfoHash,
         reserved: Reserved,
@@ -41,7 +51,7 @@ impl Stranger {
         let handshake = Handshake {
             reserved,
             info_hash,
-            peer_id: PeerId::random().unwrap(),
+            peer_id,
         };
         socket.write_all(&handshake.to_bytes()).await.ok()?;
         let mut theirs = [0; Handshake::LEN];

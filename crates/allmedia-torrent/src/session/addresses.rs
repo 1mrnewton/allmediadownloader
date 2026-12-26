@@ -4,7 +4,7 @@
 //! torrent.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ const FREE_OFFENCES: u32 = 2;
 /// The first time an IP address is kept out.
 const FIRST_PENALTY: Duration = Duration::from_secs(5);
 
-/// How many IP addresses with offences are remembered.
+/// How many IP addresses with offences are remembered, and how many peers.
 const MOST_OFFENDERS: usize = 1_000;
 
 /// Who named a peer.
@@ -319,6 +319,17 @@ impl Addresses {
             entry.state = State::Banned;
         }
     }
+
+    /// Never dial a peer again of which only the IP address and the name are
+    /// known, because it connected to us. Where it says that it listens
+    /// proves nothing, but whoever was found there under this name does.
+    pub(super) fn ban_peer(&mut self, ip: IpAddr, id: PeerId) {
+        for (address, entry) in &mut self.entries {
+            if address.ip() == ip && entry.id == Some(id) {
+                entry.state = State::Banned;
+            }
+        }
+    }
 }
 
 /// Keeps IP addresses out for a while from which bad peers came again and
@@ -328,11 +339,19 @@ impl Addresses {
 pub(super) struct Offenders {
     /// How often, and until when it is kept out.
     offences: BTreeMap<IpAddr, (u32, Duration)>,
+    /// Who it was, the latest ones last.
+    peers: VecDeque<(IpAddr, PeerId)>,
 }
 
 impl Offenders {
-    /// Somebody at this address broke the rules.
-    pub(super) fn note(&mut self, ip: IpAddr, now: Duration) {
+    /// This peer broke the rules.
+    pub(super) fn note(&mut self, ip: IpAddr, id: PeerId, now: Duration) {
+        if !self.is_known(ip, id) {
+            if self.peers.len() >= MOST_OFFENDERS {
+                self.peers.pop_front();
+            }
+            self.peers.push_back((ip, id));
+        }
         if self.offences.len() >= MOST_OFFENDERS && !self.offences.contains_key(&ip) {
             self.offences.retain(|_, (_, until)| *until > now);
             if self.offences.len() >= MOST_OFFENDERS {
@@ -345,6 +364,12 @@ impl Offenders {
             let penalty = FIRST_PENALTY.saturating_mul(1 << times.min(20));
             *until = now + penalty.min(LAST_PAUSE);
         }
+    }
+
+    /// True if the peer broke the rules before. It goes by the IP address as
+    /// well, so that nobody can give a bad name to a peer elsewhere.
+    pub(super) fn is_known(&self, ip: IpAddr, id: PeerId) -> bool {
+        self.peers.contains(&(ip, id))
     }
 
     /// True if nobody is let in from there now.
@@ -461,6 +486,33 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_is_banned_where_it_was_found_and_nowhere_else() {
+        let (bad, good) = (PeerId::new([1; 20]), PeerId::new([2; 20]));
+        let mut addresses = with(1..=4);
+        let elsewhere = SocketAddr::from(([10, 0, 0, 2], 1));
+        addresses.add(elsewhere, PeerSource::Tracker);
+        for (address, id) in [
+            (address(1), bad),
+            (address(2), good),
+            (address(3), bad),
+            (elsewhere, bad),
+        ] {
+            addresses.connected(address, id);
+            addresses.released(address, at(0));
+        }
+        addresses.ban_peer(address(1).ip(), bad);
+        // Nobody knows who is at the fourth.
+        let next = addresses.next(9, at(0), all);
+        assert_eq!(next, [address(2), address(4), elsewhere]);
+
+        let mut offenders = Offenders::default();
+        offenders.note(address(1).ip(), bad, at(0));
+        assert!(offenders.is_known(address(9).ip(), bad));
+        assert!(!offenders.is_known(address(9).ip(), good));
+        assert!(!offenders.is_known(elsewhere.ip(), bad));
+    }
+
+    #[test]
     fn the_caller_can_pass_over_some() {
         let mut addresses = with([1, 2, 3]);
         let id = PeerId::new([9; 20]);
@@ -547,21 +599,23 @@ mod tests {
     fn an_ip_address_with_many_offences_waits_longer_each_time() {
         let ip = address(1).ip();
         let mut offenders = Offenders::default();
-        offenders.note(ip, at(0));
-        offenders.note(ip, at(0));
+        let id = PeerId::new([1; 20]);
+        offenders.note(ip, id, at(0));
+        offenders.note(ip, id, at(0));
         assert!(!offenders.is_out(ip, at(0)));
-        offenders.note(ip, at(0));
+        offenders.note(ip, id, at(0));
         assert!(offenders.is_out(ip, at(4)) && !offenders.is_out(ip, at(5)));
-        offenders.note(ip, at(10));
+        offenders.note(ip, id, at(10));
         assert!(offenders.is_out(ip, at(19)) && !offenders.is_out(ip, at(20)));
         for _ in 0..100 {
-            offenders.note(ip, at(20));
+            offenders.note(ip, id, at(20));
         }
         assert!(offenders.is_out(ip, at(3_000)) && !offenders.is_out(ip, at(3_620)));
 
         for number in 0..5_000_u32 {
-            offenders.note(IpAddr::from(number.to_be_bytes()), at(0));
+            offenders.note(IpAddr::from(number.to_be_bytes()), id, at(0));
         }
         assert!(offenders.offences.len() <= MOST_OFFENDERS);
+        assert!(offenders.peers.len() <= MOST_OFFENDERS);
     }
 }

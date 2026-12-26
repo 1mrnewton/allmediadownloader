@@ -119,11 +119,13 @@ The first line, the disk queue, the number of jobs and all times are in
 
 - A piece counts only when its hash is right. The peer that is found to have
   sent a bad one, and any that breaks the protocol, is cut off and its address
-  not dialled again. After three such peers from one IP address nobody is let
-  in from there for 5 seconds, and twice as long each further time, up to an
-  hour.
+  not dialled again. If it had connected to us, that is every address at which
+  a peer of this name was found on the same IP address, before or after. After
+  three such peers from one IP address nobody is let in from there for 5
+  seconds, and twice as long each further time, up to an hour.
 - Requests that are not answered within a minute go to other peers. Three such
-  minutes in a row, and the connection is closed.
+  minutes in a row, and the connection is closed. Meanwhile such a peer
+  gets nothing from us, except on trial.
 - An address that leads nowhere is dialled again after 15 seconds, then 30,
   60 and so on, and forgotten after ten times.
 - A peer that was of no use for 20 seconds makes room if others wait.

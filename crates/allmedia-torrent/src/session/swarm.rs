@@ -121,6 +121,8 @@ impl Why {
 #[derive(Debug)]
 pub(super) struct Gone {
     pub(super) ip: IpAddr,
+    /// The name it gave itself.
+    pub(super) id: PeerId,
     /// Where the peer can be dialled, if we know.
     pub(super) dial: Option<SocketAddr>,
     pub(super) why: Why,
@@ -239,8 +241,8 @@ pub(super) struct Swarm {
     is_changing: bool,
     is_seeding: bool,
     peers: BTreeMap<PeerKey, Peer>,
-    /// Peers that have left: from where, and where they can be dialled.
-    departed: BTreeMap<PeerKey, (IpAddr, Option<SocketAddr>)>,
+    /// Peers that have left: from where, who, and where they can be dialled.
+    departed: BTreeMap<PeerKey, (IpAddr, PeerId, Option<SocketAddr>)>,
     /// Too much waits for the disk, so nothing new is asked for.
     is_disk_busy: bool,
     /// Whom to ask for blocks in the next [`settle`](Self::settle).
@@ -480,12 +482,14 @@ impl Swarm {
         self.to_flush.remove(&key);
         self.output.listening.retain(|(peer, ..)| *peer != key);
         self.ask_all = true;
-        self.departed.insert(key, (peer.address.ip(), peer.dial));
+        self.departed
+            .insert(key, (peer.address.ip(), peer.id, peer.dial));
         if self.departed.len() > MOST_DEPARTED {
             self.departed.pop_first();
         }
         self.output.gone.push(Gone {
             ip: peer.address.ip(),
+            id: peer.id,
             dial: peer.dial,
             why,
             was_good: peer.downloaded + peer.uploaded > 0,
@@ -738,9 +742,10 @@ impl Swarm {
         };
         if self.peers.contains_key(&bad) {
             self.close(bad, Why::BadPiece);
-        } else if let Some((ip, dial)) = self.departed.get(&bad) {
+        } else if let Some((ip, id, dial)) = self.departed.get(&bad) {
             self.output.gone.push(Gone {
                 ip: *ip,
+                id: *id,
                 dial: *dial,
                 why: Why::BadPiece,
                 was_good: false,

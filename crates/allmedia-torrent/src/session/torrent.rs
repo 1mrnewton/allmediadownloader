@@ -723,19 +723,21 @@ impl Torrent {
                 return;
             }
         };
-        if handshake.peer_id == self.shared.peer_id {
-            // That was us.
+        let id = handshake.peer_id;
+        if id == self.shared.peer_id || self.offenders.is_known(address.ip(), id) {
+            // That was us, or somebody who has connected to us before and
+            // broke the rules.
             self.addresses.ban(address);
             return;
         }
         let source = self.addresses.source(address);
-        self.addresses.connected(address, handshake.peer_id);
+        self.addresses.connected(address, id);
         // Others can have connected to us in the meantime. An attempt keeps
         // none of them out, because most lead nowhere. If it is to the same
         // peer as another connection, one of the two goes anyway.
         let is_full = self.swarm.as_mut().is_some_and(|swarm| {
             swarm.count() >= self.shared.max_peers
-                && !swarm.is_connected_to(handshake.peer_id)
+                && !swarm.is_connected_to(id)
                 && !swarm.evict(None, now)
         });
         if is_full {
@@ -960,7 +962,8 @@ impl Torrent {
     fn gone(&mut self, gone: Gone, now: Duration) {
         self.is_dial_due = true;
         if gone.why.is_offence() {
-            self.offenders.note(gone.ip, now);
+            self.offenders.note(gone.ip, gone.id, now);
+            self.addresses.ban_peer(gone.ip, gone.id);
         }
         let Some(address) = gone.dial else {
             return;

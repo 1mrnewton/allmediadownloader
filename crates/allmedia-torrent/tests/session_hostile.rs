@@ -337,6 +337,49 @@ async fn an_address_with_too_many_offences_is_kept_out() {
 }
 
 #[tokio::test]
+async fn whoever_connects_and_breaks_the_protocol_is_not_dialled_again() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let info_hash = torrent.info.info_hash();
+    let id = allmedia_torrent::PeerId::random().unwrap();
+    let mut config = config();
+    // Nothing is dialled a second time while the test runs.
+    config.timing.redial = LIMIT * 60;
+    let session = host(&torrent, false, config).await;
+    let handle = session.torrents().remove(0);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let there = [listener.local_addr().unwrap()];
+    let greet = |socket| Stranger::greet_as(id, socket, info_hash, FAST);
+    let offend = async |session: &Session| {
+        let socket = TcpStream::connect(address(session)).await.unwrap();
+        let mut peer = greet(socket).await.unwrap();
+        peer.socket.write_all(&[255; 64]).await.unwrap();
+        assert!(peer.is_closed_within(LIMIT).await);
+    };
+
+    // The caller knows where it is, and it was found there.
+    handle.add_peers(PeerSource::Caller, there).await.unwrap();
+    let peer = greet(listener.accept().await.unwrap().0).await.unwrap();
+    until(&handle, "connected", |stats| stats.peers == 1).await;
+    drop(peer);
+    let stats = until(&handle, "gone", |stats| stats.peers == 0).await;
+    assert_eq!(stats.addresses, 1);
+    offend(&session).await;
+    // Banned addresses do not count.
+    until(&handle, "banned", |stats| stats.addresses == 0).await;
+    stop([session]).await;
+
+    // Or it is found there afterwards.
+    let session = host(&torrent, false, self::config()).await;
+    let handle = session.torrents().remove(0);
+    offend(&session).await;
+    handle.add_peers(PeerSource::Tracker, there).await.unwrap();
+    let mut peer = greet(listener.accept().await.unwrap().0).await.unwrap();
+    assert!(peer.is_closed_within(LIMIT).await);
+    until(&handle, "banned", |stats| stats.addresses == 0).await;
+    stop([session]).await;
+}
+
+#[tokio::test]
 async fn one_that_asks_for_everything_and_reads_nothing() {
     let torrent = Torrent::single("a", 256 * KIB, 16 * MIB);
     let session = host(&torrent, true, config()).await;
