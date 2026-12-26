@@ -8,6 +8,7 @@ A small async HTTP layer for download tools, built on `reqwest` + `rustls` (ring
   backoff, honouring `Retry-After`. A `POST` is never carried out twice.
 - **Streaming bodies** chunk by chunk, so large files never sit in memory.
 - **Pages in any encoding of the web** as readable text, not only UTF-8.
+- **File names as they are meant**, in every form that servers write them in.
 - **Errors that say what went wrong**: host not found, connection refused, timed
   out, a bad certificate or other TLS failure, too many redirects, a reply cut
   short or not HTTP at all, an invalid header. After a redirect they name the
@@ -116,6 +117,25 @@ counts:
 Reading text never fails for its encoding: bytes that mean nothing in it become
 `U+FFFD`. A limit is on the bytes received. The text they make takes at most
 three times as many.
+
+## File names
+
+`disposition_names` reads the names in a `Content-Disposition` header, the
+better one first:
+
+| The server sends | The name |
+|---|---|
+| `filename="a; b.zip"` | `a; b.zip` |
+| `filename*=UTF-8''%C3%A9.zip`, or another charset | `é.zip` |
+| `filename="%C3%A9.zip"`, encoded like a link | `é.zip` |
+| `filename="=?UTF-8?B?w6kuemlw?="`, or `?Q?`, encoded like a mail header | `é.zip` |
+| the bytes of `é.zip` in UTF-8 or ISO-8859-1 | `é.zip` |
+| `filename="100%.zip"`, or any other encoding that can't be read | as it is written |
+
+A name is text from a stranger, not a path: it can be `../../x`. Make it safe
+before you save anything under it. `is_attachment` says whether the server wants
+the reply saved. `text_of_name` reads the bytes of a name from elsewhere, such as
+the end of a link.
 
 ## What is retried
 

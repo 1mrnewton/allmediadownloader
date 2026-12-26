@@ -290,6 +290,7 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
+ "percent-encoding",
  "reqwest",
  "rustls",
  "tokio",
