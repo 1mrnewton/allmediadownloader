@@ -301,13 +301,14 @@ impl Crowd {
     }
 
     /// The torrent has turned out to be private. Whatever strangers have said
-    /// is forgotten, and none of them is asked again.
+    /// is forgotten, where they are themselves as well, and none of them is
+    /// asked again.
     pub(super) fn make_private(&mut self) {
         self.is_private = true;
         self.dht = None;
         self.dht_tasks = JoinSet::new();
         self.place.show_dht(false);
-        self.addresses.keep(PeerSource::is_for_private);
+        self.addresses.keep(PeerSource::is_beyond_doubt);
     }
 
     // News.

@@ -11,7 +11,7 @@ use allmedia_torrent::session::{
     Error, PeerFinder, PeerSource, Session, TorrentRequest, TorrentState,
 };
 use allmedia_torrent::storage::{DiskStorage, Selection};
-use allmedia_torrent::{Info, InfoHash};
+use allmedia_torrent::{Info, InfoHash, Magnet};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
@@ -205,13 +205,27 @@ async fn without_a_tracker_it_does_not_start() {
         handle.stop().await.unwrap();
     }
 
-    // With one it goes on. What came from strangers meanwhile is forgotten.
-    let handle = taker
-        .add(TorrentRequest::magnet(link.with_tracker(&trackers[0])))
-        .unwrap();
+    // With one it goes on. What came from strangers meanwhile is forgotten,
+    // and so are those who came themselves.
+    let link = Magnet::new(torrent.info.info_hash()).with_tracker(&trackers[0]);
+    let handle = taker.add(TorrentRequest::magnet(link)).unwrap();
     assert_eq!(handle.trackers().await.unwrap().len(), 2);
     let nobody = [SocketAddr::from(([127, 0, 0, 9], 3))];
     handle.add_peers(PeerSource::Dht, nobody).await.unwrap();
+    until(&handle, "looking", |stats| {
+        matches!(stats.state, TorrentState::GettingDetails(_))
+    })
+    .await;
+    let mut stranger = Stranger::connect(taker.local_addr(), torrent.info.info_hash(), EXTENDED)
+        .await
+        .unwrap();
+    stranger.introduce(Some(4), None).await.unwrap();
+    until(&handle, "told of both", |stats| stats.addresses == 2).await;
+    let source = PeerSource::Caller;
+    handle
+        .add_peers(source, [giver.local_addr()])
+        .await
+        .unwrap();
     timeout(LIMIT, handle.details()).await.unwrap().unwrap();
     until(&handle, "waiting", |stats| {
         matches!(stats.state, TorrentState::WaitingForChoice) && stats.addresses == 1

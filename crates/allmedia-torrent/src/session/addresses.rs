@@ -57,6 +57,13 @@ impl PeerSource {
         !matches!(self, Self::Dht | Self::PeerExchange)
     }
 
+    /// True if its word still holds when a torrent turns out to be private.
+    /// Peers that came by themselves before that can have heard of us
+    /// anywhere.
+    pub(super) fn is_beyond_doubt(self) -> bool {
+        matches!(self, Self::Caller | Self::Tracker)
+    }
+
     /// How much its word counts. More is better.
     fn weight(self) -> u8 {
         match self {
