@@ -650,11 +650,6 @@ impl Swarm {
     /// Decides between a connection that has just come about and one we have
     /// to the same peer. True if there is a place for the new one, because
     /// there was none or the old one is closed.
-    ///
-    /// When two peers dial each other at the same moment, both have to close
-    /// the same one of the two connections. The one stays that was opened by
-    /// the side with the greater id. Later, or from elsewhere, somebody may
-    /// only pretend to be that peer, and the old connection stays.
     pub(super) fn settle_double(
         &mut self,
         us: PeerId,
@@ -663,36 +658,64 @@ impl Swarm {
         is_incoming: bool,
         now: Duration,
     ) -> bool {
-        let old = self.peers.iter().find(|(_, peer)| peer.id == them);
-        let Some((key, old)) = old else {
+        let Some(old) = self.double(them) else {
             return true;
         };
-        let opened_by_greater = is_incoming == (them.as_bytes() > us.as_bytes());
-        let is_same_moment = old.is_incoming != is_incoming
-            && old.address.ip() == address.ip()
-            && now.saturating_sub(old.joined) < self.rules.timing.connect;
-        if !is_same_moment || !opened_by_greater {
-            return false;
+        let has_won = self.wins_over(old, us, address, is_incoming, now);
+        if has_won {
+            self.close(old, Why::Double);
         }
-        let key = *key;
-        self.close(key, Why::Double);
-        true
+        has_won
+    }
+
+    /// The connection we have to this peer.
+    pub(super) fn double(&self, them: PeerId) -> Option<PeerKey> {
+        let is_same = |(_, peer): &(&PeerKey, &Peer)| peer.id == them;
+        self.peers.iter().find(is_same).map(|(key, _)| *key)
+    }
+
+    /// True if a new connection to the peer `old` takes the place of that one.
+    ///
+    /// When two peers dial each other at the same moment, both have to close
+    /// the same one of the two connections. The one stays that was opened by
+    /// the side with the greater id. Later, or from elsewhere, somebody may
+    /// only pretend to be that peer, and the old connection stays.
+    pub(super) fn wins_over(
+        &self,
+        old: PeerKey,
+        us: PeerId,
+        address: SocketAddr,
+        is_incoming: bool,
+        now: Duration,
+    ) -> bool {
+        self.peers.get(&old).is_some_and(|old| {
+            let opened_by_greater = is_incoming == (old.id.as_bytes() > us.as_bytes());
+            let is_same_moment = old.is_incoming != is_incoming
+                && old.address.ip() == address.ip()
+                && now.saturating_sub(old.joined) < self.rules.timing.connect;
+            is_same_moment && opened_by_greater
+        })
     }
 
     /// Closes the connection that was of no use for longest, if there is one
-    /// that had its chance: any, or one that was opened from `ip`. True if
-    /// that made room.
-    pub(super) fn evict(&mut self, ip: Option<IpAddr>, now: Duration) -> bool {
+    /// that had its chance: any, or one of `those`, which are at an IP address
+    /// and incoming or not. True if that made room.
+    pub(super) fn evict(&mut self, those: Option<(IpAddr, bool)>, now: Duration) -> bool {
+        let first = self.useless(those, now);
+        if let Some(key) = first {
+            self.close(key, Why::Useless);
+        }
+        first.is_some()
+    }
+
+    /// The connection that [`evict`](Self::evict) would close.
+    pub(super) fn useless(&self, those: Option<(IpAddr, bool)>, now: Duration) -> Option<PeerKey> {
         let useless = self.peers.iter().filter(|(_, peer)| {
-            ip.is_none_or(|ip| peer.is_incoming && peer.address.ip() == ip)
+            those.is_none_or(|those| those == (peer.address.ip(), peer.is_incoming))
                 && now.saturating_sub(peer.last_use) >= self.rules.timing.useless
         });
         let first = useless.min_by_key(|(_, peer)| peer.last_use);
-        let Some(key) = first.map(|(key, _)| *key) else {
-            return false;
-        };
-        self.close(key, Why::Useless);
-        true
+        first.map(|(key, _)| *key)
     }
 
     fn keys(&self) -> Vec<PeerKey> {

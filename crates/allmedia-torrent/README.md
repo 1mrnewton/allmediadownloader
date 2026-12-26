@@ -208,7 +208,10 @@ The first line, the disk queue, the number of jobs and all times are in
 - Made-up addresses from the DHT and from other peers cost a few attempts and a
   share of the list; see the table. Whoever names many at which nobody is
   stops being heard.
-- A peer that was of no use for 20 seconds makes room if others wait.
+- A peer that was of no use for 20 seconds makes room if others wait, for a
+  place in the torrent or for one of the eight at its IP address.
+- Two peers that dial each other at the same moment keep the connection that the
+  one with the greater id has opened, also when there is no place left.
 - Whoever asks for a torrent that is not there, or that is paused, gets no
   answer.
 

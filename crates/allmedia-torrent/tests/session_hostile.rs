@@ -771,6 +771,79 @@ async fn attempts_that_take_long_count_for_their_ip_address() {
     stop([session]).await;
 }
 
+/// Has nothing and gives nothing, but is there.
+async fn idles(mut peer: Stranger) {
+    peer.say(Message::HaveNone).await;
+    while peer.say(Message::KeepAlive).await {
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn useless_peers_at_an_address_make_room_for_a_good_one_there() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let info_hash = torrent.info.info_hash();
+    let mut config = config();
+    config.timing.useless = Duration::from_secs(1);
+    let most = config.max_peers_per_ip;
+    let session = host(&torrent, false, config).await;
+    let handle = session.torrents().remove(0);
+    let mut idle = Vec::new();
+    for _ in 0..most {
+        idle.push(Strangers::start(info_hash, FAST, idles).await);
+    }
+    let there = idle.iter().map(|peer| peer.address);
+    handle.add_peers(PeerSource::Tracker, there).await.unwrap();
+    until(&handle, "full", |stats| stats.peers == most).await;
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    let good = [address(&giver)];
+    handle.add_peers(PeerSource::Tracker, good).await.unwrap();
+    until(&handle, "complete", |stats| stats.is_complete).await;
+    drop(idle);
+    stop([giver, session]).await;
+}
+
+#[tokio::test]
+async fn a_full_torrent_takes_the_better_of_two_connections_to_a_peer() {
+    let torrent = Torrent::single("film.mkv", 32 * KIB, 1024 * KIB);
+    let mut config_of = [1, 2].map(|number| {
+        let mut config = config();
+        config.peer_id = Some(allmedia_torrent::PeerId::new([number; 20]));
+        config.timing.connect = LIMIT;
+        config.timing.redial = LIMIT;
+        config
+    });
+    config_of[0].max_peers = 1;
+    let [ours, theirs] = config_of;
+    // The seed has the greater id, and is slow enough to be still at it when
+    // it is told of us.
+    let folder = Folder::new();
+    torrent.save(&folder.root());
+    let giver = Session::start(theirs).await.unwrap();
+    let mut giving = request(&torrent, &folder);
+    giving.up = rate(256 * KIB);
+    let given = giver.add(giving).unwrap();
+    until(&given, "seeding", |stats| stats.is_complete).await;
+
+    let taker = host(&torrent, false, ours).await;
+    let taken = taker.torrents().remove(0);
+    let there = [address(&giver)];
+    taken.add_peers(PeerSource::Tracker, there).await.unwrap();
+    until(&taken, "downloading", |stats| stats.downloaded > 0).await;
+    let there = [address(&taker)];
+    given.add_peers(PeerSource::Tracker, there).await.unwrap();
+    until(&given, "dialling", |stats| stats.dials == 1).await;
+    // The seed's own connection stays, and the download goes on over it.
+    until(&taken, "complete", |stats| {
+        assert!(stats.peers <= 1);
+        stats.is_complete
+    })
+    .await;
+    let peers = given.peers().await.unwrap();
+    assert!(peers.iter().all(|peer| !peer.is_incoming), "{peers:?}");
+    stop([giver, taker]).await;
+}
+
 /// A storage that looks at its files until nobody wants to know any more.
 #[derive(Debug)]
 struct Endless(MemoryStorage);

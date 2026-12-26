@@ -528,9 +528,25 @@ impl Crowd {
                     })
             }
         };
-        if is_needed && now >= self.next_eviction {
-            self.next_eviction = now + EVICT_EVERY;
-            swarm.evict(None, now);
+        if now >= self.next_eviction {
+            // Somebody worth dialling can be kept out by the limit for one IP
+            // address alone. Then one that we dialled there makes room.
+            let mut crowded = None;
+            if !is_needed && !swarm.is_complete() {
+                self.addresses.has_ready(now, |address, id, is_seed| {
+                    let ip = address.ip();
+                    let others = dials.get(&ip).copied().unwrap_or(0);
+                    let is_kept_out = swarm.may_dial(address, id, is_seed, 0, usize::MAX)
+                        && !swarm.may_dial(address, id, is_seed, others, per_ip)
+                        && swarm.useless(Some((ip, false)), now).is_some();
+                    crowded = is_kept_out.then_some((ip, false));
+                    is_kept_out
+                });
+            }
+            if is_needed || crowded.is_some() {
+                self.next_eviction = now + EVICT_EVERY;
+                swarm.evict(crowded, now);
+            }
         }
         let room = max.saturating_sub(swarm.count() + self.dials.len());
         let room = room
@@ -633,14 +649,25 @@ impl Crowd {
         let (true, Some(swarm)) = (self.is_open, &mut self.swarm) else {
             return;
         };
-        if swarm.count_from(ip, true) >= self.shared.max_peers_per_ip && !swarm.evict(Some(ip), now)
+        // The second connection to a peer takes the place of the first one or
+        // none, so there is no need for more places. The other side thinks
+        // the same of the two, and closes the one that has lost.
+        let us = self.shared.peer_id;
+        let old = swarm.double(arrival.handshake.peer_id);
+        if old.is_some_and(|old| !swarm.wins_over(old, us, arrival.address, true, now)) {
+            return;
+        }
+        // This counts for it all the same. Else somebody whom we dial could
+        // turn those connections into incoming ones, over and over.
+        if swarm.count_from(ip, true) >= self.shared.max_peers_per_ip
+            && !swarm.evict(Some((ip, true)), now)
         {
             return;
         }
         let max = self.shared.max_peers;
         let is_full = swarm.count() >= max
             || !swarm.is_complete() && swarm.incoming() >= max - max / KEPT_FREE;
-        if is_full && !swarm.evict(None, now) {
+        if old.is_none() && is_full && !swarm.evict(None, now) {
             return;
         }
         self.admit(arrival, PeerSource::Incoming, true);
