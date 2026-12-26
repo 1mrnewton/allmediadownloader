@@ -1,7 +1,7 @@
 //! macOS and Windows, by `tray-icon` and `muda`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu as NativeMenu, MenuEvent, MenuItem, MenuItemKind,
@@ -18,8 +18,23 @@ use crate::{Error, Panel};
 pub(crate) struct Native {
     tray: TrayIcon,
     menu: NativeMenu,
+    /// All but the recent files.
     items: HashMap<ItemId, Handle>,
+    files: Files,
     panel: Panel,
+}
+
+/// The app's ids of the recent files, in the order of their lines. A line
+/// stays when its file changes, so the file is looked up when it is clicked:
+/// the one whose name it has at that moment. Shared with the click handler.
+#[derive(Clone, Default)]
+struct Files(Arc<Mutex<Vec<String>>>);
+
+impl Files {
+    fn lock(&self) -> MutexGuard<'_, Vec<String>> {
+        // Nothing panics while it holds this, and the content is sound anyway.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// An item of the system's menu.
@@ -50,14 +65,24 @@ impl Native {
         let native = NativeMenu::new();
         let mut items = HashMap::new();
         for (at, item) in menu.items.iter().enumerate() {
-            let made = make(item, &mut items).map_err(|why| system(&why))?;
+            let made = make(item, at, &mut items).map_err(|why| system(&why))?;
             native
                 .insert(made.as_item(), at)
                 .map_err(|why| system(&why))?;
             items.insert(item.id.clone(), made);
         }
 
-        listen();
+        let files = Files::default();
+        for item in menu
+            .items
+            .iter()
+            .flat_map(|item| item.submenu.iter().flatten())
+        {
+            if let ItemId::Recent(id) = &item.id {
+                files.lock().push(id.clone());
+            }
+        }
+        listen(files.clone());
         let look = look(panel);
         let icon = look
             .draw(icon)
@@ -79,6 +104,7 @@ impl Native {
             tray,
             menu: native,
             items,
+            files,
             panel,
         })
     }
@@ -114,19 +140,40 @@ impl Native {
             Step::Remove { parent, at, item } => {
                 match parent.as_ref().map(|parent| self.items.get(parent)) {
                     None => drop(self.menu.remove_at(*at)),
+                    // Closes the menu on macOS if it is open. It comes only
+                    // when there are fewer recent files.
                     Some(Some(Handle::Submenu(submenu))) => drop(submenu.remove_at(*at)),
                     Some(_) => {}
+                }
+                if let ItemId::Recent(_) = item.id {
+                    self.files.lock().remove(*at);
                 }
                 forget(item, &mut self.items);
             }
             Step::Insert { parent, at, item } => {
-                let made = make(item, &mut self.items)?;
+                let made = make(item, *at, &mut self.items)?;
                 match parent.as_ref().map(|parent| self.items.get(parent)) {
                     None => self.menu.insert(made.as_item(), *at)?,
                     Some(Some(Handle::Submenu(submenu))) => submenu.insert(made.as_item(), *at)?,
                     Some(_) => {}
                 }
-                self.items.insert(item.id.clone(), made);
+                if let ItemId::Recent(id) = &item.id {
+                    self.files.lock().insert(*at, id.clone());
+                } else {
+                    self.items.insert(item.id.clone(), made);
+                }
+            }
+            Step::File { at, item } => {
+                let Some(Handle::Submenu(submenu)) = self.items.get(&ItemId::RecentlyFinished)
+                else {
+                    return Ok(());
+                };
+                if let (Some(MenuItemKind::MenuItem(line)), ItemId::Recent(id)) =
+                    (submenu.items().get(*at), &item.id)
+                {
+                    line.set_text(escape(&item.text));
+                    self.files.lock()[*at].clone_from(id);
+                }
             }
         }
         Ok(())
@@ -194,22 +241,25 @@ impl std::fmt::Debug for Native {
     }
 }
 
-/// Makes the system's item for `item`, and those in its submenu, which go into
-/// `items` at once.
+/// Makes the system's item for `item`, which will be at `at`, and those in its
+/// submenu, which go into `items` at once.
 fn make(
     item: &Item,
+    at: usize,
     items: &mut HashMap<ItemId, Handle>,
 ) -> Result<Handle, tray_icon::menu::Error> {
-    let (key, text) = (to_key(&item.id), escape(&item.text));
+    let (key, text) = (to_key(&item.id, at), escape(&item.text));
     if item.is_separator() {
         return Ok(Handle::Separator(PredefinedMenuItem::separator()));
     }
     if let Some(children) = &item.submenu {
         let submenu = Submenu::with_id(key, text, item.enabled);
-        for child in children {
-            let made = make(child, items)?;
+        for (at, child) in children.iter().enumerate() {
+            let made = make(child, at, items)?;
             submenu.append(made.as_item())?;
-            items.insert(child.id.clone(), made);
+            if !matches!(child.id, ItemId::Recent(_)) {
+                items.insert(child.id.clone(), made);
+            }
         }
         return Ok(Handle::Submenu(submenu));
     }
@@ -227,9 +277,10 @@ fn forget(item: &Item, items: &mut HashMap<ItemId, Handle>) {
 }
 
 /// Has the clicks sent on. The handlers belong to the whole process.
-fn listen() {
-    MenuEvent::set_event_handler(Some(Arc::new(|clicked: MenuEvent| {
-        let Some(item) = from_key(clicked.id.as_ref()) else {
+fn listen(files: Files) {
+    MenuEvent::set_event_handler(Some(Arc::new(move |clicked: MenuEvent| {
+        let item = from_key(clicked.id.as_ref(), &files.lock());
+        let Some(item) = item else {
             return;
         };
         // muda has turned the tick already.
@@ -269,8 +320,9 @@ fn escape(text: &str) -> String {
     text.replace('&', "&&")
 }
 
-/// The text by which muda knows an item.
-fn to_key(id: &ItemId) -> String {
+/// The text by which muda knows an item. It stays with the item for good, so a
+/// recent file has that of its line, `at`.
+fn to_key(id: &ItemId, at: usize) -> String {
     match id {
         ItemId::Status => "status".to_owned(),
         ItemId::AddFromClipboard => "add".to_owned(),
@@ -281,7 +333,7 @@ fn to_key(id: &ItemId) -> String {
         ItemId::Limit(LimitChoice::Custom) => "limit:custom".to_owned(),
         ItemId::Limit(LimitChoice::To(limit)) => format!("limit:{limit}"),
         ItemId::RecentlyFinished => "recent".to_owned(),
-        ItemId::Recent(id) => format!("file:{id}"),
+        ItemId::Recent(_) => format!("file:{at}"),
         ItemId::Open => "open".to_owned(),
         ItemId::Settings => "settings".to_owned(),
         ItemId::Quit => "quit".to_owned(),
@@ -290,9 +342,10 @@ fn to_key(id: &ItemId) -> String {
 }
 
 /// The item behind a key, if a click on it means anything.
-fn from_key(key: &str) -> Option<ItemId> {
-    if let Some(id) = key.strip_prefix("file:") {
-        return Some(ItemId::Recent(id.to_owned()));
+fn from_key(key: &str, files: &[String]) -> Option<ItemId> {
+    if let Some(at) = key.strip_prefix("file:") {
+        let id = files.get(at.parse::<usize>().ok()?)?;
+        return Some(ItemId::Recent(id.clone()));
     }
     Some(match key {
         "add" => ItemId::AddFromClipboard,
@@ -378,10 +431,12 @@ mod tests {
     /// Every item that means something is found again by its key.
     #[test]
     fn keys_lead_back_to_their_items() {
+        const IDS: [&str; 5] = ["", "quit", "file:a", "limit:none", "ü & _"];
         fn check(items: &[Item]) -> usize {
-            let checked = items.iter().map(|item| {
+            let files = IDS.map(str::to_owned);
+            let checked = items.iter().enumerate().map(|(at, item)| {
                 let expected = item.id.event().map(|_| item.id.clone());
-                assert_eq!(from_key(&to_key(&item.id)), expected);
+                assert_eq!(from_key(&to_key(&item.id, at), &files), expected);
                 usize::from(expected.is_some()) + check(item.submenu.as_deref().unwrap_or_default())
             });
             checked.sum()
@@ -390,11 +445,8 @@ mod tests {
             id: id.to_owned(),
             name: "x".to_owned(),
         };
-        let recent = ["", "quit", "file:a", "limit:none", "ü & _"]
-            .map(file)
-            .to_vec();
         let state = TrayState {
-            recent,
+            recent: IDS.map(file).to_vec(),
             ..TrayState::default()
         };
         // Five in the menu itself: add, pause, open, settings, quit.
@@ -405,8 +457,18 @@ mod tests {
         };
         check(&paused.menu().items);
         // Another part of the process may use muda too.
-        for foreign in ["", "17", "limit:", "limit:fast", "PAUSE"] {
-            assert_eq!(from_key(foreign), None, "{foreign:?}");
+        let foreign = [
+            "",
+            "17",
+            "limit:",
+            "limit:fast",
+            "PAUSE",
+            "file:",
+            "file:1",
+            "file:a",
+        ];
+        for foreign in foreign {
+            assert_eq!(from_key(foreign, &["x".to_owned()]), None, "{foreign:?}");
         }
     }
 

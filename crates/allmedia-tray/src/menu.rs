@@ -29,7 +29,9 @@ pub struct TrayState {
     pub limit: Option<u64>,
     /// Something failed, or waits for the user. Puts the dot on the icon.
     pub needs_attention: bool,
-    /// Finished files, the latest first. The menu has room for five.
+    /// Finished files, the latest first. The menu has room for five. Give as
+    /// many as there are: on macOS an open menu closes when there are fewer
+    /// than before.
     pub recent: Vec<Recent>,
 }
 
@@ -160,8 +162,8 @@ pub enum ItemId {
 
 impl ItemId {
     /// What a click on it means. It depends on the item alone and not on the
-    /// state of the app, so a click always does what the user read, even when
-    /// the state changed under the open menu.
+    /// state of the app, so a click does what the item says, even when the
+    /// state changed under the open menu.
     pub(crate) fn event(&self) -> Option<TrayEvent> {
         Some(match self {
             Self::AddFromClipboard => TrayEvent::AddFromClipboard,
@@ -258,11 +260,20 @@ pub(crate) enum Step {
         at: usize,
         item: Item,
     },
+    /// The line at `at` of "Recently finished" stays, and is for the file of
+    /// `item` from now on: its text, and what a click on it means.
+    File {
+        at: usize,
+        item: Item,
+    },
 }
 
 impl Menu {
     /// The steps that turn this menu into `new`: none for what is the same,
     /// so that an open menu does not flicker or lose its highlight.
+    ///
+    /// While the list of recent files does not get shorter, nothing is taken
+    /// out of a submenu: on macOS that closes the menu, see the README.
     pub(crate) fn steps_to(&self, new: &Menu) -> Vec<Step> {
         let mut steps = Vec::new();
         list_steps(None, &self.items, &new.items, &mut steps);
@@ -347,8 +358,39 @@ fn item_steps(old: &Item, new: &Item, steps: &mut Vec<Step>) {
     if let (true, Some(tick)) = (old.tick != new.tick, new.tick) {
         steps.push(Step::Tick { id: id(), tick });
     }
-    if let (Some(old), Some(submenu)) = (&old.submenu, &new.submenu) {
-        list_steps(Some(&new.id), old, submenu, steps);
+    match (&old.submenu, &new.submenu) {
+        (Some(old), Some(files)) if new.id == ItemId::RecentlyFinished => {
+            file_steps(old, files, steps);
+        }
+        (Some(old), Some(submenu)) => list_steps(Some(&new.id), old, submenu, steps),
+        _ => {}
+    }
+}
+
+/// The lines of the recent files keep their places and get other files. They
+/// come and go only at the end, when there are more or fewer of them.
+fn file_steps(old: &[Item], new: &[Item], steps: &mut Vec<Step>) {
+    let parent = Some(ItemId::RecentlyFinished);
+    for (at, item) in old.iter().enumerate().skip(new.len()).rev() {
+        steps.push(Step::Remove {
+            parent: parent.clone(),
+            at,
+            item: item.clone(),
+        });
+    }
+    for (at, item) in new.iter().enumerate() {
+        match old.get(at) {
+            Some(old) if old == item => {}
+            Some(_) => steps.push(Step::File {
+                at,
+                item: item.clone(),
+            }),
+            None => steps.push(Step::Insert {
+                parent: parent.clone(),
+                at,
+                item: item.clone(),
+            }),
+        }
     }
 }
 
@@ -561,6 +603,9 @@ pub(crate) mod tests {
                     assert_eq!(list(menu, parent).remove(*at).id, item.id);
                 }
                 Step::Insert { parent, at, item } => list(menu, parent).insert(*at, item.clone()),
+                Step::File { at, item } => {
+                    list(menu, &Some(ItemId::RecentlyFinished))[*at] = item.clone();
+                }
             }
         }
     }
@@ -639,22 +684,66 @@ pub(crate) mod tests {
             ]
         );
 
-        // One more finished: the last goes, the new one comes first.
-        let finished = TrayState {
-            recent: files(&["n", "a", "b", "c", "d", "e"]),
-            ..before.clone()
-        };
-        assert!(matches!(
-            &steps(&finished)[..],
-            [Step::Remove { at: 4, .. }, Step::Insert { at: 0, .. }]
-        ));
-
         // The dot is on the icon alone.
         let attention = TrayState {
             needs_attention: true,
             ..before.clone()
         };
         assert_eq!(steps(&attention), []);
+    }
+
+    /// On macOS, taking a line out of a submenu closes the open menu.
+    #[test]
+    fn a_line_goes_only_when_there_are_fewer_files() {
+        let steps = |old: &[&str], new: &[&str]| {
+            let menu = |names| TrayState {
+                recent: files(names),
+                ..TrayState::default()
+            };
+            menu(old).menu().steps_to(&menu(new).menu())
+        };
+        // The place, and `-` for one taken out, `+` for one put in, `=` for
+        // one that stays with another file.
+        let places = |old: &[&str], new: &[&str]| -> Vec<String> {
+            let place = |step: &Step| match step {
+                Step::Remove { at, item, .. } => format!("-{at} {}", item.text),
+                Step::Insert { at, item, .. } => format!("+{at} {}", item.text),
+                Step::File { at, item } => format!("={at} {}", item.text),
+                other => panic!("{other:?}"),
+            };
+            steps(old, new).iter().map(place).collect()
+        };
+        let five = ["a", "b", "c", "d", "e"];
+
+        // The sixth file, and all that come after it.
+        let sixth = ["n", "a", "b", "c", "d", "e"];
+        assert_eq!(
+            places(&five, &sixth),
+            ["=0 n", "=1 a", "=2 b", "=3 c", "=4 d"]
+        );
+        // One more while there is room.
+        assert_eq!(
+            places(&["a", "b"], &["n", "a", "b"]),
+            ["=0 n", "=1 a", "+2 b"]
+        );
+        // One that is there already comes first.
+        assert_eq!(places(&["a", "b", "c"], &["b", "a", "c"]), ["=0 b", "=1 a"]);
+        assert_eq!(places(&five, &five), [""; 0]);
+        // Fewer: the last lines go, the last one first.
+        assert_eq!(places(&["a", "b", "c"], &["b"]), ["-2 c", "-1 b", "=0 b"]);
+
+        // Another file of the same name is another file.
+        let state = |id: &str| TrayState {
+            recent: vec![Recent {
+                id: id.to_owned(),
+                name: "a".to_owned(),
+            }],
+            ..TrayState::default()
+        };
+        assert!(matches!(
+            &state("1").menu().steps_to(&state("2").menu())[..],
+            [Step::File { at: 0, item }] if item.id == ItemId::Recent("2".to_owned())
+        ));
     }
 
     #[test]
