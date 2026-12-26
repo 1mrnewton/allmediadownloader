@@ -65,7 +65,7 @@ fn is_out_of_reach(info: &MediaInfo, why: FailureKind) -> bool {
     if info.drm {
         return true;
     }
-    let left = || info.formats.iter().filter(|format| !is_dash(format));
+    let left = || info.formats.iter().filter(|format| !is_whole_manifest(format));
     if left().any(|format| format.protocol == Protocol::Http) {
         // A file can be had, whatever became of the streams beside it.
         return false;
@@ -75,8 +75,9 @@ fn is_out_of_reach(info: &MediaInfo, why: FailureKind) -> bool {
     }
     if is_for_now(why) {
         // The core went no further than the first stream whose server did not
-        // answer. It has not asked for the others.
-        return left().count() < 2;
+        // answer. It has not asked for the others. The tracks of a manifest
+        // are one stream: they share its link.
+        return are_all_one(left().map(|format| &format.url));
     }
     // It has tried every stream that is whole. A picture and a sound can still
     // be taken without each other.
@@ -91,9 +92,16 @@ fn is_for_now(why: FailureKind) -> bool {
     )
 }
 
-/// A part of a DASH stream, which the core can't take yet.
-fn is_dash(format: &Format) -> bool {
-    format.protocol == Protocol::Dash || format.track.is_some()
+/// Whether these are the same, however many there are.
+fn are_all_one<T: PartialEq>(mut items: impl Iterator<Item = T>) -> bool {
+    let first = items.next();
+    items.all(|item| Some(item) == first)
+}
+
+/// A DASH manifest that nobody has taken apart into its tracks. The core
+/// can't take it: nobody knows what is in it.
+fn is_whole_manifest(format: &Format) -> bool {
+    format.protocol == Protocol::Dash && format.track.is_none()
 }
 
 /// What there is on the page.
@@ -192,7 +200,8 @@ impl<'a> Picked<'a> {
         (!names_none).then(|| last.to_owned())
     }
 
-    /// Whether these formats are to the tools what this pick is.
+    /// Whether these formats are to the tools what this pick is. One DASH
+    /// manifest says nothing about the tracks of another.
     fn is_like(self, info: &MediaInfo, ids: &[String]) -> bool {
         fn family(codec: &Option<String>) -> Option<String> {
             let name = codec.as_deref()?.split('.').next()?;
@@ -201,7 +210,8 @@ impl<'a> Picked<'a> {
         let kind = |id: &String| {
             let format = info.formats.iter().find(|format| format.id == *id)?;
             let codecs = (family(&format.vcodec), family(&format.acodec));
-            Some((format.kind, format.protocol, &format.ext, codecs))
+            let manifest = (format.protocol == Protocol::Dash).then_some(&format.url);
+            Some((format.kind, format.protocol, &format.ext, codecs, manifest))
         };
         self.ids.len() == ids.len()
             && self.ids.iter().zip(ids).all(|(a, b)| {
@@ -213,15 +223,16 @@ impl<'a> Picked<'a> {
 
 /// What a preset takes, as far as that is sure before it is chosen.
 ///
-/// The core asks the preset's selector about everything but DASH, and takes
-/// what it says if that can be had. A single file always can; a stream, or a
-/// picture with its sound, only as the tools here allow. It has said so for
-/// what it picked itself, and the same goes for formats of the same kind.
+/// The core asks the preset's selector about everything but manifests that
+/// nobody took apart, and takes what it says if that can be had. A single file
+/// always can; a stream, or a picture with its sound, only as the tools here
+/// allow. It has said so for what it picked itself, and the same goes for
+/// formats of the same kind.
 fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
     let mut formats: Vec<Format> = info
         .formats
         .iter()
-        .filter(|format| !is_dash(format))
+        .filter(|format| !is_whole_manifest(format))
         .cloned()
         .collect();
     // The best of what there is may be sound alone. The others are chosen for
@@ -382,6 +393,17 @@ mod tests {
         }
     }
 
+    /// A track of the manifest at this link.
+    fn track(manifest: &str, kind: FormatKind, height: Option<u32>) -> Format {
+        let id = format!("{manifest} {kind:?} {height:?}");
+        Format {
+            protocol: Protocol::Dash,
+            url: link(manifest),
+            track: Some(id.clone()),
+            ..format(&id, kind, height)
+        }
+    }
+
     /// Formats of these kinds, one of each.
     fn media_of(formats: &[(Protocol, FormatKind)]) -> MediaInfo {
         let of = |(at, &(protocol, kind)): (usize, &(Protocol, FormatKind))| Format {
@@ -451,6 +473,21 @@ mod tests {
             // The app can't take the other one at all.
             let dash = (Protocol::Dash, FormatKind::VideoOnly);
             assert!(is_out_of_reach(&media_of(&[STREAM, dash]), why), "{why:?}");
+
+            // Of a manifest the server was asked once, for all its tracks.
+            let film = |at| {
+                [
+                    track(at, FormatKind::VideoOnly, Some(720)),
+                    track(at, FormatKind::AudioOnly, None),
+                ]
+            };
+            let one = media(film("film.mpd").to_vec());
+            assert!(is_out_of_reach(&one, why), "{why:?}");
+            let two = media([film("film.mpd"), film("other.mpd")].concat());
+            assert!(!is_out_of_reach(&two, why), "{why:?}");
+            let mut beside = media_of(&[STREAM]);
+            beside.formats.extend(film("film.mpd"));
+            assert!(!is_out_of_reach(&beside, why), "{why:?}");
         }
     }
 
@@ -481,10 +518,10 @@ mod tests {
         };
         let mut info = media(vec![muxed("low", 360), muxed("high", 1080)]);
         assert_eq!(nothing(&info), Reason::not_offered());
-        // There is one, and the app can't take it yet.
-        let mut stream = format("stream", FormatKind::AudioOnly, None);
-        stream.protocol = Protocol::Dash;
-        info.formats.push(stream);
+        // There is one, in a manifest that nobody could take apart.
+        let mut whole = format("whole", FormatKind::AudioOnly, None);
+        whole.protocol = Protocol::Dash;
+        info.formats.push(whole);
         assert_eq!(nothing(&info), reason(FailureKind::NeedsStreams));
         let sound = format("sound", FormatKind::AudioOnly, None);
         info.formats.push(sound);
@@ -504,10 +541,10 @@ mod tests {
             assert_eq!(of(&info, preset), Take::Nothing(Reason::not_offered()));
         }
         assert!(told(&info, Preset::Audio, None).is_some());
-        // There is a picture, and the app can't take it yet.
-        let mut stream = format("stream", FormatKind::VideoOnly, Some(720));
-        stream.protocol = Protocol::Dash;
-        info.formats.push(stream);
+        // There is a picture, in a manifest that nobody could take apart.
+        let mut whole = format("whole", FormatKind::VideoOnly, Some(720));
+        whole.protocol = Protocol::Dash;
+        info.formats.push(whole);
         let later = Take::Nothing(reason(FailureKind::NeedsStreams));
         for preset in [Preset::UpTo(720), Preset::Compatible] {
             assert_eq!(of(&info, preset), later);
@@ -563,16 +600,47 @@ mod tests {
     }
 
     #[test]
+    fn the_tracks_of_a_manifest_count_like_other_streams() {
+        let (picture, voice) = (FormatKind::VideoOnly, FormatKind::AudioOnly);
+        let [high, low, sound] = [
+            track("film.mpd", picture, Some(1080)),
+            track("film.mpd", picture, Some(720)),
+            track("film.mpd", voice, None),
+        ];
+        let ids = |formats: [&Format; 2]| formats.map(|format| format.id.clone());
+        let page = |formats: &[&Format]| media(formats.iter().copied().cloned().collect());
+        let info = page(&[&high, &low, &sound]);
+        // Each can be chosen. What it takes is sure when the core took its
+        // like, and that is not so for sound alone.
+        for preset in [Preset::UpTo(720), Preset::Compatible, Preset::Audio] {
+            assert_eq!(foretold(&info, preset, None), Take::Untold, "{preset:?}");
+        }
+        let pick = ids([&high, &sound]);
+        let pick = Some(Picked {
+            ids: &pick,
+            label: "1080p mp4",
+        });
+        let lower = ids([&low, &sound]);
+        assert_eq!(told(&info, Preset::UpTo(720), pick).unwrap(), lower);
+        assert_eq!(foretold(&info, Preset::Audio, pick), Take::Untold);
+
+        // Another manifest is another matter.
+        let other = track("other.mpd", picture, Some(720));
+        let info = page(&[&high, &other, &sound]);
+        assert_eq!(foretold(&info, Preset::UpTo(720), pick), Take::Untold);
+    }
+
+    #[test]
     fn what_the_core_leaves_out_is_not_told() {
         let mut dash = muxed("dash", 720);
         dash.protocol = Protocol::Dash;
         let info = media(vec![dash, muxed("file", 360)]);
         assert_eq!(told(&info, Preset::UpTo(720), None).unwrap(), ["file"]);
         // A silent picture where there is sound is a refusal of the core.
-        let mut stream = format("sound", FormatKind::AudioOnly, None);
-        stream.protocol = Protocol::Dash;
+        let mut whole = format("sound", FormatKind::AudioOnly, None);
+        whole.protocol = Protocol::Dash;
         let silent = format("silent", FormatKind::VideoOnly, Some(720));
-        let info = media(vec![silent.clone(), stream]);
+        let info = media(vec![silent.clone(), whole]);
         assert_eq!(foretold(&info, Preset::UpTo(720), None), Take::Untold);
         // Where there is none it is the whole video.
         let info = media(vec![silent]);
