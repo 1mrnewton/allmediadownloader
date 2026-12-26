@@ -4,6 +4,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 pub(crate) mod av;
+pub(crate) mod clock;
 pub(crate) mod warnings;
 
 use std::{
