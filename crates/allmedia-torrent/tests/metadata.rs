@@ -382,7 +382,8 @@ fn a_liar_with_nobody_beside_it_is_named_at_once() {
 }
 
 /// A peer that answers one request after the other, over a line that carries
-/// so many bytes a second.
+/// so many bytes a second. An honest one answers as [`Serve`] does, so it
+/// rejects what it is asked for after it has given out everything four times.
 #[derive(Debug, Clone, Copy)]
 struct Line {
     speed: u32,
@@ -455,8 +456,8 @@ fn stopper(stops: usize, rejects: u32, from: u32) -> Line {
 /// A [`Line`] at work.
 #[derive(Default)]
 struct Sender {
-    /// What it still has to answer.
-    queue: VecDeque<u32>,
+    /// What it still has to answer, and whether with a piece or a reject.
+    queue: VecDeque<(u32, bool)>,
     /// When it is through with the first of it.
     through: Duration,
     asked: u32,
@@ -472,14 +473,15 @@ struct Sender {
 impl Sender {
     /// Takes up the first request in the queue.
     fn start(&mut self, line: &Line, size: u32, now: Duration) {
-        let Some(piece) = self.queue.front() else {
+        let Some((piece, gives)) = self.queue.front() else {
             return;
         };
         if line.stops > 0 && self.sent.contains(piece) {
             self.sent.clear();
         }
         let length = MetadataMessage::piece_len(size, *piece).expect("it is one of them");
-        let takes = f64::from(length) / f64::from(line.speed);
+        // A reject has next to no bytes.
+        let takes = f64::from(if *gives { length } else { 0 }) / f64::from(line.speed);
         self.through = line.through(now, takes);
         if self.is_stopping(line, size) && line.rejects == 0 {
             self.through += Duration::from_secs(9);
@@ -523,6 +525,7 @@ fn search(raw: &[u8], lines: &[Line]) -> End {
         .collect();
     let mut fetch = Fetch::new(InfoHash::of(raw));
     let mut senders: Vec<Sender> = lines.iter().map(|_| Sender::default()).collect();
+    let mut serve = Serve::new(raw);
     let mut coming: BTreeSet<(Duration, usize)> = lines
         .iter()
         .enumerate()
@@ -547,7 +550,10 @@ fn search(raw: &[u8], lines: &[Line]) -> End {
                     if line.forgets > 0 && sender.asked.is_multiple_of(line.forgets) {
                         continue;
                     }
-                    sender.queue.push_back(piece);
+                    // Those that lie have no reason to be sparing.
+                    let gives = line.lies
+                        || matches!(serve.answer(peer, piece), MetadataMessage::Data { .. });
+                    sender.queue.push_back((piece, gives));
                     if sender.queue.len() == 1 {
                         sender.start(line, sizes[peer as usize], now);
                     }
@@ -581,12 +587,17 @@ fn search(raw: &[u8], lines: &[Line]) -> End {
         now = now.max(sender.through);
         if sender.refuses(line, size) {
             sender.rejected += 1;
-            for piece in sender.queue.drain(..) {
+            for (piece, _) in sender.queue.drain(..) {
                 fetch.rejected(next as Peer, piece, now);
             }
             continue;
         }
-        let piece = sender.queue.pop_front().expect("it is busy");
+        let (piece, gives) = sender.queue.pop_front().expect("it is busy");
+        if !gives {
+            sender.start(line, size, now);
+            fetch.rejected(next as Peer, piece, now);
+            continue;
+        }
         sender.sent.insert(piece);
         sender.rejected = 0;
         sender.start(line, size, now);
