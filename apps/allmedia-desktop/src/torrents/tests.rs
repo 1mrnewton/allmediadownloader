@@ -722,3 +722,89 @@ fn the_smallest_window_keeps_the_header_and_the_buttons(cx: &mut TestAppContext)
     assert_eq!(sheet.bounds("header"), header);
     assert_eq!(sheet.bounds("footer"), footer);
 }
+
+// ---- the boxes of its states ----------------------------------------------------
+
+/// Where everything stands in the states of the sheet: name, left, top, width
+/// and height. A change of the sheet that moves something changes this file.
+const BOXES: &str = include_str!("boxes.txt");
+
+/// The parts that every state has, but for the message.
+const FRAME: [&str; 11] = [
+    "sheet", "header", "body", "message", "files", "list", "in order", "footer", "change",
+    "cancel", "primary",
+];
+
+#[gpui::test]
+fn every_state_has_its_boxes(cx: &mut TestAppContext) {
+    let mut now = Vec::new();
+    let mut look = |state: &str, sheet: &mut Harness, rows: &[&'static str]| {
+        now.push(format!("== {state}"));
+        for name in FRAME.iter().chain(rows) {
+            if let Some(at) = sheet.cx.debug_bounds(name) {
+                let sides = [at.left(), at.top(), at.size.width, at.size.height];
+                let [left, top, width, height] = sides.map(f32::from);
+                now.push(format!("{name}: {left} {top} {width} {height}"));
+            }
+        }
+    };
+    let rows = [
+        "all",
+        "check all",
+        "node 1",
+        "arrow 1",
+        "check 1",
+        "name 1",
+        "size 1",
+        "node 6",
+        "check 6",
+        "name 6",
+        "size 6",
+    ];
+    let mut sheet = open(nested(), cx);
+    look("some files", &mut sheet, &rows);
+    sheet.keys("space");
+    look("nothing ticked", &mut sheet, &rows);
+    let mut sheet = open_with(nested(), Some(disk(7 * MB)), cx);
+    look("not enough space", &mut sheet, &rows);
+    let mut sheet = open(nested(), cx);
+    sheet.update(|sheet, cx| sheet.set_message(Some(Message::AlreadyListed), cx));
+    look("in the list already", &mut sheet, &rows);
+    sheet.update(|sheet, cx| sheet.set_busy(true, cx));
+    look("busy", &mut sheet, &[]);
+
+    let mut sheet = open(torrent(&[("deep/down/movie.mkv", MB)]), cx);
+    look(
+        "one file",
+        &mut sheet,
+        &["node 0", "check 0", "name 0", "size 0"],
+    );
+    let deep = "folder/".repeat(30) + "file.txt";
+    let mut sheet = open(torrent(&[(&deep, MB), ("b", MB)]), cx);
+    let rows = ["node 5", "arrow 5", "check 5", "name 5", "size 5"];
+    look("many folders deep", &mut sheet, &rows);
+    let mut sheet = open(many(50), cx);
+    sheet.make_window_smallest();
+    look(
+        "smallest window",
+        &mut sheet,
+        &["node 1", "check 1", "name 1", "size 1"],
+    );
+    sheet.scroll_down(5000.);
+    look(
+        "at its end",
+        &mut sheet,
+        &["node 50", "check 50", "name 50", "size 50"],
+    );
+    let mut long = nested();
+    long.name = "a name that goes on and on ".repeat(8);
+    let mut sheet = open(long, cx);
+    look("long title", &mut sheet, &["node 1"]);
+    let mut sheet = open(torrent(&[]), cx);
+    look("no file", &mut sheet, &[]);
+
+    for (now, then) in now.iter().zip(BOXES.lines()) {
+        assert_eq!(now, then);
+    }
+    assert_eq!(now.len(), BOXES.lines().count(), "{}", now.join("\n"));
+}

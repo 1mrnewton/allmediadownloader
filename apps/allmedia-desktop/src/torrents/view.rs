@@ -552,7 +552,10 @@ impl TorrentSheet {
             .px(px(SP_16))
             .py(px(SP_8))
             .children(self.message(t))
-            .child(parts::section(words::FILES, words::selected(&self.tree), t))
+            .child(
+                parts::section(words::FILES, words::selected(&self.tree), t)
+                    .debug_selector(|| "files".into()),
+            )
             .child(self.list(t, window, cx))
             .child(self.order(t, cx));
         // The scrollbar goes here, after the area and over its right edge: it
@@ -590,7 +593,7 @@ impl TorrentSheet {
             parts::row("all", ringed, t, cx)
                 .debug_selector(|| "all".into())
                 .gap(px(SP_8))
-                .child(parts::check_box(self.tree.all(), t))
+                .child(parts::check_box(self.tree.all(), t).debug_selector(|| "check all".into()))
                 .child(
                     div()
                         .text(TEXT_MD)
@@ -642,7 +645,7 @@ impl TorrentSheet {
                     line.child(div().flex_none().w(px(CONTROL_SM)))
                 }),
             })
-            .child(parts::check_box(node.check(), t))
+            .child(parts::check_box(node.check(), t).debug_selector(|| format!("check {ix}")))
             .child(
                 div()
                     .flex()
@@ -656,10 +659,14 @@ impl TorrentSheet {
                         Kind::File { kind, .. } => Some(icon(kind.icon(), kind.color(t))),
                         Kind::Folder { .. } => None,
                     })
-                    .child(parts::name_line(node.name.clone(), t.text_primary)),
+                    .child(
+                        parts::name_line(node.name.clone(), t.text_primary)
+                            .debug_selector(|| format!("name {ix}")),
+                    ),
             )
             .child(
                 div()
+                    .debug_selector(|| format!("size {ix}"))
                     .flex()
                     .flex_none()
                     .justify_end()

@@ -1,0 +1,188 @@
+== some files
+sheet: 280 48 560 456
+header: 281 49 558 69
+body: 281 118 558 328
+files: 297 126 526 24
+list: 297 150 526 224
+in order: 305 382 157 24
+footer: 281 446 558 57
+change: 442 463 67 24
+cancel: 637 459 81 32
+primary: 726 459 97 32
+all: 297 150 526 28
+check all: 305 156 16 16
+node 1: 297 206 526 28
+arrow 1: 315 208 24 24
+check 1: 345 212 16 16
+name 1: 369 210 358 20
+size 1: 739 212 76 16
+node 6: 297 346 526 28
+check 6: 345 352 16 16
+name 6: 393 350 334 20
+size 6: 739 352 76 16
+== nothing ticked
+sheet: 280 48 560 456
+header: 281 49 558 69
+body: 281 118 558 328
+files: 297 126 526 24
+list: 297 150 526 224
+in order: 305 382 157 24
+footer: 281 446 558 57
+change: 442 463 67 24
+cancel: 637 459 81 32
+primary: 726 459 97 32
+all: 297 150 526 28
+check all: 305 156 16 16
+node 1: 297 206 526 28
+arrow 1: 315 208 24 24
+check 1: 345 212 16 16
+name 1: 369 210 358 20
+size 1: 739 212 76 16
+node 6: 297 346 526 28
+check 6: 345 352 16 16
+name 6: 393 350 334 20
+size 6: 739 352 76 16
+== not enough space
+sheet: 280 48 560 520
+header: 281 49 558 69
+body: 281 118 558 392
+message: 297 126 526 56
+files: 297 190 526 24
+list: 297 214 526 224
+in order: 305 446 157 24
+footer: 281 510 558 57
+change: 442 527 67 24
+cancel: 637 523 81 32
+primary: 726 523 97 32
+all: 297 214 526 28
+check all: 305 220 16 16
+node 1: 297 270 526 28
+arrow 1: 315 272 24 24
+check 1: 345 276 16 16
+name 1: 369 274 358 20
+size 1: 739 276 76 16
+node 6: 297 410 526 28
+check 6: 345 416 16 16
+name 6: 393 414 334 20
+size 6: 739 416 76 16
+== in the list already
+sheet: 280 48 560 500
+header: 281 49 558 69
+body: 281 118 558 372
+message: 297 126 526 36
+files: 297 170 526 24
+list: 297 194 526 224
+in order: 305 426 157 24
+footer: 281 490 558 57
+change: 442 507 67 24
+cancel: 638 503 81 32
+primary: 727 503 96 32
+all: 297 194 526 28
+check all: 305 200 16 16
+node 1: 297 250 526 28
+arrow 1: 315 252 24 24
+check 1: 345 256 16 16
+name 1: 369 254 358 20
+size 1: 739 256 76 16
+node 6: 297 390 526 28
+check 6: 345 396 16 16
+name 6: 393 394 334 20
+size 6: 739 396 76 16
+== busy
+sheet: 280 48 560 500
+header: 281 49 558 69
+body: 281 118 558 372
+message: 297 126 526 36
+files: 297 170 526 24
+list: 297 194 526 224
+in order: 305 426 157 24
+footer: 281 490 558 57
+change: 442 507 67 24
+cancel: 638 503 81 32
+primary: 727 503 96 32
+== one file
+sheet: 280 48 560 260
+header: 281 49 558 69
+body: 281 118 558 132
+files: 297 126 526 24
+list: 297 150 526 28
+in order: 305 186 157 24
+footer: 281 250 558 57
+change: 442 267 67 24
+cancel: 637 263 81 32
+primary: 726 263 97 32
+node 0: 297 150 526 28
+check 0: 305 156 16 16
+name 0: 353 154 374 20
+size 0: 739 156 76 16
+== many folders deep
+sheet: 280 48 560 624
+header: 281 49 558 69
+body: 281 118 558 496
+files: 297 126 526 24
+list: 297 150 526 952
+in order: 305 1110 157 24
+footer: 281 614 558 57
+change: 442 631 67 24
+cancel: 637 627 81 32
+primary: 726 627 97 32
+node 5: 297 318 526 28
+arrow 5: 379 320 24 24
+check 5: 409 324 16 16
+name 5: 433 322 294 20
+size 5: 739 324 76 16
+== smallest window
+sheet: 80 48 560 384
+header: 81 49 558 69
+body: 81 118 558 256
+files: 97 126 526 24
+list: 97 150 526 1456
+in order: 105 1614 157 24
+footer: 81 374 558 57
+change: 242 391 67 24
+cancel: 437 387 81 32
+primary: 526 387 97 32
+node 1: 97 206 526 28
+check 1: 145 212 16 16
+name 1: 193 210 334 20
+size 1: 539 212 76 16
+== at its end
+sheet: 80 48 560 384
+header: 81 49 558 69
+body: 81 118 558 256
+files: 97 -1178 526 24
+list: 97 -1154 526 1456
+in order: 105 310 157 24
+footer: 81 374 558 57
+change: 242 391 67 24
+cancel: 437 387 81 32
+primary: 526 387 97 32
+node 50: 97 274 526 28
+check 50: 145 280 16 16
+name 50: 193 278 334 20
+size 50: 539 280 76 16
+== long title
+sheet: 280 48 560 476
+header: 281 49 558 89
+body: 281 138 558 328
+files: 297 146 526 24
+list: 297 170 526 224
+in order: 305 402 157 24
+footer: 281 466 558 57
+change: 442 483 67 24
+cancel: 637 479 81 32
+primary: 726 479 97 32
+node 1: 297 226 526 28
+== no file
+sheet: 280 48 560 232
+header: 281 49 558 69
+body: 281 118 558 104
+files: 297 126 526 24
+list: 297 150 526 0
+in order: 305 158 157 24
+footer: 281 222 558 57
+change: 442 239 67 24
+cancel: 637 235 81 32
+primary: 726 235 97 32
+  left: 186
+ right: 0
