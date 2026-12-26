@@ -103,6 +103,9 @@ pub(crate) struct Picture {
     /// The latest time that is right and that a picture is shown at, since
     /// the clock last started anew.
     shown: Option<i64>,
+    /// When the last key picture is shown, as far as is known by now, since the
+    /// clock last started anew.
+    opened: Option<i64>,
     /// When the sound ends that goes with the last picture, as far as it is
     /// here.
     sound: Option<i64>,
@@ -125,6 +128,7 @@ impl Picture {
             delay: None,
             reordered: false,
             shown: None,
+            opened: None,
             sound: None,
         }
     }
@@ -290,7 +294,10 @@ impl Picture {
             self.reordered |= *self.delay.get_or_insert(delay) != delay;
             self.shown = self.shown.max(Some(packet.pts));
         } else {
-            packet.pts = packet.dts.saturating_add(self.delay.unwrap_or(0));
+            packet.pts = usual_show(packet.dts, self.delay, self.opened, packet.keyframe);
+        }
+        if packet.keyframe {
+            self.opened = Some(packet.pts);
         }
     }
 
@@ -366,6 +373,7 @@ impl Picture {
                 // before it.
                 self.close(self.sound);
                 self.shown = None;
+                self.opened = None;
             }
             self.pass(decode, out);
         }
@@ -376,6 +384,9 @@ impl Picture {
             }
             Show::Perhaps(show) => (show, Some(0)),
         };
+        if unit.keyframe {
+            self.opened = Some(show);
+        }
         let frame = Frame {
             file,
             packet: Packet {
@@ -411,7 +422,7 @@ impl Picture {
             } else {
                 // The wrong way round, they are not both right. Then it is
                 // shown as long after it as the first picture was.
-                self.delay.unwrap_or(0)
+                usual_show(decode, self.delay, self.opened, unit.keyframe) - decode
             };
             return Ok(Some((decode, Show::At(decode.saturating_add(delay)))));
         }
@@ -430,6 +441,15 @@ impl Picture {
         let delay = self.delay.unwrap_or(0);
         Ok(Some((decode, Show::At(decode.saturating_add(delay)))))
     }
+}
+
+/// When a picture is shown whose time for that is wrong: as long after it is
+/// decoded as the first was, and not before the last key picture, which it
+/// needs.
+fn usual_show(decode: i64, delay: Option<i64>, opened: Option<i64>, is_key: bool) -> i64 {
+    let usual = decode.saturating_add(delay.unwrap_or(0));
+    let after = opened.filter(|_| !is_key);
+    usual.max(after.map_or(usual, |opened| opened.saturating_add(USUAL)))
 }
 
 /// When a picture is shown.

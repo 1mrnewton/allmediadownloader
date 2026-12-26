@@ -158,7 +158,7 @@ struct Start {
 pub(crate) struct Taken {
     /// What is taken off both.
     pub(crate) off: i64,
-    /// How much later it is decoded, which is still not after it is shown.
+    /// How much later it is decoded. It is not shown before that.
     pub(crate) later: i64,
 }
 
@@ -261,12 +261,21 @@ impl Clock {
             let after = place.last + time(1, track.timescale);
             if track.corrected { place.end } else { after }
         });
+        // One that says it is shown before that comes in its turn all the same,
+        // as long as the times to decode at go on.
+        let is_in_order = |place: Place| due > place.last - track.late;
+        let is_past = |place: Place| shown < place.last - ROUNDING;
+        let is_moved = track
+            .place
+            .is_some_and(|place| is_in_order(place) && is_past(place));
         let later = match next {
+            Some(next) if track.by_show && is_moved => ticks(next - due, track.timescale).max(0),
             Some(next) if track.by_show => ticks(next.min(shown) - due, track.timescale).max(0),
             _ => 0,
         };
         track.late = time(later, track.timescale);
         let starts = due + track.late;
+        let shown = shown.max(starts);
         let end = starts + time(i64::from(duration), track.timescale);
         if let (Some(began), Some(place)) = (track.began, track.place)
             && starts < place.end

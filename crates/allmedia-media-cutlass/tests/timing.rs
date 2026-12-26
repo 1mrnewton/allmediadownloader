@@ -1591,6 +1591,56 @@ fn a_wrong_time_of_a_still_picture_moves_only_that() {
 }
 
 #[test]
+fn a_wrong_time_of_the_first_slides_refuses_nothing() {
+    let mut cases = Vec::new();
+    for fixture in ["plain", "h264", "hevc"] {
+        for early in [false, true] {
+            for seconds in [2.0, 5.0, 12.0, 30.0] {
+                for ahead in [0.0, 30.0] {
+                    for first in [0.0, 6.0] {
+                        cases.push((fixture, early, seconds, ahead, first));
+                    }
+                }
+            }
+        }
+    }
+    each(&cases, |(fixture, early, seconds, ahead, first)| {
+        let clip = |pictures: Vec<f64>, end| Clip {
+            pictures,
+            end,
+            clock: 1.4,
+            long: 6.0,
+            ahead: *ahead,
+            early: *early,
+        };
+        let mut clips = vec![clip(standing(6, *seconds), 6.0 * seconds)];
+        if *first > 0.0 {
+            clips.insert(0, clip(moving(0.0, *first), *first));
+        }
+        let before = moving(0.0, *first).len();
+        let (mut whole, sounds) = pieces_of(fixture, &clips);
+        let heard = sounds[..sounds.len() - 1].iter().sum();
+        whole.drop_same_times();
+        let name = format!("ts-slides-wrong-{fixture}-{early}-{seconds}-{ahead}-{first}");
+        let want = shown(&name, &whole);
+        for number in [0, 1, 2, 5] {
+            for (at_show, bit) in (12..33).flat_map(|bit| [(true, bit), (false, bit)]) {
+                let mut pieces = whole.clone();
+                if !pieces.damage_time(ts::PICTURE, before + number, at_show, bit) {
+                    continue;
+                }
+                let name = format!("{name}-{number}-{at_show}-{bit}");
+                let got = shown(&name, &pieces);
+                // Where it might as well be the next one that is wrong, that is
+                // moved.
+                let (rest, _) = out_of_step(&got, &want, [before, heard], before + number);
+                assert!(rest <= usize::from(number > 0), "{name}: {rest} are off");
+            }
+        }
+    });
+}
+
+#[test]
 fn a_wrong_time_moves_nothing_but_what_it_is_of() {
     // Pictures in the middle of a piece, and the last, first and second of
     // one; and all PES packets of sound but the last, after which nothing

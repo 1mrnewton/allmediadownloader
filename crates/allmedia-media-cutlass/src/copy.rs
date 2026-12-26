@@ -221,6 +221,9 @@ impl<'a> Reading<'a> {
                     )
                 })?;
             packet.dts = packet.dts.saturating_add(taken.later);
+            if taken.later > 0 {
+                packet.pts = packet.pts.max(packet.dts);
+            }
             self.next = Some(Next {
                 track,
                 packet,
