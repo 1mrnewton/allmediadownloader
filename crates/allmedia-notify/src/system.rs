@@ -227,7 +227,7 @@ mod click {
     /// for days, and each one costs a thread and a connection.
     const MOST: usize = 16;
 
-    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
     /// The place of one notification among the [`MOST`]. Dropping it gives the
     /// place back.
@@ -238,13 +238,11 @@ mod click {
     impl Click {
         /// `None` if there is no place left.
         pub(super) fn expect(clicked: &Clicked) -> Option<Self> {
-            let place = |waiting| (waiting < MOST).then_some(waiting + 1);
-            WAITING
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, place)
-                .ok()?;
-            Some(Self {
+            let click = Self {
                 clicked: Arc::clone(clicked),
-            })
+            };
+            // Without a place it is dropped here, which takes the count back.
+            (TAKEN.fetch_add(1, Ordering::Relaxed) < MOST).then_some(click)
         }
 
         pub(super) fn wait(self, handle: NotificationHandle) {
@@ -267,7 +265,7 @@ mod click {
 
     impl Drop for Click {
         fn drop(&mut self) {
-            WAITING.fetch_sub(1, Ordering::Relaxed);
+            TAKEN.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
