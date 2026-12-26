@@ -74,14 +74,15 @@ pub(crate) fn named_item<'a, T>(
         .find(|ix| name(&items[*ix]).is_some_and(|name| name.to_lowercase().starts_with(wanted)))
 }
 
-/// The next item that can be chosen, or the one before, round the end.
+/// The next item that can be chosen, or the one before, round the end. From a
+/// place that a shorter list no longer has, that is the first or the last.
 pub(crate) fn next_item<T>(
     items: &[T],
     at: Option<usize>,
     forward: bool,
     can_choose: impl Fn(&T) -> bool,
 ) -> Option<usize> {
-    let mut at = at;
+    let mut at = at.filter(|&at| at < items.len());
     for _ in items {
         at = step(at, items.len(), forward, true);
         if at.is_some_and(|ix| can_choose(&items[ix])) {
@@ -112,6 +113,19 @@ mod tests {
         assert_eq!(next(&menu, None, false), Some(3));
         assert_eq!(next(&["-", "-"], None, true), None);
         assert_eq!(next(&[], None, true), None);
+    }
+
+    #[test]
+    fn a_place_past_the_end_of_a_shorter_list_is_no_place() {
+        let next = |menu: &[&str], at, forward| next_item(menu, at, forward, |item| *item != "-");
+        for at in [2, 3, 9] {
+            assert_eq!(next(&["Mon", "Tue"], Some(at), true), Some(0));
+            assert_eq!(next(&["Mon", "Tue"], Some(at), false), Some(1));
+            assert_eq!(next(&["Mon", "-"], Some(at), false), Some(0));
+            assert_eq!(next(&[], Some(at), true), None);
+            // A letter finds its name from there too.
+            assert_eq!(named_item(&["Mon", "Tue"], Some(at), "t", name), Some(1));
+        }
     }
 
     #[test]
