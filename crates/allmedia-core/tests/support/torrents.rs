@@ -5,11 +5,12 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use allmedia_core::{
-    AddRequest, Ask, Core, CoreConfig, CoreHandle, JobId, JobState, JobView, TorrentFacts,
-    TorrentFile,
+    AddRequest, Ask, Change, Core, CoreConfig, CoreHandle, JobId, JobState, JobView, TorrentFacts,
+    TorrentFile, settings::RatioLimit,
 };
 use allmedia_torrent::{Info, InfoHash, Metainfo, bencode::Item};
 use tokio::{
@@ -155,6 +156,12 @@ impl Seeder {
         change(&mut config);
         torrent.save(&config.download_dir);
         let core = Core::spawn(config).await.unwrap();
+        // It gives all of it as often as a test asks.
+        let never = RatioLimit {
+            on: false,
+            tenths: 10,
+        };
+        core.change_setting(Change::SeedRatio(never)).await.unwrap();
         let id = core
             .add(AddRequest::torrent(torrent.bytes()))
             .await
@@ -165,14 +172,18 @@ impl Seeder {
         Self { core, id, address }
     }
 
+    /// What it has sent, once nobody is connected any more and the number
+    /// has stood still: what a job says is up to a second old.
     pub(crate) async fn uploaded(&self) -> u64 {
-        facts(&super::job(&self.core, self.id).await).uploaded
-    }
-
-    /// What it has sent, once nobody is connected any more.
-    pub(crate) async fn uploaded_at_last(&self) -> u64 {
-        let alone = |j: &JobView| facts(j).peers == 0;
-        facts(&wait_for(&self.core, self.id, "an end", alone).await).uploaded
+        let (mut last, mut same) = (0, 0);
+        while same < 6 {
+            let alone = |j: &JobView| facts(j).peers == 0;
+            let now = facts(&wait_for(&self.core, self.id, "an end", alone).await).uploaded;
+            same = if now == last { same + 1 } else { 0 };
+            last = now;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        last
     }
 }
 
