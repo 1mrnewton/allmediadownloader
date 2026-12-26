@@ -391,6 +391,15 @@ describe("a master whose name ends in a number", () => {
     }
   });
 
+  test("and a word for a master has a picture and a sound", async () => {
+    for (const name of ["video-1-master", "video-1-manifest"]) {
+      for (const [master, folder] of [["/v/", `${EDGE}/x/`], ["/", "/"]]) {
+        const urls = [`${master}${name}.m3u8`, `${folder}video-1/index.m3u8`, `${folder}audio-1/index.m3u8`];
+        for (const second of GAPS) expect([urls, ...(await play(urls, SOON, second))]).toEqual([urls, 1, HOME + urls[0]]);
+      }
+    }
+  });
+
   test("called like a quality is still sent, whatever lies beside it", async () => {
     const urls = ["/v/quality-1.m3u8", "/v/iframe.m3u8", "/v/1280x720.m3u8"];
     expect((await play(urls, 4000, SOON))[1]).toBe(HOME + urls[0]);

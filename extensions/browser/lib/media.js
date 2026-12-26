@@ -466,8 +466,8 @@ const startsWithName = ({ name }, rest) => !!name && rest.startsWith(name) && /^
 
 /** Whether a folder or the name of a playlist is called like the video of a master, wherever the playlist lies. */
 function carriesName(master, { folder, name }) {
-  // "video-1" has no words of its own.
-  const read = ownPart(master.name) ? ownPart : (text) => untitledOf(text)?.series;
+  // "video-1" has no words of its own. Beside "video-1-master" it is a track as "audio-1" is, so there it says nothing.
+  const read = ownPart(master.name) || isMaster(master) ? ownPart : (text) => untitledOf(text)?.series;
   const own = read(master.name);
   if (!own) return false;
   return [...folder.split("/"), name].some((part) => part === master.name || startsWithName(master, part) || read(part) === own);
