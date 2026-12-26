@@ -71,12 +71,9 @@ impl Note {
         keys.iter().filter_map(seen).copied().max().unwrap_or(0)
     }
 
-    /// Whether that is news.
-    pub(crate) fn saw(&mut self, key: KeyId, serial: u64) -> bool {
+    pub(crate) fn saw(&mut self, key: KeyId, serial: u64) {
         let seen = self.seen.entry(key.to_string()).or_default();
-        let news = serial > *seen;
         *seen = serial.max(*seen);
-        news
     }
 }
 

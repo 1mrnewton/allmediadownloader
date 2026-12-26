@@ -4,13 +4,14 @@
 
 mod support;
 
-use std::{fs, sync::Arc, time::Duration};
+use std::{env, fs, process::Command, sync::Arc, time::Duration};
 
 use allmedia_extract::ExtractCx;
 use allmedia_net::Url;
 use allmedia_patches::{Error, Patches, Refresh, Refusal};
 use allmedia_signed::{Kind, MAX_LEN};
 use support::{Answer, Folder, Site, config, doc_id, sign, signed, start, test_key};
+use tokio::sync::Barrier;
 
 fn nowhere() -> Url {
     Url::parse("http://127.0.0.1:1/patches.signed").unwrap()
@@ -365,6 +366,43 @@ async fn a_file_for_other_versions_is_left_alone_but_counted() {
     assert_eq!(doc_id(&back), "the default");
 }
 
+/// As a later version of the file might look.
+#[tokio::test]
+async fn the_number_counts_even_if_the_rest_can_not_be_read() {
+    let (key, folder) = (test_key(), Folder::new("unreadable"));
+    let site = Site::new(Answer::File(signed(&key, 5, "five"), Some("\"v5\""))).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    let in_use = || (doc_id(&patches), patches.serial());
+    let five = ("five".to_owned(), Some(5));
+
+    site.publishes(&sign(&key, 9, r#"{"patches": {}, "only_on": "macos"}"#));
+    let error = patches.refresh().await.unwrap_err();
+    assert!(matches!(error, Error::Payload(_)), "{error:?}");
+    assert!(error.to_string().contains("only_on"), "{error}");
+    assert_eq!(in_use(), five);
+
+    site.publishes(&signed(&key, 7, "seven"));
+    let is_old = |result| {
+        let old = Refusal::OldSerial { serial: 7, min: 9 };
+        matches!(result, Err(Error::Refused(e)) if e == old)
+    };
+    assert!(is_old(patches.refresh().await));
+    assert_eq!(in_use(), five);
+    // After a restart as well, where the file in use still loads.
+    let restarted = start(&site.url, &folder, &[&key]);
+    restarted.load_cached().unwrap();
+    assert_eq!(doc_id(&restarted), "five");
+    assert!(is_old(restarted.refresh().await));
+    // And while the app runs, without a word of it on the disk.
+    fs::remove_dir_all(&folder.0).unwrap();
+    assert!(is_old(patches.refresh().await));
+
+    site.publishes(&signed(&key, 9, "nine"));
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    assert_eq!(doc_id(&patches), "nine");
+}
+
 #[tokio::test]
 async fn a_key_is_replaced_and_its_numbers_go_with_it() {
     let (old, new) = (test_key(), test_key());
@@ -439,4 +477,130 @@ async fn refreshes_at_the_same_time_take_turns() {
     assert_eq!(new, 1);
     let names: Vec<_> = folder.content().into_iter().map(|(path, _)| path).collect();
     assert_eq!(names, [folder.note(), folder.signed()], "nothing left over");
+}
+
+const FOLDER: &str = "ALLMEDIA_PATCHES_TEST_FOLDER";
+const SOURCE: &str = "ALLMEDIA_PATCHES_TEST_SOURCE";
+const KEY: &str = "ALLMEDIA_PATCHES_TEST_KEY";
+
+/// Not a test of its own: the other process of the next one, which runs this
+/// one with the three variables set.
+#[tokio::test]
+async fn refresh_as_another_process() {
+    let (Ok(folder), Ok(source), Ok(key)) = (env::var(FOLDER), env::var(SOURCE), env::var(KEY))
+    else {
+        return;
+    };
+    let unused = Folder::new("unused");
+    let mut config = config(Some(&source.parse().unwrap()), &unused, &[]);
+    config.folder = folder.into();
+    config.keys = vec![key.parse().unwrap()];
+    let patches = Patches::new(config);
+    match patches.refresh().await {
+        Ok(Refresh::New(file)) => println!("uses {}", file.serial()),
+        other => println!("got {other:?}"),
+    }
+}
+
+/// Two processes get number 5 and number 6 at the same moment. Whoever is
+/// last, 6 stays, and neither meets an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_highest_number_stays_when_two_processes_refresh_at_once() {
+    let key = test_key();
+    // Neither server answers before both processes have asked.
+    let both = Arc::new(Barrier::new(2));
+    let five = Site::new(Answer::Together(signed(&key, 5, "five"), both.clone())).await;
+    let six = Site::new(Answer::Together(signed(&key, 6, "six"), both)).await;
+    let folder = Folder::new("processes");
+    let refresh = async |source: &Url| {
+        let mut process = Command::new(env::current_exe().unwrap());
+        process
+            .args(["--exact", "refresh_as_another_process", "--nocapture"])
+            .env(FOLDER, &folder.0)
+            .env(SOURCE, source.as_str())
+            .env(KEY, key.public().to_string());
+        let run = tokio::task::spawn_blocking(move || process.output());
+        let output = run.await.unwrap().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for round in 1..=100 {
+        let (old, new) = tokio::join!(refresh(&five.url), refresh(&six.url));
+        assert!(new.contains("uses 6"), "{round}: {new}");
+        assert!(old.contains("uses 5") || old.contains("uses 6"), "{old}");
+
+        let restarted = start(&nowhere(), &folder, &[&key]);
+        restarted.load_cached().unwrap();
+        assert_eq!(restarted.serial(), Some(6), "{round}");
+        let note = fs::read_to_string(folder.note()).unwrap();
+        assert!(note.contains(":6}"), "{round}: {note}");
+        assert_eq!(folder.content().len(), 2, "{round}: nothing left over");
+        fs::remove_dir_all(&folder.0).unwrap();
+    }
+}
+
+/// The same with two parts of one process that know nothing of each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_highest_number_stays_when_two_refresh_in_one_process() {
+    let key = test_key();
+    let both = Arc::new(Barrier::new(2));
+    let five = Site::new(Answer::Together(signed(&key, 5, "five"), both.clone())).await;
+    let six = Site::new(Answer::Together(signed(&key, 6, "six"), both)).await;
+    let folder = Folder::new("two-parts");
+    for _ in 0..50 {
+        let (old, new) = (
+            start(&five.url, &folder, &[&key]),
+            start(&six.url, &folder, &[&key]),
+        );
+        let refresh = |patches: Patches| tokio::spawn(async move { patches.refresh().await });
+        let done = (refresh(old.clone()), refresh(new.clone()));
+        assert!(matches!(done.0.await.unwrap(), Ok(Refresh::New(_))));
+        assert!(matches!(done.1.await.unwrap(), Ok(Refresh::New(_))));
+        assert_eq!(new.serial(), Some(6));
+        assert_eq!(old.serial().unwrap(), doc_serial(&old));
+        let restarted = start(&nowhere(), &folder, &[&key]);
+        restarted.load_cached().unwrap();
+        assert_eq!(restarted.serial(), Some(6));
+        assert_eq!(folder.content().len(), 2, "nothing left over");
+        fs::remove_dir_all(&folder.0).unwrap();
+    }
+}
+
+/// The number of the file the values in use are from, by the values.
+fn doc_serial(patches: &Patches) -> u64 {
+    match doc_id(patches).as_str() {
+        "five" => 5,
+        "six" => 6,
+        other => panic!("{other}"),
+    }
+}
+
+#[tokio::test]
+async fn debug_output_shows_no_secrets() {
+    let (key, folder) = (test_key(), Folder::new("debug"));
+    let source = "https://me:pw77@files.example/p?token=hunter2";
+    let config = config(Some(&source.parse().unwrap()), &folder, &[&key]);
+    let text = format!("{config:?} {:?}", Patches::new(config.clone()));
+    assert!(text.contains("https://files.example/p"), "{text}");
+
+    // What a refresh gives out, and its errors. Nothing leaves this machine:
+    // the first address refuses the connection, the second is not asked.
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), None)).await;
+    let link = |link: &str| {
+        let mut link: Url = link.parse().unwrap();
+        link.set_username("me").unwrap();
+        link.set_password(Some("pw77")).unwrap();
+        link.set_query(Some("token=hunter2"));
+        link
+    };
+    let good = start(&link(site.url.as_str()), &folder, &[&key]);
+    let new = good.refresh().await.unwrap();
+    assert!(matches!(new, Refresh::New(_)));
+    let mut all = format!("{text} {good:?} {new:?} {:?}", good.current());
+    for bad in [nowhere().as_str(), "http://files.example/p"] {
+        let error = start(&link(bad), &folder, &[&key]).refresh().await;
+        let error = error.unwrap_err();
+        all += &format!(" {error:?} {error}");
+    }
+    assert!(!all.contains("hunter2") && !all.contains("pw77"), "{all}");
 }

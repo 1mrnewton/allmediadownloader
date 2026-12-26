@@ -13,6 +13,7 @@ use allmedia_signed::{Kind, SigningKey};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Barrier,
 };
 
 /// A key that exists for the length of one test.
@@ -35,6 +36,8 @@ pub fn sign(key: &SigningKey, serial: u64, payload: &str) -> Vec<u8> {
 pub enum Answer {
     /// `200` with this ETag, or `304` to who has it already.
     File(Vec<u8>, Option<&'static str>),
+    /// The same, once the barrier has let it through.
+    Together(Vec<u8>, Arc<Barrier>),
     Status(&'static str),
     Redirect(String),
     /// Only the headers of so many bytes.
@@ -105,6 +108,13 @@ async fn serve(
     log.lock().expect("the log").push(known.clone());
 
     let answer = answer.lock().expect("the answer").clone();
+    let answer = match answer {
+        Answer::Together(file, barrier) => {
+            barrier.wait().await;
+            Answer::File(file, None)
+        }
+        other => other,
+    };
     let mut body = Vec::new();
     let head = match &answer {
         Answer::File(_, Some(etag)) if known.as_deref() == Some(etag) => {
@@ -119,6 +129,7 @@ async fn serve(
         Answer::Redirect(to) => format!("302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n"),
         Answer::Announce(len) => format!("200 OK\r\nContent-Length: {len}\r\n"),
         Answer::Endless | Answer::Trickle => "200 OK\r\n".to_owned(),
+        Answer::Together(..) => unreachable!("it is a file by now"),
         Answer::Silence => {
             tokio::time::sleep(Duration::from_secs(60)).await;
             return Ok(());

@@ -378,31 +378,39 @@ impl<P: Content> Inner<P> {
 
         // It is genuine, so its number counts, whatever the rest of it says.
         *lock(&self.seen) = serial;
-        if note.saw(file.key, serial) {
-            self.cache.write_note(&note)?;
-        }
-        let payload = file.payload?;
-        if !payload.is_for(app) {
-            debug!(kind = %P::KIND, serial, "the published file is for other versions");
-            return Ok(Refresh::NotForThisVersion { serial });
-        }
+        let old_note = note.clone();
+        note.saw(file.key, serial);
+        let write_note = |note: &Note| match *note == old_note {
+            true => Ok(()),
+            false => self.cache.write_note(note),
+        };
+        let payload = match file.payload {
+            Ok(payload) if payload.is_for(app) => payload,
+            other => {
+                write_note(&note)?;
+                other?;
+                debug!(kind = %P::KIND, serial, "the published file is for other versions");
+                return Ok(Refresh::NotForThisVersion { serial });
+            }
+        };
         // The file before the note about it: should there be no time for the
         // note, a file that is newer than it says is fine, but not an older
         // one.
-        if cached.is_none_or(|cached| cached.bytes != file.bytes) {
-            self.cache.write_signed(&file.bytes)?;
+        if cached.is_none_or(|cached| cached.bytes != file.bytes)
+            && let Err(e) = self.cache.write_signed(&file.bytes)
+        {
+            // There may be room for the number at least.
+            let _ = write_note(&note);
+            return Err(e);
         }
-        let held = Some(Held {
+        note.held = Some(Held {
             serial,
             source,
             etag: etag
                 .and_then(|etag| etag.to_str().ok().map(str::to_owned))
                 .filter(|etag| etag.len() <= MAX_ETAG),
         });
-        if note.held != held {
-            note.held = held;
-            self.cache.write_note(&note)?;
-        }
+        write_note(&note)?;
         Ok(self.take_into_use(serial, payload))
     }
 
