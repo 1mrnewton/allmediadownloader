@@ -409,6 +409,7 @@ impl Page {
                 title: Some(self.title()),
                 webpage_url: self.address.url.clone(),
                 entries,
+                left_out: vec![],
             }));
         }
         match entries.pop() {

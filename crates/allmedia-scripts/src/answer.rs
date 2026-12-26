@@ -338,6 +338,7 @@ fn playlist(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<Playlist, Failur
         title: fields.words("title", TITLE)?,
         webpage_url: page(asked, &mut fields)?,
         entries,
+        left_out: vec![],
     };
     fields.finish()?;
     // One protected item is marked in the list and leaves the others to the

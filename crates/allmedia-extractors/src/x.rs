@@ -413,6 +413,7 @@ fn hand_back(
             title: Some(post.title),
             webpage_url: post.page,
             entries,
+            left_out: vec![],
         }));
     }
     match found.pop() {

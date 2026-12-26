@@ -368,6 +368,7 @@ mod tests {
                     url: url("https://u:p@x.test/2?key=1"),
                 },
             ],
+            left_out: vec![],
         };
         assert_eq!(
             playlist(&list),

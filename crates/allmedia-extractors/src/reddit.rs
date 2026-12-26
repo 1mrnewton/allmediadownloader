@@ -463,6 +463,7 @@ impl Post {
                 title: Some(self.title.clone()),
                 webpage_url: self.page.clone(),
                 entries,
+                left_out: vec![],
             }));
         }
         match entries.pop() {

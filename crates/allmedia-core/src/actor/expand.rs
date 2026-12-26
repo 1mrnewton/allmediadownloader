@@ -273,6 +273,7 @@ mod tests {
             entries: (0..n)
                 .map(|n| PlaylistEntry::Url { url: link(n) })
                 .collect(),
+            left_out: vec![],
         }
     }
 

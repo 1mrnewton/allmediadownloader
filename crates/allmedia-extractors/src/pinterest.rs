@@ -319,6 +319,7 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
                 title: Some(title),
                 webpage_url: page,
                 entries,
+                left_out: vec![],
             }))
         }
     }
