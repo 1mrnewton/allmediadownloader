@@ -235,9 +235,16 @@ On a Mac, by `test.py`, which reads the files as WiX will get them:
 - a broken copy of each of these is found out.
 
 By hand: `packaging/licences.py --target x86_64-pc-windows-msvc` finds a
-licence for all 383 crates by others that the two programs have on Windows. The
-GNU resource compiler takes the `.ico` and puts it into a small program for
-Windows; the one of Microsoft was not here to try.
+licence for all 383 crates by others that the two programs have on Windows.
+
+Also by hand, the lines for the icon and the version in
+[what the programs need](#what-the-programs-need), in a copy of the source and
+with the GNU tools for Windows (`x86_64-pc-windows-gnu`). The native host was
+built with them. The desktop app can't be built for Windows here, so an empty
+program stood in for it. Read back out of both files: the icon has the number 1
+and the eight pictures of the `.ico`, and the name and version are right. `cargo
+clippy` has nothing to say about the lines, no crate is new, and a build for the
+Mac is as before.
 
 ## Not tried on Windows
 
@@ -248,6 +255,8 @@ All the rest. Above all:
   because a version replaces its equal;
 - whether PowerShell takes the script;
 - the build itself, and the app: neither is known to have worked on Windows;
+- the lines for the icon and the version with Microsoft's `rc.exe`, and in the
+  desktop app beside the manifest of gpui;
 - the C runtime inside of the programs (`crt-static`), with everything that is
   written in C and built into them;
 - installing, notifications, upgrading, uninstalling, "Open with" and
@@ -274,6 +283,95 @@ stdin and stdout.
 gpui 0.2.2 takes the icon with the number 1 out of the program
 (`src/platform/windows/platform.rs`, `load_icon`), so it has to be that one.
 gpui also brings the manifest, and a second one would be in its way.
+
+These lines add both. They belong to the two apps and are not in yet.
+
+`apps/allmedia-desktop/Cargo.toml` and `apps/allmedia-native-host/Cargo.toml`,
+before `[lints]`. The crate (MIT) is in `Cargo.lock` already, by way of gpui.
+The next build adds its name there to the two apps, and that has to be
+committed too, because `package.ps1` builds with `--locked`:
+
+```toml
+[build-dependencies]
+# Puts the icon and the version into the program for Windows.
+embed-resource = "3.0"
+```
+
+`apps/allmedia-desktop/build.rs`, a new file:
+
+```rust
+//! Puts the icon and the version into the program for Windows, which shows
+//! them. A program can't be signed without a version. For other systems this
+//! does nothing.
+
+use std::{env, error::Error, fs, path::Path};
+
+const FILE: &str = "allmedia.exe";
+/// What Windows calls the program, in "Open with" and in the Task Manager.
+const ABOUT: &str = "All Media Downloader";
+const ICON: &str = "../../packaging/windows/icon/AllMedia.ico";
+
+fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={ICON}");
+
+    let company = env!("CARGO_PKG_AUTHORS");
+    let version = env!("CARGO_PKG_VERSION");
+    let numbers = concat!(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ",",
+        env!("CARGO_PKG_VERSION_MINOR"),
+        ",",
+        env!("CARGO_PKG_VERSION_PATCH"),
+        ",0"
+    );
+    // gpui looks for the icon with the number 1. 0x40004 is Windows, and 1 is
+    // a program. 0409 and 04B0 are English and Unicode.
+    let resource = format!(
+        r#"1 ICON "{ICON}"
+1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "{company}"
+      VALUE "FileDescription", "{ABOUT}"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "{FILE}"
+      VALUE "OriginalFilename", "{FILE}"
+      VALUE "ProductName", "All Media Downloader"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 0x04B0
+  END
+END
+"#
+    );
+    let path = Path::new(&env::var("OUT_DIR")?).join("program.rc");
+    fs::write(&path, resource)?;
+    // A computer without a resource compiler still builds the program.
+    // package.ps1 says when the version is missing.
+    embed_resource::compile(&path, embed_resource::NONE).manifest_optional()?;
+    Ok(())
+}
+```
+
+`apps/allmedia-native-host/build.rs` is the same but for two lines:
+
+```rust
+const FILE: &str = "allmedia-native-host.exe";
+const ABOUT: &str = "All Media Downloader, for browsers";
+```
+
+What was checked of these lines is [below](#checked-here).
 
 ## Signing
 
