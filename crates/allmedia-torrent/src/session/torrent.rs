@@ -615,8 +615,9 @@ impl Torrent {
             }
         }
         let now = self.now();
+        let is_changing = !self.choices.is_empty();
         if let Some(swarm) = &mut self.swarm
-            && let Err(error) = swarm.set_files(&files, now)
+            && let Err(error) = swarm.set_files(&files, is_changing, now)
         {
             // Their number was checked.
             self.fail(error.into());
@@ -643,11 +644,12 @@ impl Torrent {
         let max = self.shared.max_peers;
         let is_full = swarm.count() + self.dials.len() >= max
             || self.shared.connections.available_permits() == 0;
-        if is_full
-            && !swarm.is_complete()
-            && now >= self.next_eviction
-            && self.addresses.has_ready(now)
-        {
+        // A seed that nobody uses has to make room for the other torrents.
+        let is_needed = match swarm.is_complete() {
+            true => self.shared.connections.available_permits() == 0,
+            false => is_full && self.addresses.has_ready(now),
+        };
+        if is_needed && now >= self.next_eviction {
             self.next_eviction = now + EVICT_EVERY;
             swarm.evict(None, now);
         }

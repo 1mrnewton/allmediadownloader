@@ -231,6 +231,9 @@ pub(super) struct Swarm {
     rules: Rules,
     picker: Picker,
     choker: Choker,
+    /// Other files are about to be wanted. Until then the picker may want
+    /// nothing at all, and that does not make the torrent complete.
+    is_changing: bool,
     is_seeding: bool,
     peers: BTreeMap<PeerKey, Peer>,
     /// Peers that have left: from where, and where they can be dialled.
@@ -268,6 +271,7 @@ impl Swarm {
             rules,
             picker,
             choker,
+            is_changing: false,
             is_seeding,
             peers: BTreeMap::new(),
             departed: BTreeMap::new(),
@@ -286,7 +290,7 @@ impl Swarm {
 
     /// True if every wanted piece is there.
     pub(super) fn is_complete(&self) -> bool {
-        self.picker.is_complete()
+        !self.is_changing && self.picker.is_complete()
     }
 
     pub(super) fn pieces(&self) -> &Bitfield {
@@ -763,14 +767,17 @@ impl Swarm {
 
     // What we want.
 
+    /// `is_changing` if these are not the last word.
     pub(super) fn set_files(
         &mut self,
         files: &[Priority],
+        is_changing: bool,
         now: Duration,
     ) -> Result<(), PickerError> {
         for (key, block) in self.picker.set_files(files)? {
             self.cancel(key, block, now);
         }
+        self.is_changing = is_changing;
         self.ask_all = true;
         self.check_complete();
         Ok(())
@@ -787,7 +794,7 @@ impl Swarm {
     }
 
     fn check_complete(&mut self) {
-        let is_complete = self.picker.is_complete();
+        let is_complete = self.is_complete();
         if is_complete == self.is_seeding {
             return;
         }
@@ -1215,7 +1222,10 @@ mod tests {
 
         // Nothing is wanted, and then everything again.
         let files = |table: &mut Table, priority| {
-            table.swarm.set_files(&[priority], seconds(0)).unwrap();
+            table
+                .swarm
+                .set_files(&[priority], false, seconds(0))
+                .unwrap();
             table.heard(key, seconds(0)).1
         };
         let cancelled = files(&mut table, Priority::Skip);
@@ -1237,6 +1247,27 @@ mod tests {
         table.say(key, &[Message::Reject(third[0])], seconds(1));
         let (_, fourth) = table.heard(key, seconds(1));
         assert!(fourth.iter().all(|block| block.index != third[0].index));
+    }
+
+    #[tokio::test]
+    async fn a_change_of_mind_does_not_make_it_complete() {
+        let mut table = Table::new(&Bitfield::none(PIECES));
+        let key = table.join(1, FAST, seconds(0)).await;
+        table.say(key, &[Message::HaveAll, Message::Unchoke], seconds(0));
+        let swarm = &mut table.swarm;
+        swarm
+            .set_files(&[Priority::Skip], true, seconds(0))
+            .unwrap();
+        assert!(!swarm.is_complete());
+        // The seed is still there when it is wanted again.
+        swarm
+            .set_files(&[Priority::High], false, seconds(0))
+            .unwrap();
+        assert_eq!((swarm.is_complete(), swarm.count()), (false, 1));
+        swarm
+            .set_files(&[Priority::Skip], false, seconds(0))
+            .unwrap();
+        assert_eq!((swarm.is_complete(), swarm.count()), (true, 0));
     }
 
     #[tokio::test]

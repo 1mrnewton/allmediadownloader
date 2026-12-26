@@ -121,6 +121,33 @@ async fn the_choice_changes_all_the_time() {
 }
 
 #[tokio::test]
+async fn it_is_not_done_between_two_choices() {
+    let torrent = four();
+    let folder = Folder::new();
+    let session = session().await;
+    let mut request = request(&torrent, &folder);
+    request.files = vec![NORMAL, SKIP, SKIP, SKIP];
+    // It would end as soon as it is complete.
+    request.seeding.ratio = Some(0.0);
+    let handle = session.add(request).unwrap();
+    until(&handle, "checked", |stats| stats.bytes_wanted > 0).await;
+    let watch = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.downloaded().await }
+    });
+    // Nobody is there to download from, so it never is.
+    for round in 0..100 {
+        let mut files = vec![SKIP; 4];
+        files[round % 4] = NORMAL;
+        handle.set_files(files).await.unwrap();
+        assert!(!handle.stats().is_complete);
+    }
+    assert!(!watch.is_finished());
+    stop([session]).await;
+    assert!(matches!(watch.await.unwrap(), Err(Error::Stopped)));
+}
+
+#[tokio::test]
 async fn nothing_chosen_is_done_at_once() {
     let torrent = four();
     let folder = Folder::new();
