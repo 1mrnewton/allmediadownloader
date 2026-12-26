@@ -62,6 +62,11 @@ asks what is wrong with its values, in `src/check.rs`.
   `allmedia_extract::Preset` and `Selector`.
 - **Speeds** are in KB/s, and a KB has 1024 bytes.
 
+- **The command** after a download is kept as it was typed. `read_command` makes
+  it a program and its arguments: white space divides, and what stands between
+  two `"` or two `'` belongs together. No shell reads it, and nothing else in it
+  has a meaning, `\` and `$` included. A quote without its second one is refused.
+
 ## The JSON
 
 One object with a field for each setting. Every field may be missing.

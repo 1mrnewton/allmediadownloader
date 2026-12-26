@@ -4,6 +4,7 @@ use std::{collections::HashSet, error::Error, fmt, ops::RangeInclusive, path::Pa
 
 use crate::{
     categories::{Category, read_name, read_sites, read_types},
+    command::read_command,
     schedule::{Days, Slot},
     values::{
         CONNECTIONS, Change, DOWNLOADS_AT_ONCE, Field, LINES, MAX_CATEGORIES, MAX_TIMES, Quality,
@@ -80,11 +81,15 @@ pub(crate) fn change(change: &Change) -> Checked {
         }
         Change::DownloadsAtOnce(number) => within(&DOWNLOADS_AT_ONCE, *number),
         Change::Connections(number) => within(&CONNECTIONS, *number),
-        Change::ThenRun(command) => ensure(
-            !command.contains('\0'),
-            &quoted(command),
-            "it has a zero byte",
-        ),
+        Change::ThenRun(command) => {
+            ensure(
+                !command.contains('\0'),
+                &quoted(command),
+                "it has a zero byte",
+            )?;
+            let words = read_command(command);
+            words.map_or_else(|why| ensure(false, &quoted(command), &why), |_| Ok(()))
+        }
         Change::LimitDownload(limit) | Change::LimitUpload(limit) => within(&SPEED, limit.kbs),
         Change::DefaultQuality(Quality::UpTo(lines)) => within(&LINES, *lines),
         Change::DefaultQuality(Quality::Selector(text)) => {
