@@ -172,6 +172,9 @@ fn has_data(job: &JobView) -> bool {
 /// be on the disk of the download.
 pub(crate) fn core_words(e: &CoreError) -> String {
     const DATABASE: &str = "database error: ";
+    /// What SQLite says when it can't write, or can't make a file it needs.
+    /// A full disk is one reason among others.
+    const VAGUE: [&str; 2] = ["disk I/O error", "unable to open database file"];
 
     let words = match e {
         CoreError::NotSaved(why) => why.clone(),
@@ -190,7 +193,13 @@ pub(crate) fn core_words(e: &CoreError) -> String {
     {
         return why;
     }
-    plain(&words.replace(DATABASE, &format!("the records in {shown} can't be used: ")))
+    let mut why = words.replace(DATABASE, &format!("the records in {shown} can't be used: "));
+    // Trying showed nothing, and still it can be that: another program may
+    // have made room in between.
+    if VAGUE.iter().any(|vague| words.contains(vague)) {
+        why += " (the disk may be full)";
+    }
+    plain(&why)
 }
 
 /// The words of the system or the core without what helps only a programmer.
@@ -259,14 +268,19 @@ fn trouble(folder: &Path) -> Option<String> {
     }
 }
 
+/// How much [`try_to_write`] writes. A full disk is not full to the last
+/// byte: on APFS, 64 KiB went through in some of the runs in which SQLite had
+/// just failed for want of room, 256 KiB and 1 MiB in none.
+const TRIAL: usize = 1024 * 1024;
+
 /// Makes a file in `folder` and takes it away again. Only that tells whether
 /// it is allowed, as rights are not all there is to it, and whether there is
-/// room: as much as SQLite needs to open a database.
+/// room.
 fn try_to_write(folder: &Path) -> Result<(), ErrorKind> {
     let path = folder.join(format!(".amd-try-{}", std::process::id()));
     let mut file = File::create_new(&path).map_err(|e| e.kind())?;
     // Some systems find out only when it goes to the disk.
-    let written = file.write_all(&[0; 64 * 1024]).and(file.sync_all());
+    let written = file.write_all(&vec![0; TRIAL]).and(file.sync_all());
     drop(file);
     written
         .and(std::fs::remove_file(&path))
@@ -352,6 +366,24 @@ mod tests {
         assert_eq!(Left::of(&job, &folder), Left::Nothing);
         fs::remove_dir(&folder).unwrap();
         assert_eq!(Left::of(&job, &folder), Left::Away);
+    }
+
+    #[test]
+    fn vague_words_of_the_database_name_the_likely_reason() {
+        for (words, may_be_full) in [
+            ("disk I/O error", true),
+            ("unable to open database file", true),
+            ("no such table: jobs", false),
+        ] {
+            // The words of the core for an error of the database.
+            let why = core_words(&CoreError::NotSaved(format!("database error: {words}")));
+            assert!(why.contains(words), "{why}");
+            assert_eq!(
+                why.ends_with(" (the disk may be full)"),
+                may_be_full,
+                "{why}"
+            );
+        }
     }
 
     #[test]
