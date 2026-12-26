@@ -373,6 +373,7 @@ impl Actor {
         entry.meta.awaiting_choice = true;
         // An earlier run may have picked one, when nobody was to be asked.
         entry.meta.format = None;
+        entry.meta.found_name = None;
         // The mark first: a job that is saved as under way with the mark on
         // it loads as waiting.
         self.save_meta(id).await;
@@ -429,16 +430,16 @@ impl Actor {
         if !matches!(run.phase, Phase::Probing) {
             return None;
         }
-        if self.is_out_of_time(id) {
-            self.put_back(id).await;
-            return None;
-        }
         let entry = self.jobs.get_mut(&id)?;
         let own = entry.rec.filename.clone();
         let name = first_good(own.into_iter().chain(names.iter().cloned()));
         if sort(&self.timetable, &entry.meta, &mut entry.rec, &name) {
             // The leave to replace a file was for the other folder.
             entry.replace = false;
+        }
+        if self.is_out_of_time(id) {
+            self.put_back(id, name).await;
+            return None;
         }
         let entry = self.jobs.get(&id)?;
         let (wanted, place) = match self.reserve_place(entry, names) {
@@ -457,6 +458,7 @@ impl Actor {
         entry.replace = place.replace;
         entry.to_release = None;
         entry.meta.released = false;
+        entry.meta.found_name = None;
         if total.is_some() {
             entry.rec.total = total;
         }

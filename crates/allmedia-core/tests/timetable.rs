@@ -551,6 +551,8 @@ async fn the_user_is_asked_at_any_time_and_nothing_is_saved_before_its_time() {
     })
     .await;
     assert_eq!(read.details.title.as_deref(), Some("Clip"));
+    assert_eq!(read.name, "Clip.mp4");
+    assert_eq!(read.details.category.as_deref(), Some("Video"));
     // Nobody is asked about this one, so its page is left for later.
     let plain = core.add(add(Ask::Never, "c")).await.unwrap();
     assert!(waits_until(&job(&core, plain).await, evening));
@@ -716,6 +718,57 @@ async fn a_download_goes_to_the_folder_of_its_category() {
         assert_eq!(done.details.folder, Some(expected), "{what}");
         assert_eq!(done.details.category.as_deref(), category, "{what}");
     }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_found_before_its_time_says_where_a_job_belongs() {
+    let dir = temp_dir("categories-early");
+    let server = serve(ServerConfig {
+        content_disposition: Some("attachment; filename=\"song.mp3\"".into()),
+        ..ServerConfig::new(20 * KIB)
+    })
+    .await;
+    let clock = Fed::new(MONDAY + 9 * HOUR, berlin);
+    let core = outside_of_the_times(by(&clock, &dir)).await;
+    change(&core, [Change::AskQuality(AskQuality::Playlists)]).await;
+    let add = async |name: Option<&str>| {
+        let request = AddRequest {
+            ask: Ask::AsSet,
+            filename: name.map(str::to_owned),
+            ..AddRequest::new(server.url())
+        };
+        core.add(request).await.unwrap()
+    };
+    let audio = dir.join("downloads").join("Audio");
+    let evening = Some(MONDAY + 20 * HOUR);
+    // The link says nothing, and only the server that it is a song.
+    let song = add(None).await;
+    let found = wait_for(&core, song, "the look at the link", |j| {
+        waits_until(j, evening) && j.name == "song.mp3"
+    })
+    .await;
+    assert_eq!(found.details.category.as_deref(), Some("Audio"));
+    assert_eq!(found.details.folder.as_ref(), Some(&audio));
+    assert_eq!(found.dest, None);
+    assert!(!dir.join("downloads").exists());
+    // New rules go by that name too.
+    let rules = |name: &str| [Change::Categories(vec![category(name, "mp3", "", None)])];
+    change(&core, rules("Music")).await;
+    let sorted = job(&core, song).await.details;
+    assert_eq!(sorted.category.as_deref(), Some("Music"));
+    change(&core, [Change::Categories(standard())]).await;
+
+    // The user's own name counts for more.
+    let own = add(Some("mine.zip")).await;
+    let own_job = wait_for(&core, own, "the other look", |j| waits_until(j, evening)).await;
+    assert_eq!(own_job.name, "mine.zip");
+    assert_ne!(own_job.details.category.as_deref(), Some("Audio"));
+
+    clock.pass_to(MONDAY + 20 * HOUR).await;
+    let done = wait_for(&core, song, "the end", is(JobState::Completed)).await;
+    assert_eq!(done.dest, Some(audio.join("song.mp3")));
+    wait_for(&core, own, "the other end", is(JobState::Completed)).await;
     core.shutdown().await.unwrap();
 }
 

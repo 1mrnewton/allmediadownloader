@@ -89,7 +89,7 @@ use tracing::{debug, error, info, warn};
 use expand::News;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
-use timetable::{expected_name, sort};
+use timetable::{expected_name, known_name, sort};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
@@ -919,10 +919,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
     JobView {
         id: rec.id,
         url: rec.url.clone(),
-        name: rec
-            .filename
-            .clone()
-            .unwrap_or_else(|| name_from_url(&rec.url)),
+        name: known_name(rec, meta).map_or_else(|| name_from_url(&rec.url), str::to_owned),
         dest: rec.dest.clone(),
         state: rec.state.clone(),
         total: rec.total,

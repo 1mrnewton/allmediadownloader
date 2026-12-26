@@ -52,11 +52,16 @@ impl Entry {
     }
 }
 
+/// The name of the job's file, if one was given or found.
+pub(super) fn known_name<'a>(rec: &'a JobRecord, meta: &'a JobMeta) -> Option<&'a str> {
+    rec.filename.as_deref().or(meta.found_name.as_deref())
+}
+
 /// The name of the job's file, or as much of it as is known: enough to tell
 /// what it is.
 pub(super) fn expected_name(rec: &JobRecord, meta: &JobMeta) -> String {
-    if let Some(name) = &rec.filename {
-        return name.clone();
+    if let Some(name) = known_name(rec, meta) {
+        return name.to_owned();
     }
     // `1080p mp4`: the page has been read, and the format chosen.
     let format = meta.format.as_ref().and_then(|format| {
@@ -153,13 +158,16 @@ impl Actor {
         !self.timetable.is_open() && !self.jobs.get(&id).is_some_and(is_free)
     }
 
-    /// Everything about a job was found out before its time. It waits in the
-    /// queue with that, and is not looked at again until it can start.
-    pub(super) async fn put_back(&mut self, id: JobId) {
+    /// Everything about a job was found out before its time, `name` for its
+    /// file too. It waits in the queue with that, and is not looked at again
+    /// until it can start.
+    pub(super) async fn put_back(&mut self, id: JobId, name: String) {
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.run = None;
             entry.has_looked = true;
+            entry.meta.found_name = Some(name);
         }
+        self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
         self.schedule().await;
         self.check_shutdown().await;
@@ -394,5 +402,15 @@ mod tests {
             assert_eq!(expected(page, None, Some(label)), name);
         }
         assert_eq!(expected(page, Some("a.zip"), Some("720p mp4")), "a.zip");
+
+        // What was found before its time, unless the user has given a name.
+        let mut rec = JobRecord::new(page, "/");
+        let meta = JobMeta {
+            found_name: Some("song.mp3".into()),
+            ..JobMeta::default()
+        };
+        assert_eq!(expected_name(&rec, &meta), "song.mp3");
+        rec.filename = Some("a.zip".into());
+        assert_eq!(expected_name(&rec, &meta), "a.zip");
     }
 }
