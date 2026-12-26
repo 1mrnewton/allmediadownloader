@@ -205,6 +205,38 @@ async fn a_file_that_is_too_short_is_not_ready() {
     assert_eq!(ready_after_a_restart(&site).await, None);
 }
 
+/// Such as the login page of a network, of which nothing says how long it is.
+#[tokio::test]
+async fn a_short_reply_without_a_length_is_not_kept_as_a_part() {
+    let site = Site::new("short-page", LEN).await;
+    // With nothing there yet, and in place of the rest of a file.
+    for with_part in [false, true] {
+        if with_part {
+            cut_off(&site).await;
+        }
+        site.server.add_stream(FILE, 5000);
+        let error = site.download().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::WrongSize {
+                    found: Some(5000),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(site.folder.names(), ["manifest.signed", "seen.json"]);
+
+        // The next try is right at once.
+        site.server.add_body(FILE, site.file.to_vec(), "\"f\"");
+        let got = site.download().await.unwrap();
+        assert_eq!(site.ranges().last(), Some(&None));
+        assert_eq!(fs::read(&got.path).unwrap(), *site.file);
+        fs::remove_file(got.path).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn another_page_at_the_address_does_not_cost_the_part() {
     let site = Site::new("page", LEN).await;

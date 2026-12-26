@@ -37,7 +37,8 @@ impl Updates {
     /// the part that arrived stays, and the next call goes on from there. It
     /// is not tried again by itself beyond what `allmedia-net` does before
     /// the first byte. A file that is too long or has the wrong hash is
-    /// deleted.
+    /// deleted, and so is one that was sent from the start, ended too early
+    /// and never said how long it is.
     ///
     /// One download into the folder goes on at a time, across all processes.
     /// If the future is dropped, a write that is under way still ends, and
@@ -60,6 +61,7 @@ impl Updates {
             }
             Start::Part(file) => Part {
                 updates: self,
+                useless: false,
                 len: file.len,
                 file: Arc::new(Mutex::new(Some(file))),
                 buffer: Vec::new(),
@@ -73,7 +75,7 @@ impl Updates {
                 .await;
             match received {
                 Ok(()) => {}
-                Err(e @ Error::WrongSize { found: None, .. }) => {
+                Err(e) if part.useless => {
                     part.discard().await?;
                     return Err(e);
                 }
@@ -122,10 +124,12 @@ impl Updates {
         } else if part.len == 0 {
             whole(&reply, package)?;
         }
+        let from_the_start = part.len == 0;
 
         while let Some(chunk) = unless(cancel.as_mut(), reply.chunk()).await?? {
             let missing = package.size - part.len;
             if chunk.len() as u64 > missing {
+                part.useless = true;
                 return Err(Error::WrongSize {
                     expected: package.size,
                     found: None,
@@ -135,10 +139,15 @@ impl Updates {
             progress(part.len);
         }
         if part.len < package.size {
-            // The server never said how much there is, and hung up. Nothing
-            // tells a short file from a lost connection, so it stays.
+            // The server never said how much there is, and hung up. If it
+            // went on with the part, it is this file and the connection was
+            // lost. Otherwise it may be another page in place of the file,
+            // and a part of that would never become right.
+            part.useless = from_the_start;
             let found = Some(part.len);
-            part.flush().await?;
+            if !part.useless {
+                part.flush().await?;
+            }
             return Err(Error::WrongSize {
                 expected: package.size,
                 found,
@@ -327,6 +336,8 @@ struct Part<'a> {
     /// `None` once it is finished. The disk work has a share of it, so that
     /// it ends properly if the transfer is dropped.
     file: Arc<Mutex<Option<PartFile>>>,
+    /// Nothing can go on from it, so it is to be deleted.
+    useless: bool,
     /// Arrived, and not written yet.
     buffer: Vec<u8>,
     /// How much there is, with the buffer.

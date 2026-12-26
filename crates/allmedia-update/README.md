@@ -131,6 +131,10 @@ Limits of this:
 - A file that goes on beyond its size is read no further and deleted, and so is
   one with the wrong hash. If the server announces another size, such as that of
   a login page, nothing is read and the part stays.
+- A reply that ends too early and never said how long it is: if it went on with
+  the part, all that arrived stays. If it was sent from the start, it is thrown
+  away, as it may be such a page. A part that was there before is lost then too,
+  because the page took its place.
 - One download goes on at a time in a folder, also with two processes. The other
   one gets `Error::Busy`.
 
