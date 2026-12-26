@@ -214,8 +214,16 @@ without their `.m3u8`, "late" is more than ten seconds after the one before, and
 
 One video is listed more than once:
 
-1. The first quality comes late, and neither place nor name tells: `/v/film`,
-   late `/v/a/index`. On a second server names never tell for that long:
+1. The first quality comes late, and nothing says surely that it is one:
+   `/v/film`, late `/v/a/index`. So late it is known only by a size or a word in
+   `QUALITY` or `TRACK`, by a bitrate behind the master's name, by lying in a
+   folder of that name beside the master, or by that very name in a folder
+   called like a size, a bitrate or a language, or by a folder like
+   `rendition_0`. Not by a mere number, as in
+   `/v/film`, late `/v/film_1`, or `/v/film-1`, late `/v/film-1_0` or
+   `/v/1/film-1`; not by a folder of the name elsewhere, as in `/v/film-1`, late
+   `/v/hls/film-1/2500/index`; and not where the name itself is a number:
+   `/v/7`, late `/v/2500/7`. On a second server names never tell for that long:
    `/v/film`, late `//edge/x/film_720p`. The button sends the quality. Once one
    quality is known, the others belong to its master at any time.
 2. The qualities lie in quite another folder of the same server: `/lists/42`,
@@ -224,7 +232,9 @@ One video is listed more than once:
    folders. With `/hls/42/1` and late `/hls/42/2` it sends the last.
 3. The master lies in the server's root, and playlists of its own name in
    folders that name no size: `/film`, `/2500/film`, `/5000/film`. The button
-   sends the last.
+   sends the last. So it is with folders of its name and no size below them:
+   `/film`, `/hls/film/1`, late `/hls/film/2`. If all come soon, the button
+   sends the master.
 4. The same with folders on a second server: `/v/film`, `//edge/2500/film`, and
    `/v/index`, `//edge/0/index`. The button sends the last.
 5. The qualities lie beside the master and name neither it nor a size: `/v/film`,
@@ -243,9 +253,12 @@ One video is listed more than once:
    last.
 9. The video is called like a track. `/v/video-1` is known as a video only by
    its name in other names or by folders below it, not with `/v/720p` beside it
-   or `//edge/720p/index` elsewhere: then the button sends the quality. And with
+   or `//edge/720p/index` elsewhere, nor with a word that nobody knows, as in
+   `/v/english/video-1`: then the button sends the quality. `/v/audio-1` is
+   never known as one on a second server: `//edge/audio-1/720p` is sent. With
    `/v/track-1`, `/v/720p/index`, `/v/track-2/index` the last one is listed as
-   the next video.
+   the next video. And of `/v/video1`, `/v/hls/video1`, late `/v/hls/video2` the
+   last one is sent.
 10. A number may count the qualities or the videos. `/hls/10` beside `/hls/1234`
     is taken for the next video, and only one digit for a quality. `/v/film_2`
     after `/v/film` and `/v/film_2500` is taken for the next film.
@@ -262,7 +275,10 @@ Two videos are listed as one, and the button sends the first:
     the first would: `/v/film`, `/v/720p/index`, late `/v/1080p/index`. Within
     ten seconds any folder below the first is such a place: `/v/film`,
     `/v/trailer/index`. Not where the names count a series: `/v/720p/film-2` is
-    no quality of `/v/film-1`.
+    no quality of `/v/film-1`. But a number may count the tracks of a video that
+    is called like one: `/v/track-1`, `/v/hls/track-1`, `/v/hls/track-2` are
+    taken for one video, and so are such names with "quality", "rendition" or
+    "video1".
 15. The second is called like the first with a number or a word behind it:
     `/v/film`, `/v/film-2` or `/v/lesson-1`, `/v/lesson-1-extra` within ten
     seconds. A number counts the films at once where a quality is known that has
@@ -281,7 +297,9 @@ And both are listed, but the button lags:
 18. A player goes to a second video within ten seconds, and the names don't tell
     that it is one: `/v/cats`, `/v/dogs`. The button sends the first until a
     quality of the second was seen, or, if they have no masters, until one more
-    comes later or the page is loaded anew.
+    comes later or the page is loaded anew. It also stays with the first where a
+    quality of the second lies in a folder called like the first: `/v/track-1`,
+    `/v/cats`, `/v/track-1/cats`.
 
 ## Sources
 

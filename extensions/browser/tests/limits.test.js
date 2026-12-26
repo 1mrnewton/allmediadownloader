@@ -39,11 +39,18 @@ async function press({ browser, page }) {
  */
 const LAYOUTS = [
   [1, "/v/film late /v/a/index", 2, "/v/a/index"],
+  [1, "/v/film late /v/film_1", 2, "/v/film_1"],
+  [1, "/v/film-1 late /v/film-1_0", 2, "/v/film-1_0"],
+  [1, "/v/film-1 late /v/1/film-1", 2, "/v/1/film-1"],
+  [1, "/v/film-1 late /v/hls/film-1/2500/index", 2, "/v/hls/film-1/2500/index"],
+  [1, "/v/7 late /v/2500/7", 2, "/v/2500/7"],
   [1, "/v/film late //edge/x/film_720p", 2, "//edge/x/film_720p"],
   [2, "/lists/42 /hls/42/720p /hls/42/1080p", 3, "/lists/42"],
   [2, "/lists/42 /hls/42/720p late /hls/42/1080p", 3, "/lists/42"],
   [2, "/lists/42 /hls/42/1 late /hls/42/2", 3, "/hls/42/2"],
   [3, "/film /2500/film /5000/film", 3, "/5000/film"],
+  [3, "/film /hls/film/1 late /hls/film/2", 3, "/hls/film/2"],
+  [3, "/film /hls/film/1 /hls/film/2", 2, "/film"],
   [4, "/v/film //edge/2500/film", 2, "//edge/2500/film"],
   [4, "/v/index //edge/0/index", 2, "//edge/0/index"],
   [5, "/v/film /v/0", 2, "/v/film"],
@@ -55,6 +62,9 @@ const LAYOUTS = [
   [8, "/v/master /v/2500/master /v/5000/master", 3, "/v/5000/master"],
   [9, "/v/video-1 /v/720p", 2, "/v/720p"],
   [9, "/v/video-1 //edge/720p/index", 2, "//edge/720p/index"],
+  [9, "/v/video-1 /v/english/video-1", 2, "/v/english/video-1"],
+  [9, "/v/audio-1 //edge/audio-1/720p", 2, "//edge/audio-1/720p"],
+  [9, "/v/video1 /v/hls/video1 late /v/hls/video2", 2, "/v/hls/video2"],
   [9, "/v/track-1 /v/720p/index /v/track-2/index", 2, "/v/track-1"],
   [10, "/hls/1234 /hls/10", 2, "/hls/10"],
   [10, "/v/film /v/film_2500 late /v/film_2", 2, "/v/film_2"],
@@ -64,6 +74,7 @@ const LAYOUTS = [
   [13, "/v/cats //edge/x/dogs", 1, "/v/cats"],
   [14, "/v/film /v/720p/index late /v/1080p/index", 1, "/v/film"],
   [14, "/v/film /v/trailer/index", 1, "/v/film"],
+  [14, "/v/track-1 /v/hls/track-1 /v/hls/track-2", 1, "/v/track-1"],
   [15, "/v/film /v/film-2", 1, "/v/film"],
   [15, "/v/lesson-1 /v/lesson-1-extra", 1, "/v/lesson-1"],
   [15, "/v/film /v/film_1 late /v/film-2", 1, "/v/film"],
@@ -71,6 +82,7 @@ const LAYOUTS = [
   [16, "/hls/99 /hls/98", 1, "/hls/99"],
   [17, "/v/film late /v/en/film", 1, "/v/film"],
   [18, "/v/cats /v/dogs", 2, "/v/cats"],
+  [18, "/v/track-1 /v/cats /v/track-1/cats", 2, "/v/track-1"],
 ];
 
 describe("layouts that are not told apart", () => {
