@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 use super::{
     Actor, Entry, Phase, Run,
-    jobs::{remove_file_quietly, remove_if_empty},
+    jobs::{remove_file_quietly, remove_if_empty, remove_work_folder},
     progress::resume_update,
     save::Part,
 };
@@ -24,7 +24,7 @@ use crate::{
     choice::Offer,
     failure::{CRASHED, Data, RunFailure},
     media::{Facts, Plan, link_request},
-    naming::{Place, is_empty_file, next_dest, part_path, reserve_again, reserve_dest},
+    naming::{Place, is_empty_file, next_dest, part_path, reserve_again, reserve_dest, work_path},
     saved::{OnDisk, Saved},
     task::{Ended, Internal, JobTask, Lists},
 };
@@ -606,7 +606,13 @@ impl Actor {
             entry.rec.total = update.total;
             entry.rec.downloaded = update.downloaded;
             entry.rec.resume = update.resume;
+            // Of parts that were left by an earlier run, when this one ended
+            // before it had anything to do with them.
+            let useless = entry.rec.dest.clone().filter(|_| data == Data::Useless);
             self.save(id, Part::Progress).await;
+            if let Some(dest) = useless {
+                remove_work_folder(work_path(&dest, id)).await;
+            }
             if let Some(left) = left
                 && left.data != OnDisk::Away
             {

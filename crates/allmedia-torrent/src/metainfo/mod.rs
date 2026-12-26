@@ -41,8 +41,8 @@
 //! - **On disk** ([`Info::safe_path`]): what is plain is kept and every
 //!   other byte is written as `%XX`, so `Песня.mp3` in Windows-1251 is
 //!   `%CF%E5%F1%ED%FF.mp3`. That covers the bytes that are not UTF-8, `%`
-//!   itself and everything that would otherwise become a `_` (see
-//!   [Paths](#paths)), so nothing is lost: files whose names differ stay
+//!   itself and everything that would otherwise become a `_` or be dropped
+//!   (see [Paths](#paths)), so nothing is lost: files whose names differ stay
 //!   different files, and torrents whose names differ get a folder each.
 //!
 //! A `\` in such a name is not a separator. 0x5C is the second byte of many
@@ -71,7 +71,9 @@
 //! should reach the disk: characters Windows refuses (`< > : " | ? *`) and
 //! control characters become `_`, so do dots and spaces at the end of a
 //! name, and names Windows keeps for devices (`CON`, `NUL`, `COM1` ...) get
-//! a `_` in front. The rules are the same on every system. A torrent is
+//! a `_` in front. Invisible characters that set the direction of text are
+//! dropped, because they can make a program look like `photoexe.jpg`; what is
+//! shown still has them. The rules are the same on every system. A torrent is
 //! refused if two of its files would land on the same safe path, or if one
 //! file's path is a folder in another's ([`Error::PathConflict`]).
 //!

@@ -14,8 +14,8 @@
 //! knows its [`JobDetails::playlist`]. Lists inside lists are followed three
 //! deep, and one link becomes 10,000 jobs at most.
 //!
-//! Where a site serves the picture and the sound apart, or as an HLS stream,
-//! all of it is downloaded and then put together
+//! Where a site serves the picture and the sound apart, or as an HLS or DASH
+//! stream, all of it is downloaded and then put together
 //! ([`JobState::Finalizing`]). The media backends do that: Cutlass, which is
 //! part of the app, and an ffmpeg that is installed on the machine
 //! ([`CoreConfig::ffmpeg`]) for what Cutlass can't do. The job is one

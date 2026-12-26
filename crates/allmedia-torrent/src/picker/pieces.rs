@@ -1,5 +1,6 @@
 //! Which block to ask which peer for.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use super::doubt::{Doubt, Sharing};
 use super::order::{Fit, Key, Order, Stage, Walk};
 use super::random::shuffled;
 use super::rate::Rate;
+use super::reach::{Reach, Standing};
 use super::selection::{Files, Priority};
 use crate::Info;
 use crate::peer::{BLOCK_SIZE, Bitfield, Block};
@@ -108,6 +110,8 @@ impl Table {
 /// What there is to know about a peer.
 #[derive(Debug)]
 struct Peer {
+    /// Where it is in [`Reach`].
+    place: usize,
     pieces: Bitfield,
     /// It joined with every piece, so [`Picker::seeds`] counts it.
     is_seed: bool,
@@ -116,7 +120,8 @@ struct Peer {
     choking: bool,
     allowed: BTreeSet<u32>,
     suggested: Vec<u32>,
-    /// Pieces it is not asked for until the time given.
+    /// Pieces it is not asked for until the time given, which is in
+    /// [`Picker::avoided`] as well.
     avoid: BTreeMap<u32, Duration>,
     requests: BTreeSet<Block>,
     /// Pieces that come from this peer only.
@@ -144,8 +149,9 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(pieces: Bitfield) -> Self {
+    fn new(place: usize, pieces: Bitfield) -> Self {
         Self {
+            place,
             is_seed: pieces.is_all(),
             pieces,
             interesting: 0,
@@ -168,15 +174,22 @@ impl Peer {
     }
 
     /// True if the piece may be asked for, if the peer has it.
-    fn may_ask(&self, index: u32, now: Duration) -> bool {
-        (!self.choking || self.allowed.contains(&index))
-            && self.avoid.get(&index).is_none_or(|until| *until <= now)
+    fn may_ask(&self, index: u32) -> bool {
+        (!self.choking || self.allowed.contains(&index)) && !self.avoid.contains_key(&index)
     }
 
     /// False while nothing at all is to be asked of the peer.
-    fn is_usable(&self, now: Duration) -> bool {
-        let avoided = self.avoid.values().filter(|until| **until > now);
-        !self.banned && avoided.count() < AVOID_LIMIT
+    fn is_usable(&self) -> bool {
+        !self.banned && self.avoid.len() < AVOID_LIMIT
+    }
+
+    /// What [`Reach`] has to know. `None` while nothing is to be asked of it.
+    fn standing(&self) -> Option<Standing> {
+        self.is_usable().then(|| Standing {
+            choking: self.choking,
+            answers: self.answers == Some(true),
+            sharing: Sharing::new(self.probation, self.failures, None),
+        })
     }
 
     /// True if a request for a block of the piece is open.
@@ -208,8 +221,8 @@ impl Peer {
     }
 
     /// True if the peer can be asked for the piece.
-    fn can_send(&self, index: u32, now: Duration) -> bool {
-        self.pieces.get(index) && self.may_ask(index, now) && self.is_usable(now)
+    fn can_send(&self, index: u32) -> bool {
+        self.pieces.get(index) && self.may_ask(index) && self.is_usable()
     }
 }
 
@@ -248,12 +261,19 @@ pub struct Picker {
     /// What no peer has been named for yet.
     suspicions: Vec<Suspicion>,
     peers: BTreeMap<PeerKey, Peer>,
+    /// What there is in `peers`, for questions about all of them. Whatever
+    /// changes there is [told](Self::tell) or changed here as well.
+    reach: Reach,
+    /// When which peer may be asked for which piece again.
+    avoided: BTreeSet<(Duration, PeerKey, u32)>,
     /// Peers that sent a bad piece, also those that have left: blocks of
     /// theirs may still be in pieces that are not complete.
     banned: BTreeSet<PeerKey>,
     /// Requests that were closed and have not been cancelled yet.
     closed: Vec<(PeerKey, Block)>,
     looked: u64,
+    /// What [`next`](Self::next) went through apart from pieces.
+    other_steps: u64,
 }
 
 impl Picker {
@@ -308,9 +328,12 @@ impl Picker {
             doubts: BTreeMap::new(),
             suspicions: Vec::new(),
             peers: BTreeMap::new(),
+            reach: Reach::new(count),
+            avoided: BTreeSet::new(),
             banned: BTreeSet::new(),
             closed: Vec::new(),
             looked: 0,
+            other_steps: 0,
         };
         picker.apply_files();
         Ok(picker)
@@ -392,10 +415,12 @@ impl Picker {
     pub fn join(&mut self, peer: PeerKey, pieces: Bitfield) {
         self.leave(peer);
         self.count_holder(&pieces, true);
-        let mut new = Peer::new(pieces);
+        let mut new = Peer::new(self.reach.join(), pieces);
+        self.reach.hold(new.place, &new.pieces, new.is_seed, true);
         new.interesting = self.count_interesting(&new.pieces);
         new.banned = self.banned.contains(&peer);
         self.peers.insert(peer, new);
+        self.tell(peer);
     }
 
     /// The peer has said which pieces it has, all at once
@@ -410,6 +435,8 @@ impl Picker {
         known.interesting = interesting;
         known.walk.restart(known.probation > 0);
         let before = std::mem::replace(&mut known.pieces, pieces.clone());
+        self.reach.hold(known.place, &before, was_seed, false);
+        self.reach.hold(known.place, &pieces, known.is_seed, true);
         self.uncount_holder(&before, was_seed);
         self.count_holder(&pieces, true);
     }
@@ -424,6 +451,7 @@ impl Picker {
             return;
         }
         known.interesting += u32::from(missing);
+        self.reach.hold_one(known.place, index, true);
         self.refile(index, |piece| piece.holders += 1);
         // For this peer the piece is new, even where it did not move.
         if let Some(key) = self.table.key(index)
@@ -438,6 +466,7 @@ impl Picker {
         self.release_all(peer);
         if let Some(gone) = self.peers.remove(&peer) {
             self.uncount_holder(&gone.pieces, gone.is_seed);
+            self.forget_place(peer, &gone);
             // Without any of the peers there is nobody left to clear.
             let peers = &self.peers;
             self.suspicions
@@ -454,6 +483,7 @@ impl Picker {
         if let Some(known) = self.peers.get_mut(&peer) {
             known.choking = true;
         }
+        self.tell(peer);
         for block in dropped {
             self.release(peer, *block);
         }
@@ -464,6 +494,7 @@ impl Picker {
         if let Some(known) = self.peers.get_mut(&peer) {
             known.choking = false;
         }
+        self.tell(peer);
     }
 
     /// We may ask the peer for piece `index` even while it chokes us.
@@ -472,6 +503,7 @@ impl Picker {
             && known.allowed.len() < ALLOWED_LIMIT
         {
             known.allowed.insert(index);
+            self.reach.allow(known.place, index, true);
         }
     }
 
@@ -531,14 +563,12 @@ impl Picker {
     /// [`to_cancel`](Self::to_cancel).
     pub fn next(&mut self, peer: PeerKey, how_many: usize, now: Duration) -> Vec<Block> {
         let mut blocks = Vec::new();
-        if let Some(known) = self.peers.get_mut(&peer) {
-            known.avoid.retain(|_, until| *until > now);
-        }
+        self.end_avoiding(now);
         while blocks.len() < how_many {
             let before = blocks.len();
             if let Some(index) = self.choose(peer, now) {
                 self.ask_free(peer, index, how_many, now, &mut blocks);
-            } else if let Some((index, most)) = self.choose_again(peer, now) {
+            } else if let Some((index, most)) = self.choose_again(peer) {
                 self.ask_again(peer, index, most, how_many, &mut blocks);
             }
             if blocks.len() == before {
@@ -563,22 +593,22 @@ impl Picker {
 
     /// The best piece with a free block for the peer.
     fn choose(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
-        if !self.peers.get(&peer)?.is_usable(now) {
+        if !self.peers.get(&peer)?.is_usable() {
             return None;
         }
-        self.choose_own(peer, now)
-            .or_else(|| self.choose_shared(peer, now))
+        self.choose_own(peer)
+            .or_else(|| self.choose_shared(peer))
             .or_else(|| self.take_over(peer, now))
     }
 
     /// A piece that comes from this peer only and is not finished.
-    fn choose_own(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
+    fn choose_own(&mut self, peer: PeerKey) -> Option<u32> {
         let known = self.peers.get(&peer)?;
         self.looked += known.own.len() as u64;
         let open = known.own.iter().copied().filter(|index| {
             self.begun.get(index).is_some_and(Begun::has_free)
                 && self.table.is_wanted(*index)
-                && known.may_ask(*index, now)
+                && known.may_ask(*index)
         });
         // The first of equals, which was begun first.
         open.min_by_key(|index| {
@@ -590,7 +620,7 @@ impl Picker {
 
     /// The first piece in the order for this peer. One on probation gets
     /// only those that nobody has begun.
-    fn choose_shared(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
+    fn choose_shared(&mut self, peer: PeerKey) -> Option<u32> {
         let (table, looked) = (&self.table, &mut self.looked);
         let known = self.peers.get_mut(&peer)?;
         let first = if known.probation > 0 {
@@ -603,7 +633,7 @@ impl Picker {
             let keys = known
                 .allowed
                 .iter()
-                .filter(|index| known.pieces.get(**index) && known.may_ask(**index, now))
+                .filter(|index| known.pieces.get(**index) && known.may_ask(**index))
                 .filter_map(|index| table.key(*index))
                 .filter(|key| (first..Stage::Asked).contains(&key.stage));
             return keys.min().map(|key| key.index);
@@ -616,12 +646,12 @@ impl Picker {
             suggested,
             ..
         } = known;
-        // Of `avoid` only what still holds is left.
         let fit = |index| match (pieces.get(index), avoid.contains_key(&index)) {
             (false, _) => Fit::Lacks,
             (true, true) => Fit::NotNow,
             (true, false) => Fit::Yes,
         };
+        self.other_steps += walk.catch_up(&self.order, |index| pieces.get(index));
         let best = walk.find(&self.order, Some(Stage::Asked), looked, fit)?;
         if table.mode == Mode::Sequential {
             return Some(best.index);
@@ -638,10 +668,10 @@ impl Picker {
     fn take_over(&mut self, peer: PeerKey, now: Duration) -> Option<u32> {
         let known = self.peers.get(&peer)?;
         let sharing = known.sharing(&self.begun);
-        let mut looked = 0;
+        let (mut looked, compared) = (0, Cell::new(0));
         let mut look = |index: &u32| {
             looked += 1;
-            known.pieces.get(*index) && known.may_ask(*index, now)
+            known.pieces.get(*index) && known.may_ask(*index)
         };
         // Nobody is asked for any of it. Once it has gone from hand to hand,
         // it is left alone for a while: whoever has it may come back, and
@@ -663,7 +693,7 @@ impl Picker {
                     && !self
                         .peers
                         .get(&owner)
-                        .is_some_and(|owner| owner.can_send(*index, now))
+                        .is_some_and(|owner| owner.can_send(*index))
             })
         };
         let owned = self.owned.iter().copied();
@@ -678,12 +708,8 @@ impl Picker {
         if found.is_none() && known.probation > 0 {
             let may_add = |index: &u32| sharing.allows(*index, self.doubts.get(index));
             let others_can = |index: u32| {
-                self.peers.values().any(|other| {
-                    other.can_send(index, now)
-                        && other
-                            .sharing(&self.begun)
-                            .allows(index, self.doubts.get(&index))
-                })
+                compared.set(compared.get() + self.reach.steps());
+                self.reach.has(index, self.doubts.get(&index), false)
             };
             found = self
                 .order
@@ -732,6 +758,7 @@ impl Picker {
                 .find(|index| look(index) && is_slow(index) && !known.is_asked(*index));
             if let Some(index) = found {
                 self.looked += looked;
+                self.other_steps += compared.get();
                 let guessed = known.best_speed == 0;
                 self.doubts.entry(index).or_default().guessed |= guessed;
                 self.take_from_slow(index, peer, now);
@@ -739,6 +766,7 @@ impl Picker {
             }
         }
         self.looked += looked;
+        self.other_steps += compared.get();
         if let Some(index) = found
             && start_over
         {
@@ -750,18 +778,22 @@ impl Picker {
     /// In the endgame, the best piece of which a block can be asked from
     /// this peer as well, and from how many peers at most, this one included.
     /// One on probation may share only what is open.
-    fn choose_again(&mut self, peer: PeerKey, now: Duration) -> Option<(u32, usize)> {
+    fn choose_again(&mut self, peer: PeerKey) -> Option<(u32, usize)> {
         if !self.is_endgame() {
             return None;
         }
         let known = self.peers.get_mut(&peer)?;
-        if !known.is_usable(now) {
+        if !known.is_usable() {
             return None;
         }
         let mut walk = std::mem::replace(&mut known.walk, Walk::new());
-        let mut looked = 0;
-        let found = self.find_again(peer, now, &mut walk, &mut looked);
+        if !known.choking {
+            self.other_steps += walk.catch_up(&self.order, |index| known.pieces.get(index));
+        }
+        let (mut looked, compared) = (0, Cell::new(0));
+        let found = self.find_again(peer, &mut walk, &mut looked, &compared);
         self.looked += looked;
+        self.other_steps += compared.get();
         if let Some(known) = self.peers.get_mut(&peer) {
             known.walk = walk;
         }
@@ -771,13 +803,13 @@ impl Picker {
     fn find_again(
         &self,
         peer: PeerKey,
-        now: Duration,
         walk: &mut Walk,
         looked: &mut u64,
+        compared: &Cell<u64>,
     ) -> Option<(u32, usize)> {
         let known = self.peers.get(&peer)?;
         let sharing = known.sharing(&self.begun);
-        let most = |index: u32| self.most_asked(known, index, now);
+        let most = |index: u32| self.most_asked(known, index, compared);
         let can_ask = |index: u32| {
             sharing.allows(index, self.doubts.get(&index))
                 && self.begun.get(&index).is_some_and(|begun| {
@@ -789,7 +821,7 @@ impl Picker {
             let keys = known
                 .allowed
                 .iter()
-                .filter(|index| known.pieces.get(**index) && known.may_ask(**index, now))
+                .filter(|index| known.pieces.get(**index) && known.may_ask(**index))
                 .filter_map(|index| self.table.key(*index))
                 .filter(|key| can_ask(key.index));
             return keys.min().map(|key| (key.index, most(key.index)));
@@ -811,14 +843,10 @@ impl Picker {
     /// peers that never answer could take all places again and again. One of
     /// which nobody knows yet whether it answers leaves the place to those
     /// that do, if there are any.
-    fn most_asked(&self, known: &Peer, index: u32, now: Duration) -> usize {
-        let doubt = self.doubts.get(&index);
+    fn most_asked(&self, known: &Peer, index: u32, compared: &Cell<u64>) -> usize {
         let has_better = || {
-            self.peers.values().any(|other| {
-                other.answers == Some(true)
-                    && other.can_send(index, now)
-                    && other.sharing(&self.begun).allows(index, doubt)
-            })
+            compared.set(compared.get() + self.reach.steps());
+            self.reach.has(index, self.doubts.get(&index), true)
         };
         match known.answers {
             Some(true) => MOST_ASKED,
@@ -843,6 +871,7 @@ impl Picker {
         };
         let sharing = known.sharing(&self.begun);
         let begun = self.begun.entry(index).or_insert_with(|| {
+            self.reach.begin(index, true);
             let mut begun = Begun::new(index, size, now);
             if !sharing.allows(index, self.doubts.get(&index)) {
                 begun.owner = Some(peer);
@@ -852,7 +881,8 @@ impl Picker {
             begun
         });
         if known.probation > 0 && begun.owner.is_none() {
-            known.shared = Some(index);
+            let before = known.shared.replace(index);
+            self.reach.share(known.place, before, known.shared);
         }
         while blocks.len() < how_many
             && let Some(block) = begun.ask_free(peer)
@@ -878,7 +908,8 @@ impl Picker {
             return;
         };
         if known.probation > 0 {
-            known.shared = Some(index);
+            let before = known.shared.replace(index);
+            self.reach.share(known.place, before, known.shared);
         }
         while blocks.len() < how_many
             && let Some(block) = begun.ask_again(peer, most)
@@ -902,10 +933,14 @@ impl Picker {
         };
         known.speed.add(u64::from(block.length), now);
         known.best_speed = known.best_speed.max(known.speed.per_second(now));
-        known.answers = Some(true);
+        let is_news = known.answers.replace(true) != Some(true);
         let was_open = known.requests.remove(&block);
         let on_probation = known.probation > 0;
-        if known.banned || !self.is_missing(index) {
+        let is_banned = known.banned;
+        if is_news {
+            self.tell(peer);
+        }
+        if is_banned || !self.is_missing(index) {
             return Received::Unwanted;
         }
 
@@ -917,6 +952,7 @@ impl Picker {
                 return Received::Unwanted;
             }
             self.begun.insert(index, begun);
+            self.reach.begin(index, true);
         }
         let Some(begun) = self.begun.get_mut(&index) else {
             return Received::Unwanted;
@@ -950,12 +986,14 @@ impl Picker {
             // It crossed our cancel.
             return;
         }
-        if let Some(known) = self.peers.get_mut(&peer) {
-            if known.choking {
-                known.allowed.remove(&block.index);
-            } else {
-                known.avoid.insert(block.index, now + AVOID_FOR);
-            }
+        let Some(known) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        if known.choking {
+            known.allowed.remove(&block.index);
+            self.reach.allow(known.place, block.index, false);
+        } else {
+            self.avoid(peer, block.index, now + AVOID_FOR);
         }
     }
 
@@ -969,9 +1007,38 @@ impl Picker {
         let was_open = self.release(peer, block);
         if was_open && let Some(known) = self.peers.get_mut(&peer) {
             known.answers = Some(false);
-            known.avoid.insert(block.index, now + AVOID_FOR);
+            self.avoid(peer, block.index, now + AVOID_FOR);
         }
         was_open
+    }
+
+    /// The peer is not asked for piece `index` before the time `until`.
+    fn avoid(&mut self, peer: PeerKey, index: u32, until: Duration) {
+        let Some(known) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        if let Some(before) = known.avoid.insert(index, until) {
+            self.avoided.remove(&(before, peer, index));
+        }
+        self.avoided.insert((until, peer, index));
+        self.reach.avoid(known.place, index, true);
+        self.tell(peer);
+    }
+
+    /// Lets every peer be asked again for what it was not to be asked for
+    /// until `now`.
+    fn end_avoiding(&mut self, now: Duration) {
+        while let Some(&(until, peer, index)) = self.avoided.first()
+            && until <= now
+        {
+            self.avoided.pop_first();
+            self.other_steps += 1;
+            if let Some(known) = self.peers.get_mut(&peer) {
+                known.avoid.remove(&index);
+                self.reach.avoid(known.place, index, false);
+            }
+            self.tell(peer);
+        }
     }
 
     // Pieces that are complete.
@@ -1012,6 +1079,7 @@ impl Picker {
             {
                 peer.probation -= 1;
                 if peer.probation == 0 {
+                    self.tell(*sender);
                     self.trust(&BTreeSet::from([*sender]));
                 }
             }
@@ -1043,6 +1111,7 @@ impl Picker {
             if let Some(peer) = self.peers.get_mut(bad) {
                 peer.banned = true;
             }
+            self.tell(*bad);
             self.clear_others(*bad);
         } else if senders.is_disjoint(&self.banned) {
             for sender in &senders {
@@ -1051,6 +1120,7 @@ impl Picker {
                     peer.probation = peer.failures;
                     peer.walk.restart(true);
                 }
+                self.tell(*sender);
             }
             self.doubts.entry(index).or_default().failed += 1;
             failed.suspects = senders.iter().copied().collect();
@@ -1065,9 +1135,8 @@ impl Picker {
     /// Peer `bad` has been named. Whatever failed with a block from it
     /// speaks no longer against the other senders, nor against the piece.
     fn clear_others(&mut self, bad: PeerKey) {
-        let explained = self
-            .suspicions
-            .extract_if(.., |suspicion| suspicion.senders.contains(&bad));
+        let is_explained = |suspicion: &mut Suspicion| suspicion.senders.contains(&bad);
+        let explained: Vec<_> = self.suspicions.extract_if(.., is_explained).collect();
         let mut trusted = BTreeSet::new();
         for Suspicion { index, senders } in explained {
             if let Some(doubt) = self.doubts.get_mut(&index) {
@@ -1081,6 +1150,7 @@ impl Picker {
                     }
                     peer.probation = peer.probation.saturating_sub(1);
                 }
+                self.tell(sender);
             }
         }
         self.trust(&trusted);
@@ -1163,6 +1233,14 @@ impl Picker {
         self.looked
     }
 
+    /// Everything that all calls of [`next`](Self::next) have gone through so
+    /// far, one by one: the pieces [looked at](Self::looked_at), the changes
+    /// among them since the peer was asked last, and the other peers, of which
+    /// it takes 512 at a time. For watching what they cost.
+    pub fn steps(&self) -> u64 {
+        self.looked + self.other_steps
+    }
+
     // Keeping the parts in step.
 
     fn piece_count(&self) -> u32 {
@@ -1236,15 +1314,29 @@ impl Picker {
         if let Some(after) = after {
             self.order.insert(after);
         }
-        let holders = self.peers.values_mut();
-        for peer in holders.filter(|peer| peer.pieces.get(index)) {
-            if let Some(before) = &before {
-                peer.walk.withdraw(before);
-            }
-            if let Some(after) = after {
-                peer.walk.offer(after);
-            }
+    }
+
+    /// Tells `reach` what the peer may be asked for now.
+    fn tell(&mut self, peer: PeerKey) {
+        if let Some(known) = self.peers.get(&peer) {
+            self.reach.stand(known.place, known.standing());
         }
+    }
+
+    /// Takes the peer out of `reach`, and what it was not to be asked for out
+    /// of `avoided`.
+    fn forget_place(&mut self, peer: PeerKey, gone: &Peer) {
+        let place = gone.place;
+        self.reach.hold(place, &gone.pieces, gone.is_seed, false);
+        for index in &gone.allowed {
+            self.reach.allow(place, *index, false);
+        }
+        for (index, until) in &gone.avoid {
+            self.avoided.remove(&(*until, peer, *index));
+            self.reach.avoid(place, *index, false);
+        }
+        self.reach.share(place, gone.shared, None);
+        self.reach.leave(place);
     }
 
     /// Makes the whole order anew.
@@ -1377,6 +1469,7 @@ impl Picker {
     /// Takes a piece out of those that are begun.
     fn forget(&mut self, index: u32) -> Option<Begun> {
         let begun = self.begun.remove(&index)?;
+        self.reach.begin(index, false);
         if let Some(owner) = begun.owner {
             self.owned.remove(&index);
             if let Some(owner) = self.peers.get_mut(&owner) {
@@ -1408,7 +1501,8 @@ pub enum Received {
 /// What [`Picker::failed`] says about the peers a bad piece came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Failed {
-    /// The peer that sent the whole piece. It is broken or hostile.
+    /// The peer that sent the whole piece. It is broken or hostile. It is
+    /// named again for each other piece it had sent by then.
     pub bad: Option<PeerKey>,
     /// The peers that sent the piece together. Most of them are probably
     /// good. They get whole pieces to themselves until that is settled, and
@@ -1455,3 +1549,193 @@ impl fmt::Display for PickerError {
 }
 
 impl std::error::Error for PickerError {}
+
+#[cfg(test)]
+mod tests {
+    use super::super::random::Random;
+    use super::*;
+    use crate::bencode::Item;
+
+    const PIECES: u32 = 24;
+
+    fn picker(seed: u64) -> Picker {
+        let piece = i64::from(2 * BLOCK_SIZE);
+        let info = Item::dict([
+            ("length", Item::from(i64::from(PIECES) * piece)),
+            ("name", Item::from("test")),
+            ("piece length", Item::from(piece)),
+            ("pieces", Item::from(vec![0; PIECES as usize * 20])),
+        ]);
+        let info = Info::from_bytes(&info.encode()).expect("a torrent");
+        Picker::new(&info, &Bitfield::none(PIECES), seed).expect("a picker")
+    }
+
+    impl Picker {
+        /// What [`Reach::has`] is to say about a piece that is begun, found by
+        /// going through the peers.
+        fn has_peer_for(&self, index: u32, answering: bool) -> bool {
+            self.peers.values().any(|peer| {
+                let sharing = peer.sharing(&self.begun);
+                peer.can_send(index)
+                    && sharing.allows(index, self.doubts.get(&index))
+                    && (peer.answers == Some(true) || !answering)
+            })
+        }
+
+        /// What the walk of a peer is to find in a stage before `end`, by
+        /// going through the order.
+        fn first_for(&self, peer: &Peer, end: Option<Stage>) -> Option<u32> {
+            let from = if peer.probation > 0 {
+                Stage::Untouched
+            } else {
+                Stage::Begun
+            };
+            let stages = [Stage::Begun, Stage::Untouched, Stage::Asked];
+            let stages = stages
+                .into_iter()
+                .filter(|stage| *stage >= from && end.is_none_or(|end| *stage < end));
+            let mut keys = stages.flat_map(|stage| self.order.in_stage(stage));
+            keys.find(|key| peer.pieces.get(key.index) && !peer.avoid.contains_key(&key.index))
+                .map(|key| key.index)
+        }
+
+        /// Compares all that is kept, and what is chosen for `peer`.
+        fn check(&mut self, peer: PeerKey) {
+            for index in self.begun.keys() {
+                for answering in [false, true] {
+                    let doubt = self.doubts.get(index);
+                    let answer = self.reach.has(*index, doubt, answering);
+                    assert_eq!(answer, self.has_peer_for(*index, answering), "{index}");
+                }
+            }
+            for peer in self.peers.values() {
+                let mut walk = peer.walk.clone();
+                walk.catch_up(&self.order, |index| peer.pieces.get(index));
+                let found = walk.find(&self.order, None, &mut 0, |index| {
+                    if !peer.pieces.get(index) {
+                        Fit::Lacks
+                    } else if peer.avoid.contains_key(&index) {
+                        Fit::NotNow
+                    } else {
+                        Fit::Yes
+                    }
+                });
+                assert_eq!(found.map(|key| key.index), self.first_for(peer, None));
+            }
+            // The others have to catch up with more than one change.
+            if let Some(known) = self.peers.get(&peer)
+                && !known.choking
+            {
+                let first = self.first_for(known, Some(Stage::Asked));
+                assert_eq!(self.choose_shared(peer), first);
+            }
+        }
+    }
+
+    fn some_pieces(random: &mut Random) -> Bitfield {
+        let part = random.below(6);
+        let mut pieces = Bitfield::none(PIECES);
+        for index in 0..PIECES {
+            if random.below(4) < part {
+                pieces.set(index);
+            }
+        }
+        pieces
+    }
+
+    /// Something that happens to a peer, or that it does.
+    fn event(picker: &mut Picker, peer: PeerKey, random: &mut Random, now: Duration) {
+        let open: Vec<Block> = picker.requested(peer).collect();
+        let index = random.below(u64::from(PIECES)) as u32;
+        let count = open.len() as u64;
+        let block = open.get(random.below(count) as usize).copied();
+        match random.below(24) {
+            0..=6 => {
+                let how_many = 1 + random.below(6) as usize;
+                picker.next(peer, how_many, now);
+            }
+            7..=14 => {
+                let sent = match random.below(5) {
+                    0 | 1 => open,
+                    // A late one, or one that it was never asked for.
+                    2 => vec![Block {
+                        index,
+                        begin: random.below(2) as u32 * BLOCK_SIZE,
+                        length: BLOCK_SIZE,
+                    }],
+                    _ => Vec::new(),
+                };
+                for block in sent.into_iter().chain(block) {
+                    let received = picker.received(peer, block, now);
+                    if !matches!(received, Received::New { complete: true, .. }) {
+                        continue;
+                    }
+                    // Every fourth piece is bad, and all pieces of some peers.
+                    if random.below(4) == 0 || peer.0.is_multiple_of(5) {
+                        picker.failed(block.index);
+                    } else {
+                        picker.verified(block.index);
+                    }
+                }
+            }
+            15 => {
+                picker.choked(peer, if random.below(3) == 0 { &[] } else { &open });
+            }
+            16 | 17 => picker.unchoked(peer),
+            18 => {
+                if let Some(block) = block {
+                    picker.timed_out(peer, block, now);
+                }
+            }
+            19 => {
+                if let Some(block) = block {
+                    picker.rejected(peer, block, now);
+                }
+            }
+            20 => picker.allowed_fast(peer, index),
+            21 => picker.have(peer, index),
+            22 => {
+                if random.below(4) == 0 {
+                    let pieces = some_pieces(random);
+                    picker.set_pieces(peer, pieces);
+                } else {
+                    picker.set_sequential(random.below(2) == 0);
+                }
+            }
+            _ => picker.leave(peer),
+        }
+    }
+
+    #[test]
+    fn what_is_kept_says_what_going_through_everything_says() {
+        let few = (0..400).map(|seed| (seed, 3));
+        let more = (0..50).flat_map(|seed| [8, 80].map(|peers| (seed, peers)));
+        for (seed, peers) in few.chain(more) {
+            let mut random = Random::new(seed);
+            let mut picker = picker(seed);
+            for index in 0..PIECES / (1 + seed as u32 % 2) {
+                // These have gone from hand to hand.
+                let doubt = picker.doubts.entry(index).or_default();
+                (0..3).for_each(|_| doubt.pass());
+            }
+            let mut now = Duration::from_secs(1);
+            for _ in 0..400 {
+                let peer = PeerKey(random.below(peers));
+                if picker.peers.contains_key(&peer) {
+                    event(&mut picker, peer, &mut random, now);
+                } else {
+                    // Some of them were named in an earlier life.
+                    let pieces = some_pieces(&mut random);
+                    picker.join(peer, pieces);
+                    picker.unchoked(peer);
+                }
+                now += Duration::from_millis(random.below(1000));
+                picker.check(peer);
+            }
+            for peer in picker.peers.keys().copied().collect::<Vec<_>>() {
+                picker.leave(peer);
+            }
+            assert!(picker.avoided.is_empty() && picker.reach.is_empty());
+        }
+    }
+}

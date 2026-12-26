@@ -62,17 +62,20 @@ the core from M2, and M6 is independent enough to start any time after M2.
 - [x] Speed and time left hold steady on a steady transfer
 
 **Found by the second end-to-end test** (2026-12-25):
-- [ ] A finished download never replaces a file that appeared at its place meanwhile, and two downloads started together never share a partial file
-- [ ] A server that refuses extra connections with 403 is treated like one that says 429 or 503, not as an expired link. Done for two and more; a server that allows a single one is still given up at the first request
+- [x] A finished download never replaces a file that appeared at its place meanwhile, and two downloads started together never share a partial file
+- [x] A server that refuses extra connections with 403 is treated like one that says 429 or 503, not as an expired link, also when it allows a single one
 - [x] A download that cannot fit on the disk says so before it starts
 - [ ] File names from the server are read in every usual form, and a name cannot hide its real extension with text-direction characters. Done in the accelerator; names encoded inside a plain `filename=` and the second reader the cloud links use are open
 - [x] The time left follows a change of speed within seconds
 
 **Found by the third and fourth end-to-end tests** (2026-12-25):
-- [ ] A server that answers `If-Range` with the whole file although nothing changed (GitLab's release files), or that sends another ETag with every reply, can be downloaded from
-- [ ] After an expired link is refreshed, the download goes on with all its connections
+- [x] A server that answers `If-Range` with the whole file although nothing changed (GitLab's release files), or that sends another ETag with every reply, can be downloaded from
+- [x] After an expired link is refreshed, the download goes on with all its connections
 - [ ] Every header given with a link stays with the link's own site when a redirect leads elsewhere
 - [ ] Each part of a file travels over a connection of its own, also where the server speaks HTTP/2
+
+**Found by the fifth to seventh end-to-end tests** (2026-12-26):
+- [ ] A file that a server keeps packed (`Content-Encoding`) is saved whole and as the server has it
 
 ## M2 Core + desktop window ✅
 
@@ -99,7 +102,10 @@ both SHA-256 sums matched the official ones.
 - [x] Pause all and Resume all say when a download refused
 
 **Found by the second end-to-end test** (2026-12-25):
-- [ ] `amd` exits with an error whenever the file is not complete, says at once what it is doing, and its messages name the file, the folder and the next step
+- [x] `amd` exits with an error whenever the file is not complete, says at once what it is doing, and its messages name the file, the folder and the next step
+
+**Found by the fifth to seventh end-to-end tests** (2026-12-26):
+- [ ] Removing a download with its files deletes only the file it made, never one the user put in its place later
 
 ## M3 Extractors I 🚧
 
@@ -134,11 +140,11 @@ projects are used only as a reference for how a site works.
 - [x] `allmedia-core` runs every new link through the extractors: page → pick format (`CoreConfig::format`) → engine; plain files download as before. Re-extracts on resume, so expired media links refresh
 - [x] Clear failures for streams-only media and pages without media
 - [x] DRM is reported: a stream whose manifest names Widevine, FairPlay or PlayReady, and every link to a film and TV streaming service, answer "DRM-protected" and offer nothing to download
-- [ ] Add flow: a "Finding media" row appears at once (done), then a format sheet (presets first, full list on demand)
+- [x] Add flow: a "Finding media" row appears at once, then a format sheet (presets first, full list on demand)
 - [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
 - [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
-- [x] Playlists / folders expand into one job per entry. Choosing which entries comes with the format sheet; `amd get` takes one file and says so
+- [x] Playlists / folders expand into one job per entry. Choosing which entries: the core can (done), one sheet for several videos follows; `amd get` takes one file and says so
 - [x] A page with several videos offers each of them, not one video in several qualities, and downloads each
 - [x] Pages in other encodings than UTF-8 give readable titles
 - [x] A page the server sends as an attachment is saved as the file it is
@@ -167,13 +173,13 @@ and the details pane, settings and tray (M7) are built to the same design.
 
 - [x] Tokens for a dark and a light theme that follow the system setting; the bundled typeface; a test that recomputes every contrast pair
 - [x] The old look is gone everywhere: violet accent, gradients, glow, window blur, cards
-- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built, with the reason of a failure in a row; open are the place in the queue, the finish time, a scrollbar and the real ranges in the segment bar
+- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built, with the reason of a failure in a row; open are a scrollbar in the list and the real ranges in the segment bar
 - [x] Icons redrawn as one 16 px outline set, plus the 12 px state marks
 - [x] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring, with a gallery (`cargo run -p allmedia-desktop --example widgets`)
 - [ ] Rows can be selected and have a menu (done); removing asks first when it deletes data, in every case
 - [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar. The list, the sidebar, the toolbar, the dialogs and the menu bar work; the sheets follow
 - [x] Closing the window, quitting and a failed start behave as designed
-- [ ] The core supplies what the rows show: ranges on disk, source host, chosen format, queue position, times, error kinds (done), free disk space
+- [ ] The core supplies what the rows show. Source host, chosen format, queue position, times and error kinds are there (done); open are the ranges on disk, the free disk space and "no network" for the app as a whole
 
 **Done when:** the reviewer's checklist at the end of the design system
 passes on the running app, in both themes.
@@ -184,14 +190,15 @@ passes on the running app, in both themes.
 - [x] `allmedia-hls`: HLS playlist parser (master and media playlists, keys and protection), no I/O
 - [x] `allmedia-dash`: DASH manifest parser, no I/O
 - [x] HLS and DASH fetchers (parallel segments, AES-128 HLS)
-- [ ] HLS, DASH and separate picture and sound download as one file through the core. HLS and separate files do (done); DASH follows
+- [x] HLS, DASH and separate picture and sound download as one file through the core
+- [ ] A stream behaves like a file: its percentage, size and time left can be trusted, it keeps to the speed limit from the start, and a pause keeps what is on disk
 - [x] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A)
 - [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg (done); "Needs ffmpeg" when it's missing (§7.5.1): the failure says so, the help for installing it follows
 - [x] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
 - [ ] What the suite found in the Cutlass backend: HEVC named so that Apple's players open it, the shape of the pixels, a picture stored on its side, titles
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
 - [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens. A watch page is read and every refusal is told apart (done). Asking for the video's links is on hold: the site answers with a sign-in demand
-- [x] Sites from M3 that needed merging or streams switched on: X, Bluesky, Reddit, Pinterest and Instagram offer the qualities inside their streams. A quality only a DASH manifest has waits for DASH in the core
+- [x] Sites from M3 that needed merging or streams switched on: X, Bluesky, Reddit, Pinterest and Instagram offer the qualities inside their HLS streams
 - [ ] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
 
 **Done when:** YouTube up to 4K and the HLS/DASH sites download and play,
@@ -238,14 +245,15 @@ Written from scratch on tokio (§9). Likely split in two:
 - [x] HTTP and UDP trackers
 - [x] Peer wire protocol, extension protocol, fast extension
 - [x] Piece picker (rarest first, endgame, sequential); SHA-1 checks and multi-file storage
-- [ ] Choking and upload slots
-- [ ] Torrents as a job kind in the core; file selection in the UI
+- [x] Choking and upload slots
+- [x] A session that downloads and seeds with peers from trackers, resumes, and limits its connections
+- [ ] Torrents as a job kind in the core; file selection in the UI (the sheet is built, not joined to the app yet)
 
 **M6b: trackerless + extras**
 - [x] DHT (BEP 5); its nodes can be saved and handed back at the next start
-- [ ] Magnet metadata from peers (BEP 9)
-- [ ] PEX, web seeds
-- [ ] Seed ratio / time limits, port setting, per-torrent speed limits
+- [ ] Magnet metadata from peers (BEP 9). The library is built; the session uses it next
+- [ ] PEX, web seeds. Peer exchange is built; the session uses it next. Web seeds are open
+- [ ] Seed ratio / time limits, port setting, per-torrent speed limits. The session has them; the settings and the app use them next
 - [ ] `magnet:` and `.torrent` handlers
 
 **Done when:** two AMD instances swap a torrent over localhost, and AMD
@@ -256,9 +264,9 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 ## M7 Polish & ship 🚧
 
 - [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
-- [ ] Settings window (built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions
-- [ ] Tray / menu bar and notifications
-- [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`
+- [ ] Settings window (the window and the settings as data are built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions
+- [ ] Tray / menu bar and notifications. The library for notifications and for keeping the computer awake is built; the app uses it next
+- [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. A script builds the macOS bundle and `.dmg`, unsigned (done); Windows and Linux follow
 - [ ] Installers register the native host, `magnet:`, `.torrent` and `amd://`
 - [ ] Self-update from GitHub Releases with a signed manifest. The library finds, downloads and checks an update; the app uses it next, and the installers put it in place
 - [ ] Local crash reports → prefilled GitHub issue. Reports are written; the app installs them and shows the dialog next
@@ -270,7 +278,7 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 
 - [ ] `allmedia-patches`: fetch the signed patch file from GitHub, check its ed25519 signature, cache it (§6). The library is built; the core uses it next
 - [x] Offline signing tool for the maintainer
-- [ ] If constants aren't enough: signed JS extractors running in `allmedia-js`
+- [ ] If constants aren't enough: signed JS extractors running in `allmedia-js`. The library runs them step by step (`allmedia-scripts`); the core uses it next
 
 **Done when:** a broken site's `doc_id` or client version can be fixed by
 publishing a patch file, with no app release.

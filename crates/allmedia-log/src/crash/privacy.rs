@@ -108,13 +108,19 @@ const HEADERS: [&str; 2] = ["cookie", "authorization"];
 
 /// The text without what follows the name of such a header, in any of the
 /// ways a request is written into a message: `Cookie: a=b`, `cookie="a=b"`,
-/// `("set-cookie", "a=b")`, `Cookie { value: "b" }`.
+/// `("set-cookie", "a=b")`, `Cookie { value: "b" }`, `bad cookie Some("a=b")`.
 fn without_header_values(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
+    let last_sign = last_sign(&lower);
     let mut out = String::with_capacity(text.len());
     // Up to where the text has been copied, and up to where it was read.
     let (mut copied, mut read) = (0, 0);
     while let Some(after) = after_header_name(&lower, read) {
+        // Without a sign behind it the name is a word in a sentence, and so
+        // are those that follow.
+        if last_sign.is_none_or(|sign| sign < after) {
+            break;
+        }
         read = after;
         if let Some((start, end)) = header_value(&lower, after) {
             out.push_str(&text[copied..start]);
@@ -126,6 +132,32 @@ fn without_header_values(text: &str) -> String {
     out
 }
 
+/// What can stand between a header's name and its value.
+fn is_between(c: char) -> bool {
+    c.is_whitespace() || "\"'`\\,:=>()[]{}".contains(c)
+}
+
+/// Where the last sign is that a sentence has no use for: it may be what tells
+/// the name of a header from its value. One that only closes the text, as the
+/// quote behind all of it, does not count.
+fn last_sign(text: &str) -> Option<usize> {
+    let closes = |c: char| c.is_whitespace() || "\"'`\\,)]}".contains(c);
+    let bytes = text.trim_end_matches(closes).as_bytes();
+    (0..bytes.len()).rfind(|&at| {
+        let before = at.checked_sub(1).map(|at| bytes[at]);
+        let in_word = before.is_some_and(|b| b.is_ascii_alphanumeric());
+        match bytes[at] {
+            // `cookie::Jar` is a name in code.
+            b':' if in_word => bytes.get(at + 1) != Some(&b':'),
+            b':' => before != Some(b':'),
+            // One behind a letter closes a quote, or is an apostrophe.
+            b'\'' | b'`' => !in_word,
+            // A line break or a tab, which a backslash may stand for.
+            c => c.is_ascii_control() || b"\\\";=>([{".contains(&c),
+        }
+    })
+}
+
 /// The end of the next name of a header, its plural and the like included.
 fn after_header_name(lower: &str, from: usize) -> Option<usize> {
     let bytes = lower.as_bytes();
@@ -135,43 +167,88 @@ fn after_header_name(lower: &str, from: usize) -> Option<usize> {
             .find(|n| bytes[at..].starts_with(n.as_bytes()));
         Some((at, name?))
     })?;
-    let end = start + name.len();
     let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    let more = lower[end..].find(|c| !in_name(c));
-    Some(more.map_or(lower.len(), |more| end + more))
+    let mut end = start + name.len();
+    loop {
+        let rest = &lower[end..];
+        end += rest.find(|c| !in_name(c)).unwrap_or(rest.len());
+        // `cookie::Jar`
+        if !lower[end..].starts_with("::") {
+            return Some(end);
+        }
+        end += 2;
+    }
 }
 
-/// Where the value of a header is, given what follows the header's name.
+/// Where the value of a header is, given what follows the header's name. There
+/// is a sign somewhere behind the name.
 fn header_value(lower: &str, after: usize) -> Option<(usize, usize)> {
     let rest = &lower[after..];
-    // `cookie::Jar` is a name in code.
-    if rest.starts_with("::") {
-        return None;
-    }
-    let is_between = |c: char| c.is_whitespace() || "\"'`\\,:=>()[]{}".contains(c);
     let between = &rest[..rest.find(|c| !is_between(c))?];
-    let value = &rest[between.len()..];
-    let signed = between.contains(['"', ':', '=', '(', '[', '{']);
-    // `Cookie a=b`. Without a sign it is a word in a sentence.
-    let pair = || {
-        !between.is_empty()
-            && value
-                .split_whitespace()
-                .next()
-                .is_some_and(|w| w.contains('='))
-    };
-    if !signed && !pair() {
-        return None;
-    }
     let start = after + between.len();
-    // Inside brackets the value may take many lines, and may have brackets
-    // of its own: where it ends is anybody's guess.
-    let end = if between.contains(['(', '[', '{']) {
-        None
+    let first = lower[start..].lines().next().unwrap_or_default();
+    // Where the value ends is known only if it stands right behind the name and
+    // its sign, on the same line, and has all of its brackets there. If it does
+    // not, it may be anywhere below: `{:#?}` writes all but the plainest values
+    // over many lines, and `assert_eq!` writes both below its message.
+    let sign = between.trim_start_matches(['\\', '"', '\'', '`']);
+    let is_whole = sign.contains(['"', ':', '='])
+        && !sign.contains(['(', '[', '{', '\n'])
+        && !leaves_open(first)
+        && !first.trim_end().ends_with(':');
+    let end = if is_whole {
+        end_of_folded_line(lower, start)
     } else {
-        value.find('\n')
+        lower.len()
     };
-    Some((start, end.map_or(lower.len(), |end| start + end)))
+    // The name may be a part of a login or a query. What is before it there is
+    // as private, and known for that only by an `@` or `=` that goes with the
+    // value.
+    let is_space = char::is_whitespace;
+    let before = lower[..after].rsplit(is_space).next().unwrap_or_default();
+    let word = after - before.len();
+    let behind = rest.split(is_space).next().unwrap_or_default();
+    let start = if behind.contains('@') || behind.contains("%40") {
+        word
+    } else {
+        let login = before.rfind('@').max(before.rfind("%40")).unwrap_or(0);
+        let query = before[login..].find(['?', '#', '&']);
+        query.map_or(start, |query| word + login + query)
+    };
+    Some((start, end))
+}
+
+/// Whether a bracket is opened in the line and not closed there.
+fn leaves_open(line: &str) -> bool {
+    let mut open = Vec::new();
+    for c in line.chars() {
+        match c {
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
+            _ if open.last() == Some(&c) => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
+}
+
+/// The end of the line that `at` is in, and of the lines below it that are
+/// indented deeper: a header may go on there.
+fn end_of_folded_line(text: &str, at: usize) -> usize {
+    let start = text[..at].rfind('\n').map_or(0, |end| end + 1);
+    let indent = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let own = indent(&text[start..]);
+    let mut end = start;
+    for (n, line) in text[start..].split('\n').enumerate() {
+        if n > 0 && indent(line) <= own {
+            break;
+        }
+        end += line.len() + 1;
+    }
+    end - 1
 }
 
 /// The text without the word after `Bearer` and `Basic`.
@@ -235,7 +312,16 @@ fn push_word(word: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{
+        collections::BTreeMap,
+        fmt::{self, Debug},
+        time::SystemTime,
+    };
+
+    use super::{
+        super::{About, Report, report::Facts},
+        *,
+    };
 
     fn home(path: &str) -> Home {
         Home {
@@ -314,7 +400,7 @@ mod tests {
             (r#"[("cookie", "a=S")]"#, r#"[("cookie", "…"#),
             (
                 "(\n    \"Cookie\",\n    \"a=S\",\n)",
-                "(\n    \"Cookie\",\n    \"…\n)",
+                "(\n    \"Cookie\",\n    \"…",
             ),
             (
                 "Cookie {\n  name: \"sid\",\n  value: \"S\",\n}",
@@ -322,11 +408,56 @@ mod tests {
             ),
             ("cookies: [\n  \"a=S\",\n  \"b=S\"\n]", "cookies: [\n  \"…"),
             ("Authorization(\"S\")", "Authorization(\"…"),
+            (
+                "R {\n  cookie: Some(\n    \"S\",\n  ),\n  n: 1,\n}",
+                "R {\n  cookie: …",
+            ),
+            ("cookie: Jar { sid: [\nS", "cookie: …"),
+            ("cookie: Jar(\"a]\", {\nS", "cookie: …"),
+            // A field that is whole on its line, and a header that is not.
+            (
+                "R {\n  cookie: Some(\"S\"),\n  n: 1,\n}",
+                "R {\n  cookie: …\n  n: 1,\n}",
+            ),
+            ("Cookie: a=S;\n b=S\n\tc=S\nHost: a", "Cookie: …\nHost: a"),
+            ("  Cookie: S\n    S\n  x\n    y", "  Cookie: …\n  x\n    y"),
+            ("Cookie: S\n\n next", "Cookie: …\n\n next"),
             ("Cookie sid=S; b=S", "Cookie …"),
+            // In a sentence, up to the end of the text.
+            ("bad cookie Some(\n  \"S\",\n)\nnext", "bad cookie …"),
+            ("bad cookie value: S\nnext", "bad cookie …"),
+            ("bad cookie S: too long", "bad cookie …"),
+            ("bad cookie 'S'", "bad cookie '…"),
+            ("no cookie of a.test\nS", "no cookie …"),
+            ("wrong cookie\n  left: \"S\"", "wrong cookie\n  …"),
+            ("wrong cookie\\n  left: 1", "wrong cookie\\…"),
+            ("no \"cookie\" header in\nS", "no \"cookie\" …"),
+            ("cookie: this one:\nS", "cookie: …"),
+            ("cookie.value: S", "cookie…"),
+            ("bad cookie S==", "bad cookie …"),
+            ("bad cookie ::S", "bad cookie ::…"),
+            ("bad cookie S; Secure", "bad cookie …"),
+            ("a.test/v?S+cookie/=S; x", "a.test/v…"),
+            ("S@h.test/cookies: x", "S@h.test/cookies: …"),
+            ("mail S.cookies@h.test: no", "mail …"),
+            ("to ftp:/S-cookie:S@h.test/x\nnext", "to …\nnext"),
+            ("cookie::Jar: S\nnext", "cookie::Jar: …\nnext"),
             ("cookie_header=S", "cookie_header=…"),
             ("COOKIE => S", "COOKIE => …"),
             // Words and names in code.
             ("the cookie file is damaged", "the cookie file is damaged"),
+            (
+                "\"the cookies' file is damaged\"",
+                "\"the cookies' file is damaged\"",
+            ),
+            (
+                "a: the cookie's file is damaged\n",
+                "a: the cookie's file is damaged\n",
+            ),
+            (
+                "cookie::parse in cookie::Jar",
+                "cookie::parse in cookie::Jar",
+            ),
             ("no cookies.", "no cookies."),
             ("cookies", "cookies"),
             ("allmedia_net::cookie::Jar", "allmedia_net::cookie::Jar"),
@@ -380,6 +511,151 @@ mod tests {
         // A quote ends a link: what is left of its password is found too.
         assert!(!clean("https://u:p\"SECRET@a.test/v?t=SECRET", &ama).contains("SECRET"));
     }
+
+    /// Ways in which a request that has this header is printed over many lines.
+    fn wrapped_header(name: &str) -> Vec<String> {
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "only printed")]
+        struct Named<'a, T> {
+            name: &'a str,
+            sensitive: bool,
+            value: T,
+        }
+        // A field cannot have its name from a variable.
+        fn request(name: &str, value: &dyn Debug) -> String {
+            let field = name.to_lowercase().replace('-', "_");
+            let request = fmt::from_fn(|f| {
+                f.debug_struct("Request")
+                    .field("method", &"GET")
+                    .field(&field, value)
+                    .field("retries", &3)
+                    .finish()
+            });
+            format!("{request:#?}")
+        }
+        let (one, two) = ("sid=SECRET; b=SECRET", "Digest SECRET, n=\"SECRET\"");
+        let nested = Named {
+            name: "sid",
+            sensitive: true,
+            value: Some([one, two]),
+        };
+        let values: [&dyn Debug; 9] = [
+            &one,
+            &Some(one),
+            &Some(Some(two)),
+            &Ok::<_, ()>(two),
+            &nested,
+            &Some(&nested),
+            &[one, two],
+            &(1, one, two),
+            &BTreeMap::from([("sid", one), ("b", two)]),
+        ];
+        let mut texts = Vec::new();
+        for value in values {
+            texts.push(request(name, value));
+            texts.push(format!("{:#?}", BTreeMap::from([(name, value), ("x", &1)])));
+            let accept: &dyn Debug = &"*/*";
+            texts.push(format!("{:#?}", [("accept", accept), (name, value)]));
+            texts.push(format!("{:#?}", Some((name, 1, value))));
+            let (sensitive, name) = (true, name);
+            texts.push(format!(
+                "{:#?}",
+                [Named {
+                    name,
+                    sensitive,
+                    value
+                }]
+            ));
+        }
+        // The same values in a sentence, on one line and on many.
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "only printed")]
+        struct Jar<'a>(&'a str, u8);
+        let jar = Jar(one, 1);
+        let values: [&dyn Debug; 9] = [
+            &one,
+            &Some(one),
+            &Some(two),
+            &nested,
+            &jar,
+            &[one, two],
+            &(1, one, two),
+            &BTreeMap::from([("sid", one), ("b", two)]),
+            &format!("{name}: {one}"),
+        ];
+        let printed = values.map(|value| [format!("{value:?}"), format!("{value:#?}")]);
+        let printed = printed.iter().flatten().map(String::as_str);
+        for value in printed.chain([one, two]) {
+            texts.extend([
+                format!("bad {name} {value}"),
+                format!("bad {name} value: {value}"),
+                format!("bad {name}\n{value}"),
+                format!("bad {name}:\n{value}"),
+                format!("bad {name}: this is what it was:\n{value}"),
+                format!("no {name} in {value}"),
+                format!("{name} for a.test: {value}"),
+                format!("{name} of a.test\n{value}"),
+                format!("{name}.value: {value}"),
+                format!("{name}::Jar: {value}"),
+                format!("invalid `{name}` header {value}"),
+                format!("invalid \"{name}\" header\n{value}"),
+            ]);
+        }
+        // As `assert_eq!` prints its two values and the message it was given.
+        for message in ["", " of a.test", " (a.test)", " is not \"x\"", "."] {
+            for (left, right) in [(one, "x"), ("x", two)] {
+                texts.push(format!(
+                    "assertion `left == right` failed: {name}{message}\n  left: {left:?}\n right: {right:?}"
+                ));
+            }
+        }
+        // Without a sign that a header has: a value in the quotes of a sentence,
+        // one that ends before its first sign, a line of a cookies.txt.
+        for text in [
+            "'SECRET'",
+            "`SECRET`",
+            "-> SECRET",
+            "SECRET: too long",
+            "SECRET==",
+            "SECRET; Secure; HttpOnly",
+            "SECRET (os error 22)",
+            "line .a.test\tTRUE\t/\tTRUE\t0\tsid\tSECRET",
+        ] {
+            texts.push(format!("bad {name} {text}"));
+        }
+        // A login with that word in it.
+        for text in ["https://SECRET", "SECRET", "x=1 SECRET"] {
+            texts.push(format!("{text}{name}@h.test/v?t=SECRET"));
+            texts.push(format!("{text}{name}:SECRET@h.test/v: refused"));
+        }
+        // A line that was folded.
+        texts.push(format!(
+            "GET /\n{name}: sid=SECRET;\n b=SECRET\n\tc=SECRET\nHost: a"
+        ));
+        texts.push(format!("  {name}: sid=SECRET;\n    b=SECRET\n  x: 1"));
+        texts
+    }
+
+    /// The text of a report with this message, and the title and body that its
+    /// link fills in.
+    fn published(message: &str) -> (String, String) {
+        let facts = Facts {
+            about: About {
+                name: "An App",
+                version: "1",
+            },
+            time: SystemTime::UNIX_EPOCH,
+            thread: "main",
+            place: "a.rs:1:2",
+            message,
+        };
+        let report = Report::parse(PathBuf::from("crash.txt"), facts.text()).unwrap();
+        let link = url::Url::parse(&report.issue_url("ama/app")).unwrap();
+        let filled: String = link.query_pairs().map(|(_, value)| value).collect();
+        assert!(filled.contains("Message: "), "{filled}");
+        (report.text().to_owned(), filled)
+    }
+
     /// A secret stays one in the forms a text takes on its way into a report:
     /// as it is, in one line of the log, and quoted once or twice.
     #[test]
@@ -404,6 +680,15 @@ mod tests {
             format!("{failed:?}"),
             format!("[\n    {url:#?},\n    {url:?},\n]"),
         ];
+        let headers: Vec<String> = [
+            "Cookie",
+            "Set-Cookie",
+            "Authorization",
+            "Proxy-Authorization",
+        ]
+        .into_iter()
+        .flat_map(wrapped_header)
+        .collect();
         let written = [
             "https://u:SECRET@h.test/v",
             "https://SECRET@h.test/v",
@@ -430,16 +715,18 @@ mod tests {
         ];
         for text in written
             .into_iter()
-            .chain(debugged.iter().map(String::as_str))
+            .chain(debugged.iter().chain(&headers).map(String::as_str))
         {
             for before in before {
                 for after in after {
                     let raw = format!("{before}{text}{after}");
                     let quoted = format!("{raw:?}");
                     for form in [&raw, &one_line(&raw), &quoted, &format!("{quoted:?}")] {
-                        let kept = clean(form, &ama);
-                        let private = kept.contains("SECRET") || kept.contains("kofi");
-                        assert!(!private, "{form}\n{kept}");
+                        let (report, issue) = published(&clean(form, &ama));
+                        for kept in [report, issue] {
+                            let private = kept.contains("SECRET") || kept.contains("kofi");
+                            assert!(!private, "{form}\n{kept}");
+                        }
                     }
                 }
             }
@@ -453,6 +740,8 @@ mod tests {
             "cookie",
             "cookie=a ",
             "Cookie: a\n",
+            "cookie ",
+            "cookie:a@b\n",
             "/Users/am",
             "a@b?",
             "[",

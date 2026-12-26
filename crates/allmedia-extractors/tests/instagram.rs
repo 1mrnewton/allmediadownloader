@@ -102,7 +102,7 @@ async fn pictures_and_carousels() {
     assert_eq!(list.entries.len(), 4);
     assert!(matches!(
         &list.entries[1],
-        PlaylistEntry::Media(info) if info.id == "CxAmPlE0004-2"
+        PlaylistEntry::Media(info) if info.id == "CxAmPlE0004-3000000000000000042"
     ));
     assert!(matches!(&list.entries[2], PlaylistEntry::Url { .. }));
 }
@@ -122,7 +122,7 @@ async fn failures_by_kind() {
     assert!(matches!(err, ExtractError::NotFound), "{err}");
     assert_eq!(
         err.to_string(),
-        "this media is private, deleted or doesn't exist"
+        "what this link leads to is private, deleted or doesn't exist"
     );
 
     // The same from a server that answers 404.

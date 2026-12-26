@@ -15,9 +15,9 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 > progress: links from TikTok, X, Reddit, Pinterest, Instagram and Bluesky are
 > read, and shared files on Google Drive, Dropbox, OneDrive, MediaFire and
 > GitHub or GitLab releases download in the app. A playlist becomes one download
-> per entry; the quality picker is being built. HLS streams, and video and sound
-> that a site serves apart, download as one file (M4). The window has its look in a
-> dark and a light theme. See [ROADMAP.md](ROADMAP.md).
+> per entry, and the app asks which quality to take. HLS and DASH streams, and
+> video and sound that a site serves apart, download as one file (M4). The
+> window has its look in a dark and a light theme. See [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
@@ -34,6 +34,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-assemble` | One download made of several parts, put together at the end |
 | `crates/allmedia-signed` | One envelope for signed files, checked with ed25519, no I/O |
 | `crates/allmedia-patches` | Fetches, checks and caches signed values that fix a site without a release |
+| `crates/allmedia-scripts` | Site extractors as signed scripts: runs them step by step in the sandbox and makes their requests |
 | `crates/allmedia-update` | Finds, downloads and checks a new version of the app; installs nothing |
 | `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
@@ -42,15 +43,18 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-media-parity` | Test suite: the same jobs through both media backends, outputs compared |
 | `crates/allmedia-torrent` | BitTorrent: `.torrent` files, magnet links, trackers, the peer protocol, pieces on disk |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
+| `crates/allmedia-thumbs` | Fetches thumbnails safely and keeps them in a folder with a cap |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |
+| `crates/allmedia-settings` | The settings as plain data: defaults, limits, categories and the schedule, no I/O |
 | `crates/allmedia-ipc` | One running app: a lock and a local socket that hands links to it |
 | `crates/allmedia-cookies` | Cookies you hand over, per site: `cookies.txt` files and a small jar |
 | `crates/allmedia-log` | The log file of the apps, and crash reports kept on this computer |
+| `crates/allmedia-notify` | System notifications, and keeping the computer awake |
 | `crates/allmedia-testkit` | Local test server used by the tests |
 | `apps/allmedia-desktop` | The gpui desktop app (`allmedia`) |
 | `apps/allmedia-cli` | The `amd` command-line tool |
 | `apps/allmedia-native-host` | The small program a browser starts to hand links to the app |
-| `apps/allmedia-sign` | The maintainer's tool that signs patch files and update manifests; not shipped |
+| `apps/allmedia-sign` | The maintainer's tool that signs patch files, update manifests and extractor scripts; not shipped |
 | `ROADMAP.md` | Milestones and what's next |
 
 More crates arrive milestone by milestone; see [ROADMAP.md](ROADMAP.md).

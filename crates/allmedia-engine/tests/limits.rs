@@ -4,12 +4,13 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
+    future::Future,
     path::PathBuf,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU16, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use allmedia_engine::{
@@ -17,21 +18,66 @@ use allmedia_engine::{
     EngineError, Outcome, Source, SourceRequest,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use allmedia_testkit::{Server, ServerConfig, serve};
+use allmedia_testkit::{Gate, Server, ServerConfig, serve};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 
+/// How often the HTTP layer sends a request that is turned away with a 429
+/// or a 503, before the engine hears of it. A 403 it doesn't repeat.
+const ATTEMPTS: usize = 2;
+
 fn engine() -> Engine {
     let config = NetConfig {
         retry: RetryPolicy {
-            max_attempts: 2,
+            max_attempts: ATTEMPTS as u32,
             base_delay: Duration::from_millis(10),
             max_delay: Duration::from_millis(50),
         },
+        // No test ends because a server that is held says nothing.
+        read_timeout: Duration::from_secs(60 * 60),
         ..NetConfig::default()
     };
     Engine::new(Net::new(&config).unwrap())
+}
+
+/// What each connection gets before the server holds it: less than an eighth
+/// of the smallest file here, so no download is over before the test lets it.
+const HELD_AT: u64 = 64 * KIB as u64;
+
+/// Waits for something that has to happen, however busy the machine is. The
+/// time limit is only there to end a test that hangs.
+async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(Duration::from_secs(120), future).await {
+        Ok(value) => value,
+        Err(_) => panic!("never happened: {what}"),
+    }
+}
+
+/// Waits until `there` is true.
+async fn until(what: &str, there: impl Fn() -> bool) {
+    soon(what, async {
+        while !there() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// Waits until the server has let `cap` of the eight connections in, which
+/// `gate` holds, and refused the others so often that the engine hears of
+/// it. With the gate open any earlier, a repeat of the HTTP layer could find
+/// a place, and the engine would never see a refusal.
+async fn cap_met(server: &Server, gate: &Gate, cap: usize) {
+    soon("the cap is full", gate.holds(cap)).await;
+    let attempts = match server.state.cap_status.load(Ordering::SeqCst) {
+        403 => 1,
+        _ => ATTEMPTS,
+    };
+    until("the others are refused for good", || {
+        server.state.rejected.load(Ordering::SeqCst) >= (8 - cap) * attempts
+    })
+    .await;
 }
 
 /// A folder of its own per test, removed when dropped.
@@ -102,12 +148,17 @@ impl Source for Link {
 
 /// Starts a download that asks for eight connections.
 fn start(link: &Arc<Link>, dir: &TempDir) -> DownloadHandle {
+    start_with(link, dir, Duration::from_millis(10))
+}
+
+/// The same with another wait before a connection that failed tries again.
+fn start_with(link: &Arc<Link>, dir: &TempDir, retry_delay: Duration) -> DownloadHandle {
     let mut request = DownloadRequest::new(link.clone(), dir.path("out.bin"));
     request.options = DownloadOptions {
         connections: 8,
         min_split: 128 * KIB as u64,
         write_buffer: 64 * KIB,
-        retry_delay: Duration::from_millis(10),
+        retry_delay,
         ..DownloadOptions::default()
     };
     let handle = engine().start(request);
@@ -125,21 +176,26 @@ fn assert_complete(result: Result<Outcome, EngineError>, dir: &TempDir, expected
 }
 
 async fn capped(status: u16, cap: usize) {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(1),
-        ..ServerConfig::new(3 * MIB + 77)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB + 77)).await;
+    let gate = server.hold("/file.bin", HELD_AT);
     server.state.max_conns.store(cap, Ordering::SeqCst);
     server.state.cap_status.store(status, Ordering::SeqCst);
     let dir = TempDir::new(&format!("cap-{status}-{cap}"));
     let link = Link::new(&server, None);
 
-    let result = start(&link, &dir).wait().await;
+    // A 429 or 503 makes a connection step aside at once. If it came back
+    // after a wait instead, the download would never end. A 403 can also
+    // stand for an expired link, and is asked about again after a wait.
+    let retry_delay = match status {
+        403 => Duration::from_millis(10),
+        _ => Duration::from_secs(60 * 60),
+    };
+    let handle = start_with(&link, &dir, retry_delay);
+    cap_met(&server, &gate, cap).await;
+    gate.open();
+    let result = soon("the download", handle.wait()).await;
 
     assert_complete(result, &dir, &server.body);
-    let rejected = server.state.rejected.load(Ordering::SeqCst);
-    assert!(rejected > 0, "the cap was met");
     assert_eq!(link.refreshes(), 0, "the link never expired");
 }
 
@@ -170,20 +226,19 @@ async fn a_refusal_that_arrives_before_the_first_byte_is_still_a_cap() {
     // nothing for much longer than all retries of a refused one take.
     for status in [403, 429, 503] {
         let server = serve(ServerConfig::new(MIB)).await;
+        let gate = server.hold("/file.bin", 0);
         server.state.max_conns.store(2, Ordering::SeqCst);
         server.state.cap_status.store(status, Ordering::SeqCst);
-        server.state.header_delay_ms.store(1000, Ordering::SeqCst);
         let dir = TempDir::new(&format!("early-{status}"));
         let link = Link::new(&server, None);
 
         let handle = start(&link, &dir);
-        let state = server.state.clone();
-        tokio::spawn(async move {
-            // Only the first answers are slow.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            state.header_delay_ms.store(0, Ordering::SeqCst);
-        });
-        assert_complete(handle.wait().await, &dir, &server.body);
+        cap_met(&server, &gate, 2).await;
+        // Time for a wrong conclusion. The right one doesn't depend on it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        gate.open();
+        let result = soon("the download", handle.wait()).await;
+        assert_complete(result, &dir, &server.body);
         assert_eq!(link.refreshes(), 0);
     }
 }
@@ -191,62 +246,60 @@ async fn a_refusal_that_arrives_before_the_first_byte_is_still_a_cap() {
 #[tokio::test]
 async fn a_pause_does_not_wait_for_the_verdict_on_a_refusal() {
     let server = serve(ServerConfig::new(MIB)).await;
+    // Never opened: there is no verdict. If the pause gets through, it
+    // didn't wait for one.
+    let gate = server.hold("/file.bin", 0);
     server.state.max_conns.store(2, Ordering::SeqCst);
     server.state.cap_status.store(403, Ordering::SeqCst);
-    server.state.header_delay_ms.store(5000, Ordering::SeqCst);
     let dir = TempDir::new("pause");
     let link = Link::new(&server, None);
     let handle = start(&link, &dir);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while server.state.rejected.load(Ordering::SeqCst) < 6 {
-        assert!(Instant::now() < deadline, "nobody was refused");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    cap_met(&server, &gate, 2).await;
 
-    let paused_at = Instant::now();
     handle.pause();
-    let outcome = handle.wait().await.unwrap();
+    let outcome = soon("the pause", handle.wait()).await.unwrap();
 
     assert!(matches!(outcome, Outcome::Paused(Some(_))), "{outcome:?}");
-    assert!(paused_at.elapsed() < Duration::from_secs(3));
 }
 
-/// Waits until the server has sent so many bytes. Unlike the progress of the
-/// download, this doesn't lag behind when the disk is busy: the link has to
-/// expire while there is something left to ask for.
-async fn wait_for_sent(server: &Server, bytes: u64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while server.state.bytes_served.load(Ordering::SeqCst) < bytes {
-        assert!(Instant::now() < deadline, "the server sends nothing");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-/// A download whose link dies on the way. The connection for the start of
-/// the file is slow, so the others run out of work, and ask for more on the
-/// dead link, while that one still gets data (with `run_on`).
+/// A download whose link dies on the way, while the server holds all eight
+/// connections. With `run_on` they deliver what they were asked for all the
+/// same. The one for the start of the file is held longer: the others run out
+/// of work, and ask for more on the dead link, while that one is still
+/// receiving.
 async fn expire(name: &str, status: u16, run_on: bool, fresh: bool) -> (Arc<Link>, TempDir) {
-    // Slow enough that the link is dead long before anyone needs it again,
-    // also when the machine is busy. The first connection is much slower
-    // still: timers that all fire late make the others slow, too, and there
-    // has to be something left when they are done.
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(10),
-        ..ServerConfig::new(8 * MIB + 77)
-    })
-    .await;
-    server.state.slow_first_ms.store(60, Ordering::SeqCst);
+    let server = serve(ServerConfig::new(8 * MIB + 77)).await;
+    let slow_one = server.hold_first("/file.bin", HELD_AT);
+    let others = server.hold("/file.bin", HELD_AT);
     server.state.expired_status.store(status, Ordering::SeqCst);
     server.state.expired_run_on.store(run_on, Ordering::SeqCst);
     let dir = TempDir::new(name);
     let link = Link::new(&server, fresh.then_some("/fresh.bin"));
 
     let handle = start(&link, &dir);
-    wait_for_sent(&server, 512 * KIB as u64).await;
+    let receiving = || handle.progress().connections;
+    soon("all are held", async {
+        tokio::join!(slow_one.holds(1), others.holds(7))
+    })
+    .await;
+    until("all have received something", || receiving() == 8).await;
+    let asked = || server.state.requests_to("/file.bin").len();
+    let asked_before = asked();
     *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
-    let result = tokio::time::timeout(Duration::from_secs(20), handle.wait())
-        .await
-        .expect("the download goes on or ends");
+    others.open();
+    if run_on && status == 403 {
+        // Refused, and the slow one is still at it: that looks like a cap,
+        // so the others leave, and the link is kept.
+        until("the others are refused and leave", || {
+            asked() > asked_before && receiving() == 1
+        })
+        .await;
+        assert_eq!(link.refreshes(), 0);
+    } else if run_on {
+        until("a fresh link is asked for", || link.refreshes() > 0).await;
+    }
+    slow_one.open();
+    let result = soon("the download goes on or ends", handle.wait()).await;
 
     assert_eq!(link.refreshes(), 1);
     if fresh {
@@ -290,20 +343,18 @@ async fn a_401_or_410_is_an_expired_link_at_once() {
 
 #[tokio::test]
 async fn a_link_can_expire_on_a_server_that_caps_connections() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(30),
-        ..ServerConfig::new(3 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let gate = server.hold("/file.bin", HELD_AT);
     server.state.max_conns.store(2, Ordering::SeqCst);
     server.state.cap_status.store(403, Ordering::SeqCst);
     let dir = TempDir::new("cap-and-expiry");
     let link = Link::new(&server, Some("/fresh.bin"));
 
     let handle = start(&link, &dir);
-    wait_for_sent(&server, 512 * KIB as u64).await;
+    cap_met(&server, &gate, 2).await;
     *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
-    let result = handle.wait().await;
+    gate.open();
+    let result = soon("the download", handle.wait()).await;
 
     assert_complete(result, &dir, &server.body);
     assert_eq!(link.refreshes(), 1);

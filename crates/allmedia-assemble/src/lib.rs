@@ -7,8 +7,9 @@
 //! resume from, one result.
 //!
 //! - A [`Part`] is a file, downloaded by [`allmedia_engine`], or a stream,
-//!   whose pieces [`allmedia_stream`] brings. Another kind of stream plugs
-//!   in through [`StreamFetch`].
+//!   whose pieces [`allmedia_stream`] brings: an [`HlsStream`], or a track
+//!   of a [`DashStream`]. Another kind of stream plugs in through
+//!   [`StreamFetch`].
 //! - An [`Assembly`] says which parts, what to make of them ([`Finish`]),
 //!   where the result goes, and a work folder for everything until then.
 //! - [`Assembler::check`] asks the media backends whether they can do it,
@@ -25,6 +26,7 @@
 
 mod assembler;
 mod assembly;
+mod dash;
 mod download;
 mod error;
 mod folder;
@@ -35,9 +37,11 @@ mod record;
 mod shared;
 mod stream;
 mod throttle;
+mod timeline;
 
 pub use assembler::{Assembler, AssemblyControl, AssemblyHandle, Outcome};
 pub use assembly::{Assembly, AssemblyOptions, Finish, Part, PartId, PartRole};
+pub use dash::{DashStream, DashTrack};
 pub use error::{AssembleError, PartError};
 pub use folder::{discard, placed};
 pub use progress::{Phase, Progress};

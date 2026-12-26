@@ -4,10 +4,16 @@ The apps' log file, and their [crash reports](#crash-reports). The core and
 the engine report through `tracing`; this crate is the subscriber that writes
 those events down, one line each. Not published.
 
-```rust
+```rust,no_run
+# use std::{error::Error, path::Path};
+# fn start(data: &Path) -> Result<(), Box<dyn Error>> {
+use allmedia_log::Config;
+
 let log = allmedia_log::init(Config::new(data.join("logs").join("allmedia.log")))?;
-tracing::info!(version, "app starting");
+tracing::info!(version = "1.0", "app starting");
 println!("{}", log.path().display());
+# Ok(())
+# }
 ```
 
 ```text
@@ -88,9 +94,11 @@ and `ftp:/user:password@host/v` becomes `…`.
 computer. Nothing is sent. The next start finds the reports and can offer to
 open a GitHub issue with one filled in, for the user to read and post.
 
-```rust
+```rust,no_run
+# use std::path::Path;
 use allmedia_log::crash::{self, About, LastRun};
 
+# fn start(data: &Path) {
 // Early, on the main thread, once. The folder belongs to this app alone.
 let crashes = data.join("crashes");
 let about = About { name: "All Media Downloader", version: env!("CARGO_PKG_VERSION") };
@@ -99,17 +107,13 @@ let installed = crash::install(&crashes, about);
 if installed.last_run() == LastRun::Killed {
     // It ended without a report: a kill, a memory fault, a power cut.
 }
-for mut report in crash::unseen(&crashes) {
-    if report.ended_the_app() {
-        println!("{}", report.text());
-        println!("{}", report.issue_url("owner/name"));
-    }
-    report.mark_seen()?;
-}
 
 // The last thing on every way out.
 installed.ended();
+# }
 ```
+
+A report looks like this:
 
 ```text
 All Media Downloader 0.1.0 crash report
@@ -130,6 +134,44 @@ The last lines of the log:
 ...
 ```
 
+### Showing them
+
+A dialog shows one report after another, each once, with `text` in a box and
+`issue_url` behind a button:
+
+```rust,no_run
+use std::path::Path;
+
+use allmedia_log::crash::{self, Report};
+
+/// The reports of crashes nobody has seen, the oldest first. The dialog takes
+/// the next one when it is done with the one before, and closes at `None`.
+fn to_show(crashes: &Path) -> impl Iterator<Item = Report> + use<> {
+    let unseen = crash::unseen(crashes).into_iter();
+    // The others are about downloads that failed while the app went on.
+    let of_crashes = unseen.filter(Report::ended_the_app);
+    of_crashes.map(|mut report| {
+        // Now, and not when the dialog closes: should the app crash while it
+        // shows a report, the next start must not try the same again.
+        let _ = report.mark_seen();
+        report
+    })
+}
+
+fn show(crashes: &Path) {
+    for report in to_show(crashes) {
+        println!("{}", report.text());
+        // For the browser, if the user asks for it. "owner/name" will do, too.
+        println!("{}", report.issue_url(env!("CARGO_PKG_REPOSITORY")));
+        println!("{}", report.path().display());
+    }
+}
+```
+
+Call `unseen` after `install`, which removes old reports. The text has at most
+50 KiB, with `\n` for line breaks and no other control characters. A report
+that was marked keeps its file, so `path` still leads there.
+
 ### What it promises
 
 - The hook that was set before is called after ours, and a panic goes on as it
@@ -139,7 +181,11 @@ The last lines of the log:
 - **Whether a panic ended the app** is in the report, because the core catches
   the panic of a download and goes on. It did if it was on the thread that
   called `install`, or could not unwind, or if something panicked while the
-  hooks ran. It did not if the app then said `ended()` all the same.
+  hooks ran. It did not if the app then said `ended()` all the same. One case
+  is told wrong: a panic in a callback of the system on another thread, if the
+  callback itself has a value to drop. Rust ends the process there without
+  another word, so the report says that the app went on, and `last_run()` that
+  it was killed.
 - **How the last run ended** is `last_run()`. A run makes a file,
   `running-…`, and `ended()` removes it. A file that is left behind was a crash
   if there is a report that says so, and a kill if not. The run keeps a lock on
@@ -147,14 +193,34 @@ The last lines of the log:
   without locks every run counts as one that ended well.
 - One run keeps at most 3 reports of panics that ended the app and 3 of
   others: the first two, and the newest in place of the one before it.
-  `install` keeps the newest 10 of all runs.
+  `install` keeps the newest 10 of all runs, and every one of a run that has
+  just crashed: those go at the start after that. Files that cannot be read do
+  not count among the 10.
+- A panic that ends the app keeps its reason, also while other threads panic.
+  Whether theirs would have been caught is not known any more, so each report
+  that was being written at that moment stays, too, and says that its panic
+  ended the app. With 8 threads that panicked without a pause, the reason was
+  there after all of 240 crashes, among up to 9 reports that say so. With 16
+  the folder had up to 19 files, and the reason was still there after the next
+  start, in all of 10 runs.
+- One reason can be the wrong one. `resume_unwind` passes a panic on without
+  calling a hook. If that panic then reaches a callback of the system, on a
+  thread that had caught another panic before, the report has the message, the
+  time and the backtrace of the older one. The panic that was passed on has a
+  report as well, from where it started, and that one says that the app went on.
+- On a full disk there are no reports, and no empty files either. If there was
+  room for its start, a report without its end is shown as it is.
 - A report is about 50 KiB at most. On Unix only the owner can read it.
 - `unseen` passes over what is damaged or not ours. `mark_seen` renames the
   file, from `crash-…-new.txt` to `crash-….txt`.
-- `issue_url` makes a link of at most 3500 characters (2000 on Windows) and
-  opens nothing. Of a long report it holds the start, and then a line that
-  asks for the rest from the file. A row of more than 8 backticks is shown
-  shortened. Where these numbers come from is in `src/crash/link.rs`.
+- `issue_url` makes a link of at most 3500 characters (2000 on Windows),
+  whatever is in the report, and opens nothing. Most reports are too long for
+  that. Then the middle of the backtrace is left out, and older lines of the
+  log if they need more than their share: `(lines left out here: 87)` stands
+  in their place. What still does not fit, a long message or an endless line,
+  ends with `…`, and so does a row of more than 8 backticks. A line below the
+  report asks for the file, by its name. Where the numbers come from is in
+  `src/crash/link.rs`.
 
 ### What can be in a report
 
@@ -163,8 +229,15 @@ The user may post it in public, so it holds less than the log:
 - a link is cut to its scheme and host, or to `<link>`, which also stands for
   the `Debug` form of a `Url`, as `unwrap` and `assert_eq!` print it;
 - the home folder is `~`;
-- what follows the name of a `Cookie` or `Authorization` header goes, mostly
-  with the rest of its line, and so does the word after `Bearer` or `Basic`;
+- what follows the name of a `Cookie` or `Authorization` header goes, unless it
+  is a plain sentence: `the cookie file is damaged` stays. A `:`, `;`, `=` or
+  `>`, a quote, a bracket, a tab or a line break anywhere behind the name makes
+  it more than that. If a value stands right behind the name and ends on its
+  line, as in `cookie: Some("a=b"),`, that line goes, with those below it that
+  are indented deeper. Otherwise all of the message goes from there, as with
+  `bad cookie Some(` and the value below. So a message about cookies may lose
+  its end; the place of the panic and the backtrace stay;
+- so does the word after `Bearer` or `Basic`;
 - so do logins, e-mail addresses and queries that stand in no link.
 
 **It can still hold**
@@ -176,6 +249,10 @@ The user may post it in public, so it holds less than the log:
 - the names of sites, and the path of a link that was written without its
   scheme (`site.example/private/page`) or with its slashes encoded in another
   way than in JSON (`https:&#47;&#47;…`);
+- the value of a cookie that is printed before the header's name and not after
+  it, as a word of a plain sentence (`bad cookie abc123`), or on a line of its
+  own below one that has something else right behind the name
+  (`cookie: refused`, and `abc123` below that);
 - any other secret, such as what follows `password=`. Keep those out of panic
   messages, as out of the log.
 

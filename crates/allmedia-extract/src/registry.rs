@@ -47,6 +47,13 @@ impl Registry {
         self
     }
 
+    /// Adds an extractor that is tried before all others so far, such as a
+    /// newer one for a site that has one already.
+    pub fn add_first(&mut self, extractor: impl Extractor + 'static) -> &mut Self {
+        self.extractors.insert(0, Arc::new(extractor));
+        self
+    }
+
     pub fn set_fallback(&mut self, extractor: impl Extractor + 'static) -> &mut Self {
         self.fallback = Some(Arc::new(extractor));
         self
@@ -198,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_is_last() {
+    fn extractors_are_asked_in_order_and_the_fallback_last() {
         let mut r = Registry::new();
         r.set_fallback(Fake {
             id: "fallback",
@@ -215,5 +222,13 @@ mod tests {
             Some("site")
         );
         assert_eq!(r.ids(), ["site", "fallback"]);
+        r.add_first(Fake {
+            id: "newer",
+            host: "site.example",
+            to: None,
+        });
+        assert_eq!(r.ids(), ["newer", "site", "fallback"]);
+        let first = r.find(&url("https://site.example/")).map(|e| e.id());
+        assert_eq!(first, Some("newer"));
     }
 }

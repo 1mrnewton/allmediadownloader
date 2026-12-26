@@ -112,7 +112,8 @@ async fn it_hands_over_its_links_and_ends() {
     assert_eq!(accept(&mut app).await, Request::Show);
     assert!(second.ended().success());
 
-    // The log and the download list are the running app's.
+    // The log, the crash reports and the download list are the running app's.
+    // A run that has not begun can't end badly, so the next start finds nothing.
     let made: Vec<_> = fs::read_dir(folders.data())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

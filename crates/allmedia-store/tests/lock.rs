@@ -3,10 +3,13 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
+    future::Future,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    sync::mpsc,
+    task::{Context, Waker},
+    time::Duration,
 };
 
 use allmedia_store::{JobRecord, Store, StoreError};
@@ -66,18 +69,66 @@ async fn dropping_the_store_frees_the_database_at_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A store that is dropped a moment later is waited for.
+/// Closing can take longer than an open waits for a store that is in use.
+/// Here a write that was asked for before has to wait for somebody else's; on
+/// a busy machine it is the disk that takes its time.
 #[test]
-fn an_open_waits_for_a_store_that_is_closing() {
+fn an_open_waits_for_a_store_that_is_closing_however_long_that_takes() {
     let dir = temp_dir("closing");
     let db = dir.join("amd.sqlite3");
     let first = Store::open(&db).unwrap();
+    let busy = rusqlite::Connection::open(&db).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    {
+        let write = std::pin::pin!(first.set_setting("last", "word"));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(write.poll(&mut cx).is_pending(), "asked, not answered");
+    }
+    let (dropping, dropped) = mpsc::channel();
     let closing = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        dropping.send(()).unwrap();
         drop(first);
+    });
+    dropped.recv().unwrap();
+    let other = std::thread::spawn(move || {
+        // Longer than the two seconds an open gives a store that is in use.
+        // Being late makes no difference to the open.
+        std::thread::sleep(Duration::from_secs(3));
+        busy.execute_batch("COMMIT").unwrap();
     });
     drop(Store::open(&db).unwrap());
     closing.join().unwrap();
+    other.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `close` returns when the file is free, every time, whoever else still has
+/// a clone.
+#[tokio::test]
+async fn a_closed_store_has_written_everything_and_let_go_of_the_file() {
+    let dir = temp_dir("close");
+    let db = dir.join("amd.sqlite3");
+    for i in 0..20 {
+        let store = Store::open(&db).unwrap();
+        let clone = store.clone();
+        let before = i.to_string();
+        let (written, ()) = tokio::join!(store.set_setting("round", &before), store.close());
+        written.unwrap();
+
+        let lock = std::fs::File::open(dir.join("amd.sqlite3.lock")).unwrap();
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+
+        let late = clone.set_setting("round", "too late").await;
+        assert!(matches!(late, Err(StoreError::Closed)), "{late:?}");
+        clone.close().await; // once more does no harm
+
+        // The next one has the file, whatever becomes of the old handles.
+        let next = Store::open(&db).unwrap();
+        drop((store, clone));
+        assert_eq!(next.setting("round").await.unwrap(), Some(before));
+        next.close().await;
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -180,12 +231,8 @@ fn a_killed_process_leaves_the_database_free() {
     let db = dir.join("amd.sqlite3");
     let mut other = start_holder(&db);
 
-    let asked = Instant::now();
+    // That it isn't waited for is tested in `lock.rs`, without a clock.
     assert_in_use(Store::open(&db), &db);
-    assert!(
-        asked.elapsed() < Duration::from_secs(1),
-        "another process is not waited for"
-    );
 
     other.kill().unwrap();
     let status = other.wait().unwrap();

@@ -8,7 +8,7 @@ use tracing::debug;
 use url::Url;
 
 use super::{
-    ID, media,
+    ID, ids, media,
     players::{self, Player},
     stated::Quality,
     videos::{self, About, Address, Found, Link, Source},
@@ -52,6 +52,8 @@ pub(super) struct Video {
     /// Which one it is on the page, from 1. Stays the same when others are
     /// left out.
     number: usize,
+    /// What it is known by, on its own or among others. See [`ids`].
+    id: String,
     about: About,
     /// A page that shows it, for when there are no formats.
     embed: Option<Url>,
@@ -148,18 +150,21 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
         debug!(%url, videos = found.len(), "too many videos on one page");
         found.truncate(MAX_VIDEOS);
     }
+    let ids = ids::of_files(&Vec::from_iter(found.iter().map(Found::own_file)));
     let videos = (1..)
-        .zip(found)
-        .map(|(number, found)| {
+        .zip(found.into_iter().zip(ids))
+        .map(|(number, (mut found, id))| {
+            let is_protected = found.leave_out_clips();
             let (formats, embed, about) = found.into_formats();
             Video {
                 number,
+                id,
                 about,
                 embed,
                 formats,
                 duration_ms: None,
                 is_live: false,
-                refusal: None,
+                refusal: is_protected.then_some(ExtractError::Drm),
             }
         })
         .collect();
@@ -470,7 +475,7 @@ impl Page {
     /// is said of its only video, or of its main one. Where only one is found
     /// of several, it is said of that one if nothing tells them apart.
     fn media(&self, video: Video, title: String, standing: Standing, is_main: bool) -> MediaInfo {
-        let Video { about, number, .. } = video;
+        let Video { id, about, .. } = video;
         let is_only = standing == Standing::Only;
         let is_pages = match standing {
             Standing::Only => true,
@@ -481,9 +486,7 @@ impl Page {
         let object = |key: &str| text(&about.objects, key);
 
         let mut info = media(&self.address.url, title, video.formats);
-        if standing == Standing::Among {
-            info.id = format!("{}-{number}", info.id);
-        }
+        info.id = id;
         // Many hosts serve a file only to visitors of the page it is on.
         info.http_headers
             .insert("Referer".into(), referer(&self.address.url));
@@ -874,8 +877,9 @@ mod tests {
             let PlaylistEntry::Media(m) = entry else {
                 panic!("{entry:?}");
             };
-            assert_eq!((m.title.as_str(), m.id.clone()), (title, format!("42-{n}")));
-            assert_eq!(paths(m), format!("/v/{file}.mp4"));
+            let path = format!("/v/{file}.mp4");
+            assert_eq!((m.title.as_str(), &m.id), (title, &path));
+            assert_eq!(paths(m), path);
             assert_eq!(m.formats[0].id, "ld-0");
             assert_eq!(m.duration_ms, Some(n * 10_000));
             assert_eq!(m.description, Some(format!("About {file}")));
@@ -889,6 +893,69 @@ mod tests {
         // The same three, one object in a script each, one of them twice.
         let scripts = [0, 1, 0, 2].map(|n: usize| json_ld(&all[n])).concat();
         assert_eq!(listed(&scripts).len(), 3);
+    }
+
+    #[test]
+    fn a_video_keeps_its_id_when_others_come_and_go() {
+        /// The ids by title, from a page with these videos. The first is the
+        /// page's main one, and every reading has other passes.
+        fn read(videos: &[&str], pass: u32, player: impl Fn(&str) -> String) -> Vec<[String; 2]> {
+            let link = player(videos[0]);
+            let page = format!(
+                r#"<meta property="og:title" content="All of them">
+                   <meta property="og:video:type" content="video/mp4">
+                   <meta property="og:video" content="{link}&token={pass}">"#
+            );
+            let players = videos.iter().enumerate().map(|(n, name)| {
+                let link = player(name);
+                format!(
+                    r#"<video title="{name}">
+                       <source src="{link}&amp;token={pass}" type="video/mp4" label="HD">
+                       <source src="{link}&amp;_={n}&amp;small=1" type="video/mp4"></video>"#
+                )
+            });
+            let page = page + &players.collect::<String>();
+            let entries = match from_page(&page_url(), &page) {
+                Ok(Extraction::Media(only)) => vec![PlaylistEntry::Media(only)],
+                Ok(Extraction::Playlist(list)) => list.entries,
+                other => panic!("{other:?}"),
+            };
+            let ids = entries.iter().map(|entry| match entry {
+                PlaylistEntry::Media(info) => [info.title.clone(), info.id.clone()],
+                other => panic!("{other:?}"),
+            });
+            ids.collect()
+        }
+
+        let in_path = |name: &str| format!("https://cdn.example/{name}/video.mp4?q=1");
+        let in_query = |name: &str| format!("/get.php?clip={name}");
+        let in_odd_query = |name: &str| format!("/get.php?x={name}");
+        for link in [in_path as fn(&str) -> String, in_query, in_odd_query] {
+            let before = read(&["a", "b", "c", "d"], 1, link);
+            // One is new in front, and one is gone.
+            let after = read(&["new", "a", "c", "d"], 2, link);
+            for (old, now) in [(0, 1), (2, 2), (3, 3)] {
+                assert_eq!(before[old], after[now]);
+            }
+            assert!(!before.contains(&after[0]), "{after:?}");
+            assert!(after.iter().all(|[_, id]| *id != before[1][1]));
+            // Also the last one that is left, which has the page's title.
+            let left = read(&["c"], 3, link);
+            assert_eq!(left, [["All of them".to_owned(), before[2][1].clone()]]);
+            for read in [before, after] {
+                let ids: HashSet<_> = read.iter().map(|[_, id]| id).collect();
+                assert_eq!(ids.len(), 4, "{read:?}");
+            }
+        }
+
+        // Where only a pass tells them apart, none is taken for another.
+        let only_pass = |name: &str| format!("/video.mp4?h={name}");
+        let before = read(&["a", "b", "c"], 1, only_pass);
+        let after = read(&["new", "a"], 1, only_pass);
+        let ids: HashSet<_> = before.iter().map(|[_, id]| id).collect();
+        assert_eq!(ids.len(), 3, "{before:?}");
+        assert_eq!(before[0], after[1]);
+        assert!(!ids.contains(&after[0][1]), "{after:?}");
     }
 
     #[test]
@@ -924,7 +991,12 @@ mod tests {
         ] {
             let m = media_of(&page);
             assert_eq!((m.title.as_str(), paths(&m).as_str()), (title, files));
-            assert_eq!(m.id, "42");
+            let own = if page.contains("<video") {
+                "/a.mp4"
+            } else {
+                "/ld.mp4"
+            };
+            assert_eq!(m.id, own);
         }
         let m = media_of(&[og, &ld, player, script].concat());
         let ids: Vec<_> = m.formats.iter().map(|f| f.id.as_str()).collect();
@@ -1072,7 +1144,7 @@ mod tests {
             }
             // On its own it shows what the page describes.
             let m = media_of(&format!("{og}{ld}{empty}"));
-            assert_eq!((m.title.as_str(), m.id.as_str()), ("Main", "42"));
+            assert_eq!(m.title, "Main");
             assert_eq!(paths(&m), "/main.mp4 /talk.mp4");
         }
 
@@ -1081,7 +1153,7 @@ mod tests {
             <meta property="og:description" content="Page text">"#;
         let page = format!("{title}<video></video>{promo}");
         let m = media_of(&page);
-        assert_eq!((m.title.as_str(), m.id.as_str()), ("Main", "42"));
+        assert_eq!(m.title, "Main");
         assert_eq!(m.description.as_deref(), Some("Page text"));
         let m = media_of(&page.replace("loop", r#"title="Promo""#));
         assert_eq!(m.title, "Promo");
@@ -1841,6 +1913,52 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_from_apples_shop_is_not_the_song() {
+        let clip = "https://audio-ssl.itunes.apple.com/itunes-assets/AudioPreview126/v4/ab/cd/\
+                    mzaf_1000000000000000001.plus.aac.ep.m4a";
+        let object = |name: &str, link: &str| {
+            json_ld(&format!(
+                r#"{{"@type":"MusicRecording","name":"{name}","audio":{{
+                    "@type":"AudioObject","name":"{name}","contentUrl":"{link}",
+                    "duration":"PT3M34S"}}}}"#
+            ))
+        };
+        let song = object("Song", clip);
+        let player = format!(r#"<audio src="{clip}"></audio>"#);
+        let og = format!(r#"<meta property="og:audio" content="{clip}">"#);
+        let album = object("One", clip) + &object("Two", &clip.replace("0001", "0002"));
+        for page in [
+            &song,
+            &player,
+            &og,
+            &[&*og, &player, &song].concat(),
+            &album,
+        ] {
+            let got = from_page(&page_url(), page);
+            assert!(matches!(got, Err(ExtractError::Drm)), "{page}: {got:?}");
+        }
+        // What else the page has is offered.
+        let m = media_of(&[&*song, r#"<audio src="/song.mp3"></audio>"#].concat());
+        assert_eq!((m.title.as_str(), paths(&m)), ("Song", "/song.mp3".into()));
+        let m = media_of(&(album + r#"<video src="/interview.mp4" title="Talk"></video>"#));
+        assert_eq!(
+            (m.title.as_str(), paths(&m)),
+            ("Talk", "/interview.mp4".into())
+        );
+        // Files of others that are called like it.
+        for link in [
+            "https://cdn.example/AudioPreview126/a.m4a",
+            "https://itunes.apple.com.example/AudioPreview126/a.m4a",
+            "https://audio-ssl.itunes.apple.com/itunes-assets/Podcasts126/a.m4a",
+        ] {
+            assert_eq!(
+                media_of(&object("Song", link)).formats[0].url.as_str(),
+                link
+            );
+        }
+    }
+
+    #[test]
     fn embedded_player_redirects() {
         let page = r#"<meta property="og:video" content="https://player.example/embed/9">
                       <meta property="og:video:type" content="text/html">"#;
@@ -2132,6 +2250,42 @@ mod tests {
             sizes(&(og.to_owned() + plain)),
             [file("/a.mp4", Some(640), Some(360))]
         );
+    }
+
+    #[test]
+    fn a_word_does_not_replace_a_size() {
+        let og = r#"<meta property="og:video" content="/a.mp4">
+            <meta property="og:video:width" content="1920">
+            <meta property="og:video:height" content="1080">"#;
+        let ld = json_ld(
+            r#"{"@type":"VideoObject","name":"A","contentUrl":"/a.mp4",
+                "width":1920,"height":1080}"#,
+        );
+        let full = (Some(1920), Some(1080));
+        for (page, sources, others) in [
+            // The better file is behind the other one in the player.
+            (
+                og,
+                r#"<source src="/b.mp4" label="720p"><source src="/a.mp4" label="HD">"#,
+                vec![("/b.mp4", Some(720))],
+            ),
+            (&ld, r#"<source src="/a.mp4" label="HD">"#, vec![]),
+            // One word against another must not make the best file 720 high.
+            (
+                &ld,
+                r#"<source src="/a.mp4" label="HD"><source src="/b.mp4" label="SD">"#,
+                vec![("/b.mp4", Some(480))],
+            ),
+            (og, r#"<source src="/a.mp4" label="1080p">"#, vec![]),
+        ] {
+            let m = media_of(&format!("{page}<video>{sources}</video>"));
+            let best = default_of(&m);
+            assert_eq!(best.url.path(), "/a.mp4", "{sources}");
+            assert_eq!((best.width, best.height), full, "{sources}");
+            let rest = m.formats.iter().filter(|f| f.url != best.url);
+            let rest: Vec<_> = rest.map(|f| (f.url.path(), f.height)).collect();
+            assert_eq!(rest, others, "{sources}");
+        }
     }
 
     #[test]

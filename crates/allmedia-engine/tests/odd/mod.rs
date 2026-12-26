@@ -15,6 +15,7 @@ use allmedia_net::Url;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::watch,
 };
 
 /// What a server says about the version of its file.
@@ -66,6 +67,11 @@ pub(crate) struct Manners {
     pub(crate) slow_before: usize,
     /// Bodies are cut after so many bytes. 0: never.
     pub(crate) cut_after: usize,
+    /// Bodies stop once so many bytes are sent, also where they end or are
+    /// cut, until a change lets them go on: whatever a test does in the
+    /// middle of a download, the download can't be over before. It counts
+    /// whole pieces of 16 KiB. `usize::MAX`: never.
+    pub(crate) held_at: usize,
     /// So many requests are answered. The others are read and left open.
     pub(crate) answers: usize,
 }
@@ -87,6 +93,7 @@ impl Default for Manners {
             slow_delay: Duration::ZERO,
             slow_before: 1,
             cut_after: 0,
+            held_at: usize::MAX,
             answers: usize::MAX,
         }
     }
@@ -110,7 +117,7 @@ pub(crate) struct Odd {
 
 struct State {
     len: usize,
-    manners: Mutex<Manners>,
+    manners: watch::Sender<Manners>,
     log: Mutex<Vec<Asked>>,
     /// The file, by version.
     bodies: Mutex<HashMap<usize, Arc<Vec<u8>>>>,
@@ -136,7 +143,7 @@ impl Odd {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(State {
             len,
-            manners: Mutex::new(manners),
+            manners: watch::Sender::new(manners),
             log: Mutex::default(),
             bodies: Mutex::default(),
             transfers: Mutex::default(),
@@ -163,7 +170,7 @@ impl Odd {
     }
 
     pub(crate) fn change(&self, change: impl FnOnce(&mut Manners)) {
-        change(&mut self.state.manners.lock().unwrap());
+        self.state.manners.send_modify(change);
     }
 
     pub(crate) fn log(&self) -> Vec<Asked> {
@@ -185,7 +192,7 @@ impl Odd {
 
     /// The file as it is served now.
     pub(crate) fn content(&self) -> Vec<u8> {
-        content(self.state.manners.lock().unwrap().version, self.state.len)
+        content(self.state.manners.borrow().version, self.state.len)
     }
 }
 
@@ -241,7 +248,7 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
             .map(|(_, value)| value.trim().to_owned())
     };
     let (range, if_range) = (header("range"), header("if-range"));
-    let manners = state.manners.lock().unwrap().clone();
+    let manners = state.manners.borrow().clone();
 
     let before = state.counted.fetch_add(1, Ordering::SeqCst);
     let over = manners.cap > 0 && before >= manners.cap;
@@ -313,12 +320,16 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
     if manners.cut_after > 0 {
         body = &body[..body.len().min(manners.cut_after)];
     }
+    let mut sent = 0;
+    let mut changes = state.manners.subscribe();
     for piece in body.chunks(16 * 1024) {
         socket.write_all(piece).await?;
         state.sent.fetch_add(piece.len(), Ordering::SeqCst);
+        sent += piece.len();
+        let _ = changes.wait_for(|manners| sent < manners.held_at).await;
         // Looked up again each time: a test can speed the server up.
         let delay = {
-            let manners = state.manners.lock().unwrap();
+            let manners = state.manners.borrow();
             let slow = start < manners.slow_before;
             manners.chunk_delay
                 + if slow {

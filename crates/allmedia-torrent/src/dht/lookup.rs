@@ -37,10 +37,12 @@ const MAX_CANDIDATES: usize = MAX_QUERIES * K + 200;
 /// an end to it, because machines that name ever closer nodes, of their own
 /// or of each other, must not use up the queries before others are asked.
 ///
-/// The nodes beyond it wait and are not given up. Else a stranger could use
-/// it up for a network that is not his: he names nodes that are there, but
-/// under ids next to the target, and the one that is really next to it would
-/// never be asked.
+/// Of the nodes beyond it, those that somebody outside their network has
+/// named wait and still get their turn, up to [`AS_NAMED_FOR_EACH_PLACE`].
+/// Else a stranger could use it up for a network that is not his: he names
+/// nodes that are there, but under ids next to the target, and the one that is
+/// really next to it would never be asked. Those that only their own network
+/// has named are left out.
 const ASKED_FOR_EACH_PLACE: usize = 2;
 
 /// Of the nodes that had to wait, those are asked that somebody outside
@@ -128,6 +130,9 @@ pub(super) struct Lookup {
     seeds: VecDeque<SocketAddrV4>,
     /// Queries waiting for an answer.
     in_flight: Vec<InFlight>,
+    /// Every address a query was sent to, whatever came of it. None is asked
+    /// again.
+    sent_to: BTreeSet<SocketAddrV4>,
     peers: BTreeSet<SocketAddrV4>,
     queries: usize,
     answers: usize,
@@ -153,6 +158,7 @@ impl Lookup {
             spares: known.into(),
             seeds: seeds.into(),
             in_flight: Vec::new(),
+            sent_to: BTreeSet::new(),
             peers: BTreeSet::new(),
             queries: 0,
             answers: 0,
@@ -323,18 +329,18 @@ impl Lookup {
         self.failures >= patience
     }
 
-    /// Asks the next seed that has not been asked as a candidate.
+    /// Asks the next seed that has not been asked, as a seed or otherwise.
     fn ask_seed(&mut self) -> Option<Step> {
         while let Some(seed) = self.seeds.pop_front() {
             self.spares.retain(|contact| contact.address != seed);
-            let known = |candidate: &Candidate| candidate.contact.address == seed;
-            match self.candidates.iter().position(known) {
-                None => return Some(self.ask(seed, true)),
-                Some(index) if self.candidates[index].state == State::New => {
-                    return Some(self.ask_candidate(index, true));
-                }
-                Some(_) => {}
+            if self.sent_to.contains(&seed) {
+                continue;
             }
+            let known = |candidate: &Candidate| candidate.contact.address == seed;
+            return Some(match self.candidates.iter().position(known) {
+                None => self.ask(seed, true),
+                Some(index) => self.ask_candidate(index, true),
+            });
         }
         None
     }
@@ -356,6 +362,7 @@ impl Lookup {
             address,
             had_to_wait: false,
         });
+        self.sent_to.insert(address);
         self.queries += 1;
         Step::Ask { address, seed }
     }
@@ -446,20 +453,31 @@ impl Lookup {
         // An address may come with several ids, because if only the first
         // one counted, a false id could hide a node. Once it has been asked,
         // its answer settles that.
-        let known = |candidate: &Candidate| {
-            candidate.contact == contact
-                || candidate.contact.address == contact.address && candidate.state != State::New
+        let state = if !self.sent_to.contains(&contact.address) {
+            let is_known = self.candidates.iter().any(|other| other.contact == contact);
+            (!is_known).then_some(State::New)
+        } else {
+            // A seed that is being asked has no place in the list until
+            // somebody names it. From then on the lookup waits for it, as it
+            // may be one of the closest.
+            let has_place = |other: &Candidate| other.contact.address == contact.address;
+            let is_waited_for = self.is_in_flight(contact.address);
+            (is_waited_for && !self.candidates.iter().any(has_place)).then_some(State::Asked)
         };
-        if contact.id != self.own
+        if let Some(state) = state
+            && contact.id != self.own
             && self.rules.allow(contact.address)
-            && !self.candidates.iter().any(known)
         {
             self.insert(Candidate {
                 contact,
-                state: State::New,
+                state,
                 named_by_others: by_others,
             });
         }
+    }
+
+    fn is_in_flight(&self, address: SocketAddrV4) -> bool {
+        self.in_flight.iter().any(|query| query.address == address)
     }
 
     fn insert(&mut self, candidate: Candidate) {
@@ -1084,6 +1102,141 @@ mod tests {
         lookup.add(Contact { address, ..node(9) }, true);
         assert_eq!(lookup.step(), Step::Done);
         assert_eq!(lookup.closest(), [node(50)]);
+    }
+
+    fn seeded(seeds: impl IntoIterator<Item = u8>) -> Lookup {
+        let seeds = addresses(seeds);
+        Lookup::new(OWN, TARGET, AddressRules::Strict, Vec::new(), seeds)
+    }
+
+    #[test]
+    fn a_seed_that_others_name_is_not_asked_again() {
+        // While it is being asked.
+        let mut lookup = seeded([100, 101]);
+        assert_eq!(asks(&mut lookup), addresses([100, 101]));
+        lookup.answered(node(100).address, &reply(100, [101]));
+        assert_eq!(lookup.step(), Step::Wait);
+        lookup.answered(node(101).address, &reply(101, [100]));
+        assert_eq!(lookup.step(), Step::Done);
+        assert_eq!(lookup.closest(), [node(100), node(101)]);
+        assert_eq!((lookup.queries(), lookup.answers()), (2, 2));
+
+        // After it did not answer.
+        let mut lookup = seeded([100, 101]);
+        asks(&mut lookup);
+        lookup.failed(node(101).address);
+        lookup.answered(node(100).address, &reply(100, [101]));
+        assert_eq!(lookup.step(), Step::Done);
+        assert_eq!(lookup.closest(), [node(100)]);
+        assert_eq!(lookup.queries(), 2);
+    }
+
+    #[test]
+    fn a_seed_that_others_name_is_waited_for() {
+        // Nine nodes close to the target, and the closest is a seed that
+        // takes its time.
+        let mut lookup = seeded([100, 1]);
+        asks(&mut lookup);
+        lookup.answered(node(100).address, &reply(100, [1, 2, 3, 4, 5, 6, 7, 8]));
+        while let Step::Ask { address, .. } = lookup.step() {
+            let n = address.ip().octets()[2];
+            assert_ne!(n, 1);
+            lookup.answered(address, &reply(n, [9]));
+        }
+        assert_eq!(lookup.step(), Step::Wait);
+        lookup.answered(node(1).address, &reply(1, []));
+        assert_eq!(lookup.step(), Step::Done);
+        assert_eq!(lookup.closest()[0], node(1));
+
+        // It does not answer after all, and the next one takes its place.
+        let mut lookup = seeded([100, 1]);
+        asks(&mut lookup);
+        lookup.answered(node(100).address, &reply(100, [1, 2, 3, 4, 5, 6, 7, 8]));
+        while let Step::Ask { address, .. } = lookup.step() {
+            lookup.answered(address, &reply(address.ip().octets()[2], [9]));
+        }
+        lookup.failed(node(1).address);
+        assert_eq!(asks(&mut lookup), addresses([9]));
+    }
+
+    #[test]
+    fn a_seed_given_twice_is_asked_once() {
+        let mut lookup = seeded([100, 100]);
+        lookup.add_seed(node(100).address);
+        assert_eq!(asks(&mut lookup), addresses([100]));
+        lookup.failed(node(100).address);
+        lookup.add_seed(node(100).address);
+        assert_eq!(lookup.step(), Step::Done);
+    }
+
+    #[test]
+    fn no_address_is_asked_twice_whatever_happens() {
+        let mut again = 0;
+        for seed in 0..4_000 {
+            let mut random = Numbers(seed);
+            let addresses = 1 + random.below(60);
+            // Addresses under a few ids each, some of one network.
+            let contact = |random: &mut Numbers| {
+                let place = random.below(addresses) as u8;
+                Contact {
+                    address: SocketAddrV4::new([7, 7, place / 3, place % 3 + 1].into(), 1),
+                    ..node(1 + place * 4 + random.below(4) as u8 % 3)
+                }
+            };
+            let contacts = |random: &mut Numbers, most| -> Vec<Contact> {
+                let count = random.below(most);
+                (0..count).map(|_| contact(random)).collect()
+            };
+            let known = contacts(&mut random, 12);
+            let seeds = contacts(&mut random, 6);
+            let seeds = seeds.iter().map(|contact| contact.address).collect();
+            let mut lookup = Lookup::new(OWN, TARGET, AddressRules::Strict, known, seeds);
+            let mut asked = BTreeSet::new();
+            let mut open = Vec::new();
+            loop {
+                match lookup.step() {
+                    Step::Ask { address, .. } => {
+                        asked.insert(address);
+                        open.push(address);
+                        // The queries before this one stay under way for now.
+                        if random.below(3) > 0 {
+                            continue;
+                        }
+                    }
+                    Step::Wait => {}
+                    Step::Done => break,
+                }
+                if random.below(5) == 0 {
+                    lookup.add_seed(contact(&mut random).address);
+                }
+                let address = open.swap_remove(random.below(open.len()));
+                if random.below(3) == 0 {
+                    lookup.failed(address);
+                    continue;
+                }
+                let reply = Reply {
+                    nodes: Some(contacts(&mut random, 9).into_iter().collect()),
+                    ..Reply::new(contact(&mut random).id)
+                };
+                lookup.answered(address, &reply);
+            }
+            again += lookup.queries() - asked.len();
+        }
+        assert_eq!(again, 0);
+    }
+
+    /// Numbers that look random.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, bound: usize) -> usize {
+            // SplitMix64.
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((mixed ^ (mixed >> 31)) % bound as u64) as usize
+        }
     }
 
     #[test]

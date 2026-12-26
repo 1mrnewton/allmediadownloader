@@ -1,12 +1,13 @@
-//! BitTorrent: its data formats and messages, the pieces on disk, and a client
-//! for trackers.
+//! BitTorrent: sessions that download and seed, and the parts they are made
+//! of, each usable alone.
 //!
-//! Two parts do I/O. [`storage`] reads and writes files, with functions that
-//! block. The tracker client uses the network and tokio; it is behind the
-//! cargo feature `net`, which is on by default. Everything else works on
-//! bytes the caller already holds: it opens no file, socket or clock. Without
-//! `net` nothing needs an async runtime, and the crate depends only on `ring`,
-//! for SHA-1 and random numbers, and `icu_normalizer`, to compare file names.
+//! Some parts do I/O. [`storage`] reads and writes files, with functions that
+//! block. The sessions, the tracker client and the DHT on a socket use the
+//! network and tokio; they are behind the cargo feature `net`, which is on by
+//! default. Everything else works on bytes the caller already holds: it opens
+//! no file, socket or clock. Without `net` nothing needs an async runtime, and
+//! the crate depends only on `ring`, for SHA-1 and random numbers, and
+//! `icu_normalizer`, to compare file names.
 //!
 //! - [`bencode`]: the encoding every BitTorrent structure uses. A decoder
 //!   that borrows from its input and keeps the exact bytes of every value,
@@ -24,6 +25,8 @@
 //! - [`storage`]: pieces on disk. Which part of which file a block belongs
 //!   to, writing and reading blocks, checking pieces, and finding out what is
 //!   there already.
+//! - `session`, with the feature `net`: running torrents, which join the
+//!   parts above.
 //!
 //! They share [`InfoHash`], the 20-byte name of a torrent, and [`PeerId`],
 //! the 20-byte name of a client.

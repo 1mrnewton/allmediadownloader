@@ -3,26 +3,37 @@
 //! Both commands run a core of their own (`allmedia-core`), the same one as
 //! in the desktop app, so a link is treated the same way everywhere.
 
+// `eprintln` and `println` panic when the reader has gone: `ui::message` and
+// `print` don't.
+#![deny(clippy::print_stderr, clippy::print_stdout)]
+
 mod args;
 mod dest;
+mod failure;
 mod get;
 mod info;
+mod link;
 mod log;
 mod paths;
+mod stop;
 mod ui;
+mod wait;
 
 use std::{io::Write, process::ExitCode};
 
-use allmedia_core::Url;
 use args::Command;
+use stop::Stop;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Stop>;
 
 fn main() -> ExitCode {
-    let command = match args::parse(std::env::args().skip(1)) {
+    let typed = args::readable(std::env::args_os().skip(1));
+    // More than `amd get <link>`.
+    let has_options = typed.as_ref().is_ok_and(|args| args.len() > 2);
+    let command = match typed.and_then(args::parse) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: {e}\n\nRun `amd --help` for usage.");
+            ui::message(format_args!("error: {e}\n\nRun `amd --help` for usage."));
             return ExitCode::from(2);
         }
     };
@@ -33,24 +44,29 @@ fn main() -> ExitCode {
             log::file().display()
         )),
         Command::Version => print(&format!("amd {}\n", env!("CARGO_PKG_VERSION"))),
-        Command::Info { url, verbose } => {
-            log::start("info", &url, verbose);
-            run(async { print(&info::info(&url).await?) })
+        Command::Info(i) => {
+            let url = link::parse(&i.url, "info", has_options);
+            log::start("info", url.as_ref().ok(), i.verbose);
+            url.and_then(|url| run(async { print(&info::info(url, i).await?) }))
         }
         Command::Get(g) => {
-            log::start("get", &g.url, g.verbose);
-            run(get::get(g))
+            let url = link::parse(&g.url, "get", has_options);
+            log::start("get", url.as_ref().ok(), g.verbose);
+            url.and_then(|url| run(get::get(url, g)))
         }
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            let why = log::bare_links(&e.to_string());
-            log::failed(&why);
-            eprintln!("error: {why}");
-            ExitCode::FAILURE
+    let Err(stop) = result else {
+        return ExitCode::SUCCESS;
+    };
+    if let Some(words) = stop.words() {
+        let why = log::bare_links(&words.why);
+        log::failed(&why);
+        ui::message(format_args!("error: {why}"));
+        if let Some(next) = &words.next {
+            ui::message(log::bare_links(next));
         }
     }
+    ExitCode::from(stop.code())
 }
 
 /// Runs one command on a tokio runtime.
@@ -58,7 +74,7 @@ fn run(command: impl Future<Output = Result<()>>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("couldn't start the async runtime: {e}"))?;
+        .map_err(|e| Stop::failed(format!("couldn't start the async runtime: {e}")))?;
     let result = runtime.block_on(command);
     // Don't wait for a name lookup that is still going on.
     runtime.shutdown_background();
@@ -69,23 +85,9 @@ fn run(command: impl Future<Output = Result<()>>) -> Result<()> {
 /// pipe (`amd info … | head`) is no error.
 fn print(text: &str) -> Result<()> {
     match std::io::stdout().lock().write_all(text.as_bytes()) {
-        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(Stop::failed(format!("couldn't print the answer: {e}")))
+        }
         _ => Ok(()),
     }
-}
-
-/// The link the user typed, if it is one this tool can open. What it says
-/// about another names no login: it goes in the log.
-fn parse_url(s: &str) -> Result<Url> {
-    let url = Url::parse(s.trim())
-        .map_err(|e| format!("`{}` isn't a valid URL: {e}", allmedia_log::bare_link(s)))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        let mut why = "only http and https links are supported".to_owned();
-        // In `name:password@host` the scheme is the name.
-        if !s.contains('@') && !s.contains("%40") {
-            why.push_str(&format!(", got `{}`", url.scheme()));
-        }
-        return Err(why.into());
-    }
-    Ok(url)
 }

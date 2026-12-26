@@ -34,6 +34,21 @@ fn a_cookie_for_one_host_and_one_for_all_are_two() {
     assert_eq!(header(&jar, "http://www.example.com/"), "sid=all");
 }
 
+/// So a site that changed from one kind to the other would be sent its old
+/// cookie as well.
+#[test]
+fn an_import_starts_with_removing_the_site() {
+    let new = || cookies("example.com FALSE / FALSE 0 sid new").remove(0);
+    let mut jar = jar(".example.com TRUE / FALSE 0 sid old");
+    let mut other = jar.clone();
+    jar.add(new(), now()).unwrap();
+    assert_eq!(header(&jar, "http://example.com/"), "sid=old; sid=new");
+
+    other.remove_site("example.com");
+    other.add(new(), now()).unwrap();
+    assert_eq!(header(&other, "http://example.com/"), "sid=new");
+}
+
 const SITES: &str = "
     .example.com TRUE / FALSE 0 a 1
     www.example.com FALSE / FALSE 0 b 1
@@ -42,7 +57,10 @@ const SITES: &str = "
     other.co.uk FALSE / FALSE 1893456000 e 1
     127.0.0.1 FALSE / FALSE 0 f 1
     127.0.0.2 FALSE / FALSE 0 g 1
-    localhost FALSE / FALSE 0 h 1";
+    localhost FALSE / FALSE 0 h 1
+    www.localhost FALSE / FALSE 0 i 1
+    .a.www.localhost TRUE / FALSE 0 j 1
+    www.www.localhost FALSE / FALSE 0 k 1";
 
 fn listed(jar: &CookieJar) -> Vec<(String, usize)> {
     jar.sites()
@@ -61,6 +79,7 @@ fn sites_are_listed_with_what_they_have() {
         ("localhost", 1),
         ("notexample.com", 1),
         ("other.co.uk", 1),
+        ("www.localhost", 3),
     ];
     assert_eq!(
         listed(&jar(SITES)),
@@ -98,7 +117,7 @@ fn removing_a_site_removes_all_of_it_and_nothing_else() {
     assert_eq!(jar.remove_site("example.co.uk"), 1);
     assert_eq!(header(&jar, "http://other.co.uk/"), "e=1");
     assert_eq!(jar.remove_site("127.0.0.1"), 1);
-    assert_eq!(jar.len(), 4);
+    assert_eq!(jar.len(), 7);
     // Every name in the list can be removed.
     for site in jar.sites() {
         assert_eq!(jar.remove_site(&site.name), site.cookies, "{site:?}");
@@ -119,6 +138,26 @@ fn a_site_can_be_removed_by_any_of_its_names() {
     }
     for name in ["", "com", "co.uk", "not a site"] {
         assert_eq!(jar(SITES).remove_site(name), 0, "{name}");
+    }
+}
+
+/// `localhost` belongs to nobody else, but it is no public suffix either: what
+/// is under it is a site of its own, also when that is called `www`.
+#[test]
+fn www_localhost_is_not_localhost() {
+    for host in ["www.localhost", "a.www.localhost", "www.www.localhost"] {
+        let mut jar = jar(&format!(
+            "{host} FALSE / FALSE 0 a 1
+             localhost FALSE / FALSE 0 b 1"
+        ));
+        let sites = [("localhost", 1), ("www.localhost", 1)];
+        assert_eq!(
+            listed(&jar),
+            sites.map(|(name, cookies)| (name.to_owned(), cookies))
+        );
+        assert_eq!(jar.remove_site("www.localhost"), 1, "{host}");
+        assert_eq!(header(&jar, &format!("http://{host}/")), "");
+        assert_eq!(header(&jar, "http://localhost/"), "b=1");
     }
 }
 

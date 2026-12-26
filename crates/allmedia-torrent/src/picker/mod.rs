@@ -65,14 +65,28 @@
 //! pieces can fail because of it, and no others:
 //!
 //! - the first one, after which it is on probation;
-//! - those in which it already had a part at that time: it had sent a block of
-//!   them or been asked for one. Say there are `n`;
+//! - those in which it already had a part when that one failed: it had sent a
+//!   block of them or been asked for one. Pieces that were complete and not
+//!   checked yet count too. Say there are `n`;
 //! - one [open piece](#pieces-that-are-started-over), because a peer on
 //!   probation shares only one at a time, and none after the second failure;
-//! - the first one it completes by itself, which names it.
+//! - the first other one that it completes by itself, which names it;
+//! - those that it completes by itself while that one is being checked. Say
+//!   there are `m`.
 //!
-//! That makes at most **`3 + n` failed pieces**, however many good peers there
-//! are, and whether they stay, choke us, leave or are slow.
+//! That makes at most **`3 + n + m` failed pieces**, however many good peers
+//! there are, and whether they stay, choke us, leave or are slow.
+//!
+//! So the harm grows with the time between the last block of a piece and the
+//! call of [`Picker::failed`]. If no other block of the peer arrives in that
+//! time, `m` is 0. Otherwise `m` is at most what the peer sends in it, and `n`
+//! grows in the same way: check a piece as soon as it is complete.
+//!
+//! All this holds for one connection. A peer is known by its [`PeerKey`], so
+//! one that leaves and comes back with a new key starts anew and counts as one
+//! more bad peer. Only the caller can prevent that: it should not let in an
+//! address again that was [named](Failed::bad), and not again and again one
+//! that was among the [suspects](Failed::suspects).
 //!
 //! With several bad peers, naming one also clears the others of the pieces
 //! that they spoiled together with it, and a piece that fails later with a
@@ -133,10 +147,22 @@
 //!
 //! The pieces are kept in order, so `next` looks at the best ones only. A
 //! peer passes over those it does not have, and remembers how far it has
-//! come: a piece is passed over once and not again in the next call. All
-//! pieces are gone through when a peer with many of them joins or leaves,
+//! come: a piece is passed over once and not again in the next call. When a
+//! piece moves in the order, that is one step more for each peer that is asked
+//! after it, and none for the others. Only when a peer finds nothing else, all
+//! pieces are looked at that are on their way.
+//!
+//! How many peers are connected makes no difference to a call, whether they
+//! are silent, choke us or have nothing we want. What each of them has and may
+//! be asked for is kept piece by piece as well, one bit for a peer. So whether
+//! somebody else could send a piece is one step for every 512 peers. When a
+//! peer may be asked again for a piece it did not send in time, that is a step
+//! of its own, once.
+//!
+//! All pieces are gone through when a peer with many of them joins or leaves,
 //! when files are chosen, when the mode changes and when the fourth piece is
-//! complete. [`Picker::looked_at`] counts.
+//! complete. [`Picker::steps`] counts what the calls of `next` have cost, and
+//! [`Picker::looked_at`] the pieces alone.
 //!
 //! # Whom to serve
 //!
@@ -394,7 +420,8 @@ mod doubt;
 mod order;
 mod pieces;
 mod random;
-mod rate;
+pub(crate) mod rate;
+mod reach;
 mod selection;
 
 use std::fmt;

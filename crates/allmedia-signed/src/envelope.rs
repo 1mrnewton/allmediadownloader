@@ -3,7 +3,7 @@ use std::fmt;
 use crate::{KeyId, PublicKey, Refusal};
 
 /// The most bytes a signed file has, all in all. What is signed here are small
-/// tables, and a file has to be held in memory to be checked.
+/// tables and scripts, and a file has to be held in memory to be checked.
 pub const MAX_LEN: usize = 256 * 1024;
 
 /// How every signed file begins. It is part of what is signed, so a signature
@@ -22,16 +22,19 @@ pub enum Kind {
     Patches,
     /// What the newest release is and where to get it.
     Update,
+    /// Site extractors as scripts, in place of built-in ones.
+    Scripts,
 }
 
 impl Kind {
-    pub const ALL: [Self; 2] = [Self::Patches, Self::Update];
+    pub const ALL: [Self; 3] = [Self::Patches, Self::Update, Self::Scripts];
 
     /// The name of the kind, as it stands in the file.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Patches => "patches",
             Self::Update => "update",
+            Self::Scripts => "scripts",
         }
     }
 }

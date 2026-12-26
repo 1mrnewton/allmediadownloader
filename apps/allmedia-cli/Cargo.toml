@@ -27,5 +27,11 @@ tracing.workspace = true
 [dev-dependencies]
 allmedia-testkit.workspace = true
 
+# A terminal of the test's own, to see what the tool draws on one. The standard
+# library has none, and this workspace has no `unsafe` to ask the system with.
+# Already in the tree through `allmedia-engine`.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "pty"] }
+
 [lints]
 workspace = true

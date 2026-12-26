@@ -1,18 +1,23 @@
 //! The sheet on screen: a header and a footer that stay, and between them a
 //! body that scrolls.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, DismissEvent, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle, SharedString,
-    Stateful, Window, canvas, div, ease_out_quint, point, prelude::*, px, quadratic,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, DismissEvent, Div, Entity,
+    EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle,
+    SharedString, Stateful, Window, canvas, div, ease_out_quint, point, prelude::*, px, quadratic,
 };
 
 use super::{
     choice::{Choice, Choosing, Row},
     list,
-    offer::{Contents, FormatOffer, Offer, Preset, PresetOffer, Size, SubtitleOffer},
+    offer::{Contents, FormatOffer, Offer, Preset, PresetOffer, Reason, Size, SubtitleOffer},
     parts,
     scrollbar::Scrollbar,
     words,
@@ -25,9 +30,11 @@ use crate::{
         LIST_COL_DURATION, LIST_COL_NUMBER, MS_PANEL_IN, MS_PANEL_OUT, OneLine, PANEL_RISE,
         PRESET_ROW_H, ReduceMotion, SHEET_LABEL_W, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_4,
         SP_8, SP_12, SP_16, TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
-        TEXT_SM_STRONG, TextExt, Theme, features_data,
+        TEXT_SM_STRONG, TextExt, Theme, features_data, features_name,
     },
-    ui::{Button, ButtonKind, ButtonSize, Check, Checkbox, Select, TooltipExt, cut_text},
+    ui::{
+        Button, ButtonKind, ButtonSize, Check, Checkbox, Select, TooltipExt, cut_text, fitted_line,
+    },
 };
 
 /// What stands in a table cell that has no value.
@@ -35,6 +42,12 @@ const NO_VALUE: &str = "–";
 const TITLE_LINES: usize = 2;
 /// The button over the formats table, with room for its focus ring.
 const TABLE_BUTTON_ROW_H: f32 = CONTROL_SM + 2. * SP_4;
+
+/// How long a sheet takes no answer after it came up. What is pressed in that
+/// time was meant for what stood there before: the second half of a double
+/// click comes no later. Whoever asked for the sheet may have waited for it,
+/// and has not seen it either.
+const UNSEEN: Duration = Duration::from_millis(500);
 
 /// What the user did.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,16 +81,26 @@ pub(crate) enum Message {
     /// The choice does not fit. Shown until another one is chosen that does,
     /// or that may: one of unknown size is let through, to be refused in its
     /// turn.
+    #[allow(dead_code)] // For a core that looks at the disk before it starts.
     NoSpace {
         disk: SharedString,
         free: u64,
     },
+    /// The choice can't be downloaded, in these words. Shown until another
+    /// one is chosen. It comes from [`FormatSheet::refuse`].
+    Refused(SharedString),
 }
 
 pub(crate) struct Options {
     pub(crate) folder: PathBuf,
     /// The default from the settings, chosen when the sheet opens.
     pub(crate) preset: Preset,
+    /// Whether there is a place to keep a default in. Without one the sheet
+    /// does not offer to remember the quality.
+    pub(crate) can_remember: bool,
+    /// Whether the download can go to another folder. If not, the folder is
+    /// only shown.
+    pub(crate) can_change_folder: bool,
 }
 
 /// The top of a group of rows in the body, as if the body were not scrolled.
@@ -87,14 +110,18 @@ pub(crate) struct FormatSheet {
     offer: Offer,
     default: Preset,
     chosen: Choosing,
+    can_remember: bool,
     remember: bool,
     folder: PathBuf,
+    can_change_folder: bool,
     message: Option<Message>,
     /// The choice is the one the message was about, whatever is known of its
     /// size.
     refused: bool,
     busy: bool,
     closing: bool,
+    /// When it came up, or what it offers was replaced.
+    since: Instant,
     sound: Option<Entity<Select>>,
     subtitles: Option<Entity<Select>>,
 
@@ -134,6 +161,46 @@ impl Focusable for FormatSheet {
     }
 }
 
+/// What the tests of the window look at.
+#[cfg(test)]
+impl FormatSheet {
+    pub(crate) fn title(&self) -> Option<String> {
+        self.offer.title.as_ref().map(ToString::to_string)
+    }
+
+    pub(crate) fn chosen(&self) -> Option<Choice> {
+        self.chosen.choice(&self.offer)
+    }
+
+    /// It came up at this time.
+    pub(crate) fn came_up(&mut self, at: Instant) {
+        self.since = at;
+    }
+
+    pub(crate) fn since(&self) -> Instant {
+        self.since
+    }
+
+    /// The presets that can be chosen.
+    pub(crate) fn offered(&self) -> Vec<Preset> {
+        let presets = self.offer.presets.iter();
+        let free = presets.filter(|preset| preset.reason.is_none());
+        free.map(|preset| preset.preset).collect()
+    }
+
+    /// What the table says each format is.
+    pub(crate) fn formats(&self) -> Vec<String> {
+        let formats = self.offer.formats().iter();
+        formats.map(|format| format.format.to_string()).collect()
+    }
+
+    /// What each preset says it gives.
+    pub(crate) fn facts(&self) -> Vec<String> {
+        let presets = self.offer.presets.iter();
+        presets.map(|preset| preset.facts.to_string()).collect()
+    }
+}
+
 impl FormatSheet {
     /// A sheet that takes the focus. The window draws it as the last child of
     /// its root, which it covers, and drops it on [`DismissEvent`].
@@ -153,12 +220,15 @@ impl FormatSheet {
         let mut sheet = Self {
             chosen: Choosing::new(&offer, options.preset),
             default: options.preset,
+            can_remember: options.can_remember,
             remember: false,
             folder: options.folder,
+            can_change_folder: options.can_change_folder,
             message: None,
             refused: false,
             busy: false,
             closing: false,
+            since: Instant::now(),
             sound: None,
             subtitles: None,
             panel: cx.focus_handle(),
@@ -194,6 +264,7 @@ impl FormatSheet {
         let (sound, subtitles) = self.languages(cx);
         let same_languages = self.offer.languages() == offer.languages();
         self.offer = offer;
+        self.since = Instant::now();
         self.message = None;
         self.busy = false;
         self.cursor = 0;
@@ -221,11 +292,33 @@ impl FormatSheet {
         cx.notify();
     }
 
+    /// What was chosen can't be had: its row says why from now on, and `text`
+    /// says it at the top. The user picks another.
+    pub(crate) fn refuse(
+        &mut self,
+        choice: &Choice,
+        reason: Reason,
+        text: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let has_moved_on = self.chosen.choice(&self.offer).as_ref() != Some(choice);
+        if let Some(row) = self.offer.bar(choice, reason) {
+            self.chosen.bar(row);
+        }
+        if has_moved_on {
+            // The words are about the choice before. Its row has them.
+            self.set_busy(false, cx);
+        } else {
+            self.set_message(Some(Message::Refused(text.into())), cx);
+        }
+    }
+
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();
     }
 
+    #[allow(dead_code)] // For a core that can change where a waiting job saves.
     pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.folder = folder;
         cx.notify();
@@ -312,10 +405,11 @@ impl FormatSheet {
 
     /// Changes the row of the radio group.
     fn change_row(&mut self, change: impl FnOnce(&mut Choosing, &Offer)) {
-        let lacked = self.lacks_space();
+        let said = |sheet: &Self| sheet.message_text().is_some();
+        let before = said(self);
         self.change(change);
         // The message comes and goes above the rows and moves them.
-        self.to_reveal |= self.lacks_space() != lacked;
+        self.to_reveal |= said(self) != before;
     }
 
     /// The choice, if it can be downloaded now.
@@ -350,6 +444,18 @@ impl FormatSheet {
         cx.notify();
     }
 
+    /// Whether an answer can be about this sheet: somebody has had the time to
+    /// see it.
+    pub(crate) fn is_seen(&self) -> bool {
+        self.since.elapsed() >= UNSEEN
+    }
+
+    /// Whether a press of Download or Cancel was meant for this sheet. Both
+    /// stand where those of the sheet before stood.
+    fn is_meant(&self, click: &ClickEvent) -> bool {
+        self.is_seen() && click.click_count() < 2
+    }
+
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.closing {
             cx.emit(SheetEvent::Cancel);
@@ -360,12 +466,12 @@ impl FormatSheet {
     /// Only a preset can become the default. A format of the table belongs to
     /// this one video, so the box is off and out of use while one is chosen,
     /// and comes back as it was.
-    fn can_remember(&self) -> bool {
-        matches!(self.chosen.row(), Some(Row::Preset(_)))
+    fn may_remember(&self) -> bool {
+        self.can_remember && matches!(self.chosen.row(), Some(Row::Preset(_)))
     }
 
     fn remembers(&self) -> bool {
-        self.remember && self.can_remember()
+        self.remember && self.may_remember()
     }
 
     fn choose(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
@@ -471,13 +577,15 @@ impl FormatSheet {
             "enter" => {
                 cx.stop_propagation();
                 // Held down since before the sheet opened, it is no answer.
-                if !event.is_held {
+                if !event.is_held && self.is_seen() {
                     self.act(cx);
                 }
             }
             "escape" => {
                 cx.stop_propagation();
-                self.cancel(window, cx);
+                if !event.is_held && self.is_seen() {
+                    self.cancel(window, cx);
+                }
             }
             _ => {}
         }
@@ -708,12 +816,15 @@ impl FormatSheet {
     }
 
     /// What the message says now, if it still applies.
-    pub(super) fn message_text(&self) -> Option<String> {
+    pub(crate) fn message_text(&self) -> Option<String> {
         Some(match self.message.as_ref()? {
             Message::NeedsFfmpeg => {
                 "Every format of this video needs ffmpeg, and it isn’t installed.".to_owned()
             }
             Message::Expired => "This link has expired. The page has to be read again.".to_owned(),
+            // Another one has been chosen.
+            Message::Refused(_) if !self.refused => return None,
+            Message::Refused(text) => text.to_string(),
             Message::NoSpace { .. } if !self.lacks_space() => return None,
             Message::NoSpace { disk, free } => {
                 // Without the whole size nobody can say how much is missing.
@@ -763,6 +874,9 @@ impl FormatSheet {
                 Size::Unknown => String::new(),
                 size => size.text(),
             }
+        } else if offered.facts.is_empty() && offered.size == Size::Unknown {
+            // An unknown size is worth a word beside what is known.
+            String::new()
         } else {
             words::joined(
                 [offered.facts.to_string(), offered.size.text()]
@@ -904,7 +1018,24 @@ impl FormatSheet {
                     .child(format.quality.clone().unwrap_or_else(|| NO_VALUE.into())),
             )
             .child(cell(FMT_COL_CONTAINS).child(words::contains(format.kind)))
-            .child(cut_text("format", format.format.clone(), 1).flex_1())
+            .child(match format.names.clone() {
+                None => cut_text("format", format.format.clone(), 1)
+                    .flex_1()
+                    .into_any_element(),
+                // The tooltip has all of a name that is too long.
+                Some(names) => {
+                    let name = format.format.clone();
+                    let line = fitted_line("format", name.clone(), name.clone(), move |fits| {
+                        names.short(&name, fits)
+                    });
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .features(features_name())
+                        .child(line)
+                        .into_any_element()
+                }
+            })
             .map(|row| match &format.reason {
                 Some(reason) => row.child(
                     cell(FMT_COL_BITRATE + SP_12 + FMT_COL_SIZE)
@@ -1016,17 +1147,29 @@ impl FormatSheet {
     }
 
     fn footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let remember = Checkbox::new("remember", "Use this quality from now on", self.remembers())
-            .disabled(!self.can_remember())
-            .on_change(cx.listener(|sheet, on: &bool, _, cx| {
-                sheet.remember = *on;
-                cx.notify();
-            }));
+        let remember = self.can_remember.then(|| {
+            let label = "Use this quality from now on";
+            let remember = Checkbox::new("remember", label, self.remembers())
+                .disabled(!self.may_remember())
+                .on_change(cx.listener(|sheet, on: &bool, _, cx| {
+                    sheet.remember = *on;
+                    cx.notify();
+                }));
+            div().flex().h(px(CONTROL_SM)).child(
+                div()
+                    .debug_selector(|| "remember box".into())
+                    .child(remember),
+            )
+        });
         let cancel = Button::new("cancel", "Cancel")
             .size(ButtonSize::Large)
             .min_width(BUTTON_MIN_W)
             .focus_handle(&self.cancel)
-            .on_press(cx.listener(|sheet, _, window, cx| sheet.cancel(window, cx)));
+            .on_press(cx.listener(|sheet, click, window, cx| {
+                if sheet.is_meant(click) {
+                    sheet.cancel(window, cx);
+                }
+            }));
         let settings = (self.message == Some(Message::NeedsFfmpeg)).then(|| {
             Button::new("settings", "Settings…")
                 .size(ButtonSize::Large)
@@ -1042,13 +1185,7 @@ impl FormatSheet {
             .py(px(SP_12))
             .border_t(px(BORDER))
             .border_color(t.border_hairline)
-            .child(
-                div().flex().h(px(CONTROL_SM)).child(
-                    div()
-                        .debug_selector(|| "remember box".into())
-                        .child(remember),
-                ),
-            )
+            .children(remember)
             .child(
                 div()
                     .flex()
@@ -1102,12 +1239,14 @@ impl FormatSheet {
                     .text_color(t.text_secondary)
                     .features(features_data()),
             )
-            .child(
-                Button::new("change-folder", "Change…")
-                    .kind(ButtonKind::Quiet)
-                    .size(ButtonSize::Small)
-                    .on_press(cx.listener(|_, _, _, cx| cx.emit(SheetEvent::ChangeFolder))),
-            )
+            .when(self.can_change_folder, |line| {
+                line.child(
+                    Button::new("change-folder", "Change…")
+                        .kind(ButtonKind::Quiet)
+                        .size(ButtonSize::Small)
+                        .on_press(cx.listener(|_, _, _, cx| cx.emit(SheetEvent::ChangeFolder))),
+                )
+            })
     }
 
     pub(super) fn primary_label(&self) -> String {
@@ -1127,7 +1266,11 @@ impl FormatSheet {
             .disabled(!expired && self.ready().is_none())
             // While it fades out it looks as it was pressed.
             .busy(self.busy && !self.closing)
-            .on_press(cx.listener(|sheet, _, _, cx| sheet.act(cx)));
+            .on_press(cx.listener(|sheet, click, _, cx| {
+                if sheet.is_meant(click) {
+                    sheet.act(cx);
+                }
+            }));
         div().debug_selector(|| "primary".into()).child(button)
     }
 

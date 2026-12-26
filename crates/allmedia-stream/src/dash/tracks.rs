@@ -229,6 +229,7 @@ pub(super) fn plan(
             })
         }),
         live,
+        periods: manifest.periods.len(),
         tracks,
         protected,
     })

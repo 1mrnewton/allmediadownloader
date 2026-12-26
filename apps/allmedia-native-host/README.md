@@ -53,9 +53,18 @@ To the extension:
   longer message is refused before any memory is set aside, and passed over.
 - Of the headers only `Referer`, `Origin`, `Cookie`, `Authorization`,
   `User-Agent`, `Accept` and `Accept-Language` go on to the app. The others
-  are dropped without a word.
-- A page title of more than 2 KiB is cut. Every other text that is too long
-  is a `bad_request`.
+  are dropped without a word, and so is one of these that has no text for its
+  `value`: the browser gives a header a `binaryValue` instead if it is not
+  UTF-8. A list of headers can go in as the browser gives it.
+- `page_title` and `file_name` only help, and never cost the link. In both,
+  half of a surrogate pair (`"\ud83d"`, which JavaScript has where a script cut
+  an emoji in two) becomes U+FFFD, and so does a NUL in a title and any control
+  character in a name. One that is no text at all is dropped. A page title of
+  more than 2 KiB is cut, and so is a file name of more than 1 KiB, which keeps
+  its ending (`.zip`, `.tar.gz`).
+- `url` and `page_url` have to be right. A half pair, a control character or
+  more than 16 KiB in one of them is a `bad_request`. So is a header that goes
+  on and has a line break, a NUL or more than 32 KiB in its value.
 
 Stdout has nothing but these messages. Errors go to stderr, one line each,
 without a link, title or header in them. The program ends with code 0 when

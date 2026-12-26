@@ -297,7 +297,10 @@ fn push_link(link: &str, keep: Keep, out: &mut String) {
         let host_end = link.find(SLASHES).unwrap_or(link.len());
         let (host, path) = link.split_at(host_end);
         let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-        if !is_host(host) {
+        // From a report the values of headers go first, and one may have taken
+        // the end of a login with it.
+        let is_cut = keep == Keep::Host && host.contains('…');
+        if is_cut || !is_host(host) {
             out.push_str(keep.unknown());
             return;
         }
@@ -479,6 +482,9 @@ mod tests {
                 "https://u%3Apass%40a.test%2Fv%3Ft=1 n=1",
                 "https://<link> n=1",
             ),
+            // The end of it was a header's value.
+            ("https://u_cookie… n=1", "https://<link> n=1"),
+            ("https://a.test/u_cookie… n=1", "https://a.test n=1"),
             (
                 "magnet:?xt=urn:btih:ab&tr=http://t.test/key n=1",
                 "magnet: n=1",

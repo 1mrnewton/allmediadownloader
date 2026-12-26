@@ -10,7 +10,7 @@ use allmedia_extract::{
 };
 use serde_json::{Value, json};
 
-use crate::streams;
+use crate::{items, streams};
 
 const ID: &str = "pinterest";
 
@@ -296,38 +296,31 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
     match items.len() {
         0 => Err(ExtractError::NoMedia(page)),
         1 => Ok(match items.remove(0) {
-            Item::Video(video) => {
-                Extraction::Media(Box::new(media(pin, id.to_owned(), title, page, video)))
-            }
+            Item::Video(video) => Extraction::Media(Box::new(media(pin, id, title, page, video))),
             Item::Picture(url) => {
                 let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
                 let name = format!("{title}.{ext}");
                 Extraction::File(Box::new(FileInfo::new(ID, name, url, page)))
             }
         }),
-        _ => Ok(Extraction::Playlist(Playlist {
-            extractor: ID.into(),
-            id: id.to_owned(),
-            title: Some(title.clone()),
-            webpage_url: page.clone(),
-            entries: items
-                .into_iter()
-                .enumerate()
-                .map(|(i, item)| match item {
-                    Item::Picture(url) => PlaylistEntry::Url { url },
-                    Item::Video(video) => {
-                        let n = i + 1;
-                        PlaylistEntry::Media(Box::new(media(
-                            pin,
-                            format!("{id}-{n}"),
-                            format!("{title} ({n})"),
-                            page.clone(),
-                            video,
-                        )))
-                    }
-                })
-                .collect(),
-        })),
+        _ => {
+            let entries = (1..).zip(items).map(|(n, item)| match item {
+                Item::Picture(url) => PlaylistEntry::Url { url },
+                Item::Video(video) => {
+                    let title = format!("{title} ({n})");
+                    PlaylistEntry::Media(Box::new(media(pin, id, title, page.clone(), video)))
+                }
+            });
+            let mut entries: Vec<_> = entries.collect();
+            items::tell_apart(&mut entries);
+            Ok(Extraction::Playlist(Playlist {
+                extractor: ID.into(),
+                id: id.to_owned(),
+                title: Some(title),
+                webpage_url: page,
+                entries,
+            }))
+        }
     }
 }
 
@@ -456,6 +449,17 @@ fn video(list: &Value) -> Option<Video> {
     })
 }
 
+/// The hash that a video is filed under. All its files are called after it,
+/// also `<hash>_720w.mp4`, and are in folders called after its first letters:
+/// `0a/1b/2c/0a1b2c...`. The reply has no other id for one of several videos.
+fn hash(url: &Url) -> Option<&str> {
+    let mut parts = url.path_segments()?.rev();
+    let hash = parts.next()?.split(['_', '.']).next()?;
+    let (third, second, first) = (parts.next()?, parts.next()?, parts.next()?);
+    let start = [first, second, third].concat();
+    (!start.is_empty() && hash.starts_with(&start)).then_some(hash)
+}
+
 /// The pixel size of the file behind `url`, where its address tells.
 /// `upload` is the size the site states, which is that of what was uploaded.
 ///
@@ -538,7 +542,10 @@ fn uploader(pin: &Value) -> Option<Author> {
     })
 }
 
-fn media(pin: &Value, id: String, title: String, page: Url, video: Video) -> MediaInfo {
+/// One video of the pin with the id `pin_id`.
+fn media(pin: &Value, pin_id: &str, title: String, page: Url, video: Video) -> MediaInfo {
+    let hash = video.formats.iter().filter_map(|f| hash(&f.url)).min();
+    let id = items::id(pin_id, hash, &video.formats);
     let mut info = new_media(ID, id, title, page, video.formats);
     info.description = text(&pin["description"]);
     info.timestamp = pin["created_at"].as_str().and_then(mail_time);
@@ -713,7 +720,7 @@ mod tests {
         let Ok(Extraction::Media(info)) = from_reply(&reply(VIDEO), PIN) else {
             panic!("expected media");
         };
-        assert_eq!(info.id, PIN);
+        assert_eq!(info.id, "1000000000000001-aa0001");
         assert_eq!(info.title, "Paper boat");
         assert_eq!(
             info.webpage_url.as_str(),
@@ -866,7 +873,7 @@ mod tests {
         else {
             panic!("{:?}", list.entries);
         };
-        assert_eq!(first.id, "1000000000000001-1");
+        assert_eq!(first.id, "1000000000000001-cc0003");
         assert_eq!(first.title, "Paper boat (1)");
         assert_eq!(ids(first), ["v_hlsv3_mobile", "v_exp3", "v_exp5", "v_exp7"]);
         assert!(
@@ -881,7 +888,8 @@ mod tests {
             Some(Selection::Single(f)) if f.id == "v_exp7"
         ));
         assert!(picture.path().starts_with("/originals/"), "{picture}");
-        assert_eq!(last.id, "1000000000000001-3");
+        assert_eq!(last.id, "1000000000000001-ee0005");
+        let first_id = first.id.clone();
 
         // One page is just a video.
         if let Some(pages) =
@@ -892,7 +900,7 @@ mod tests {
         let Ok(Extraction::Media(info)) = from_reply(&story, PIN) else {
             panic!("expected media");
         };
-        assert_eq!(info.id, PIN);
+        assert_eq!(info.id, first_id);
         assert_eq!(info.duration_ms, Some(14_900));
     }
 
@@ -906,6 +914,90 @@ mod tests {
             [PlaylistEntry::Media(v), PlaylistEntry::Url { url }]
                 if v.formats.len() == 1 && url.path().starts_with("/736x/")
         ));
+    }
+
+    #[test]
+    fn a_video_keeps_its_id_when_others_come_and_go() {
+        /// The ids by the first links of the videos.
+        fn read(pin: &Value) -> Vec<(String, String)> {
+            let entries = match from_reply(pin, PIN).expect("pin") {
+                Extraction::Media(only) => vec![PlaylistEntry::Media(only)],
+                Extraction::Playlist(list) => list.entries,
+                other => panic!("{other:?}"),
+            };
+            let videos = entries.into_iter().map(|entry| match entry {
+                PlaylistEntry::Media(info) => (info.formats[0].url.path().to_owned(), info.id),
+                other => panic!("{other:?}"),
+            });
+            videos.collect()
+        }
+        // A video in some of its addresses, and one that is filed otherwise.
+        let filed = |n: u32| {
+            let file = |kind: &str, tail: &str| {
+                format!("https://v1.pinimg.com/videos/{kind}/ab/cd/{n}/abcd{n}ef{tail}")
+            };
+            json!({
+                "V_HLSV4": { "url": file("iht/hls", ".m3u8") },
+                "V_720P": { "url": file("iht/expMp4", "_720w.mp4") },
+            })
+        };
+        let odd =
+            |n: u32| json!({ "V_720P": { "url": format!("https://v1.pinimg.com/{n}/v.mp4") } });
+        for list in [&filed as &dyn Fn(u32) -> Value, &odd] {
+            let carousel = |numbers: &[u32]| {
+                let mut pin = reply(CAROUSEL);
+                let slots = numbers
+                    .iter()
+                    .map(|n| json!({ "videos": { "video_list": list(*n) } }));
+                pin["resource_response"]["data"]["carousel_data"]["carousel_slots"] =
+                    slots.collect();
+                read(&pin)
+            };
+            let story = |numbers: &[u32]| {
+                let mut pin = reply(STORY);
+                let block = |n: &u32| json!({ "video": { "video_list": list(*n) } });
+                let pages = numbers.iter().map(|n| json!({ "blocks": [block(n)] }));
+                pin["resource_response"]["data"]["story_pin_data"]["pages"] = pages.collect();
+                read(&pin)
+            };
+            for read in [&carousel as &dyn Fn(&[u32]) -> _, &story] {
+                let before = read(&[11, 12, 13, 14]);
+                // One is new in front, and one is gone.
+                let after = read(&[10, 11, 13, 14]);
+                assert_eq!(after[1..], [&before[..1], &before[2..]].concat());
+                assert!(before.iter().all(|(_, id)| *id != after[0].1));
+                // Also the last one that is left.
+                assert_eq!(read(&[13]), before[2..3]);
+                for read in [before, after] {
+                    let ids: std::collections::HashSet<_> = read.iter().map(|(_, id)| id).collect();
+                    assert_eq!(ids.len(), 4, "{read:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hashes_in_addresses() {
+        for (path, want) in [
+            ("videos/mc/720p/0a/1b/2c/0a1b2c3d.mp4", Some("0a1b2c3d")),
+            (
+                "videos/iht/expMp4/0a/1b/2c/0a1b2c3d_720w.mp4",
+                Some("0a1b2c3d"),
+            ),
+            (
+                "videos/iht/hls/0a/1b/2c/0a1b2c3d_240w.m3u8",
+                Some("0a1b2c3d"),
+            ),
+            // Called like all the others.
+            ("videos/0a/1b/2c/0a1b2c3d/index.m3u8", None),
+            ("videos/a/b/video.mp4", None),
+            ("///x.mp4", None),
+            ("a.mp4", None),
+            ("", None),
+        ] {
+            let url = url(&format!("https://v1.pinimg.com/{path}"));
+            assert_eq!(hash(&url), want, "{path}");
+        }
     }
 
     #[test]

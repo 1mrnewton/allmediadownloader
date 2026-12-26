@@ -7,13 +7,15 @@ use allmedia_extract::{
     types::{Format, FormatKind, MediaInfo, Protocol},
 };
 use allmedia_media::Container;
+use allmedia_net::Url;
+use allmedia_stream::dash::DashManifest;
 
 use crate::{
     CoreError, Failure, FailureKind, FormatPick,
     tools::{Kit, PartShape},
 };
 
-/// What the playlist of an HLS format told about its pieces.
+/// What the playlist of a stream told about the pieces of a format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Pieces {
     /// They are in this container; `None` when only the pieces themselves
@@ -24,32 +26,56 @@ pub(crate) enum Pieces {
     No(Failure),
 }
 
-/// The HLS playlists that have been read for one media.
+/// The playlists that have been read for one media: those of its HLS formats,
+/// and its DASH manifests, each of which tells about many formats.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Playlists(Vec<Playlist>);
+pub(crate) struct Playlists {
+    read: Vec<Playlist>,
+    manifests: Vec<(Url, DashManifest)>,
+}
 
 #[derive(Debug, Clone)]
 struct Playlist {
     id: String,
+    protocol: Protocol,
     has_video: bool,
     pieces: Pieces,
 }
 
-/// After this many playlists the rest are taken to be like the last one.
+/// After this many HLS playlists the rest are taken to be like the last one.
 const ENOUGH: usize = 3;
 
 impl Playlists {
     pub(crate) fn add(&mut self, format: &Format, pieces: Pieces) {
-        self.0.push(Playlist {
+        self.read.push(Playlist {
             id: format.id.clone(),
+            protocol: format.protocol,
             has_video: format.kind.has_video(),
             pieces,
         });
     }
 
+    /// Keeps the manifest at `url`, so that its tracks can be fetched without
+    /// asking for it again.
+    pub(crate) fn keep(&mut self, url: Url, manifest: DashManifest) {
+        self.manifests.push((url, manifest));
+    }
+
+    /// The manifest at `url`, if it was kept.
+    pub(crate) fn manifest(&self, url: &Url) -> Option<&DashManifest> {
+        let mut kept = self.manifests.iter().rev();
+        kept.find(|(at, _)| at == url).map(|(_, read)| read)
+    }
+
+    /// Lets go of the manifests themselves, which can be large. What they
+    /// told stays.
+    pub(crate) fn drop_manifests(&mut self) {
+        self.manifests.clear();
+    }
+
     /// Whether this format is a stream whose playlist has not been read.
     pub(crate) fn lack(&self, format: &Format) -> bool {
-        format.protocol == Protocol::Hls && !self.0.iter().any(|read| read.id == format.id)
+        format.protocol != Protocol::Http && !self.read.iter().any(|read| read.id == format.id)
     }
 
     /// `format` as a part of a download, by what is known about it.
@@ -60,15 +86,20 @@ impl Playlists {
         }
     }
 
-    /// What is known about the pieces of `format`. The playlists of one
+    /// What is known about the pieces of `format`. The HLS playlists of one
     /// media are all made by the same program, so a few of them tell for the
-    /// rest, and a site is not asked for dozens.
+    /// rest, and a site is not asked for dozens. A manifest tells about all
+    /// of its own formats, and nothing about another manifest.
     fn pieces_of(&self, format: &Format) -> Option<Pieces> {
-        if let Some(read) = self.0.iter().find(|read| read.id == format.id) {
+        if let Some(read) = self.read.iter().find(|read| read.id == format.id) {
             return Some(read.pieces.clone());
         }
+        if format.protocol != Protocol::Hls {
+            return None;
+        }
         let has_video = format.kind.has_video();
-        let mut alike = (self.0.iter().rev()).filter(|read| read.has_video == has_video);
+        let mut alike = (self.read.iter().rev())
+            .filter(|read| read.protocol == Protocol::Hls && read.has_video == has_video);
         let last = alike.next()?;
         (alike.count() + 1 >= ENOUGH).then(|| last.pieces.clone())
     }
@@ -173,8 +204,8 @@ impl<'a, 'k> Offered<'a, 'k> {
         let mut shapes = Vec::with_capacity(formats.len());
         let mut hopeful = Vec::with_capacity(formats.len());
         for format in &formats {
-            if is_dash(format) {
-                return Err(stream_only());
+            if is_whole_manifest(format) {
+                return Err(whole_manifest());
             }
             let pieces = match format.protocol {
                 Protocol::Http => None,
@@ -183,7 +214,7 @@ impl<'a, 'k> Offered<'a, 'k> {
             let (known, hoped) = match pieces {
                 Some(Pieces::No(why)) => return Err(why),
                 Some(Pieces::In(container)) => (container, container),
-                None => (None, Some(Container::Mp4)),
+                None => (None, Some(hoped_for(format))),
             };
             shapes.push(PartShape::of(format, known));
             hopeful.push(PartShape::of(format, hoped));
@@ -260,8 +291,10 @@ impl<'a, 'k> Offered<'a, 'k> {
     ///
     /// The choice is made among what can be downloaded, by these rules:
     ///
-    /// - Files and HLS streams count, alone or as a picture with its sound.
-    ///   DASH does not count yet.
+    /// - Files, HLS streams and the tracks of a DASH manifest count alike,
+    ///   alone or as a picture with its sound, and the two of a pair may come
+    ///   in different ways. A DASH manifest that nobody has taken apart into
+    ///   its tracks does not count.
     /// - The selector is asked first, about everything that is left. If no
     ///   media backend can make one file of what it takes, it is asked again
     ///   without that. So a VP9 picture with Opus sound gives way to the
@@ -286,7 +319,11 @@ impl<'a, 'k> Offered<'a, 'k> {
         let has_sound = offered.iter().any(|f| f.kind.has_audio());
         let has_video = offered.iter().any(|f| f.kind.has_video());
 
-        let mut left: Vec<Format> = offered.iter().filter(|f| !is_dash(f)).cloned().collect();
+        let mut left: Vec<Format> = offered
+            .iter()
+            .filter(|f| !is_whole_manifest(f))
+            .cloned()
+            .collect();
         let mut why = None;
         let pick = loop {
             let mut ids = selected(selector, &left, duration);
@@ -314,8 +351,8 @@ impl<'a, 'k> Offered<'a, 'k> {
         let out_of_reach = || {
             why.clone().unwrap_or_else(|| {
                 let ideal = as_is.iter().chain(&as_whole).flatten();
-                if ideal.into_iter().any(|f| is_dash(f)) {
-                    stream_only()
+                if ideal.into_iter().any(|f| is_whole_manifest(f)) {
+                    whole_manifest()
                 } else {
                     Failure::new(FailureKind::Other, "the video and its sound are separate here, and the chosen quality asks for one file with both")
                 }
@@ -399,9 +436,20 @@ fn is_one_download(formats: &[&Format]) -> bool {
     }
 }
 
-/// A track of a DASH manifest.
-fn is_dash(format: &Format) -> bool {
-    format.protocol == Protocol::Dash || format.track.is_some()
+/// A DASH manifest as a format, with no word about which of its tracks is
+/// meant: the site's extractor did not take it apart, or could not read it.
+fn is_whole_manifest(format: &Format) -> bool {
+    format.protocol == Protocol::Dash && format.track.is_none()
+}
+
+/// The container a stream is taken to come in until its playlist has been
+/// read. That of a DASH track is in its extension.
+fn hoped_for(format: &Format) -> Container {
+    if format.protocol == Protocol::Dash && format.ext.trim().eq_ignore_ascii_case("webm") {
+        Container::WebM
+    } else {
+        Container::Mp4
+    }
 }
 
 /// The ids of what `selector` takes.
@@ -427,10 +475,11 @@ fn as_whole_files(formats: &[Format]) -> Vec<Format> {
     formats
 }
 
-fn stream_only() -> Failure {
+fn whole_manifest() -> Failure {
     Failure::new(
         FailureKind::NeedsStreams,
-        "this media is only offered as a DASH stream, which isn't supported yet",
+        "this media is only offered as a DASH stream whose qualities are not known, \
+         so none of them can be chosen",
     )
 }
 
@@ -721,24 +770,100 @@ mod tests {
         assert!(!playlists.lack(&file("f", 100)));
     }
 
+    /// A track of the manifest `/film.mpd`.
+    fn track(id: &str, kind: FormatKind, height: Option<u32>) -> Format {
+        let mut track = format(id, kind, Protocol::Dash, height);
+        track.url = Url::parse("https://cdn.example/film.mpd").unwrap();
+        track.track = Some(id.into());
+        track
+    }
+
     #[test]
-    fn a_dash_track_is_no_candidate() {
-        let mut track = video("track", 1080);
-        track.protocol = Protocol::Dash;
-        let page = info(vec![track.clone()]);
+    fn dash_tracks_count_like_files_and_other_streams() {
+        let (picture, voice) = (FormatKind::VideoOnly, FormatKind::AudioOnly);
+        let film = || {
+            vec![
+                track("d360", picture, Some(360)),
+                track("d1080", picture, Some(1080)),
+                track("da", voice, None),
+            ]
+        };
+        let page = info(film());
+        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "d1080+da");
+        let small = "b[height<=360]/bv[height<=360]+ba";
+        assert_eq!(picked(&page, small).unwrap(), "d360+da");
+        assert_eq!(picked(&page, "ba").unwrap(), "da");
+
+        // The best pair goes before a poorer single file, and not before a
+        // better one.
+        let page = info([vec![file("720", 720)], film()].concat());
+        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "d1080+da");
+        let page = info([film(), vec![file("2160", 2160)]].concat());
+        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "2160");
+        // The two of a pair may come in different ways.
+        let page = info(vec![track("d", picture, Some(1080)), sound("a")]);
+        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "d+a");
+    }
+
+    #[test]
+    fn a_dash_pair_for_ffmpeg_gives_way_to_one_for_us() {
+        let (picture, voice) = (FormatKind::VideoOnly, FormatKind::AudioOnly);
+        let vp9 = codec(track("vp9", picture, Some(2160)), "webm", "vp09.00.50.08");
+        let opus = Format {
+            tbr_kbps: Some(160),
+            ..codec(track("opus", voice, None), "webm", "opus")
+        };
+        let h264 = codec(track("h264", picture, Some(1080)), "mp4", "avc1.640028");
+        let aac = codec(track("aac", voice, None), "m4a", "mp4a.40.2");
+        let none = Playlists::default();
+        let page = info(vec![vp9.clone(), opus.clone(), h264, aac]);
+        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "h264+aac");
+        let best = picked_with(&page, DEFAULT_FORMAT, true, &none).unwrap();
+        assert_eq!(best, "vp9+opus");
+        let page = info(vec![vp9, opus]);
+        let failure = why(&page, DEFAULT_FORMAT);
+        assert_eq!(failure.kind, FailureKind::NeedsFfmpeg);
+        assert!(failure.message.contains("ffmpeg"), "{}", failure.message);
+    }
+
+    #[test]
+    fn one_manifest_says_nothing_about_another() {
+        let picture = FormatKind::VideoOnly;
+        let tracks: Vec<Format> = (1..=5)
+            .map(|n| track(&n.to_string(), picture, Some(n * 100)))
+            .collect();
+        let mut playlists = Playlists::default();
+        for track in &tracks[..4] {
+            playlists.add(track, Pieces::No(ExtractError::Drm.into()));
+        }
+        assert_eq!(playlists.pieces_of(&tracks[4]), None);
+        assert!(playlists.lack(&tracks[4]) && !playlists.lack(&tracks[3]));
+        // Nor about HLS, of the same media.
+        let stream = hls("h", picture, Some(720));
+        assert_eq!(playlists.pieces_of(&stream), None);
+    }
+
+    /// A manifest as one format, which no extractor has taken apart.
+    fn whole(id: &str) -> Format {
+        format(id, FormatKind::VideoOnly, Protocol::Dash, Some(1080))
+    }
+
+    #[test]
+    fn a_manifest_that_was_not_taken_apart_is_no_candidate() {
+        let page = info(vec![whole("mpd")]);
         let failure = why(&page, DEFAULT_FORMAT);
         assert_eq!(failure.kind, FailureKind::NeedsStreams);
         assert!(failure.message.contains("DASH"), "{}", failure.message);
 
         // Its sound is a file and not the media.
-        let page = info(vec![track.clone(), sound("a")]);
+        let page = info(vec![whole("mpd"), sound("a")]);
         assert_eq!(
             picked(&page, DEFAULT_FORMAT),
             Err(FailureKind::NeedsStreams)
         );
         assert_eq!(picked(&page, "ba").unwrap(), "a");
 
-        let page = info(vec![track, video("v720", 720), sound("a")]);
+        let page = info(vec![whole("mpd"), video("v720", 720), sound("a")]);
         assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "v720+a");
     }
 

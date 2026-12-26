@@ -20,16 +20,10 @@ impl Dest {
     pub(crate) fn new(args: &GetArgs, default: &Path) -> Result<Self, String> {
         let Some(output) = &args.output else {
             let dir = args.dir.as_deref().unwrap_or(default);
-            if dir.as_os_str().is_empty() {
-                return Err("--dir needs the name of a folder".into());
-            }
             let dir = absolute(dir)?;
             check_folder(&dir)?;
             return Ok(Self::Folder(dir));
         };
-        if output.as_os_str().is_empty() {
-            return Err("--output needs the name of a file".into());
-        }
         let path = absolute(output)?;
         let names_folder = output.to_string_lossy().ends_with(std::path::is_separator);
         if names_folder || path.is_dir() || path.file_name().is_none() {

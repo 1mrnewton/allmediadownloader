@@ -242,6 +242,7 @@ impl Render for Tooltip {
                     .features(features_ui())
                     .text(TEXT_SM)
                     .text_color(t.text_primary)
+                    .debug_selector(|| format!("tip {text}"))
                     .child(fitted(text, TOOLTIP_MAX_LINES, Rc::default())),
             );
             Uncovered {

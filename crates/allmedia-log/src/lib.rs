@@ -25,6 +25,11 @@ pub use tracing::Level;
 
 use subscriber::FileLog;
 
+/// The examples in the README are compiled with the doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
 /// Overrides [`Config::level`]: `error`, `warn`, `info` or `debug`.
 pub const LEVEL_ENV: &str = "ALLMEDIA_LOG";
 

@@ -11,6 +11,8 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
+use crate::items;
+
 const ID: &str = "instagram";
 
 /// Where posts live for people, whatever address the requests go to.
@@ -280,8 +282,7 @@ fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extractio
         return post.carousel(slides).map(Extraction::Playlist);
     }
 
-    let (code, title, page) = (post.code.clone(), post.title.clone(), post.page.clone());
-    if let Some(info) = post.video(node, code, title, page) {
+    if let Some(info) = post.video(node, post.title.clone(), post.page.clone()) {
         return Ok(Extraction::Media(Box::new(info)));
     }
     if let Some(picture) = picture(node) {
@@ -333,12 +334,12 @@ impl<'a> Post<'a> {
     }
 
     /// The video in `item` (the post itself or one slide), if it is one.
-    fn video(&self, item: &Value, id: String, title: String, page: Url) -> Option<MediaInfo> {
+    fn video(&self, item: &Value, title: String, page: Url) -> Option<MediaInfo> {
         let formats = self.formats(item);
         if formats.is_empty() {
             return None;
         }
-        let mut info = new_media(ID, id, title, page, formats);
+        let mut info = new_media(ID, &self.code, title, page, formats);
         info.description = self.caption.clone();
         info.timestamp = number(&self.node["taken_at"]).and_then(|t| i64::try_from(t).ok());
         info.duration_ms = manifest_duration(&item["video_dash_manifest"]);
@@ -416,11 +417,10 @@ impl<'a> Post<'a> {
     fn carousel(&self, slides: &[Value]) -> Result<Playlist, ExtractError> {
         let mut entries = Vec::new();
         for (slide, n) in slides.iter().zip(1..) {
-            // The slide's number is its place in the post, so it stays the
-            // same however many pictures stand before a video.
-            let id = format!("{}-{n}", self.code);
+            // The number is the slide's place in the post, pictures counted.
             let title = format!("{} ({n})", self.title);
-            if let Some(info) = self.video(slide, id, title, self.slide_page(n)) {
+            if let Some(mut info) = self.video(slide, title, self.slide_page(n)) {
+                info.id = items::id(&self.code, slide_id(slide).as_deref(), &info.formats);
                 entries.push(PlaylistEntry::Media(Box::new(info)));
             } else if let Some(url) = picture(slide) {
                 entries.push(PlaylistEntry::Url { url });
@@ -429,6 +429,7 @@ impl<'a> Post<'a> {
         if entries.is_empty() {
             return Err(ExtractError::NoMedia(self.page.clone()));
         }
+        items::tell_apart(&mut entries);
         Ok(Playlist {
             extractor: ID.into(),
             id: self.code.clone(),
@@ -463,6 +464,11 @@ impl<'a> Post<'a> {
             id: Some(username),
         })
     }
+}
+
+/// The site's own id for a slide: its number, or else its shortcode.
+fn slide_id(slide: &Value) -> Option<String> {
+    text(&slide["pk"]).or_else(|| text(&slide["code"]))
 }
 
 /// The picture in `item`. A video has a cover picture in the same places,
@@ -1472,9 +1478,8 @@ mod tests {
         assert!(first.as_str().contains("stp=dst-jpg_e35_tt6&"));
         assert!(third.path().ends_with("/slide-0004-3.webp"));
 
-        // A video is numbered by its place in the post, not by the
-        // shortcode the site gives the slide.
-        assert_eq!(second.id, "CxAmPlE0004-2");
+        // Known by the site's number for the slide, and called by its place.
+        assert_eq!(second.id, "CxAmPlE0004-3000000000000000042");
         assert_eq!(second.title, "A weekend at the market (2)");
         assert_eq!(
             second.webpage_url.as_str(),
@@ -1502,7 +1507,7 @@ mod tests {
         );
         assert_eq!(second.http_headers["Referer"], "https://www.instagram.com/");
 
-        assert_eq!(fourth.id, "CxAmPlE0004-4");
+        assert_eq!(fourth.id, "CxAmPlE0004-3000000000000000044");
         let wide = &fourth.formats[0];
         assert_eq!(wide.id, "video");
         assert!(wide.url.path().ends_with("/slide-0004-4.mp4"));
@@ -1513,6 +1518,60 @@ mod tests {
             (Some(640), Some(640))
         );
         assert_eq!(fourth.duration_ms, Some(61_200));
+    }
+
+    #[test]
+    fn a_slide_keeps_its_id_when_others_come_and_go() {
+        /// The ids of the slides by the numbers in their files' names.
+        fn read(slides: &[Value]) -> Vec<(String, String)> {
+            let mut media = page_media(CAROUSEL_PAGE, &PatchSet::new()).expect("the post");
+            media["if_not_gated_logged_out"]["carousel_media"] = slides.into();
+            let post = from_json(&media, "CxAmPlE0004", &PatchSet::new());
+            let Ok(Extraction::Playlist(list)) = post else {
+                panic!("expected a playlist, got {post:?}");
+            };
+            let ids = list.entries.into_iter().map(|entry| match entry {
+                PlaylistEntry::Media(info) => (info.formats[0].url.path().to_owned(), info.id),
+                other => panic!("{other:?}"),
+            });
+            ids.collect()
+        }
+
+        let media = page_media(CAROUSEL_PAGE, &PatchSet::new()).expect("the post");
+        let example = &media["if_not_gated_logged_out"]["carousel_media"][1];
+        let slide = |n: u32, id: &str| {
+            let mut slide = example.clone();
+            slide["pk"] = format!("30000000000000000{n}").into();
+            slide["code"] = format!("CxAmPlS00{n}").into();
+            slide["video_dash_manifest"] = Value::Null;
+            // Each reading has other passes.
+            let link = format!("https://media.example/{n}.mp4?oh={id}");
+            slide["video_versions"] = serde_json::json!([{ "type": 101, "url": link }]);
+            slide
+        };
+        // The site's number for each, its shortcode, or nothing of its own.
+        for missing in [&[][..], &["pk"], &["pk", "code"]] {
+            let slides = |numbers: &[u32], pass: &str| {
+                let slides = numbers.iter().map(|n| {
+                    let mut slide = slide(*n, pass);
+                    for field in missing {
+                        slide[*field] = Value::Null;
+                    }
+                    slide
+                });
+                read(&slides.collect::<Vec<_>>())
+            };
+            let before = slides(&[11, 12, 13, 14], "a");
+            // One is new in front, and one is gone.
+            let after = slides(&[10, 11, 13, 14], "b");
+            assert_eq!(after[1..], [&before[..1], &before[2..]].concat());
+            assert!(before.iter().all(|(_, id)| *id != after[0].1));
+            assert_eq!(slides(&[13], "c"), before[2..3]);
+            for read in [before, after] {
+                let ids: std::collections::HashSet<_> = read.iter().map(|(_, id)| id).collect();
+                assert_eq!(ids.len(), 4, "{read:?}");
+            }
+        }
     }
 
     #[test]

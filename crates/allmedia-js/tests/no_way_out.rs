@@ -385,7 +385,8 @@ fn date_is_the_only_clock() {
 #[test]
 fn a_script_cannot_remove_the_limits_from_inside() {
     let mut js = Sandbox::new(Limits {
-        time_per_call: Duration::from_millis(250),
+        // Enough for the first script on a busy machine; the second never ends.
+        time_per_call: Duration::from_secs(2),
         ..Limits::default()
     })
     .expect("a sandbox");

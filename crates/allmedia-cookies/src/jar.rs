@@ -72,7 +72,12 @@ impl CookieJar {
     }
 
     /// Puts a cookie into the jar. One with the same name, domain and path
-    /// is replaced.
+    /// is replaced, if both are for one host alone or both for all hosts of
+    /// the domain: see [`Cookie::host_only`].
+    ///
+    /// So an old cookie can stay beside the new one, and both are sent. An
+    /// import should call [`remove_site`](Self::remove_site) first: what is
+    /// there then is what was imported, and nothing else.
     ///
     /// # Errors
     ///
@@ -251,9 +256,13 @@ impl CookieJar {
     /// Writes the jar to a file only the user can read.
     ///
     /// The file is written beside the old one and then takes its place, so
-    /// there is always a whole one, whenever the power fails. On Unix it has
-    /// the mode 0600 from the moment it exists. On Windows it has the rights
-    /// of its folder, which has to be one in the user's profile.
+    /// there is always a whole one, whenever the power fails. What a crash
+    /// leaves beside it is removed by the first save after ten minutes. On
+    /// Unix it has the mode 0600 from the moment it exists. On Windows it has
+    /// the rights of its folder, which has to be one in the user's profile.
+    ///
+    /// Several threads and programs can save to the same file at once. The
+    /// last one wins.
     ///
     /// The folder has to exist.
     ///

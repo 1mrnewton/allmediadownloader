@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use allmedia_hls::{ByteRange, MediaPlaylist, Protection};
 use url::{Position, Url};
 
-use crate::{Limits, PieceId, StreamError, request::is_http};
+use crate::{Limits, PeriodTimes, PieceId, StreamError, request::is_http};
 
 /// One file to bring to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +53,8 @@ pub(crate) struct Layout {
     /// Indexes into the segments: each one is the first segment after an
     /// `EXT-X-DISCONTINUITY`.
     pub(crate) discontinuities: Vec<usize>,
+    /// See [`Fetched::periods`](crate::Fetched::periods).
+    pub(crate) periods: Vec<PeriodTimes>,
     /// Set when the number of segments was worked out from a length that may
     /// have been rounded up: then the last may not exist. This is how long it
     /// would play.
@@ -162,6 +164,7 @@ pub(crate) fn layout(
         inits,
         duration: Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX),
         discontinuities,
+        periods: Vec::new(),
         last_may_be_missing: None,
     })
 }

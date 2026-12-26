@@ -71,6 +71,14 @@ pub enum AssembleError {
         /// The media backend's error.
         cause: Box<MediaError>,
     },
+    /// The parts are complete, and nothing says for certain which sound goes
+    /// with which picture: the stream has several periods, and the times in
+    /// it don't go on from one to the next. Better no file than one that is
+    /// out of step. Starting again ends the same way.
+    OutOfStep {
+        /// The part whose times can't be told.
+        part: PartId,
+    },
     /// The work folder or the destination could not be read or written.
     Io {
         /// The file or folder.
@@ -114,7 +122,7 @@ impl AssembleError {
     /// The part the error is about, when it is about one.
     pub fn part(&self) -> Option<PartId> {
         match self {
-            Self::Part { part, .. } => Some(*part),
+            Self::Part { part, .. } | Self::OutOfStep { part } => Some(*part),
             Self::Finish { part, .. } => *part,
             _ => None,
         }
@@ -164,6 +172,10 @@ impl fmt::Display for AssembleError {
                     None => write!(f, "the parts could not be put together: {why}"),
                 }
             }
+            Self::OutOfStep { .. } => f.write_str(
+                "this stream is made of several parts, and its picture and sound \
+                 can't be kept together across them",
+            ),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Crashed(_) => f.write_str("the download stopped unexpectedly"),
         }

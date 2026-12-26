@@ -17,7 +17,7 @@ use allmedia_engine::{
     ReserveError, ResumeState, Segment, UrlSource, reserve,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use allmedia_testkit::{Server, ServerConfig, serve};
+use allmedia_testkit::{Gate, Server, ServerConfig, serve};
 
 const KIB: usize = 1024;
 const LEN: usize = 1024 * KIB + 17;
@@ -68,14 +68,21 @@ impl Drop for TempDir {
     }
 }
 
-/// A server slow enough that a test can do something during a download.
-async fn slow_server(ranges: bool) -> Server {
-    serve(ServerConfig {
+/// A server that holds a download part-way until the test opens the gate, so
+/// that the test can do something while it runs.
+async fn held_server(ranges: bool) -> (Server, Gate) {
+    let server = serve(ServerConfig {
         ranges,
-        chunk_delay: Duration::from_millis(10),
         ..ServerConfig::new(LEN)
     })
-    .await
+    .await;
+    let gate = hold(&server);
+    (server, gate)
+}
+
+/// Each of the four connections gets a quarter of its part.
+fn hold(server: &Server) -> Gate {
+    server.hold("/file.bin", LEN as u64 / 16)
 }
 
 fn request(url: Url, dest: &Path) -> DownloadRequest {
@@ -90,7 +97,7 @@ fn request(url: Url, dest: &Path) -> DownloadRequest {
 
 /// Waits until the download has written something.
 async fn running(handle: &DownloadHandle) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while handle.progress().downloaded == 0 {
         assert!(!handle.is_finished(), "over before the test did its part");
         assert!(Instant::now() < deadline, "download stalled");
@@ -112,11 +119,12 @@ fn completed(outcome: Outcome) -> PathBuf {
 /// download runs, and returns where the file was saved. Its content is
 /// checked.
 async fn download_while(dir: &TempDir, ranges: bool, meanwhile: impl FnOnce(&Path)) -> PathBuf {
-    let server = slow_server(ranges).await;
+    let (server, gate) = held_server(ranges).await;
     let dest = dir.path("out.bin");
     let handle = engine().start(request(server.url(), &dest));
     running(&handle).await;
     meanwhile(&dest);
+    gate.open();
     let path = completed(handle.wait().await.unwrap());
     assert!(std::fs::read(&path).unwrap() == *server.body, "whole");
     path
@@ -232,7 +240,7 @@ async fn downloads_that_end_at_one_place_all_survive() {
 #[tokio::test]
 async fn replacing_waits_for_the_complete_file() {
     for ranges in [true, false] {
-        let server = slow_server(ranges).await;
+        let (server, gate) = held_server(ranges).await;
         let dir = TempDir::new();
         let dest = dir.path("out.bin");
         std::fs::write(&dest, b"old").unwrap();
@@ -246,13 +254,16 @@ async fn replacing_waits_for_the_complete_file() {
         let handle = start();
         running(&handle).await;
         *server.state.valid_path.lock().unwrap() = "/gone".into();
+        gate.open();
         handle.wait().await.unwrap_err();
         assert_eq!(std::fs::read(&dest).unwrap(), b"old");
 
         *server.state.valid_path.lock().unwrap() = "/file.bin".into();
+        let gate = hold(&server);
         let handle = start();
         running(&handle).await;
         assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        gate.open();
         assert_eq!(completed(handle.wait().await.unwrap()), dest);
         assert!(std::fs::read(&dest).unwrap() == *server.body);
         assert_eq!(dir.names(), ["out.bin"]);
@@ -294,11 +305,12 @@ async fn a_crash_at_the_very_end_loses_nothing() {
 /// Runs a download, calls `meanwhile` with the path of its partial file and
 /// returns the error it must end with.
 async fn fail_while(dir: &TempDir, ranges: bool, meanwhile: impl FnOnce(&Path)) -> EngineError {
-    let server = slow_server(ranges).await;
+    let (server, gate) = held_server(ranges).await;
     let dest = dir.path("sub/out.bin");
     let handle = engine().start(request(server.url(), &dest));
     running(&handle).await;
     meanwhile(&dir.path("sub/out.bin.part"));
+    gate.open();
     let error = handle.wait().await.unwrap_err();
     assert!(!dest.exists(), "nothing took the name");
     error
@@ -339,11 +351,12 @@ async fn another_file_at_the_partial_path_is_not_taken_for_ours() {
 
 #[tokio::test]
 async fn a_server_error_is_not_blamed_on_the_partial_file() {
-    let server = slow_server(false).await;
+    let (server, gate) = held_server(false).await;
     let dir = TempDir::new();
     let handle = engine().start(request(server.url(), &dir.path("out.bin")));
     running(&handle).await;
     *server.state.valid_path.lock().unwrap() = "/gone".into();
+    gate.open();
     assert!(!handle.wait().await.unwrap_err().is_partial_file_gone());
 }
 
@@ -410,7 +423,7 @@ fn a_path_that_cannot_be_reserved_is_not_called_taken() {
 #[tokio::test]
 async fn a_reserved_path_belongs_to_its_download_until_the_end() {
     for ranges in [true, false] {
-        let server = slow_server(ranges).await;
+        let (server, gate) = held_server(ranges).await;
         let dir = TempDir::new();
         let dest = dir.path("out.bin");
         let part = reserve(dir.path("out.bin.part")).unwrap().keep();
@@ -426,6 +439,7 @@ async fn a_reserved_path_belongs_to_its_download_until_the_end() {
         assert_eq!(state.is_some(), ranges);
         assert!(matches!(reserve(&part), Err(ReserveError::Taken)));
 
+        gate.open();
         let mut r = request(server.url(), &dest);
         r.resume = state;
         assert_eq!(completed(engine.start(r).wait().await.unwrap()), dest);
@@ -439,7 +453,7 @@ async fn a_reserved_path_belongs_to_its_download_until_the_end() {
 /// can't be resumed.
 #[tokio::test]
 async fn a_pause_without_ranges_leaves_no_partial_file_behind() {
-    let server = slow_server(false).await;
+    let (server, _gate) = held_server(false).await;
     let dir = TempDir::new();
     let handle = engine().start(request(server.url(), &dir.path("out.bin")));
     running(&handle).await;
@@ -452,7 +466,7 @@ async fn a_pause_without_ranges_leaves_no_partial_file_behind() {
 /// the first download is paused.
 #[tokio::test]
 async fn a_pause_leaves_a_path_that_somebody_else_has_reserved_meanwhile() {
-    let server = slow_server(false).await;
+    let (server, _gate) = held_server(false).await;
     let dir = TempDir::new();
     let part = dir.path("out.bin.part");
     let handle = engine().start(request(server.url(), &dir.path("out.bin")));

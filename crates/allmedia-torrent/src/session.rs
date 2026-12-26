@@ -1,2 +1,309 @@
-//! A running torrent: peers, pieces and trackers put together. Not written
-//! yet.
+//! Running torrents: peers, pieces, files and trackers put together.
+//!
+//! A [`Session`] listens for peers and holds any number of torrents. Each
+//! [`TorrentRequest`] that is [added](Session::add) gives a
+//! [`TorrentHandle`], through which the caller sees how it is going and says
+//! what is wanted.
+//!
+//! ```no_run
+//! use std::net::SocketAddr;
+//!
+//! use allmedia_net::{Net, NetConfig};
+//! use allmedia_torrent::Metainfo;
+//! use allmedia_torrent::session::{Session, SessionConfig, TorrentRequest};
+//! use allmedia_torrent::storage::{DiskStorage, Selection};
+//!
+//! # async fn download(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+//! let session = Session::start(SessionConfig::new(Net::new(&NetConfig::default())?)).await?;
+//!
+//! let metainfo = Metainfo::from_bytes(bytes)?;
+//! let storage = DiskStorage::open("downloads", metainfo.info(), Selection::all())?;
+//! let torrent = session.add(TorrentRequest::new(metainfo, storage))?;
+//!
+//! torrent.downloaded().await?;
+//! println!("{} bytes came from peers", torrent.stats().downloaded);
+//! // It seeds until it is stopped. This is for the next time.
+//! let resume: Vec<u8> = torrent.stop().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Who does what
+//!
+//! One task owns a torrent, with all that is known about it: the
+//! [`Picker`](crate::picker::Picker), the [`Choker`](crate::picker::Choker)
+//! and the state of every connection. No lock guards any of it. Two tasks for
+//! each peer move bytes between its socket and the owner, through channels
+//! that hold a few messages: if the owner falls behind, nothing more is read
+//! from the sockets, and TCP makes the peers wait. Work with the files, and
+//! the hashes of pieces, run on threads for blocking work, a limited number
+//! at a time. While much waits for the disk no peer is asked for anything
+//! new.
+//!
+//! # What a session does with peers
+//!
+//! Addresses come from the trackers, from the caller and from peers that
+//! connect; [`TorrentHandle::add_peers`] is the one way in for all that are
+//! found by others, and [`PeerSource`] says who it was. An address that leads
+//! nowhere is tried again after a pause that doubles each time.
+//!
+//! All peers are strangers. One that breaks the protocol, or that is found to
+//! have sent a bad piece, is cut off and not dialled again, and an IP address
+//! from which such peers keep coming is kept out for a while. Connections
+//! are limited [in all](SessionConfig::max_connections), [for each
+//! torrent](SessionConfig::max_peers) and [for each IP
+//! address](SessionConfig::max_peers_per_ip), and a peer that is of no use
+//! has to make room when others wait. A connection that asks for a torrent
+//! the session does not have is closed without an answer.
+//!
+//! # Not here yet
+//!
+//! Magnet links, the DHT, peer exchange and web seeds are not joined to a
+//! session. Connections are not encrypted, and only TCP is spoken.
+
+mod addresses;
+mod config;
+mod disk;
+mod error;
+mod handle;
+mod listener;
+mod place;
+mod saved;
+mod swarm;
+mod throttle;
+mod torrent;
+mod trackers;
+mod wire;
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use allmedia_net::Net;
+use tokio::net::TcpListener;
+use tokio::runtime::Handle;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
+
+pub use self::addresses::PeerSource;
+pub use self::config::{SeedLimit, SessionConfig, Timing, TorrentRequest};
+use self::disk::Places;
+pub use self::error::Error;
+pub use self::handle::{PeerInfo, TorrentHandle, TorrentState, TorrentStats};
+use self::listener::Torrents;
+pub use self::place::TorrentStorage;
+pub use self::throttle::{Taken, Throttle};
+use self::torrent::{Channels, Shared, Torrent};
+pub use self::trackers::{TrackerInfo, TrackerState};
+use crate::picker::PickerError;
+use crate::storage::Layout;
+use crate::tracker::{Announcer, Tiers};
+use crate::{Info, InfoHash, PeerId};
+
+/// Requests of handles that wait for the owner of a torrent.
+const COMMANDS: usize = 16;
+
+/// Peers that have connected and wait to be looked at by a torrent.
+const ARRIVALS: usize = 16;
+
+/// Torrents that share a port, a name and the limits. See the
+/// [module](self).
+///
+/// Dropping it breaks everything off at once: no tracker hears of it, and
+/// what has not been written is lost. [`stop`](Self::stop) is the better
+/// end.
+#[derive(Debug)]
+pub struct Session {
+    shared: Shared,
+    net: Net,
+    local_addr: SocketAddr,
+    torrents: Arc<Torrents>,
+    runtime: Handle,
+    /// `None` after the end.
+    tasks: Mutex<Option<Tasks>>,
+}
+
+/// They end when this is dropped.
+#[derive(Debug, Default)]
+struct Tasks {
+    listener: JoinSet<()>,
+    torrents: JoinSet<()>,
+}
+
+impl Session {
+    /// Opens the port and waits for torrents. An error says that the port
+    /// could not be opened, or that the system gave no random bytes.
+    pub async fn start(config: SessionConfig) -> io::Result<Self> {
+        let listener = TcpListener::bind(config.listen).await?;
+        let local_addr = listener.local_addr()?;
+        let peer_id = match config.peer_id {
+            Some(peer_id) => peer_id,
+            None => PeerId::random().map_err(io::Error::other)?,
+        };
+        let shared = Shared {
+            peer_id,
+            port: local_addr.port(),
+            // At least one, or nothing would ever happen.
+            connections: Arc::new(Semaphore::new(
+                config.max_connections.clamp(1, Semaphore::MAX_PERMITS),
+            )),
+            disk: Places::new(config.disk_jobs),
+            max_peers: config.max_peers.max(1),
+            max_peers_per_ip: config.max_peers_per_ip.max(1),
+            disk_queue: config.disk_queue.max(1),
+            timing: config.timing,
+        };
+        let torrents = Arc::new(Torrents::default());
+        let mut tasks = Tasks::default();
+        tasks.listener.spawn(listener::listen(
+            listener,
+            torrents.clone(),
+            peer_id,
+            shared.connections.clone(),
+            config.timing.connect,
+        ));
+        Ok(Self {
+            shared,
+            net: config.net,
+            local_addr,
+            torrents,
+            runtime: Handle::current(),
+            tasks: Mutex::new(Some(tasks)),
+        })
+    }
+
+    /// The address peers connect to. With the port the system has chosen, if
+    /// it was left to it.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// The name this client goes by.
+    pub fn peer_id(&self) -> PeerId {
+        self.shared.peer_id
+    }
+
+    /// Adds a torrent. It looks at first which pieces are on the disk, and
+    /// goes on by itself from there, unless the request says that it is
+    /// paused.
+    ///
+    /// The same torrent can only be there once. It may come back after its
+    /// [`stop`](TorrentHandle::stop) is done.
+    pub fn add(&self, request: TorrentRequest) -> Result<TorrentHandle, Error> {
+        let info = request.metainfo.info();
+        let info_hash = info.info_hash();
+        if !is_for(request.storage.get().layout(), info) {
+            return Err(Error::OtherStorage);
+        }
+        let pieces = u32::try_from(info.piece_count()).map_err(|_| PickerError::TooLarge {
+            pieces: info.piece_count(),
+            piece_length: info.piece_length(),
+        })?;
+        let (expected, actual) = (info.files().len(), request.files.len());
+        if actual != 0 && actual != expected {
+            return Err(PickerError::FileCount { expected, actual }.into());
+        }
+
+        let mut tasks = self.tasks();
+        let Some(tasks) = tasks.as_mut() else {
+            return Err(Error::Stopped);
+        };
+        // Those that have ended are still in there.
+        while tasks.torrents.try_join_next().is_some() {}
+        let (to_commands, commands) = mpsc::channel(COMMANDS);
+        let (to_arrivals, arrivals) = mpsc::channel(ARRIVALS);
+        let stats = watch::Sender::new(TorrentStats::new(TorrentState::Paused, pieces));
+        let last_state = Arc::new(OnceLock::new());
+        let handle = TorrentHandle {
+            info_hash,
+            commands: to_commands,
+            stats: stats.subscribe(),
+            last_state: last_state.clone(),
+        };
+        let place = self
+            .torrents
+            .enter(info_hash, handle.clone(), to_arrivals)
+            .ok_or(Error::AlreadyAdded(info_hash))?;
+        let announcer = self.announcer(&request, info_hash)?;
+        let channels = Channels {
+            commands,
+            arrivals,
+            stats,
+            last_state,
+        };
+        let is_paused = request.paused;
+        // The caller may be on a thread of its own.
+        let _runtime = self.runtime.enter();
+        let torrent = Torrent::new(request, self.shared.clone(), place, channels, announcer);
+        tasks.torrents.spawn(torrent.run(is_paused));
+        Ok(handle)
+    }
+
+    /// The client for the trackers of a torrent, if it has any.
+    fn announcer(
+        &self,
+        request: &TorrentRequest,
+        info_hash: InfoHash,
+    ) -> Result<Option<Announcer>, Error> {
+        let tiers = Tiers::shuffled(request.metainfo.tracker_tiers());
+        if tiers.is_empty() {
+            return Ok(None);
+        }
+        let Shared { peer_id, port, .. } = self.shared;
+        let announcer = Announcer::new(self.net.clone(), info_hash, peer_id, port, tiers)
+            // Its key is the one thing that can go wrong.
+            .map_err(|_| Error::NoRandomBytes)?;
+        Ok(Some(announcer))
+    }
+
+    /// A torrent that is there.
+    pub fn get(&self, info_hash: InfoHash) -> Option<TorrentHandle> {
+        self.torrents.get(info_hash)
+    }
+
+    /// All torrents, in no order.
+    pub fn torrents(&self) -> Vec<TorrentHandle> {
+        self.torrents.all()
+    }
+
+    /// [Stops](TorrentHandle::stop) all torrents at the same time and closes
+    /// the port. Afterwards no task and no connection is left, and nothing
+    /// can be added any more.
+    ///
+    /// Gives the states to keep for the next run.
+    pub async fn stop(&self) -> Vec<(InfoHash, Vec<u8>)> {
+        // If the caller gives up waiting, this drops them all.
+        let Some(mut tasks) = self.tasks().take() else {
+            return Vec::new();
+        };
+        tasks.listener.shutdown().await;
+        let mut stops = JoinSet::new();
+        for torrent in self.torrents() {
+            stops.spawn(async move { (torrent.info_hash(), torrent.stop().await) });
+        }
+        let mut states = Vec::new();
+        while let Some(stopped) = stops.join_next().await {
+            if let Ok((info_hash, Ok(state))) = stopped {
+                states.push((info_hash, state));
+            }
+        }
+        while tasks.torrents.join_next().await.is_some() {}
+        states
+    }
+
+    fn tasks(&self) -> MutexGuard<'_, Option<Tasks>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// True if a storage was made for this torrent, as far as can be seen.
+fn is_for(layout: &Layout, info: &Info) -> bool {
+    let files = info.files();
+    layout.piece_count() as usize == info.piece_count()
+        && layout.piece_size(0) == info.piece_size(0)
+        && layout.file_count() == files.len()
+        && files
+            .iter()
+            .enumerate()
+            .all(|(at, file)| layout.file_length(at) == file.length())
+}

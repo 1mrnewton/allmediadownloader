@@ -16,7 +16,7 @@ mod categories;
 mod category_table;
 mod dialog;
 mod licences;
-mod overlay;
+pub(crate) mod overlay;
 mod parts;
 mod pick;
 mod reveal;

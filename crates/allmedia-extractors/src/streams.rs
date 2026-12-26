@@ -32,9 +32,10 @@ use crate::frame;
 
 /// Opens the streams of every video in `found`.
 ///
-/// A video in a playlist that turns out to have nothing to download is left
-/// out, and the title says so. If nothing else is in it, or asking again later
-/// may help, that is the error.
+/// A video in a playlist that turns out to have nothing to download, or whose
+/// server fails, is left out, and the title says so. If nothing else is in it,
+/// that is the error. Asked to wait, we ask for none of the others either: the
+/// whole list is there later.
 pub(crate) async fn open(
     cx: &ExtractCx,
     mut found: Extraction,
@@ -42,14 +43,14 @@ pub(crate) async fn open(
     match &mut found {
         Extraction::Media(info) => open_video(cx, info).await?,
         Extraction::Playlist(list) => {
-            let mut refusal = None;
+            let (mut refusal, mut failure) = (None, None);
             let (mut protected, mut closed) = (0, 0);
             let mut entries = Vec::with_capacity(list.entries.len());
             for mut entry in std::mem::take(&mut list.entries) {
                 if let PlaylistEntry::Media(info) = &mut entry
                     && let Err(error) = open_video(cx, info).await
                 {
-                    if !is_final(&error) {
+                    if matches!(error, ExtractError::RateLimited) {
                         return Err(error);
                     }
                     warn!(extractor = %info.extractor, id = %info.id, %error, "video left out");
@@ -57,12 +58,17 @@ pub(crate) async fn open(
                         ExtractError::Drm => protected += 1,
                         _ => closed += 1,
                     }
-                    keep_worse(&mut refusal, error);
+                    if is_final(&error) {
+                        keep_worse(&mut refusal, error);
+                    } else {
+                        failure.get_or_insert(error);
+                    }
                     continue;
                 }
                 entries.push(entry);
             }
-            if let (true, Some(error)) = (entries.is_empty(), refusal) {
+            // What may be over later goes before what stays.
+            if let (true, Some(error)) = (entries.is_empty(), failure.or(refusal)) {
                 return Err(error);
             }
             list.entries = entries;

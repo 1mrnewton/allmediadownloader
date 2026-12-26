@@ -18,13 +18,15 @@ use allmedia_stream::StreamRequest;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::{
-    AssembleError, Assembly, HlsStream, Part, PartError, PartId, Progress, ResumeRecord,
+    AssembleError, Assembly, DashStream, HlsStream, Part, PartError, PartId, Progress,
+    ResumeRecord,
     download::Run,
     folder::{self, Note, WorkFolder, blocking},
     pieces,
     plan::{self, Ready, Way},
     record::{PartRecord, Saved},
     shared::Shared,
+    timeline::{self, Refused},
 };
 
 /// Starts assemblies. Cheap to clone; clones share the engine, the client
@@ -55,6 +57,13 @@ impl Assembler {
     /// request an identity; see [`HlsStream`].
     pub fn hls(&self, request: StreamRequest) -> HlsStream {
         HlsStream::new(self.net.clone(), request)
+    }
+
+    /// A DASH stream whose manifest and pieces are fetched with this
+    /// assembler's client. Give the request an identity; see
+    /// [`DashStream`].
+    pub fn dash(&self, request: StreamRequest) -> DashStream {
+        DashStream::new(self.net.clone(), request)
     }
 
     /// Whether the media backends can do everything the assembly needs.
@@ -433,7 +442,20 @@ async fn finish(
     })
     .await?;
 
-    let ended = put_together(run, router, assembly, ready, note.temporary()).await;
+    let is_timed = |part: &Ready| {
+        part.pieces()
+            .is_some_and(|pieces| !pieces.periods.is_empty())
+    };
+    let ended = if ready.iter().any(is_timed) {
+        match lay_out(run, assembly, ready).await {
+            Ok((ready, done)) => {
+                put_together(run, router, assembly, ready, note.temporary(), done).await
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        put_together(run, router, assembly, ready, note.temporary(), 0.0).await
+    };
 
     let written = files(&work, {
         let (run, work) = (Arc::clone(run), work.clone());
@@ -479,6 +501,47 @@ async fn finish(
     }
 }
 
+/// The share of a finish that laying out takes: about as many bytes are
+/// written as by the operation after it.
+const LAID_OUT: f32 = 0.5;
+
+/// Puts the tracks of a DASH stream on the clock they share; see
+/// [`timeline`]. Returns them with the share of the finish that is behind.
+async fn lay_out(
+    run: &Arc<Run>,
+    assembly: &Assembly,
+    parts: Vec<Ready>,
+) -> Result<(Vec<Ready>, f32), AssembleError> {
+    let ids: Vec<PartId> = (assembly.parts.iter().enumerate())
+        .map(|(index, part)| PartId::of(index, part))
+        .collect();
+    let run = Arc::clone(run);
+    let paths: Vec<PathBuf> = (0..ids.len())
+        .map(|index| run.folder.stream(index))
+        .collect();
+    files(&assembly.work, move || {
+        let mut behind = 0.0;
+        let laid = timeline::lay_out(parts, |done| {
+            behind = done * LAID_OUT;
+            run.shared.finishing(Some(behind));
+            !run.shared.is_paused()
+        });
+        laid.map(|parts| (parts, behind))
+            .map_err(|refused| match refused {
+                Refused::OutOfStep(index) => AssembleError::OutOfStep { part: ids[index] },
+                Refused::Stopped => AssembleError::Finish {
+                    part: None,
+                    cause: Box::new(MediaError::Cancelled),
+                },
+                Refused::Io(index, error) => AssembleError::Finish {
+                    part: Some(ids[index]),
+                    cause: Box::new(MediaError::input(&paths[index], &error)),
+                },
+            })
+    })
+    .await
+}
+
 /// The destination of a result that was to be in `asked` and is in `made`.
 fn named_after(dest: PathBuf, asked: Container, made: Container) -> PathBuf {
     let is_asked = |ext: &OsStr| ext.eq_ignore_ascii_case(asked.extension());
@@ -497,12 +560,15 @@ fn named_after(dest: PathBuf, asked: Container, made: Container) -> PathBuf {
 /// first can't hold it. A backend that can't work with a part as it is makes
 /// room for the others. So does one that calls a part damaged, as some are
 /// stricter than others: the part is damaged when the last backend says so.
+///
+/// `done` is the share of the finish that is behind.
 async fn put_together(
     run: &Run,
     router: &MediaRouter,
     assembly: &Assembly,
     mut parts: Vec<Ready>,
     out: &Path,
+    done: f32,
 ) -> Result<Container, AssembleError> {
     let guessed = assembly.options.guessed && parts.len() == 1;
     let failed = |parts: &[Ready], cause: Box<MediaError>| {
@@ -530,7 +596,7 @@ async fn put_together(
     let mut tried = vec![parts.clone()];
     let mut first = None;
     loop {
-        let (by, error) = match operate(run, &left, &way.ops).await {
+        let (by, error) = match operate(run, &left, &way.ops, done).await {
             Ok(made) if way.is_kept_in(&made) => return Ok(way.container),
             Ok(_) => {
                 // Better no file than one without its sound.
@@ -634,21 +700,24 @@ fn ready(folder: &WorkFolder, index: usize, part: Part) -> Result<Ready, Assembl
     })
 }
 
-/// Carries the operations out, one after the other. Returns the streams that
+/// Carries the operations out, one after the other, as what is left of the
+/// finish when `done` of it is behind. Returns the streams that
 /// the last of them wrote. An error comes with the name of the backend that
 /// had it.
 async fn operate(
     run: &Run,
     router: &MediaRouter,
     ops: &[MediaOp],
+    done: f32,
 ) -> Result<Vec<StreamDesc>, (Option<&'static str>, Box<MediaError>)> {
     let count = ops.len() as f32;
+    let overall = |share: f32| Some(done + (1.0 - done) * share);
     let mut made = Vec::new();
     for (before, op) in ops.iter().enumerate() {
         let before = before as f32;
-        let sink = |done: Done| {
-            run.shared.finishing(match done {
-                Done::Fraction(done) => Some((before + done) / count),
+        let sink = |progress: Done| {
+            run.shared.finishing(match progress {
+                Done::Fraction(share) => overall((before + share) / count),
                 // How much there is to write is not known.
                 Done::Bytes(_) => None,
             });
@@ -659,7 +728,7 @@ async fn operate(
             .await
             .map_err(|error| (by, Box::new(error)))?;
         made = output.streams;
-        run.shared.finishing(Some((before + 1.0) / count));
+        run.shared.finishing(overall((before + 1.0) / count));
     }
     Ok(made)
 }

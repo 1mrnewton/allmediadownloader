@@ -1,5 +1,5 @@
-//! `allmedia-sign`: makes the keys that sign patch files and update
-//! manifests, and signs them.
+//! `allmedia-sign`: makes the keys that sign patch files, update manifests and
+//! extractor scripts, and signs them.
 //! For the maintainer; it is not part of what users get.
 
 mod args;
@@ -12,6 +12,7 @@ use std::{
 };
 
 use allmedia_patches::Payload;
+use allmedia_scripts::Payload as Scripts;
 use allmedia_signed::{Kind, MAX_LEN, PublicKey, Refusal, SigningKey, Verified, verify};
 use allmedia_update::{Manifest, Sha256};
 use args::Command;
@@ -137,6 +138,23 @@ fn describe(kind: Kind, payload: &[u8]) -> Result<String, String> {
                     false => " (for tests only: not over https)",
                 };
                 Ok(format!("version {} for {systems}{note}", manifest.version))
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        Kind::Scripts => match Scripts::parse(payload) {
+            Ok(scripts) => {
+                // Written by whoever holds the key, so they may run here.
+                scripts.try_load().map_err(|e| e.to_string())?;
+                let ids: Vec<_> = scripts.ids().collect();
+                let ids = match ids.is_empty() {
+                    true => "none".into(),
+                    false => ids.join(", "),
+                };
+                let note = match scripts.is_for_tests() {
+                    false => "",
+                    true => " (for tests only: with 127.0.0.1 as a host)",
+                };
+                Ok(format!("scripts: {ids}{note}"))
             }
             Err(e) => Err(e.to_string()),
         },
