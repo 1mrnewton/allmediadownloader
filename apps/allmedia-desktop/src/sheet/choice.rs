@@ -191,6 +191,16 @@ impl Choosing {
             .map(|(video, _)| video)
     }
 
+    /// The items of those that can be had with one preset or another, and
+    /// that nobody wants.
+    pub(super) fn unwanted(&self, offer: &Offer) -> Vec<usize> {
+        let videos = offer.videos().iter().zip(&self.ticked);
+        videos
+            .filter(|(video, ticked)| !**ticked && video.reason.is_none())
+            .filter_map(|(video, _)| video.item)
+            .collect()
+    }
+
     pub(super) fn is_ticked(&self, offer: &Offer, video: usize) -> bool {
         self.ticked.get(video) == Some(&true) && self.why_not(offer, video).is_none()
     }

@@ -422,14 +422,32 @@ impl Offer {
         }
     }
 
+    /// Whether this is for several videos, not for one.
+    pub(crate) fn is_for_several(&self) -> bool {
+        matches!(self.contents, Contents::Several(_))
+    }
+
+    /// Whether any of several videos can be had, with one preset or another.
+    pub(crate) fn has_some(&self) -> bool {
+        let presets = || 0..self.presets.len();
+        let mut videos = self.videos().iter();
+        videos.any(|video| presets().any(|preset| video.why_not(Some(preset)).is_none()))
+    }
+
+    /// Whether these are the videos of several links.
+    pub(super) fn is_batch(&self) -> bool {
+        self.videos().iter().any(|video| video.host.is_some())
+    }
+
     /// Of several videos only these are left, as the answer calls them.
     pub(super) fn keep(&mut self, items: &[usize]) {
+        // The site of a list stays what it is.
+        let is_batch = self.is_batch();
         let Contents::Several(videos) = &mut self.contents else {
             return;
         };
         videos.retain(|video| video.item.is_some_and(|item| items.contains(&item)));
-        // The title and the site of a list stay what they are.
-        if self.title.is_none() {
+        if is_batch {
             self.host = hosts(videos);
         }
     }
@@ -445,11 +463,6 @@ impl Offer {
         {
             fit.reason = Some(reason);
         }
-    }
-
-    /// Notes why a preset can't be had after all.
-    pub(crate) fn bar_preset(&mut self, preset: Preset, reason: Reason) {
-        self.bar(&Choice::Preset(preset), reason);
     }
 
     /// Notes why `choice` can't be had after all, in its row. Returns the
@@ -495,7 +508,7 @@ impl Offer {
         }
     }
 
-    pub(super) fn videos(&self) -> &[VideoOffer] {
+    pub(crate) fn videos(&self) -> &[VideoOffer] {
         match &self.contents {
             Contents::One { .. } => &[],
             Contents::Several(videos) => videos,

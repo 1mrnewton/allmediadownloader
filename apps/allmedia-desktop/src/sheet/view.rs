@@ -361,6 +361,12 @@ impl FormatSheet {
         cx.notify();
     }
 
+    /// Those of several videos that the user has unticked, by their items.
+    /// One that can't be had with what is chosen is not among them.
+    pub(crate) fn unwanted(&self) -> Vec<usize> {
+        self.chosen.unwanted(&self.offer)
+    }
+
     /// These of several videos can't be had with this preset, each for its
     /// own reason. Their rows say so for as long as it is chosen, and `text`
     /// says it at the top. With another preset they are what they were.
@@ -868,6 +874,9 @@ impl FormatSheet {
         Some(match self.message.as_ref()? {
             Message::NeedsFfmpeg => {
                 "Every format of this video needs ffmpeg, and it isn’t installed.".to_owned()
+            }
+            Message::Expired if self.offer.is_batch() => {
+                "Some links have expired. Their pages have to be read again.".to_owned()
             }
             Message::Expired => "This link has expired. The page has to be read again.".to_owned(),
             // Another one has been chosen.
