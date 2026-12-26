@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::Protection;
+
 /// Why a manifest was refused, or its segments cannot be listed.
 ///
 /// Line numbers start at 1 and count every line of the text. An element is
@@ -176,6 +178,39 @@ impl fmt::Display for DashError {
 }
 
 impl std::error::Error for DashError {}
+
+/// A manifest that was refused: why, and whether it is protected. See
+/// [`parse_or_refusal`].
+///
+/// [`parse_or_refusal`]: crate::parse_or_refusal
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refusal {
+    /// Why it was refused.
+    pub error: DashError,
+    /// What the `ContentProtection` elements in it say, wherever they stand.
+    /// Always clear when the XML was not read to its end: when it is broken,
+    /// or past a limit.
+    pub protection: Protection,
+}
+
+/// For a text that was not read to its end.
+impl From<DashError> for Refusal {
+    fn from(error: DashError) -> Self {
+        Self {
+            error,
+            protection: Protection::Clear,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// Why a segment index could not be used.
 ///

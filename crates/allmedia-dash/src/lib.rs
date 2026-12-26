@@ -115,7 +115,7 @@
 //! This crate decrypts nothing and does not hand out what a DRM client would
 //! need: key ids, `pssh` data and licence links are not in the result.
 //! [`protection`] answers the question alone, also for a manifest [`parse`]
-//! refuses.
+//! refuses, and [`parse_or_refusal`] along with the refusal.
 
 mod addressing;
 mod duration;
@@ -135,7 +135,7 @@ pub use addressing::{
     Addressing, ByteRange, Resource, Segment, SegmentBase, SegmentList, SegmentTemplate, Segments,
     SingleFile,
 };
-pub use error::{DashError, IndexError};
+pub use error::{DashError, IndexError, Refusal};
 pub use index::{IndexReference, SegmentIndex, read_sidx};
 pub use manifest::{AdaptationSet, ContentType, FrameRate, Manifest, Period, Representation};
 pub use protection::{DrmSystem, Protection};
@@ -230,6 +230,21 @@ pub fn parse(text: &str, address: &Url) -> Result<Manifest, DashError> {
 ///
 /// See [`DashError`] and the crate documentation for what is refused.
 pub fn parse_with(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, DashError> {
+    parse_or_refusal(text, address, limits).map_err(|refusal| refusal.error)
+}
+
+/// [`parse_with`], and what the manifest says about protection when it is
+/// refused.
+///
+/// For a caller who names a protected stream as such, also when its segments
+/// are described in a way that is refused. The answer comes from what was read
+/// already. To ask [`protection`] afterwards would read the text again, beside
+/// the memory the first reading left behind.
+///
+/// # Errors
+///
+/// Those of [`parse_with`], in a [`Refusal`].
+pub fn parse_or_refusal(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, Refusal> {
     parser::parse(text, address, limits)
 }
 

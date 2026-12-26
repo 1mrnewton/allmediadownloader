@@ -220,7 +220,8 @@ pictures is reported as clear, and the manifest as a whole as protected.
 Key ids, `pssh` data and licence links are not in the result.
 
 `protection(text)` answers this one question for a manifest that `parse`
-refuses for another reason.
+refuses for another reason. `parse_or_refusal` answers it along with the
+refusal, so that the text is not read a second time.
 
 ## Try it
 

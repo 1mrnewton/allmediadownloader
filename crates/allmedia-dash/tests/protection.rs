@@ -2,7 +2,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use allmedia_dash::{DashError, DrmSystem, Manifest, Protection, Url, parse, protection};
+use allmedia_dash::{
+    DashError, DrmSystem, Limits, Manifest, Protection, Url, parse, parse_or_refusal, parse_with,
+    protection,
+};
 
 const WIDEVINE: &str = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
 const PLAYREADY: &str = "urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95";
@@ -197,4 +200,52 @@ fn protection_is_told_even_when_the_manifest_is_refused() {
     assert!(parse(&text, &address).is_err());
     assert_eq!(protection(&text), Ok(Protection::Drm(DrmSystem::Widevine)));
     assert_eq!(protection("<html></html>"), Err(DashError::NotAManifest));
+}
+
+#[test]
+fn a_refusal_says_whether_the_manifest_is_protected() {
+    let address = Url::parse("https://media.example/").unwrap();
+    let refused = |text: &str, limits: &Limits| {
+        let refusal = parse_or_refusal(text, &address, limits).unwrap_err();
+        // The same refusal as without the word on protection.
+        assert_eq!(
+            parse_with(text, &address, limits),
+            Err(refusal.error.clone())
+        );
+        assert_eq!(refusal.to_string(), refusal.error.to_string());
+        (refusal.error, refusal.protection)
+    };
+    let defaults = Limits::default();
+    let drm = Protection::Drm(DrmSystem::Widevine);
+    let many = |inside: &str| {
+        let periods = "<Period/>".repeat(10_001);
+        format!("<MPD>{periods}<Period>{inside}</Period></MPD>")
+    };
+    // Also what stands after the place that is refused.
+    for (inside, protection) in [
+        (element(WIDEVINE), &drm),
+        (String::new(), &Protection::Clear),
+    ] {
+        let too_many = DashError::TooManyEntries { limit: 10_000 };
+        let (error, told) = refused(&many(&inside), &defaults);
+        assert_eq!((error, &told), (too_many, protection));
+    }
+    let text = many(&element(WIDEVINE));
+    let tight = Limits {
+        max_resolved_bytes: text.len() as u64 + 1_000,
+        ..Limits::default()
+    };
+    let (error, told) = refused(&text, &tight);
+    assert!(matches!(error, DashError::LinksTooLarge { .. }), "{error}");
+    assert_eq!(told, drm);
+
+    // Nobody knows what the rest of these would have said.
+    let broken = format!("<MPD><Period>{}</Perio></MPD>", element(WIDEVINE));
+    let few = Limits {
+        max_elements: 10_002,
+        ..Limits::default()
+    };
+    for (text, limits) in [(&broken, &defaults), (&text, &few)] {
+        assert_eq!(refused(text, limits).1, Protection::Clear);
+    }
 }

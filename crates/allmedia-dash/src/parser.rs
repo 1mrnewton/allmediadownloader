@@ -15,7 +15,7 @@ use crate::addressing::{
     SegmentTemplate, SingleFile, TemplateParts, Timeline, Timing, join, whole,
 };
 use crate::duration;
-use crate::error::DashError;
+use crate::error::{DashError, Refusal};
 use crate::manifest::{AdaptationSet, ContentType, FrameRate, Manifest, Period, Representation};
 use crate::protection::{self, DrmSystem, Protection};
 use crate::room::{self, Room};
@@ -34,18 +34,16 @@ const TRICK_MODE_SCHEME: &str = "http://dashif.org/guidelines/trickmode";
 
 pub(crate) fn protection(text: &str, limits: &Limits) -> Result<Protection, DashError> {
     let document = xml::read(text, "MPD", &mut Room::new(limits, text)?)?;
-    Ok(document
-        .nodes()
-        .filter(|node| node.is("ContentProtection"))
-        .fold(Protection::Clear, |found, node| {
-            found.or(protection::of_element(node))
-        }))
+    Ok(protection::anywhere_in(&document))
 }
 
-pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, DashError> {
+pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, Refusal> {
     let mut room = Room::new(limits, text)?;
     let document = xml::read(text, "MPD", &mut room)?;
-    manifest(&document, address, room)
+    manifest(&document, address, room).map_err(|error| Refusal {
+        error,
+        protection: protection::anywhere_in(&document),
+    })
 }
 
 fn manifest(document: &Document<'_>, address: &Url, room: Room<'_>) -> Result<Manifest, DashError> {
