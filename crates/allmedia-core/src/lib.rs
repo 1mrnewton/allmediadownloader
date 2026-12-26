@@ -160,8 +160,8 @@ pub use allmedia_engine::Packing;
 pub use allmedia_extract::{
     Preset, Registry, Selection, Selector, Url,
     types::{
-        Author, FileInfo, Format, FormatKind, Headers, MediaInfo, Playlist, PlaylistEntry,
-        Protocol, Subtitle, Thumbnail,
+        Author, FileInfo, Format, FormatKind, Headers, LeftOut, LeftOutReason, MediaInfo, Playlist,
+        PlaylistEntry, Protocol, Subtitle, Thumbnail,
     },
 };
 pub use allmedia_media::MediaRouter;

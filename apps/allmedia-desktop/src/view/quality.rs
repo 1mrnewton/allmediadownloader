@@ -6,13 +6,17 @@
 //! the best quality takes; about any other choice it speaks when it gets it.
 //! So a preset says what it gives only where that is sure, and else nothing.
 
+use std::{borrow::Cow, sync::LazyLock};
+
 use allmedia_core::{
-    Choice as CoreChoice, CoreError, DEFAULT_FORMAT, FailureKind, Format, FormatKind, FormatPick,
-    Inspection, MediaInfo, Preset as CorePreset, Protocol, Selection, Selector,
+    Choice as CoreChoice, CoreError, DEFAULT_FORMAT, DiskProblem, Failure, FailureFacts,
+    FailureKind, Format, FormatKind, FormatPick, Inspection, LeftOutReason, MediaInfo, Playlist,
+    PlaylistEntry, Preset as CorePreset, Protocol, Selection, Selector,
 };
 
-use super::words;
+use super::{failures, words};
 use crate::{
+    format,
     sheet::{Answers, Choice, Contents, Offer, Preset, Reason, Take},
     theme::FileKind,
 };
@@ -28,7 +32,8 @@ const PRESETS: [Preset; 4] = [
 /// What becomes of a download that waits for an answer.
 #[derive(Debug)]
 pub(super) enum Found {
-    /// It is one video or sound, and a sheet asks for its quality.
+    /// It is a video or a sound, or a list of them, and a sheet asks for the
+    /// quality.
     Sheet(Box<Offer>),
     /// There is nothing to ask, and this is the answer.
     Take(CoreChoice),
@@ -43,12 +48,7 @@ pub(super) fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreE
             pick: Err(why),
             ..
         } if is_out_of_reach(&info, why.kind) => return Err(CoreError::Failed(why)),
-        // There is no sheet for several videos yet. So every one of them is
-        // taken, as where there is no window.
-        Inspection::Playlist(list) => Found::Take(CoreChoice::Items {
-            items: (0..list.entries.len()).collect(),
-            selector: None,
-        }),
+        Inspection::Playlist(list) => Found::Sheet(Box::new(offer_of_list(&list)?)),
         // A file is what it is. It only gets here if the link led to
         // something else before.
         found => match offer(&found) {
@@ -112,6 +112,10 @@ fn is_whole_manifest(format: &Format) -> bool {
 
 /// What there is on the page.
 pub(super) fn media(offer: &Offer) -> FileKind {
+    if offer.is_of_files() {
+        // There may be several kinds of them.
+        return FileKind::Other;
+    }
     let has_picture = match &offer.contents {
         Contents::One { formats, .. } => formats.iter().any(|format| format.kind.has_video()),
         Contents::Several(_) => true,
@@ -151,13 +155,133 @@ fn offer(found: &Inspection) -> Option<Offer> {
     Some(offer)
 }
 
-/// The choice in the core's terms. `None` for a choice among several videos,
-/// which the core does not take from one download.
-pub(super) fn for_core(choice: &Choice) -> Option<CoreChoice> {
+/// What the sheet offers for a list. An error when nothing in it can be had,
+/// as far as the list tells.
+fn offer_of_list(list: &Playlist) -> Result<Offer, CoreError> {
+    let answers = Answers {
+        presets: if is_of_files(list) { &[] } else { &PRESETS },
+        // The core has picked nothing for its entries.
+        takes: &|info, preset| match is_only_live(info) {
+            true => Take::Nothing(reason(FailureKind::Unsupported)),
+            false => foretold(info, preset, None),
+        },
+        reason: &|_| None,
+    };
+    let offer = Offer::from_playlist(list, &answers);
+    if offer.has_some() {
+        Ok(offer)
+    } else {
+        Err(CoreError::Failed(why_nothing(list)))
+    }
+}
+
+/// Whether these are links to plain files: a shared folder, a release, a post
+/// of pictures. They have no qualities, so the sheet asks for none (§5.10.2).
+fn is_of_files(list: &Playlist) -> bool {
+    /// The sites whose lists have links to nothing else, which their links
+    /// don't all show.
+    const SITES: [&str; 6] = [
+        "bluesky",
+        "gdrive",
+        "github",
+        "gitlab",
+        "mediafire",
+        "onedrive",
+    ];
+    let knows_site = SITES.contains(&&*list.extractor);
+    let mut entries = list.entries.iter();
+    !list.entries.is_empty()
+        && entries.all(|entry| match entry {
+            PlaylistEntry::Media(_) => false,
+            PlaylistEntry::Url { url } => {
+                knows_site || FileKind::from_name(url.path()) != FileKind::Other
+            }
+        })
+}
+
+/// Whether this is a live page with nothing but its streams, of which the core
+/// takes none.
+fn is_only_live(info: &MediaInfo) -> bool {
+    let mut formats = info.formats.iter();
+    info.is_live && !formats.any(|format| format.protocol == Protocol::Http)
+}
+
+/// Why nothing in this list can be had. Its row has room for one reason: one
+/// that may be over in a minute, because then it is worth another try, and
+/// otherwise the one that most of the items have.
+fn why_nothing(list: &Playlist) -> Failure {
+    let entries = list.entries.iter().filter_map(|entry| match entry {
+        PlaylistEntry::Media(info) => why_never(info),
+        // What is behind it shows when it is followed.
+        PlaylistEntry::Url { .. } => None,
+    });
+    let left_out = list.left_out.iter();
+    let left_out = left_out.map(|gone| (kind_of(gone.reason), gone.message.as_str()));
+    let mut whys: Vec<(FailureKind, &str, usize)> = Vec::new();
+    for (kind, words) in entries.chain(left_out) {
+        match whys.iter_mut().find(|why| why.0 == kind) {
+            Some((.., count)) => *count += 1,
+            None => whys.push((kind, words, 1)),
+        }
+    }
+    let for_now = whys.iter().find(|why| is_for_now(why.0));
+    // The first of those that as many have.
+    let most = || whys.iter().rev().max_by_key(|why| why.2);
+    match for_now.or_else(most) {
+        Some((kind, words, _)) => failure(
+            *kind,
+            format!("nothing in this list can be downloaded: {words}"),
+        ),
+        None => failure(FailureKind::NoMedia, "there is nothing in this list"),
+    }
+}
+
+/// Why this item of a list can't be had in any quality, if it can't.
+fn why_never(info: &MediaInfo) -> Option<(FailureKind, &'static str)> {
+    if info.drm {
+        Some((FailureKind::Drm, "it is DRM-protected"))
+    } else if info.formats.is_empty() {
+        Some((FailureKind::NoMedia, "it has no video or audio"))
+    } else if is_only_live(info) {
+        Some((FailureKind::Unsupported, "it is a live stream"))
+    } else if info.formats.iter().all(is_whole_manifest) {
+        Some((FailureKind::NeedsStreams, "its manifest could not be read"))
+    } else {
+        None
+    }
+}
+
+/// What the download of an item would have failed with that is not in its
+/// list for this reason.
+fn kind_of(why: LeftOutReason) -> FailureKind {
+    match why {
+        LeftOutReason::Protected => FailureKind::Drm,
+        LeftOutReason::NoAnswer => FailureKind::Network,
+        LeftOutReason::ServerError => FailureKind::Server,
+        LeftOutReason::Refused => FailureKind::Refused,
+        LeftOutReason::Gone => FailureKind::NotFound,
+        _ => FailureKind::Other,
+    }
+}
+
+/// A failure of this window's own.
+pub(super) fn failure(kind: FailureKind, message: impl Into<String>) -> Failure {
+    Failure {
+        kind,
+        message: message.into(),
+        facts: FailureFacts::default(),
+    }
+}
+
+/// The choice in the core's terms, for one download.
+pub(super) fn for_core(choice: &Choice) -> CoreChoice {
     match choice {
-        Choice::Preset(preset) => Some(CoreChoice::Selector(selector(*preset))),
-        Choice::Format(id) => Some(CoreChoice::Formats(vec![id.clone()])),
-        Choice::Items { .. } => None,
+        Choice::Preset(preset) => CoreChoice::Selector(selector(*preset)),
+        Choice::Format(id) => CoreChoice::Formats(vec![id.clone()]),
+        Choice::Items { items, preset } => CoreChoice::Items {
+            items: items.clone(),
+            selector: preset.map(selector),
+        },
     }
 }
 
@@ -171,6 +295,16 @@ fn selector(preset: Preset) -> String {
         // own. Nobody who asked for sound alone wants that.
         Preset::Audio => "ba".to_owned(),
     }
+}
+
+/// The same, ready to be asked.
+fn parsed(preset: Preset) -> Option<&'static Selector> {
+    static PARSED: LazyLock<Vec<Option<Selector>>> = LazyLock::new(|| {
+        let selectors = PRESETS.iter().map(|preset| selector(*preset));
+        selectors.map(|text| Selector::parse(&text).ok()).collect()
+    });
+    let at = PRESETS.iter().position(|other| *other == preset)?;
+    PARSED.get(at)?.as_ref()
 }
 
 /// What the core takes when nobody chooses: the ids of the formats, and its
@@ -235,12 +369,11 @@ impl<'a> Picked<'a> {
 /// allow. It has said so for what it picked itself, and the same goes for
 /// formats of the same kind.
 fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
-    let mut formats: Vec<Format> = info
-        .formats
-        .iter()
-        .filter(|format| !is_whole_manifest(format))
-        .cloned()
-        .collect();
+    // A list asks this of thousands of videos, and copies take their time.
+    let mut formats = Cow::Borrowed(&info.formats[..]);
+    if formats.iter().any(is_whole_manifest) {
+        formats.to_mut().retain(|format| !is_whole_manifest(format));
+    }
     // The best of what there is may be sound alone. The others are chosen for
     // the picture, or for not having one.
     let is_wanted = |kind: FormatKind| match preset {
@@ -257,11 +390,11 @@ fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
     }
     if !info.formats.iter().any(|format| format.kind.has_audio()) {
         // The whole of a video that has none.
-        for format in &mut formats {
+        for format in formats.to_mut() {
             format.kind = FormatKind::Muxed;
         }
     }
-    let Ok(selector) = Selector::parse(&selector(preset)) else {
+    let Some(selector) = parsed(preset) else {
         return Take::Untold;
     };
     let taken = match selector.select(&formats, info.duration_ms) {
@@ -292,8 +425,8 @@ fn reason(kind: FailureKind) -> Reason {
         FailureKind::Drm => Reason::Protected,
         FailureKind::NeedsStreams => Reason::Other("Not supported yet".into()),
         FailureKind::Other => Reason::not_offered(),
-        kind if is_for_now(kind) => Reason::Other("Can’t be reached now".into()),
-        _ => Reason::Other("Can’t be downloaded".into()),
+        kind if is_for_now(kind) => Reason::not_reached(),
+        _ => Reason::cannot(),
     }
 }
 
@@ -303,24 +436,73 @@ pub(super) enum Refusal {
     /// The choice can't be had, and another may be. The first is for its
     /// row, the second for the top of the sheet.
     PickAnother(Reason, &'static str),
+    /// It is not the quality that is in the way. The sheet stays as it is,
+    /// with these words at its top, and can be answered again.
+    Stay(String),
     /// What the sheet shows is not what the page offers by now.
     ReadAgain,
     /// There is nothing left to choose for, for this reason.
     Over(String),
 }
 
-pub(super) fn refusal(error: &CoreError) -> Refusal {
+/// What to do after the core refused this choice.
+pub(super) fn refusal(error: &CoreError, choice: &Choice) -> Refusal {
     match error {
+        // The core looks at no quality before it has made downloads of the
+        // items, so that is never what it refuses a list for.
+        CoreError::Failed(why) if matches!(choice, Choice::Items { .. }) => {
+            Refusal::Stay(not_made(why))
+        }
         CoreError::Failed(why) => match why.kind {
             FailureKind::LinkExpired | FailureKind::FormatGone => Refusal::ReadAgain,
-            kind => Refusal::PickAnother(reason(kind), pick_another(kind)),
+            kind if is_about_a_format(kind) => {
+                Refusal::PickAnother(reason(kind), pick_another(kind))
+            }
+            _ => Refusal::Stay(in_words(why)),
         },
-        CoreError::InvalidFormat(_) => Refusal::ReadAgain,
+        CoreError::InvalidFormat(_) | CoreError::InvalidItems(_) => Refusal::ReadAgain,
+        CoreError::TooManyItems { max } => Refusal::Stay(format!(
+            "One link can become {} downloads at most. Untick some of these.",
+            format::count(*max)
+        )),
         CoreError::NotAllowed(_) => {
             Refusal::Over("This download doesn’t wait for a quality any more.".to_owned())
         }
         other => Refusal::Over(words::error_text(other)),
     }
+}
+
+/// Whether a download that failed so may do with another format.
+fn is_about_a_format(kind: FailureKind) -> bool {
+    is_for_now(kind)
+        || matches!(
+            kind,
+            FailureKind::NeedsFfmpeg
+                | FailureKind::NeedsStreams
+                | FailureKind::Drm
+                | FailureKind::NoMedia
+                | FailureKind::Unsupported
+                | FailureKind::Other
+        )
+}
+
+/// Why no downloads were made of the items of a list.
+fn not_made(why: &Failure) -> String {
+    let is_full = matches!(why.facts.disk, Some(DiskProblem::Full { .. }));
+    if why.facts.list_too_long {
+        "This list is too long to download at once. Untick some of these.".to_owned()
+    } else if why.kind == FailureKind::Disk && !is_full {
+        // They go into the app's own list. The folder has nothing to do
+        // with it yet.
+        words::NOT_SAVED.to_owned()
+    } else {
+        in_words(why)
+    }
+}
+
+/// What the row of a download that failed so would say.
+fn in_words(why: &Failure) -> String {
+    failures::sentence(Some(why.kind), &why.facts, "", None, "the download folder")
 }
 
 fn pick_another(kind: FailureKind) -> &'static str {
@@ -338,9 +520,86 @@ fn pick_another(kind: FailureKind) -> &'static str {
     }
 }
 
+/// What the core said to several downloads of one sheet that were all given
+/// the same quality (§5.10.2).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Outcome {
+    /// Those that have gone on, or that another quality would not help. They
+    /// leave the sheet.
+    pub(super) settled: Vec<usize>,
+    /// Those that can't be had in this quality. They stay in the sheet and
+    /// say why.
+    pub(super) refused: Vec<Refused>,
+    /// The pages of some have to be read again.
+    pub(super) is_stale: bool,
+    /// What the user is told beside the sheet, each sentence once.
+    pub(super) told: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Refused {
+    /// Its number in the sheet.
+    pub(super) item: usize,
+    pub(super) reason: Reason,
+    /// For the top of the sheet, when it is the only one left in it.
+    pub(super) text: &'static str,
+}
+
+/// Whoever is refused this quality stays in the sheet, and the others go on
+/// without it.
+pub(super) fn outcome(preset: Preset, answers: &[(usize, Result<(), CoreError>)]) -> Outcome {
+    let choice = Choice::Preset(preset);
+    let mut outcome = Outcome::default();
+    for (item, answer) in answers {
+        let item = *item;
+        match answer.as_ref().map_err(|e| refusal(e, &choice)) {
+            Ok(()) => outcome.settled.push(item),
+            Err(Refusal::PickAnother(reason, text)) => {
+                outcome.refused.push(Refused { item, reason, text });
+            }
+            Err(Refusal::ReadAgain) => outcome.is_stale = true,
+            Err(Refusal::Over(text) | Refusal::Stay(text)) => {
+                outcome.settled.push(item);
+                if !outcome.told.contains(&text) {
+                    outcome.told.push(text);
+                }
+            }
+        }
+    }
+    outcome
+}
+
+impl Outcome {
+    /// What the top of a sheet for several says about those that were
+    /// refused.
+    pub(super) fn text(&self) -> String {
+        let count = match self.refused.len() {
+            1 => "1 video".to_owned(),
+            count => format!("{} videos", format::count(count)),
+        };
+        let mut whys = self.refused.iter().map(|refused| &refused.reason);
+        let first = whys.next();
+        let what = match first.filter(|first| whys.all(|why| why == *first)) {
+            Some(Reason::NeedsFfmpeg) if self.refused.len() == 1 => {
+                "needs ffmpeg for this quality, and it isn’t installed."
+            }
+            Some(Reason::NeedsFfmpeg) => "need ffmpeg for this quality, and it isn’t installed.",
+            Some(why) if *why == Reason::not_reached() => {
+                "can’t be reached in this quality right now."
+            }
+            _ => "can’t be downloaded in this quality.",
+        };
+        let others = match self.settled.is_empty() {
+            true => "",
+            false => " The others have started.",
+        };
+        format!("{count} {what}{others} Pick another quality.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{Headers, JobId, Url};
+    use allmedia_core::{Headers, JobId, LeftOut, Url};
 
     use super::*;
 
@@ -690,30 +949,282 @@ mod tests {
     #[test]
     fn every_preset_is_a_selector_the_core_reads() {
         for preset in PRESETS {
-            let Some(CoreChoice::Selector(text)) = for_core(&Choice::Preset(preset)) else {
+            let CoreChoice::Selector(text) = for_core(&Choice::Preset(preset)) else {
                 panic!("{preset:?}");
             };
             assert!(Selector::parse(&text).is_ok(), "{text}");
         }
         assert_eq!(
             for_core(&Choice::Format("18".into())),
-            Some(CoreChoice::Formats(vec!["18".into()]))
+            CoreChoice::Formats(vec!["18".into()])
         );
         let several = Choice::Items {
-            items: vec![0],
-            preset: Preset::Best,
+            items: vec![0, 3],
+            preset: Some(Preset::Audio),
         };
-        assert_eq!(for_core(&several), None);
+        let selector = Some("ba".to_owned());
+        let items = vec![0, 3];
+        assert_eq!(for_core(&several), CoreChoice::Items { items, selector });
+        // Of files nobody was asked for a quality.
+        let files = Choice::Items {
+            items: vec![1],
+            preset: None,
+        };
+        let (items, selector) = (vec![1], None);
+        assert_eq!(for_core(&files), CoreChoice::Items { items, selector });
+    }
+
+    fn list(entries: Vec<MediaInfo>) -> Playlist {
+        let entry = |info| PlaylistEntry::Media(Box::new(info));
+        Playlist {
+            extractor: "test".into(),
+            id: "list".into(),
+            title: Some("A list".into()),
+            webpage_url: link("list"),
+            entries: entries.into_iter().map(entry).collect(),
+            left_out: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_videos_of_a_list_say_what_each_quality_gives() {
+        let whole = media(vec![muxed("low", 360), muxed("high", 1080)]);
+        let sound = media(vec![format("sound", FormatKind::AudioOnly, None)]);
+        let mut live = media(vec![muxed("live", 720)]);
+        live.formats[0].protocol = Protocol::Hls;
+        live.is_live = true;
+        let Ok(Found::Sheet(offer)) =
+            found(Ok(Inspection::Playlist(list(vec![whole, sound, live]))))
+        else {
+            panic!("a sheet");
+        };
+        let whys = |at: usize| {
+            let fits = offer.videos()[at].fits.iter();
+            fits.map(|fit| fit.reason.clone()).collect::<Vec<_>>()
+        };
+        let no = Some(Reason::not_offered());
+        assert_eq!(whys(0), [None, None, None, no.clone()]);
+        assert_eq!(whys(1), [None, no.clone(), no, None]);
+        assert_eq!(whys(2), [(); 4].map(|()| Some(Reason::cannot())));
+        assert!(offer.presets.iter().all(|preset| preset.reason.is_none()));
+    }
+
+    /// Why no sheet opens for this list.
+    fn why_not(list: Playlist) -> Failure {
+        match found(Ok(Inspection::Playlist(list))) {
+            Err(CoreError::Failed(why)) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn protected() -> MediaInfo {
+        MediaInfo {
+            drm: true,
+            ..media(vec![muxed("film", 1080)])
+        }
+    }
+
+    #[test]
+    fn a_list_of_which_nothing_can_be_had_opens_no_sheet() {
+        let why = |entries| why_not(list(entries)).kind;
+        assert_eq!(why(vec![protected(), protected()]), FailureKind::Drm);
+        assert_eq!(why(vec![media(Vec::new())]), FailureKind::NoMedia);
+        assert_eq!(why(Vec::new()), FailureKind::NoMedia);
+        // One is enough.
+        let some = list(vec![protected(), media(vec![muxed("film", 1080)])]);
+        assert!(found(Ok(Inspection::Playlist(some))).is_ok());
+    }
+
+    #[test]
+    fn a_list_of_files_has_no_qualities() {
+        let of = |extractor: &str, links: &[&str]| {
+            let url = |link: &&str| Url::parse(link).unwrap();
+            let entries = links
+                .iter()
+                .map(|link| PlaylistEntry::Url { url: url(link) });
+            Playlist {
+                extractor: extractor.into(),
+                entries: entries.collect(),
+                ..list(Vec::new())
+            }
+        };
+        let presets = |list: Playlist| {
+            let found = found(Ok(Inspection::Playlist(list)));
+            let Ok(Found::Sheet(offer)) = found else {
+                panic!("a sheet");
+            };
+            (offer.presets.len(), super::media(&offer))
+        };
+        let files = (0, FileKind::Other);
+        for (extractor, links) in [
+            // The site is known for it.
+            (
+                "gdrive",
+                ["https://drive.google.com/file/d/1Sample01/view"; 2],
+            ),
+            (
+                "mediafire",
+                ["https://mediafire.com/file/a1/data.bin/file"; 2],
+            ),
+            // Or each of the links says so: a post of pictures.
+            (
+                "x",
+                [
+                    "https://pbs.twimg.com/media/one.jpg?name=orig",
+                    "https://pbs.twimg.com/media/two.png",
+                ],
+            ),
+        ] {
+            assert_eq!(presets(of(extractor, &links)), files, "{extractor}");
+        }
+        let videos = (PRESETS.len(), FileKind::Video);
+        let embeds = [
+            "https://www.youtube.com/embed/jNQXAC9IVRw",
+            "https://cdn.example/two.jpg",
+        ];
+        assert_eq!(presets(of("generic", &embeds)), videos);
+        // A picture beside a video.
+        let mut mixed = of("x", &embeds[1..]);
+        let film = media(vec![muxed("film", 1080)]);
+        mixed.entries.push(PlaylistEntry::Media(Box::new(film)));
+        assert_eq!(presets(mixed), videos);
+        // Of a folder with nothing left in it no sheet opens.
+        let mut empty = of("gdrive", &[]);
+        let gone = LeftOut::new("gone", 0, LeftOutReason::Gone, "gone");
+        empty.left_out = vec![gone];
+        assert_eq!(why_not(empty).kind, FailureKind::NotFound);
+    }
+
+    #[test]
+    fn a_list_fails_with_the_reason_its_items_have() {
+        let live = MediaInfo {
+            is_live: true,
+            ..media_of(&[(Protocol::Hls, FormatKind::Muxed)])
+        };
+        let unread = media_of(&[(Protocol::Dash, FormatKind::Muxed)]);
+        let of = |entries: &[&MediaInfo], left_out: &[LeftOutReason]| {
+            let mut list = list(entries.iter().copied().cloned().collect());
+            let gone = left_out.iter().enumerate();
+            let gone = gone.map(|(at, why)| LeftOut::new("gone", at, *why, format!("{why:?}")));
+            list.left_out = gone.collect();
+            why_not(list)
+        };
+        use {FailureKind as Kind, LeftOutReason as Gone};
+        // As a page with one of them does.
+        assert_eq!(of(&[&live, &live], &[]).kind, Kind::Unsupported);
+        assert_eq!(of(&[&unread, &unread], &[]).kind, Kind::NeedsStreams);
+        for (left_out, kind) in [
+            (Gone::Protected, Kind::Drm),
+            (Gone::NoAnswer, Kind::Network),
+            (Gone::ServerError, Kind::Server),
+            (Gone::Refused, Kind::Refused),
+            (Gone::Gone, Kind::NotFound),
+            (Gone::Other, Kind::Other),
+        ] {
+            let why = of(&[], &[left_out, left_out]);
+            assert_eq!(why.kind, kind);
+            // What was said of it is for the log.
+            let words = format!("{left_out:?}");
+            assert!(why.message.ends_with(&words), "{}", why.message);
+        }
+
+        // Where they have several, the one of the most.
+        let film = protected();
+        assert_eq!(of(&[&film, &film], &[Gone::Gone]).kind, Kind::Drm);
+        assert_eq!(of(&[&film], &[Gone::Gone; 2]).kind, Kind::NotFound);
+        assert_eq!(of(&[&film, &live], &[]).kind, Kind::Drm, "the first");
+        // But not where another try may help.
+        let why = of(&[&film, &film], &[Gone::Gone, Gone::ServerError]);
+        assert_eq!(why.kind, Kind::Server);
+    }
+
+    fn failed(kind: FailureKind) -> Result<(), CoreError> {
+        Err(CoreError::Failed(failure(kind, "no")))
+    }
+
+    #[test]
+    fn those_that_are_refused_stay_and_the_others_go() {
+        let of = |answers: Vec<Result<(), CoreError>>| {
+            outcome(
+                Preset::Best,
+                &answers.into_iter().enumerate().collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            of(vec![Ok(()), Ok(())]),
+            Outcome {
+                settled: vec![0, 1],
+                ..Outcome::default()
+            }
+        );
+        let gone = || Err(CoreError::NoSuchJob(JobId::new()));
+        let mixed = of(vec![
+            Ok(()),
+            failed(FailureKind::NeedsFfmpeg),
+            gone(),
+            failed(FailureKind::Network),
+            gone(),
+        ]);
+        assert_eq!(mixed.settled, [0, 2, 4]);
+        let refused: Vec<_> = mixed.refused.iter().map(|r| (r.item, &r.reason)).collect();
+        let whys = [Reason::NeedsFfmpeg, Reason::not_reached()];
+        assert_eq!(refused, [(1, &whys[0]), (3, &whys[1])]);
+        assert_eq!(mixed.told.len(), 1, "once");
+        assert!(!mixed.is_stale);
+        let expired = of(vec![Ok(()), failed(FailureKind::LinkExpired)]);
+        assert!(expired.is_stale && expired.refused.is_empty());
+        assert_eq!(expired.settled, [0]);
+    }
+
+    #[test]
+    fn the_words_for_several_count_those_that_were_refused() {
+        use FailureKind::{Drm, NeedsFfmpeg, Network};
+        let text = |kinds: &[FailureKind], started: usize| {
+            let refused = kinds.iter().map(|kind| failed(*kind));
+            let answers = refused.chain((0..started).map(|_| Ok(())));
+            outcome(Preset::Best, &answers.enumerate().collect::<Vec<_>>()).text()
+        };
+        assert_eq!(
+            text(&[Drm], 2),
+            "1 video can’t be downloaded in this quality. The others have started. Pick another \
+             quality."
+        );
+        assert_eq!(
+            text(&[NeedsFfmpeg], 0),
+            "1 video needs ffmpeg for this quality, and it isn’t installed. Pick another quality."
+        );
+        assert_eq!(
+            text(&[NeedsFfmpeg; 12], 0),
+            "12 videos need ffmpeg for this quality, and it isn’t installed. Pick another quality."
+        );
+        assert_eq!(
+            text(&[Network, Network], 0),
+            "2 videos can’t be reached in this quality right now. Pick another quality."
+        );
+        assert_eq!(
+            text(&[Network, NeedsFfmpeg], 0),
+            "2 videos can’t be downloaded in this quality. Pick another quality."
+        );
+        // There is room for two lines.
+        for kind in [NeedsFfmpeg, Network, Drm] {
+            assert!(text(&[kind; 2000], 1).chars().count() <= 120, "{kind:?}");
+        }
     }
 
     #[test]
     fn a_refusal_says_what_to_do_next() {
+        let refusal = |e: &CoreError| refusal(e, &Choice::Preset(Preset::Best));
         let not_waiting = refusal(&CoreError::NotAllowed("it isn't waiting"));
         assert!(matches!(not_waiting, Refusal::Over(_)));
         let gone = refusal(&CoreError::NoSuchJob(JobId::new()));
         assert!(matches!(gone, Refusal::Over(_)));
         let unknown = refusal(&CoreError::InvalidFormat("no format \"22\"".into()));
         assert_eq!(unknown, Refusal::ReadAgain);
+        let shorter = refusal(&CoreError::InvalidItems("no item 9".into()));
+        assert_eq!(shorter, Refusal::ReadAgain);
+        let too_many = refusal(&CoreError::TooManyItems { max: 10_000 });
+        let text = "One link can become 10,000 downloads at most. Untick some of these.";
+        assert_eq!(too_many, Refusal::Stay(text.into()));
         for kind in [
             FailureKind::NeedsFfmpeg,
             FailureKind::NeedsStreams,
@@ -722,7 +1233,10 @@ mod tests {
             FailureKind::NoMedia,
             FailureKind::Network,
         ] {
-            let text = pick_another(kind);
+            let Refusal::PickAnother(why, text) = refusal(&failed(kind).unwrap_err()) else {
+                panic!("{kind:?} is about a format");
+            };
+            assert_eq!(why, reason(kind));
             assert!(text.ends_with("Pick another one."), "{text}");
             assert!(
                 !text.contains('\'') && text.chars().count() <= 100,
@@ -731,5 +1245,67 @@ mod tests {
         }
         assert_eq!(reason(FailureKind::NeedsFfmpeg), Reason::NeedsFfmpeg);
         assert_eq!(reason(FailureKind::Drm), Reason::Protected);
+    }
+
+    #[test]
+    fn what_no_other_quality_would_help_is_said_as_it_is() {
+        let of = |choice: &Choice, kind, facts| {
+            let why = Failure {
+                kind,
+                message: "the core's words, which go to the log".into(),
+                facts,
+            };
+            match refusal(&CoreError::Failed(why), choice) {
+                Refusal::Stay(text) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        let list = Choice::Items {
+            items: vec![0, 1],
+            preset: Some(Preset::Best),
+        };
+        // What the core says of a list whose items it could not save.
+        let disk = |problem| {
+            let mut facts = FailureFacts::default();
+            facts.disk = Some(problem);
+            facts
+        };
+        assert_eq!(
+            of(&list, FailureKind::Disk, disk(DiskProblem::Other)),
+            "Couldn’t save the download list. Open the log for details."
+        );
+        assert_eq!(
+            of(
+                &list,
+                FailureKind::Disk,
+                disk(DiskProblem::Full { room: None })
+            ),
+            "Not enough space on the disk. Free up some space, then retry."
+        );
+        let mut too_long = FailureFacts::default();
+        too_long.list_too_long = true;
+        assert_eq!(
+            of(&list, FailureKind::Unsupported, too_long),
+            "This list is too long to download at once. Untick some of these."
+        );
+        // One that is in itself, or too deep in others.
+        assert_eq!(
+            of(&list, FailureKind::Unsupported, FailureFacts::default()),
+            "The app can’t download from this link yet."
+        );
+        // Of a single video nearly everything is about its format, but not
+        // all of it.
+        let one = Choice::Preset(Preset::Best);
+        for choice in [&one, &list] {
+            for kind in [
+                FailureKind::Disk,
+                FailureKind::Internal,
+                FailureKind::Refused,
+            ] {
+                let text = of(choice, kind, FailureFacts::default());
+                assert!(!text.contains("quality"), "{text}");
+                assert!(!text.contains("the core's words"), "{text}");
+            }
+        }
     }
 }

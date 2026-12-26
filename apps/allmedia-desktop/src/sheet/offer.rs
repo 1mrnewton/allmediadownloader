@@ -7,11 +7,14 @@
 
 use std::{cmp::Reverse, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
-use allmedia_core::{Format, FormatKind, Inspection, MediaInfo, Playlist, PlaylistEntry};
+use allmedia_core::{
+    Format, FormatKind, Inspection, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Url,
+};
 use gpui::{Image, SharedString};
 
 use super::{
     choice::{Choice, Row},
+    links,
     names::{Names, has_file_name},
     words,
 };
@@ -84,6 +87,27 @@ impl Reason {
     pub(crate) fn not_offered() -> Self {
         Self::Other("Not offered for this video".into())
     }
+
+    /// It may be otherwise in a minute.
+    pub(crate) fn not_reached() -> Self {
+        Self::Other("Can’t be reached now".into())
+    }
+
+    pub(crate) fn cannot() -> Self {
+        Self::Other("Can’t be downloaded".into())
+    }
+
+    /// Why an item is not in its list.
+    fn of_left_out(reason: LeftOutReason) -> Self {
+        use LeftOutReason as Why;
+        match reason {
+            Why::Protected => Self::Protected,
+            Why::NoAnswer | Why::ServerError => Self::not_reached(),
+            Why::Refused => Self::Other("Refused by the site".into()),
+            Why::Gone => Self::Other("Not there any more".into()),
+            _ => Self::cannot(),
+        }
+    }
 }
 
 /// The picture of a video. Loading it from the network is the caller's part.
@@ -104,6 +128,7 @@ pub(crate) struct Offer {
     /// The browser the link was caught in, by its name.
     pub(crate) caught_in: Option<SharedString>,
     pub(crate) picture: Option<Picture>,
+    /// None for a list of files, which have no qualities.
     pub(crate) presets: Vec<PresetOffer>,
     pub(crate) contents: Contents,
 }
@@ -183,13 +208,39 @@ pub(crate) struct SubtitleOffer {
 /// One of several videos.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VideoOffer {
+    /// What the answer calls it by: its place among the entries of a list, or
+    /// among the links that were added together. What a list could not hold
+    /// has none.
+    pub(crate) item: Option<usize>,
     /// Finds the video again when the page has been read once more.
     pub(crate) key: String,
     pub(crate) title: SharedString,
+    /// The whole link, without its login and its query, when that is all that
+    /// is known of it. Its title is a part of it then.
+    pub(crate) link: Option<SharedString>,
     pub(crate) duration: Option<Duration>,
-    /// What each preset would take, in the order of the offer's presets.
-    /// Empty when nothing is known about the video but its link.
-    pub(crate) sizes: Vec<Size>,
+    /// The site, where not all of them are of one.
+    pub(crate) host: Option<SharedString>,
+    /// What each preset gives, in the order of the offer's presets. Empty
+    /// when nothing is known about the video but its link.
+    pub(crate) fits: Vec<Fit>,
+    /// Why it can't be had at all.
+    pub(crate) reason: Option<Reason>,
+}
+
+impl VideoOffer {
+    /// Why it can't be had, in the quality of this preset if there is one.
+    pub(super) fn why_not(&self, preset: Option<usize>) -> Option<&Reason> {
+        let of_preset = || self.fits.get(preset?)?.reason.as_ref();
+        self.reason.as_ref().or_else(of_preset)
+    }
+}
+
+/// What a preset gives of one of several videos.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Fit {
+    pub(crate) size: Size,
+    /// `None` when it can be had.
     pub(crate) reason: Option<Reason>,
 }
 
@@ -211,7 +262,7 @@ pub(crate) enum Take {
 
 /// What the caller knows and this module does not.
 pub(crate) struct Answers<'a> {
-    /// The presets, in the order of their rows.
+    /// The presets, in the order of their rows. None for a list of files.
     pub(crate) presets: &'a [Preset],
     pub(crate) takes: &'a dyn Fn(&MediaInfo, Preset) -> Take,
     /// Why the app can't download a format, if it can't.
@@ -269,22 +320,32 @@ impl Offer {
         }
     }
 
+    /// The offer for a list: its entries, and in their places those that could
+    /// not be had.
     pub(crate) fn from_playlist(list: &Playlist, answers: &Answers) -> Self {
-        let videos = list
-            .entries
-            .iter()
-            .map(|entry| match entry {
+        let mut videos = Vec::with_capacity(list.entries.len() + list.left_out.len());
+        let mut left_out: Vec<&LeftOut> = list.left_out.iter().collect();
+        left_out.sort_by_key(|gone| gone.index);
+        let mut left_out = left_out.into_iter().peekable();
+        let links = list.entries.iter().filter_map(|entry| match entry {
+            PlaylistEntry::Url { url } => Some(url),
+            PlaylistEntry::Media(_) => None,
+        });
+        let mut titles = links::titles(&links.collect::<Vec<_>>()).into_iter();
+        for (item, entry) in list.entries.iter().enumerate() {
+            while let Some(gone) = left_out.next_if(|gone| gone.index <= videos.len()) {
+                videos.push(missing(gone));
+            }
+            let video = match entry {
                 PlaylistEntry::Media(info) => video_offer(info, answers),
-                // Not read yet: the link is all there is to show.
-                PlaylistEntry::Url { url } => VideoOffer {
-                    key: url.to_string(),
-                    title: format::middle(url.as_str()).into(),
-                    duration: None,
-                    sizes: Vec::new(),
-                    reason: None,
-                },
-            })
-            .collect();
+                PlaylistEntry::Url { url } => unread(url, titles.next()),
+            };
+            videos.push(VideoOffer {
+                item: Some(item),
+                ..video
+            });
+        }
+        videos.extend(left_out.map(missing));
         let infos = || {
             list.entries.iter().map(|entry| match entry {
                 PlaylistEntry::Media(info) => Some(&**info),
@@ -295,52 +356,124 @@ impl Offer {
             title: list.title.as_deref().and_then(one_line),
             uploader: common_uploader(infos()),
             host: host(list.webpage_url.as_str()),
-            ..Self::of_several(videos, answers)
+            ..Self::of_several(videos, answers.presets)
         }
     }
 
-    /// The offer for the videos of several links that were added together.
-    #[allow(dead_code)] // For the shared sheet (§5.10.2).
-    pub(crate) fn from_batch<'a>(
-        infos: impl IntoIterator<Item = &'a MediaInfo>,
-        answers: &Answers,
-    ) -> Self {
-        let mut hosts: Vec<SharedString> = Vec::new();
-        let videos = infos
-            .into_iter()
-            .map(|info| {
-                if let Some(host) = host(info.webpage_url.as_str())
-                    && !hosts.contains(&host)
-                {
-                    hosts.push(host);
-                }
-                video_offer(info, answers)
-            })
-            .collect();
+    /// One offer for the videos of several links, each of which has its own,
+    /// with the same presets. The first of a pair finds the link again.
+    pub(crate) fn from_batch<'a>(links: impl IntoIterator<Item = (String, &'a Self)>) -> Self {
+        let mut presets = Vec::new();
+        let videos = links.into_iter().enumerate().map(|(item, (key, link))| {
+            if item == 0 {
+                presets = link.presets.iter().map(|offered| offered.preset).collect();
+            }
+            link.as_one_of_several(item, key)
+        });
+        let videos: Vec<_> = videos.collect();
         Self {
-            host: words::hosts(&hosts),
-            ..Self::of_several(videos, answers)
+            host: hosts(&videos),
+            ..Self::of_several(videos, &presets)
         }
     }
 
-    fn of_several(videos: Vec<VideoOffer>, answers: &Answers) -> Self {
+    /// This one video among others.
+    fn as_one_of_several(&self, item: usize, key: String) -> VideoOffer {
+        let duration = match &self.contents {
+            Contents::One { duration, .. } => *duration,
+            Contents::Several(_) => None,
+        };
+        let presets = self.presets.iter().map(|offered| &offered.reason);
+        let formats = self.formats().iter().map(|format| &format.reason);
+        VideoOffer {
+            item: Some(item),
+            key,
+            title: self.title.clone().unwrap_or_default(),
+            link: None,
+            duration,
+            host: self.host.clone(),
+            fits: self
+                .presets
+                .iter()
+                .map(|offered| Fit {
+                    size: offered.size,
+                    reason: offered.reason.clone(),
+                })
+                .collect(),
+            reason: common(presets.chain(formats)),
+        }
+    }
+
+    fn of_several(videos: Vec<VideoOffer>, presets: &[Preset]) -> Self {
         Self {
             title: None,
             uploader: None,
             host: None,
             caught_in: None,
             picture: None,
-            presets: answers
-                .presets
+            presets: presets
                 .iter()
-                .map(|preset| PresetOffer {
+                .enumerate()
+                .map(|(ix, preset)| PresetOffer {
                     preset: *preset,
                     facts: SharedString::default(),
                     size: Size::Unknown,
-                    reason: None,
+                    reason: none_has(&videos, ix),
                 })
                 .collect(),
             contents: Contents::Several(videos),
+        }
+    }
+
+    /// Whether this is for several videos, not for one.
+    pub(crate) fn is_for_several(&self) -> bool {
+        matches!(self.contents, Contents::Several(_))
+    }
+
+    /// Whether these are plain files: a shared folder, a release.
+    pub(crate) fn is_of_files(&self) -> bool {
+        self.is_for_several() && self.presets.is_empty()
+    }
+
+    /// Whether any of several videos can be had, with one preset or another.
+    pub(crate) fn has_some(&self) -> bool {
+        let can = |video: &VideoOffer, preset| video.why_not(preset).is_none();
+        let mut videos = self.videos().iter();
+        if self.is_of_files() {
+            return videos.any(|file| can(file, None));
+        }
+        let presets = || (0..self.presets.len()).map(Some);
+        videos.any(|video| presets().any(|preset| can(video, preset)))
+    }
+
+    /// Whether these are the videos of several links.
+    pub(super) fn is_batch(&self) -> bool {
+        self.videos().iter().any(|video| video.host.is_some())
+    }
+
+    /// Of several videos only these are left, as the answer calls them.
+    pub(super) fn keep(&mut self, items: &[usize]) {
+        // The site of a list stays what it is.
+        let is_batch = self.is_batch();
+        let Contents::Several(videos) = &mut self.contents else {
+            return;
+        };
+        videos.retain(|video| video.item.is_some_and(|item| items.contains(&item)));
+        if is_batch {
+            self.host = hosts(videos);
+        }
+    }
+
+    /// Notes why one of several videos can't be had with a preset after all.
+    pub(super) fn bar_video(&mut self, item: usize, preset: usize, reason: Reason) {
+        let Contents::Several(videos) = &mut self.contents else {
+            return;
+        };
+        let mut videos = videos.iter_mut();
+        if let Some(video) = videos.find(|video| video.item == Some(item))
+            && let Some(fit) = video.fits.get_mut(preset)
+        {
+            fit.reason = Some(reason);
         }
     }
 
@@ -387,7 +520,7 @@ impl Offer {
         }
     }
 
-    pub(super) fn videos(&self) -> &[VideoOffer] {
+    pub(crate) fn videos(&self) -> &[VideoOffer] {
         match &self.contents {
             Contents::One { .. } => &[],
             Contents::Several(videos) => videos,
@@ -463,29 +596,95 @@ fn video_offer(info: &MediaInfo, answers: &Answers) -> VideoOffer {
     } else if info.formats.is_empty() {
         Some(Reason::Other("Nothing to download".into()))
     } else {
-        // It is out of reach only when each of its formats is.
-        let mut reasons = info.formats.iter().map(answers.reason);
-        let first = reasons.next().flatten();
-        first.filter(|_| reasons.all(|reason| reason.is_some()))
+        let reasons: Vec<_> = info.formats.iter().map(answers.reason).collect();
+        common(reasons.iter())
     };
-    let sizes = answers
-        .presets
-        .iter()
-        .map(|preset| match (answers.takes)(info, *preset) {
-            Take::Formats { ids, .. } => by_id(info, &ids).map_or(Size::Unknown, |formats| {
-                size_of_all(&formats, info.duration_ms)
-            }),
-            Take::Untold | Take::Nothing(_) => Size::Unknown,
-        })
-        .collect();
+    let fits = answers.presets.iter().map(|preset| {
+        let offered = preset_offer(info, *preset, answers);
+        Fit {
+            size: offered.size,
+            reason: offered.reason,
+        }
+    });
     VideoOffer {
+        item: None,
         // The items of one post share its link.
         key: format!("{} {}", info.webpage_url, info.id),
         title: title(info),
+        link: None,
         duration: duration(info),
-        sizes,
+        host: None,
+        fits: fits.collect(),
         reason,
     }
+}
+
+/// An item of a list that was not read yet: its link is all there is to show.
+fn unread(url: &Url, title: Option<links::Title>) -> VideoOffer {
+    let (title, link) = title.map(|title| (title.short, title.whole)).unzip();
+    VideoOffer {
+        item: None,
+        key: url.to_string(),
+        title: title.unwrap_or_default(),
+        link,
+        duration: None,
+        host: None,
+        fits: Vec::new(),
+        reason: None,
+    }
+}
+
+/// An item that is part of a list and could not be had. Nothing is known of
+/// it but that.
+fn missing(gone: &LeftOut) -> VideoOffer {
+    VideoOffer {
+        item: None,
+        key: gone.id.clone(),
+        title: "Title unknown".into(),
+        link: None,
+        duration: None,
+        host: None,
+        fits: Vec::new(),
+        reason: Some(Reason::of_left_out(gone.reason)),
+    }
+}
+
+/// Why something is out of reach, which it is only when all of its parts are.
+fn common<'a>(mut reasons: impl Iterator<Item = &'a Option<Reason>>) -> Option<Reason> {
+    let first = reasons.next()?.as_ref()?;
+    reasons
+        .all(|reason| reason.is_some())
+        .then(|| first.clone())
+}
+
+/// Why none of these videos can be had with this preset. `None` when one can,
+/// or when none can be had with any.
+fn none_has(videos: &[VideoOffer], preset: usize) -> Option<Reason> {
+    let there = videos.iter().filter(|video| video.reason.is_none());
+    let mut whys = there.map(|video| video.why_not(Some(preset)));
+    let first = whys.next()??;
+    let mut is_one = true;
+    for why in whys {
+        is_one &= why? == first;
+    }
+    Some(match first {
+        _ if !is_one => Reason::cannot(),
+        first if *first == Reason::not_offered() => {
+            Reason::Other("Not offered for these videos".into())
+        }
+        first => first.clone(),
+    })
+}
+
+/// The sites of these videos, in words.
+fn hosts(videos: &[VideoOffer]) -> Option<SharedString> {
+    let mut hosts: Vec<SharedString> = Vec::new();
+    for host in videos.iter().filter_map(|video| video.host.as_ref()) {
+        if !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
+    words::hosts(&hosts)
 }
 
 /// Where a format stands in the table: pictures before sounds, then the
@@ -606,7 +805,12 @@ fn common_uploader<'a>(
 
 /// The title, or the link when the page gives none.
 fn title(info: &MediaInfo) -> SharedString {
-    one_line(&info.title).unwrap_or_else(|| format::middle(info.webpage_url.as_str()).into())
+    one_line(&info.title).unwrap_or_else(|| short_link(&info.webpage_url))
+}
+
+/// A link that stands for a title.
+fn short_link(link: &Url) -> SharedString {
+    format::middle(links::bare(link).trim_end_matches('/')).into()
 }
 
 fn duration(info: &MediaInfo) -> Option<Duration> {
@@ -627,7 +831,7 @@ pub(crate) fn one_line(text: &str) -> Option<SharedString> {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{Author, Protocol, Subtitle, Url};
+    use allmedia_core::{Author, Protocol, Subtitle};
 
     use super::*;
 
@@ -1038,7 +1242,11 @@ mod tests {
         let [fine, protected, empty] = offer.videos() else {
             panic!("three videos");
         };
-        assert_eq!(fine.sizes, [Size::Exact(MB); 2]);
+        let fit = Fit {
+            size: Size::Exact(MB),
+            reason: None,
+        };
+        assert_eq!(fine.fits, [fit.clone(), fit]);
         assert_eq!(fine.reason, None);
         assert_eq!(protected.reason, Some(Reason::Protected));
         assert!(matches!(empty.reason, Some(Reason::Other(_))));
@@ -1054,6 +1262,44 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_stands_for_a_title_keeps_its_secrets() {
+        for (link, title) in [
+            (
+                "https://bob:hunter2@cdn.example/f/one.mp4?token=hunter2",
+                "cdn.example/…/one.mp4",
+            ),
+            (
+                "https://bob:hunter2@cdn.example/one.mp4#hunter2",
+                "cdn.example/one.mp4",
+            ),
+            (
+                "https://onedrive.live.com/?cid=A1&id=A1%2142&authkey=hunter2",
+                "onedrive.live.com",
+            ),
+            // Not every `:` and `@` is a part of a login.
+            (
+                "https://media.example:8443/@ann/one.mp4?token=hunter2",
+                "media.example:8443/…/one.mp4",
+            ),
+        ] {
+            let mut page = media(Vec::new());
+            (page.title, page.webpage_url) = (String::new(), url(link));
+            let offer = Offer::from_media(&page, &first_format());
+            assert_eq!(offer.title.unwrap(), title);
+            // An item of a list has a shorter title, and the rest of it in
+            // the tooltip.
+            let entry = PlaylistEntry::Url { url: url(link) };
+            let offer = Offer::from_playlist(&playlist(vec![entry]), &first_format());
+            let [item] = offer.videos() else {
+                panic!("one item");
+            };
+            let whole = item.link.as_ref().unwrap();
+            assert!(title.ends_with(item.title.as_ref()), "{}", item.title);
+            assert!(!whole.contains("hunter2"), "{whole}");
+        }
+    }
+
+    #[test]
     fn a_video_is_out_of_reach_when_each_of_its_formats_is() {
         let info = media(vec![
             format("a", FormatKind::VideoOnly),
@@ -1064,9 +1310,9 @@ mod tests {
                 reason,
                 ..first_format()
             };
-            Offer::from_batch([&info], &answers).videos()[0]
-                .reason
-                .clone()
+            let list = playlist(vec![PlaylistEntry::Media(Box::new(info.clone()))]);
+            let of_list = Offer::from_playlist(&list, &answers).videos()[0].clone();
+            of_list.reason
         };
         let silent = |f: &Format| (f.id == "a").then_some(Reason::NeedsFfmpeg);
         assert_eq!(reason_with(&silent), None);
@@ -1089,8 +1335,112 @@ mod tests {
             at("https://www.youtube.com/3"),
             at("https://vimeo.com/4"),
         ];
-        let host = |infos: &[MediaInfo]| Offer::from_batch(infos, &first_format()).host;
-        assert_eq!(host(&infos[..3]).unwrap(), "youtube.com, x.com");
-        assert_eq!(host(&infos).unwrap(), "from 3 sites");
+        let mut offer = batch(&infos);
+        assert_eq!(offer.host.clone().unwrap(), "from 3 sites");
+        offer.keep(&[0, 2, 1]);
+        assert_eq!(offer.host.clone().unwrap(), "youtube.com, x.com");
+        offer.keep(&[1]);
+        assert_eq!(offer.host.clone().unwrap(), "x.com");
+        // A list is of the site it is on, whatever is left of it.
+        let entries = vec![PlaylistEntry::Media(Box::new(infos[1].clone()))];
+        let mut offer = Offer::from_playlist(&playlist(entries), &first_format());
+        offer.keep(&[0]);
+        assert_eq!(offer.host.clone().unwrap(), "example.com");
+    }
+
+    fn batch(infos: &[MediaInfo]) -> Offer {
+        let links: Vec<Offer> = infos.iter().map(offer).collect();
+        let keyed = links.iter().enumerate();
+        Offer::from_batch(keyed.map(|(at, link)| (at.to_string(), link)))
+    }
+
+    #[test]
+    fn a_batch_is_what_its_links_offer() {
+        let mut large = media(vec![format("a", FormatKind::Muxed)]);
+        large.formats[0].filesize = Some(200 * MB);
+        large.title = "Large".into();
+        let small = media(vec![format("b", FormatKind::Muxed)]);
+        let mut links = [large, small].map(|info| offer(&info));
+        // The second one has no sound of its own.
+        links[1].presets[1].reason = Some(Reason::not_offered());
+        let keyed = ["one", "two"].map(str::to_owned).into_iter().zip(&links);
+        let offer = Offer::from_batch(keyed);
+        assert_eq!(offer.title, None);
+        let presets: Vec<_> = offer.presets.iter().map(|p| p.preset).collect();
+        assert_eq!(presets, [Preset::Best, Preset::Audio]);
+        assert!(offer.presets.iter().all(|preset| preset.reason.is_none()));
+        let [large, small] = offer.videos() else {
+            panic!("two videos");
+        };
+        assert_eq!((large.item, small.item), (Some(0), Some(1)));
+        assert_eq!((&*large.key, large.title.as_ref()), ("one", "Large"));
+        assert_eq!(large.duration, Some(Duration::from_secs(768)));
+        assert_eq!(large.fits[0].size, Size::Exact(200 * MB));
+        assert_eq!(small.reason, None, "there is still its picture");
+        assert_eq!(small.why_not(Some(0)), None);
+        assert_eq!(small.why_not(Some(1)), Some(&Reason::not_offered()));
+        assert_eq!(small.why_not(None), None);
+    }
+
+    #[test]
+    fn a_preset_that_none_of_the_videos_has_is_out_of_reach() {
+        let whys = |whys: &[Option<Reason>]| {
+            let links: Vec<Offer> = whys
+                .iter()
+                .map(|why| {
+                    let mut link = offer(&media(vec![format("a", FormatKind::Muxed)]));
+                    link.presets[1].reason = why.clone();
+                    link
+                })
+                .collect();
+            let offer = Offer::from_batch(links.iter().map(|link| (String::new(), link)));
+            assert_eq!(offer.presets[0].reason, None);
+            offer.presets[1].reason.clone()
+        };
+        let (not_offered, ffmpeg) = (Some(Reason::not_offered()), Some(Reason::NeedsFfmpeg));
+        assert_eq!(whys(&[not_offered.clone(), None]), None);
+        assert_eq!(whys(&[ffmpeg.clone(), ffmpeg.clone()]), ffmpeg);
+        assert_eq!(
+            whys(&[not_offered.clone(), not_offered.clone()]),
+            Some(Reason::Other("Not offered for these videos".into()))
+        );
+        assert_eq!(whys(&[not_offered, ffmpeg]), Some(Reason::cannot()));
+    }
+
+    #[test]
+    fn what_a_list_could_not_hold_stands_in_its_place() {
+        let entry = |id: &str| {
+            let mut info = media(vec![format(id, FormatKind::Muxed)]);
+            info.title = id.into();
+            PlaylistEntry::Media(Box::new(info))
+        };
+        let mut list = playlist(vec![entry("a"), entry("b")]);
+        let gone = |index, reason| LeftOut::new(format!("{index}"), index, reason, "gone");
+        list.left_out = vec![
+            gone(0, LeftOutReason::Protected),
+            gone(2, LeftOutReason::ServerError),
+            // Further down than there is anything.
+            gone(9, LeftOutReason::Refused),
+            gone(5, LeftOutReason::Gone),
+        ];
+        let offer = Offer::from_playlist(&list, &first_format());
+        let rows: Vec<_> = offer
+            .videos()
+            .iter()
+            .map(|video| (video.item, video.title.as_ref(), video.reason.clone()))
+            .collect();
+        let other = |text: &'static str| Some(Reason::Other(text.into()));
+        const UNKNOWN: &str = "Title unknown";
+        assert_eq!(
+            rows,
+            [
+                (None, UNKNOWN, Some(Reason::Protected)),
+                (Some(0), "a", None),
+                (None, UNKNOWN, other("Can’t be reached now")),
+                (Some(1), "b", None),
+                (None, UNKNOWN, other("Not there any more")),
+                (None, UNKNOWN, other("Refused by the site")),
+            ]
+        );
     }
 }

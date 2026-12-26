@@ -1,12 +1,10 @@
-//! Which downloads the user is asked about, in which order, and when a format
-//! sheet may open for one (§5.10.1). Plain data: the window tells what
-//! happened and what is open, and does what comes out.
+//! Which downloads the user is asked about, in which order, which of them
+//! share a format sheet, and when one may open (§5.10.1). Plain data: the
+//! window tells what happened and what is open, and does what comes out.
 //!
 //! A sheet opens by itself only for links that were added while the window
 //! was there to see it. Whatever waits from before, or was passed by, waits
 //! in its row until somebody opens it by hand.
-
-use std::collections::VecDeque;
 
 use allmedia_core::JobId;
 
@@ -29,7 +27,30 @@ pub(super) enum Stage {
     Settled,
 }
 
-/// Who opened a sheet, which decides what Cancel does with the download.
+/// What the link of a download that waits has led to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeadsTo {
+    /// A video or a sound.
+    One,
+    /// A playlist, or a page with several videos.
+    List,
+}
+
+/// Which of these share the next sheet, and which are asked about after it
+/// (§5.10.2). A list has a sheet to itself. The others are asked about
+/// together, wherever in the round the first of them is.
+fn share_out(asked: &[(JobId, LeadsTo)]) -> (Vec<JobId>, Vec<JobId>) {
+    let first = asked.first();
+    let shares = |link: &&(JobId, LeadsTo)| match first {
+        Some((_, LeadsTo::One)) => link.1 == LeadsTo::One,
+        first => first == Some(*link),
+    };
+    let (now, next): (Vec<_>, Vec<_>) = asked.iter().partition(shares);
+    let ids = |links: Vec<(JobId, LeadsTo)>| links.into_iter().map(|link| link.0).collect();
+    (ids(now), ids(next))
+}
+
+/// Who opened a sheet, which decides what Cancel does with its downloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Opened {
     ByItself,
@@ -62,12 +83,12 @@ impl Opened {
     }
 }
 
-/// What Cancel in the sheet does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Cancelled {
-    /// The user did not want this download after all.
-    Remove(JobId),
-    /// It goes on waiting in its row.
+/// What becomes of downloads that were in a sheet and not taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NotTaken {
+    /// The user did not want these after all.
+    Remove(Vec<JobId>),
+    /// They go on waiting in their rows.
     KeepWaiting,
 }
 
@@ -116,12 +137,22 @@ impl Batch {
     }
 }
 
-/// The downloads that are asked about one after another.
+/// The downloads that are asked about, in a sheet after the other.
 #[derive(Debug)]
 struct Round {
-    now: JobId,
-    next: VecDeque<JobId>,
+    /// Those in the open sheet.
+    now: Vec<JobId>,
+    next: Vec<JobId>,
     opened: Opened,
+}
+
+impl Round {
+    fn not_taken(&self, ids: Vec<JobId>) -> NotTaken {
+        match self.opened {
+            Opened::ByItself => NotTaken::Remove(ids),
+            Opened::ByHand => NotTaken::KeepWaiting,
+        }
+    }
 }
 
 impl Questions {
@@ -152,10 +183,8 @@ impl Questions {
     /// for by itself now, if the window lets it: they come out once, when the
     /// last link of their batch has been read.
     pub(super) fn note(&mut self, id: JobId, stage: Stage) -> Vec<JobId> {
-        if stage != Stage::Waits
-            && let Some(round) = &mut self.round
-        {
-            round.next.retain(|other| *other != id);
+        if stage != Stage::Waits {
+            self.leave(id);
         }
         let Some(at) = self.batches.iter().position(|batch| batch.holds(id)) else {
             return Vec::new();
@@ -207,42 +236,65 @@ impl Questions {
 
     // ---- a round of sheets --------------------------------------------------
 
-    /// Begins to ask about these, one after another, in place of whatever was
-    /// being asked. Returns the first.
-    pub(super) fn begin(&mut self, ids: Vec<JobId>, opened: Opened) -> Option<JobId> {
-        let mut next = VecDeque::from(ids);
-        self.round = next.pop_front().map(|now| Round { now, next, opened });
-        let (id, _) = self.now()?;
-        self.take_out_of_batch(id);
-        Some(id)
-    }
-
-    /// Somebody has a sheet for it before the rest of its batch was read. So
-    /// none opens by itself for it any more.
-    fn take_out_of_batch(&mut self, id: JobId) {
+    /// Begins to ask about these, in place of whatever was being asked.
+    pub(super) fn begin(&mut self, ids: Vec<JobId>, opened: Opened) {
+        // Somebody asks about them before the rest of their batches was read.
+        // So no sheet opens by itself for them any more.
         for batch in &mut self.batches {
-            batch.links.retain(|link| link.0 != id);
+            batch.links.retain(|link| !ids.contains(&link.0));
+        }
+        self.round = Some(Round {
+            now: Vec::new(),
+            next: ids,
+            opened,
+        });
+    }
+
+    /// Who opened the sheets of this round, while it lasts.
+    pub(super) fn opened(&self) -> Option<Opened> {
+        self.round.as_ref().map(|round| round.opened)
+    }
+
+    /// Those that have not been asked about yet.
+    pub(super) fn next(&self) -> &[JobId] {
+        self.round.as_ref().map_or(&[], |round| &round.next)
+    }
+
+    /// Goes on to the next sheet, and returns the downloads that share it.
+    /// `leads_to` is `None` for one that there is nothing to ask about: it
+    /// leaves the round. When nothing is left the round is over.
+    pub(super) fn share(&mut self, leads_to: impl Fn(JobId) -> Option<LeadsTo>) -> Vec<JobId> {
+        let Some(round) = &mut self.round else {
+            return Vec::new();
+        };
+        let asked = round
+            .next
+            .iter()
+            .filter_map(|id| Some((*id, leads_to(*id)?)));
+        let (now, next) = share_out(&asked.collect::<Vec<_>>());
+        (round.now, round.next) = (now.clone(), next);
+        if now.is_empty() {
+            self.stop();
+        }
+        now
+    }
+
+    /// One of the open sheet has turned out to be something else, and gets
+    /// its own.
+    pub(super) fn ask_later(&mut self, id: JobId) {
+        self.leave(id);
+        if let Some(round) = &mut self.round {
+            round.next.push(id);
         }
     }
 
-    /// The download that is being asked about.
-    pub(super) fn now(&self) -> Option<(JobId, Opened)> {
-        self.round.as_ref().map(|round| (round.now, round.opened))
-    }
-
-    /// Goes on to the next one that still waits. Without one the round is
-    /// over.
-    pub(super) fn go_on(&mut self, waits: impl Fn(JobId) -> bool) -> Option<(JobId, Opened)> {
-        let mut round = self.round.take()?;
-        while let Some(id) = round.next.pop_front() {
-            if waits(id) {
-                round.now = id;
-                self.round = Some(round);
-                self.take_out_of_batch(id);
-                return self.now();
-            }
+    /// There is nothing more to ask about this one: it has its answer, or is
+    /// gone.
+    pub(super) fn leave(&mut self, id: JobId) {
+        if let Some(round) = &mut self.round {
+            round.now.retain(|other| *other != id);
+            round.next.retain(|other| *other != id);
         }
-        None
     }
 
     /// Ends the round. Those that were not asked about go on waiting.
@@ -251,16 +303,25 @@ impl Questions {
     }
 
     /// The sheet was cancelled. One that was opened by hand was one too many,
-    /// and no other follows it. One that opened by itself stood for the link,
-    /// and the next link is another matter.
-    pub(super) fn cancel(&mut self) -> Cancelled {
-        match self.now() {
-            Some((id, Opened::ByItself)) => Cancelled::Remove(id),
-            _ => {
-                self.stop();
-                Cancelled::KeepWaiting
-            }
+    /// and no other follows it. One that opened by itself stood for its
+    /// links, and the next is another matter.
+    pub(super) fn cancel(&mut self) -> NotTaken {
+        let Some(round) = &mut self.round else {
+            return NotTaken::KeepWaiting;
+        };
+        let now = std::mem::take(&mut round.now);
+        let not_taken = round.not_taken(now);
+        if not_taken == NotTaken::KeepWaiting {
+            self.stop();
         }
+        not_taken
+    }
+
+    /// The others of the sheet have gone on, and these were not ticked. That
+    /// is no other than to cancel them alone.
+    pub(super) fn not_ticked(&mut self, ids: Vec<JobId>) -> NotTaken {
+        let round = self.round.as_ref().filter(|_| !ids.is_empty());
+        round.map_or(NotTaken::KeepWaiting, |round| round.not_taken(ids))
     }
 }
 
@@ -344,8 +405,8 @@ mod tests {
         questions.note(first, Stage::Waits);
         questions.note(second, Stage::Waits);
         questions.begin(vec![first, second], Opened::ByHand);
-        questions.go_on(|_| true);
-        assert_eq!(questions.cancel(), Cancelled::KeepWaiting);
+        questions.share(|_| Some(LeadsTo::One));
+        assert_eq!(questions.cancel(), NotTaken::KeepWaiting);
         assert!(!questions.is_held(first) && !questions.is_held(second));
         assert_eq!(questions.note(late, Stage::Waits), [late]);
     }
@@ -439,41 +500,110 @@ mod tests {
     }
 
     #[test]
-    fn those_that_wait_are_asked_about_one_after_another() {
+    fn videos_share_a_sheet_and_a_list_has_its_own() {
+        use LeadsTo::{List, One};
+        let [a, b, c, d] = ids();
+        let shared = |kinds: [LeadsTo; 4]| {
+            let asked: Vec<_> = [a, b, c, d].into_iter().zip(kinds).collect();
+            share_out(&asked)
+        };
+        assert_eq!(shared([One; 4]), (vec![a, b, c, d], vec![]));
+        assert_eq!(shared([List; 4]), (vec![a], vec![b, c, d]));
+        assert_eq!(shared([One, List, One, List]), (vec![a, c], vec![b, d]));
+        assert_eq!(shared([List, One, List, One]), (vec![a], vec![b, c, d]));
+        assert_eq!(share_out(&[]), (vec![], vec![]));
+    }
+
+    /// All of them are videos.
+    fn one(_: JobId) -> Option<LeadsTo> {
+        Some(LeadsTo::One)
+    }
+
+    #[test]
+    fn a_round_goes_from_sheet_to_sheet() {
         let mut questions = Questions::default();
-        let [first, second, third] = ids();
-        let begun = questions.begin(vec![first, second, third], Opened::ByHand);
-        assert_eq!(begun, Some(first));
-        assert_eq!(questions.now(), Some((first, Opened::ByHand)));
-        // The second has been answered elsewhere.
-        let next = questions.go_on(|id| id != second);
-        assert_eq!(next, Some((third, Opened::ByHand)));
-        assert_eq!(questions.go_on(|_| true), None);
-        assert_eq!(questions.now(), None);
-        assert_eq!(questions.begin(Vec::new(), Opened::ByHand), None);
+        let [first, list, answered, second] = ids();
+        questions.begin(vec![first, list, answered, second], Opened::ByHand);
+        assert_eq!(questions.next(), [first, list, answered, second]);
+        let leads_to = |id| match id {
+            id if id == list => Some(LeadsTo::List),
+            // Somebody has settled it elsewhere.
+            id if id == answered => None,
+            _ => Some(LeadsTo::One),
+        };
+        assert_eq!(questions.share(leads_to), [first, second]);
+        assert_eq!(questions.opened(), Some(Opened::ByHand));
+        assert_eq!(questions.next(), [list]);
+        assert_eq!(questions.share(leads_to), [list]);
+        assert_eq!(questions.share(leads_to), []);
+        assert_eq!(questions.opened(), None);
+        questions.begin(Vec::new(), Opened::ByHand);
+        assert_eq!(questions.share(one), []);
+        assert_eq!(questions.opened(), None);
     }
 
     #[test]
     fn one_that_no_longer_waits_leaves_the_round() {
         let mut questions = Questions::default();
+        let [first, second, third] = ids();
+        questions.begin(vec![first, second, third], Opened::ByItself);
+        questions.note(second, Stage::Settled);
+        assert_eq!(questions.share(one), [first, third]);
+        // It has started, whatever Cancel says of the other.
+        questions.note(first, Stage::Settled);
+        assert_eq!(questions.cancel(), NotTaken::Remove(vec![third]));
+        assert_eq!(questions.share(one), []);
+    }
+
+    #[test]
+    fn a_video_that_became_a_list_is_asked_about_afterwards() {
+        let mut questions = Questions::default();
         let [first, second] = ids();
         questions.begin(vec![first, second], Opened::ByItself);
-        questions.note(second, Stage::Settled);
-        assert_eq!(questions.go_on(|_| true), None);
+        questions.share(one);
+        questions.ask_later(first);
+        assert_eq!(questions.cancel(), NotTaken::Remove(vec![second]));
+        assert_eq!(questions.share(|_| Some(LeadsTo::List)), [first]);
     }
 
     #[test]
     fn cancel_removes_what_opened_by_itself_and_nothing_else() {
         let mut questions = Questions::default();
-        let [first, second] = ids();
-        questions.begin(vec![first, second], Opened::ByItself);
-        assert_eq!(questions.cancel(), Cancelled::Remove(first));
-        // The other link has a sheet of its own.
-        let next = questions.go_on(|_| true);
-        assert_eq!(next, Some((second, Opened::ByItself)));
+        let [first, second, list] = ids();
+        let leads_to = |id| match id == list {
+            true => Some(LeadsTo::List),
+            false => Some(LeadsTo::One),
+        };
+        questions.begin(vec![first, second, list], Opened::ByItself);
+        questions.share(leads_to);
+        assert_eq!(questions.cancel(), NotTaken::Remove(vec![first, second]));
+        // The list has a sheet of its own.
+        assert_eq!(questions.share(leads_to), [list]);
 
-        questions.begin(vec![first, second], Opened::ByHand);
-        assert_eq!(questions.cancel(), Cancelled::KeepWaiting);
-        assert_eq!(questions.go_on(|_| true), None);
+        questions.begin(vec![first, second, list], Opened::ByHand);
+        questions.share(leads_to);
+        assert_eq!(questions.cancel(), NotTaken::KeepWaiting);
+        assert_eq!(questions.share(leads_to), []);
+    }
+
+    #[test]
+    fn what_was_not_ticked_goes_as_with_cancel() {
+        let mut questions = Questions::default();
+        let [taken, not_ticked, list] = ids();
+        for (opened, expected) in [
+            (Opened::ByItself, NotTaken::Remove(vec![not_ticked])),
+            (Opened::ByHand, NotTaken::KeepWaiting),
+        ] {
+            questions.begin(vec![taken, not_ticked, list], opened);
+            questions.share(|id| match id == list {
+                true => Some(LeadsTo::List),
+                false => Some(LeadsTo::One),
+            });
+            questions.leave(taken);
+            assert_eq!(questions.not_ticked(vec![not_ticked]), expected);
+            assert_eq!(questions.not_ticked(vec![]), NotTaken::KeepWaiting);
+            // The round goes on either way.
+            assert_eq!(questions.share(|_| Some(LeadsTo::List)), [list]);
+        }
     }
 }
