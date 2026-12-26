@@ -58,9 +58,13 @@ pub(super) fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreE
     })
 }
 
-/// Whether the app can take none of the formats, whatever is installed.
+/// Whether nothing can be had where the core could not pick by itself. It
+/// tries every format that is whole. Only a picture and a sound can still be
+/// taken without each other.
 fn is_out_of_reach(info: &MediaInfo) -> bool {
-    info.drm || info.formats.iter().all(is_dash)
+    let is_whole = |format: &Format| format.kind == FormatKind::Muxed;
+    let has_no_part = info.formats.iter().all(|f| is_dash(f) || is_whole(f));
+    info.drm || has_no_part
 }
 
 /// A part of a DASH stream, which the core can't take yet.
@@ -351,6 +355,31 @@ mod tests {
             drm: false,
             is_live: false,
         }
+    }
+
+    #[test]
+    fn nothing_can_be_had_where_no_whole_format_can() {
+        let of = |protocol, kind| Format {
+            protocol,
+            ..format("a", kind, None)
+        };
+        // Streams that only ffmpeg can put together, or that are protected:
+        // the core has tried each.
+        let streams = vec![
+            of(Protocol::Hls, FormatKind::Muxed),
+            of(Protocol::Dash, FormatKind::VideoOnly),
+        ];
+        assert!(is_out_of_reach(&media(streams)));
+        assert!(is_out_of_reach(&media(Vec::new())));
+
+        // These two can't be joined, but each is a file.
+        let parts = media(vec![
+            of(Protocol::Http, FormatKind::VideoOnly),
+            of(Protocol::Http, FormatKind::AudioOnly),
+        ]);
+        assert!(!is_out_of_reach(&parts));
+        // Under protection there is nothing, whatever it is.
+        assert!(is_out_of_reach(&MediaInfo { drm: true, ..parts }));
     }
 
     /// The ids a preset is sure to take.
