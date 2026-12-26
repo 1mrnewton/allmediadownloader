@@ -486,6 +486,38 @@ mod tests {
         assert_eq!(title, Some("\u{fffd}".repeat(MAX_TITLE / 3)));
     }
 
+    /// Whether it is refused or goes on: neither what is said about a message
+    /// nor its `Debug` has anything of a link in it, except its host.
+    #[test]
+    fn nothing_that_is_said_about_a_message_repeats_it() {
+        for link in [
+            r#""s3cr3t""#,
+            r#"{"s3cr3t":"s3cr3t"}"#,
+            r#"{"url":["s3cr3t"]}"#,
+            r#"{"url":"https://u:s3cr3t@a.example/s3cr3t\ud83d"}"#,
+            r#"{"url":"https://u:s3cr3t@a.example/s3cr3t\u0000"}"#,
+            r#"{"url":"https://a.example","page_url":"https://a.example/s3cr3t\ud83d"}"#,
+            r#"{"url":"https://a.example","page_title":"s3cr3t\ud83d"}"#,
+            r#"{"url":"https://a.example","page_title":["s3cr3t"]}"#,
+            r#"{"url":"https://a.example","file_name":"s3cr3t\u0000.s3cr3t"}"#,
+            r#"{"url":"https://a.example","headers":"s3cr3t"}"#,
+            r#"{"url":"https://a.example","headers":[{"name":"Cookie","value":"s3cr3t\ud83d"},
+                {"name":"Cookie","value":"s3cr3t\u0000"},{"name":"s3cr3t","value":null}]}"#,
+        ] {
+            let message = format!(r#"{{"v":1,"id":5,"type":"add","links":[{link}]}}"#);
+            let incoming = read(message.as_bytes());
+            assert_eq!(incoming.id, Some(5), "{link}");
+            for said in [format!("{incoming:?}"), format!("{incoming:#?}")] {
+                assert!(!said.contains("s3cr3t"), "{said}");
+            }
+            if let Ok(request) = incoming.request
+                && let Err(problem) = request.check()
+            {
+                assert!(!format!("{problem} {problem:?}").contains("s3cr3t"));
+            }
+        }
+    }
+
     #[test]
     fn a_broken_message_keeps_its_id() {
         let deep = "[".repeat(10_000) + &"]".repeat(10_000);
