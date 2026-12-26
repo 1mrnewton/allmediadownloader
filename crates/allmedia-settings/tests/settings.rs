@@ -9,7 +9,7 @@ use std::path::Path;
 use allmedia_settings::{
     AskQuality, CONNECTIONS, Category, Change, DOWNLOADS_AT_ONCE, Days, Density, Field, FileKind,
     LINES, Limit, MAX_CATEGORIES, MAX_TIMES, OnClose, Quality, SPEED, Settings, Slot, ThemeChoice,
-    Time, WhenAllDone, WhenDone,
+    Time, WhenAllDone, WhenDone, read_name, read_sites, read_types,
 };
 use common::{Random, change, whole};
 
@@ -282,6 +282,35 @@ fn a_category_is_as_the_readers_return_it() {
             ..category("Clips")
         };
         assert!(!accepted(Change::Categories(vec![one.clone()])), "{one:?}");
+    }
+}
+
+/// A dialog that lets something pass must not have it refused afterwards.
+#[test]
+fn whatever_the_readers_return_can_be_set() {
+    let letters: Vec<char> = ('\0'..=char::MAX).filter(|c| c.is_alphanumeric()).collect();
+    for some in letters.chunks(500) {
+        let mut clips = category("Clips");
+        for c in some {
+            for typed in [format!("{c}"), format!("*.A{c}.{c}b")] {
+                clips.types.extend(read_types(&typed).unwrap_or_default());
+            }
+            for typed in [format!("www.WWW.{c}.com"), format!("https://a{c}.example/")] {
+                clips.sites.extend(read_sites(&typed).unwrap_or_default());
+            }
+        }
+        assert!(!clips.types.is_empty() && !clips.sites.is_empty());
+        let mut settings = Settings::default();
+        settings.apply(Change::Categories(vec![clips])).unwrap();
+    }
+    let mut random = Random(0x5eed_0202);
+    for _ in 0..5000 {
+        if let Ok(name) = read_name(&common::text(&mut random, 10), std::iter::empty()) {
+            assert!(
+                accepted(Change::Categories(vec![category(&name)])),
+                "{name:?}"
+            );
+        }
     }
 }
 
