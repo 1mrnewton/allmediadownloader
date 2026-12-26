@@ -126,7 +126,7 @@ fn guess(body: &[u8]) -> &'static Encoding {
 /// The encoding with this name. Leaves out the ones the Encoding Standard
 /// only knows by name (`iso-2022-kr`, `hz-gb-2312`): they would turn the page
 /// into a single `U+FFFD`, links and all.
-fn by_label(label: &[u8]) -> Option<&'static Encoding> {
+pub(crate) fn by_label(label: &[u8]) -> Option<&'static Encoding> {
     Encoding::for_label_no_replacement(label)
 }
 
