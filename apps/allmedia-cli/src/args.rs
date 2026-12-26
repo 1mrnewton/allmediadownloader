@@ -9,12 +9,15 @@ use std::{ffi::OsString, path::PathBuf};
 
 use allmedia_extract::Selector;
 
+use crate::items::Items;
+
 pub(crate) const USAGE: &str = "\
 amd: All Media Downloader
 
 USAGE:
     amd get <URL> [OPTIONS]     Download a file, or the video or audio on a page
-    amd info <URL> [OPTIONS]    Show the formats on a page, or a file's size and name
+    amd info <URL> [OPTIONS]    Show the formats on a page, the items of a list,
+                                or a file's name, size and type
     amd --help | --version
 
 GET OPTIONS:
@@ -25,9 +28,13 @@ GET OPTIONS:
     -f, --format <SELECTOR>     Which format of a page's media to download
                                 (default bv*+ba/b/ba: the best video and the best
                                 sound in one file, else the best audio)
+        --items <ITEMS>         Which items of a list to download, by their numbers
+                                in `amd info`: 1,3-5 for example, or all. More
+                                than one needs --dir and not --output
     -c, --connections <N>       Connections per file, 1 to 32 (default 8). Many
                                 servers allow fewer; then fewer are used
-    -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second)
+    -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second).
+                                As everywhere here, 1K is 1024 bytes
 
 OPTIONS OF GET AND INFO:
     -H, --header <'K: V'>       Extra request header (repeatable)
@@ -41,14 +48,16 @@ FORMAT EXAMPLES:
     -f 'b[ext=webm]/b'          WebM if there is one, else the best
     -f ba                       Audio only
     -f <ID>                     The format with this id in `amd info`
+    -f '<ID>+ba'                The same with the best sound, if it has none
 
-Press Ctrl-C to pause. Run the same command again to resume.
+Press Ctrl-C to pause. Run the same command again to resume. With --items that
+also goes for a run in which some items failed: only those are tried again.
 
 EXIT CODES:
     0      Done. For `get`: every file asked for is complete
-    1      It failed
-    2      The command is wrong: an unknown option, say, or no link
-    130    Stopped with Ctrl-C, so the file is not complete
+    1      It failed. With --items: at least one item did
+    2      The command is wrong: an unknown option or item, say, or no link
+    130    Stopped with Ctrl-C, so not everything is complete
 
 What happened, and why a download failed, is in the log file. It holds no
 logins, no header values and no queries of links. At 1 MiB it is renamed to
@@ -85,6 +94,8 @@ pub(crate) struct GetArgs {
     pub(crate) dir: Option<PathBuf>,
     /// A format selector that can be read, as typed.
     pub(crate) format: Option<String>,
+    /// Which items of a list.
+    pub(crate) items: Option<Items>,
     pub(crate) connections: Option<usize>,
     pub(crate) limit: Option<u64>,
     pub(crate) headers: Vec<(String, String)>,
@@ -153,7 +164,11 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
             "-v" | "--verbose" => out.verbose = true,
             "-f" | "--format" => {
                 let v = value(&arg)?;
-                Selector::parse(&v).map_err(|e| format!("invalid format selector `{v}`: {e}"))?;
+                Selector::parse(&v).map_err(|e| {
+                    let at = v.get(..e.at).unwrap_or(&v).chars().count() + 1;
+                    let why = e.message;
+                    format!("invalid format selector `{v}`: {why} (at character {at})")
+                })?;
                 out.format = Some(v);
             }
             "-o" | "--output" => match value(&arg)? {
@@ -164,6 +179,7 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
                 v if v.is_empty() => return Err("--dir needs the name of a folder".into()),
                 v => out.dir = Some(v.into()),
             },
+            "--items" => out.items = Some(Items::parse(&value(&arg)?)?),
             "-c" | "--connections" => {
                 let v = value(&arg)?;
                 let n: usize = v
@@ -192,6 +208,11 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
     }
     if out.output.is_some() && out.dir.is_some() {
         return Err("use either --output or --dir, not both".into());
+    }
+    if out.output.is_some() && out.items.as_ref().is_some_and(|items| !items.is_single()) {
+        return Err(
+            "--output names one file, and these --items can be several; use --dir instead".into(),
+        );
     }
     if out.force && out.output.is_none() {
         return Err("--force only goes with --output".into());
@@ -263,6 +284,7 @@ pub(crate) fn parse_rate(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stop::Stop;
 
     fn p(args: &[&str]) -> Result<Command, String> {
         parse(args.iter().map(|s| s.to_string()))
@@ -294,6 +316,28 @@ mod tests {
         assert_eq!(g.dir, Some("/tmp".into()));
         assert_eq!(g.format, Some("ba".into()));
         assert!(!g.force);
+    }
+
+    #[test]
+    fn several_items_go_into_a_folder() {
+        let items = |args: &[&str]| match p(&[&["get", "u"], args].concat()) {
+            Ok(Command::Get(g)) => Ok(g.items.map(|items| items.to_string())),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(items(&[]), Ok(None));
+        assert_eq!(items(&["--items", "4,1-2"]), Ok(Some("1-2,4".into())));
+        assert_eq!(
+            items(&["--items", "all", "-d", "x"]),
+            Ok(Some("all".into()))
+        );
+        assert_eq!(items(&["--items", "4", "-o", "x"]), Ok(Some("4".into())));
+        assert!(items(&["--items"]).is_err());
+        assert!(items(&["--items", "4-"]).is_err());
+        for several in ["1,3", "1-2", "all"] {
+            let e = items(&["-o", "x", "--items", several]).unwrap_err();
+            assert!(e.contains("--output") && e.contains("--dir"), "{e}");
+        }
     }
 
     #[test]
@@ -356,9 +400,94 @@ mod tests {
     }
 
     #[test]
-    fn the_help_names_the_default_format() {
-        let default = format!("(default {}: ", allmedia_core::DEFAULT_FORMAT);
+    fn the_help_says_what_the_code_does() {
+        let default = format!("(default {}:", allmedia_core::DEFAULT_FORMAT);
         assert!(USAGE.contains(&default));
+        let connections = allmedia_core::CoreConfig::new(PathBuf::new()).connections;
+        let connections = format!("1 to {MAX_CONNECTIONS} (default {connections})");
+        assert!(USAGE.contains(&connections));
+        assert!(USAGE.contains("e.g. 500K, 2M, 1.5MB "));
+        for rate in ["500K", "2M", "1.5MB"] {
+            assert!(parse_rate(rate).is_some());
+        }
+        assert_eq!(parse_rate("1K"), Some(1024));
+        assert!(USAGE.contains(": 1,3-5 for example, or all."));
+
+        // The options it lists are the ones there are, and each goes with the
+        // command and the kind of value that it says.
+        let (get, both) = USAGE.split_once("OPTIONS OF GET AND INFO:").unwrap();
+        let (_, get) = get.split_once("GET OPTIONS:").unwrap();
+        let (both, _) = both.split_once("Without --output").unwrap();
+        let options = |text: &str| -> Vec<(String, bool)> {
+            let is_option = |line: &&str| line.trim_start().starts_with('-');
+            let lines = text.lines().filter(is_option);
+            let names = lines.flat_map(|line| {
+                let line = line.trim_start().split("  ").next().unwrap();
+                let takes_value = line.contains('<');
+                let words = line.split([' ', ',']).filter(|word| word.starts_with('-'));
+                words.map(move |word| (word.to_owned(), takes_value))
+            });
+            names.collect()
+        };
+        let names = |options: &[(String, bool)]| -> Vec<String> {
+            options.iter().map(|(name, _)| name.clone()).collect()
+        };
+        let (get, both) = (options(get), options(both));
+        let of_get = "-o --output --force -d --dir -f --format --items -c --connections -l --limit";
+        assert_eq!(names(&get).join(" "), of_get);
+        assert_eq!(names(&both).join(" "), "-H --header -v --verbose");
+        for (command, name, takes_value) in get
+            .iter()
+            .map(|(name, takes_value)| ("get", name, takes_value))
+            .chain(both.iter().flat_map(|(name, takes_value)| {
+                [("get", name, takes_value), ("info", name, takes_value)]
+            }))
+        {
+            let with = |more: &[&str]| p(&[&[command, "u", name], more].concat());
+            let value = match name.as_str() {
+                "-H" | "--header" => "K: V",
+                "-f" | "--format" => "ba",
+                "-l" | "--limit" => "2M",
+                _ => "3",
+            };
+            match name.as_str() {
+                "--force" => assert!(with(&["-o", "x"]).is_ok()),
+                _ if *takes_value => {
+                    assert!(with(&[value]).is_ok(), "{command} {name}");
+                    assert!(with(&[]).is_err(), "{command} {name}");
+                }
+                _ => assert!(with(&[]).is_ok(), "{command} {name}"),
+            }
+        }
+        for (name, takes_value) in &get {
+            let value: &[&str] = if *takes_value { &["3"] } else { &[] };
+            assert!(
+                p(&[&["info", "u", name], value].concat()).is_err(),
+                "{name}"
+            );
+        }
+
+        let (_, codes) = USAGE.split_once("EXIT CODES:\n").unwrap();
+        let codes: Vec<u8> = codes
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+            .collect();
+        let stops = [Stop::failed(""), Stop::usage(""), Stop::Interrupted];
+        assert_eq!(codes[0], 0);
+        assert_eq!(codes[1..], stops.map(|stop| stop.code()));
+    }
+
+    #[test]
+    fn a_bad_selector_is_called_that_once() {
+        let error = |selector| p(&["get", "u", "-f", selector]).unwrap_err();
+        assert_eq!(
+            error("[[["),
+            "invalid format selector `[[[`: expected a format (at character 1)"
+        );
+        // Characters are counted, not bytes.
+        let words = error("b[ext=é]+");
+        assert!(words.ends_with(" (at character 10)"), "{words}");
     }
 
     #[test]

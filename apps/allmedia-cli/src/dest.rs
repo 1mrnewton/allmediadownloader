@@ -1,9 +1,17 @@
 //! Where one `amd get` saves its file, checked before anything is
 //! downloaded, and the name of the database that remembers its progress.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
-use crate::args::GetArgs;
+use crate::{
+    args::GetArgs,
+    items::Items,
+    kind::{self, Disguise},
+};
 
 /// The place the user asked for. Paths are absolute.
 #[derive(Debug, PartialEq, Eq)]
@@ -22,6 +30,7 @@ impl Dest {
             let dir = args.dir.as_deref().unwrap_or(default);
             let dir = absolute(dir)?;
             check_folder(&dir)?;
+            check_names(&dir)?;
             return Ok(Self::Folder(dir));
         };
         let path = absolute(output)?;
@@ -35,6 +44,7 @@ impl Dest {
         if let Some(parent) = path.parent() {
             check_folder(parent)?;
         }
+        check_names(&path)?;
         Ok(Self::File {
             path,
             force: args.force,
@@ -94,6 +104,34 @@ impl Dest {
         Ok(path.clone())
     }
 
+    /// What the user should know about the finished `file`: that it isn't
+    /// what its name says.
+    pub(crate) fn remark(&self, file: &Path) -> Option<String> {
+        let name = file.file_name()?.to_string_lossy();
+        if let Some(disguise) = kind::disguise(file) {
+            let (is, why) = match disguise {
+                Disguise::Page => ("a web page", "The site may want a login first"),
+                Disguise::Text => ("text", "The site may have sent a message in its place"),
+            };
+            return Some(format!(
+                "Warning: {name} is {is} and not what its name says. \
+                 {why}; the link in a browser shows it."
+            ));
+        }
+        // The core gives a file the extension of its kind. Another one is of
+        // the user's choice.
+        let Self::File { .. } = self else {
+            return None;
+        };
+        let (kind, ext) = kind::misnamed_media(file)?;
+        let better = Path::new(&*name).with_extension(ext);
+        Some(format!(
+            "Note: {name} is {kind}, whatever its name says. \
+             A program that goes by the name may refuse it; {} would be right.",
+            better.display()
+        ))
+    }
+
     /// The path as it is shown while downloading. `core` is where the core
     /// is putting the file.
     pub(crate) fn shown<'a>(&'a self, core: &'a Path) -> &'a Path {
@@ -104,8 +142,8 @@ impl Dest {
     }
 
     /// The name, without extension, of the database for this download: the
-    /// same link and destination get the same one every time.
-    pub(crate) fn key(&self, url: &str) -> String {
+    /// same link, items and destination get the same one every time.
+    pub(crate) fn key(&self, url: &str, items: Option<&Items>) -> String {
         let (kind, path) = match self {
             Self::Folder(dir) => ("folder", identity(dir)),
             Self::File { path, .. } => {
@@ -113,7 +151,9 @@ impl Dest {
                 ("file", folder.join(path.file_name().unwrap_or_default()))
             }
         };
-        hash([url, kind, &path.to_string_lossy()])
+        let path = path.to_string_lossy();
+        let items = items.map(|items| format!("items {items}"));
+        hash([url, kind, &path].into_iter().chain(items.as_deref()))
     }
 }
 
@@ -155,6 +195,51 @@ fn check_folder(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The longest name a file or a folder can have, in [`length`], on the disks
+/// of every system this runs on. A few kinds of disk take less.
+const LONGEST: usize = 255;
+
+/// Refuses names that are too long for the disk, which would only show when
+/// the download is complete: until then the core uses a shorter one. The disk
+/// is asked, as it knows best. That needs a folder on it, so the names of
+/// folders that don't exist yet are looked for in the one that does.
+fn check_names(path: &Path) -> Result<(), String> {
+    let Some(there) = path.ancestors().find(|p| p.is_dir()) else {
+        return Ok(());
+    };
+    for name in path.strip_prefix(there).unwrap_or(Path::new("")) {
+        match there.join(name).symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::InvalidFilename => {}
+            _ => continue,
+        }
+        let (n, unit) = length(name);
+        let shown = shortened(&name.to_string_lossy());
+        return Err(if n > LONGEST {
+            format!("the name `{shown}` is too long: {n} {unit}, and {LONGEST} is the most")
+        } else {
+            format!("the disk doesn't take the name `{shown}`")
+        });
+    }
+    Ok(())
+}
+
+/// The length of a name as the system counts it.
+fn length(name: &OsStr) -> (usize, &'static str) {
+    if cfg!(any(windows, target_os = "macos")) {
+        (name.to_string_lossy().encode_utf16().count(), "characters")
+    } else {
+        (name.len(), "bytes")
+    }
+}
+
+/// The start of a long name, and an ellipsis.
+fn shortened(name: &str) -> String {
+    match name.char_indices().nth(40) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    }
 }
 
 /// One spelling for one folder, whichever way the user wrote it (`..`,
@@ -265,6 +350,30 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_is_too_long_is_refused_with_the_limit() {
+        with_dir("long", |dir| {
+            let check = |path: PathBuf| Dest::new(&output(path, false), dir).map(|_| ());
+            let name = |n: usize| "n".repeat(n - 4) + ".mp4";
+            assert_eq!(check(dir.join(name(255))), Ok(()));
+            let shown = format!("the name `{}…` is too long: ", "n".repeat(40));
+            let too_long = |n| format!("{n} {}, and 255 is the most", length(OsStr::new("")).1);
+            for n in [256, 264, 5000] {
+                let want = Err(shown.clone() + &too_long(n));
+                assert_eq!(check(dir.join(name(n))), want);
+                // In a folder that is made later, and as the name of one.
+                assert_eq!(check(dir.join("new/er").join(name(n))), want);
+                assert_eq!(check(dir.join(name(n)).join("a.mp4")), want);
+                let folder = folder(dir.join(name(n)));
+                assert_eq!(Dest::new(&folder, dir).map(|_| ()), want);
+            }
+            // What the system counts, and not letters.
+            let (n, _) = length(OsStr::new("é"));
+            assert!(check(dir.join("é".repeat(255 / n))).is_ok());
+            assert!(check(dir.join("é".repeat(255 / n + 1))).is_err());
+        });
+    }
+
+    #[test]
     fn an_existing_output_needs_force() {
         with_dir("force", |dir| {
             let (old, new) = (dir.join("a.bin"), dir.join("a (1).bin"));
@@ -288,7 +397,7 @@ mod tests {
     fn the_key_names_one_command() {
         with_dir("key", |dir| {
             let dest = |args: &GetArgs| Dest::new(args, dir).unwrap();
-            let key = |args: &GetArgs| dest(args).key("https://x.test/a");
+            let key = |args: &GetArgs| dest(args).key("https://x.test/a", None);
             let here = key(&folder(dir));
             assert_eq!(here.len(), 16);
             assert_eq!(here, key(&GetArgs::default()), "the same folder");
@@ -307,7 +416,15 @@ mod tests {
             std::fs::create_dir(dir.join("new")).unwrap();
             assert_eq!(before, key(&folder(dir.join("new"))));
 
-            assert_ne!(here, dest(&folder(dir)).key("https://x.test/b"));
+            assert_ne!(here, dest(&folder(dir)).key("https://x.test/b", None));
+
+            let items = |text| {
+                let items = Items::parse(text).unwrap();
+                dest(&folder(dir)).key("https://x.test/a", Some(&items))
+            };
+            assert_ne!(here, items("all"));
+            assert_ne!(items("1-3"), items("1-4"));
+            assert_eq!(items("3,1-2"), items("1-3"), "the same items");
         });
     }
 

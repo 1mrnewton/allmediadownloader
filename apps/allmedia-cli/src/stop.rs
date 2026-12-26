@@ -14,8 +14,8 @@ use crate::{
 /// and `amd get` answers it only when every file asked for is complete.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// The command line is wrong, whatever the site, the server and the disk
-    /// have to say.
+    /// The command line is wrong. That mostly shows before the site is asked
+    /// for anything; that a list has no such item only shows after it.
     Usage(Words),
     /// It was tried and did not work. One file of several that is missing is
     /// enough.
@@ -41,6 +41,11 @@ impl Stop {
 
     pub(crate) fn failed(why: impl Into<String>) -> Self {
         Self::Failed(Words::new(why))
+    }
+
+    /// The record of this download, which no other shares, is open.
+    pub(crate) fn in_use() -> Self {
+        Self::failed("this download is already running in another terminal")
     }
 
     /// The same, with advice below the error.
@@ -88,7 +93,7 @@ impl From<CoreError> for Stop {
     fn from(e: CoreError) -> Self {
         // Every download has a database of its own, so it is this one.
         if e.is_in_use() {
-            return Self::failed("this download is already running in another terminal");
+            return Self::in_use();
         }
         Self::failed(core_words(&e))
     }

@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-use allmedia_core::{CoreError, FailureKind, JobView};
+use allmedia_core::{CoreError, FailureKind, JobState, JobView};
 
 use crate::{paths, stop::Stop, ui};
 
@@ -74,6 +74,21 @@ pub(crate) fn away(job: &JobView, unsaved: Option<&str>) -> String {
     }
 }
 
+/// Why nothing can be done now, if there are finished ones among the `jobs` of
+/// the last run and `folder`, where their files are, isn't there. Only when it
+/// is does it show whether a file is gone and has to be downloaded again.
+pub(crate) fn finished_away(jobs: &[JobView], folder: &Path) -> Option<Stop> {
+    let is_finished = |job: &JobView| job.state == JobState::Completed;
+    if folder.is_dir() || !jobs.iter().any(is_finished) {
+        return None;
+    }
+    let why = format!("the folder {} isn't there", folder.display());
+    let next = "What the last run finished is in it. If the folder is on a disk that is not \
+                connected, connect that first. If it was deleted, make it again, and the same \
+                command starts over.";
+    Some(Stop::failed(why).with_next(next))
+}
+
 /// Explains why `job` failed. `reason` is what the core says, `had_data`
 /// whether there were any bytes at some time, now or from an earlier run,
 /// `folder` where the file was to go, and `unsaved` why the progress couldn't
@@ -94,6 +109,13 @@ pub(crate) fn explain(
         };
         Failed { stop, keep }
     };
+    if kind == Some(FailureKind::Unsupported)
+        && let Some(holds) = list_of(reason)
+    {
+        let next = "`amd info <link>` lists them with their numbers. Then choose with \
+                    `--items 1,3-5`, say, or take them all with `--items all`.";
+        return failed(format!("this link holds {holds}"), Some(next.into()), false);
+    }
     let left = Left::of(job, folder);
     let shown = folder.display();
     if kind == Some(FailureKind::Disk) && had_data && !folder.is_dir() {
@@ -149,6 +171,13 @@ pub(crate) fn explain(
     failed(why, Some(next), true)
 }
 
+/// How many items there are, as in `3 items`, if the core failed because the
+/// link is one to a list. Only its words tell.
+fn list_of(reason: &str) -> Option<&str> {
+    let (holds, _) = reason.strip_prefix("this link holds ")?.split_once(',')?;
+    Some(holds)
+}
+
 /// Whether anything that was downloaded for the job is on the disk: the
 /// partial file, or the folder with the parts of a file that is made of
 /// several. The core names both after the job's file.
@@ -172,6 +201,9 @@ fn has_data(job: &JobView) -> bool {
 /// be on the disk of the download.
 pub(crate) fn core_words(e: &CoreError) -> String {
     const DATABASE: &str = "database error: ";
+    /// What SQLite says when it can't write, or can't make a file it needs.
+    /// A full disk is one reason among others.
+    const VAGUE: [&str; 2] = ["disk I/O error", "unable to open database file"];
 
     let words = match e {
         CoreError::NotSaved(why) => why.clone(),
@@ -190,7 +222,13 @@ pub(crate) fn core_words(e: &CoreError) -> String {
     {
         return why;
     }
-    plain(&words.replace(DATABASE, &format!("the records in {shown} can't be used: ")))
+    let mut why = words.replace(DATABASE, &format!("the records in {shown} can't be used: "));
+    // Trying showed nothing, and still it can be that: another program may
+    // have made room in between.
+    if VAGUE.iter().any(|vague| words.contains(vague)) {
+        why += " (the disk may be full)";
+    }
+    plain(&why)
 }
 
 /// The words of the system or the core without what helps only a programmer.
@@ -213,7 +251,7 @@ fn disk(reason: &str, folder: &Path) -> String {
     let reason = plain(reason);
     // About the disk as a whole, and it says what to do.
     if reason.starts_with("not enough space") || reason.starts_with("the disk ") {
-        return reason;
+        return with_our_units(&reason);
     }
     let shown = folder.display();
     match trouble(folder) {
@@ -221,6 +259,21 @@ fn disk(reason: &str, folder: &Path) -> String {
         None if reason.contains(&*folder.to_string_lossy()) => reason,
         None => format!("couldn't write in the folder {shown}: {reason}"),
     }
+}
+
+/// The core counts in units of 1024 too, and writes `KB` for what
+/// [`ui::bytes`] writes as `KiB`. One message must not have both.
+fn with_our_units(words: &str) -> String {
+    let word = |word: &str| {
+        let unit = word.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        match unit {
+            "KB" | "MB" | "GB" | "TB" | "PB" | "EB" => {
+                format!("{}iB{}", &unit[..1], &word[unit.len()..])
+            }
+            _ => word.to_owned(),
+        }
+    };
+    words.split(' ').map(word).collect::<Vec<_>>().join(" ")
 }
 
 /// What keeps files out of `folder`, if trying shows it. A folder that isn't
@@ -244,14 +297,19 @@ fn trouble(folder: &Path) -> Option<String> {
     }
 }
 
+/// How much [`try_to_write`] writes. A full disk is not full to the last
+/// byte: on APFS, 64 KiB went through in some of the runs in which SQLite had
+/// just failed for want of room, 256 KiB and 1 MiB in none.
+const TRIAL: usize = 1024 * 1024;
+
 /// Makes a file in `folder` and takes it away again. Only that tells whether
 /// it is allowed, as rights are not all there is to it, and whether there is
-/// room: as much as SQLite needs to open a database.
+/// room.
 fn try_to_write(folder: &Path) -> Result<(), ErrorKind> {
     let path = folder.join(format!(".amd-try-{}", std::process::id()));
     let mut file = File::create_new(&path).map_err(|e| e.kind())?;
     // Some systems find out only when it goes to the disk.
-    let written = file.write_all(&[0; 64 * 1024]).and(file.sync_all());
+    let written = file.write_all(&vec![0; TRIAL]).and(file.sync_all());
     drop(file);
     written
         .and(std::fs::remove_file(&path))
@@ -260,7 +318,7 @@ fn try_to_write(folder: &Path) -> Result<(), ErrorKind> {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{JobDetails, JobId, JobState};
+    use allmedia_core::{JobDetails, JobId};
 
     use super::*;
 
@@ -340,6 +398,24 @@ mod tests {
     }
 
     #[test]
+    fn vague_words_of_the_database_name_the_likely_reason() {
+        for (words, may_be_full) in [
+            ("disk I/O error", true),
+            ("unable to open database file", true),
+            ("no such table: jobs", false),
+        ] {
+            // The words of the core for an error of the database.
+            let why = core_words(&CoreError::NotSaved(format!("database error: {words}")));
+            assert!(why.contains(words), "{why}");
+            assert_eq!(
+                why.ends_with(" (the disk may be full)"),
+                may_be_full,
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
     fn the_words_of_the_system_lose_their_number() {
         for (words, want) in [
             (
@@ -362,7 +438,24 @@ mod tests {
 
     #[test]
     fn a_lack_of_room_is_said_as_it_is() {
-        let words = "not enough space on the disk: 2.0 GB needed, 1.0 GB free";
-        assert_eq!(disk(words, Path::new("/x")), words);
+        // The units are the ones that this tool writes everywhere.
+        for (words, want) in [
+            (
+                "not enough space on the disk: 4.6 TB needed, 1.0 GB free; \
+                 free up 4.6 TB and try again",
+                "not enough space on the disk: 4.6 TiB needed, 1.0 GiB free; \
+                 free up 4.6 TiB and try again",
+            ),
+            (
+                "the disk was full for a moment; 9.0 MB are free now, so try again",
+                "the disk was full for a moment; 9.0 MiB are free now, so try again",
+            ),
+            (
+                "not enough space on the disk: 1.5 KB needed, 7 B free",
+                "not enough space on the disk: 1.5 KiB needed, 7 B free",
+            ),
+        ] {
+            assert_eq!(disk(words, Path::new("/x")), want);
+        }
     }
 }
