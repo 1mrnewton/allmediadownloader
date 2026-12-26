@@ -929,6 +929,108 @@ fn bound(raw: &[u8], others: usize) -> f64 {
     ((3 * others + 2) * 90 * (pieces + 9)) as f64
 }
 
+/// Most dictionaries have only a few pieces. Then all that is missing is soon
+/// in the queue of a slow peer, and what it is asked for after a silence is a
+/// repeat. It answers those too, but it gives out everything only four times.
+#[test]
+fn repeats_do_not_use_up_a_slow_peer_that_has_a_small_dictionary() {
+    let raws = [(1_600, 2), (2_400, 3), (4_000, 5)].map(|(hashes, pieces)| {
+        let raw = info(hashes, 17);
+        assert_eq!(raw.len().div_ceil(PIECE), pieces);
+        raw
+    });
+    let every = |seconds: f64| (PIECE as f64 / seconds).ceil() as u32;
+    // Liars that begin at once with all but one piece, and others.
+    let rushing = |raw: &[u8], speed: u32| Line {
+        rushes: raw.len().div_ceil(PIECE) as u32 - 1,
+        ..liar(speed)
+    };
+    let raw = &raws[1];
+    let liars = [rushing(raw, every(69.0)), liar(every(89.5))];
+    found_after(raw, &liars, &[line(389)]);
+    found_after(&raws[0], &[liar(655), liar(237)], &[line(410)]);
+    found_after(raw, &[liar(1_365), liar(218)], &[line(496)]);
+    std::thread::scope(|scope| {
+        for (part, raw) in raws.iter().enumerate() {
+            scope.spawn(move || {
+                for seed in 0..3_000 {
+                    let mut random = Random::new(3 * seed + part as u64);
+                    let mut speed = |from: usize, to: usize| {
+                        every((from * 10 + random.below((to - from) * 10)) as f64 / 10.0)
+                    };
+                    let honest = line(speed(23, 69));
+                    let speeds: [u32; 4] = std::array::from_fn(|_| speed(12, 89));
+                    let liars: Vec<Line> = speeds[..2 + random.below(3)]
+                        .iter()
+                        .map(|speed| match random.below(3) {
+                            0 => liar(*speed),
+                            _ => rushing(raw, *speed),
+                        })
+                        .collect();
+                    // In each place among them, as the first is asked first.
+                    let (before, after) = liars.split_at(random.below(liars.len() + 1));
+                    let time = found_between(raw, before, &[honest], after);
+                    let most = bound(raw, liars.len());
+                    assert!(time < most, "{seed}: {time} s, not {most} s");
+                }
+            });
+        }
+    });
+}
+
+/// While all share a copy, an honest peer that is slow often sends what a liar
+/// has sent before it. When that liar is named, the piece has to be there
+/// still, or the honest one is asked for it over and over.
+#[test]
+fn what_an_honest_peer_sends_second_is_not_asked_for_again() {
+    let raw = info(1_560, 17);
+    assert_eq!(raw.len().div_ceil(PIECE), 2);
+    let rushing = |speed: u32| Line {
+        rushes: 1,
+        ..liar(speed)
+    };
+    let late = Line {
+        from: 149,
+        ..liar(230)
+    };
+    found_between(
+        &raw,
+        &[liar(745)],
+        &[line(269)],
+        &[rushing(700), late, liar(298)],
+    );
+    found_between(
+        &raw,
+        &[liar(296), rushing(740)],
+        &[line(237)],
+        &[rushing(185)],
+    );
+
+    // Piece by piece: 1 lies about both of them, and 2 is second with one.
+    let half =
+        |piece: u32| &raw[piece as usize * PIECE..raw.len().min((piece as usize + 1) * PIECE)];
+    let size = raw.len() as u32;
+    let mut fetch = Fetch::new(InfoHash::of(&raw));
+    let mut faults = Vec::new();
+    let now = Duration::ZERO;
+    fetch.arrived(1, size);
+    fetch.arrived(2, size);
+    let requests = asked(&mut fetch, now, &mut faults);
+    assert_eq!(requests, [(1, 0), (2, 1), (1, 1), (2, 0)]);
+    let mut lie = half(0).to_vec();
+    lie[0] ^= 1;
+    fetch.piece(1, 0, None, &lie, now);
+    fetch.piece(2, 0, None, half(0), now);
+    assert_eq!(fetch.memory(), 2 * PIECE);
+    fetch.piece(1, 1, None, half(1), now);
+    // It is in the shared copy now, and 2 owes only the other one.
+    assert_eq!(asked(&mut fetch, now, &mut faults), []);
+    assert_eq!(faults, [(1, Fault::WrongData)]);
+    assert_eq!(fetch.memory(), PIECE);
+    fetch.piece(2, 1, None, half(1), now);
+    assert!(matches!(fetch.poll(now), Some(Action::Done(_))));
+}
+
 /// Without an honest peer all of them are asked as often as they may be, and
 /// then the search says that it needs others.
 #[test]

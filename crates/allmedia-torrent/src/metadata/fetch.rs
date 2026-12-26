@@ -253,7 +253,8 @@ struct Peer<K> {
     worked: Duration,
     /// Since when it has owed something that is not in `worked` yet.
     works_since: Option<Duration>,
-    /// Its own copy, once its group no longer shares one.
+    /// Its own copy, once its group no longer shares one. Until then, what it
+    /// sent after somebody else had sent the same.
     own: Assembly<K>,
 }
 
@@ -402,9 +403,10 @@ impl<K: Copy + Eq> Peer<K> {
 
 /// How much a copy deserves its memory when it is not its turn: the smaller
 /// the more. Copies of peers that were given up, and of a size that nobody
-/// claims now, come last, then the larger sizes, and of one size those that
-/// will take the longest. Slow peers cannot keep the memory from a fast one
-/// that way, however much of it they have filled.
+/// claims now, come last, with what is kept beside a shared copy, then the
+/// larger sizes, and of one size those that will take the longest. Slow peers
+/// cannot keep the memory from a fast one that way, however much of it they
+/// have filled.
 type Rank<K> = (bool, u32, Duration, Option<K>);
 
 impl<K: Copy + Ord> Fetch<K> {
@@ -527,8 +529,9 @@ impl<K: Copy + Ord> Fetch<K> {
                     hash: InfoHash::of(data),
                 });
             }
+            self.keep_spare(peer, piece, data);
         } else if self.make_room(peer, data.len()) {
-            self.add_shared(peer, size, piece, data);
+            self.add_shared(peer, size, piece, data.into());
         }
     }
 
@@ -640,7 +643,40 @@ impl<K: Copy + Ord> Fetch<K> {
             }
         }
         self.found.push_back(Action::Fault { peer, fault });
+        self.use_spares(size);
         self.tidy();
+    }
+
+    /// Keeps a piece that is in the shared copy already, from somebody else. If
+    /// that one lied, this peer need not be asked for it again: an honest one
+    /// does not send everything as often as liars could make us ask. It never
+    /// costs another copy its memory.
+    fn keep_spare(&mut self, peer: K, piece: u32, data: &[u8]) {
+        if self.has_room(data.len())
+            && let Some(sender) = self.peers.get_mut(&peer)
+        {
+            sender.own.add(piece, peer, data.into());
+        }
+    }
+
+    /// Fills the gaps that a liar has left in the shared copy.
+    fn use_spares(&mut self, size: u32) {
+        // Each may complete the copy, and then others are named, or all go on
+        // alone and keep what they have.
+        while let Some(group) = self.groups.get(&size).filter(|group| !group.alone) {
+            let mut peers = self.peers.iter_mut();
+            let spare = peers.find_map(|(key, peer)| {
+                let own = peer.own.iter().map(|(piece, ..)| piece);
+                let piece = own
+                    .filter(|_| peer.size == size)
+                    .find(|piece| !group.shared.has(*piece))?;
+                Some((*key, piece, peer.own.take(piece)?))
+            });
+            let Some((key, piece, data)) = spare else {
+                return;
+            };
+            self.add_shared(key, size, piece, data);
+        }
     }
 
     /// Pieces of the shared copy were false, so what its peers were asked for
@@ -675,12 +711,12 @@ impl<K: Copy + Ord> Fetch<K> {
     }
 
     /// Adds to the copy that all peers of a size share.
-    fn add_shared(&mut self, peer: K, size: u32, piece: u32, data: &[u8]) {
+    fn add_shared(&mut self, peer: K, size: u32, piece: u32, data: Box<[u8]>) {
         self.has_grown((size, None));
         let Some(group) = self.groups.get_mut(&size) else {
             return;
         };
-        group.shared.add(piece, peer, data.into());
+        group.shared.add(piece, peer, data);
         if !group.shared.is_complete(size) {
             return;
         }
@@ -706,6 +742,11 @@ impl<K: Copy + Ord> Fetch<K> {
             }
         }
         self.start_again(size);
+        // With what was sent twice, some may have all of it.
+        let peers = self.peers.iter().filter(|(_, peer)| peer.size == size);
+        for peer in peers.map(|(key, _)| *key).collect::<Vec<_>>() {
+            self.check_own(peer, size);
+        }
     }
 
     /// Adds to the copy that only this peer fills.
@@ -715,7 +756,13 @@ impl<K: Copy + Ord> Fetch<K> {
             return;
         };
         sender.own.add(piece, peer, data.into());
-        if sender.own.is_complete(size) {
+        self.check_own(peer, size);
+    }
+
+    /// Ends the search or names the peer if its own copy is complete.
+    fn check_own(&mut self, peer: K, size: u32) {
+        let sender = self.peers.get(&peer);
+        if let Some(sender) = sender.filter(|sender| sender.own.is_complete(size)) {
             match sender.own.check(self.info_hash) {
                 Some(raw) => self.finish(&raw),
                 None => self.blame(peer, size, Fault::WrongData),
@@ -988,16 +1035,19 @@ impl<K: Copy + Ord> Fetch<K> {
         let in_turn = self.has_turn(copy);
         let needs = copy.1.map_or(Duration::ZERO, |_| peer.needs(self.now));
         let mine: Rank<K> = (false, peer.size, needs, copy.1);
-        loop {
-            let open: usize = self.peers.values().map(Peer::open).sum();
-            if self.memory() + open * PIECE_SIZE + bytes <= Self::MAX_MEMORY {
-                return true;
-            }
+        while !self.has_room(bytes) {
             match self.least_deserving() {
                 Some(rank) if in_turn || rank > mine => self.drop_copy(rank),
                 _ => return false,
             }
         }
+        true
+    }
+
+    /// True if `bytes` more fit beside what is here and what is on its way.
+    fn has_room(&self, bytes: usize) -> bool {
+        let open: usize = self.peers.values().map(Peer::open).sum();
+        self.memory() + open * PIECE_SIZE + bytes <= Self::MAX_MEMORY
     }
 
     /// Of all copies but the one whose turn it is.
@@ -1012,7 +1062,8 @@ impl<K: Copy + Ord> Fetch<K> {
             .filter(|(_, peer)| peer.own.len() > 0)
             .map(|(key, peer)| {
                 let needs = peer.needs(self.now);
-                (!peer.is_useful(), peer.size, needs, Some(*key))
+                let last = !peer.is_useful() || !self.is_alone(peer.size);
+                (last, peer.size, needs, Some(*key))
             });
         let copies = shared.chain(own);
         copies

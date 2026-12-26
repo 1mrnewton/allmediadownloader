@@ -70,6 +70,11 @@
 //!   not been tried counts as the fastest. So a fast peer seldom waits for slow
 //!   ones; it can happen when it paused right at its start, and then until one
 //!   of them is ready or it has its turn.
+//! - While they share, the first answer for a piece counts. What another peer
+//!   sends for it later is kept beside the shared copy as long as there is
+//!   memory that nobody else wants. It fills the gap if the first one is named,
+//!   and is part of the peer's own copy if all go on alone. So an honest peer
+//!   is not asked for the same again because a liar was faster.
 //! - Then the right bytes are known. Everybody is named who is still there
 //!   and claimed another size, and who had a false piece in the shared copy,
 //!   also after it has left.

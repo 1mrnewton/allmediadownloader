@@ -48,6 +48,13 @@ impl<K: Copy + Eq> Assembly<K> {
         });
     }
 
+    /// Takes a piece out.
+    pub(super) fn take(&mut self, piece: u32) -> Option<Box<[u8]>> {
+        let (_, data) = self.pieces.remove(&piece)?;
+        self.bytes -= data.len();
+        Some(data)
+    }
+
     /// Forgets what `sender` sent.
     pub(super) fn remove_sender(&mut self, sender: K) {
         self.pieces.retain(|_, (from, _)| *from != sender);
