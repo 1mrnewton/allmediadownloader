@@ -54,7 +54,7 @@ notification could not be shown, the log says so once and
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Way | `UNUserNotificationCenter` | WinRT toasts | D-Bus, `org.freedesktop.Notifications` |
-| Needs | An app bundle with a signature, ad hoc is enough. macOS 10.14 | A Start menu shortcut with the app's id as `AppUserModelID` | A notification server |
+| Needs | An app bundle with a signature, ad hoc is enough | A Start menu shortcut with the app's id as `AppUserModelID` | A notification server |
 | Name and icon | The bundle's | The shortcut's | `App::name`, the icon installed as `App::id` |
 | Permission | macOS asks at the first notification | none | none |
 | A click | macOS opens the app; `on_click` is not called | `on_click`, while the notification is on screen | `on_click`, where the server reports it |
