@@ -236,7 +236,7 @@ On a Mac, by `test.py`, which reads the files as WiX will get them:
 - `package.ps1` is plain ASCII without tabs, its brackets and strings have an
   end, and the files it names are there. What it says to do about WiX is in the
   steps above;
-- a broken copy of each of these is found out.
+- broken copies of most of these are found out.
 
 By hand: `packaging/licences.py --target x86_64-pc-windows-msvc` finds a
 licence for all 383 crates by others that the two programs have on Windows.
@@ -244,11 +244,11 @@ licence for all 383 crates by others that the two programs have on Windows.
 Also by hand, the lines for the icon and the version in
 [what the programs need](#what-the-programs-need), in a copy of the source and
 with the GNU tools for Windows (`x86_64-pc-windows-gnu`). The native host was
-built with them. The desktop app can't be built for Windows here, so an empty
-program stood in for it. Read back out of both files: the icon has the number 1
-and the eight pictures of the `.ico`, and the name and version are right. `cargo
-clippy` has nothing to say about the lines, no crate is new, and a build for the
-Mac is as before.
+built with them. The desktop app was not built for Windows: an empty program
+stood in for it. Read back out of both files: the icon has the number 1 and the
+eight pictures of the `.ico`, and the name and version are right. On the Mac
+`cargo clippy` has nothing to say about both apps with these lines, and no crate
+is new.
 
 ## Not tried on Windows
 
