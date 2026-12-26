@@ -311,6 +311,10 @@ async fn a_file_that_is_written_anew_stays_the_jobs_after_a_crash() {
     // What is on disk at this moment is what a crash leaves.
     let after = temp_dir("names-anew-after");
     copy(&s.dir, &after);
+    // The same file, for a crash makes no copy of it.
+    let kept = after.join("downloads/file.bin.amdpart");
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::hard_link(&part, &kept).unwrap();
     s.core.shutdown().await.unwrap();
     std::fs::remove_dir_all(s.dir.join("downloads")).unwrap();
     std::fs::rename(after.join("downloads"), s.dir.join("downloads")).unwrap();
@@ -535,7 +539,7 @@ async fn a_partial_file_with_data_is_not_that_of_a_download_made_of_parts() {
             }
             std::fs::write(s.path(name), "theirs").unwrap();
             match end {
-                "remove" => s.core.remove(id, true).await.unwrap(),
+                "remove" => drop(s.core.remove(id, true).await.unwrap()),
                 "pause" => drop(s.pauses(id).await),
                 "failure" => {
                     site.set(|_| Err(ExtractError::NotFound));

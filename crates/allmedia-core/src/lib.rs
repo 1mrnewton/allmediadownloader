@@ -333,6 +333,17 @@ pub struct Batch {
     pub jobs: Vec<Result<JobId, CoreError>>,
 }
 
+/// What [`CoreHandle::remove`] has done beside taking the job off the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Removed {
+    /// The file at the place of the download's own, which was to be deleted
+    /// and was left: it is not the one that was downloaded, or it has been
+    /// changed since. `None` if there was no such file, and if none was to be
+    /// deleted.
+    pub left: Option<PathBuf>,
+}
+
 /// Whether the user chooses what to download of a link
 /// ([`AddRequest::ask`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -541,7 +552,7 @@ pub(crate) enum Command {
     Remove {
         id: JobId,
         delete_files: bool,
-        reply: oneshot::Sender<Result<(), CoreError>>,
+        reply: oneshot::Sender<Result<Removed, CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
     Inspect {
@@ -707,9 +718,18 @@ impl CoreHandle {
         self.ask(|r| Command::Resume(id, r)).await?
     }
 
-    /// Removes a job from the list. With `delete_files`, also deletes the
-    /// downloaded file and any partial data.
-    pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+    /// Removes a job from the list, and what there is of an unfinished
+    /// download from the disk. With `delete_files`, a finished file is
+    /// deleted too.
+    ///
+    /// Only the file that was downloaded is deleted, never one that has its
+    /// name by now or that somebody has written to since. Such a file stays,
+    /// and [`Removed::left`] names it. A job that was completed by a version
+    /// of the app that kept no more than the size is judged by that.
+    ///
+    /// A download that runs stops first, and what it has written goes after
+    /// this has returned.
+    pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<Removed, CoreError> {
         self.ask(|reply| Command::Remove {
             id,
             delete_files,

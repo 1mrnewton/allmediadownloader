@@ -26,7 +26,7 @@ use crate::{
     failure::{CRASHED, Data, RunFailure},
     media::{Facts, Plan, link_request},
     naming::{Place, is_empty_file, next_dest, part_path, reserve_again, reserve_dest, work_path},
-    saved::{OnDisk, Saved},
+    saved::{FileId, FileMark, OnDisk, Saved},
     task::{Ended, Internal, JobTask, Lists},
 };
 
@@ -432,6 +432,7 @@ impl Actor {
         entry.replace = place.replace;
         entry.to_release = None;
         entry.meta.released = false;
+        entry.meta.part = FileId::at(&part_path(&place.dest));
         if total.is_some() {
             entry.rec.total = total;
         }
@@ -516,6 +517,7 @@ impl Actor {
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.replace = place.replace;
             entry.note_wanted(&old, &place.dest);
+            entry.meta.part = FileId::at(&part_path(&place.dest));
         }
         self.save_meta(id).await;
         remove_if_empty(&part_path(&old));
@@ -658,10 +660,17 @@ impl Actor {
             entry.rec.downloaded = update.downloaded;
             entry.rec.resume = update.resume;
             entry.read_ranges();
+            if end == Ok(JobState::Completed) {
+                entry.meta.part = None;
+                entry.meta.file = entry.rec.dest.as_deref().and_then(FileMark::at);
+            }
             // Of parts that were left by an earlier run, when this one ended
             // before it had anything to do with them.
             let useless = entry.rec.dest.clone().filter(|_| data == Data::Useless);
             self.save(id, Part::Progress).await;
+            // Before the state: a complete job without the mark is taken for
+            // one from before there was any.
+            self.save_meta(id).await;
             if let Some(dest) = useless {
                 remove_work_folder(work_path(&dest, id)).await;
             }

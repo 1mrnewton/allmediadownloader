@@ -13,13 +13,14 @@ use tracing::{info, warn};
 
 use super::{Actor, EVENTS_PER_TICK, Entry, Phase, expand::News, save::Part};
 use crate::{
-    AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
+    AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind, Removed,
     choice::{Offer, Offering},
     list::checked,
     media::parse_selector,
     meta::JobMeta,
     naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
+    saved::{FileMark, Finished},
 };
 
 /// The answer to a question about the choice of a job that has none open.
@@ -279,6 +280,7 @@ impl Actor {
         if let Some(old) = entry.rec.dest.take() {
             entry.meta.released = false;
             entry.meta.wanted_name = None;
+            entry.meta.part = None;
             let had_parts = entry.rec.resume.take().is_some();
             entry.read_ranges();
             self.save_meta(id).await;
@@ -291,7 +293,11 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) async fn remove(&mut self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+    pub(super) async fn remove(
+        &mut self,
+        id: JobId,
+        delete_files: bool,
+    ) -> Result<Removed, CoreError> {
         let entry = self.visible_mut(id)?;
         match &mut entry.run {
             None => {}
@@ -309,13 +315,12 @@ impl Actor {
                     run.pause_requested = true;
                     entry.removing = Some(delete_files);
                     self.emit(CoreEvent::Removed(id));
-                    return Ok(());
+                    return Ok(Removed::default());
                 }
             },
         }
         self.emit(CoreEvent::Removed(id));
-        self.purge(id, delete_files, false).await;
-        Ok(())
+        Ok(self.purge(id, delete_files, false).await)
     }
 
     /// Deletes a stopped job from memory, disk and the database.
@@ -323,21 +328,34 @@ impl Actor {
     /// `just_completed`: the run that ended a moment ago finished the file.
     /// The saved state doesn't say so, because a job that is being removed
     /// gets no further state.
-    pub(super) async fn purge(&mut self, id: JobId, delete_files: bool, just_completed: bool) {
+    pub(super) async fn purge(
+        &mut self,
+        id: JobId,
+        delete_files: bool,
+        just_completed: bool,
+    ) -> Removed {
+        let mut removed = Removed::default();
         let Some(entry) = self.jobs.remove(&id) else {
-            return;
+            return removed;
         };
         self.order.retain(|j| *j != id);
         if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
             let is_complete = just_completed || entry.rec.state == JobState::Completed;
-            let file = if is_complete {
-                Some(dest.clone())
+            let file = if just_completed {
+                // Nobody has had it for longer than a moment.
+                Some((dest.clone(), Finished::Own))
+            } else if is_complete {
+                let found = Finished::at(dest, entry.meta.file, entry.rec.total);
+                Some((dest.clone(), found))
             } else {
                 // It may have been finished without anybody hearing of it.
                 let placed = allmedia_assemble::placed(&work, dest);
                 let placed = tokio::time::timeout(REMOVAL, placed).await;
-                placed.ok().flatten().map(|(file, _)| file)
+                placed.ok().flatten().map(|(file, bytes)| {
+                    let found = Finished::at(&file, None, Some(bytes));
+                    (file, found)
+                })
             };
             // Partial data is useless without its record, so it always goes.
             // A job that is complete has none.
@@ -346,11 +364,17 @@ impl Actor {
                 remove_file_quietly(&part);
             }
             remove_work_folder(work).await;
-            if let Some(file) = file.filter(|_| delete_files) {
-                remove_file_quietly(&file);
+            match file.filter(|_| delete_files) {
+                Some((file, Finished::Own)) => remove_file_quietly(&file),
+                Some((file, Finished::Anothers)) => {
+                    info!(%id, "{} is not the file that was downloaded: it stays", file.display());
+                    removed.left = Some(file);
+                }
+                Some((_, Finished::Nothing)) | None => {}
             }
         }
         self.save(id, Part::Removal).await;
+        removed
     }
 
     /// Completes the jobs whose file got its place right before the app was
@@ -382,12 +406,14 @@ impl Actor {
             entry.meta.failure = None;
             entry.meta.facts = FailureFacts::default();
             entry.rec.filename = file.file_name().map(|n| n.to_string_lossy().into_owned());
+            entry.meta.file = FileMark::at(&file);
             // It kept the name while there was no file yet.
             if let Some(dest) = entry.rec.dest.replace(file)
                 && !entry.meta.released
             {
                 remove_if_empty(&part_path(&dest));
             }
+            entry.meta.part = None;
             entry.rec.total = Some(bytes);
             entry.rec.downloaded = bytes;
             // Says that there is a work folder: see `drop_work`. The app may

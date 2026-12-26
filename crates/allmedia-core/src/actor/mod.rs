@@ -97,7 +97,7 @@ use crate::{
     naming::name_from_url,
     preferences::{Preferences, selector_for},
     ranges::{held, share},
-    saved::Saved,
+    saved::{Saved, is_own_part},
     source::raised,
     task::{Internal, RunControl},
     tools::Tools,
@@ -203,7 +203,7 @@ impl Entry {
     /// the job's own. If not, it is another download's.
     fn owns(&self, part: &Path) -> bool {
         let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
-        !self.meta.released && !saved().is_some_and(|saved| saved.is_not_at(part))
+        !self.meta.released && is_own_part(self.meta.part, saved().as_ref(), part)
     }
 
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
