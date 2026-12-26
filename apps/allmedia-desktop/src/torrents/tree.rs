@@ -12,7 +12,7 @@ use gpui::SharedString;
 use super::{names, offer::Torrent};
 use crate::{theme::FileKind, ui::Check};
 
-/// With more files than this, the folders are closed at first.
+/// With more files than this, only the torrent's own folder is open at first.
 const OPEN_UP_TO: usize = 50;
 
 pub(super) struct Tree {
@@ -75,7 +75,7 @@ impl Tree {
     /// torrent, one stands alone.
     pub(super) fn new(torrent: &Torrent) -> Self {
         let found = find(torrent);
-        let open = torrent.files.len() <= OPEN_UP_TO;
+        let all_open = torrent.files.len() <= OPEN_UP_TO;
         let mut nodes: Vec<Node> = Vec::with_capacity(found.len());
         // A lone file is shown without the folders it is in.
         let first = match torrent.files.len() {
@@ -92,7 +92,10 @@ impl Tree {
                 children,
             } = &found[at];
             let (kind, size) = match file {
-                None => (Kind::Folder { open }, 0),
+                None => {
+                    let open = all_open || folder.is_none();
+                    (Kind::Folder { open }, 0)
+                }
                 Some(place) => {
                     let kind = FileKind::from_name(name);
                     let place = *place;
@@ -490,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_of_a_big_torrent_start_closed() {
+    fn a_big_torrent_starts_with_only_its_own_folder_open() {
         let files = |count: usize| -> Vec<(String, u64)> {
             (0..count).map(|ix| (format!("folder/{ix}"), 1)).collect()
         };
@@ -503,7 +506,7 @@ mod tests {
             tree(&files).in_view().len()
         };
         assert_eq!(in_view(50), 52);
-        assert_eq!(in_view(51), 1);
+        assert_eq!(in_view(51), 2);
     }
 
     #[test]

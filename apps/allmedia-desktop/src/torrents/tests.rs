@@ -4,15 +4,16 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use gpui::{
-    AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, Pixels, Render,
-    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, Window, div, point,
+    AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
+    Render, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, Window, div, point,
     prelude::*, px, size,
 };
 
 use super::*;
 use crate::{
     theme::{
-        ReduceMotion, SHEET_WINDOW_MARGIN, SP_8, TABLE_ROW_H, Theme, WINDOW_DEFAULT, WINDOW_MIN,
+        ReduceMotion, SCROLLBAR_LANE, SCROLLBAR_THUMB_W, SHEET_WINDOW_MARGIN, SP_8, TABLE_ROW_H,
+        Theme, WINDOW_DEFAULT, WINDOW_MIN,
     },
     ui::keyboard_root,
 };
@@ -401,6 +402,53 @@ fn without_a_file_there_is_only_the_way_out(cx: &mut TestAppContext) {
     let mut sheet = open(torrent(&[]), cx);
     sheet.keys("space down left enter");
     assert_eq!(sheet.events(), [TorrentEvent::Cancel], "it has the focus");
+
+    // There is nothing to set for no file.
+    let mut sheet = open(torrent(&[]), cx);
+    for name in ["in order", "change", "primary"] {
+        sheet.click(name);
+    }
+    assert_eq!(sheet.events(), []);
+    let in_order = |sheet: &TorrentSheet, _: &gpui::App| sheet.choice().1;
+    assert!(!sheet.sheet.read_with(sheet.cx, in_order));
+}
+
+#[gpui::test]
+fn tab_stays_on_the_only_control_that_can_be_used(cx: &mut TestAppContext) {
+    let mut sheet = open(torrent(&[]), cx);
+    let behind = sheet
+        .host
+        .read_with(sheet.cx, |host, _| host.behind.clone());
+    let only = sheet.focused();
+    assert_ne!(only, Some(behind.clone()));
+    for key in ["tab", "tab", "shift-tab", "shift-tab", "tab"] {
+        sheet.keys(key);
+        assert_eq!(sheet.focused(), only, "{key}");
+    }
+    sheet.keys("escape");
+    assert_eq!(sheet.events(), [TorrentEvent::Cancel]);
+    assert_eq!(sheet.focused(), Some(behind));
+}
+
+#[gpui::test]
+fn tab_goes_on_from_a_button_that_went_dead(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    let list = sheet.focused();
+    sheet.keys("shift-tab enter");
+    // The answer: there is no room for what is ticked.
+    let full = Message::NoSpace(disk(0));
+    sheet.update(|sheet, cx| sheet.set_message(Some(full), cx));
+    let primary = sheet.focused();
+    assert_ne!(primary, list);
+    sheet.keys("enter space");
+    assert_eq!(sheet.events().len(), 1, "only the first Return");
+    sheet.keys("tab");
+    assert_eq!(sheet.focused(), list);
+    // The other way round it is no stop any more: Cancel is.
+    sheet.keys("shift-tab");
+    assert_ne!(sheet.focused(), primary);
+    sheet.keys("space");
+    assert_eq!(sheet.events(), [TorrentEvent::Cancel]);
 }
 
 #[gpui::test]
@@ -551,9 +599,6 @@ fn a_torrent_in_the_list_is_shown_there(cx: &mut TestAppContext) {
 #[gpui::test]
 fn only_the_rows_in_sight_are_drawn(cx: &mut TestAppContext) {
     let mut sheet = open(many(20_000), cx);
-    // The folder is closed at first.
-    assert!(sheet.cx.debug_bounds("node 1").is_none());
-    sheet.click("arrow 0");
     sheet.bounds("node 3");
     // To the end: the last one is over what follows the list.
     sheet.scroll_down(20_100. * TABLE_ROW_H);
@@ -574,6 +619,47 @@ fn only_the_rows_in_sight_are_drawn(cx: &mut TestAppContext) {
     assert!(sheet.is_row_in_sight(1));
     let top = sheet.bounds("body").top();
     assert_eq!(sheet.row(1).top(), top + px(SP_8), "as little as it takes");
+}
+
+#[gpui::test]
+fn the_scrollbar_goes_with_the_rows_to_the_last_one(cx: &mut TestAppContext) {
+    let mut sheet = open(many(200), cx);
+    let last = 201;
+    // Nothing has moved so far.
+    assert_eq!(sheet.cx.debug_bounds("thumb"), None);
+    assert!(!sheet.is_row_in_sight(last));
+    sheet.scroll_down(1.);
+    let (body, thumb) = (sheet.bounds("body"), sheet.bounds("thumb"));
+    let edge = body.right() - px((SCROLLBAR_LANE - SCROLLBAR_THUMB_W) / 2.);
+    assert_eq!(thumb.right(), edge, "over the right edge of the body");
+    assert!(thumb.top() >= body.top() && thumb.top() < body.top() + px(1.));
+    assert!(thumb.bottom() < body.center().y);
+
+    // Further than there is, with the wheel.
+    sheet.scroll_down(300. * TABLE_ROW_H);
+    assert_eq!(sheet.bounds("thumb").bottom(), body.bottom());
+    assert!(sheet.is_row_in_sight(last));
+    assert_eq!(sheet.bounds("node 200"), sheet.row(last));
+
+    // The keys take it back to the top and down again.
+    sheet.keys("up");
+    assert_eq!(sheet.scrolled(), px(0.));
+    assert_eq!(sheet.bounds("thumb").top(), body.top());
+    sheet.press("down", last);
+    assert!(sheet.is_row_in_sight(last));
+    let thumb = sheet.bounds("thumb");
+    assert!(thumb.bottom() > body.bottom() - px(TABLE_ROW_H) && thumb.top() > body.center().y);
+
+    // Dragged to the end it shows the same.
+    let (from, none) = (thumb.center(), Modifiers::none());
+    let to = point(from.x, body.bottom() + px(50.));
+    sheet.cx.simulate_mouse_down(from, MouseButton::Left, none);
+    sheet.cx.simulate_mouse_move(to, MouseButton::Left, none);
+    sheet.cx.simulate_mouse_up(to, MouseButton::Left, none);
+    assert_eq!(sheet.bounds("thumb").bottom(), body.bottom());
+    assert!(sheet.is_row_in_sight(last));
+    // That was no press on a row.
+    assert_eq!(sheet.files().map(|files| files.len()), Some(200));
 }
 
 #[gpui::test]
@@ -632,6 +718,29 @@ fn rows_stay_under_the_pointer_when_a_message_comes_and_goes(cx: &mut TestAppCon
     sheet.update(|sheet, cx| sheet.set_message(Some(full), cx));
     let message = sheet.bounds("message");
     assert!(sheet.is_in_sight(message));
+}
+
+#[gpui::test]
+fn what_is_wrong_with_another_folder_is_to_be_read(cx: &mut TestAppContext) {
+    let mut sheet = open(many(50), cx);
+    sheet.make_window_smallest();
+    sheet.scroll_down(500.);
+    // The folder is the same one, and its disk has filled up meanwhile.
+    let mut set = |folder: &str, free: u64| {
+        let folder = PathBuf::from(folder);
+        sheet.update(|sheet, cx| sheet.set_folder(folder, Some(disk(free)), cx));
+        let message = sheet.message().map(|_| sheet.bounds("message"));
+        message.map(|message| sheet.is_in_sight(message))
+    };
+    assert_eq!(set("/downloads", 0), Some(false));
+    assert_eq!(set("/full", 0), Some(true));
+    // With enough space there, the rows stay where they are.
+    sheet.scroll_down(500.);
+    let row = sheet.row(21);
+    let there = Some(disk(100 * MB));
+    sheet.update(|sheet, cx| sheet.set_folder("/elsewhere".into(), there, cx));
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.row(21), row);
 }
 
 #[gpui::test]
@@ -721,4 +830,90 @@ fn the_smallest_window_keeps_the_header_and_the_buttons(cx: &mut TestAppContext)
     assert_eq!(sheet.scrolled(), px(50.));
     assert_eq!(sheet.bounds("header"), header);
     assert_eq!(sheet.bounds("footer"), footer);
+}
+
+// ---- the boxes of its states ----------------------------------------------------
+
+/// Where everything stands in the states of the sheet: name, left, top, width
+/// and height. A change of the sheet that moves something changes this file.
+const BOXES: &str = include_str!("boxes.txt");
+
+/// The parts that every state has, but for the message.
+const FRAME: [&str; 11] = [
+    "sheet", "header", "body", "message", "files", "list", "in order", "footer", "change",
+    "cancel", "primary",
+];
+
+#[gpui::test]
+fn every_state_has_its_boxes(cx: &mut TestAppContext) {
+    let mut now = Vec::new();
+    let mut look = |state: &str, sheet: &mut Harness, rows: &[&'static str]| {
+        now.push(format!("== {state}"));
+        for name in FRAME.iter().chain(rows) {
+            if let Some(at) = sheet.cx.debug_bounds(name) {
+                let sides = [at.left(), at.top(), at.size.width, at.size.height];
+                let [left, top, width, height] = sides.map(f32::from);
+                now.push(format!("{name}: {left} {top} {width} {height}"));
+            }
+        }
+    };
+    let rows = [
+        "all",
+        "check all",
+        "node 1",
+        "arrow 1",
+        "check 1",
+        "name 1",
+        "size 1",
+        "node 6",
+        "check 6",
+        "name 6",
+        "size 6",
+    ];
+    let mut sheet = open(nested(), cx);
+    look("some files", &mut sheet, &rows);
+    sheet.keys("space");
+    look("nothing ticked", &mut sheet, &rows);
+    let mut sheet = open_with(nested(), Some(disk(7 * MB)), cx);
+    look("not enough space", &mut sheet, &rows);
+    let mut sheet = open(nested(), cx);
+    sheet.update(|sheet, cx| sheet.set_message(Some(Message::AlreadyListed), cx));
+    look("in the list already", &mut sheet, &rows);
+    sheet.update(|sheet, cx| sheet.set_busy(true, cx));
+    look("busy", &mut sheet, &[]);
+
+    let mut sheet = open(torrent(&[("deep/down/movie.mkv", MB)]), cx);
+    look(
+        "one file",
+        &mut sheet,
+        &["node 0", "check 0", "name 0", "size 0"],
+    );
+    let deep = "folder/".repeat(30) + "file.txt";
+    let mut sheet = open(torrent(&[(&deep, MB), ("b", MB)]), cx);
+    let rows = ["node 5", "arrow 5", "check 5", "name 5", "size 5"];
+    look("many folders deep", &mut sheet, &rows);
+    let mut sheet = open(many(50), cx);
+    sheet.make_window_smallest();
+    look(
+        "smallest window",
+        &mut sheet,
+        &["node 1", "check 1", "name 1", "size 1"],
+    );
+    sheet.scroll_down(5000.);
+    look(
+        "at its end",
+        &mut sheet,
+        &["node 50", "check 50", "name 50", "size 50"],
+    );
+    let mut long = nested();
+    long.name = "a name that goes on and on ".repeat(8);
+    let mut sheet = open(long, cx);
+    look("long title", &mut sheet, &["node 1"]);
+    let mut sheet = open(torrent(&[]), cx);
+    look("no file", &mut sheet, &[]);
+
+    for (now, then) in now.iter().zip(BOXES.lines()) {
+        assert_eq!(now, then);
+    }
+    assert_eq!(now.len(), BOXES.lines().count(), "{}", now.join("\n"));
 }

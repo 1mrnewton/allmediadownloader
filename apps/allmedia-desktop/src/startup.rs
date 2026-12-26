@@ -9,8 +9,8 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, Context, Div, FocusHandle, KeyBinding, KeyDownEvent, Stateful, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, Div, FocusHandle, KeyBinding, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use tracing::error;
 
@@ -18,11 +18,10 @@ use crate::{
     APP_ID, APP_NAME, Quit, follow_appearance, log, paths,
     refused::not_added,
     theme::{
-        self, BORDER, BUTTON_MIN_W, CONTROL_LG, DIALOG_W, FeaturesExt, KeyboardNav, R_MD, Ring,
-        SP_8, SP_12, SP_16, SP_20, TEXT_LG, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TextExt, Theme,
-        ThemeChoice,
+        self, BUTTON_MIN_W, CONTROL_LG, DIALOG_W, FeaturesExt, KeyboardNav, SP_8, SP_12, SP_20,
+        TEXT_LG, TEXT_MD, TEXT_SM, TextExt, Theme, ThemeChoice,
     },
-    ui,
+    ui::{Button, ButtonKind, ButtonSize, keyboard_root},
 };
 
 /// The key context of the window: Return and Escape quit in it.
@@ -126,12 +125,7 @@ pub(crate) fn open(failure: Failure, font: &'static str, choice: ThemeChoice, cx
     // gpui ends the app with code 0 on its own.
     cx.on_app_quit(|_| async { process::exit(1) }).detach();
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_global(KeyboardNav::default());
-    let context = Some(CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("enter", Quit, context),
-        KeyBinding::new("escape", Quit, context),
-    ]);
+    bind_keys(cx);
 
     let bounds = Bounds::centered(None, size(px(DIALOG_W), px(usual_height())), cx);
     let options = WindowOptions {
@@ -161,6 +155,15 @@ pub(crate) fn open(failure: Failure, font: &'static str, choice: ThemeChoice, cx
     cx.activate(true);
 }
 
+fn bind_keys(cx: &mut App) {
+    cx.set_global(KeyboardNav::default());
+    let context = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("enter", Quit, context),
+        KeyBinding::new("escape", Quit, context),
+    ]);
+}
+
 /// The height with two lines of body, one of path and one of error. The
 /// window opens with it, and takes the height of its content when that has
 /// been laid out.
@@ -172,7 +175,7 @@ fn usual_height() -> f32 {
 struct FailedStart {
     failure: Failure,
     font: &'static str,
-    open_folder: FocusHandle,
+    root: FocusHandle,
     quit: FocusHandle,
 }
 
@@ -183,28 +186,27 @@ impl FailedStart {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let quit = cx.focus_handle().tab_stop(true).tab_index(1);
+        let quit = cx.focus_handle();
         window.focus(&quit);
         Self {
             failure,
             font,
-            open_folder: cx.focus_handle().tab_stop(true).tab_index(0),
+            root: cx.focus_handle(),
             quit,
         }
     }
 
-    fn render_buttons(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
-        // The ring shows only to someone who moves with the keyboard.
-        let ring = |handle: &FocusHandle, cx: &App| {
-            (cx.global::<KeyboardNav>().0 && window.is_window_active() && handle.is_focused(window))
-                .then(|| theme::focus_ring(Ring::Outside, R_MD, cx))
+    /// As dialogs have them. Return never gets to them: it quits, wherever
+    /// the focus is.
+    fn render_buttons(&self) -> Div {
+        let button = |id, label| {
+            Button::new(id, label)
+                .size(ButtonSize::Large)
+                .min_width(BUTTON_MIN_W)
         };
         let open_folder = self.failure.folder.clone().map(|folder| {
-            secondary_button("open-folder", "Open data folder", t)
-                .relative()
-                .track_focus(&self.open_folder)
-                .on_click(move |_, _, cx| log::show_folder(&folder, cx))
-                .children(ring(&self.open_folder, cx))
+            button("open-folder", "Open data folder")
+                .on_press(move |_, _, cx| log::show_folder(&folder, cx))
         });
         let leave = match open_folder {
             // Not "Quit": that would read as quitting the app that runs.
@@ -217,20 +219,23 @@ impl FailedStart {
             .flex()
             .justify_end()
             .gap(px(SP_8))
-            .children(open_folder)
+            .children(
+                open_folder
+                    .map(|button| div().debug_selector(|| "open folder".into()).child(button)),
+            )
             .child(
-                ui::primary_button("quit", leave, true, t)
-                    .min_w(px(BUTTON_MIN_W))
-                    .relative()
-                    .track_focus(&self.quit)
-                    .on_click(|_, _, cx| cx.quit())
-                    .children(ring(&self.quit, cx)),
+                div().debug_selector(|| "quit".into()).child(
+                    button("quit", leave)
+                        .kind(ButtonKind::Primary)
+                        .focus_handle(&self.quit)
+                        .on_press(|_, _, cx| cx.quit()),
+                ),
             )
     }
 }
 
 impl Render for FailedStart {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         let folder = self.failure.folder.as_deref().map(|folder| {
             div()
@@ -261,9 +266,9 @@ impl Render for FailedStart {
             .when(!details.is_empty(), |content| {
                 content.child(div().mt(px(SP_12)).text(TEXT_SM).children(details))
             })
-            .child(self.render_buttons(&t, window, cx).mt(px(SP_20)));
+            .child(self.render_buttons().mt(px(SP_20)));
 
-        div()
+        let window = div()
             .key_context(CONTEXT)
             .size_full()
             .flex()
@@ -273,21 +278,6 @@ impl Render for FailedStart {
             .bg(t.bg_sheet)
             .text(TEXT_MD)
             .text_color(t.text_primary)
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "tab" {
-                    cx.set_global(KeyboardNav(true));
-                    if event.keystroke.modifiers.shift {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
-                    cx.notify();
-                }
-            }))
-            .capture_any_mouse_down(cx.listener(|_, _, _, cx| {
-                cx.set_global(KeyboardNav(false));
-                cx.notify();
-            }))
             // The window is as tall as what it says.
             .on_children_prepainted(|children, window, _| {
                 let Some(content) = children.first() else {
@@ -298,35 +288,62 @@ impl Render for FailedStart {
                     window.resize(size(now.width, content.size.height.ceil()));
                 }
             })
-            .child(content)
+            .child(content);
+        // It adds children of its own after the content.
+        keyboard_root(window, &self.root)
     }
-}
-
-/// A large secondary button, as dialogs have it.
-fn secondary_button(id: &'static str, label: &'static str, t: &Theme) -> Stateful<Div> {
-    let (hover, pressed, strong) = (t.fill_hover, t.fill_pressed, t.border_strong);
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .h(px(CONTROL_LG))
-        .min_w(px(BUTTON_MIN_W))
-        .px(px(SP_16))
-        .rounded(px(R_MD))
-        .border(px(BORDER))
-        .border_color(t.border_control)
-        .text(TEXT_MD_STRONG)
-        .text_color(t.text_primary)
-        .hover(move |s| s.bg(hover).border_color(strong))
-        .active(move |s| s.bg(pressed).border_color(strong))
-        .child(label)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{TestAppContext, VisualTestContext};
+
     use super::*;
+
+    /// The window as it opens, and how often it was told to quit by a key.
+    fn show(failure: Failure, cx: &mut TestAppContext) -> (&mut VisualTestContext, Rc<Cell<u32>>) {
+        let quits = Rc::<Cell<u32>>::default();
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            bind_keys(cx);
+            let quits = quits.clone();
+            cx.on_action(move |_: &Quit, _| quits.set(quits.get() + 1));
+        });
+        let (_, cx) =
+            cx.add_window_view(|window, cx| FailedStart::new(failure, theme::FONT_UI, window, cx));
+        cx.simulate_resize(size(px(DIALOG_W), px(usual_height())));
+        cx.run_until_parked();
+        (cx, quits)
+    }
+
+    #[gpui::test]
+    fn its_buttons_stand_as_in_a_dialog(cx: &mut TestAppContext) {
+        let failure = Failure::new(Cause::DataFolder, "/data".into(), "os error 13");
+        let (cx, _) = show(failure, cx);
+        let boxes = ["open folder", "quit"].map(|name| {
+            let at = cx.debug_bounds(name).unwrap();
+            [at.left(), at.top(), at.size.width, at.size.height].map(f32::from)
+        });
+        assert_eq!(boxes, [[153., 134., 159., 32.], [320., 134., 80., 32.]]);
+    }
+
+    #[gpui::test]
+    fn return_and_escape_quit_wherever_the_focus_is(cx: &mut TestAppContext) {
+        let failure = Failure::new(Cause::DataFolder, "/data".into(), "os error 13");
+        let (cx, quits) = show(failure, cx);
+        let mut focused = Vec::new();
+        // On Quit, on "Open data folder", and on Quit again.
+        for key in ["escape", "tab", "tab"] {
+            cx.simulate_keystrokes(key);
+            focused.push(cx.update(|window, cx| window.focused(cx)));
+            cx.simulate_keystrokes("enter");
+        }
+        assert_eq!(quits.get(), 4);
+        assert_ne!(focused[0], focused[1]);
+        assert_eq!(focused[0], focused[2]);
+    }
 
     #[test]
     fn each_cause_has_a_plain_sentence_of_its_own() {

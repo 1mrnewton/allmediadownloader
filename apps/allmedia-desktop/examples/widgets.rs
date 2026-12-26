@@ -280,6 +280,8 @@ impl Gallery {
                     b.size(ButtonSize::Large).min_width(BUTTON_MIN_W)
                 }),
                 ("icon", 1, |b| b.icon("folder")),
+                // Wider than those above: they have room for the spinner, busy
+                // or not.
                 ("busy small", busy, |b| b.size(ButtonSize::Small).busy(true)),
                 ("busy", busy, |b| b.busy(true)),
                 ("busy icon", busy, |b| b.icon("folder").busy(true)),
