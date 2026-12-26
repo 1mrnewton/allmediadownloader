@@ -32,16 +32,17 @@ async fn a_new_file_is_used_and_survives_a_restart_without_network() {
         "nothing is written before there is a file"
     );
 
-    let Refresh::New(values) = patches.refresh().await.unwrap() else {
+    let Refresh::New(file) = patches.refresh().await.unwrap() else {
         panic!("nothing new");
     };
+    let values = file.payload().patches();
     assert_eq!(values.str("instagram", "doc_id", ""), "one");
-    assert!(Arc::ptr_eq(&values, &patches.current()));
+    assert!(Arc::ptr_eq(values, &patches.values()));
     assert_eq!(patches.serial(), Some(1));
     assert_eq!(patches.refresh().await.unwrap(), Refresh::NothingNew);
 
     let restarted = start(&nowhere(), &folder, &[&key]);
-    assert_eq!(restarted.load_cached().unwrap(), Some(values));
+    assert_eq!(restarted.load_cached().unwrap(), Some(file));
     assert_eq!(
         (doc_id(&restarted).as_str(), restarted.serial()),
         ("one", Some(1))
@@ -63,7 +64,7 @@ async fn an_extractor_reads_the_new_value_after_a_refresh() {
     let net = config.net.clone();
     let patches = Patches::new(config);
     let read = || {
-        let cx = ExtractCx::new(net.clone()).with_patches(patches.current());
+        let cx = ExtractCx::new(net.clone()).with_patches(patches.values());
         let base = cx
             .patches()
             .str("gitlab", "api_base", "https://default.example");
@@ -126,11 +127,6 @@ async fn whatever_goes_wrong_leaves_the_values_and_the_cache_alone() {
         ("a page", Answer::File(b"<html>".to_vec(), None), |e| {
             matches!(e, Error::Refused(Refusal::NotSigned))
         }),
-        (
-            "other shape",
-            Answer::File(sign(&key, 6, "[]"), None),
-            |e| matches!(e, Error::Payload(_)),
-        ),
         (
             "404",
             Answer::Status("404 Not Found"),

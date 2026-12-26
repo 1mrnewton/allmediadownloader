@@ -4,7 +4,7 @@ use allmedia_signed::Kind;
 
 use crate::Version;
 
-/// What can be fetched: the payload of one kind of
+/// What a [`Fetcher`](crate::Fetcher) can bring: the payload of one kind of
 /// signed file.
 pub trait Content: Sized + PartialEq + Send + Sync + 'static {
     /// The kind a file has to be signed as. Its name is also the first part of

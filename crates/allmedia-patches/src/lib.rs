@@ -6,6 +6,10 @@
 //! a new one: it fetches a signed file, checks it, keeps it in a cache and
 //! hands out its values.
 //!
+//! All but the values themselves is the work of [`Fetcher`], which brings any
+//! kind of signed file whose payload is a [`Content`]. The scripts of
+//! `allmedia-scripts` come with it as well.
+//!
 //! ```no_run
 //! # async fn f(net: allmedia_net::Net) -> Result<(), Box<dyn std::error::Error>> {
 //! use allmedia_extract::ExtractCx;
@@ -20,11 +24,11 @@
 //! if let Err(e) = patches.load_cached() {
 //!     eprintln!("the cached patches are not used: {e}");
 //! }
-//! let mut cx = ExtractCx::new(net).with_patches(patches.current());
+//! let mut cx = ExtractCx::new(net).with_patches(patches.values());
 //!
 //! // Whenever the caller likes.
 //! match patches.refresh().await {
-//!     Ok(Refresh::New(values)) => cx = cx.with_patches(values),
+//!     Ok(Refresh::New(file)) => cx = cx.with_patches(file.payload().patches().clone()),
 //!     Ok(_) => {}
 //!     Err(e) => eprintln!("no new patches: {e}"),
 //! }
@@ -35,14 +39,14 @@
 mod cache;
 mod content;
 mod error;
-mod patches;
+mod fetcher;
 mod payload;
 mod range;
 mod version;
 
 pub use content::{BadPayload, Content};
 pub use error::Error;
-pub use patches::{Config, Patches, Refresh};
+pub use fetcher::{Config, Fetcher, Patches, Published, Refresh};
 pub use payload::Payload;
 pub use range::AppRange;
 pub use version::{BadVersion, Version};

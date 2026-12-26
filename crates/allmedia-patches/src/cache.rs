@@ -1,14 +1,16 @@
-//! The two files in the cache folder: the signed file as it came, and a note
-//! of the serial numbers seen.
+//! The files in the cache folder: the signed file as it came, a note of the
+//! serial numbers seen, and the lock on both.
 
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use allmedia_signed::{KeyId, MAX_LEN, PublicKey};
+use allmedia_signed::{KeyId, Kind, MAX_LEN, PublicKey};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -20,6 +22,24 @@ const MAX_NOTE: usize = 64 * 1024;
 #[derive(Debug)]
 pub(crate) struct Cache {
     folder: PathBuf,
+    /// Its name is the first part of the names of the files.
+    kind: Kind,
+}
+
+/// The right to change the files of one kind, across all processes. The
+/// system gives it back when a process ends, however it ends.
+///
+/// The lock file is empty and stays: if it were deleted, two could hold two
+/// different files of the same name.
+#[derive(Debug)]
+pub(crate) struct Hold(File);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Closing the file is not enough on Unix: a child process that is
+        // being started has a copy of the handle for a moment.
+        let _ = self.0.unlock();
+    }
 }
 
 /// What is remembered beside the signed file.
@@ -51,23 +71,57 @@ impl Note {
         keys.iter().filter_map(seen).copied().max().unwrap_or(0)
     }
 
-    pub(crate) fn saw(&mut self, key: KeyId, serial: u64) {
+    /// Whether that is news.
+    pub(crate) fn saw(&mut self, key: KeyId, serial: u64) -> bool {
         let seen = self.seen.entry(key.to_string()).or_default();
+        let news = serial > *seen;
         *seen = serial.max(*seen);
+        news
     }
 }
 
 impl Cache {
-    pub(crate) fn new(folder: PathBuf) -> Self {
-        Self { folder }
+    pub(crate) fn new(folder: PathBuf, kind: Kind) -> Self {
+        Self { folder, kind }
+    }
+
+    fn file(&self, end: &str) -> PathBuf {
+        self.folder.join(format!("{}.{end}", self.kind))
     }
 
     fn signed(&self) -> PathBuf {
-        self.folder.join("patches.signed")
+        self.file("signed")
     }
 
     fn note(&self) -> PathBuf {
-        self.folder.join("patches.seen.json")
+        self.file("seen.json")
+    }
+
+    /// Waits for the right to change the files, and makes the folder if there
+    /// is none. Nobody has it for longer than it takes to write them.
+    ///
+    /// Reading needs no lock: each file is put in place whole, and the signed
+    /// one before the note about it.
+    pub(crate) fn hold(&self) -> Result<Hold, Error> {
+        fs::create_dir_all(&self.folder).map_err(failed(&self.folder))?;
+        let path = self.file("lock");
+        let mut options = File::options();
+        options.create(true).truncate(false).write(true);
+        let file = options.open(&path).map_err(failed(&path))?;
+        loop {
+            match file.lock() {
+                Ok(()) => break,
+                // A signal came while it waited.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // Some network drives have no locks. Newer values there are
+                // worth more than the protection.
+                Err(e) => {
+                    warn!(path = %path.display(), error = %e, "no lock on the cache");
+                    break;
+                }
+            }
+        }
+        Ok(Hold(file))
     }
 
     /// The signed file, not checked in any way. `None` if there is none.
@@ -83,32 +137,32 @@ impl Cache {
         match read(&path, MAX_NOTE) {
             Ok(None) => Note::default(),
             Ok(Some(json)) => serde_json::from_slice(&json).unwrap_or_else(|e| {
-                warn!(path = %path.display(), error = %e, "the note on patches is damaged");
+                warn!(path = %path.display(), error = %e, "the note on signed files is damaged");
                 Note::default()
             }),
             Err(e) => {
-                warn!(error = %e, "the note on patches can't be read");
+                warn!(error = %e, "the note on signed files can't be read");
                 Note::default()
             }
         }
     }
 
     pub(crate) fn write_signed(&self, bytes: &[u8]) -> Result<(), Error> {
-        self.write(&self.signed(), bytes)
+        Self::write(&self.signed(), bytes)
     }
 
     pub(crate) fn write_note(&self, note: &Note) -> Result<(), Error> {
         let path = self.note();
         let json = serde_json::to_vec(note).map_err(|e| failed(&path)(e.into()))?;
-        self.write(&path, &json)
+        Self::write(&path, &json)
     }
 
-    /// Puts a file in place whole or not at all.
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
-        fs::create_dir_all(&self.folder).map_err(failed(&self.folder))?;
-        // With the process in its name: the app and the command-line tool may
-        // both be at it.
-        let new = path.with_extension(format!("{}.new", std::process::id()));
+    /// Puts a file in place whole or not at all. The caller holds the lock.
+    fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        // A name of its own even where the system has no locks.
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let new = path.with_extension(format!("{}-{count}.new", process::id()));
         let write = || {
             let mut file = File::create(&new)?;
             file.write_all(bytes)?;

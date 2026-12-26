@@ -162,12 +162,13 @@ impl Folder {
         self.0.join("patches.seen.json")
     }
 
-    /// Every file and what is in it.
+    /// Every file and what is in it, except the locks.
     pub fn content(&self) -> Vec<(PathBuf, Vec<u8>)> {
         let mut files: Vec<_> = fs::read_dir(&self.0)
             .expect("the cache folder")
-            .map(|entry| {
-                let path = entry.expect("an entry").path();
+            .map(|entry| entry.expect("an entry").path())
+            .filter(|path| path.extension().is_none_or(|end| end != "lock"))
+            .map(|path| {
                 let content = fs::read(&path).expect("a file");
                 (path, content)
             })
@@ -203,7 +204,7 @@ pub fn start(source: &Url, folder: &Folder, keys: &[&SigningKey]) -> Patches {
 pub fn doc_id(patches: &Patches) -> String {
     let default = "the default";
     patches
-        .current()
+        .values()
         .str("instagram", "doc_id", default)
         .to_owned()
 }
