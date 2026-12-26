@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle, JobId, JobState, JobView};
 use allmedia_extract::ExtractError;
-use allmedia_testkit::{Server, ServerConfig, body_salted, serve};
+use allmedia_testkit::{Page, Server, ServerConfig, body_salted, serve, serve_pages};
 use support::{av::*, *};
 
 /// Long enough for [`hold_back`] with one connection.
@@ -104,6 +104,31 @@ impl Setup {
         self.core.pause(id).await.unwrap();
         wait_for(&self.core, id, "pause", is(JobState::Paused)).await
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_whose_link_has_no_name_gets_the_ending_of_its_type() {
+    let base = serve_pages(vec![
+        Page::new("/1001", "image/png", b"\x89PNG\r\n\x1a\n...".as_slice()),
+        Page::new("/", "application/pdf", "%PDF-1.7 ..."),
+        Page::new("/2002", "application/octet-stream", "anything"),
+    ])
+    .await;
+    let dir = temp_dir("names-of-types");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    for (path, name) in [
+        ("/1001", "1001.png"),
+        ("/", "download.pdf"),
+        ("/2002", "2002"),
+    ] {
+        let request = AddRequest::new(format!("{base}{path}"));
+        let id = core.add(request).await.unwrap();
+        let job = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        assert_eq!(job.name, name, "{path}");
+    }
+    let files = files_in(&dir.join("downloads"));
+    assert_eq!(files, ["1001.png", "2002", "download.pdf"]);
+    core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
