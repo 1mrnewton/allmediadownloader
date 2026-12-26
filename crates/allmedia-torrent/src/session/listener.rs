@@ -28,8 +28,11 @@ const MOST_WAITING_PER_IP: usize = 8;
 /// that there are too many open files.
 const PAUSE: Duration = Duration::from_millis(200);
 
-/// What our side of every connection can do.
-pub(super) const OFFERED: Reserved = Reserved::NONE.with_fast().with_extension_protocol();
+/// What our side of a connection can do.
+pub(super) fn offered(has_dht: bool) -> Reserved {
+    let offered = Reserved::NONE.with_fast().with_extension_protocol();
+    if has_dht { offered.with_dht() } else { offered }
+}
 
 /// Somebody who has connected and asked for a torrent.
 #[derive(Debug)]
@@ -45,9 +48,17 @@ pub(super) struct Arrival {
 #[derive(Debug)]
 struct Entry {
     arrivals: mpsc::Sender<Arrival>,
-    /// False while the torrent wants nobody.
-    is_open: Arc<AtomicBool>,
+    sign: Arc<Sign>,
     handle: TorrentHandle,
+}
+
+/// What a torrent lets the listener know.
+#[derive(Debug, Default)]
+struct Sign {
+    /// False while the torrent wants nobody.
+    is_open: AtomicBool,
+    /// Peers are told that we have a DHT node.
+    has_dht: AtomicBool,
 }
 
 /// The torrents of a session, by info-hash.
@@ -71,17 +82,17 @@ impl Torrents {
         if entries.contains_key(&info_hash) {
             return None;
         }
-        let is_open = Arc::new(AtomicBool::new(false));
+        let sign = Arc::<Sign>::default();
         let entry = Entry {
             arrivals,
-            is_open: is_open.clone(),
+            sign: sign.clone(),
             handle,
         };
         entries.insert(info_hash, entry);
         Some(Place {
             torrents: self.clone(),
             info_hash,
-            is_open,
+            sign,
         })
     }
 
@@ -98,14 +109,14 @@ impl Torrents {
             .collect()
     }
 
-    /// Where to send those who ask for a torrent, if it wants them.
-    fn door(&self, info_hash: InfoHash) -> Option<mpsc::Sender<Arrival>> {
+    /// Where to send those who ask for a torrent, if it wants them, and what
+    /// we can do.
+    fn door(&self, info_hash: InfoHash) -> Option<(mpsc::Sender<Arrival>, Reserved)> {
         let entries = self.lock();
-        let entry = entries.get(&info_hash)?;
-        entry
-            .is_open
-            .load(Ordering::Relaxed)
-            .then(|| entry.arrivals.clone())
+        let Entry { arrivals, sign, .. } = entries.get(&info_hash)?;
+        let offered = offered(sign.has_dht.load(Ordering::Relaxed));
+        let is_open = sign.is_open.load(Ordering::Relaxed);
+        is_open.then(|| (arrivals.clone(), offered))
     }
 }
 
@@ -115,13 +126,18 @@ impl Torrents {
 pub(super) struct Place {
     torrents: Arc<Torrents>,
     info_hash: InfoHash,
-    is_open: Arc<AtomicBool>,
+    sign: Arc<Sign>,
 }
 
 impl Place {
     /// Says whether peers may connect.
     pub(super) fn open(&self, is_open: bool) {
-        self.is_open.store(is_open, Ordering::Relaxed);
+        self.sign.is_open.store(is_open, Ordering::Relaxed);
+    }
+
+    /// Says whether peers are told that we have a DHT node.
+    pub(super) fn show_dht(&self, has_dht: bool) {
+        self.sign.has_dht.store(has_dht, Ordering::Relaxed);
     }
 }
 
@@ -193,9 +209,10 @@ async fn greet(
         // The place is taken before we answer, so that a peer that is
         // answered has one.
         let permit = connections.try_acquire_owned().ok()?;
-        door = Some((torrents.door(info_hash)?, permit));
+        let (arrivals, reserved) = torrents.door(info_hash)?;
+        door = Some((arrivals, permit));
         Some(Handshake {
-            reserved: OFFERED,
+            reserved,
             info_hash,
             peer_id,
         })

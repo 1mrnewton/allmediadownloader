@@ -11,6 +11,11 @@ BitTorrent, written from scratch. So far:
 - **`peer`**: the peer wire protocol (BEP 3) with the fast extension (BEP 6),
   the extension protocol (BEP 10) and metadata exchange (BEP 9), as messages
   and state without sockets.
+- **`metadata`**: getting the info dictionary of a magnet link from peers, and
+  giving it to others, whatever some of them send.
+- **`pex`**: peers that tell each other of peers (BEP 11).
+- **`dht`**: the distributed hash table (BEP 5), which finds peers without a
+  tracker.
 - **`picker`**: which block to ask which peer for.
 - **`storage`**: pieces on disk. Which part of which file a block belongs to,
   writing and reading blocks, checking pieces against their hashes, and
@@ -23,7 +28,7 @@ BitTorrent, written from scratch. So far:
 | Feature | What it adds | Dependencies |
 |---|---|---|
 | none | Formats and messages as plain data, and the storage | `ring`, for SHA-1 and random numbers; `icu_normalizer`, to compare file names |
-| `net` (on by default) | `session::Session`, which downloads and seeds; `tracker::Announcer`, which talks to trackers | `allmedia-net`, `tokio`, `tracing` |
+| `net` (on by default) | `session::Session`, which downloads and seeds; `tracker::Announcer`, which talks to trackers; `dht::Dht`, a node on a UDP socket | `allmedia-net`, `tokio`, `tracing` |
 
 Without `net` nothing opens a socket and nothing needs an async runtime, so it
 runs the same in sync code and under any runtime. `storage` reads and writes
@@ -74,6 +79,8 @@ async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
   `set_seed_limit` and `add_peers` change a torrent while it runs; `peers`,
   `trackers` and `pieces` give its details. The torrent goes on without a
   handle, and `Session::get` gives a new one.
+- **Magnet links.** `TorrentRequest::magnet` adds a torrent of which only the
+  link is known; the next section is about them.
 - **States.** `Checking`, then `Downloading`, then `Seeding`; `Paused`,
   `Failed` and `Stopped`. A torrent fails when its disk does. `resume` then
   looks at the files again and goes on.
@@ -82,16 +89,70 @@ async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 - **Starting again.** With the state of the last run only files that have
   changed since are read. Without it all of them are. Either way no piece that
   is on the disk and good is downloaded again.
-- **Peers** come from the trackers, by connecting to the session, and from
-  `add_peers`, which takes those found in any other way and is told who found
-  them. A private torrent takes none from the DHT or from other peers.
+- **Peers** come from the trackers, the DHT, other peers (peer exchange), by
+  connecting to the session, and from `add_peers`. `peers` says of each who
+  named it, and `trackers` has a line for the DHT.
+- **Private torrents** use their trackers and what the caller names, and
+  nothing else: no DHT, no exchange. One without a tracker is refused.
 - **Speed limits.** `TorrentRequest::down` and `up` take a `Throttle`: one
   function that waits until so many bytes may pass. One limiter can stand
   behind many torrents. What the protocol adds to the files counts as well.
 - **The end.** `stop` closes the connections, writes what has arrived, flushes
   the files and tells the trackers, for which it waits three seconds at most.
   Dropping the `Session` breaks everything off at once. In both cases no task
-  is left.
+  is left. `Session::stop` gives what to keep: the state of each torrent, and
+  the known nodes of the DHT.
+
+### Magnet links
+
+```rust
+use allmedia_torrent::picker::Priority;
+use allmedia_torrent::session::{Session, TorrentRequest};
+use allmedia_torrent::storage::{DiskStorage, Selection};
+
+async fn add(session: &Session, link: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = session.add(TorrentRequest::magnet(link.parse()?))?;
+    // Peers are asked what is in it, for as long as it takes.
+    let metainfo = handle.details().await?;
+    // With this file the next run need not ask again.
+    std::fs::write("some.torrent", metainfo.to_bytes())?;
+
+    // Nothing is written before this.
+    let info = metainfo.info();
+    let storage = DiskStorage::open("Downloads", info, Selection::all())?;
+    let mut files = vec![Priority::Skip; info.files().len()];
+    files[0] = Priority::Normal;
+    handle.choose(storage, files).await?;
+    Ok(())
+}
+```
+
+- The state is `GettingDetails`, which says whether there are peers, whether
+  any of them has the details, and how many per cent are here. There is no time
+  limit; `stop` ends it. Then it is `WaitingForChoice`, without connections.
+- `TorrentRequest::magnet_into(link, folder)` starts by itself when the details
+  are here.
+- The trackers and the peers in the link are used, 50 of those peers at most.
+- The details count when their SHA-1 is the name in the link. Whoever sent
+  something false is treated like one that sent a bad piece.
+- When they are here all connections are closed, and the same peers are dialled
+  again. Peers say at the start of a connection which pieces they have, and we
+  do too; and only now is it known whether the torrent is private.
+
+### The DHT
+
+`SessionConfig::dht` is `Some` by default, with no node to join by, so it leads
+nowhere until the caller names some (`dht::WELL_KNOWN_BOOTSTRAP` has those that
+clients use) or a peer tells of its own. Hand over `SessionState::dht` or
+`Session::dht_state()` of the last run as `DhtSettings::saved`, and the nodes to
+join by are asked only if too few of the old ones answer. The node uses the UDP
+port with the number of the TCP port; if somebody else has it, another one. It
+speaks IPv4 only.
+
+Each torrent that is not private searches at its start, every 15 minutes, and at
+once when it has nobody to talk to. While it stays alone the pauses grow from 10
+seconds to those 15 minutes, also when the DHT names peers and none of them is
+there any more. Each search also makes us known.
 
 ### How it is built
 
@@ -110,7 +171,14 @@ Whatever is slow makes the others wait instead of filling the memory:
 | Bytes of blocks between the disk and one peer | 256 KiB |
 | Disk jobs of a session, and of a torrent | 8 and 4 |
 | Torrents whose files are looked through at the start, at the same time | 4, beside the disk jobs |
-| Addresses of peers kept for a torrent | 2 000. A tracker or the caller always gets one in ahead of those that peers claim to listen at, of which 5 are dialled at a time |
+| Addresses of peers kept for a torrent | 2 000. Of these 400 at most from the DHT, 300 that peers claim to listen at, and 200 from other peers. A tracker or the caller always gets one in ahead of those |
+| Attempts to connect at the same time, for a torrent | 20, and 5 to addresses that peers claim to listen at |
+| Attempts to reach an address, in a row | 10; 3 if the DHT named it, 1 if a peer did |
+| Addresses from other peers that wait to be dialled | 50 |
+| Addresses without anybody there that one IP address may name, as long as the torrent runs | 50, and 10 more for each at which there was somebody. Then those that wait are forgotten |
+| Addresses banned by a session | 10 000, then the oldest is forgotten |
+| Memory for the details of a magnet link | 32 MiB, for the largest there may be |
+| Details given to a peer | four times the whole, for each connection |
 
 The first line, the disk queue, the number of jobs and all times are in
 `SessionConfig`.
@@ -118,11 +186,16 @@ The first line, the disk queue, the number of jobs and all times are in
 ### Peers that misbehave
 
 - A piece counts only when its hash is right. The peer that is found to have
-  sent a bad one, and any that breaks the protocol, is cut off and its address
-  not dialled again. If it had connected to us, that is every address at which
-  a peer of this name was found on the same IP address, before or after. After
-  three such peers from one IP address nobody is let in from there for 5
-  seconds, and twice as long each further time, up to an hour.
+  sent a bad one, and any that breaks the protocol, is cut off. The address
+  where it was found is banned as long as the session runs: it is not dialled
+  for any torrent, whoever names it, and a peer that connects and says that it
+  listens there is sent away. If it had connected to us, its name is banned on
+  that IP address, before or after.
+- The same IP address with another port is not banned. A household, a school or
+  all customers of a mobile network can share one address, and each client there
+  has its own port. But after three such peers from one IP address nobody is let
+  in from there for 5 seconds, and twice as long each further time, up to an
+  hour.
 - A peer that connects to us can say that it listens at any port. That counts
   only until a tracker, the caller, the DHT or another peer names the same
   address: then the address is dialled like a new one, whatever the peer that
@@ -132,13 +205,15 @@ The first line, the disk queue, the number of jobs and all times are in
   gets nothing from us, except on trial.
 - An address that leads nowhere is dialled again after 15 seconds, then 30,
   60 and so on, and forgotten after ten times.
+- Made-up addresses from the DHT and from other peers cost a few attempts and a
+  share of the list; see the table. Whoever names many at which nobody is
+  stops being heard.
 - A peer that was of no use for 20 seconds makes room if others wait.
 - Whoever asks for a torrent that is not there, or that is paused, gets no
   answer.
 
-Not done yet: magnet links, the DHT, peer exchange and web seeds are not
-joined to a session. Only TCP is spoken, connections are not encrypted, and no
-router is asked to open the port.
+Not done yet: web seeds are not joined to a session. Only TCP is spoken,
+connections are not encrypted, and no router is asked to open the port.
 
 ## bencode
 
@@ -507,10 +582,12 @@ cargo run -p allmedia-torrent --example tracker-announce -- some.torrent
 ```
 
 `torrent-get` downloads it into a folder. A second start goes on where the
-first one ended, and with `--seed` it gives to others until Return is pressed:
+first one ended, and with `--seed` it gives to others until Return is pressed.
+`--file <number>` chooses one of its files, and `--no-dht` does without the DHT:
 
 ```text
 cargo run --release -p allmedia-torrent --example torrent-get -- some.torrent Downloads
+cargo run --release -p allmedia-torrent --example torrent-get -- "magnet:?xt=urn:btih:..." Downloads
 ```
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
