@@ -214,7 +214,7 @@ mod tests {
         for n in 0..STATES {
             let now = start + Duration::from_millis(n * 10 + 3);
             if let Some(due) = timer.take_if(|due| *due <= now) {
-                timer = pace.flush(due).map(|wait| due + wait);
+                assert_eq!(pace.flush(due), None, "its time had come");
                 note(&pace, due);
             }
             timer = pace.set(&state(n), now).map(|wait| now + wait);

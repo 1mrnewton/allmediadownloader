@@ -212,7 +212,13 @@ mod tests {
     ];
 
     fn alpha(picture: &Picture) -> Vec<u8> {
-        picture.rgba.chunks_exact(4).map(|pixel| pixel[3]).collect()
+        picture
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect()
     }
 
     /// `.` nothing, `-` the track, `#` solid, `+` the edge of the dot.
@@ -385,13 +391,20 @@ mod tests {
                 assert!(
                     template
                         .rgba
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .all(|pixel| pixel[..3] == [0, 0, 0])
                 );
                 for ink in [Ink::OnDark, Ink::OnLight] {
                     let picture = draw(kind, ink, size);
                     assert_eq!(alpha(&picture), alpha(&template));
-                    let seen = picture.rgba.chunks_exact(4).filter(|pixel| pixel[3] > 0);
+                    let seen = picture
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|pixel| pixel[3] > 0);
                     assert!(seen.into_iter().all(|pixel| pixel[..3] == ink.rgb()));
                 }
             }
