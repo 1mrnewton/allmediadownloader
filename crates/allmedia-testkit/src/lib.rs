@@ -4,7 +4,8 @@
 //! - [`serve`]: a file server with `Range` support that can be told, while a
 //!   download runs, to throttle, drop connections, change or replace its
 //!   file, expire its link, redirect, ask for a password, and cap
-//!   connections. It can serve several files at once, also one of unknown
+//!   connections. A [`Gate`] holds transfers part-way until the test has
+//!   done what has to happen in the middle of a download. It can serve several files at once, also one of unknown
 //!   length, counts connections and bytes per path, and records every
 //!   request it receives.
 //! - [`serve_pages`] and [`serve_pages_logged`]: fixed responses by path, for
@@ -27,6 +28,7 @@ use allmedia_net::Url;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::watch,
 };
 
 /// Deterministic test content: byte `i` is `(i * 31 + 7) % 251`.
@@ -159,6 +161,8 @@ pub struct State {
     /// Goes up on [`Server::cut_connections`]; a transfer that started in an
     /// earlier epoch is cut.
     epoch: AtomicU64,
+    /// Where transfers are held ([`Server::hold`]).
+    gates: Mutex<Vec<Gate>>,
 }
 
 /// A file served besides the main one.
@@ -169,6 +173,62 @@ struct ExtraFile {
     /// Sent as a stream of unknown length: no `Content-Length`, no ranges,
     /// the end of the connection is the end of the file.
     stream: bool,
+}
+
+/// Holds transfers part-way until the test opens it: see [`Server::hold`].
+/// Clones are the same gate. Dropping it does not open it.
+#[derive(Clone)]
+pub struct Gate {
+    path: String,
+    /// Only transfers that start at the first byte of the file.
+    first_only: bool,
+    after: u64,
+    at: Arc<watch::Sender<AtGate>>,
+}
+
+#[derive(Default)]
+struct AtGate {
+    open: bool,
+    held: usize,
+}
+
+impl Gate {
+    /// Lets the transfers it holds go on, and all that come later. What the
+    /// test changed before (an expired link, a cut) meets them first: they
+    /// send nothing more under the old conditions.
+    pub fn open(&self) {
+        self.at.send_modify(|at| at.open = true);
+    }
+
+    /// Transfers it holds at this moment. One whose client has gone away is
+    /// still held: the server notices when it writes again.
+    pub fn held(&self) -> usize {
+        self.at.borrow().held
+    }
+
+    /// Waits until it holds so many transfers, however long that takes. What
+    /// they sent before is on its way to the client, which may not have read
+    /// it yet.
+    pub async fn holds(&self, transfers: usize) {
+        let mut at = self.at.subscribe();
+        let _ = at.wait_for(|at| at.held >= transfers).await;
+    }
+
+    /// Whether it stops a transfer on `path` that starts at byte `start`,
+    /// has sent `sent` bytes, and would send `next` more.
+    fn stops(&self, path: &str, start: usize, sent: usize, next: usize) -> bool {
+        self.path == path
+            && (start == 0 || !self.first_only)
+            && (sent + next) as u64 > self.after
+            && !self.at.borrow().open
+    }
+
+    async fn wait(&self) {
+        let mut at = self.at.subscribe();
+        self.at.send_modify(|at| at.held += 1);
+        let _ = at.wait_for(|at| at.open).await;
+        self.at.send_modify(|at| at.held -= 1);
+    }
 }
 
 /// What one path has served.
@@ -203,6 +263,22 @@ impl State {
     /// read all of them yet: a socket buffers.
     pub fn bytes_served_on(&self, path: &str) -> u64 {
         self.stats(path).bytes_served.load(Ordering::SeqCst)
+    }
+
+    /// A gate that stops this transfer before its next piece.
+    fn gate(
+        &self,
+        path: &str,
+        start: usize,
+        sent: usize,
+        next: usize,
+        probe: bool,
+    ) -> Option<Gate> {
+        let gates = self.gates.lock().unwrap();
+        gates
+            .iter()
+            .find(|gate| !probe && gate.stops(path, start, sent, next))
+            .cloned()
     }
 
     fn stats(&self, path: &str) -> Arc<PathStats> {
@@ -346,6 +422,33 @@ impl Server {
         let mut delays = self.state.delays.lock().unwrap();
         delays.retain(|(p, _)| p != path);
         delays.push((path.to_owned(), delay.as_millis() as u64));
+    }
+
+    /// Holds every transfer on `path` before it has sent more than `after`
+    /// bytes (it sends whole pieces of 16 KiB), until the test opens the
+    /// [`Gate`]. For whatever a test does in the middle of a download: with a
+    /// gate the download can't be over before, however slow the test is. The
+    /// 1-byte probe is not held. Transfers can meet several gates; they go
+    /// on when all of them are open.
+    pub fn hold(&self, path: &str, after: u64) -> Gate {
+        self.add_gate(path, after, false)
+    }
+
+    /// Like [`Server::hold`], for the transfers that start at the first byte
+    /// of the file: one connection that is slower than the others.
+    pub fn hold_first(&self, path: &str, after: u64) -> Gate {
+        self.add_gate(path, after, true)
+    }
+
+    fn add_gate(&self, path: &str, after: u64, first_only: bool) -> Gate {
+        let gate = Gate {
+            path: path.to_owned(),
+            first_only,
+            after,
+            at: Arc::default(),
+        };
+        self.state.gates.lock().unwrap().push(gate.clone());
+        gate
     }
 
     /// Replaces the main file, as when a site publishes a new version on the
@@ -603,6 +706,8 @@ async fn handle(
         epoch,
         ranged,
         slow,
+        start,
+        is_probe: ranged && is_probe,
     };
     let result = stream_body(&mut socket, &state, slice, transfer).await;
     state.active.fetch_sub(1, Ordering::SeqCst);
@@ -654,6 +759,9 @@ struct Transfer<'a> {
     epoch: u64,
     ranged: bool,
     slow: bool,
+    /// The offset in the file of the first byte sent.
+    start: usize,
+    is_probe: bool,
 }
 
 async fn stream_body(
@@ -669,6 +777,8 @@ async fn stream_body(
         epoch,
         ranged,
         slow,
+        start,
+        is_probe,
     } = transfer;
     let cut_at = if ranged && take_one(&state.drops_left) {
         Some(state.drop_after.load(Ordering::SeqCst))
@@ -678,6 +788,11 @@ async fn stream_body(
 
     let mut sent = 0;
     for piece in slice.chunks(16 * 1024) {
+        // Before the looks at what has changed: that is what a test does
+        // while it holds a transfer.
+        while let Some(gate) = state.gate(path, start, sent, piece.len(), is_probe) {
+            gate.wait().await;
+        }
         if expires_with.is_some_and(|path| *state.valid_path.lock().unwrap() != path)
             && !state.expired_run_on.load(Ordering::SeqCst)
         {

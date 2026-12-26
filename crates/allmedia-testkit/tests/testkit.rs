@@ -223,12 +223,10 @@ async fn a_stream_has_no_length_and_no_ranges() {
 
 #[tokio::test]
 async fn connections_and_bytes_are_counted_per_path() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(256 * 1024)
-    })
-    .await;
+    let server = serve(ServerConfig::new(256 * 1024)).await;
     server.add_file("/other.bin", 256 * 1024, "\"other\"");
+    let gate = server.hold("/file.bin", 16 * 1024);
+    let _other = server.hold("/other.bin", 16 * 1024);
     let net = net();
 
     let mut main = Vec::new();
@@ -252,6 +250,7 @@ async fn connections_and_bytes_are_counted_per_path() {
 
     // Closed connections leave the count once the server writes again.
     drop(main);
+    gate.open();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while server.state.active_on("/file.bin") > 0 {
         assert!(std::time::Instant::now() < deadline, "still counted");
@@ -263,11 +262,8 @@ async fn connections_and_bytes_are_counted_per_path() {
 
 #[tokio::test]
 async fn connections_beyond_the_cap_get_the_chosen_status() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(5),
-        ..ServerConfig::new(256 * 1024)
-    })
-    .await;
+    let server = serve(ServerConfig::new(256 * 1024)).await;
+    let gate = server.hold("/file.bin", 16 * 1024);
     server.state.max_conns.store(1, Ordering::SeqCst);
     let net = net();
     let whole = || net.get(server.url()).header("Range", "bytes=0-");
@@ -289,6 +285,7 @@ async fn connections_beyond_the_cap_get_the_chosen_status() {
 
     // A closed connection frees its place.
     drop(first);
+    gate.open();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while net.send_builder(whole()).await.is_err() {
         assert!(std::time::Instant::now() < deadline, "still refused");
@@ -298,23 +295,21 @@ async fn connections_beyond_the_cap_get_the_chosen_status() {
 
 #[tokio::test]
 async fn an_expired_link_can_let_open_transfers_run_on() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(2),
-        ..ServerConfig::new(512 * 1024)
-    })
-    .await;
+    let server = serve(ServerConfig::new(512 * 1024)).await;
     let net = net();
     let old = server.url();
     for (run_on, status) in [(true, 410), (false, 403)] {
         *server.state.valid_path.lock().unwrap() = old.path().into();
         server.state.expired_run_on.store(run_on, Ordering::SeqCst);
         server.state.expired_status.store(status, Ordering::SeqCst);
+        let gate = server.hold("/file.bin", 16 * 1024);
         let mut open = net.send_builder(net.get(old.clone())).await.unwrap();
         open.chunk().await.unwrap();
         *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
 
         let refused = net.send_builder(net.get(old.clone())).await.unwrap_err();
         assert_eq!(refused.status().unwrap(), status);
+        gate.open();
         assert_eq!(open.bytes().await.is_ok(), run_on);
     }
 }
@@ -356,18 +351,95 @@ async fn one_path_can_be_throttled_on_its_own() {
     assert_eq!(res.bytes().await.unwrap(), server.body[..]);
 }
 
+/// Reads the body until so many bytes are there.
+async fn read(res: &mut allmedia_net::NetResponse, bytes: usize) -> Vec<u8> {
+    let mut got = Vec::new();
+    while got.len() < bytes {
+        got.extend_from_slice(&res.chunk().await.unwrap().expect("more to come"));
+    }
+    got
+}
+
+#[tokio::test]
+async fn a_gate_holds_every_transfer_on_its_path_until_it_is_opened() {
+    const LEN: usize = 200 * 1024;
+    const AFTER: usize = 32 * 1024;
+    let server = serve(ServerConfig::new(LEN)).await;
+    let other = server.add_file("/other.bin", LEN, "\"other\"");
+    // Not a multiple of the pieces: no more than that is sent.
+    let gate = server.hold("/file.bin", AFTER as u64 + 5000);
+    let net = net();
+
+    // The probe, a transfer that ends before the gate, and another path.
+    let probe = net.get(server.url()).header("Range", "bytes=0-0");
+    let probe = net.send_builder(probe).await.unwrap();
+    assert_eq!(probe.bytes().await.unwrap(), server.body[..1]);
+    let short = ranged(&net, server.url(), None).await;
+    assert_eq!(short.bytes().await.unwrap(), server.body[5..10]);
+    let free = net.get(server.url_for("/other.bin"));
+    let free = net.send_builder(free).await.unwrap();
+    assert_eq!(free.bytes().await.unwrap(), other[..]);
+    assert_eq!(gate.held(), 0);
+
+    let mut whole = net.send_builder(net.get(server.url())).await.unwrap();
+    let part = net.get(server.url()).header("Range", "bytes=1000-");
+    let mut part = net.send_builder(part).await.unwrap();
+    gate.holds(2).await;
+    assert_eq!(gate.held(), 2);
+    // The probe, the short one, and the two that are held.
+    let sent = 1 + 5 + 2 * AFTER as u64;
+    assert_eq!(server.state.bytes_served_on("/file.bin"), sent);
+    assert_eq!(server.state.active_on("/file.bin"), 2);
+
+    // Everything sent so far can be read, and after that the rest.
+    let mut got = [read(&mut whole, AFTER).await, read(&mut part, AFTER).await];
+    assert_eq!([got[0].len(), got[1].len()], [AFTER, AFTER]);
+    gate.open();
+    got[0].extend_from_slice(&whole.bytes().await.unwrap());
+    got[1].extend_from_slice(&part.bytes().await.unwrap());
+    assert!(got[0] == server.body[..] && got[1] == server.body[1000..]);
+    assert_eq!(gate.held(), 0);
+    // It stays open.
+    let later = net.send_builder(net.get(server.url())).await.unwrap();
+    assert_eq!(later.bytes().await.unwrap(), server.body[..]);
+}
+
+#[tokio::test]
+async fn a_transfer_held_by_two_gates_needs_both_and_meets_what_changed_meanwhile() {
+    let server = serve(ServerConfig::new(256 * 1024)).await;
+    let (first, all) = (
+        server.hold_first("/file.bin", 16 * 1024),
+        server.hold("/file.bin", 16 * 1024),
+    );
+    let net = net();
+    let part = |range: &str| net.get(server.url()).header("Range", range);
+    let slow = net.send_builder(part("bytes=0-")).await.unwrap();
+    let fast = net.send_builder(part("bytes=65536-")).await.unwrap();
+    tokio::join!(first.holds(1), all.holds(1));
+
+    all.open();
+    assert_eq!(fast.bytes().await.unwrap(), server.body[65536..]);
+    assert_eq!(first.held(), 1);
+    assert_eq!(server.state.active_on("/file.bin"), 1);
+
+    // The link expires while it is held: it gets not one byte more.
+    let sent = server.state.bytes_served_on("/file.bin");
+    *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
+    first.open();
+    assert!(slow.bytes().await.is_err(), "cut off");
+    assert_eq!(server.state.bytes_served_on("/file.bin"), sent);
+}
+
 #[tokio::test]
 async fn replacing_the_main_file_cuts_open_transfers() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(64 * 1024)
-    })
-    .await;
+    let server = serve(ServerConfig::new(64 * 1024)).await;
+    let gate = server.hold("/file.bin", 16 * 1024);
     let net = net();
 
     let mut res = net.send_builder(net.get(server.url())).await.unwrap();
     let first = res.chunk().await.unwrap().unwrap();
     let new = server.replace_file(1000, "\"v2\"");
+    gate.open();
     let mut got = first.len();
     let cut = loop {
         match res.chunk().await {
