@@ -84,14 +84,10 @@ impl Extractor for Generic {
                 None
             };
             if let Some((page_url, text)) = &page
-                && drm::is_manifest_type(&ext_from_url(page_url).unwrap_or_default(), "")
-                && drm::is_manifest(text)
+                && names_a_manifest(page_url)
+                && let Some(info) = misnamed_manifest(cx, page_url, text).await?
             {
-                // A manifest the server calls a web page.
-                let info = direct(page_url, "", None);
-                let reply = Ok((page_url.clone(), text.clone()));
-                let info = direct_stream(cx, info, reply).await?;
-                return Ok(Extraction::Media(Box::new(info)));
+                return Ok(Extraction::Media(info));
             }
             if names_media_or_picture(url)
                 && let Some(info) = ask_for_file(cx, url).await?
@@ -151,7 +147,8 @@ async fn read_file(cx: &ExtractCx, response: NetResponse) -> Result<Answer, Extr
 /// whoever takes pages, as a browser does, and send it to everyone else.
 ///
 /// `None` if there is only the page, or an answer that cannot be the file: a
-/// message about an error, or data for a script.
+/// message about an error, or data for a script. A manifest is text as well,
+/// and servers that don't know its type call it so; there the text decides.
 async fn ask_for_file(cx: &ExtractCx, url: &Url) -> Result<Option<Box<MediaInfo>>, ExtractError> {
     let response = match cx.get(url, &[("Accept", "*/*")]).await {
         Ok(response) => response,
@@ -164,6 +161,15 @@ async fn ask_for_file(cx: &ExtractCx, url: &Url) -> Result<Option<Box<MediaInfo>
         debug!(%url, mime = mime_of(&response), "no file behind the page");
         return Ok(None);
     }
+    if names_a_manifest(url) && !is_media_mime(mime_of(&response)) {
+        return match cx.read_text(response).await {
+            Ok((at, text)) => misnamed_manifest(cx, &at, &text).await,
+            Err(error) => {
+                debug!(%url, %error, "no file behind the page");
+                Ok(None)
+            }
+        };
+    }
     Ok(match read_file(cx, response).await? {
         Answer::File(info) => Some(info),
         Answer::Page(_) => None,
@@ -174,9 +180,15 @@ async fn ask_for_file(cx: &ExtractCx, url: &Url) -> Result<Option<Box<MediaInfo>
 fn may_be_file(url: &Url, mime: &str) -> bool {
     let essence = mime.split(';').next().unwrap_or_default().trim();
     let essence = essence.to_ascii_lowercase();
-    // Said of a file whose type the server does not know: also `binary/...`.
-    let is_any = essence.is_empty() || essence.ends_with("/octet-stream");
+    // Said of a file whose type the server does not know, also `binary/...`,
+    // or that it wants saved: `application/force-download`, `.../x-download`.
+    let is_any =
+        essence.is_empty() || essence.ends_with("octet-stream") || essence.ends_with("download");
+    // Said of a manifest whose type it does not know.
+    let is_text = essence.starts_with("text/") || essence.ends_with("xml");
+    let is_page = essence.contains("html");
     is_any
+        || (is_text && !is_page && names_a_manifest(url))
         || is_media_mime(&essence)
         || matches!(essence.as_str(), "application/mp4" | "application/ogg")
         // For a video it is only its poster.
@@ -278,6 +290,26 @@ async fn direct_stream(
         list.add_stream(found, offer);
     }
     list.into_media(info)
+}
+
+/// The stream of a manifest that the server calls something else. `None` if
+/// the text is no manifest.
+async fn misnamed_manifest(
+    cx: &ExtractCx,
+    url: &Url,
+    text: &str,
+) -> Result<Option<Box<MediaInfo>>, ExtractError> {
+    if !drm::is_manifest(text) {
+        return Ok(None);
+    }
+    let mime = if drm::is_hls(text) {
+        "application/vnd.apple.mpegurl"
+    } else {
+        "application/dash+xml"
+    };
+    let reply = Ok((url.clone(), text.to_owned()));
+    let info = direct_stream(cx, direct(url, mime, None), reply).await?;
+    Ok(Some(Box::new(info)))
 }
 
 /// The formats of a page while its manifests are read.
@@ -392,6 +424,11 @@ fn names_a_file(url: &Url) -> bool {
     })
 }
 
+/// Whether the link ends like a stream manifest.
+fn names_a_manifest(url: &Url) -> bool {
+    drm::is_manifest_type(&ext_from_url(url).unwrap_or_default(), "")
+}
+
 /// Whether the link ends like a picture or a media file.
 fn names_media_or_picture(url: &Url) -> bool {
     media_ext(url).is_some()
@@ -502,6 +539,21 @@ mod tests {
             ("a.png", "image/webp", true),
             ("a.m3u8", "application/vnd.apple.mpegurl", true),
             ("a.mpd", "application/dash+xml", true),
+            // The server wants it saved, whatever it is.
+            ("a.mp4", "application/force-download", true),
+            ("a.mp4", "application/x-force-download", true),
+            ("a.mp3", "Application/X-Download; charset=utf-8", true),
+            ("a.jpg", "application/download", true),
+            ("a.mp4", "application/x-octet-stream", true),
+            // It does not know the type, only that this is text or XML.
+            ("a.mpd", "text/xml", true),
+            ("a.mpd", "application/xml; charset=utf-8", true),
+            ("a.m3u8", "text/plain; charset=utf-8", true),
+            ("a.mpd?token=1", "text/plain", true),
+            ("a.m3u8", "text/html", false),
+            ("a.mpd", "application/xhtml+xml", false),
+            ("a.mpd", "application/json", false),
+            ("a.mp4", "text/xml", false),
             ("a.mp4", "image/jpeg", false),
             ("a.mp4", "application/json", false),
             ("a.webm", "text/plain; charset=utf-8", false),
