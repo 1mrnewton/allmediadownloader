@@ -24,8 +24,8 @@ trap {
 
 # THE OWNER'S SIGNATURE GOES HERE, or into the environment as SIGN_COMMAND: a
 # program or a script that signs, in its place, the file whose path it is
-# given. Without one nothing is signed, and Windows warns whoever starts the
-# installer.
+# given. Without one nothing is signed, and Windows warns whoever downloads
+# the installer.
 $SignCommand = ''
 
 # What Windows may offer the app for: the names of files in opens\, with
