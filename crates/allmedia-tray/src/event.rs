@@ -61,6 +61,7 @@ static WIRE: Mutex<Option<Wire>> = Mutex::new(None);
 struct Wire {
     events: mpsc::UnboundedSender<TrayEvent>,
     /// Items the system ticked or unticked by itself when they were clicked.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     toggled: Vec<ItemId>,
 }
 

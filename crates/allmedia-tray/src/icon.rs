@@ -21,6 +21,7 @@ const DOT: f64 = 4.0;
 
 /// What the icon is drawn for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(dead_code, reason = "no system needs all of them")]
 pub(crate) enum Ink {
     /// Black with alpha. macOS colours it to suit the menu bar.
     Template,
@@ -55,6 +56,19 @@ impl Look {
             .map(|size| draw(kind, self.ink, *size))
             .collect()
     }
+}
+
+/// The size of the icon on a screen with this many pixels to a point: 16 at
+/// one, 32 at two, and the steps Windows has between and above.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn size_at(scale: f32) -> &'static [u32] {
+    const SIZES: [u32; 8] = [16, 20, 24, 28, 32, 40, 48, 64];
+    let wanted = (16.0 * scale).round() as u32;
+    let at = SIZES
+        .iter()
+        .position(|size| *size >= wanted)
+        .unwrap_or(SIZES.len() - 1);
+    &SIZES[at..=at]
 }
 
 /// A square picture: four bytes a pixel, red, green, blue and alpha, not
@@ -370,6 +384,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_size_follows_the_scale() {
+        for (scale, size) in [
+            (1.0, 16),
+            (1.25, 20),
+            (1.5, 24),
+            (1.75, 28),
+            (2.0, 32),
+            (2.25, 40),
+            (9.0, 64),
+        ] {
+            assert_eq!(size_at(scale), [size]);
+        }
+        assert_eq!(size_at(f32::NAN), [16]);
     }
 
     #[test]

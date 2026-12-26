@@ -292,7 +292,7 @@ fn list_steps(parent: Option<&ItemId>, old: &[Item], new: &[Item], steps: &mut V
             && a.submenu.is_some() == b.submenu.is_some()
     };
     let mut now: Vec<&Item> = old.iter().collect();
-    let mut remove = |now: &mut Vec<&Item>, at: usize, steps: &mut Vec<Step>| {
+    let remove = |now: &mut Vec<&Item>, at: usize, steps: &mut Vec<Step>| {
         let item = now.remove(at).clone();
         steps.push(Step::Remove {
             parent: parent.cloned(),

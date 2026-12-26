@@ -29,6 +29,7 @@ pub(crate) trait System {
 
 /// What a system is told at once.
 #[derive(Debug)]
+#[allow(dead_code, reason = "a system reads either the steps or the menu")]
 pub(crate) struct Change<'a> {
     /// From the menu on the screen to `menu`.
     pub(crate) steps: Vec<Step>,
