@@ -1009,6 +1009,8 @@ mod tests {
                 "https://anna.site.example",
                 "https://nina.site.example",
                 "https://cdn#.site.example",
+                "https://stream1.site.example",
+                "https://stream2.site.example",
                 "https://anna.example",
                 "https://nina.example",
             ];

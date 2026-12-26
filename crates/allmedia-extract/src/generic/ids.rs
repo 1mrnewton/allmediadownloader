@@ -50,11 +50,10 @@ const NEW_EACH_TIME: &[&str] = &[
     "rnd",
 ];
 
-/// Names for servers of which a site has several, with a number each.
-const SERVERS: &[&str] = &[
-    "assets", "cache", "cdn", "content", "dl", "download", "edge", "file", "files", "hls", "media",
-    "node", "s", "server", "srv", "static", "stream", "v", "vid", "video", "videos", "vod",
-];
+/// Names for servers that all have the same files, with a number each. Those
+/// of `stream1.` and `video2.` are not here: a radio may have one for each of
+/// its stations.
+const SERVERS: &[&str] = &["assets", "cache", "cdn", "dl", "download", "edge", "static"];
 
 /// How deep a link in a link in a link is looked at.
 const MAX_DEPTH: usize = 3;
@@ -478,8 +477,21 @@ mod tests {
                 "cdn.site.example/one.mp4",
             ),
             (
-                "https://media-3.eu.site.example/one.mp4",
-                "media.eu.site.example/one.mp4",
+                "https://edge-3.eu.site.example/one.mp4",
+                "edge.eu.site.example/one.mp4",
+            ),
+            // Perhaps one for each station or each camera.
+            (
+                "https://stream1.site.example/live.mp3",
+                "stream1.site.example/live.mp3",
+            ),
+            (
+                "https://video102.site.example/index.m3u8",
+                "video102.site.example/index.m3u8",
+            ),
+            (
+                "https://node-2.site.example/live.mp3",
+                "node-2.site.example/live.mp3",
             ),
             // One for each account.
             (
