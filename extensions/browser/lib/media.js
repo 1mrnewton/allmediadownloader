@@ -390,7 +390,8 @@ export function belongsTo(entry, url, at) {
   if (isSibling(first, rest) && !(untitled && !isVariant(first) && isBareCount(rest))) return false;
   // Nor does a playlist belong to "video-1" or "track-1" only because one of "cats" is called so: "cats/track-1".
   const isTrack = isCountWord(serialOf(first.name)?.series) && carriesName(first, other);
-  if ((isVariant(first) || isTrack) && namesAnother(first, rest)) return false;
+  // But "streams/track-1/128" and "streams/720p/track-1" say more than such a name, so there the folder is one for qualities.
+  if ((isVariant(first) || (isTrack && serialOf(rest))) && namesAnother(first, rest)) return false;
   if (serialOf(first.name) && isNumbered(rest) && !carriesName(first, other)) return false;
   // The root is everybody's folder, so being below it says nothing.
   const root = !!below && first.folder === "/";

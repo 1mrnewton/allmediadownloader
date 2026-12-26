@@ -82,6 +82,9 @@ const TIMED = {
   ],
   "lo and hi": (n) => [`/v/7${n}/film.m3u8`, `/v/7${n}/lo/a1.m3u8`, `/v/7${n}/hi/b2.m3u8`],
   "tracks below a numbered name": (n) => [`/v/7${n}/film-1.m3u8`, `/v/7${n}/track-1/index.m3u8`, `/v/7${n}/track-2/index.m3u8`],
+  "bitrates below a track in a folder": (n) => [`/v/7${n}/track-1.m3u8`, `/v/7${n}/streams/track-1/128/index.m3u8`, `/v/7${n}/streams/track-1/256/index.m3u8`],
+  "bitrates behind a track in a folder": (n) => [`/v/7${n}/track-1.m3u8`, `/v/7${n}/streams/track-1_128.m3u8`, `/v/7${n}/streams/track-1_256.m3u8`],
+  "a master called quality-1 and renditions": (n) => [`/v/7${n}/quality-1.m3u8`, `/v/7${n}/renditions/720p/quality-1.m3u8`, `/v/7${n}/renditions/1080p/quality-1.m3u8`],
   "renditions beside a numbered master": (n) => [`/v/7${n}/film-1-master.m3u8`, `/v/7${n}/rendition_0.m3u8`, `/v/7${n}/rendition_1.m3u8`],
   "counted folders": (n) => [`/v/7${n}/film.m3u8`, `/v/7${n}/1/list.m3u8`, `/v/7${n}/2/list.m3u8`],
   "numbers beside a playlist": (n) => [`/v/7${n}/playlist.m3u8`, `/v/7${n}/1234.m3u8`, `/v/7${n}/5678.m3u8`],
@@ -367,6 +370,19 @@ describe("a master whose name ends in a number", () => {
     [["/v/rendition-1.m3u8", "/v/rendition_1/rendition-1_1.m3u8", "/v/rendition_2/rendition-1_2.m3u8"]],
   ])("that may as well count its tracks: %j", async (urls) => {
     for (const second of GAPS) expect(await play(urls, SOON, second)).toEqual([1, HOME + urls[0]]);
+  });
+
+  test.concurrent.each(["streams", "renditions", "encoded", "cmaf"])("that may as well count its tracks, with qualities in a folder called %s", async (word) => {
+    for (const name of ["track-1", "quality-1", "rendition-1", "profile-2", "film-1"]) {
+      for (const make of [(q) => `${name}/${q}/index`, (q) => `${name}/${q}`, (q) => `${name}_${q}`, (q) => `${name}/${name}_${q}`, (q) => `${q}/${name}_${q}`]) {
+        for (const qualities of [["128", "256"], ["lo", "hi"]]) {
+          const urls = [`/album/${name}.m3u8`, ...qualities.map((quality) => `/album/${word}/${make(quality)}.m3u8`)];
+          for (const second of [SOON, 45_000]) expect([urls, ...(await play(urls, SOON, second))]).toEqual([urls, 1, HOME + urls[0]]);
+        }
+      }
+      const urls = [`/album/${name}.m3u8`, ...["720p", "1080p"].map((size) => `/album/${word}/${size}/${name}.m3u8`)];
+      for (const second of [SOON, 45_000]) expect([urls, ...(await play(urls, SOON, second))]).toEqual([urls, 1, HOME + urls[0]]);
+    }
   });
 
   test("that may as well count its tracks: video1, where all come soon", async () => {
