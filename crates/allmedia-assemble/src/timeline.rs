@@ -18,9 +18,12 @@
 //! will do for a stream of one period, which starts with picture and sound
 //! together, and not for one of several.
 //!
-//! A manifest of several periods can also list more than a period plays: its
-//! last segment runs on past the cut. A player leaves that away. In one file
-//! it would push aside what comes after it, so such a stream is refused.
+//! A manifest of several periods can also list more than a period plays. What
+//! lies past the cut is no part of the stream, and in one file it would push
+//! aside what comes after it. Segments that begin there are left out. That is
+//! often the end of a sound, which has a few samples more than the picture
+//! needs. When a segment begins before the cut and runs on past it, the
+//! stream is refused.
 
 use std::{
     collections::HashMap,
@@ -40,6 +43,10 @@ const CLOSE: f64 = 0.1;
 /// Parts that are said to start further apart than this, in seconds, don't
 /// have the clock the manifest says.
 const FAR: f64 = 60.0;
+
+/// How much earlier than a cut a moment may be that is meant to be at it, in
+/// seconds: a manifest gives most times in thousandths.
+const ROUNDED: f64 = 0.001;
 
 /// How many samples a fragment may last beyond the start of the next one: two,
 /// and something for the rounding. A cut seldom falls between two frames of
@@ -227,7 +234,8 @@ fn are_cut_alike(one: &[Period], other: &[Period]) -> bool {
 /// The pieces of one part, and when they play.
 struct Times<'a> {
     init: Option<&'a Path>,
-    /// Each segment, with what is to be added to its times, in seconds.
+    /// Each segment that plays, with what is to be added to its times, in
+    /// seconds.
     segments: Vec<(&'a Path, f64)>,
     tracks: HashMap<u32, Track>,
     /// The earliest time in the whole stream, in seconds. `None` when the
@@ -265,13 +273,25 @@ impl<'a> Times<'a> {
         let mut is_known = true;
         let mut earliest = f64::INFINITY;
         let mut before = HashMap::new();
+        let mut has_begun = false;
         for (number, segment) in pieces.segments.iter().enumerate() {
             while let Some(period) = periods.next_if(|period| period.first <= number) {
                 shift = period.shift;
+                has_begun = false;
             }
             let found = fragments(segment, &mut times.tracks)?;
             is_known &= shift.is_some() && !found.is_empty();
             let shift = shift.unwrap_or_default();
+            // If nothing of a period were left, its clock would be wrong.
+            let cut = periods.peek().and_then(|next| next.start);
+            let is_past = |fragment: &Fragment| {
+                (fragment.seconds().zip(cut))
+                    .is_some_and(|(time, cut)| time + shift >= cut - ROUNDED)
+            };
+            if has_begun && !found.is_empty() && found.iter().all(is_past) {
+                continue;
+            }
+            has_begun = true;
             for fragment in found {
                 let Some((time, room)) = fragment.seconds().zip(fragment.room()) else {
                     is_known = false;
@@ -970,6 +990,31 @@ mod tests {
         ];
         let laid = lay_out(parts, |_| true).expect("laid out");
         assert_eq!(times(&laid[1]), [0, 4000]);
+    }
+
+    #[test]
+    fn segments_past_the_end_of_their_period_are_left_out() {
+        let home = Home::new("past");
+        let periods = [(0, 0.0, 0.0), (3, 4.0, 4.0)];
+        let track = |name, input, starts: &[u64]| {
+            let segments: Vec<_> = (starts.iter())
+                .map(|start| segment(1, *start, true))
+                .collect();
+            home.track(name, input, (Some(init(1, 1000)), &segments), &periods)
+        };
+        // The cut is at four seconds. The last segment of a stream plays,
+        // however long that is.
+        let video = track("v", picture(), &[0, 2000, 4000, 0, 9000]);
+        let audio = track("a", sound(), &[0, 3000, 4011, 0]);
+        let laid = lay_out(vec![video, audio], |_| true).expect("in step");
+        assert_eq!(times(&laid[0]), [0, 2000, 4000, 13_000]);
+        assert_eq!(times(&laid[1]), [0, 3000, 4000]);
+
+        // Not the whole of a period: then its clock is another one.
+        let video = track("v", picture(), &[0, 2000, 3000, 0]);
+        let audio = track("a", sound(), &[5000, 6000, 7000, 0]);
+        let refused = lay_out(vec![video, audio], |_| true);
+        assert!(matches!(refused, Err(Refused::OutOfStep(1))), "{refused:?}");
     }
 
     #[test]

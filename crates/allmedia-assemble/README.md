@@ -81,7 +81,7 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   whose times can't be told, that were cut at different places, or that go on
   into the next period for more than two samples end in
   `AssembleError::OutOfStep`: there is no file rather than one that is out of
-  step.
+  step. Segments that begin after the end of their period are left out.
 - **Work folder.** Everything lies in the assembly's own work folder until the
   end, and the folder goes with success. `discard` removes it for a download
   that is given up. With `options.keep_note` the folder stays after success,
