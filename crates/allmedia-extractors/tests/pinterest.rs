@@ -457,7 +457,7 @@ async fn one_broken_video_does_not_fail_the_others() {
 }
 
 #[tokio::test]
-async fn profiles_and_boards_are_named_without_a_request() {
+async fn pages_of_many_pins_are_named_without_a_request() {
     let (cx, site, _) = site(&[], Vec::new()).await;
     for (link, want) in [
         (
@@ -471,6 +471,15 @@ async fn profiles_and_boards_are_named_without_a_request() {
         (
             "https://www.pinterest.com/samplepinner/paper-boats/",
             "Pinterest boards aren't supported yet",
+        ),
+        // They have a video, for their looks.
+        (
+            "https://www.pinterest.com/ideas/",
+            "Pinterest ideas pages aren't supported yet",
+        ),
+        (
+            "https://www.pinterest.com/ideas/art/961238559656/",
+            "Pinterest ideas pages aren't supported yet",
         ),
     ] {
         let error = extract(&cx, link).await.expect_err(link);
