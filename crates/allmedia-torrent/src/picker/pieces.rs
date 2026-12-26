@@ -1501,7 +1501,8 @@ pub enum Received {
 /// What [`Picker::failed`] says about the peers a bad piece came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Failed {
-    /// The peer that sent the whole piece. It is broken or hostile.
+    /// The peer that sent the whole piece. It is broken or hostile. It is
+    /// named again for each other piece it had sent by then.
     pub bad: Option<PeerKey>,
     /// The peers that sent the piece together. Most of them are probably
     /// good. They get whole pieces to themselves until that is settled, and

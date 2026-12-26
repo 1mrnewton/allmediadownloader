@@ -1185,12 +1185,24 @@ struct Link {
 }
 
 /// What a bad peer has done.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct Harm {
     /// The failed pieces it had a part in.
     failures: usize,
     /// The other pieces it had a part in when the first of them failed.
     involved: usize,
+    /// Those of them that have not failed since.
+    parts: BTreeSet<u32>,
+    /// How many others it has completed by itself after that.
+    alone: usize,
+}
+
+impl Harm {
+    /// How many it has completed by itself while the first of these was being
+    /// checked.
+    fn meanwhile(&self) -> usize {
+        self.alone.saturating_sub(1)
+    }
 }
 
 /// Takes out who sent the blocks of a piece.
@@ -1272,6 +1284,10 @@ struct Race {
     senders: BTreeMap<Block, PeerKey>,
     /// How long a message is on its way.
     latency: Duration,
+    /// How long it takes to check a piece.
+    check_takes: Duration,
+    /// The pieces that are being checked, and when that is done.
+    checking: VecDeque<(Duration, u32)>,
     /// Decides who is asked first and how long turns are. Without it, the
     /// peers are asked in the order in which they came.
     random: Option<Random>,
@@ -1283,7 +1299,7 @@ struct Race {
     /// How many pieces failed.
     failures: usize,
     harm: BTreeMap<PeerKey, Harm>,
-    named: usize,
+    named: BTreeSet<PeerKey>,
 }
 
 /// Peers that join a [`Race`] one after another for as long as it lasts.
@@ -1308,13 +1324,15 @@ impl Race {
             asked: BTreeMap::new(),
             senders: BTreeMap::new(),
             latency: Duration::ZERO,
+            check_takes: Duration::ZERO,
+            checking: VecDeque::new(),
             random: None,
             now: Duration::ZERO,
             limit: s(20_000),
             bytes: 0,
             failures: 0,
             harm: BTreeMap::new(),
-            named: 0,
+            named: BTreeSet::new(),
         }
     }
 
@@ -1378,6 +1396,12 @@ impl Race {
                 next_joins = Some(self.now + joiners.every);
             }
             self.take_turns();
+            while let Some((done, index)) = self.checking.front().copied()
+                && done <= self.now
+            {
+                self.checking.pop_front();
+                self.check(index);
+            }
             let mut peers: Vec<PeerKey> = self.links.keys().copied().collect();
             if let Some(random) = &mut self.random {
                 for last in (1..peers.len()).rev() {
@@ -1556,12 +1580,27 @@ impl Race {
         }
         // A piece that is started over is written once more.
         self.senders.insert(block, peer);
-        if complete {
+        if !complete {
+            return;
+        }
+        let of_piece = self.senders.iter().filter(|(b, _)| b.index == block.index);
+        if of_piece.into_iter().all(|(_, sender)| *sender == peer)
+            && let Some(harm) = self.harm.get_mut(&peer)
+            && harm.failures > 0
+            && !harm.parts.contains(&block.index)
+        {
+            harm.alone += 1;
+        }
+        if self.check_takes.is_zero() {
             self.check(block.index);
+        } else {
+            let done = self.now + self.check_takes;
+            self.checking.push_back((done, block.index));
         }
     }
 
-    /// The pieces that the peer has a part in.
+    /// The pieces that the peer has a part in, also those that are being
+    /// checked.
     fn involved(&self, peer: PeerKey) -> BTreeSet<u32> {
         let sent = self.senders.iter().filter(|(_, sender)| **sender == peer);
         let sent = sent.map(|(block, _)| block.index);
@@ -1579,16 +1618,18 @@ impl Race {
         }
         self.failures += 1;
         for peer in &bad {
-            let involved = self.involved(*peer).len();
+            let involved = self.involved(*peer);
             let harm = self.harm.entry(*peer).or_default();
             harm.failures += 1;
             if harm.failures == 1 {
-                harm.involved = involved;
+                harm.involved = involved.len();
+                harm.parts = involved;
             }
+            harm.parts.remove(&index);
         }
         if let Some(named) = self.picker.failed(index).bad {
             assert_eq!(bad, [named], "a good peer is named");
-            self.named += 1;
+            self.named.insert(named);
             self.leave(named);
         }
     }
@@ -1743,12 +1784,15 @@ fn middle_and_most(races: &[Race], number: impl Fn(&Race) -> u64) -> (u64, u64) 
 fn check_bound(race: &Race, bad: usize) {
     for harm in race.harm.values() {
         let bound = if bad == 1 {
-            3 + harm.involved
+            3 + harm.involved + harm.meanwhile()
         } else {
             // The count starts anew for each other one that is named.
-            (3 + race.most_involved()) * (1 + race.named)
+            let meanwhile = race.harm.values().map(Harm::meanwhile).max();
+            (3 + race.most_involved() + meanwhile.unwrap_or(0)) * (1 + race.named.len())
         };
         assert!(harm.failures <= bound, "{harm:?}, {bound}");
+        // A check that takes no time leaves none for other pieces.
+        assert!(race.check_takes > s(0) || harm.meanwhile() == 0, "{harm:?}");
     }
 }
 
@@ -1812,6 +1856,65 @@ fn several_bad_peers_do_limited_harm_and_no_good_one_is_named() {
         check_harm(0..20, Turns::Leaving(SHORT.start, SHORT.end), &bad);
         check_harm(0..20, Turns::Always, &bad);
     }
+}
+
+#[test]
+fn a_bad_peer_does_more_harm_while_a_piece_is_being_checked() {
+    const PIECE: u64 = 256;
+    let info = info(PIECE << 10, &[400 * (PIECE << 10)]);
+    // How long a check takes, the KiB a second of the bad peer, and how many
+    // more pieces than without that time fail in the worst case at least.
+    for (millis, speed, more) in [(200, 1000, 0), (200, 4000, 1), (1000, 10_000, 9)] {
+        let races = for_seeds(0..60, |seed| {
+            let racers = crowd(seed, 4, Turns::Always, &[Racer::bad(speed)]);
+            let mut race = Race::new(&info, seed);
+            race.check_takes = Duration::from_millis(millis);
+            race.run_random_with(&racers);
+            race
+        });
+        // It is seen a tick later that the time is over.
+        let sent = speed * (millis + Race::TICK.as_millis() as u64) / 1000;
+        let (mut above, mut meanwhile) = (0, 0);
+        for race in &races {
+            check_bound(race, 1);
+            assert_eq!(race.named.len(), 1, "seed {}", race.seed);
+            for harm in race.harm.values() {
+                above = above.max(harm.failures.saturating_sub(3 + harm.involved));
+                meanwhile = meanwhile.max(harm.meanwhile() as u64);
+            }
+        }
+        let failures = middle_and_most(&races, |race| race.failures as u64);
+        println!("{millis} ms, {speed} KiB/s: {failures:?} failed, {meanwhile} meanwhile");
+        assert!(
+            above >= more && meanwhile <= sent.div_ceil(PIECE),
+            "{above}, {meanwhile}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_peer_that_comes_back_counts_as_another_one() {
+    let info = info(1 << 20, &[200 << 20]);
+    let away = Turns::Leaving(5, 15);
+    let races = for_seeds(0..60, |seed| {
+        let racers = crowd(seed, 6, Turns::Always, &[Racer::bad(100).turns(away)]);
+        Race::run_random(&info, seed, &racers)
+    });
+    for race in &races {
+        check_bound(race, race.harm.len());
+    }
+    let came_back = races.iter().filter(|race| race.harm.len() > 1).count();
+    assert!(came_back > 50, "{came_back}");
+    // One that stays would be named by then.
+    let above = races
+        .iter()
+        .filter(|race| race.failures > 3 + race.most_involved());
+    let failures = middle_and_most(&races, |race| race.failures as u64);
+    println!(
+        "{failures:?} failed, in {} races more than one can spoil",
+        above.clone().count()
+    );
+    assert!(above.count() > 0);
 }
 
 #[test]
