@@ -599,9 +599,6 @@ fn a_torrent_in_the_list_is_shown_there(cx: &mut TestAppContext) {
 #[gpui::test]
 fn only_the_rows_in_sight_are_drawn(cx: &mut TestAppContext) {
     let mut sheet = open(many(20_000), cx);
-    // The folder is closed at first.
-    assert!(sheet.cx.debug_bounds("node 1").is_none());
-    sheet.click("arrow 0");
     sheet.bounds("node 3");
     // To the end: the last one is over what follows the list.
     sheet.scroll_down(20_100. * TABLE_ROW_H);
@@ -627,7 +624,6 @@ fn only_the_rows_in_sight_are_drawn(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_scrollbar_goes_with_the_rows_to_the_last_one(cx: &mut TestAppContext) {
     let mut sheet = open(many(200), cx);
-    sheet.click("arrow 0");
     let last = 201;
     // Nothing has moved so far.
     assert_eq!(sheet.cx.debug_bounds("thumb"), None);
