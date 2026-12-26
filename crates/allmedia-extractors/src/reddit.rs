@@ -614,6 +614,7 @@ fn player_video(post: &Post, player: &html::Tag, patches: &PatchSet) -> Option<M
             height,
             tbr_kbps: small_number(&file["bitrateBps"]).map(|b| b / 1000),
             vcodec: text(&file["videoCodec"]).map(|c| c.to_ascii_lowercase()),
+            note: no_sound(kind),
             ..new_format(id, url, "mp4")
         });
     }
@@ -1156,8 +1157,14 @@ mod tests {
     #[test]
     fn embedded_gif_has_no_sound() {
         let page = EMBED_VIDEO.replace(" autoplay ", " autoplay gif ");
-        let info = media(embed(&page).expect("post"));
-        assert!(info.formats.iter().all(|f| f.kind == FormatKind::VideoOnly));
+        for (page, note) in [(page.as_str(), Some("no sound")), (EMBED_VIDEO, None)] {
+            let info = media(embed(page).expect("post"));
+            let is_silent = |f: &Format| f.kind == FormatKind::VideoOnly;
+            assert!(info.formats.iter().all(|f| is_silent(f) == note.is_some()));
+            let mut files = info.formats.iter().filter(|f| f.id.starts_with("mp4-"));
+            assert!(files.clone().count() > 0);
+            assert!(files.all(|f| f.note.as_deref() == note));
+        }
     }
 
     #[test]
