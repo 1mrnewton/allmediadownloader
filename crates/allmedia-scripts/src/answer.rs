@@ -128,7 +128,7 @@ fn request(mut fields: Fields<'_>, limits: &Limits) -> Result<Request, Failure> 
 
 /// The script's own word on why there is nothing.
 fn failure(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<Failure, Fault> {
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy)]
     enum Kind {
         NotFound,
         Private,
@@ -152,6 +152,13 @@ fn failure(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<Failure, Fault> {
     let message = fields.words("message", MESSAGE)?.unwrap_or_default();
     let message = cut(&message, MESSAGE);
     fields.finish()?;
+    // For the log only: users read our words for it.
+    debug!(
+        extractor = asked.extractor,
+        ?kind,
+        message,
+        "the script found nothing"
+    );
 
     let error = match kind {
         Kind::Changed => return Ok(Fault::Changed(message).into()),
@@ -162,8 +169,6 @@ fn failure(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<Failure, Fault> {
         Kind::RateLimited => ExtractError::RateLimited,
         Kind::Unsupported => ExtractError::Unsupported(asked.link.clone()),
     };
-    // Users read our words for it.
-    debug!(extractor = asked.extractor, %error, message, "the script found nothing");
     Ok(Failure::Site(error))
 }
 
