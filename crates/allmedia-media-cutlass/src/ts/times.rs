@@ -142,6 +142,8 @@ struct Span {
     /// How far they reach to both sides of the first.
     least: i64,
     most: i64,
+    /// How far the second is from the first.
+    second: Option<i64>,
     /// The furthest that two in a row are apart, unless one is missing there.
     step: Option<i64>,
     /// The first and the last moment something of it is shown, from the first
@@ -165,6 +167,12 @@ impl Span {
         let off = distance(self.first, time);
         let is_shown = |(first, last)| (first - slack..=last + slack).contains(&off);
         self.covers(time, slack) || self.shown.is_some_and(is_shown)
+    }
+
+    /// Whether the sound goes on from the first of them, as far as is known.
+    fn goes_on(&self) -> bool {
+        self.second
+            .is_none_or(|second| (-ROUNDING..=JOINED).contains(&second))
     }
 
     /// When the first of them is shown.
@@ -313,6 +321,7 @@ impl Line {
             let off = distance(span.first, time);
             (span.least, span.most) = (span.least.min(off), span.most.max(off));
             let step = distance(span.last, time);
+            span.second.get_or_insert(step);
             let is_step = (1..=JOINED).contains(&step);
             span.step = span.step.max(is_step.then_some(step));
             span.last = time;
@@ -327,6 +336,7 @@ impl Line {
             last: time,
             least: 0,
             most: 0,
+            second: None,
             step: None,
             shown: None,
         });
@@ -883,7 +893,9 @@ impl Times {
             && self.may_be_new(around, line)
             && sound.is_some_and(|sound| {
                 let is_with_it = |time| distance(time, sound.first).abs() <= ROUNDING;
-                distance(sound.first, around.time) > NEAR && is_one_bit_off(around.time, is_with_it)
+                sound.goes_on()
+                    && distance(sound.first, around.time) > NEAR
+                    && is_one_bit_off(around.time, is_with_it)
             })
     }
 
@@ -898,7 +910,9 @@ impl Times {
     fn shown_with_sound(&self, around: &Around, line: &Line) -> Option<u64> {
         let sign = &around.sign;
         let show = sign.show.filter(|_| self.may_be_new(around, line))?;
-        let sound = line.span(Which::Sound, sign.file)?.first;
+        let sound = line.span(Which::Sound, sign.file)?;
+        // It is no measure when it is wrong itself.
+        let sound = sound.goes_on().then_some(sound.first)?;
         let is_with_it = |show| distance(show, sound).abs() <= ROUNDING;
         let is_wrong = distance(show, sound).abs() > NEAR && is_one_bit_off(show, is_with_it);
         // When the next picture is with this one, it is the sound that is wrong.
