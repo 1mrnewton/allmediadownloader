@@ -61,6 +61,20 @@ pub struct Package {
     pub sha256: Sha256,
 }
 
+impl Package {
+    /// Whether both have one address and are not the same file. Then at least
+    /// one of them can't be there.
+    fn clashes_with(&self, other: &Self) -> bool {
+        let address = |url: &Url| {
+            let mut url = url.clone();
+            url.set_fragment(None);
+            url
+        };
+        let content = |package: &Self| (package.size, package.sha256);
+        address(&self.url) == address(&other.url) && content(self) != content(other)
+    }
+}
+
 impl Manifest {
     /// Reads the JSON of a manifest, as the app does.
     ///
@@ -166,7 +180,7 @@ impl Raw {
         if notes.scheme() != "https" {
             return bad(format_args!("`notes` is not an https address"));
         }
-        let mut files = BTreeMap::new();
+        let mut files: BTreeMap<System, Package> = BTreeMap::new();
         for (system, raw) in self.files.0 {
             let url = link(system.name(), &raw.url)?;
             if url.scheme() != "https" && !is_this_machine(&url) {
@@ -189,6 +203,12 @@ impl Raw {
                 size: raw.size,
                 sha256,
             };
+            // Packages built in a folder for each system often have one name.
+            if let Some((other, _)) = files.iter().find(|(_, other)| other.clashes_with(&package)) {
+                return bad(format_args!(
+                    "{other} and {system} have one address for two different files"
+                ));
+            }
             files.insert(system, package);
         }
         Ok(Manifest {
@@ -445,6 +465,31 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn two_files_at_one_address_are_refused() {
+        let mac = "/files/macos-aarch64/url";
+        // One file for both is fine: nothing says that it can't be.
+        let same = json!("https://files.example/a.msi");
+        assert!(parse(&with(mac, same)).is_ok());
+        let sum = SUM.replace("ba", "ab");
+        for link in [
+            "https://files.example/a.msi",
+            "https://FILES.example:443/a.msi#mac",
+        ] {
+            for (field, value) in [("sha256", json!(sum)), ("size", json!(4))] {
+                let mut manifest = with(mac, json!(link));
+                manifest["files"]["macos-aarch64"][field] = value;
+                let error = parse(&manifest).unwrap_err().to_string();
+                let both = error.contains("macos-aarch64") && error.contains("windows-x86_64");
+                assert!(both && error.contains("one address"), "{error}");
+            }
+        }
+        // Another query can be another file.
+        let mut apart = with(mac, json!("https://files.example/a.msi?for=mac"));
+        apart["files"]["macos-aarch64"]["sha256"] = json!(sum);
+        assert!(parse(&apart).is_ok());
     }
 
     #[test]
