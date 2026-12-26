@@ -391,13 +391,13 @@ fn rest_of_report(run: &Run) -> String {
     let origin = on_panic as fn(&Run, &PanicHookInfo<'_>) -> Option<Written>;
     let trace = format!("{:#}", Backtrace::force_capture());
     let trace = run.home.hide(&trace::compact(&trace, origin as usize));
-    let mut rest = format!("\nBacktrace, counted from allmedia_log::crash::on_panic:\n{trace}");
+    let mut rest = format!("{}{trace}", report::TRACE);
     if rest.len() > MAX_TRACE {
         cut(&mut rest, MAX_TRACE);
         rest.push('\n');
     }
     if let Some(log) = crate::FILE.get() {
-        rest.push_str("\nThe last lines of the log:\n");
+        rest.push_str(report::LOG);
         rest.push_str(&end_of_log(log, &run.home));
     }
     rest

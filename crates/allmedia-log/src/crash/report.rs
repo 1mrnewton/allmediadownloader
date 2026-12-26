@@ -24,6 +24,9 @@ const TITLE: usize = 80;
 const FIRST_LINE: &str = " crash report";
 const ENDED: &str = "\nEnded the app: ";
 const MESSAGE: &str = "\nMessage: ";
+/// Start the two parts behind the facts.
+pub(super) const TRACE: &str = "\nBacktrace, counted from allmedia_log::crash::on_panic:\n";
+pub(super) const LOG: &str = "\nThe last lines of the log:\n";
 
 /// Both have the same length, so that one can be written over the other.
 fn answer(ended: bool) -> &'static str {
@@ -246,8 +249,10 @@ impl Report {
     /// The link to a new issue on GitHub with this report filled in. Nothing
     /// is opened or sent: the user reads it there, and posts it or does not.
     ///
-    /// `repository` is `owner/name`, or its address as `Cargo.toml` has it. A
-    /// long report is cut, and then asks for the rest from the file.
+    /// `repository` is `owner/name`, or its address as `Cargo.toml` has it. The
+    /// link has at most 3500 characters, on Windows 2000. Of a report that is
+    /// too long for that, the middle of the backtrace is left out, and older
+    /// lines of the log. The text says so and asks for the file.
     pub fn issue_url(&self, repository: &str) -> String {
         // By then it has been seen.
         let path = self.seen_path();
@@ -446,7 +451,7 @@ mod tests {
         let folder = Folder::new("issue");
         let file = path(folder.path(), RUN, 1);
         let read = |message: &str| {
-            let text = format!("{}\nBacktrace:\n{}", facts(message), "1: a\n".repeat(2000));
+            let text = format!("{}{TRACE}{}", facts(message), "1: a\n".repeat(2000));
             fs::write(&file, text).unwrap();
             let link = unseen(folder.path())[0].issue_url("ama/app");
             assert!(link.len() <= link::MAX_LINK);
@@ -462,7 +467,7 @@ mod tests {
         );
         // The name it has after it was seen.
         assert!(
-            body.contains(&format!("the file crash-{RUN}-1.txt.")),
+            body.contains(&format!("the file crash-{RUN}-1.txt,")),
             "{body}"
         );
         let (title, _) = read(&"é".repeat(100));

@@ -591,12 +591,15 @@ fn a_panic_on_the_main_thread() {
         let rights = fs::metadata(report.path()).unwrap().permissions().mode();
         assert_eq!(rights & 0o777, 0o600);
     }
-    // The link has the report from its start.
+    // The link has the start of the report, and its end.
     let body = issue(&report);
     let shown = body.strip_prefix("```text\n").unwrap();
     let shown = shown.split_once("\n```\n").unwrap().0;
-    assert!(text.starts_with(shown), "{shown}\n---\n{text}");
-    assert!(shown.contains("not 42"), "{shown}");
+    let cut = shown.split_once("(lines left out");
+    let start = cut.map_or(shown, |(start, _)| start);
+    assert!(text.starts_with(start), "{shown}\n---\n{text}");
+    assert!(start.contains("not 42") && start.contains("0x"), "{shown}");
+    assert!(shown.ends_with("the app has started"), "{shown}");
 
     // It is told once and offered once.
     assert_eq!(app.last_run(), "Panicked");
