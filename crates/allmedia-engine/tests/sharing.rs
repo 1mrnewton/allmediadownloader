@@ -3,9 +3,10 @@
 //! limit, and the credentials of a link, which belong to every request for
 //! its file.
 //!
-//! Nothing here asserts how long something took, only what happened within
-//! a generous bound: the suite must pass on a machine that is busy with
-//! other work.
+//! Nothing here fails because something took long: the suite must pass on a
+//! machine that is busy with other work. What has to happen in the middle of
+//! a download happens while the server holds it. Of a speed limit, only what
+//! a busy machine can't break is asserted; see [`Allowance`] and [`window`].
 
 #![allow(clippy::unwrap_used)]
 
@@ -16,11 +17,11 @@ use std::{
 };
 
 use allmedia_engine::{
-    BoxFuture, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, Source,
-    SourceRequest, UrlSource,
+    BoxFuture, DownloadHandle, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome,
+    Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use allmedia_testkit::{RequestRecord, Server, ServerConfig, serve};
+use allmedia_testkit::{Gate, RequestRecord, Server, ServerConfig, serve};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -34,6 +35,8 @@ fn engine(per_host: usize) -> Engine {
             base_delay: Duration::from_millis(10),
             max_delay: Duration::from_millis(50),
         },
+        // No test ends because a server that is held says nothing.
+        read_timeout: Duration::from_secs(60 * 60),
         ..NetConfig::default()
     };
     Engine::new(Net::new(&config).unwrap())
@@ -256,12 +259,8 @@ impl Source for Relinking {
 
 #[tokio::test]
 async fn credentials_in_a_link_go_with_requests_after_a_refresh() {
-    // Slow enough that a busy machine is not done before the link expires.
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(40),
-        ..ServerConfig::new(3 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(3 * MIB)).await;
+    let gate = server.hold("/file.bin", 64 * KIB as u64);
     let plain = server.require_basic_auth("/file.bin", USER, PASSWORD);
     server.require_basic_auth("/fresh.bin", USER, PASSWORD);
     let dir = TempDir::new("login-refresh");
@@ -275,17 +274,10 @@ async fn credentials_in_a_link_go_with_requests_after_a_refresh() {
     req.options = options();
 
     let handle = engine(16).start(req);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while handle.progress().downloaded < 300 * KIB as u64 {
-        assert!(
-            Instant::now() < deadline,
-            "stalled: {:?}",
-            handle.progress()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    holds(&gate, 8).await;
     // The link expires: the old path now answers 403.
     *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
+    gate.open();
     handle.wait().await.unwrap();
 
     assert_file(&dest, &server.body);
@@ -416,16 +408,26 @@ async fn a_login_named_by_a_redirect_appears_in_no_error_text() {
 // A host's connections
 // ---------------------------------------------------------------------------
 
-/// Polls `check` until it returns `Some`, for at most `limit`.
-async fn eventually<T>(limit: Duration, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + limit;
+/// How long anything may take. Only there to end a test that hangs.
+const HANG: Duration = Duration::from_secs(120);
+
+/// Polls `check` until it returns `Some`.
+async fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + HANG;
     loop {
         if let Some(value) = check() {
             return value;
         }
-        assert!(Instant::now() < deadline, "not within {limit:?}: {what}");
+        assert!(Instant::now() < deadline, "never happened: {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Waits until the server holds so many transfers at `gate`.
+async fn holds(gate: &Gate, transfers: usize) {
+    tokio::time::timeout(HANG, gate.holds(transfers))
+        .await
+        .expect("the transfers arrive at the gate");
 }
 
 /// A server with three files, each connection throttled on its own:
@@ -444,8 +446,9 @@ async fn three_files(first: usize, others: usize, chunk_delay: Duration) -> Serv
 #[tokio::test]
 async fn a_third_download_on_a_host_gets_its_share_of_the_connections() {
     // The app's defaults: 16 connections per host, 8 per download. Each
-    // connection carries about 200 KiB/s, so nothing finishes too early.
-    let server = three_files(6 * MIB, 32 * MIB, Duration::from_millis(80)).await;
+    // connection carries at most 200 KiB/s, so nothing finishes before the
+    // test wants it to.
+    let server = three_files(32 * MIB, 32 * MIB, Duration::from_millis(80)).await;
     let dir = TempDir::new("third");
     let engine = engine(16);
     let on = |path: &str| server.state.active_on(path);
@@ -453,29 +456,24 @@ async fn a_third_download_on_a_host_gets_its_share_of_the_connections() {
     let a = engine.start(request(server.url(), &dir.path("a.bin")));
     let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
     // Two downloads on the host: eight connections each, all sixteen taken.
-    eventually(Duration::from_secs(20), "a and b on 8 each", || {
+    eventually("a and b on 8 each", || {
         (on("/file.bin") == 8 && on("/b.bin") == 8).then_some(())
     })
     .await;
 
     // The third must not wait for one of them to finish.
-    let started = Instant::now();
     let c = engine.start(request(server.url_for("/c.bin"), &dir.path("c.bin")));
-    eventually(Duration::from_secs(2), "the third gets data", || {
+    eventually("the third gets data", || {
         (c.progress().downloaded > 0).then_some(())
     })
     .await;
-    assert!(
-        !a.is_finished() && !b.is_finished(),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(!a.is_finished() && !b.is_finished());
 
     // Soon the sixteen are shared evenly: five each and one to spare. It
     // counts as settled when it holds for a while, as the server sees it.
     let fair = |n: usize| (4..=6).contains(&n);
     let mut held = 0;
-    eventually(Duration::from_secs(20), "4 to 6 connections each", || {
+    eventually("4 to 6 connections each", || {
         let now = [on("/file.bin"), on("/b.bin"), on("/c.bin")];
         let total: usize = now.iter().sum();
         held = if now.iter().all(|&n| fair(n)) && total <= 16 {
@@ -491,7 +489,7 @@ async fn a_third_download_on_a_host_gets_its_share_of_the_connections() {
     // from its first header to its last byte, so one that is just being
     // opened is missing for a moment.)
     let mut held = 0;
-    eventually(Duration::from_secs(20), "the downloads agree", || {
+    eventually("the downloads agree", || {
         let now = [&a, &b, &c].map(|h| usize::from(h.progress().connections));
         let total: usize = now.iter().sum();
         held = if now.iter().all(|&n| fair(n)) && total <= 16 {
@@ -503,15 +501,16 @@ async fn a_third_download_on_a_host_gets_its_share_of_the_connections() {
     })
     .await;
 
-    // The first one finishes (it is the small file); the other two take
-    // over what it held.
-    let outcome = tokio::time::timeout(Duration::from_secs(120), a.wait())
+    // The first one finishes (its server is slow no longer); the other two
+    // take over what it held.
+    server.set_chunk_delay("/file.bin", Duration::ZERO);
+    let outcome = tokio::time::timeout(HANG, a.wait())
         .await
         .expect("the first download finishes")
         .unwrap();
     assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
     assert_file(&dir.path("a.bin"), &server.body);
-    eventually(Duration::from_secs(20), "b and c grow to 8 each", || {
+    eventually("b and c grow to 8 each", || {
         (on("/b.bin") == 8 && on("/c.bin") == 8).then_some(())
     })
     .await;
@@ -540,9 +539,9 @@ fn engine_with_turns(per_host: usize, turn: Duration) -> Engine {
 
 /// Waits until every download has received `more` bytes beyond what it has
 /// now: one round of everybody making progress.
-async fn everyone_gains(handles: &[&allmedia_engine::DownloadHandle], more: u64) {
+async fn everyone_gains(handles: &[&DownloadHandle], more: u64) {
     let from: Vec<u64> = handles.iter().map(|h| h.progress().downloaded).collect();
-    eventually(Duration::from_secs(60), "every download gains", || {
+    eventually("every download gains", || {
         let connections: u16 = handles.iter().map(|h| h.progress().connections).sum();
         assert!(connections <= 2, "{connections} connections on 2 slots");
         handles
@@ -576,7 +575,7 @@ async fn more_downloads_than_slots_take_turns() {
     // One is paused: the other two no longer have to take turns.
     c.pause();
     assert!(matches!(c.wait().await.unwrap(), Outcome::Paused(Some(_))));
-    eventually(Duration::from_secs(20), "a and b on one each", || {
+    eventually("a and b on one each", || {
         let now = [&a, &b].map(|h| h.progress().connections);
         (now == [1, 1]).then_some(())
     })
@@ -603,14 +602,14 @@ async fn a_turn_goes_to_the_other_download_not_to_the_next_connection_of_the_sam
     let engine = engine_with_turns(1, Duration::from_millis(300));
 
     let a = engine.start(request(server.url(), &dir.path("a.bin")));
-    eventually(Duration::from_secs(20), "a is running", || {
+    eventually("a is running", || {
         (a.progress().downloaded > 0).then_some(())
     })
     .await;
     let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
 
     // From the newcomer's first request (its probe) on.
-    let paths = eventually(Duration::from_secs(60), "a dozen requests", || {
+    let paths = eventually("a dozen requests", || {
         let log = server.state.request_log.lock().unwrap();
         let paths: Vec<String> = log
             .iter()
@@ -647,7 +646,7 @@ async fn a_download_that_cannot_resume_keeps_its_connection_through_the_turns() 
     let engine = engine_with_turns(2, Duration::from_millis(200));
 
     let live = engine.start(request(server.url_for("/live"), &dir.path("live.bin")));
-    eventually(Duration::from_secs(20), "the stream is running", || {
+    eventually("the stream is running", || {
         (live.progress().downloaded > 0).then_some(())
     })
     .await;
@@ -657,7 +656,7 @@ async fn a_download_that_cannot_resume_keeps_its_connection_through_the_turns() 
         everyone_gains(&[&b, &c], 128 * KIB as u64).await;
     }
 
-    let outcome = tokio::time::timeout(Duration::from_secs(120), live.wait())
+    let outcome = tokio::time::timeout(HANG, live.wait())
         .await
         .expect("the stream finishes")
         .unwrap();
@@ -688,19 +687,25 @@ async fn a_download_is_done_with_its_last_byte_while_the_others_take_turns() {
     let small = 3000 * KIB;
     let server = three_files(small, 64 * MIB, Duration::from_millis(20)).await;
     let dir = TempDir::new("turns-done");
-    let engine = engine(2);
+    let net = Net::new(&NetConfig {
+        max_connections_per_host: 2,
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let engine = Engine::new(net.clone());
 
     let a = engine.start(request(server.url(), &dir.path("a.bin")));
     let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
     let c = engine.start(request(server.url_for("/c.bin"), &dir.path("c.bin")));
 
-    eventually(
-        Duration::from_secs(90),
-        "the small file has every byte",
-        || (a.progress().downloaded == small as u64).then_some(()),
-    )
+    eventually("the small file has every byte", || {
+        (a.progress().downloaded == small as u64).then_some(())
+    })
     .await;
-    let outcome = tokio::time::timeout(Duration::from_secs(5), a.wait())
+    // From here on nobody wins a turn any more: whoever waits for one waits
+    // until another download is done.
+    net.limiter().set_turn(Duration::from_secs(60 * 60));
+    let outcome = tokio::time::timeout(HANG, a.wait())
         .await
         .expect("a download with every byte finishes")
         .unwrap();
@@ -709,7 +714,7 @@ async fn a_download_is_done_with_its_last_byte_while_the_others_take_turns() {
     assert!(!b.is_finished() && !c.is_finished());
 
     // It left the host with that: the two slots are for the other two.
-    eventually(Duration::from_secs(20), "b and c on one each", || {
+    eventually("b and c on one each", || {
         let now = [&b, &c].map(|h| h.progress().connections);
         (now == [1, 1]).then_some(())
     })
@@ -754,14 +759,12 @@ async fn a_download_is_done_with_its_last_byte_while_streams_hold_every_slot() {
     let probed = engine.probe(&UrlSource::new(second.clone())).await.unwrap();
 
     let first = engine.start(request(server.url_for("/live-1"), &dir.path("1.bin")));
-    eventually(
-        Duration::from_secs(20),
-        "the first stream is running",
-        || (first.progress().downloaded > 0).then_some(()),
-    )
+    eventually("the first stream is running", || {
+        (first.progress().downloaded > 0).then_some(())
+    })
     .await;
     let file = engine.start(request(server.url(), &dir.path("file.bin")));
-    eventually(Duration::from_secs(20), "the file is running", || {
+    eventually("the file is running", || {
         (file.progress().downloaded > 0).then_some(())
     })
     .await;
@@ -769,11 +772,12 @@ async fn a_download_is_done_with_its_last_byte_while_streams_hold_every_slot() {
     waiting.probe = Some(probed);
     let second = engine.start(waiting);
 
-    eventually(Duration::from_secs(60), "the file has every byte", || {
+    eventually("the file has every byte", || {
         (file.progress().downloaded == small as u64).then_some(())
     })
     .await;
-    let outcome = tokio::time::timeout(Duration::from_secs(5), file.wait())
+    // Before either stream ends: that is asserted below.
+    let outcome = tokio::time::timeout(HANG, file.wait())
         .await
         .expect("a download with every byte finishes")
         .unwrap();
@@ -781,11 +785,9 @@ async fn a_download_is_done_with_its_last_byte_while_streams_hold_every_slot() {
     assert_file(&dir.path("file.bin"), &server.body);
 
     // Its slot went to the stream that waited, and both are still at it.
-    eventually(
-        Duration::from_secs(20),
-        "the second stream is running",
-        || (second.progress().downloaded > 0).then_some(()),
-    )
+    eventually("the second stream is running", || {
+        (second.progress().downloaded > 0).then_some(())
+    })
     .await;
     assert!(!first.is_finished() && !second.is_finished());
 
@@ -825,11 +827,13 @@ async fn a_download_that_moves_to_another_host_takes_every_connection_along() {
     // link is on a second server (same file, another port). The six must
     // follow the download there and ask for their slots as its connections,
     // not arrive with a slot of the first server and get in as strangers.
-    let config = || ServerConfig {
+    let old = serve(ServerConfig::new(8 * MIB)).await;
+    let gate = old.hold("/file.bin", 64 * KIB as u64);
+    let new = serve(ServerConfig {
         chunk_delay: Duration::from_millis(20),
         ..ServerConfig::new(8 * MIB)
-    };
-    let (old, new) = (serve(config()).await, serve(config()).await);
+    })
+    .await;
     let net = Net::new(&NetConfig {
         max_connections_per_host: 2,
         ..NetConfig::default()
@@ -846,22 +850,18 @@ async fn a_download_that_moves_to_another_host_takes_every_connection_along() {
     req.options = options();
 
     let handle = engine.start(req);
-    eventually(
-        Duration::from_secs(20),
-        "two connections to the first",
-        || (old.state.active_on("/file.bin") == 2).then_some(()),
-    )
-    .await;
+    holds(&gate, 2).await;
     // The link expires: the first server cuts what it was sending and
     // answers 403 from now on.
     *old.state.valid_path.lock().unwrap() = "/gone".into();
+    gate.open();
 
     // On the second server the download is the only party from its first
     // request to its last, so both slots are its share all the time. A
     // connection that got in outside of it would be a second party there,
     // and halve that.
     let limiter = net.limiter();
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + HANG;
     let mut most = 0;
     while !handle.is_finished() {
         assert!(Instant::now() < deadline, "{:?}", handle.progress());
@@ -922,11 +922,8 @@ async fn a_fresh_link_can_be_fetched_from_a_host_the_download_fills() {
     // next of its download has it. When the link expires, the page with the
     // fresh one is on the same host. The connections have no use for a slot
     // until that link is there, so they must not keep the page from it.
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(10),
-        ..ServerConfig::new(4 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let gate = server.hold("/file.bin", 64 * KIB as u64);
     server.add_file("/page", 100, "\"page\"");
     let net = Net::new(&NetConfig {
         max_connections_per_host: 2,
@@ -945,13 +942,11 @@ async fn a_fresh_link_can_be_fetched_from_a_host_the_download_fills() {
     req.options = options();
 
     let handle = Engine::new(net.clone()).start(req);
-    eventually(Duration::from_secs(20), "both slots taken", || {
-        (server.state.active_on("/file.bin") == 2).then_some(())
-    })
-    .await;
+    holds(&gate, 2).await;
     *server.state.valid_path.lock().unwrap() = "/fresh.bin".into();
+    gate.open();
 
-    let outcome = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+    let outcome = tokio::time::timeout(HANG, handle.wait())
         .await
         .expect("the download gets its fresh link")
         .unwrap();
@@ -978,11 +973,8 @@ impl Source for NeverAgain {
 
 #[tokio::test]
 async fn a_pause_does_not_wait_for_a_fresh_link() {
-    let server = serve(ServerConfig {
-        chunk_delay: Duration::from_millis(20),
-        ..ServerConfig::new(8 * MIB)
-    })
-    .await;
+    let server = serve(ServerConfig::new(8 * MIB)).await;
+    let gate = server.hold("/file.bin", 64 * KIB as u64);
     let dir = TempDir::new("pause-refresh");
     let engine = engine(4);
     let source = Arc::new(NeverAgain(server.url()));
@@ -990,19 +982,20 @@ async fn a_pause_does_not_wait_for_a_fresh_link() {
     req.options = options();
 
     let handle = engine.start(req);
-    eventually(Duration::from_secs(20), "four connections", || {
+    eventually("four connections", || {
         (handle.progress().connections == 4).then_some(())
     })
     .await;
     *server.state.valid_path.lock().unwrap() = "/gone".into();
-    eventually(Duration::from_secs(20), "every connection is gone", || {
+    gate.open();
+    eventually("every connection is gone", || {
         (handle.progress().connections == 0).then_some(())
     })
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     handle.pause();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), handle.wait())
+    let outcome = tokio::time::timeout(HANG, handle.wait())
         .await
         .expect("the pause ends the wait for the link")
         .unwrap();
@@ -1010,8 +1003,8 @@ async fn a_pause_does_not_wait_for_a_fresh_link() {
 }
 
 /// Runs one download on both slots of a host, as `setup` slows it down, and
-/// then a small second one. The first receives nothing for the next ten
-/// seconds and more, and still the second must get a connection.
+/// then a small second one. The first receives nothing more, and still the
+/// second must get a connection.
 async fn a_second_download_gets_past(name: &str, setup: impl FnOnce(&Server, &DownloadOptions)) {
     let server = three_files(8 * MIB, 256 * KIB, Duration::ZERO).await;
     let dir = TempDir::new(name);
@@ -1021,7 +1014,7 @@ async fn a_second_download_gets_past(name: &str, setup: impl FnOnce(&Server, &Do
     first.options.write_buffer = 1;
 
     let a = engine.start(first);
-    eventually(Duration::from_secs(20), "a on both slots", || {
+    eventually("a on both slots", || {
         (a.progress().connections == 2).then_some(())
     })
     .await;
@@ -1029,7 +1022,7 @@ async fn a_second_download_gets_past(name: &str, setup: impl FnOnce(&Server, &Do
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
-    let outcome = tokio::time::timeout(Duration::from_secs(8), b.wait())
+    let outcome = tokio::time::timeout(HANG, b.wait())
         .await
         .expect("the second download gets a connection")
         .unwrap();
@@ -1042,20 +1035,20 @@ async fn a_second_download_gets_past(name: &str, setup: impl FnOnce(&Server, &Do
 
 #[tokio::test]
 async fn a_connection_that_receives_nothing_is_given_up_too() {
-    // The server sends 16 KiB on each connection and then nothing for 25
-    // seconds. There is no next chunk after which to look who is waiting.
+    // The server sends 16 KiB on each connection and then nothing. There is
+    // no next chunk after which to look who is waiting.
     a_second_download_gets_past("yield-stalled", |server, _| {
-        server.set_chunk_delay("/file.bin", Duration::from_secs(25));
+        server.hold("/file.bin", 16 * KIB as u64);
     })
     .await;
 }
 
 #[tokio::test]
 async fn a_connection_that_waits_for_the_speed_limit_is_given_up_too() {
-    // The first download has a limit of its own of 1 KiB/s. What each
-    // connection received in one go takes it far longer than this test.
+    // The first download has a limit of its own of one byte per second. What
+    // each connection received in one go takes it hours.
     a_second_download_gets_past("yield-limited", |_, options| {
-        options.limit.set_rate(KIB as u64);
+        options.limit.set_rate(1);
     })
     .await;
 }
@@ -1064,76 +1057,150 @@ async fn a_connection_that_waits_for_the_speed_limit_is_given_up_too() {
 // The engine-wide speed limit
 // ---------------------------------------------------------------------------
 
-const LIMIT: u64 = MIB as u64;
+/// Low on purpose. Each connection may be ahead of the limit by one piece of
+/// 16 KiB, and a download may save up a quarter second. The lower the limit,
+/// the longer the moments these two bridge in which the machine has no time
+/// for the test.
+const LIMIT: u64 = 256 * KIB as u64;
+
+/// What a connection receives, waits for and counts at a time.
+const PIECE: u64 = 16 * KIB as u64;
+
+/// Counts every piece as soon as the limit has let it through.
+fn counting(mut request: DownloadRequest) -> DownloadRequest {
+    request.options.write_buffer = 1;
+    request
+}
 
 /// Bytes each download has received, as the downloads report it.
-fn received(handles: &[&allmedia_engine::DownloadHandle]) -> Vec<u64> {
+fn received(handles: &[&DownloadHandle]) -> Vec<u64> {
     handles.iter().map(|h| h.progress().downloaded).collect()
 }
 
-/// What each download received over `window`, measured from now.
-async fn gains(handles: &[&allmedia_engine::DownloadHandle], window: Duration) -> (Vec<u64>, f64) {
-    let from = received(handles);
-    let start = Instant::now();
-    tokio::time::sleep(window).await;
-    let to = received(handles);
-    let took = start.elapsed().as_secs_f64();
-    let gained = to.iter().zip(&from).map(|(to, from)| to - from).collect();
-    (gained, took)
+/// The most that some downloads may have received under a limit. The time
+/// that has passed is part of it, because a limit is about time. It only
+/// errs on the safe side: a busy machine makes downloads receive less, and
+/// the time that is measured longer, so this holds on any machine.
+struct Allowance {
+    /// Received before the limit was set.
+    before: u64,
+    since: Instant,
+    limit: u64,
+}
+
+impl Allowance {
+    /// Sets the limit, while `handles` run on `connections` connections.
+    fn set(engine: &Engine, limit: u64, handles: &[&DownloadHandle], connections: u64) -> Self {
+        let since = Instant::now();
+        engine.global_limit().set_rate(limit);
+        // Pieces that the limit before this one let through are counted a
+        // moment later.
+        let on_the_way = connections * PIECE;
+        Self {
+            before: received(handles).iter().sum::<u64>() + on_the_way,
+            since,
+            limit,
+        }
+    }
+
+    #[track_caller]
+    fn check(&self, handles: &[&DownloadHandle]) {
+        let total: u64 = received(handles).iter().sum();
+        let seconds = self.since.elapsed().as_secs_f64();
+        // A quarter second may be saved up.
+        let most = self.before as f64 + self.limit as f64 * (seconds + 0.25);
+        assert!(
+            total as f64 <= most,
+            "{total} bytes after {seconds:.2} s, {most:.0} allowed"
+        );
+    }
+}
+
+/// Looks at `handles` for `length`, again and again, until the speeds they
+/// had fit. They are given as parts of `limit`.
+///
+/// How fast a download is can only be seen in real time, and a machine that
+/// is busy with other things can spoil any window. It can't make one fit that
+/// the rule under test would never bring about, so one that fits is proof.
+/// The callers say what they would see if the rule were broken; the margins
+/// to that are wide. The rules themselves are tested to a few percent, on a
+/// clock the test moves, in `rate.rs`.
+async fn window(
+    what: &str,
+    handles: &[&DownloadHandle],
+    limit: u64,
+    length: Duration,
+    fits: impl Fn(&[f64]) -> bool,
+) {
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + HANG;
+    while Instant::now() < deadline {
+        let from = received(handles);
+        let start = Instant::now();
+        tokio::time::sleep(length).await;
+        let seconds = start.elapsed().as_secs_f64();
+        let parts: Vec<f64> = received(handles)
+            .iter()
+            .zip(from)
+            .map(|(to, from)| (to - from) as f64 / seconds / limit as f64)
+            .collect();
+        assert!(!handles.iter().any(|h| h.is_finished()), "over: {seen:.2?}");
+        if fits(&parts) {
+            println!("{what}: {parts:.2?} after {} others", seen.len());
+            return;
+        }
+        seen.push(parts);
+    }
+    panic!("never seen: {what}: {seen:.2?}");
+}
+
+/// Every part of the whole is between `low` and `high`, and the whole is
+/// what the limit allows, give or take 15%.
+fn shared(parts: &[f64], low: f64, high: f64) -> bool {
+    let total: f64 = parts.iter().sum();
+    (0.85..=1.15).contains(&total)
+        && parts
+            .iter()
+            .all(|part| (low..=high).contains(&(part / total)))
 }
 
 #[tokio::test]
 async fn a_speed_limit_is_shared_evenly_between_downloads() {
     // Two downloads on eight connections each and a stream of unknown
-    // length on one, under a limit of 1 MiB/s. The host has slots for all
-    // of them, so nothing here is about connections.
+    // length on one. The host has slots for all of them, so nothing here is
+    // about connections.
     let server = three_files(24 * MIB, 24 * MIB, Duration::ZERO).await;
     server.add_stream("/live", 24 * MIB);
     let dir = TempDir::new("limit-shared");
     let engine = engine(64);
-    engine.global_limit().set_rate(LIMIT);
+    let allowance = Allowance::set(&engine, LIMIT, &[], 0);
+    let start = |path: &str, name: &str| {
+        engine.start(counting(request(server.url_for(path), &dir.path(name))))
+    };
 
-    let a = engine.start(request(server.url(), &dir.path("a.bin")));
-    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
-    let live = engine.start(request(server.url_for("/live"), &dir.path("live.bin")));
+    let a = start("/file.bin", "a.bin");
+    let b = start("/b.bin", "b.bin");
+    let live = start("/live", "live.bin");
     let all = [&a, &b, &live];
 
-    // Six seconds, measured once all three are under way.
-    eventually(Duration::from_secs(30), "all three receive", || {
-        received(&all).iter().all(|&n| n > 0).then_some(())
+    // Divided by connections, the stream would get 6%.
+    let length = Duration::from_secs(5);
+    window("a third each", &all, LIMIT, length, |parts| {
+        shared(parts, 0.25, 0.42)
     })
     .await;
-    let (gained, took) = gains(&all, Duration::from_secs(6)).await;
-    let total: u64 = gained.iter().sum();
-    for (n, name) in gained.iter().zip(["a", "b", "the stream"]) {
-        let part = *n as f64 / total as f64;
-        assert!(
-            (0.25..=0.42).contains(&part),
-            "{name} got {:.0}% of {total} bytes: {gained:?}",
-            part * 100.0
-        );
-    }
-    let rate = total as f64 / took;
-    assert!(
-        (0.85..=1.15).contains(&(rate / LIMIT as f64)),
-        "{rate:.0} B/s under a limit of {LIMIT}"
-    );
+    allowance.check(&all);
 
-    // One of the three is paused: the other two share the whole limit.
+    // One of the three is paused: the other two share the whole limit. If
+    // its part were kept for it, they would get two thirds.
     b.pause();
     assert!(matches!(b.wait().await.unwrap(), Outcome::Paused(Some(_))));
     let two = [&a, &live];
-    let (gained, took) = gains(&two, Duration::from_secs(4)).await;
-    let total: u64 = gained.iter().sum();
-    for n in &gained {
-        let part = *n as f64 / total as f64;
-        assert!((0.40..=0.60).contains(&part), "{gained:?}");
-    }
-    let rate = total as f64 / took;
-    assert!(
-        (0.85..=1.15).contains(&(rate / LIMIT as f64)),
-        "{rate:.0} B/s under a limit of {LIMIT}"
-    );
+    window("a half each", &two, LIMIT, length, |parts| {
+        shared(parts, 0.40, 0.60)
+    })
+    .await;
+    allowance.check(&two);
 
     a.pause();
     live.pause();
@@ -1151,32 +1218,30 @@ async fn one_connection_gets_as_much_of_the_limit_as_eight_on_another_host() {
     let engine = engine(16);
     engine.global_limit().set_rate(LIMIT);
 
-    let a = engine.start(request(many.url(), &dir.path("a.bin")));
-    let mut single = request(one.url(), &dir.path("b.bin"));
+    let a = engine.start(counting(request(many.url(), &dir.path("a.bin"))));
+    let mut single = counting(request(one.url(), &dir.path("b.bin")));
     single.options.connections = 1;
     let b = engine.start(single);
     let both = [&a, &b];
-    eventually(Duration::from_secs(30), "both on all connections", || {
+    eventually("both on all connections", || {
         let now = both.map(|h| h.progress().connections);
         (now == [8, 1] && received(&both).iter().all(|&n| n > 0)).then_some(())
     })
     .await;
 
-    // The same again after the limit was raised while they run.
+    // The same again after the limit was raised while they run. Divided by
+    // connections, the single one would get 11%.
     for limit in [LIMIT, 2 * LIMIT] {
-        engine.global_limit().set_rate(limit);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let (gained, took) = gains(&both, Duration::from_secs(4)).await;
-        let total: u64 = gained.iter().sum();
-        for n in &gained {
-            let part = *n as f64 / total as f64;
-            assert!((0.40..=0.60).contains(&part), "{gained:?}");
-        }
-        let rate = total as f64 / took;
-        assert!(
-            (0.80..=1.20).contains(&(rate / limit as f64)),
-            "{rate:.0} B/s under a limit of {limit}"
-        );
+        let allowance = Allowance::set(&engine, limit, &both, 9);
+        window(
+            "a half each",
+            &both,
+            limit,
+            Duration::from_secs(4),
+            |parts| shared(parts, 0.40, 0.60),
+        )
+        .await;
+        allowance.check(&both);
     }
 
     for handle in [a, b] {
@@ -1199,25 +1264,34 @@ async fn progress_is_steady_under_a_limit() {
     engine.global_limit().set_rate(256 * KIB as u64);
     let a = engine.start(request(server.url(), &dir.path("a.bin")));
     // Past the first chunks, which are small. They grow with every one.
-    eventually(Duration::from_secs(60), "a is under way", || {
+    eventually("a is under way", || {
         (a.progress().downloaded >= MIB as u64).then_some(())
     })
     .await;
 
     // How often it moves in five seconds. With every connection writing four
     // times a second that is dozens of times; if a connection's whole chunk
-    // counted at once, it would be five.
-    let mut seen = a.progress().downloaded;
-    let mut moves = 0;
-    let end = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < end {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let now = a.progress().downloaded;
-        moves += usize::from(now > seen);
-        seen = now;
+    // counted at once, it would be five, or fewer on a busy machine. So one
+    // stretch of five seconds with many is proof, and there has to be one.
+    let deadline = Instant::now() + HANG;
+    let mut counts = Vec::new();
+    while counts.last().is_none_or(|&moves| moves < 15) {
+        assert!(
+            Instant::now() < deadline,
+            "in five seconds each: {counts:?}"
+        );
+        let mut seen = a.progress().downloaded;
+        let mut moves = 0;
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = a.progress().downloaded;
+            moves += usize::from(now > seen);
+            seen = now;
+        }
+        counts.push(moves);
     }
-    println!("{moves} moves");
-    assert!(moves >= 15, "progress moved {moves} times in five seconds");
+    println!("moves: {counts:?}");
 
     a.pause();
     assert!(matches!(a.wait().await.unwrap(), Outcome::Paused(Some(_))));
@@ -1232,20 +1306,22 @@ async fn the_limit_holds_while_downloads_take_turns() {
     let dir = TempDir::new("limit-turns");
     let engine = engine_with_turns(1, Duration::from_millis(100));
     let limit = 4 * KIB as u64;
+    let start = Instant::now();
     engine.global_limit().set_rate(limit);
 
     let a = engine.start(request(server.url(), &dir.path("a.bin")));
     let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
     let both = [&a, &b];
-    eventually(Duration::from_secs(60), "both receive", || {
+    eventually("both receive", || {
         received(&both).iter().all(|&n| n > 0).then_some(())
     })
     .await;
-    let start = Instant::now();
     tokio::time::sleep(Duration::from_secs(8)).await;
     let total: u64 = received(&both).iter().sum();
     // Each may be a chunk or two ahead of what it has earned. The first
-    // chunk of a connection is about 8 KiB.
+    // chunk of a connection is about 8 KiB. (The time measured starts before
+    // the first byte and ends after the count: a busy machine only allows
+    // more.)
     let allowed = limit as f64 * start.elapsed().as_secs_f64() + 96.0 * KIB as f64;
     println!("{total} bytes, {allowed:.0} allowed");
     assert!(
@@ -1261,43 +1337,36 @@ async fn the_limit_holds_while_downloads_take_turns() {
 
 #[tokio::test]
 async fn a_slow_download_leaves_the_rest_of_the_limit_to_the_others() {
-    // The stream's server sends about 100 KiB/s (16 KiB every 160 ms), far
+    // The stream's server sends at most 50 KiB/s (16 KiB every 320 ms), far
     // less than a third of the limit. It keeps that; the other two divide
     // what it leaves, instead of a third each.
+    let limit = 2 * LIMIT;
     let server = three_files(24 * MIB, 24 * MIB, Duration::ZERO).await;
     server.add_stream("/live", 8 * MIB);
-    server.set_chunk_delay("/live", Duration::from_millis(160));
+    server.set_chunk_delay("/live", Duration::from_millis(320));
     let dir = TempDir::new("limit-slow");
     let engine = engine(64);
-    engine.global_limit().set_rate(LIMIT);
+    let allowance = Allowance::set(&engine, limit, &[], 0);
+    let start = |path: &str, name: &str| {
+        engine.start(counting(request(server.url_for(path), &dir.path(name))))
+    };
 
-    let a = engine.start(request(server.url(), &dir.path("a.bin")));
-    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
-    let live = engine.start(request(server.url_for("/live"), &dir.path("live.bin")));
+    let a = start("/file.bin", "a.bin");
+    let b = start("/b.bin", "b.bin");
+    let live = start("/live", "live.bin");
     let all = [&a, &b, &live];
-    eventually(Duration::from_secs(30), "all three receive", || {
-        received(&all).iter().all(|&n| n > 0).then_some(())
+
+    // The stream isn't held back, so it gets about a tenth, what its server
+    // sends. Both others get more than a third.
+    let length = Duration::from_secs(6);
+    window("what the stream leaves", &all, limit, length, |parts| {
+        let whole: f64 = parts.iter().sum();
+        (0.85..=1.15).contains(&whole)
+            && (0.06..=0.13).contains(&parts[2])
+            && parts[..2].iter().all(|&part| part >= 0.37)
     })
     .await;
-    // Time for the limit to find out who wants what.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    let (gained, took) = gains(&all, Duration::from_secs(6)).await;
-    let rates: Vec<f64> = gained.iter().map(|n| *n as f64 / took).collect();
-    let kib = KIB as f64;
-    // The stream isn't held back: it gets what its server sends (a busy
-    // machine can only make that less, so the bound is a loose one).
-    assert!(rates[2] >= 60.0 * kib, "the stream: {rates:?}");
-    assert!(rates[2] <= 130.0 * kib, "the stream: {rates:?}");
-    // The other two get more than a third each: what the stream leaves.
-    for rate in &rates[..2] {
-        assert!(*rate >= 380.0 * kib, "{rates:?}");
-    }
-    let total: f64 = rates.iter().sum();
-    assert!(
-        (0.85..=1.15).contains(&(total / LIMIT as f64)),
-        "{total:.0} B/s under a limit of {LIMIT}"
-    );
+    allowance.check(&all);
 
     for handle in [a, b, live] {
         handle.pause();
@@ -1307,57 +1376,52 @@ async fn a_slow_download_leaves_the_rest_of_the_limit_to_the_others() {
 
 #[tokio::test]
 async fn the_limit_can_be_changed_and_lifted_while_downloads_run() {
-    let server = three_files(48 * MIB, 48 * MIB, Duration::ZERO).await;
+    let server = three_files(24 * MIB, 24 * MIB, Duration::ZERO).await;
     let dir = TempDir::new("limit-live");
     let engine = engine(64);
-    let kib = KIB as u64;
-    engine.global_limit().set_rate(256 * kib);
+    let low = 64 * KIB as u64;
+    let allowance = Allowance::set(&engine, low, &[], 0);
 
-    let a = engine.start(request(server.url(), &dir.path("a.bin")));
-    let b = engine.start(request(server.url_for("/b.bin"), &dir.path("b.bin")));
+    let start = |path: &str, name: &str| {
+        engine.start(counting(request(server.url_for(path), &dir.path(name))))
+    };
+    let a = start("/file.bin", "a.bin");
+    let b = start("/b.bin", "b.bin");
     let both = [&a, &b];
-    eventually(Duration::from_secs(30), "both receive", || {
-        received(&both).iter().all(|&n| n > 0).then_some(())
+    eventually("both on all connections", || {
+        let now = both.map(|h| h.progress().connections);
+        (now == [8, 8]).then_some(())
     })
     .await;
-    let total = |gained: Vec<u64>| gained.iter().sum::<u64>() as f64;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    allowance.check(&both);
 
-    // The limit holds: a quarter second of burst is all it may be over. (A
-    // busy machine can make a download slower, never faster.)
-    let (gained, took) = gains(&both, Duration::from_secs(2)).await;
-    let allowed = 256.0 * 1024.0 * (took + 0.25) * 1.1;
-    assert!(
-        total(gained.clone()) <= allowed,
-        "{gained:?} in {took:.2} s"
-    );
+    // Four times the rate. At the old one they would get a quarter of it.
+    let high = 4 * low;
+    let allowance = Allowance::set(&engine, high, &both, 16);
+    window(
+        "the higher rate",
+        &both,
+        high,
+        Duration::from_secs(3),
+        |parts| parts.iter().sum::<f64>() >= 0.8,
+    )
+    .await;
+    allowance.check(&both);
 
-    // Four times the rate. Had it taken longer than a second to apply, the
-    // three seconds that follow could not bring more than 2.3 MiB; at the
-    // old rate they would bring 0.8.
-    engine.global_limit().set_rate(1024 * kib);
-    let (gained, took) = gains(&both, Duration::from_secs(3)).await;
-    assert!(
-        total(gained.clone()) >= 2.4 * MIB as f64,
-        "{gained:?} in {took:.2} s: the higher rate came late"
-    );
-    assert!(total(gained.clone()) <= 1024.0 * 1024.0 * (took + 0.25) * 1.1);
+    // An eighth of that, from this moment on. At the old rate they would
+    // get twice as much in four seconds as they may.
+    let allowance = Allowance::set(&engine, high / 8, &both, 16);
+    assert_eq!(engine.global_limit().rate(), high / 8);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    allowance.check(&both);
 
-    // An eighth of that. One second later the new rate holds.
-    engine.global_limit().set_rate(128 * kib);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let (gained, took) = gains(&both, Duration::from_secs(2)).await;
-    let allowed = 128.0 * 1024.0 * (took + 0.25) * 1.1;
-    assert!(
-        total(gained.clone()) <= allowed,
-        "{gained:?} in {took:.2} s: the lower rate came late"
-    );
-    assert_eq!(engine.global_limit().rate(), 128 * kib);
-
-    // No limit: the 90 MiB that are left would take twelve minutes at the
-    // last rate. They arrive in a fraction of that.
+    // No limit. The one just before it would make the rest take hours, so
+    // if it arrives at all, the limit was lifted.
+    engine.global_limit().set_rate(KIB as u64);
     engine.global_limit().set_rate(0);
     for (handle, name) in [(a, "a.bin"), (b, "b.bin")] {
-        let outcome = tokio::time::timeout(Duration::from_secs(120), handle.wait())
+        let outcome = tokio::time::timeout(HANG, handle.wait())
             .await
             .expect("the limit is lifted")
             .unwrap();
