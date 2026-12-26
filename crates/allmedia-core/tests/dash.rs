@@ -655,6 +655,18 @@ async fn several_periods_become_one_file_in_step() {
     let reason = expect_failure(&s.core, id, FailureKind::NeedsStreams).await;
     assert!(reason.contains("several parts"), "{reason}");
     assert_eq!(s.files(), [""; 0]);
+
+    // The second period starts while the last segment of each track still
+    // plays: 0.2 seconds of the picture and 0.13 of the sound are too much.
+    let early = twice(None)
+        .replacen("<S d=\"2816\" />", "", 1)
+        .replace(r#"start="PT2.0S""#, r#"start="PT1.8S""#)
+        .replace(r#"duration="PT2.0S""#, r#"duration="PT1.8S""#);
+    s.offer("/film/", &early);
+    let id = s.add().await;
+    let reason = expect_failure(&s.core, id, FailureKind::NeedsStreams).await;
+    assert!(reason.contains("several parts"), "{reason}");
+    assert_eq!(s.files(), [""; 0]);
     s.core.shutdown().await.unwrap();
 }
 

@@ -78,7 +78,8 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   to those the manifest gives them in the whole stream, so that each sound
   stays with its picture. That works for fragmented MP4. Tracks of one period
   in other containers are joined like any stream. With several periods, tracks
-  whose times can't be told, or that were cut at different places, end in
+  whose times can't be told, that were cut at different places, or that go on
+  into the next period for more than two samples end in
   `AssembleError::OutOfStep`: there is no file rather than one that is out of
   step.
 - **Work folder.** Everything lies in the assembly's own work folder until the

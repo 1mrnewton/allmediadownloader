@@ -17,6 +17,10 @@
 //! pieces are joined by a media backend, as those of other streams are. That
 //! will do for a stream of one period, which starts with picture and sound
 //! together, and not for one of several.
+//!
+//! A manifest of several periods can also list more than a period plays: its
+//! last segment runs on past the cut. A player leaves that away. In one file
+//! it would push aside what comes after it, so such a stream is refused.
 
 use std::{
     collections::HashMap,
@@ -36,6 +40,11 @@ const CLOSE: f64 = 0.1;
 /// Parts that are said to start further apart than this, in seconds, don't
 /// have the clock the manifest says.
 const FAR: f64 = 60.0;
+
+/// How many samples a fragment may last beyond the start of the next one: two,
+/// and something for the rounding. A cut seldom falls between two frames of
+/// the sound.
+const OVER: f64 = 2.5;
 
 /// The most a box may hold that is read as a whole. An index of a long file
 /// takes some megabytes.
@@ -104,13 +113,18 @@ pub(crate) fn lay_out(
         };
         timed.push((index, times));
     }
-    let known = |times: &Times| times.earliest.is_some();
-    if let Some((index, _)) = timed.iter().find(|(_, times)| !known(times)) {
-        return if several {
-            Err(Refused::OutOfStep(*index))
+    // Only for a stream of one period may a media backend do as it does with
+    // other streams.
+    let not_laid_out = |index: usize, parts: Vec<Ready>| {
+        if several {
+            Err(Refused::OutOfStep(index))
         } else {
             Ok(parts)
-        };
+        }
+    };
+    let known = |times: &Times| times.earliest.is_some();
+    if let Some(&(index, _)) = timed.iter().find(|(_, times)| !known(times)) {
+        return not_laid_out(index, parts);
     }
     let mut starts: Vec<f64> = (timed.iter())
         .filter_map(|(_, times)| times.earliest)
@@ -120,11 +134,11 @@ pub(crate) fn lay_out(
     }
     let earliest = starts.iter().copied().fold(f64::INFINITY, f64::min);
     let latest = starts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if timed.is_empty() || latest - earliest > FAR {
-        return match timed.first() {
-            Some((index, _)) if several => Err(Refused::OutOfStep(*index)),
-            _ => Ok(parts),
-        };
+    let Some(&(first, _)) = timed.first() else {
+        return Ok(parts);
+    };
+    if latest - earliest > FAR {
+        return not_laid_out(first, parts);
     }
 
     // No time in a file is below zero. What starts before the stream does,
@@ -212,10 +226,10 @@ struct Times<'a> {
     init: Option<&'a Path>,
     /// Each segment, with what is to be added to its times, in seconds.
     segments: Vec<(&'a Path, f64)>,
-    timescales: HashMap<u32, u32>,
+    tracks: HashMap<u32, Track>,
     /// The earliest time in the whole stream, in seconds. `None` when the
-    /// pieces don't tell, or when they start again where the manifest has no
-    /// new period.
+    /// pieces don't tell, when they start again where the manifest has no
+    /// new period, or when a period goes on while the next one plays.
     earliest: Option<f64>,
 }
 
@@ -228,16 +242,17 @@ impl<'a> Times<'a> {
         if pieces.container != Some(Container::Mp4) || pieces.periods.is_empty() {
             return Ok(None);
         }
-        let mut timescales = HashMap::new();
+        let mut tracks = HashMap::new();
         if let Some(init) = &pieces.init {
-            fragments(init, &mut timescales)?;
+            fragments(init, &mut tracks)?;
         }
         let mut times = Self {
             init: pieces.init.as_deref(),
             segments: Vec::with_capacity(pieces.segments.len()),
-            timescales,
+            tracks,
             earliest: None,
         };
+        let is_cut = pieces.periods.len() > 1;
         let mut periods = pieces.periods.iter().peekable();
         let mut shift = None;
         let mut is_known = true;
@@ -247,7 +262,7 @@ impl<'a> Times<'a> {
             while let Some(period) = periods.next_if(|period| period.first <= number) {
                 shift = period.shift;
             }
-            let found = fragments(segment, &mut times.timescales)?;
+            let found = fragments(segment, &mut times.tracks)?;
             is_known &= shift.is_some() && !found.is_empty();
             let shift = shift.unwrap_or_default();
             for fragment in found {
@@ -257,9 +272,15 @@ impl<'a> Times<'a> {
                 };
                 let time = time + shift;
                 earliest = earliest.min(time);
-                // In one file a backend takes that for damage.
-                let before = before.insert(fragment.track, time);
-                is_known &= before.is_none_or(|before| before < time);
+                let over = fragment.most_covered().map(|covered| time + covered);
+                // One that doesn't start later than the one before is taken
+                // for damage by a backend.
+                is_known &= match before.insert(fragment.track, (time, over)) {
+                    None => true,
+                    Some((before, over)) => {
+                        before < time && (!is_cut || over.is_some_and(|over| over <= time))
+                    }
+                };
             }
             times.segments.push((segment, shift));
         }
@@ -276,12 +297,12 @@ impl<'a> Times<'a> {
         wrote: &mut impl FnMut(u64) -> bool,
     ) -> io::Result<bool> {
         let mut copy = File::create(out)?;
-        let mut timescales = self.timescales.clone();
+        let mut tracks = self.tracks.clone();
         let mut at = 0;
         let init = self.init.iter().map(|init| (*init, 0.0));
         for (piece, shift) in init.chain(self.segments.iter().copied()) {
             let length = io::copy(&mut File::open(piece)?, &mut copy)?;
-            for fragment in fragments(piece, &mut timescales)? {
+            for fragment in fragments(piece, &mut tracks)? {
                 let Some((place, bytes)) = fragment.moved(shift + lead)? else {
                     continue;
                 };
@@ -298,12 +319,23 @@ impl<'a> Times<'a> {
     }
 }
 
+/// What the description of a track says.
+#[derive(Debug, Clone, Copy, Default)]
+struct Track {
+    timescale: Option<u32>,
+    /// How many ticks a sample lasts when its fragment doesn't say.
+    lasts: Option<u64>,
+}
+
 /// One track's part of a fragment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fragment {
     track: u32,
     timescale: Option<u32>,
     time: Option<Time>,
+    samples: u64,
+    /// How long all its samples last together, when that is said.
+    ticks: Option<u64>,
 }
 
 /// When a fragment starts to be decoded, as its `tfdt` says.
@@ -317,9 +349,20 @@ struct Time {
 }
 
 impl Fragment {
-    fn seconds(&self) -> Option<f64> {
+    fn in_seconds(&self, ticks: f64) -> Option<f64> {
         let timescale = self.timescale.filter(|scale| *scale > 0)?;
-        Some(self.time?.ticks as f64 / f64::from(timescale))
+        Some(ticks / f64::from(timescale))
+    }
+
+    fn seconds(&self) -> Option<f64> {
+        self.in_seconds(self.time?.ticks as f64)
+    }
+
+    /// For how many seconds from its start no other fragment may start: as
+    /// long as it lasts, less [`OVER`] of its samples.
+    fn most_covered(&self) -> Option<f64> {
+        let all = self.in_seconds(self.ticks? as f64)?;
+        Some(all * (1.0 - OVER / self.samples.max(1) as f64).max(0.0))
     }
 
     /// The bytes that say a time later by `seconds`, and their place. `None`
@@ -349,14 +392,14 @@ impl Fragment {
     }
 }
 
-/// The fragments in a file, in their order. The timescales of the tracks it
-/// describes are added to `timescales`.
+/// The fragments in a file, in their order. The tracks it describes are added
+/// to `tracks`.
 ///
 /// # Errors
 ///
 /// Those of reading, and [`io::ErrorKind::InvalidData`] for a file whose
 /// boxes make no sense.
-fn fragments(path: &Path, timescales: &mut HashMap<u32, u32>) -> io::Result<Vec<Fragment>> {
+fn fragments(path: &Path, tracks: &mut HashMap<u32, Track>) -> io::Result<Vec<Fragment>> {
     let mut file = File::open(path)?;
     let end = file.metadata()?.len();
     let mut found = Vec::new();
@@ -375,9 +418,9 @@ fn fragments(path: &Path, timescales: &mut HashMap<u32, u32>) -> io::Result<Vec<
             file.seek(SeekFrom::Start(at + skip))?;
             file.read_exact(&mut content)?;
             if kind == *b"moov" {
-                read_tracks(&content, timescales)?;
+                read_tracks(&content, tracks)?;
             } else {
-                read_fragment(&content, at + skip, timescales, &mut found)?;
+                read_fragment(&content, at + skip, tracks, &mut found)?;
             }
         }
         at += length;
@@ -437,25 +480,38 @@ fn boxes(data: &[u8]) -> io::Result<Vec<Inner<'_>>> {
     Ok(found)
 }
 
-/// Reads the number of each track and its timescale from a `moov`.
-fn read_tracks(moov: &[u8], timescales: &mut HashMap<u32, u32>) -> io::Result<()> {
-    for trak in boxes(moov)?.iter().filter(|inner| inner.kind == *b"trak") {
-        let (mut track, mut timescale) = (None, None);
-        for Inner { kind, content, .. } in boxes(trak.content)? {
-            match &kind {
-                b"tkhd" => track = after_dates(content),
-                b"mdia" => {
-                    for Inner { kind, content, .. } in boxes(content)? {
-                        if kind == *b"mdhd" {
-                            timescale = after_dates(content);
+/// Reads the description of each track from a `moov`.
+fn read_tracks(moov: &[u8], tracks: &mut HashMap<u32, Track>) -> io::Result<()> {
+    for Inner { kind, content, .. } in boxes(moov)? {
+        match &kind {
+            b"trak" => {
+                let (mut track, mut timescale) = (None, None);
+                for Inner { kind, content, .. } in boxes(content)? {
+                    match &kind {
+                        b"tkhd" => track = after_dates(content),
+                        b"mdia" => {
+                            for Inner { kind, content, .. } in boxes(content)? {
+                                if kind == *b"mdhd" {
+                                    timescale = after_dates(content);
+                                }
+                            }
                         }
+                        _ => {}
                     }
                 }
-                _ => {}
+                if let Some(track) = track.filter(|_| timescale.is_some()) {
+                    tracks.entry(track).or_default().timescale = timescale;
+                }
             }
-        }
-        if let (Some(track), Some(timescale)) = (track, timescale) {
-            timescales.insert(track, timescale);
+            b"mvex" => {
+                for Inner { kind, content, .. } in boxes(content)? {
+                    let track = number(content, 4, false).and_then(|id| u32::try_from(id).ok());
+                    if let Some(track) = track.filter(|_| kind == *b"trex") {
+                        tracks.entry(track).or_default().lasts = number(content, 12, false);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -472,14 +528,19 @@ fn after_dates(content: &[u8]) -> Option<u32> {
 fn read_fragment(
     moof: &[u8],
     place: u64,
-    timescales: &HashMap<u32, u32>,
+    tracks: &HashMap<u32, Track>,
     found: &mut Vec<Fragment>,
 ) -> io::Result<()> {
     for traf in boxes(moof)?.iter().filter(|inner| inner.kind == *b"traf") {
-        let (mut track, mut time) = (None, None);
+        let (mut track, mut time, mut lasts) = (None, None, None);
+        let mut runs = Vec::new();
         for Inner { kind, at, content } in boxes(traf.content)? {
             match &kind {
-                b"tfhd" => track = number(content, 4, false),
+                b"tfhd" => {
+                    track = number(content, 4, false);
+                    lasts = own_duration(content);
+                }
+                b"trun" => runs.push(content),
                 b"tfdt" => {
                     let is_wide = content.first() == Some(&1);
                     time = number(content, 4, is_wide).map(|ticks| Time {
@@ -494,13 +555,56 @@ fn read_fragment(
         let track = track
             .and_then(|track| u32::try_from(track).ok())
             .ok_or_else(damaged)?;
+        let known = tracks.get(&track).copied().unwrap_or_default();
+        // Nothing lasts no time at all: a zero is there for want of a number.
+        let lasts = lasts.or(known.lasts).filter(|ticks| *ticks > 0);
+        let (mut samples, mut ticks) = (0, Some(0));
+        for run in runs {
+            let (count, length) = read_run(run, lasts)?;
+            samples += count;
+            ticks = ticks
+                .zip(length)
+                .map(|(sum, more): (u64, _)| sum.saturating_add(more));
+        }
         found.push(Fragment {
             track,
-            timescale: timescales.get(&track).copied(),
+            timescale: known.timescale,
             time,
+            samples,
+            ticks,
         });
     }
     Ok(())
+}
+
+/// How many ticks a sample of the fragment lasts, when its `tfhd` says.
+fn own_duration(tfhd: &[u8]) -> Option<u64> {
+    let flags = number(tfhd, 0, false)?;
+    // After the track there may be the place of the data and the number of
+    // the description.
+    let place = 8 + if flags & 1 == 0 { 0 } else { 8 } + if flags & 2 == 0 { 0 } else { 4 };
+    (flags & 8 != 0).then(|| number(tfhd, place, false))?
+}
+
+/// How many samples a `trun` has, and how many ticks they last together.
+/// `lasts` is for one whose own length it doesn't give.
+fn read_run(trun: &[u8], lasts: Option<u64>) -> io::Result<(u64, Option<u64>)> {
+    let flags = number(trun, 0, false).ok_or_else(damaged)?;
+    let count = number(trun, 4, false).ok_or_else(damaged)?;
+    if flags & 0x100 == 0 {
+        return Ok((count, lasts.map(|lasts| lasts.saturating_mul(count))));
+    }
+    // Before the samples there may be the place of the data and the flags of
+    // the first of them. Each has up to four numbers, its length first.
+    let head = 8 + 4 * ((flags & 1) + (flags >> 2 & 1)) as usize;
+    let each = 4 * (flags & 0xf00).count_ones() as usize;
+    let mut all = trun.get(head..).ok_or_else(damaged)?.chunks_exact(each);
+    let mut ticks = 0;
+    for _ in 0..count {
+        let sample = all.next().ok_or_else(damaged)?;
+        ticks += number(sample, 0, false).ok_or_else(damaged)?;
+    }
+    Ok((count, Some(ticks)))
 }
 
 #[cfg(test)]
@@ -532,16 +636,28 @@ mod tests {
         [boxed(b"ftyp", &[b"iso6"]), boxed(b"moov", &[&trak])].concat()
     }
 
-    /// A segment with one fragment of the track.
+    /// A segment with one fragment of the track, which has no samples.
     fn segment(track: u32, ticks: u64, is_wide: bool) -> Vec<u8> {
-        let tfhd = boxed(b"tfhd", &[&[0; 4], &track.to_be_bytes()]);
+        filled(track, ticks, is_wide, (0, &[]), &[])
+    }
+
+    /// The same with these flags and numbers after the track in its `tfhd`,
+    /// and with this `trun`.
+    fn filled(
+        track: u32,
+        ticks: u64,
+        is_wide: bool,
+        (flags, more): (u32, &[u8]),
+        trun: &[u8],
+    ) -> Vec<u8> {
+        let tfhd = boxed(b"tfhd", &[&flags.to_be_bytes(), &track.to_be_bytes(), more]);
         let tfdt = if is_wide {
             boxed(b"tfdt", &[&[1, 0, 0, 0], &ticks.to_be_bytes()])
         } else {
             boxed(b"tfdt", &[&[0; 4], &(ticks as u32).to_be_bytes()])
         };
         let mfhd = boxed(b"mfhd", &[&[0; 8]]);
-        let moof = boxed(b"moof", &[&mfhd, &boxed(b"traf", &[&tfhd, &tfdt])]);
+        let moof = boxed(b"moof", &[&mfhd, &boxed(b"traf", &[&tfhd, &tfdt, trun])]);
         // An index in front, as many packagers write one.
         [
             boxed(b"sidx", &[&[0; 24]]),
@@ -549,6 +665,10 @@ mod tests {
             boxed(b"mdat", &[b"data"]),
         ]
         .concat()
+    }
+
+    fn numbers(all: &[u32]) -> Vec<u8> {
+        all.iter().flat_map(|number| number.to_be_bytes()).collect()
     }
 
     struct Home(PathBuf);
@@ -748,6 +868,86 @@ mod tests {
     }
 
     #[test]
+    fn a_period_that_goes_on_into_the_next_is_refused() {
+        let home = Home::new("over");
+        // The first period lasts four seconds, or a hundred samples of 40 ms.
+        let two = [(0, 0.0, 0.0), (1, 4.0, 4.0)];
+        let good = || {
+            let segments = [segment(1, 0, true), segment(1, 0, true)];
+            home.track("v", picture(), (Some(init(1, 1000)), &segments), &two)
+        };
+        // What says how long a sample lasts.
+        let by_itself = |count: u32| {
+            // With the place of the data and the flags of the first, and a
+            // size after every length.
+            let head = numbers(&[0x305, count, 9, 9]);
+            let trun = [head, numbers(&[40, 7]).repeat(count as usize)].concat();
+            (init(1, 1000), (0, vec![]), boxed(b"trun", &[&trun]))
+        };
+        let plain = |count| boxed(b"trun", &[&numbers(&[0, count])]);
+        let by_fragment = |count| {
+            // After the place of the data and a description's number.
+            let more = numbers(&[0, 9, 1, 40]);
+            (init(1, 1000), (0xb, more), plain(count))
+        };
+        let by_track = |lasts| {
+            move |count| {
+                let trex = boxed(b"trex", &[&numbers(&[0, 1, 1, lasts, 0, 0])]);
+                let moov = boxed(b"moov", &[&boxed(b"mvex", &[&trex])]);
+                let init = [init(1, 1000), moov].concat();
+                (init, (0, vec![]), plain(count))
+            }
+        };
+        type Said = (Vec<u8>, (u32, Vec<u8>), Vec<u8>);
+        let over = |(init, (flags, more), trun): Said, periods: &[_]| {
+            let first = filled(1, 0, true, (flags, &more), &trun);
+            // In a stream of one period the times just go on.
+            let second = if periods.len() > 1 { 0 } else { 4000 };
+            let segments = [first, segment(1, second, true)];
+            home.track("a", sound(), (Some(init), &segments), periods)
+        };
+        let ways: [&dyn Fn(u32) -> Said; 3] = [&by_itself, &by_fragment, &by_track(40)];
+        for way in ways {
+            // It may end early, and a cut may fall into a frame.
+            for (count, is_good) in [
+                (90, true),
+                (100, true),
+                (102, true),
+                (103, false),
+                (123, false),
+            ] {
+                let laid = lay_out(vec![good(), over(way(count), &two)], |_| true);
+                match laid {
+                    Ok(laid) => {
+                        assert!(is_good, "{count}");
+                        assert_eq!(times(&laid[1]), [0, 4000]);
+                    }
+                    Err(refused) => {
+                        assert!(!is_good, "{count}: {refused:?}");
+                        assert!(matches!(refused, Refused::OutOfStep(1)), "{refused:?}");
+                    }
+                }
+            }
+        }
+        // Nothing says it.
+        let laid = lay_out(vec![good(), over(by_track(0)(100), &two)], |_| true);
+        assert!(matches!(laid, Err(Refused::OutOfStep(1))), "{laid:?}");
+
+        // Without a cut it is for the site to say what plays when.
+        let parts = vec![
+            home.track(
+                "v",
+                picture(),
+                (Some(init(1, 1000)), &[segment(1, 0, true)]),
+                &two[..1],
+            ),
+            over(by_itself(123), &two[..1]),
+        ];
+        let laid = lay_out(parts, |_| true).expect("laid out");
+        assert_eq!(times(&laid[1]), [0, 4000]);
+    }
+
+    #[test]
     fn a_complete_file_stays_where_it_is() {
         let home = Home::new("lone");
         let plain = [init(1, 1000), boxed(b"mdat", &[b"data"])].concat();
@@ -806,6 +1006,8 @@ mod tests {
                 is_wide: false,
                 ticks: u64::from(u32::MAX) - 5,
             }),
+            samples: 0,
+            ticks: Some(0),
         };
         assert!(narrow.moved(0.005).expect("fits").is_some());
         assert!(narrow.moved(0.006).is_err());
@@ -816,6 +1018,14 @@ mod tests {
             b"\0\0\0\x20moof",
             b"\0\0",
             b"\0\0\0\x10moof\0\0\0\x20traf",
+            // Two samples are to be there, and one is.
+            &filled(
+                1,
+                0,
+                true,
+                (0, &[]),
+                &boxed(b"trun", &[&numbers(&[0x100, 2, 40])]),
+            ),
         ] {
             let path = home.write("bad", bad);
             let error = fragments(&path, &mut HashMap::new()).expect_err("no sense");
