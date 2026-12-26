@@ -111,6 +111,11 @@ Then an hour that comes twice has its rows twice, one that is left out has none,
 and the schedule is never wrong for longer than those few minutes.
 `tests/next_change.rs` follows such a caller through both nights.
 
+The limit of a row and the general one (`limit_download`) both count: of those
+that are on, the smaller. So a row can make downloads slower than usual and
+never faster. Without a row's limit the general one is all there is, and the
+other way round. `slower` is that rule.
+
 ## Limits
 
 - A site with letters beyond ASCII is kept as it is typed (`bücher.example`).

@@ -28,7 +28,7 @@ pub use categories::{
 };
 pub use check::Invalid;
 pub use json::Problem;
-pub use schedule::{DAY_NAMES, Days, Moment, Slot, Time, clash, next_change, slot_at};
+pub use schedule::{DAY_NAMES, Days, Moment, Slot, Time, clash, next_change, slot_at, slower};
 pub use settings::Settings;
 pub use values::{
     AskQuality, CONNECTIONS, Change, DOWNLOADS_AT_ONCE, Density, Field, LINES, Limit,
