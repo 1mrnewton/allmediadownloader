@@ -6,7 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::Error;
@@ -24,13 +24,26 @@ pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-/// Puts `bytes` at `path`, whole or not at all.
+/// Puts `bytes` at `path`, whole or not at all. Any number of threads and
+/// processes may do so at once: each writes a file of its own, and the one
+/// that is put in place last stays.
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    remove_leftovers(path);
+    remove_leftovers(path, since_1970());
     Fresh::beside(path, bytes)?.put_in_place(path)
 }
 
+/// How old a new file has to be to count as left behind by a crash. A younger
+/// one may be somebody's who is still writing it, which takes seconds even on
+/// a slow disk.
+const LEFT_BEHIND: Duration = Duration::from_secs(10 * 60);
+
 const ENDING: &str = ".new";
+
+fn since_1970() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
 
 /// A file with the new content that has not taken its place yet. It is
 /// removed if it never does.
@@ -43,7 +56,7 @@ impl Fresh {
     /// Writes a file in the folder of `path`, under a name nobody else has,
     /// and waits until it is on the disk.
     fn beside(path: &Path, bytes: &[u8]) -> io::Result<Self> {
-        let (mut file, fresh) = Self::create(path)?;
+        let (mut file, fresh) = Self::create(path, since_1970)?;
         file.write_all(bytes)?;
         // Without this, a power failure can leave the new name with nothing
         // behind it.
@@ -51,7 +64,9 @@ impl Fresh {
         Ok(fresh)
     }
 
-    fn create(path: &Path) -> io::Result<(File, Self)> {
+    /// The file is empty and has the time of `clock` in its name, or a later
+    /// one if that name is taken.
+    fn create(path: &Path, mut clock: impl FnMut() -> Duration) -> io::Result<(File, Self)> {
         let mut options = OpenOptions::new();
         // Only where nothing is: neither a file of another process nor a link
         // that leads elsewhere.
@@ -66,12 +81,9 @@ impl Fresh {
             // The process and the time, so that no name is used twice. If the
             // file is cleared away by another save, a new one with its name
             // would be put in place by the wrong one, before it is whole.
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
             let mut fresh = OsString::from(name);
-            fresh.push(format!(".{}-{nanos}{ENDING}", std::process::id()));
+            let (process, nanos) = (std::process::id(), clock().as_nanos());
+            fresh.push(format!(".{process}-{nanos}{ENDING}"));
             let path = path.with_file_name(fresh);
             match options.open(&path) {
                 Ok(file) => {
@@ -103,10 +115,7 @@ impl Drop for Fresh {
 
 /// Removes what a crash left of earlier files beside `path`. There are
 /// cookies in it, maybe of a site the user has removed since.
-///
-/// Another process that writes the same file right now loses its own and gets
-/// an error; the file itself stays whole.
-fn remove_leftovers(path: &Path) {
+fn remove_leftovers(path: &Path, now: Duration) {
     let (Some(name), Some(folder)) = (path.file_name(), path.parent()) else {
         return;
     };
@@ -119,29 +128,32 @@ fn remove_leftovers(path: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        if is_leftover(&entry.file_name(), name) {
+        if is_leftover(&entry.file_name(), name, now) {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-/// Whether [`Fresh::create`] gives this name to a file for `name`.
-fn is_leftover(file: &OsStr, name: &OsStr) -> bool {
+/// Whether `file` is a new file for `name` that nobody writes any more.
+fn is_leftover(file: &OsStr, name: &OsStr, now: Duration) -> bool {
+    // One from the future was written before the clock was set back.
+    created(file, name).is_some_and(|created| now.abs_diff(created) > LEFT_BEHIND)
+}
+
+/// The time in the name [`Fresh::create`] gave to a file for `name`. `None`
+/// for every other name.
+fn created(file: &OsStr, name: &OsStr) -> Option<Duration> {
     let numbers = file
         .as_encoded_bytes()
-        .strip_prefix(name.as_encoded_bytes())
-        .and_then(|rest| rest.strip_prefix(b"."))
-        .and_then(|rest| rest.strip_suffix(ENDING.as_bytes()));
-    let Some(numbers) = numbers else {
-        return false;
-    };
-    let mut parts = numbers.split(|&byte| byte == b'-');
-    let mut is_number = || {
-        parts
-            .next()
-            .is_some_and(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit))
-    };
-    is_number() && is_number() && parts.next().is_none()
+        .strip_prefix(name.as_encoded_bytes())?
+        .strip_prefix(b".")?
+        .strip_suffix(ENDING.as_bytes())?;
+    let (process, nanos) = std::str::from_utf8(numbers).ok()?.split_once('-')?;
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if !is_number(process) || !is_number(nanos) {
+        return None;
+    }
+    nanos.parse().ok().map(Duration::from_nanos)
 }
 
 #[cfg(test)]
@@ -190,10 +202,18 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(fs::read(&beside).unwrap(), b"new");
 
-        // The next one takes no notice, and clears it away.
+        // The next one takes no notice. Somebody may still be writing it.
         write(&path, b"newer").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"newer");
+        assert_eq!(fs::read(&beside).unwrap(), b"new");
+
+        // Later, nobody is.
+        let created = created(beside.file_name().unwrap(), OsStr::new("jar")).unwrap();
+        remove_leftovers(&path, created + LEFT_BEHIND);
+        assert!(beside.exists());
+        remove_leftovers(&path, created + LEFT_BEHIND + Duration::from_nanos(1));
         assert_eq!(folder.files(), ["jar"]);
+        assert_eq!(fs::read(&path).unwrap(), b"newer");
     }
 
     #[cfg(unix)]
@@ -202,7 +222,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let folder = Folder::new("private");
-        let (file, fresh) = Fresh::create(&folder.0.join("jar")).unwrap();
+        let (file, fresh) = Fresh::create(&folder.0.join("jar"), since_1970).unwrap();
         let metadata = file.metadata().unwrap();
         assert_eq!(metadata.len(), 0);
         assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
@@ -216,27 +236,55 @@ mod tests {
     fn a_name_that_is_taken_is_left_alone() {
         let folder = Folder::new("taken");
         let path = folder.0.join("jar");
-        let first = Fresh::beside(&path, b"first").unwrap();
-        let second = Fresh::beside(&path, b"second").unwrap();
-        assert_ne!(first.path, second.path);
-        assert_eq!(fs::read(&first.path).unwrap(), b"first");
-        second.put_in_place(&path).unwrap();
-        first.put_in_place(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"first");
-        assert_eq!(folder.files(), ["jar"]);
+        let at = |nanos: u64| {
+            let name = format!("jar.{}-{nanos}{ENDING}", std::process::id());
+            folder.0.join(name)
+        };
+        // The clock of the test counts from 1, so the names are known.
+        fs::write(at(1), b"of another").unwrap();
+        fs::write(folder.0.join("elsewhere"), b"elsewhere").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(folder.0.join("elsewhere"), at(2)).unwrap();
+            symlink(folder.0.join("nowhere"), at(3)).unwrap();
+        }
+        let free = if cfg!(unix) { 4 } else { 2 };
+
+        let mut nanos = 0;
+        let clock = || {
+            nanos += 1;
+            Duration::from_nanos(nanos)
+        };
+        let (mut file, fresh) = Fresh::create(&path, clock).unwrap();
+        file.write_all(b"new").unwrap();
+        assert_eq!(fresh.path, at(free));
+        assert_eq!(fs::read(at(1)).unwrap(), b"of another");
+        assert_eq!(fs::read(folder.0.join("elsewhere")).unwrap(), b"elsewhere");
+        assert!(!folder.0.join("nowhere").exists());
+        fresh.put_in_place(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // It does not go on for ever.
+        let Err(error) = Fresh::create(&path, || Duration::from_nanos(1)) else {
+            panic!("the name is taken");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(at(1)).unwrap(), b"of another");
     }
 
-    /// Two threads that save at once: the second clears away the first one's
-    /// file. If its own got the same name, the first would put it in place
-    /// before it is whole.
+    /// Two that save at once, and one sleeps for so long that the other clears
+    /// away its file. If that one's own got the same name, the first would put
+    /// it in place before it is whole.
     #[test]
     fn a_name_is_not_used_again() {
         let folder = Folder::new("again");
         let path = folder.0.join("jar");
         write(&path, b"old").unwrap();
-        let (_, first) = Fresh::create(&path).unwrap();
-        remove_leftovers(&path);
-        let (_, second) = Fresh::create(&path).unwrap();
+        let (_, first) = Fresh::create(&path, since_1970).unwrap();
+        remove_leftovers(&path, since_1970() + 2 * LEFT_BEHIND);
+        assert_eq!(folder.files(), ["jar"]);
+        let (_, second) = Fresh::create(&path, since_1970).unwrap();
         assert!(first.put_in_place(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old");
         drop(second);
@@ -245,14 +293,26 @@ mod tests {
 
     #[test]
     fn only_our_own_leftovers_are_removed() {
-        let leftover = |file: &str| is_leftover(OsStr::new(file), OsStr::new("jar"));
+        let now = since_1970();
+        let leftover = |file: &str| is_leftover(OsStr::new(file), OsStr::new("jar"), now);
+        let from = |time: Duration| format!("jar.123-{}.new", time.as_nanos());
+        let minute = Duration::from_secs(60);
         assert!(leftover("jar.123-0.new"));
+        assert!(leftover(&from(now - LEFT_BEHIND - minute)));
+        // The clock was set back.
+        assert!(leftover(&from(now + LEFT_BEHIND + minute)));
+        for time in [now, now - LEFT_BEHIND + minute, now + minute] {
+            assert!(!leftover(&from(time)), "{time:?}");
+        }
         for other in [
             "jar",
             "jar.new",
             "jar.1.new",
             "jar.a-0.new",
             "jar.1-.new",
+            "jar.-1.new",
+            "jar.1-+2.new",
+            "jar.1-99999999999999999999999999.new",
             "jar.1-2-3.new",
             "jar.1-2.new.txt",
             "a-jar.1-2.new",
@@ -262,28 +322,27 @@ mod tests {
         }
     }
 
-    /// Whoever loses gets an error. The file is always one of the whole ones.
+    /// All of them succeed, and what is there is always one of the whole
+    /// files.
     #[test]
     fn many_writers_at_once_leave_a_whole_file() {
         let folder = Folder::new("many");
         let path = folder.0.join("jar");
-        write(&path, &[b'0'; 50_000]).unwrap();
         std::thread::scope(|scope| {
             for writer in b'a'..b'e' {
                 let path = &path;
                 scope.spawn(move || {
-                    for _ in 0..10 {
-                        let _ = write(path, &[writer; 50_000]);
+                    for _ in 0..50 {
+                        write(path, &[writer; 50_000]).unwrap();
+                        let bytes = fs::read(path).unwrap();
+                        assert_eq!(bytes.len(), 50_000);
+                        assert!(bytes.iter().all(|byte| *byte == bytes[0]));
                     }
                 });
             }
-            for _ in 0..200 {
-                let bytes = fs::read(&path).unwrap();
-                assert_eq!(bytes.len(), 50_000);
-                assert!(bytes.iter().all(|byte| *byte == bytes[0]));
-            }
         });
         write(&path, b"last").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"last");
         assert_eq!(folder.files(), ["jar"]);
     }
 

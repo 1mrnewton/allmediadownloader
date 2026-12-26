@@ -251,9 +251,13 @@ impl CookieJar {
     /// Writes the jar to a file only the user can read.
     ///
     /// The file is written beside the old one and then takes its place, so
-    /// there is always a whole one, whenever the power fails. On Unix it has
-    /// the mode 0600 from the moment it exists. On Windows it has the rights
-    /// of its folder, which has to be one in the user's profile.
+    /// there is always a whole one, whenever the power fails. What a crash
+    /// leaves beside it is removed by the first save after ten minutes. On
+    /// Unix it has the mode 0600 from the moment it exists. On Windows it has
+    /// the rights of its folder, which has to be one in the user's profile.
+    ///
+    /// Several threads and programs can save to the same file at once. The
+    /// last one wins.
     ///
     /// The folder has to exist.
     ///

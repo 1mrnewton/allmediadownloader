@@ -172,10 +172,12 @@ newer version is an error of its own, so that nobody writes over it by mistake.
   administrators. Do not save a jar anywhere else.
 - **The file is always whole.** The new one is written beside the old one, in
   the same folder, flushed to the disk, and renamed over it. If the program is
-  killed in between, the old one is still there, and the next `save` removes
-  what was left.
-- Several programs that save the same file do not damage it, but the last one
-  wins. Let one of them own the jar.
+  killed in between, the old one is still there, and beside it a file
+  `<name>.<process>-<time>.new` with the cookies of the new one. The first
+  `save` after ten minutes removes it: until then it may belong to somebody who
+  is still writing it.
+- **Several can save at once**, threads or programs. All of them succeed, and
+  the last one wins: what the others had is gone. Let one of them own the jar.
 
 ## Limits
 

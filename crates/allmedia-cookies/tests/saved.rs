@@ -39,6 +39,22 @@ impl Folder {
         files.sort();
         files
     }
+
+    /// Makes the files that never took the jar's place an hour old. Their
+    /// age is in their name: `cookies.json.<process>-<nanoseconds>.new`.
+    fn an_hour_passes(&self) {
+        for file in self.files() {
+            let Some((process, nanos)) = file
+                .strip_suffix(".new")
+                .and_then(|name| name.split_once('-'))
+            else {
+                continue;
+            };
+            let nanos = nanos.parse::<u64>().unwrap() - 3_600_000_000_000;
+            let older = self.0.join(format!("{process}-{nanos}.new"));
+            fs::rename(self.0.join(&file), older).unwrap();
+        }
+    }
 }
 
 impl Drop for Folder {
@@ -235,7 +251,9 @@ fn a_process_killed_while_it_saves_leaves_a_whole_jar() {
 
     let mut left_behind = 0;
     for round in 0..20 {
-        // Clears away what the round before left.
+        // Clears away what the round before left, once it is certain that
+        // nobody is writing it any more.
+        folder.an_hour_passes();
         one.save(&path).unwrap();
         assert_eq!(folder.files(), ["cookies.json"]);
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -260,6 +278,32 @@ fn a_process_killed_while_it_saves_leaves_a_whole_jar() {
     }
     // It was hit between the first byte and the rename at least once.
     assert!(left_behind > 0);
+    folder.an_hour_passes();
     one.save(&path).unwrap();
+    assert_eq!(folder.files(), ["cookies.json"]);
+}
+
+/// Nobody is told to try again, nobody's cookies are mixed with another's,
+/// and the last one wins.
+#[test]
+fn four_that_save_at_once_all_succeed() {
+    let folder = Folder::new("at-once");
+    let path = folder.jar();
+    let jars = ["one", "two", "three", "four"]
+        .map(|value| jar(&format!(".example.com TRUE / FALSE 0 sid {value}")));
+    let whole = jars.each_ref().map(CookieJar::to_bytes);
+    thread::scope(|scope| {
+        for jar in &jars {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    jar.save(&path).unwrap();
+                    let read = CookieJar::load(&path).unwrap();
+                    assert!(whole.contains(&read.to_bytes()));
+                }
+            });
+        }
+    });
+    jars[2].save(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), whole[2]);
     assert_eq!(folder.files(), ["cookies.json"]);
 }
