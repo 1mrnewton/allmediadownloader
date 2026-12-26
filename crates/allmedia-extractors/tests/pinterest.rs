@@ -1,13 +1,20 @@
 //! The Pinterest extractor end to end, against a local server.
 
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, PatchSet, Preset, Url,
     types::{FormatKind, MediaInfo, PlaylistEntry, Protocol},
 };
-use allmedia_net::Net;
+use allmedia_net::{Net, NetConfig};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
+use tokio::{net::TcpListener, time::timeout};
 
 mod common;
 use common::{UNREADABLE, choice, default_choice, ids, no_retries};
@@ -37,6 +44,15 @@ fn pin(id: &str, body: impl Into<Vec<u8>>) -> Page {
 /// The site with these pins, and the server its videos are on with those
 /// pages.
 async fn site(pins: &[(&str, &str)], videos: Vec<Page>) -> (ExtractCx, PageServer, PageServer) {
+    site_on(&no_retries(), pins, videos).await
+}
+
+/// [`site`], as asked on this network.
+async fn site_on(
+    net: &NetConfig,
+    pins: &[(&str, &str)],
+    videos: Vec<Page>,
+) -> (ExtractCx, PageServer, PageServer) {
     let videos = serve_pages_logged(videos).await;
     let pins = pins
         .iter()
@@ -45,7 +61,7 @@ async fn site(pins: &[(&str, &str)], videos: Vec<Page>) -> (ExtractCx, PageServe
     let mut patches = PatchSet::new();
     patches.set("pinterest", "api_base", site.base.clone().into());
     patches.set("pinterest", "field_set", "test_fields".into());
-    let net = Net::new(&no_retries()).expect("net");
+    let net = Net::new(net).expect("net");
     let cx = ExtractCx::new(net).with_patches(Arc::new(patches));
     (cx, site, videos)
 }
@@ -229,6 +245,47 @@ async fn a_file_whose_size_the_site_does_not_tell() {
         let asked = videos.requests_to(VIDEO_FILE);
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].header("range"), Some("bytes=0-65535"));
+    }
+}
+
+/// The size is a detail. A server that is slow to tell it doesn't hold up the
+/// post, although the app asks four times for what it needs and waits as long
+/// as a server says.
+#[tokio::test]
+async fn a_file_that_takes_its_time() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let silent_base = format!("http://{}", silent.local_addr().expect("address"));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            open.push(socket);
+        }
+    });
+
+    let link = "https://www.pinterest.com/pin/1/";
+    let file = format!("https://v1.pinimg.com{VIDEO_FILE}");
+    let on_silent = VIDEO.replace(&file, &format!("{silent_base}{VIDEO_FILE}"));
+    assert_ne!(on_silent, VIDEO);
+    for (pin, of_busy, of_silent) in [(VIDEO, 1, 0), (&on_silent, 0, 1)] {
+        let busy = Page::new(VIDEO_FILE, "video/mp4", "")
+            .with_status(429)
+            .with_header("Retry-After", "20");
+        let videos = vec![playlist(VIDEO_PLAYLIST, master("one")), busy];
+        let (cx, _, videos) = site_on(&NetConfig::default(), &[("1", pin)], videos).await;
+        // Four times the wait that the server asks for, or that a silent one
+        // is given, would be longer.
+        let found = timeout(Duration::from_secs(60), extract(&cx, link)).await;
+        let Ok(Ok(Extraction::Media(info))) = found else {
+            panic!("expected media, got {found:?}");
+        };
+        let all = ["hls-234p-388", "hls-540p-970", "hls-720p-1553"];
+        assert_eq!(ids(&info)[..3], all);
+        assert_eq!(ids(&info)[3..], ["hls-audio-eng", "v_720p"]);
+        assert_eq!(videos.requests_to(VIDEO_FILE).len(), of_busy);
+        assert_eq!(asked.load(Ordering::SeqCst), of_silent);
     }
 }
 
