@@ -21,6 +21,10 @@ use support::{Reply, Server, playlist};
 /// How many times a fetch is cancelled.
 const ROUNDS: usize = 300;
 
+/// The latest a fetch is cancelled after its start, also when the machine was
+/// slow to get one going. So this is what bounds the time the test takes.
+const LATEST: Duration = Duration::from_millis(50);
+
 const PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
     #EXTINF:4,\nseg-0.ts\n#EXTINF:4,\nseg-1.ts\n#EXT-X-ENDLIST\n";
 
@@ -62,6 +66,30 @@ async fn stream(
     }
 }
 
+/// Waits to the microsecond, and asleep for nearly all of it: who sleeps is
+/// woken a little late, so only the end is waited out awake.
+fn wait(time: Duration) {
+    const AWAKE: Duration = Duration::from_micros(200);
+    let started = Instant::now();
+    loop {
+        let left = time.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return;
+        }
+        match left.checked_sub(AWAKE) {
+            Some(asleep) if !asleep.is_zero() => std::thread::sleep(asleep),
+            _ => std::thread::yield_now(),
+        }
+    }
+}
+
+/// Looks often, but sleeps in between.
+fn wait_for(what: impl Fn() -> bool) {
+    while !what() {
+        std::thread::sleep(Duration::from_micros(20));
+    }
+}
+
 fn names(folder: &Path) -> Vec<String> {
     std::fs::read_dir(folder)
         .unwrap()
@@ -98,8 +126,9 @@ async fn a_fetch_cancelled_at_any_moment_leaves_no_folder_and_no_lock() {
     // A folder that is not there, and one above it that is not either.
     let folder = place.join("show/video");
 
-    // How long it takes from the start to the first request for a piece.
-    let mut whole = Duration::ZERO;
+    // How long it takes from the start to the first request for a piece. The
+    // time in the middle: one that was held up says nothing about the others.
+    let mut times = Vec::new();
     for round in 0..20 {
         let options = FetchOptions::default();
         let (before, started) = (pieces.load(Ordering::SeqCst), Instant::now());
@@ -114,8 +143,10 @@ async fn a_fetch_cancelled_at_any_moment_leaves_no_folder_and_no_lock() {
                 took
             }
         );
-        whole = whole.max(took);
+        times.push(took);
     }
+    times.sort_unstable();
+    let whole = times[times.len() / 2].min(LATEST);
 
     let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
     let (mut before_the_folder, mut with_the_folder) = (0, 0);
@@ -131,25 +162,26 @@ async fn a_fetch_cancelled_at_any_moment_leaves_no_folder_and_no_lock() {
             cancel: cancel.clone(),
             ..FetchOptions::default()
         };
-        // From a thread of its own: the timer of the runtime knows only
-        // whole milliseconds. Every other time close to the moment the
-        // folder is taken, which is soon after the playlist was asked for.
+        // At any time from the start on, or close to one of the two moments
+        // that matter: the playlist was asked for, and soon after that the
+        // folder is there. From a thread of its own, because the timer of the
+        // runtime knows only whole milliseconds.
         let after = Duration::from_nanos(numbers.below(whole.as_nanos() as u64));
         let close = Duration::from_micros(numbers.below(1500));
         let stopper = std::thread::spawn({
             let (lists, folder) = (Arc::clone(&lists), folder.clone());
-            let (listed, started) = (lists.load(Ordering::SeqCst), Instant::now());
+            let listed = lists.load(Ordering::SeqCst);
             move || {
-                let (since, wait) = if round % 4 < 2 {
-                    (started, after)
-                } else {
-                    while lists.load(Ordering::SeqCst) == listed {
-                        std::thread::yield_now();
+                match round / 6 % 3 {
+                    0 => wait(after),
+                    1 => {
+                        wait_for(|| lists.load(Ordering::SeqCst) > listed);
+                        wait(close);
                     }
-                    (Instant::now(), close)
-                };
-                while since.elapsed() < wait {
-                    std::thread::yield_now();
+                    _ => {
+                        wait_for(|| lists.load(Ordering::SeqCst) > listed && folder.exists());
+                        wait(close);
+                    }
                 }
                 let there = folder.exists();
                 cancel.cancel();
