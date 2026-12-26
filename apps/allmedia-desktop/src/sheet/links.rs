@@ -1,13 +1,16 @@
 //! What a list calls the links of which it knows nothing else (§5.10.2). In a
-//! shared folder they are all alike but for a part in the middle, so each
-//! shows what tells it from the others.
+//! shared folder they are all alike but for a part in the middle or in the
+//! query, so each shows what tells it from the others.
 
 use std::collections::HashMap;
 
 use allmedia_core::Url;
 use gpui::SharedString;
 
-use super::names::readable;
+use super::{
+    names::{plain, readable},
+    query,
+};
 use crate::format;
 
 /// What some sites put behind the part that says which file it is:
@@ -24,6 +27,13 @@ pub(super) fn bare(link: &Url) -> String {
     link.set_query(None);
     link.set_fragment(None);
     without_logins(link.as_str())
+}
+
+/// The same for a text that may be a link. `None` when nothing is left of it
+/// that can be read.
+pub(super) fn bare_text(text: &str) -> Option<SharedString> {
+    let end = text.find(['?', '#']).unwrap_or(text.len());
+    plain(&without_logins(&text[..end]))
 }
 
 /// A link without the login of another one in its path:
@@ -47,8 +57,9 @@ fn without_logins(link: &str) -> String {
 
 pub(super) struct Title {
     pub(super) short: SharedString,
-    /// The link without its scheme, for the tooltip. Its login and what comes
-    /// after its `?` are not even in here: they may be a key.
+    /// The link without its scheme, for the tooltip. Its login is not even in
+    /// here, nor is its query, but for what tells it from the others: they may
+    /// be a key.
     pub(super) whole: SharedString,
 }
 
@@ -57,7 +68,7 @@ pub(super) struct Title {
 pub(super) fn titles(links: &[&Url]) -> Vec<Title> {
     /// Of two that look the same up to here, the whole links are shown.
     const DEEPEST: usize = 8;
-    let links: Vec<Link> = links.iter().map(|link| Link::of(link)).collect();
+    let links = read(links);
     let mut short: Vec<String> = links.iter().map(|link| link.short(1)).collect();
     for depth in 2..=DEEPEST {
         for at in alike(&links, &short) {
@@ -73,6 +84,24 @@ pub(super) fn titles(links: &[&Url]) -> Vec<Title> {
         whole: link.whole.into(),
     });
     titles.collect()
+}
+
+/// The links, each with as much of its query as tells it from the others to
+/// the same page.
+fn read(urls: &[&Url]) -> Vec<Link> {
+    let mut links: Vec<Link> = urls.iter().map(|url| Link::of(url)).collect();
+    let mut pages: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, link) in links.iter().enumerate() {
+        pages.entry(link.whole.clone()).or_default().push(at);
+    }
+    for places in pages.into_values().filter(|places| places.len() > 1) {
+        let same: Vec<&Url> = places.iter().map(|at| urls[*at]).collect();
+        for (at, told) in places.into_iter().zip(query::telling(&same)) {
+            links[at].whole.push_str(&told);
+            links[at].query = told;
+        }
+    }
+    links
 }
 
 /// The places of those that read like another one and lead elsewhere. A list
@@ -93,6 +122,8 @@ struct Link {
     parts: Vec<String>,
     /// Whether the last of them is the name of a file.
     is_named: bool,
+    /// What is shown of its query: "?v=1", or nothing.
+    query: String,
     whole: String,
 }
 
@@ -113,24 +144,25 @@ impl Link {
             host,
             is_named: parts.last().is_some_and(|last| is_file_name(last)),
             parts,
+            query: String::new(),
             whole,
         }
     }
 
-    /// The last parts of its path, as many as `depth`. The name of a file
-    /// says enough alone, and anything else stands behind its site.
+    /// The last parts of its path, as many as `depth`, and its query. The name
+    /// of a file says enough alone, and anything else stands behind its site.
     fn short(&self, depth: usize) -> String {
         let from = self.parts.len().saturating_sub(depth);
         let end = readable(&self.parts[from..].join("/"));
-        let host = &self.host;
+        let (host, query) = (&self.host, &self.query);
         if self.is_named && depth <= self.parts.len() {
-            end.into()
+            format!("{end}{query}")
         } else if end.is_empty() {
-            host.clone()
+            format!("{host}{query}")
         } else if from == 0 {
-            format!("{host}/{end}")
+            format!("{host}/{end}{query}")
         } else {
-            format!("{host}/…/{end}")
+            format!("{host}/…/{end}{query}")
         }
     }
 }
@@ -157,7 +189,7 @@ mod tests {
     use super::*;
 
     /// The titles and the tooltips.
-    fn read(links: &[&str]) -> Vec<(String, String)> {
+    fn shown(links: &[&str]) -> Vec<(String, String)> {
         let links: Vec<Url> = links.iter().map(|link| Url::parse(link).unwrap()).collect();
         let titles = titles(&links.iter().collect::<Vec<_>>());
         let titles = titles.into_iter();
@@ -167,7 +199,7 @@ mod tests {
     }
 
     fn short(links: &[&str]) -> Vec<String> {
-        read(links).into_iter().map(|(short, _)| short).collect()
+        shown(links).into_iter().map(|(short, _)| short).collect()
     }
 
     #[test]
@@ -183,14 +215,14 @@ mod tests {
                 ids[1]
             ),
         ];
-        let titles = read(&links.each_ref().map(String::as_str));
+        let titles = shown(&links.each_ref().map(String::as_str));
         for ((short, whole), id) in titles.iter().zip(ids) {
             assert_eq!(*short, format!("drive.google.com/…/{id}"));
             assert_eq!(*whole, format!("drive.google.com/file/d/{id}/view"));
         }
 
         // Here the link has the name of the file.
-        let titles = read(&[
+        let titles = shown(&[
             "https://www.mediafire.com/file/abcdef12345ghij/Notes_%26_drafts_%28final%29.tar.gz/file",
             "https://www.mediafire.com/file/bcdef12345fghij/locked.zip/file",
             "https://www.mediafire.com/file/cdef12345efghij/7.txt/file",
@@ -203,6 +235,51 @@ mod tests {
         assert_eq!(
             titles[1].1,
             "mediafire.com/file/bcdef12345fghij/locked.zip/file"
+        );
+    }
+
+    #[test]
+    fn a_query_tells_apart_what_a_path_does_not() {
+        // As OneDrive's own page links to the files of a shared folder.
+        const DRIVE: &str = "0123456789ABCDEF";
+        let ids = [
+            "s00000000000000000000000000000002",
+            "s00000000000000000000000000000003",
+            "7",
+        ];
+        for key in [
+            "redeem=aHR0cHM6Ly8xZHJ2Lm1zL3UvcyFhYmM%3D",
+            "authkey=hunter2",
+        ] {
+            let links = ids.map(|id| {
+                format!("https://onedrive.live.com/?cid={DRIVE}&id={DRIVE}%21{id}&{key}")
+            });
+            let titles = shown(&links.each_ref().map(String::as_str));
+            for ((short, whole), id) in titles.iter().zip(ids) {
+                assert_eq!(*short, format!("onedrive.live.com?id={DRIVE}!{id}"));
+                assert_eq!(whole, short);
+            }
+        }
+
+        // Only those that need it show it, and a file still has its name.
+        assert_eq!(
+            shown(&[
+                "https://www.video.example/watch?v=one&t=5",
+                "https://www.video.example/watch?v=two&t=5",
+                "https://video.example/about?v=three",
+                "https://a.example/hd/get.php?file=1",
+                "https://a.example/hd/get.php?file=2",
+                "https://a.example/sd/get.php?file=1",
+            ]),
+            [
+                ("video.example/watch?v=one", "video.example/watch?v=one"),
+                ("video.example/watch?v=two", "video.example/watch?v=two"),
+                ("video.example/about", "video.example/about"),
+                ("get.php?file=1", "a.example/hd/get.php?file=1"),
+                ("get.php?file=2", "a.example/hd/get.php?file=2"),
+                ("get.php", "a.example/sd/get.php"),
+            ]
+            .map(|(short, whole)| (short.to_owned(), whole.to_owned()))
         );
     }
 
@@ -288,7 +365,7 @@ mod tests {
 
     #[test]
     fn a_port_and_an_at_are_no_login() {
-        let titles = read(&[
+        let titles = shown(&[
             "https://media.example:8443/@ann/one.mp4",
             "https://media.example:8443/@ann/two.mp4",
             "https://cdn.example/three.mp4?t=1:2&by=a@b",
@@ -333,20 +410,20 @@ mod tests {
 
     #[test]
     fn what_may_be_a_key_is_in_neither() {
-        let titles = read(&[
+        let titles = shown(&[
             "https://bob:hunter2@cdn.example/f/one.mp4?token=hunter2",
             "https://bob:hunter2@cdn.example/f/two.mp4#hunter2",
-            // They differ in nothing else. Their numbers tell them apart.
-            "https://onedrive.live.com/?cid=A1&id=A1%2142&authkey=hunter2",
-            "https://onedrive.live.com/?cid=A1&id=A1%2143&authkey=hunter2",
+            // They differ in nothing that may be shown.
+            "https://a.example/talk?authkey=hunter2",
+            "https://a.example/talk?authkey=hunter3",
         ]);
         assert_eq!(
             titles,
             [
                 ("one.mp4", "cdn.example/f/one.mp4"),
                 ("two.mp4", "cdn.example/f/two.mp4"),
-                ("onedrive.live.com", "onedrive.live.com"),
-                ("onedrive.live.com", "onedrive.live.com"),
+                ("a.example/talk", "a.example/talk"),
+                ("a.example/talk", "a.example/talk"),
             ]
             .map(|(short, whole)| (short.to_owned(), whole.to_owned()))
         );
@@ -364,5 +441,13 @@ mod tests {
         let apart: HashSet<&String> = titles.iter().collect();
         assert_eq!(apart.len(), links.len());
         assert_eq!(titles[3], "1.example/1/disc/audio/track.flac");
+
+        // All on one page.
+        let links = (0..10_000).map(|n| format!("https://a.example/watch?list=7&v={n}&n={n}"));
+        let links: Vec<String> = links.collect();
+        let titles = short(&links.iter().map(String::as_str).collect::<Vec<_>>());
+        let apart: HashSet<&String> = titles.iter().collect();
+        assert_eq!(apart.len(), links.len());
+        assert_eq!(titles[3], "a.example/watch?v=3");
     }
 }

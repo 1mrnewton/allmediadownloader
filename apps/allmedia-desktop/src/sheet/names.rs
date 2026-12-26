@@ -123,6 +123,13 @@ fn end(path: &str, depth: usize) -> &str {
 /// The name as people read it: "Talk one.mp4" for "Talk%20one.mp4". It stays
 /// as the link has it when it is no text, or would not show all that is in it.
 pub(super) fn readable(raw: &str) -> SharedString {
+    let name = decoded(raw).and_then(|name| plain(&name));
+    name.unwrap_or_else(|| raw.to_owned().into())
+}
+
+/// A text in one line. `None` when there is nothing in it, or something that
+/// would not show.
+pub(super) fn plain(text: &str) -> Option<SharedString> {
     let hides = |c: char| {
         c.is_control()
             || matches!(
@@ -133,10 +140,7 @@ pub(super) fn readable(raw: &str) -> SharedString {
                     | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
             )
     };
-    decoded(raw)
-        .filter(|name| !name.contains(hides))
-        .and_then(|name| one_line(&name))
-        .unwrap_or_else(|| raw.to_owned().into())
+    (!text.contains(hides)).then(|| one_line(text)).flatten()
 }
 
 /// The text with each `%20` in it as the character it stands for.

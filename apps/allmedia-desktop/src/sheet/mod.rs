@@ -13,6 +13,7 @@ mod links;
 mod names;
 mod offer;
 mod parts;
+mod query;
 #[cfg(test)]
 mod tests;
 mod view;
