@@ -3,7 +3,7 @@
 // of it. Every function that changes something returns whether it did.
 
 import { isAd, isProtectedService, web } from "./hosts.js";
-import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isCalledPart, isLike, keyOf, liesBy, namedAsPiece, namesQuality, placeKey, provesMaster, sharedName } from "./media.js";
+import { MAX_URL, belongsTo, classify, describe, fileName, goesBefore, isBeside, isCalledPart, isLike, isLikeOfNext, keyOf, liesBy, namedAsPiece, namesQuality, placeKey, provesMaster, sharedName } from "./media.js";
 
 export const MAX_ENTRIES = 50;
 /** So many different files fetched by the script of one player are pieces. */
@@ -308,9 +308,10 @@ function newestManifest(entries) {
   const heads = [];
   for (const one of entries) {
     if (one.kind !== "hls" && one.kind !== "dash") continue;
-    const isPartOf = ({ entry, parts }) =>
-      entry.kind === "hls" && one.kind === "hls" && (goesBefore(entry, one) || parts.some((part) => isLike(entry.url, part, one.url)));
-    const head = one.variants.some((variant) => provesMaster(one.url, variant)) ? null : heads.find(isPartOf);
+    const isPartOf = ({ entry, parts }) => goesBefore(entry, one) || parts.some((part) => isLike(entry.url, part, one.url));
+    const isMaster = one.kind === "dash" || one.variants.some((variant) => provesMaster(one.url, variant));
+    const masters = isMaster ? [] : heads.filter(({ entry }) => entry.kind === "hls");
+    const head = masters.find(isPartOf) ?? ofNext(masters, one.url);
     if (head && !namesQuality(head.entry.url) && namesQuality(one.url)) head.parts.push(one.url);
     if (head) continue;
     heads.push({ entry: one, parts: [...one.variants] });
@@ -321,12 +322,24 @@ function newestManifest(entries) {
 const isPieceOfStream = (tab, frame) => tab.pieces.includes(frame) || manifestsOf(tab, frame).length > 0;
 
 /**
+ * What would be a quality of one video of a series, but is called like the
+ * next, is a quality of that one, however late it comes: "hls/film-2/720p"
+ * after "film-2", where "hls/film-1/720p" came after "film-1". The masters are
+ * given with their parts.
+ */
+function ofNext(masters, url) {
+  if (!masters.some(({ entry, parts }) => parts.some((one) => isLikeOfNext(entry.url, one, url)))) return undefined;
+  return masters.findLast(({ entry }) => sharedName(entry.url, url));
+}
+
+/**
  * The master a new playlist belongs to: the one it is named after, else the
  * last one. But an entry that is itself only a sound track or a quality of an
  * earlier master leaves the playlist to that one.
  */
 function nearest(masters, url, at) {
   const fitting = masters.filter((entry) => belongsTo(entry, url, at) || entry.variants.some((one) => isLike(entry.url, one, url)));
+  if (!fitting.length) return ofNext(masters.map((entry) => ({ entry, parts: entry.variants })), url)?.entry;
   const shared = Math.max(0, ...fitting.map((entry) => sharedName(entry.url, url)));
   if (shared) return fitting.findLast((entry) => sharedName(entry.url, url) === shared);
   const isPart = (entry) =>

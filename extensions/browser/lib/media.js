@@ -196,6 +196,8 @@ const LEVEL = /^(?:source|src|orig|original|auto|ultra|max|min|best|worst|highes
 const TRACK = /^(?:audio|video|subs?|subtitles|captions|chunklist|media)$/;
 /** Words that name no video. */
 const PLAIN = /^(?:index|playlist|main|stream|video|variant|level|out|output|live|hls|prog)$/;
+/** Words that servers put before the number of a quality. A song may be called "track-1" as well. */
+const COUNTED = /^(?:rendition|profile|quality|bitrate|layer|gear)$/;
 const COUNT = /^[af]?\d{1,2}$/;
 /** Such a count can only be that of the qualities, and not the number of a video. */
 const INDEX = /^(?:0?\d|[af]\d{1,2})$/;
@@ -203,13 +205,16 @@ const INDEX = /^(?:0?\d|[af]\d{1,2})$/;
 const NUMBER = /^(?:[a-z]?\d+|[a-z])$/;
 /** Such as "a81f": a short id. */
 const HEX = /^(?=.*\d)[0-9a-f]{4,}$/;
-/** What a video is called that nobody gave a name. A track may be called so as well. */
-const UNTITLED = /^video[-_.]?\d+(?![\p{L}\p{N}])/iu;
+/** What a video is called that nobody gave a name. A track may be called so as well, but then with a 0, too. */
+const UNTITLED = /^video[-_.]?0*[1-9]\d*(?![\p{L}\p{N}])/iu;
 /** The one name of a numbered folder that no video has. */
 const RENDITION = /^rendition[-_.]?\d{1,2}$/i;
 const LANGUAGE = /^[a-z]{2,3}(?:-[a-z]{2,4})?$/i;
 /** Three digits or more that are no year. Behind the name of a video, or around it, they are a bitrate. */
 const BITRATE = /^(?!(?:19|20)\d\d$)\d{3,}$/;
+
+/** The usual bitrates of a sound track. Beside bitrates of a video, "film_64" is no 64th film. */
+const SOUND_RATE = /^(?:24|32|40|48|56|64|80|96)$/;
 
 const wordsOf = (text) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 const saysQuality = (text) => wordsOf(text).some((word) => QUALITY.test(word));
@@ -252,9 +257,6 @@ function isSibling(master, path) {
   return !!here && !serials.includes(here) && serials.some((one) => untitled || ownPart(one) === ownPart(here));
 }
 
-/** Words that servers put before the number of a quality. */
-const COUNTED = /^(?:rendition|profile|quality|bitrate|track|layer|gear)$/;
-
 /**
  * Whether a path names a numbered video, whatever its words, and not only a
  * numbered quality: the number is in the playlist's own name, as in
@@ -263,7 +265,7 @@ const COUNTED = /^(?:rendition|profile|quality|bitrate|track|layer|gear)$/;
  */
 function isNumbered(path) {
   const parts = path.split("/");
-  const at = parts.findIndex((part) => serialOf(part) && !COUNTED.test(ownPart(part)));
+  const at = parts.findIndex((part) => serialOf(part) && !/^track$/.test(ownPart(part)) && !COUNTED.test(ownPart(part)));
   return at >= 0 && (at === parts.length - 1 || parts.slice(at).some((part) => saysVariant(part) || COUNT.test(part)));
 }
 
@@ -381,22 +383,34 @@ export function belongsTo(entry, url, at) {
  * a playlist known to be the master's: then it is one more of its qualities,
  * whenever it is asked for.
  */
-export function isLike(master, variant, url) {
+export const isLike = (master, variant, url) => resembles(master, variant, url) && !isOfNext(master, variant, url);
+
+/** Whether it would be one, but is called like the next video of a series: as "hls/auto/film-2" beside "film-1". */
+export const isLikeOfNext = (master, variant, url) => resembles(master, variant, url) && isOfNext(master, variant, url);
+
+/** Where the known one is called like a sibling as well, its number does not count the videos. */
+function isOfNext(master, variant, url) {
+  const [first, known, other] = [place(master), place(variant), place(url)];
+  const path = (one) => pathBelow(first, one) ?? one.folder;
+  return isSibling(first, path(other) + other.name) && !isSibling(first, path(known) + known.name);
+}
+
+/** The folders between a master's own one and a playlist's, or `null` if that lies elsewhere. */
+const pathBelow = (first, one) => (one.origin === first.origin && one.folder.startsWith(first.folder) ? one.folder.slice(first.folder.length) : null);
+
+function resembles(master, variant, url) {
   const [first, known, other] = [place(master), place(variant), place(url)];
   if (!first || !known || !other) return false;
   // Another master is another video, unless it is one of a single quality.
   const isOne = isPartial(other) || (isPartial(known) && (saysLevel(other.name, known.name) || saysLevel(other.inside ?? "", known.inside ?? "")));
   if (isMaster(other) && !isOne) return false;
-  const below = (one) => (one.origin === first.origin && one.folder.startsWith(first.folder) ? one.folder.slice(first.folder.length) : null);
-  const [mine, theirs] = [below(known), below(other)];
+  const [mine, theirs] = [pathBelow(first, known), pathBelow(first, other)];
   if ((mine === null) !== (theirs === null)) return false;
   // "film1_720p.m3u8" is a quality of "film1.m3u8", and "film2.m3u8" is the next film.
   const named = mine !== null && startsWithName(first, mine + known.name);
   if (named && !startsWithName(first, theirs + other.name)) return false;
   if (named && isNext(first, (theirs + other.name).slice(first.name.length), [variant])) return false;
   if (carriesName(first, known) && !carriesName(first, other)) return false;
-  // If the known one is called like a sibling as well, its number does not count the videos.
-  if (isSibling(first, (theirs ?? other.folder) + other.name) && !isSibling(first, (mine ?? known.folder) + known.name)) return false;
   // The master's folder is the video's own, for a quality lies below it. The root is nobody's.
   if (mine && theirs && first.folder !== "/") {
     return named || isKindOf(mine.split("/"), theirs.split("/"));
@@ -417,9 +431,6 @@ function carriesName(master, { folder, name }) {
   return !!own && [...folder.split("/"), name].some((part) => part === master.name || startsWithName(master, part) || ownPart(part) === own);
 }
 
-/** The usual bitrates of a sound track. Beside bitrates of a video, "film_64" is no 64th film. */
-const SOUND_RATE = /^(?:24|32|40|48|56|64|80|96)$/;
-
 /**
  * Whether a number behind a master's name counts the videos, for a known
  * quality has its size or its bitrate there: "film-2" beside "film_720p".
@@ -430,7 +441,7 @@ function isNext(master, tail, variants) {
   const isRated = !isSized && tails.some((one) => wordsOf(one).some((word) => BITRATE.test(word)));
   const isCounted = (text) => {
     const word = wordsOf(text)[0] ?? "";
-    return /^\d{1,2}$/.test(word) && !(isRated && SOUND_RATE.test(word));
+    return /^0?[1-9]\d?$/.test(word) && !(isRated && SOUND_RATE.test(word));
   };
   return tail[0] !== "/" && (isSized || isRated) && isCounted(tail) && !tails.some(isCounted);
 }
@@ -496,7 +507,8 @@ export function goesBefore(entry, later) {
   const alike = (text) => text.replace(/\d+/g, "0");
   // "0" beside "1234" is a quality of it, but "99" beside "105" may as well be the next video.
   const isCount = COUNT.test(other.name) && !COUNT.test(first.name);
-  if (isCount && (INDEX.test(other.name) || other.folder !== first.folder)) return true;
+  const isSound = SOUND_RATE.test(other.name) && /^\d+00$/.test(first.name);
+  if (isCount && (INDEX.test(other.name) || isSound || other.folder !== first.folder)) return true;
   return saysVariant(other.name) || saysVariant(other.inside ?? "") || alike(first.name) !== alike(other.name);
 }
 
@@ -516,7 +528,7 @@ export function provesMaster(master, variant) {
 export function isCalledPart(url) {
   const one = place(url);
   if (!one || isMaster(one) || isPlaylist(one)) return false;
-  return LANGUAGE.test(one.name) || wordsOf(one.name).every((word) => [QUALITY, TRACK, LEVEL, PLAIN, /^[a-z]?\d{1,2}$/].some((kind) => kind.test(word)));
+  return LANGUAGE.test(one.name) || wordsOf(one.name).every((word) => [QUALITY, TRACK, LEVEL, PLAIN, COUNTED, /^[a-z]?\d{1,2}$/].some((kind) => kind.test(word)));
 }
 
 /** Whether a file lies in the folder of the manifest `manifest`, or below it. */

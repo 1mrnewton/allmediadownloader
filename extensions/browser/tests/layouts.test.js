@@ -364,6 +364,18 @@ describe("a master whose name ends in a number", () => {
   });
 });
 
+test("the next video of a series gets its own qualities, also where they come late", async () => {
+  for (const [one, two] of [["film-1", "film-2"], ["video-1", "video-2"], ["part-10", "part-9"]]) {
+    for (const make of [(n, q) => `/v/hls/${q}/${n}.m3u8`, (n, q) => `/v/${q}/${n}.m3u8`, (n, q) => `/v/${n}/${q}.m3u8`]) {
+      const urls = [`/v/${one}.m3u8`, make(one, "2500"), make(one, "auto"), `/v/${two}.m3u8`, make(two, "auto")];
+      for (const late of [SOON, 45_000]) expect(await play(urls, SOON, 45_000, 60_000, late)).toEqual([2, `${HOME}/v/${two}.m3u8`]);
+    }
+  }
+  // Where the qualities are entries of their own, the button keeps to the next master, too.
+  const elsewhere = ["/v/film-1.m3u8", "/hls/film-1/720p.m3u8", "/hls/film-1/en.m3u8", "/v/film-2.m3u8", "/hls/film-2/1080p.m3u8"];
+  expect((await play(elsewhere, SOON, SOON, 60_000, 45_000))[1]).toBe(`${HOME}/v/film-2.m3u8`);
+});
+
 describe("the button keeps to the master where its qualities are entries of their own", () => {
   test.each(["/lists/42", "/video/42", "/media/42", "/v2/42", "/api/v1/master", "/video/master"])("%s", async (name) => {
     const urls = [`${name}.m3u8`, "/hls/42/720p.m3u8", "/hls/42/1080p.m3u8", "/hls/42/480p.m3u8"];
@@ -445,6 +457,7 @@ describe("a page that never loads a master offers what it did", () => {
     [["/v/chunklist_b1628000.m3u8", "/v/chunklist_b2628000.m3u8"], 2, [1, 1]],
     [["/v/720p.m3u8", `${EDGE}/v/1080p.m3u8`], 2, [1, 1]],
     [["/v/720p.m3u8"], 1, [0, 0]],
+    [["/v/5000.m3u8", "/v/64.m3u8"], 2, [0, 1]],
   ])("%j", async (urls, count, [soon, late]) => {
     for (const gap of GAPS) expect(await play(urls, gap, gap)).toEqual([count, whole(urls)[gap === SOON ? soon : late]]);
   });
