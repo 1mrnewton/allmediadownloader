@@ -23,10 +23,14 @@ use allmedia_testkit::{Gate, Server, ServerConfig, serve};
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 
+/// How often the HTTP layer sends a request that is turned away with a 429,
+/// before the engine hears of it.
+const ATTEMPTS: usize = 2;
+
 fn engine() -> Engine {
     let config = NetConfig {
         retry: RetryPolicy {
-            max_attempts: 2,
+            max_attempts: ATTEMPTS as u32,
             base_delay: Duration::from_millis(10),
             max_delay: Duration::from_millis(50),
         },
@@ -450,9 +454,12 @@ async fn connection_cap_reduces_connections_instead_of_failing() {
 
     let rejected = || server.state.rejected.load(Ordering::SeqCst);
     let handle = engine().start(req);
-    soon("two let in, the others refused", async {
+    // The HTTP layer repeats a refused request by itself. Were the gate open
+    // by then, there could be a place for it, and the engine would never see
+    // a refusal.
+    soon("two let in, the others refused for good", async {
         gate.holds(2).await;
-        while rejected() < 6 {
+        while rejected() < 6 * ATTEMPTS {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
