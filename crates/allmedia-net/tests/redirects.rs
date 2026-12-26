@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, StatusCode, Url};
+use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -197,6 +197,62 @@ async fn a_way_back_does_not_bring_the_cookie_back() {
         (asked.header("cookie"), asked.header("referer")),
         (None, None)
     );
+}
+
+#[tokio::test]
+async fn headers_named_for_the_origin_stay_there_for_good() {
+    let (first, second) = (Server::start().await, Server::start().await);
+    let options = SendOptions::new().for_origin(["X-Token", "User-Agent", "X-Mine"]);
+    let net = net();
+    let request = |link: Url| {
+        net.get(link)
+            .header("X-Token", "t")
+            .header("User-Agent", "Browser/1")
+            .header("X-Mine", "1")
+            .header("X-Mine", "2")
+            .header("X-Any", "a")
+            .build()
+            .unwrap()
+    };
+    let has =
+        |asked: Asked| ["x-token", "x-mine", "x-any"].map(|name| asked.header(name).is_some());
+
+    // On the way within the first origin everything goes along.
+    let link = first.redirect(302, "/file");
+    let reply = net.send_with(request(link), &options).await.unwrap();
+    assert!(!reply.left_origin());
+    assert_eq!(has(first.last()), [true, true, true]);
+    assert_eq!(first.last().header("user-agent"), Some("Browser/1"));
+
+    // To the second, and from there back to the first.
+    let back = second.redirect(302, first.file().as_str());
+    let link = first.redirect(302, back.as_str());
+    let reply = net.send_with(request(link), &options).await.unwrap();
+    assert_eq!(reply.url(), &first.file());
+    assert!(reply.left_origin());
+    for asked in [second.last(), first.last()] {
+        assert_eq!(
+            asked.header("user-agent"),
+            Some(allmedia_net::DEFAULT_USER_AGENT)
+        );
+        assert_eq!(has(asked), [false, false, true]);
+    }
+
+    // Nobody said anything about them: they go along, but for what is known.
+    let link = first.redirect(302, second.file().as_str());
+    net.send(request(link)).await.unwrap();
+    assert_eq!(has(second.last()), [false, true, true]);
+}
+
+#[tokio::test]
+async fn https_only_is_for_the_link_itself_too() {
+    let server = Server::start().await;
+    let net = Net::new(&NetConfig::default()).unwrap();
+    let request = net.get(server.file()).build().unwrap();
+    let options = SendOptions::new().https_only();
+    let err = net.send_any_with(request, &options).await.unwrap_err();
+    assert!(matches!(&err, NetError::NotHttps { url } if *url == server.file()));
+    assert_eq!(server.count(), 0);
 }
 
 /// The caller may use it (it is in the final link), but nobody asked us to.

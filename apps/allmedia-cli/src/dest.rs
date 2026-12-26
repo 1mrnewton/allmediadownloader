@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use allmedia_core::Packing;
+
 use crate::{
     args::GetArgs,
     items::Items,
@@ -20,6 +22,26 @@ pub(crate) enum Dest {
     Folder(PathBuf),
     /// Exactly here.
     File { path: PathBuf, force: bool },
+}
+
+/// Where a finished download is.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    pub(crate) path: PathBuf,
+    /// Set if that is not the exact path the user asked for, because the
+    /// server sent the file packed.
+    pub(crate) packed: Option<Packing>,
+}
+
+impl Placed {
+    /// Why the name isn't the one the user asked for.
+    pub(crate) fn note(&self) -> Option<String> {
+        let packing = self.packed?;
+        let (how, ext) = (packing.name(), packing.extension());
+        Some(format!(
+            "The server sent the file packed with {how}, so its name ends in {ext}."
+        ))
+    }
 }
 
 impl Dest {
@@ -79,21 +101,43 @@ impl Dest {
     }
 
     /// Moves a finished download from where the core saved it to the exact
-    /// path the user asked for, and returns where it is now.
+    /// path the user asked for, and says where it is now.
+    ///
+    /// If the server packed the file on its own, the core has added `.gz` or
+    /// the like to the name, and so does this: under the name that was asked
+    /// for, nobody could open it. `--force` is not about that name. If it is
+    /// taken, the file stays under the free one the core found.
     ///
     /// The two differ when that path was taken (the core never overwrites a
     /// file, so with `--force` the old one stays whole until the new one is
     /// complete) or when the core had to change the name to one that is safe
     /// on every system.
-    pub(crate) fn place(&self, saved: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn place(&self, saved: &Path) -> Result<Placed, String> {
+        let stays = |packed| {
+            Ok(Placed {
+                path: saved.to_owned(),
+                packed,
+            })
+        };
         let Self::File { path, .. } = self else {
-            return Ok(saved.to_owned());
+            return stays(None);
         };
         if path == saved {
-            return Ok(saved.to_owned());
+            return stays(None);
         }
-        self.check_free()
-            .map_err(|e| format!("{e} (the download is complete, at {})", saved.display()))?;
+        let packed = Packing::added(path, saved);
+        let path = &match packed {
+            Some(packed) => packed.dest(path),
+            None => path.clone(),
+        };
+        if packed.is_some() {
+            if occupied(path) {
+                return stays(packed);
+            }
+        } else {
+            self.check_free()
+                .map_err(|e| format!("{e} (the download is complete, at {})", saved.display()))?;
+        }
         std::fs::rename(saved, path).map_err(|e| {
             format!(
                 "couldn't move the finished download to {}: {e} (it is at {})",
@@ -101,7 +145,10 @@ impl Dest {
                 saved.display()
             )
         })?;
-        Ok(path.clone())
+        Ok(Placed {
+            path: path.clone(),
+            packed,
+        })
     }
 
     /// What the user should know about the finished `file`: that it isn't
@@ -387,9 +434,44 @@ mod tests {
 
             let dest = Dest::new(&output(&old, true), dir).unwrap();
             assert_eq!(dest.check_free(), Ok(()));
-            assert_eq!(dest.place(&new), Ok(old.clone()));
+            let placed = Placed {
+                path: old.clone(),
+                packed: None,
+            };
+            assert_eq!(dest.place(&new), Ok(placed));
             assert_eq!(std::fs::read(&old).unwrap(), b"new");
             assert!(!new.exists());
+        });
+    }
+
+    #[test]
+    fn a_file_the_server_packed_never_gets_a_name_that_hides_it() {
+        with_dir("packed", |dir| {
+            let packed = |path: &Path| {
+                Ok(Placed {
+                    path: path.to_owned(),
+                    packed: Some(Packing::Gzip),
+                })
+            };
+            // The core made the name safe, or found it taken.
+            let saved = dir.join("a (1).csv.gz");
+            for (name, force) in [(".a.csv", false), ("a.csv", true)] {
+                let asked = dir.join(name);
+                std::fs::write(&saved, b"packed").unwrap();
+                if force {
+                    std::fs::write(&asked, b"old").unwrap();
+                }
+                let dest = Dest::new(&output(&asked, force), dir).unwrap();
+                let there = dir.join(format!("{name}.gz"));
+                assert_eq!(dest.place(&saved), packed(&there));
+                assert_eq!(std::fs::read(&there).unwrap(), b"packed");
+                assert_eq!(asked.exists(), force, "it is left alone");
+
+                // That name is taken now, also with `--force`.
+                std::fs::write(&saved, b"another").unwrap();
+                assert_eq!(dest.place(&saved), packed(&saved));
+                assert_eq!(std::fs::read(&there).unwrap(), b"packed");
+            }
         });
     }
 

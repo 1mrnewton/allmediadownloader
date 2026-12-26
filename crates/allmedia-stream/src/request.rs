@@ -1,9 +1,15 @@
 //! The caller's link and headers, and every request built from them.
 
+use std::fmt;
+
 use allmedia_hls::ByteRange;
 use allmedia_net::{
-    Net, RequestBuilder,
-    header::{ACCEPT_ENCODING, HeaderName, HeaderValue, RANGE},
+    Net, NetError, NetResponse, RequestBuilder, SendOptions,
+    header::{
+        ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, HeaderName, HeaderValue, ORIGIN, RANGE, REFERER,
+        USER_AGENT,
+    },
+    is_credential, shown,
 };
 use url::Url;
 
@@ -12,13 +18,28 @@ use crate::StreamError;
 /// A playlist link and the headers its server needs (a referer, a user
 /// agent, cookies).
 ///
-/// The headers go with the playlist request and with every piece. The ones
-/// that carry credentials (`Cookie`, `Authorization`, `Proxy-Authorization`)
-/// were given for the host of `url` and go only there: not to another host
-/// the playlist redirects to, and not to pieces that live on another host.
+/// The headers go with the playlist request and with every playlist, key and
+/// piece on the origin of `url` (its scheme, host and port). A stream often
+/// has its pieces on another one. Requests that are made for that one carry
+/// only what a browser that plays the stream sends to every host: `Referer`,
+/// `Origin`, `User-Agent`, `Accept` and `Accept-Language`. Many hosts serve
+/// pieces to visitors of the right page only, and that is what a `Referer` is
+/// given for, by an extractor as much as by a user or a browser extension
+/// that hands over the playlist's link. So these five are the exception to
+/// the rule that what comes with a link stays on its origin: they say what
+/// is being watched and with what, and prove nothing about who the user is.
+/// Everything else (`Cookie`, `Authorization`, a token under any
+/// name) is for the origin of `url` alone.
+///
+/// A redirect to another origin leaves all of them behind, those too, and a
+/// way back doesn't bring them again.
+///
 /// A `Range` or `Accept-Encoding` header is left out of piece requests,
 /// which set their own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` hides the values of the headers that [`is_credential`] recognises
+/// and names the link as [`shown`] does.
+#[derive(Clone, PartialEq, Eq)]
 pub struct StreamRequest {
     /// The playlist.
     pub url: Url,
@@ -27,6 +48,20 @@ pub struct StreamRequest {
     /// What the stream is, in the caller's words: see
     /// [`StreamRequest::identity`].
     pub identity: Option<String>,
+}
+
+impl fmt::Debug for StreamRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers = self.headers.iter().map(|(name, value)| {
+            let hidden = is_credential(name);
+            (name.as_str(), if hidden { "***" } else { value })
+        });
+        f.debug_struct("StreamRequest")
+            .field("url", &shown(&self.url))
+            .field("headers", &headers.collect::<Vec<_>>())
+            .field("identity", &self.identity)
+            .finish()
+    }
 }
 
 impl StreamRequest {
@@ -70,19 +105,25 @@ impl StreamRequest {
 struct Header {
     name: HeaderName,
     value: HeaderValue,
-    /// Goes only to the host the caller named.
-    credential: bool,
+    /// Goes to the hosts a stream's pieces are on, wherever that is
+    /// ([`FOR_EVERY_HOST`]).
+    everywhere: bool,
     /// Left out of piece requests.
     own_on_pieces: bool,
 }
+
+/// What a browser says to every host it gets a part of a page from.
+const FOR_EVERY_HOST: [HeaderName; 5] = [REFERER, ORIGIN, USER_AGENT, ACCEPT, ACCEPT_LANGUAGE];
 
 /// Builds every request of one plan or fetch.
 #[derive(Debug, Clone)]
 pub(crate) struct Sender {
     net: Net,
-    /// The link the caller gave: the host its credentials belong to.
+    /// The link the caller gave: its origin is the one the headers belong to.
     home: Url,
     headers: Vec<Header>,
+    /// Keeps the headers from going where a redirect leads.
+    options: SendOptions,
 }
 
 impl Sender {
@@ -97,7 +138,7 @@ impl Sender {
             let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| bad())?;
             let value = HeaderValue::from_str(value).map_err(|_| bad())?;
             headers.push(Header {
-                credential: is_credential(&name),
+                everywhere: FOR_EVERY_HOST.contains(&name),
                 own_on_pieces: name == RANGE || name == ACCEPT_ENCODING,
                 name,
                 value,
@@ -106,20 +147,22 @@ impl Sender {
         Ok(Self {
             net: net.clone(),
             home: request.url.clone(),
+            options: SendOptions::new().for_origin(headers.iter().map(|h| &h.name)),
             headers,
         })
     }
 
-    pub(crate) fn net(&self) -> &Net {
-        &self.net
+    /// Sends a request that was built here.
+    pub(crate) async fn send(&self, request: RequestBuilder) -> Result<NetResponse, NetError> {
+        self.net.send_with(request.build()?, &self.options).await
     }
 
     /// The request for a playlist.
     pub(crate) fn playlist(&self, url: &Url) -> RequestBuilder {
         let mut builder = self.net.get(url.clone());
-        let home = same_host(&self.home, url);
+        let home = self.home.origin() == url.origin();
         for header in &self.headers {
-            if header.credential && !home {
+            if !header.everywhere && !home {
                 continue;
             }
             builder = builder.header(&header.name, &header.value);
@@ -136,9 +179,9 @@ impl Sender {
             .net
             .get(url.clone())
             .header(ACCEPT_ENCODING, "identity");
-        let home = same_host(&self.home, url);
+        let home = self.home.origin() == url.origin();
         for header in &self.headers {
-            if header.own_on_pieces || (header.credential && !home) {
+            if header.own_on_pieces || (!header.everywhere && !home) {
                 continue;
             }
             builder = builder.header(&header.name, &header.value);
@@ -154,21 +197,6 @@ impl Sender {
 /// True for the two kinds of link this crate asks for.
 pub(crate) fn is_http(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
-}
-
-/// Same scheme, host and port (the default port counts when none is
-/// written). Another port is another server, and the same server over plain
-/// HTTP is no place for what was given to it over HTTPS.
-fn same_host(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
-/// Headers that identify the user to one site and must not travel to
-/// another.
-fn is_credential(name: &HeaderName) -> bool {
-    ["cookie", "authorization", "proxy-authorization"].contains(&name.as_str())
 }
 
 #[cfg(test)]
@@ -206,15 +234,18 @@ mod tests {
     }
 
     #[test]
-    fn credentials_go_only_to_the_host_they_were_given_for() {
+    fn what_is_no_browsers_goes_only_to_the_origin_it_was_given_for() {
         let request = StreamRequest::new(url("https://media.example/show/index.m3u8"))
             .header("Cookie", "session=1")
             .header("Authorization", "Bearer abc")
+            .header("X-Mine", "1")
             .header("Referer", "https://media.example/watch");
         let sender = sender(&request);
 
         let home = sent(sender.piece(&url("https://media.example/show/seg-1.ts"), None));
-        assert!(has(&home, "cookie") && has(&home, "authorization") && has(&home, "referer"));
+        for name in ["cookie", "authorization", "x-mine", "referer"] {
+            assert!(has(&home, name), "{name}");
+        }
 
         for other in [
             "https://cdn.example/show/seg-1.ts",
@@ -224,12 +255,25 @@ mod tests {
             let away = sent(sender.piece(&url(other), None));
             assert!(!has(&away, "cookie"), "{other}");
             assert!(!has(&away, "authorization"), "{other}");
+            assert!(!has(&away, "x-mine"), "{other}");
             assert!(has(&away, "referer"), "{other}");
 
             let playlist = sent(sender.playlist(&url(other)));
             assert!(!has(&playlist, "cookie"), "{other}");
+            assert!(!has(&playlist, "x-mine"), "{other}");
             assert!(has(&playlist, "referer"), "{other}");
         }
+    }
+
+    #[test]
+    fn debug_hides_what_identifies_the_user() {
+        let request = StreamRequest::new(url("https://me:pw1@media.example/i.m3u8?sig=pw2"))
+            .header("Cookie", "pw3")
+            .header("X-Token", "pw4")
+            .header("Referer", "https://media.example/watch");
+        let printed = format!("{request:?}");
+        assert!(!printed.contains("pw"), "{printed}");
+        assert!(printed.contains("https://media.example/watch"), "{printed}");
     }
 
     #[test]

@@ -58,6 +58,17 @@ if !res.status().is_success() {
 
 Both take one host slot and follow the same retry rules.
 
+## Options for one request
+
+`send_with` and `send_any_with` take `SendOptions` as well:
+
+| Option | What it does |
+|---|---|
+| `for_origin(names)` | These headers are for the origin of the link, and stay behind when a redirect leaves it |
+| `https_only()` | A link or a redirect that is not `https` is `NetError::NotHttps`, and no request goes there |
+| `file()` | The reply's bytes as the server sends them. Without it, one packed with gzip is unpacked |
+| `file_part()` | The same, over a connection of its own: HTTP/1.1, because over HTTP/2 all requests to a server share one. A server that has only HTTP/2, or takes no further connection, is asked with that |
+
 ## `send_once`, for links you don't trust
 
 A link that a web page names can lead to the user's router, also by a redirect
@@ -124,9 +135,11 @@ three times as many.
 
 Credentials
 
-- `Cookie`, `Authorization` and a login in the link go to the link's own origin
-  (scheme, host and port) and to no other. A redirect to another origin leaves
-  them behind, and a redirect back does not bring them back.
+- `Cookie`, `Authorization`, the others that `is_credential` recognises, those
+  named with `SendOptions::for_origin`, and a login in the link go to the link's
+  own origin (scheme, host and port) and to no other. A redirect to another
+  origin leaves them behind, and a redirect back does not bring them back
+  (`NetResponse::left_origin` tells that it happened).
 - A login in a link that a server redirects to is not sent. It is part of
   `NetResponse::url`, so the caller can use it.
 - The proxy's login goes to the proxy only, with every request it sees.
@@ -139,7 +152,8 @@ Credentials
 
 - The client never makes one up.
 - One that you set stays on a redirect within the origin and is left behind on a
-  redirect to another. Other headers of yours always go along.
+  redirect to another, like a credential.
+- Other headers of yours go along, unless you name them for the origin.
 
 Redirects
 

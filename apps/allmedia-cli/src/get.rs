@@ -347,11 +347,14 @@ impl Run<'_, '_> {
             return End::Nothing(Err(Stop::failed(why)));
         };
         match self.dest.place(saved) {
-            Ok(path) => {
+            Ok(placed) => {
                 let size = ui::bytes(job.downloaded);
                 self.session
-                    .say(format_args!("Saved {} ({size})", path.display()));
-                if let Some(remark) = self.dest.remark(&path) {
+                    .say(format_args!("Saved {} ({size})", placed.path.display()));
+                if let Some(note) = placed.note() {
+                    self.session.say(note);
+                }
+                if let Some(remark) = self.dest.remark(&placed.path) {
                     self.session.say(remark);
                 }
                 // The database is deleted next; this is for when it can't be.

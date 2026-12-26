@@ -310,9 +310,9 @@ impl Keys {
         let mut tries = 1;
         loop {
             // Built like the request for a segment: the same headers, and
-            // credentials only to the host they were given for.
+            // only those for every host to another one.
             let request = self.sender.piece(link, None);
-            let error = match self.sender.net().send_builder(request).await {
+            let error = match self.sender.send(request).await {
                 Ok(response) => match read_key(response).await {
                     Ok(key) => return Ok(key),
                     Err(error) => error,

@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{HostLimiter, HostPermit, Net, NetResponse, StatusCode, Url, header};
+use allmedia_net::{
+    HostLimiter, HostPermit, Net, NetError, NetResponse, RequestBuilder, SendOptions, StatusCode,
+    Url, header,
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::watch,
@@ -16,10 +19,11 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    EngineError, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment, SegmentTable,
-    Source, SourceRequest,
+    EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
+    SegmentTable, Source, SourceRequest,
     file::PartFile,
-    probe::{self, content_range_start, content_range_total},
+    packed::Encoding,
+    probe::{self, Target, content_range_len, content_range_start, content_range_total},
     room,
     segments::SegmentIdx,
     traffic::{Doubt, MAX_REPEATS, Refusal, Refused, Traffic},
@@ -124,7 +128,9 @@ pub enum Outcome {
     Completed {
         /// Where the file is. Not always [`DownloadRequest::dest`]: if
         /// something was there by the end of the download, this is
-        /// `name (1).ext`, `name (2).ext`, and so on.
+        /// `name (1).ext`, `name (2).ext`, and so on. And if the server
+        /// sent the file packed although nobody asked for that, the name
+        /// says so: `name.ext.gz` ([`ProbeInfo::packed`]).
         path: PathBuf,
         bytes: u64,
     },
@@ -143,8 +149,9 @@ pub struct DownloadRequest {
     /// complete. If anything is here by then (a file, a folder, a link,
     /// also a broken one), it is left alone and the download gets the next
     /// free name, `name (1).ext` and so on, unless
-    /// [`DownloadOptions::replace`] is set. [`Outcome::Completed`] says
-    /// where the file is.
+    /// [`DownloadOptions::replace`] is set. A file the server has packed
+    /// ([`ProbeInfo::packed`]) gets `.gz` or the like at the end of the name
+    /// if it isn't there. [`Outcome::Completed`] says where the file is.
     ///
     /// A process killed in the instant in which the file gets its name can
     /// leave an empty file under it. The partial file is complete then, and
@@ -356,6 +363,8 @@ struct FileMeta {
     etag: Option<String>,
     last_modified: Option<String>,
     trust: EtagTrust,
+    /// See [`ProbeInfo::encoding`].
+    encoding: Option<Encoding>,
 }
 
 /// How far another ETag proves that the file is another one.
@@ -422,6 +431,7 @@ impl FileMeta {
             etag,
             last_modified,
             trust,
+            encoding: info.encoding.clone(),
         }
     }
 
@@ -539,6 +549,7 @@ impl Shared {
             etag,
             last_modified,
             trust,
+            encoding: _,
         } = meta?;
         let segments = self.table().as_ref()?.segments();
         Some(ResumeState {
@@ -689,6 +700,11 @@ struct Ctx {
     global: RateShare,
     /// The size of the file.
     total: u64,
+    /// Whether ranges are fetched at the same time, so that each needs a
+    /// connection of its own ([`SendOptions::file_part`]). Not for a file
+    /// that is too small to be split: it can use the connection that is open
+    /// from the probe.
+    side_by_side: bool,
 }
 
 /// The request connections use now. `generation` goes up on each refresh,
@@ -696,6 +712,8 @@ struct Ctx {
 struct Current {
     req: SourceRequest,
     url: Url,
+    /// See [`ProbeInfo::left_origin`].
+    left_origin: bool,
     generation: u64,
     refreshes: u32,
     /// The `If-Range` value of range requests: the strong ETag this run's
@@ -823,6 +841,7 @@ async fn run_segmented(
         current: tokio::sync::Mutex::new(Current {
             req,
             url: info.url.clone(),
+            left_origin: info.left_origin,
             generation: 0,
             refreshes: 0,
             if_range: info
@@ -840,6 +859,7 @@ async fn run_segmented(
         options: opts.clone(),
         global: engine.global_limit.share(),
         total,
+        side_by_side: opts.connections > 1 && missing / 2 >= opts.min_split,
     });
 
     let mut workers = Workers {
@@ -867,13 +887,26 @@ async fn run_segmented(
     drop(workers);
     drop(ctx);
 
+    let (dest, replace) = saved_as(request, info.packed);
     let path = file
-        .finish(request.dest.clone(), opts.replace)
+        .finish(dest, replace)
         .await
         // Also a new name takes a little space.
         .map_err(|e| room::write_error(e, &part_path, 0))?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
+}
+
+/// Where the file goes, and whether it may replace one there. If the server
+/// packed it, that is a name that says so. What [`DownloadOptions::replace`]
+/// allows is about the name that was asked for, and not about this one.
+fn saved_as(request: &DownloadRequest, packed: Option<Packing>) -> (PathBuf, bool) {
+    let dest = match packed {
+        Some(packed) => packed.dest(&request.dest),
+        None => request.dest.clone(),
+    };
+    let replace = request.options.replace && dest == request.dest;
+    (dest, replace)
 }
 
 /// The connections of a download.
@@ -1264,6 +1297,7 @@ async fn refresh(ctx: &Ctx, worker: usize, seen: u64) -> Result<(), EngineError>
         cur.seat = Arc::new(Seat::take(&ctx.engine.net, &fresh.url)?);
     }
     cur.url = fresh.url.clone();
+    cur.left_origin = false;
     cur.req = fresh;
     cur.generation += 1;
     cur.refreshes += 1;
@@ -1271,6 +1305,14 @@ async fn refresh(ctx: &Ctx, worker: usize, seen: u64) -> Result<(), EngineError>
     ctx.shared.traffic.refreshed(worker, cur.generation);
     ctx.generation.send_replace(cur.generation);
     Ok(())
+}
+
+async fn send(
+    net: &Net,
+    request: RequestBuilder,
+    options: &SendOptions,
+) -> Result<NetResponse, NetError> {
+    net.send_with(request.build()?, options).await
 }
 
 async fn fetch_segment(
@@ -1292,7 +1334,7 @@ async fn fetch_segment(
     // between the grant and here) is given back, and the wait starts again
     // where the download is now. Otherwise the request would take a slot
     // of the new host that isn't counted as this download's.
-    let (req, url, generation, if_range, mut connection, Slot { seat, permit }) = loop {
+    let (req, (url, left_origin), generation, if_range, mut connection, slot) = loop {
         // From here to the end of the round the slot is held; a round that
         // doesn't end in a request gives it back.
         let held = match slot.take() {
@@ -1339,7 +1381,7 @@ async fn fetch_segment(
         if let Some(connection) = ctx.shared.traffic.ask(cur.generation, worker) {
             break (
                 cur.req.clone(),
-                cur.url.clone(),
+                (cur.url.clone(), cur.left_origin),
                 cur.generation,
                 cur.if_range.clone(),
                 connection,
@@ -1347,6 +1389,7 @@ async fn fetch_segment(
             );
         }
     };
+    let Slot { seat, permit } = slot;
     // Read after the wait: another connection may have taken the end of
     // this range meanwhile.
     let seg = ctx.shared.with_table(|t| t.segment(idx));
@@ -1359,7 +1402,14 @@ async fn fetch_segment(
     // `If-Range` tells the server which version we hold pieces of. If it has
     // another one it answers 200 with the whole file instead of a range from
     // the wrong file.
-    let mut builder = probe::build(net, &req, &url, Some(&range));
+    let to = Target {
+        url: &url,
+        left_origin,
+    };
+    let (mut builder, mut options) = probe::build(net, &req, to, Some(&range));
+    if ctx.side_by_side {
+        options = options.file_part();
+    }
     if let Some(tag) = &if_range {
         builder = builder.header(header::IF_RANGE, tag);
     }
@@ -1368,7 +1418,7 @@ async fn fetch_segment(
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
-        sent = permit.offer(net.send_builder(builder)) => sent,
+        sent = permit.offer(send(net, builder, &options)) => sent,
     };
     let mut res = match sent {
         Ok(res) => res,
@@ -1572,6 +1622,7 @@ struct Answer<'a> {
     etag: Option<&'a str>,
     last_modified: Option<&'a str>,
     date: Option<&'a str>,
+    encoding: Option<&'a str>,
 }
 
 impl<'a> Answer<'a> {
@@ -1584,7 +1635,31 @@ impl<'a> Answer<'a> {
             etag: text(header::ETAG),
             last_modified: text(header::LAST_MODIFIED),
             date: text(header::DATE),
+            encoding: text(header::CONTENT_ENCODING),
         }
+    }
+
+    /// Whether the body is the range it says, and not that range packed by
+    /// itself ([`Packing`]). A length that agrees shows it, and one that
+    /// doesn't is wrong with or without a packing. Without one, it takes a
+    /// `probed` server: one that named the same packing when it was asked for
+    /// a single byte, and sent that.
+    fn check_length(&self, probed: Option<&Encoding>) -> Result<(), EngineError> {
+        let encoding = self.encoding.and_then(Encoding::named_by);
+        let range = self.content_range.and_then(content_range_len);
+        let agrees = match (self.content_length, range) {
+            (Some(length), Some(range)) => length == range,
+            (Some(_), None) => encoding.is_none(),
+            (None, _) => encoding.is_none() || encoding.as_ref() == probed,
+        };
+        if agrees {
+            return Ok(());
+        }
+        Err(EngineError::protocol(if encoding.is_some() {
+            "it packs each part of the file by itself, so they can't be put together"
+        } else {
+            "it sent a part of the file that isn't as long as it says"
+        }))
     }
 
     /// The validators of this answer; `total` is the size of the whole file
@@ -1600,7 +1675,7 @@ impl<'a> Answer<'a> {
 }
 
 /// A range response must be `206`, come from the file the download started
-/// with, and start exactly where we asked.
+/// with, start exactly where we asked and bring the bytes of that range.
 fn check_partial(
     answer: &Answer<'_>,
     expected_start: u64,
@@ -1645,6 +1720,7 @@ fn check_partial(
         })
         .into());
     }
+    answer.check_length(meta.encoding.as_ref())?;
     Ok(())
 }
 
@@ -1778,12 +1854,16 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
         permit = seat.connection() => permit?,
     };
-    let builder = probe::build(net, req, &info.url, None);
+    let to = Target {
+        url: &info.url,
+        left_origin: info.left_origin,
+    };
+    let (builder, options) = probe::build(net, req, to, None);
     let mut connection = (shared.traffic.ask(0, 0)).expect("it has nobody to wait for");
     let sent = tokio::select! {
         biased;
         _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
-        sent = permit.offer(net.send_builder(builder)) => sent,
+        sent = permit.offer(send(net, builder, &options)) => sent,
     };
     let mut res = sent.map_err(|e| {
         // No `Source::refresh` here: without ranges there's nothing to
@@ -1798,6 +1878,8 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     if let Some(total) = res.content_length() {
         shared.total.store(total, Ordering::Relaxed);
     }
+    // From this answer and not the probe's: its bytes are the file.
+    let packed = probe::info_from_response(&res).packed;
 
     let expected = shared.total.load(Ordering::Relaxed);
     if expected != UNKNOWN {
@@ -1866,8 +1948,9 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         )));
     }
     shared.total.store(offset, Ordering::Relaxed);
+    let (dest, replace) = saved_as(request, packed);
     let path = file
-        .finish(request.dest.clone(), request.options.replace)
+        .finish(dest, replace)
         .await
         .map_err(|e| room::write_error(e, part_path, 0))?;
     info!(path = %path.display(), bytes = offset, "download complete");
@@ -1888,6 +1971,7 @@ mod tests {
             etag: etag.map(str::to_owned),
             last_modified: last_modified.map(str::to_owned),
             trust: EtagTrust::Proven,
+            encoding: None,
         }
     }
 
@@ -2077,6 +2161,9 @@ mod tests {
         };
         let info = |last_modified: Option<&str>| ProbeInfo {
             url: Url::parse("http://site.example/f").unwrap(),
+            left_origin: false,
+            packed: None,
+            encoding: None,
             total: Some(1000),
             ranges: true,
             etag: Some("\"new\"".into()),
@@ -2233,6 +2320,46 @@ mod tests {
             check_partial(&other, 100, &mut m.clone(), true),
             Err(FetchError::Other(EngineError::FileChanged(_)))
         ));
+    }
+
+    #[test]
+    fn a_range_that_was_packed_by_itself_is_refused() {
+        let range = |encoding, content_length| Answer {
+            status: StatusCode::PARTIAL_CONTENT,
+            content_range: Some("bytes 100-199/1000"),
+            content_length,
+            encoding,
+            ..Answer::default()
+        };
+        let (gzip, weird) = (Some("gzip"), Some("weird"));
+        for (probed, answer, accepted) in [
+            // As many bytes as the range has.
+            (gzip, range(gzip, Some(100)), true),
+            (None, range(gzip, Some(100)), true),
+            (None, range(weird, Some(100)), true),
+            (gzip, range(gzip, Some(61)), false),
+            (None, range(gzip, Some(123)), false),
+            // Also where nobody knows the packing, or none is named.
+            (weird, range(weird, Some(61)), false),
+            (None, range(None, Some(61)), false),
+            // It doesn't say how many: then the probe has to have seen it.
+            (gzip, range(gzip, None), true),
+            (weird, range(weird, None), true),
+            (None, range(gzip, None), false),
+            (None, range(weird, None), false),
+            (Some("br"), range(gzip, None), false),
+            (weird, range(gzip, None), false),
+            (weird, range(Some("binary"), None), false),
+            (None, range(None, None), true),
+            (None, range(Some("identity"), None), true),
+        ] {
+            let mut meta = FileMeta {
+                encoding: probed.and_then(Encoding::named_by),
+                ..meta(None, None)
+            };
+            let checked = check_partial(&answer, 100, &mut meta, false);
+            assert_eq!(checked.is_ok(), accepted, "{probed:?} {answer:?}");
+        }
     }
 
     #[test]

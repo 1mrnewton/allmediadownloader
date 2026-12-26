@@ -34,7 +34,13 @@ pub struct NetConfig {
     /// fetched in eight parts still travels over a single connection. Where a
     /// server limits the speed of each connection, that gains nothing. With
     /// this on, every request in progress has a connection of its own.
+    ///
+    /// Not needed for the parts of one file: see
+    /// [`SendOptions::file_part`](crate::SendOptions::file_part).
     pub http1_only: bool,
+    /// The certificates to trust, in place of those of the system. Each is
+    /// one certificate in DER form. Empty, the default: the system's.
+    pub trusted_certificates: Vec<Vec<u8>>,
     pub retry: RetryPolicy,
 }
 
@@ -48,6 +54,7 @@ impl Default for NetConfig {
             max_redirects: 10,
             max_connections_per_host: 16,
             http1_only: false,
+            trusted_certificates: Vec::new(),
             retry: RetryPolicy::default(),
         }
     }
@@ -64,6 +71,7 @@ impl fmt::Debug for NetConfig {
             max_redirects,
             max_connections_per_host,
             http1_only,
+            trusted_certificates,
             retry,
         } = self;
         let proxy = proxy.as_ref().map(ShortUrl);
@@ -75,6 +83,8 @@ impl fmt::Debug for NetConfig {
             .field("max_redirects", max_redirects)
             .field("max_connections_per_host", max_connections_per_host)
             .field("http1_only", http1_only)
+            // Their number says enough.
+            .field("trusted_certificates", &trusted_certificates.len())
             .field("retry", retry)
             .finish()
     }

@@ -659,13 +659,16 @@ impl<'a, 'f> Several<'a, 'f> {
         };
         let is_saved = place.is_ok();
         match place {
-            Ok(path) => {
+            Ok(placed) => {
                 let size = ui::bytes(row.job.downloaded);
                 self.session.say(format_args!(
                     "Item {item}: saved {} ({size})",
-                    path.display()
+                    placed.path.display()
                 ));
-                if let Some(remark) = self.command.dest.remark(&path) {
+                if let Some(note) = placed.note() {
+                    self.session.say(note);
+                }
+                if let Some(remark) = self.command.dest.remark(&placed.path) {
                     self.session.say(remark);
                 }
             }

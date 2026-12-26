@@ -480,6 +480,7 @@ async fn pieces_on_another_host_are_fetched_without_the_callers_credentials() {
     let request = StreamRequest::new(home.url("/v/index.m3u8"))
         .header("Cookie", "session=secret")
         .header("Authorization", "Bearer secret")
+        .header("X-Mine", "secret")
         .header("Referer", "https://site.example/watch");
 
     let fetched = fetch(&support::net(), &request, &folder, &FetchOptions::default())
@@ -496,18 +497,17 @@ async fn pieces_on_another_host_are_fetched_without_the_callers_credentials() {
     for request in &away {
         assert_eq!(request.header("cookie"), None, "{}", request.target);
         assert_eq!(request.header("authorization"), None, "{}", request.target);
+        assert_eq!(request.header("x-mine"), None, "{}", request.target);
+        // The piece that was asked for there directly came with the referer.
+        // The redirect left it behind with the rest.
+        let referer = (request.path() == "/c/seg-0.ts").then_some("https://site.example/watch");
+        assert_eq!(request.header("referer"), referer, "{}", request.target);
     }
-    // The piece that was asked for there directly came with the referer.
-    // (On the redirected one the HTTP client writes a referer of its own.)
-    let direct = away
-        .iter()
-        .find(|request| request.path() == "/c/seg-0.ts")
-        .unwrap();
-    assert_eq!(direct.header("referer"), Some("https://site.example/watch"));
     // The host the caller named got them with everything.
     for request in home.requests() {
         assert_eq!(request.header("cookie"), Some("session=secret"));
         assert_eq!(request.header("authorization"), Some("Bearer secret"));
+        assert_eq!(request.header("x-mine"), Some("secret"));
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -528,6 +528,7 @@ async fn a_playlist_that_redirects_to_another_host_keeps_the_credentials_home() 
     let folder = support::folder("redirected-host");
     let request = StreamRequest::new(home.url("/v/index.m3u8"))
         .header("Cookie", "session=secret")
+        .header("X-Mine", "secret")
         .header("Referer", "https://site.example/watch");
 
     let fetched = fetch(&support::net(), &request, &folder, &FetchOptions::default())
@@ -536,11 +537,12 @@ async fn a_playlist_that_redirects_to_another_host_keeps_the_credentials_home() 
     assert_eq!(fetched.segments.len(), 3);
 
     // The playlist and all three segments came from the other host, which
-    // never saw the cookie.
+    // never saw the cookie, nor the other header.
     let away = cdn.requests();
     assert_eq!(away.len(), 4);
     for request in &away {
         assert_eq!(request.header("cookie"), None, "{}", request.target);
+        assert_eq!(request.header("x-mine"), None, "{}", request.target);
         if request.path().ends_with(".ts") {
             assert_eq!(
                 request.header("referer"),
@@ -642,5 +644,52 @@ async fn links_that_come_to_too_much_are_refused_before_parsing() {
         matches!(planned, Err(StreamError::Playlist(_))),
         "{planned:?}"
     );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_comes_back_over_another_host_comes_without_the_headers() {
+    let vod = Arc::new(Vod::ts(2));
+    // Sends every request back to where its query says.
+    let other =
+        Server::start(|request| Reply::redirect(request.target.split_once('?').unwrap().1)).await;
+    let home = Server::start({
+        let vod = Arc::clone(&vod);
+        let other = other.base.clone();
+        move |request| match request.path() {
+            "/v/index.m3u8" => playlist(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+                 #EXTINF:4.0,\naway/seg-0.ts\n\
+                 #EXTINF:4.0,\nseg-1.ts\n\
+                 #EXT-X-ENDLIST\n",
+            ),
+            "/v/away/seg-0.ts" => {
+                let home = request.header("host").unwrap();
+                Reply::redirect(&format!("{other}?http://{home}/v/seg-0.ts"))
+            }
+            _ => vod.reply(request),
+        }
+    })
+    .await;
+    let folder = support::folder("there-and-back");
+    let request = StreamRequest::new(home.url("/v/index.m3u8"))
+        .header("X-Mine", "own-1")
+        .header("Referer", "https://own-2.example/watch");
+    let fetched = fetch(&support::net(), &request, &folder, &FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&fetched.segments[0]).unwrap(),
+        vod.segments[0]
+    );
+
+    let other = other.requests();
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0].header("x-mine"), None);
+    assert_eq!(other[0].header("referer"), None);
+    for request in home.requests() {
+        let mine = (request.path() != "/v/seg-0.ts").then_some("own-1");
+        assert_eq!(request.header("x-mine"), mine, "{}", request.target);
+    }
     std::fs::remove_dir_all(&folder).unwrap();
 }

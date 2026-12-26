@@ -104,6 +104,24 @@ async fn a_file_that_fails_stops_the_stream() {
 }
 
 #[tokio::test]
+async fn a_part_the_server_packs_is_refused() {
+    let world = World::new("packed", 10, Duration::ZERO).await;
+    world
+        .server
+        .set_header("/file.bin", "Content-Encoding", "gzip");
+    let assembly = world.merge(vec![world.video(), world.sound()]);
+    let ended = world.assembler.start(assembly, None).wait().await;
+    let error = ended.expect_err("no backend reads it");
+    assert_eq!(error.part().map(|part| part.role), Some(PartRole::Video));
+    assert!(error.to_string().contains("packed"), "{error}");
+    assert!(!world.dest().exists());
+    allmedia_assemble::discard(&world.work())
+        .await
+        .expect("removed");
+    world.clean_up();
+}
+
+#[tokio::test]
 async fn a_file_without_ranges_is_tried_again_from_zero() {
     let world = World::new("no-ranges", 10, Duration::ZERO).await;
     let assembly = |server: &BreaksOff| {
