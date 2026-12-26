@@ -506,6 +506,24 @@ fn a_second_link_does_not_open_a_sheet_over_the_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_sheet_waits_until_the_report_of_a_crash_is_closed(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_site("choose-crashed", cx);
+    screen.offer_report("x");
+    screen.hand_over("talk");
+    screen.until_waits("talk");
+    screen.a_while();
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    assert!(screen.offers_report());
+    // Now it has its turn, without anybody asking for it.
+    screen.keys("escape");
+    assert!(!screen.offers_report());
+    screen.until_sheet("talk");
+    screen.keys("escape");
+    screen.until("the sheet to go", |view| !view.choosing.is_open());
+    assert!(screen.field_has_focus());
+}
+
+#[gpui::test]
 fn no_sheet_opens_under_the_users_hands(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-busy", cx);
     // The next link is being typed as the page arrives.

@@ -121,6 +121,11 @@ impl CrashDialog {
     }
 
     #[cfg(test)]
+    pub(crate) fn report(&self) -> &Report {
+        &self.report
+    }
+
+    #[cfg(test)]
     pub(super) fn text(&self) -> &Entity<TextBox> {
         &self.text
     }

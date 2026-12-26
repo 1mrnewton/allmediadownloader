@@ -14,6 +14,7 @@ use tokio::runtime::Runtime;
 
 use super::{commands::Command, model::Area, *};
 mod choosing;
+mod crashed;
 
 use crate::{
     do_for_others, input,
