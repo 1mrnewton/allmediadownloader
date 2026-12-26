@@ -13,7 +13,8 @@ pub struct Limits {
     /// bytes for each.
     pub points: u64,
     /// Time for one picture, from the first request to the last byte,
-    /// redirects included. Waiting for others to finish does not count.
+    /// redirects included. Waiting for others to finish, pictures or
+    /// downloads, does not count.
     pub time: Duration,
     /// Pictures that are fetched at the same time.
     pub at_once: usize,

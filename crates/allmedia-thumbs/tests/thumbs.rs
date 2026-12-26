@@ -5,12 +5,18 @@
 
 mod common;
 
-use std::{fs, time::Duration};
+use std::{fs, pin::pin, time::Duration};
 
+use allmedia_net::{Net, NetConfig};
 use allmedia_testkit::{Page, serve_pages_logged};
-use allmedia_thumbs::{Error, Format, Limits, ThumbRequest};
+use allmedia_thumbs::{Error, Format, Limits, ThumbRequest, Thumbs};
+use tokio::time::timeout;
 
 use common::*;
+
+/// For what must not happen: how long to look. A slow machine sees less, and
+/// finds no fault that is not there.
+const SHORT: Duration = Duration::from_millis(100);
 
 #[tokio::test]
 async fn every_format_arrives_with_its_size() {
@@ -188,6 +194,44 @@ async fn a_host_is_asked_for_two_pictures_at_once() {
     for call in calls {
         assert!(soon(call).await.unwrap().unwrap().is_some());
     }
+}
+
+#[tokio::test]
+async fn a_host_full_of_downloads_is_waited_for() {
+    let server = serve_pages_logged(vec![picture("/a.jpg", JPEG)]).await;
+    let request = local(&format!("{}/a.jpg", server.base));
+    let net = Net::new(&NetConfig::default()).unwrap();
+    let mut downloads = Vec::new();
+    for _ in 0..net.limiter().max_per_host() {
+        downloads.push(net.limiter().acquire(&request.url).await.unwrap());
+    }
+
+    // The wait does not count as time that the server took.
+    let folder = TempFolder::new("full");
+    let no_time = Limits {
+        time: Duration::ZERO,
+        ..Limits::default()
+    };
+    let thumbs = Thumbs::new(net.clone(), folder.path(), no_time).unwrap();
+    let answer = timeout(SHORT, thumbs.get(request.clone())).await;
+    assert!(answer.is_err(), "{answer:?}");
+
+    // Nor does it hold up the pictures of other hosts.
+    let one_at_once = Limits {
+        at_once: 1,
+        ..Limits::default()
+    };
+    let thumbs = Thumbs::new(net, folder.path(), one_at_once).unwrap();
+    let mut waiting = pin!(thumbs.get(request));
+    assert!(timeout(SHORT, &mut waiting).await.is_err());
+    let other = serve_pages_logged(vec![picture("/b.jpg", JPEG)]).await;
+    let other = format!("{}/b.jpg", other.base).replace("127.0.0.1", "localhost");
+    assert!(soon(thumbs.get(local(&other))).await.unwrap().is_some());
+
+    assert_eq!(asked(&server), 0);
+    downloads.pop();
+    assert!(soon(waiting).await.unwrap().is_some());
+    assert_eq!(asked(&server), 1);
 }
 
 #[tokio::test]

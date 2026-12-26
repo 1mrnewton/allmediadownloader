@@ -151,11 +151,17 @@ pub(crate) async fn fetch(
 
         // Between two requests no place is held, so that nobody who waits for
         // one can hold up another who waits.
-        let slot = slots.get(host).await;
+        let of_host = slots.of_host(host).await;
+        // The app's downloads may fill the host up. That is no fault of the
+        // server, so the clock does not run yet, and other hosts could use the
+        // place that is taken last.
+        let connection = net.limiter().acquire(&url).await?;
+        let of_all = slots.of_all().await;
         let started = Instant::now();
-        let step = timeout(left, ask(net, request, rule, limits)).await;
+        let reply = connection.offer(ask(net, request, rule, limits));
+        let step = timeout(left, reply).await;
         left = left.saturating_sub(started.elapsed());
-        drop(slot);
+        drop((of_all, of_host));
 
         let to = match step.map_err(|_| Refused::TooSlow)?? {
             Step::Picture(header, picture) => return Ok((header, picture)),

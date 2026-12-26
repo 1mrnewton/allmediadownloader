@@ -51,7 +51,8 @@ answer the other.
 The picture comes from a stranger, and the window decodes the whole file.
 
 - **Size:** more than 2 MiB. No more than that is read. 20 seconds for one
-  picture, redirects included; 4 at once, 2 from one host.
+  picture, redirects included; 4 at once, 2 from one host. The time a picture waits
+  for others, or for downloads that fill its host up, does not count.
 - **Format:** everything but JPEG, PNG, WebP and GIF, told by the first bytes. What
   the server calls it does not count. The window reads any file it does not know
   as SVG, so a file that is none of the four must not get there.

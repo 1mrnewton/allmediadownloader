@@ -17,11 +17,7 @@ pub(crate) struct Slots {
 }
 
 /// A place. It is free again when this is dropped.
-#[derive(Debug)]
-pub(crate) struct Slot {
-    _host: OwnedSemaphorePermit,
-    _all: OwnedSemaphorePermit,
-}
+pub(crate) type Slot = OwnedSemaphorePermit;
 
 impl Slots {
     pub(crate) fn new(at_once: usize, per_host: usize) -> Self {
@@ -32,9 +28,12 @@ impl Slots {
         }
     }
 
-    /// Waits for a place. Who asked first gets it first.
-    pub(crate) async fn get(&self, host: &str) -> Slot {
-        let of_host = {
+    /// Waits for one of the places of a host. Who asked first gets it first.
+    ///
+    /// To be asked for before [`Slots::of_all`]. A queue for one slow host then
+    /// takes no places that other hosts could use.
+    pub(crate) async fn of_host(&self, host: &str) -> Slot {
+        let places = {
             let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
             // Who waits for a host or has a place there holds it as well.
             hosts.retain(|_, places| Arc::strong_count(places) > 1);
@@ -43,16 +42,16 @@ impl Slots {
                 .or_insert_with(|| Arc::new(Semaphore::new(self.per_host)))
                 .clone()
         };
-        // In this order. A queue for one slow host then takes no places that
-        // other hosts could use.
-        Slot {
-            _host: place(of_host).await,
-            _all: place(self.all.clone()).await,
-        }
+        place(places).await
+    }
+
+    /// Waits for one of the places that all hosts share.
+    pub(crate) async fn of_all(&self) -> Slot {
+        place(self.all.clone()).await
     }
 }
 
-async fn place(places: Arc<Semaphore>) -> OwnedSemaphorePermit {
+async fn place(places: Arc<Semaphore>) -> Slot {
     let place = places.acquire_owned().await;
     place.expect("nobody closes it")
 }
@@ -75,8 +74,13 @@ mod tests {
         }
     }
 
-    fn get(slots: &Slots, host: &str) -> Option<Slot> {
-        now(pin!(slots.get(host)))
+    /// Both places that a fetch needs.
+    async fn both(slots: &Slots, host: &str) -> (Slot, Slot) {
+        (slots.of_host(host).await, slots.of_all().await)
+    }
+
+    fn get(slots: &Slots, host: &str) -> Option<(Slot, Slot)> {
+        now(pin!(both(slots, host)))
     }
 
     #[test]
@@ -98,7 +102,7 @@ mod tests {
     fn a_queue_for_one_host_does_not_hold_up_the_others() {
         let slots = Slots::new(4, 2);
         let _held = [get(&slots, "slow").unwrap(), get(&slots, "slow").unwrap()];
-        let mut waiting: Vec<_> = (0..10).map(|_| Box::pin(slots.get("slow"))).collect();
+        let mut waiting: Vec<_> = (0..10).map(|_| Box::pin(both(&slots, "slow"))).collect();
         assert!(waiting.iter_mut().all(|slot| now(slot.as_mut()).is_none()));
         assert!(get(&slots, "other").is_some());
     }
@@ -108,7 +112,7 @@ mod tests {
         let slots = Slots::new(4, 2);
         let held = get(&slots, "held").unwrap();
         for n in 0..100 {
-            get(&slots, &n.to_string()).unwrap();
+            drop(get(&slots, &n.to_string()).unwrap());
         }
         // The held one, and the one that asked last.
         assert_eq!(slots.hosts.lock().unwrap().len(), 2);
