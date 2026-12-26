@@ -347,6 +347,53 @@ async fn an_item_that_was_left_out_says_why_and_can_be_had_later() {
     core.shutdown().await.unwrap();
 }
 
+/// Three videos with one id between them. One does not answer when the post
+/// is read first, and another one the next time: there are two both times.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_that_shares_its_id_is_not_replaced_when_another_is_left_out() {
+    let server = serve(ServerConfig::new(10)).await;
+    let all = ["one", "two", "three"];
+    let bodies = all.map(|name| {
+        let body = format!("this is {name}").into_bytes();
+        server.add_body(&format!("/{name}.mp4"), body, "\"v\"")
+    });
+    let files = all.map(|name| server.url_for(&format!("/{name}.mp4")));
+    let post = move |url: &Url, without: usize| {
+        let clips = (0..3).filter(|n| *n != without).map(|n| {
+            let mut info = media(url, all[n], vec![mp4("720", 720, files[n].clone())]);
+            info.id = "p".into();
+            whole(info)
+        });
+        let mut found = list(url, None, clips.collect())?;
+        if let Extraction::Playlist(list) = &mut found {
+            let out = LeftOut::new("p", without, LeftOutReason::NoAnswer, "it does not answer");
+            list.left_out = vec![out];
+        }
+        Ok(found)
+    };
+    let site = Site::new(|_| Err(ExtractError::NotFound));
+    let (silent, first) = (site.clone(), post.clone());
+    // The post is read as a list once and then never answers.
+    site.set(move |url| {
+        silent.go_silent(true);
+        first(url, 0)
+    });
+    let (_dir, _cfg, core) = start("list-left-out-shared", &site).await;
+    let page = format!("{}/watch/post", server.base);
+    core.add(AddRequest::new(page)).await.unwrap();
+    wait_for_list(&core, "the items", |jobs| jobs.len() == 2).await;
+    core.pause_all().await.unwrap();
+
+    site.set(move |url| post(url, 2));
+    site.go_silent(false);
+    core.resume_all().await.unwrap();
+    let ended = all_end(&core, 2).await;
+    assert_eq!(body_of(&ended[0]), *bodies[1], "the second is the second");
+    assert_eq!(ended[1].details.failure, Some(FailureKind::Network));
+    assert_eq!(reason(&ended[1]), "it does not answer");
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_item_that_shared_its_id_is_not_replaced_by_the_one_left() {
     let server = serve(ServerConfig::new(10)).await;

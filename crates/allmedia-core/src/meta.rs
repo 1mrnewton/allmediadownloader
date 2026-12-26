@@ -239,6 +239,7 @@ mod tests {
                 id: "x-2".into(),
                 index: 1,
                 unclear_among: Some(3),
+                counts_left_out: true,
             }),
             no_expand: true,
             list_len: Some(3),
