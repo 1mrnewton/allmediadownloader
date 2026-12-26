@@ -41,9 +41,10 @@ const TITLE_LINES: usize = 2;
 /// The button over the formats table, with room for its focus ring.
 const TABLE_BUTTON_ROW_H: f32 = CONTROL_SM + 2. * SP_4;
 
-/// How long a sheet that comes up suddenly takes no answer. What is pressed
-/// in that time was meant for what stood there before: the second half of a
-/// double click comes no later.
+/// How long a sheet takes no answer after it came up. What is pressed in that
+/// time was meant for what stood there before: the second half of a double
+/// click comes no later. Whoever asked for the sheet may have waited for it,
+/// and has not seen it either.
 const UNSEEN: Duration = Duration::from_millis(500);
 
 /// What the user did.
@@ -98,9 +99,6 @@ pub(crate) struct Options {
     /// Whether the download can go to another folder. If not, the folder is
     /// only shown.
     pub(crate) can_change_folder: bool,
-    /// It comes up without having been asked for just now: by itself, or in
-    /// the place of the sheet before.
-    pub(crate) is_sudden: bool,
 }
 
 /// The top of a group of rows in the body, as if the body were not scrolled.
@@ -120,8 +118,8 @@ pub(crate) struct FormatSheet {
     refused: bool,
     busy: bool,
     closing: bool,
-    /// When it came up, if it did so suddenly.
-    sudden: Option<Instant>,
+    /// When it came up, or what it offers was replaced.
+    since: Instant,
     sound: Option<Entity<Select>>,
     subtitles: Option<Entity<Select>>,
 
@@ -172,9 +170,13 @@ impl FormatSheet {
         self.chosen.choice(&self.offer)
     }
 
-    /// It came up suddenly, at this time.
+    /// It came up at this time.
     pub(crate) fn came_up(&mut self, at: Instant) {
-        self.sudden = Some(at);
+        self.since = at;
+    }
+
+    pub(crate) fn since(&self) -> Instant {
+        self.since
     }
 
     /// What each preset says it gives.
@@ -211,7 +213,7 @@ impl FormatSheet {
             refused: false,
             busy: false,
             closing: false,
-            sudden: options.is_sudden.then(Instant::now),
+            since: Instant::now(),
             sound: None,
             subtitles: None,
             panel: cx.focus_handle(),
@@ -247,6 +249,7 @@ impl FormatSheet {
         let (sound, subtitles) = self.languages(cx);
         let same_languages = self.offer.languages() == offer.languages();
         self.offer = offer;
+        self.since = Instant::now();
         self.message = None;
         self.busy = false;
         self.cursor = 0;
@@ -429,7 +432,7 @@ impl FormatSheet {
     /// Whether an answer can be about this sheet: somebody has had the time to
     /// see it.
     pub(crate) fn is_seen(&self) -> bool {
-        self.sudden.is_none_or(|since| since.elapsed() >= UNSEEN)
+        self.since.elapsed() >= UNSEEN
     }
 
     /// Whether a press of Download or Cancel was meant for this sheet. Both

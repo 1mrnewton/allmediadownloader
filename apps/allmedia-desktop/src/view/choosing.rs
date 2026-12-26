@@ -373,7 +373,6 @@ impl MainView {
             // download that waits to another folder.
             can_remember: false,
             can_change_folder: false,
-            is_sudden: opened == Opened::ByItself || !reading.is_first,
         };
         let sheet = cx.new(|cx| FormatSheet::new(offer, options, window, cx));
         let events = [

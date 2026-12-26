@@ -91,7 +91,6 @@ impl Gallery {
             preset: Preset::Best,
             can_remember: true,
             can_change_folder: true,
-            is_sudden: false,
         };
         let sheet = cx.new(|cx| {
             let mut sheet = FormatSheet::new((sample.offer)(), options, window, cx);

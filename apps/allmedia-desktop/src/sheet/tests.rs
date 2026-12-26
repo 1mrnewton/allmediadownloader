@@ -87,7 +87,6 @@ fn open_as<'a>(
         preset,
         can_remember: true,
         can_change_folder: true,
-        is_sudden: false,
     };
     change(&mut options);
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -105,12 +104,14 @@ fn open_as<'a>(
         sheet
     });
     cx.run_until_parked();
-    Harness {
+    let mut harness = Harness {
         cx,
         host,
         sheet,
         events,
-    }
+    };
+    harness.has_been_seen();
+    harness
 }
 
 impl Harness<'_> {
@@ -138,9 +139,17 @@ impl Harness<'_> {
         self.cx.simulate_resize(size(px(width), px(height)));
     }
 
+    /// Also what it shows since then has been seen.
     fn update(&mut self, act: impl FnOnce(&mut FormatSheet, &mut Context<FormatSheet>)) {
         self.sheet.update(self.cx, act);
+        self.has_been_seen();
         self.cx.run_until_parked();
+    }
+
+    /// It came up long ago.
+    fn has_been_seen(&mut self) {
+        let at = Instant::now() - Duration::from_secs(1);
+        self.sheet.update(self.cx, |sheet, _| sheet.came_up(at));
     }
 
     fn events(&self) -> Vec<SheetEvent> {
@@ -313,15 +322,12 @@ fn escape_cancels_and_gives_the_focus_back(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_sheet_that_comes_up_suddenly_waits_to_be_seen(cx: &mut TestAppContext) {
+fn a_sheet_waits_to_be_seen(cx: &mut TestAppContext) {
     let mut sheet = open(one(&["a"]), cx);
-    let came_up = |sheet: &mut Harness, at| {
-        sheet.sheet.update(sheet.cx, |sheet, _| sheet.came_up(at));
-    };
     // Only just, however long this test takes to press a key.
     let now = Instant::now() + Duration::from_secs(3600);
-    came_up(&mut sheet, now);
-    sheet.keys("enter escape");
+    sheet.sheet.update(sheet.cx, |sheet, _| sheet.came_up(now));
+    sheet.keys("enter enter escape");
     sheet.click("primary");
     assert_eq!(sheet.events(), []);
     // The choice is no answer, and free.
@@ -330,10 +336,33 @@ fn a_sheet_that_comes_up_suddenly_waits_to_be_seen(cx: &mut TestAppContext) {
     let chosen = sheet.sheet.read_with(sheet.cx, |sheet, _| sheet.chosen());
     assert_eq!(chosen, second);
 
-    let long_ago = Instant::now() - Duration::from_secs(1);
-    came_up(&mut sheet, long_ago);
+    sheet.has_been_seen();
     sheet.keys("enter");
     assert!(matches!(sheet.events()[..], [SheetEvent::Download { .. }]));
+}
+
+#[gpui::test]
+fn what_a_sheet_offers_is_new_as_it_comes_up_and_as_it_changes(cx: &mut TestAppContext) {
+    let sheet = open(one(&["a"]), cx);
+    let before = Instant::now();
+    let options = Options {
+        folder: PathBuf::from("/downloads"),
+        preset: Preset::Best,
+        can_remember: true,
+        can_change_folder: true,
+    };
+    let fresh = sheet.cx.update(|window, cx| {
+        let fresh = cx.new(|cx| FormatSheet::new(one(&["a"]), options, window, cx));
+        assert!(fresh.read(cx).since() >= before);
+        fresh
+    });
+    let long_ago = before - Duration::from_secs(1);
+    fresh.update(sheet.cx, |sheet, cx| {
+        sheet.came_up(long_ago);
+        assert!(sheet.is_seen());
+        sheet.set_offer(one(&["b"]), cx);
+        assert!(sheet.since() >= before);
+    });
 }
 
 #[gpui::test]
