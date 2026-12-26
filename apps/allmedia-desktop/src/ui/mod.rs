@@ -1,7 +1,6 @@
 //! Small widgets every region of the window shares. They take every colour
 //! and size from the theme.
 
-#[allow(dead_code)] // The sheet has the tags; counts and dots are for the details pane.
 mod badge;
 mod banner;
 mod bar;
@@ -27,7 +26,7 @@ mod toast;
 mod tooltip;
 
 pub(crate) use {
-    badge::{TagKind, tag},
+    badge::{TagKind, count, tag},
     banner::{Banner, BannerKind},
     bar::{
         BarFill, BarRange, RangeTip, Work, details_bar, details_working_bar, mark_bar, segment_bar,
@@ -56,10 +55,6 @@ pub(crate) use {
     tooltip::{TooltipExt, cut_text},
 };
 
-// Only the gallery (`examples/widgets.rs`) shows these so far. The counts and
-// the dots are for the tabs of the details pane.
+// Only the gallery (`examples/widgets.rs`) shows these so far.
 #[allow(unused_imports)]
-pub(crate) use {
-    badge::{count, state_dot},
-    choice::RadioGroup,
-};
+pub(crate) use {badge::state_dot, choice::RadioGroup};

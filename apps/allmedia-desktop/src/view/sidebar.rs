@@ -8,7 +8,6 @@ use super::{
     model::{Counts, Filter},
 };
 use crate::{
-    format,
     theme::{
         self, BORDER, GROUP_LABEL_H, KeyboardNav, NAV_ITEM_H, NAV_MARKER, R_BAR, R_MD, Ring,
         SIDEBAR_TOP, SIDEBAR_TOP_MAC, SIDEBAR_W, SP_8, SP_16, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
@@ -161,16 +160,7 @@ impl MainView {
                 })
                 .flex_1()
             })
-            // Like every count, hidden at zero.
-            .when(count > 0, |item| {
-                item.child(
-                    div()
-                        .flex_none()
-                        .text(count_text)
-                        .text_color(count_color)
-                        .child(format::count(count)),
-                )
-            })
+            .children(ui::count(count, count_color).map(|count| count.text(count_text)))
             .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
     }
 }

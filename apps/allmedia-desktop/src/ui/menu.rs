@@ -97,7 +97,6 @@ impl MenuItem {
         self
     }
 
-    #[allow(dead_code)] // Drawn as §5.9 has it. The row menu leaves such an item out.
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self

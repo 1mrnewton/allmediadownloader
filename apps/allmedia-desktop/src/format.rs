@@ -206,7 +206,6 @@ fn on_day(day: Day, secs: i64, today: Day) -> String {
 
 /// The time of day of a moment, to the second: `14:02:31`. `at` is in Unix
 /// milliseconds. `None` as above.
-#[allow(dead_code)] // For the details pane.
 pub(crate) fn clock(at: i64) -> Option<String> {
     let (_, secs) = local(at.div_euclid(1000))?;
     Some(time_of_day(secs))
