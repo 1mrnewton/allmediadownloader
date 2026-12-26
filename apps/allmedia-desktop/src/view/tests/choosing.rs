@@ -829,7 +829,7 @@ fn one_that_goes_away_leaves_the_sheet_it_shared(cx: &mut TestAppContext) {
     let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
     let first = Choice::Items {
         items: vec![0],
-        preset: Preset::Best,
+        preset: Some(Preset::Best),
     };
     assert_eq!(chosen, Some(first), "the third is still not wanted");
     // The last one has the sheet of a single video.
@@ -1283,6 +1283,34 @@ fn a_list_waits_until_somebody_says_what_of_it(cx: &mut TestAppContext) {
     assert_eq!(screen.typed(), "the next link");
 }
 
+#[gpui::test]
+fn a_shared_folder_asks_for_files_and_no_quality(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-files", cx);
+    let paths = ["/a/talk.zip", "/b/talk.zip", "/b/notes.pdf"];
+    let bodies = paths.map(|path| screen.server.add_file(path, 40_000 + path.len(), "\"v1\""));
+    site.list(paths.map(|path| screen.server.url_for(path)).to_vec());
+
+    screen.hand_over("list");
+    let list = screen.until_waits("list");
+    let sheet = screen.until_sheet("A list");
+    let (heading, named, presets) = sheet.read_with(screen.cx, |sheet, _| {
+        (sheet.heading(), sheet.videos_named(), sheet.offered())
+    });
+    assert_eq!(heading.1, "3 files · 127.0.0.1");
+    assert_eq!(named, ["a/talk.zip", "b/talk.zip", "notes.pdf"]);
+    assert_eq!(presets, []);
+    // Not the second.
+    screen.keys("down down space enter");
+    screen.until("two downloads", |view| {
+        view.list.rows().len() == 2 && view.list.get(list).is_none()
+    });
+    for (at, body) in [&bodies[0], &bodies[2]].into_iter().enumerate() {
+        let id = screen.read(|view| view.list.rows()[at].job.id);
+        assert!(screen.file(id) == **body);
+    }
+    assert!(screen.server.state.requests_to(paths[1]).is_empty());
+}
+
 /// The names in the list, the newest at the top.
 fn listed(screen: &mut Screen) -> Vec<String> {
     let name = |view: &MainView, id| view.list.get(id).unwrap().name().into_owned();
@@ -1668,7 +1696,7 @@ fn a_shared_sheet_fits_the_smallest_window_and_needs_no_mouse(cx: &mut TestAppCo
         let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
         let all = Choice::Items {
             items: (0..12).collect(),
-            preset: Preset::UpTo(720),
+            preset: Some(Preset::UpTo(720)),
         };
         assert_eq!(chosen, Some(all));
         // Cancel, by its button.

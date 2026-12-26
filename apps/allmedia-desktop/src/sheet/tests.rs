@@ -271,6 +271,19 @@ fn several(n: usize) -> Offer {
     }
 }
 
+/// Links to files, as in a shared folder.
+fn files(n: usize) -> Offer {
+    let mut offer = several(n);
+    offer.presets.clear();
+    for (ix, file) in videos(&mut offer).iter_mut().enumerate() {
+        file.title = format!("file-{ix}.zip").into();
+        file.link = Some(format!("example.com/files/file-{ix}.zip").into());
+        file.duration = None;
+        file.fits.clear();
+    }
+    offer
+}
+
 fn picked(id: &str) -> Option<Choice> {
     Some(Choice::Format(id.into()))
 }
@@ -278,7 +291,7 @@ fn picked(id: &str) -> Option<Choice> {
 fn items(items: &[usize]) -> Option<Choice> {
     Some(Choice::Items {
         items: items.to_vec(),
-        preset: Preset::Best,
+        preset: Some(Preset::Best),
     })
 }
 
@@ -728,7 +741,7 @@ fn what_a_preset_does_not_give_is_not_ticked_with_it(cx: &mut TestAppContext) {
         (label, sheet.chosen())
     };
     let of = |items: &[usize], preset| {
-        let items = items.to_vec();
+        let (items, preset) = (items.to_vec(), Some(preset));
         Some(Choice::Items { items, preset })
     };
     let every = of(&[0, 1, 2], Preset::Best);
@@ -816,6 +829,51 @@ fn a_link_has_all_that_may_be_seen_of_it_in_a_tooltip(cx: &mut TestAppContext) {
     sheet.cx.executor().advance_clock(Duration::from_secs(1));
     sheet.cx.run_until_parked();
     sheet.bounds("tip a.example/one/talk.mp4");
+}
+
+#[gpui::test]
+fn files_have_no_quality_to_ask_for(cx: &mut TestAppContext) {
+    let mut offer = files(3);
+    videos(&mut offer)[2].reason = Some(Reason::Other("Not there any more".into()));
+    let mut sheet = open(offer.clone(), cx);
+    let words = |sheet: &mut Harness| {
+        sheet.sheet.read_with(sheet.cx, |sheet, _| {
+            let label = sheet.kind_of_list();
+            (sheet.heading().1, label, sheet.primary_label())
+        })
+    };
+    let two = ("3 files · Ama · example.com", "Files", "Download 2");
+    let two = (two.0.to_owned(), two.1, two.2.to_owned());
+    assert_eq!(words(&mut sheet), two);
+    for gone in ["quality", "preset 0", "remember box"] {
+        assert!(sheet.cx.debug_bounds(gone).is_none(), "{gone}");
+    }
+    let of = |items: &[usize]| {
+        let (items, preset) = (items.to_vec(), None);
+        Some((Choice::Items { items, preset }, false))
+    };
+    assert_eq!(sheet.answer(), of(&[0, 1]));
+    // The keyboard is on the box for all from the beginning.
+    sheet.keys("down space");
+    assert_eq!(sheet.answer(), of(&[1]));
+    sheet.keys("down down space");
+    assert_eq!(sheet.answer(), None, "the third is not there");
+    // The arrows find the list from anywhere.
+    sheet.keys("tab tab up up up space");
+    assert_eq!(sheet.answer(), of(&[0, 1]));
+
+    // Without a title the number is the heading. One is one.
+    let mut one = files(1);
+    one.title = None;
+    sheet.update(|sheet, cx| sheet.set_offer(one, cx));
+    let heading = sheet.sheet.read_with(sheet.cx, |sheet, _| sheet.heading());
+    assert_eq!(heading.0, "1 file");
+
+    // With nothing to be had there is nothing to stand on but Cancel.
+    videos(&mut offer).drain(..2);
+    let mut sheet = open(offer, cx);
+    sheet.keys("down enter space");
+    assert_eq!(sheet.events(), [SheetEvent::Cancel]);
 }
 
 #[gpui::test]
@@ -1122,7 +1180,7 @@ fn the_videos_that_are_refused_stay_and_say_why(cx: &mut TestAppContext) {
     assert_eq!(look(&mut sheet), free);
     let lower = Choice::Items {
         items: vec![1, 3],
-        preset: Preset::UpTo(720),
+        preset: Some(Preset::UpTo(720)),
     };
     assert_eq!(sheet.chosen(), Some(lower.clone()));
     sheet.keys("up");
@@ -1290,6 +1348,9 @@ fn every_state_has_its_boxes(cx: &mut TestAppContext) {
     look("several videos", &mut sheet, &list);
     sheet.click("video 0");
     look("one of them is not ticked", &mut sheet, &list);
+
+    let mut sheet = open(files(3), cx);
+    look("files", &mut sheet, &list);
 
     let mut sheet = open(several(2000), cx);
     sheet.make_window_smallest();

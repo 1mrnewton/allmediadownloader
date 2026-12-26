@@ -13,10 +13,11 @@ pub(crate) enum Choice {
     /// One format of the table, by its id.
     Format(String),
     /// Some of several videos, by their [items](super::VideoOffer::item),
-    /// each in the best quality that fits the preset.
+    /// each in the best quality that fits the preset. Files have no
+    /// qualities, so of those there is none.
     Items {
         items: Vec<usize>,
-        preset: Preset,
+        preset: Option<Preset>,
     },
 }
 
@@ -250,13 +251,16 @@ impl Choosing {
 
     /// The answer, or `None` while there is nothing to download.
     pub(super) fn choice(&self, offer: &Offer) -> Option<Choice> {
-        let row = self.row?;
-        let preset = match row {
-            Row::Format(ix) => return Some(Choice::Format(offer.formats()[ix].id.clone())),
-            Row::Preset(ix) => offer.presets[ix].preset,
+        let preset = match self.row {
+            Some(Row::Format(ix)) => {
+                return Some(Choice::Format(offer.formats()[ix].id.clone()));
+            }
+            Some(Row::Preset(ix)) => Some(offer.presets[ix].preset),
+            None if offer.is_of_files() => None,
+            None => return None,
         };
         if !offer.is_several() {
-            return Some(Choice::Preset(preset));
+            return preset.map(Choice::Preset);
         }
         let items: Vec<usize> = self.taken(offer).filter_map(|video| video.item).collect();
         (!items.is_empty()).then_some(Choice::Items { items, preset })

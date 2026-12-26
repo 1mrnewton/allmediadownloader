@@ -128,6 +128,7 @@ pub(crate) struct Offer {
     /// The browser the link was caught in, by its name.
     pub(crate) caught_in: Option<SharedString>,
     pub(crate) picture: Option<Picture>,
+    /// None for a list of files, which have no qualities.
     pub(crate) presets: Vec<PresetOffer>,
     pub(crate) contents: Contents,
 }
@@ -261,7 +262,7 @@ pub(crate) enum Take {
 
 /// What the caller knows and this module does not.
 pub(crate) struct Answers<'a> {
-    /// The presets, in the order of their rows.
+    /// The presets, in the order of their rows. None for a list of files.
     pub(crate) presets: &'a [Preset],
     pub(crate) takes: &'a dyn Fn(&MediaInfo, Preset) -> Take,
     /// Why the app can't download a format, if it can't.
@@ -429,11 +430,20 @@ impl Offer {
         matches!(self.contents, Contents::Several(_))
     }
 
+    /// Whether these are plain files: a shared folder, a release.
+    pub(crate) fn is_of_files(&self) -> bool {
+        self.is_for_several() && self.presets.is_empty()
+    }
+
     /// Whether any of several videos can be had, with one preset or another.
     pub(crate) fn has_some(&self) -> bool {
-        let presets = || 0..self.presets.len();
+        let can = |video: &VideoOffer, preset| video.why_not(preset).is_none();
         let mut videos = self.videos().iter();
-        videos.any(|video| presets().any(|preset| video.why_not(Some(preset)).is_none()))
+        if self.is_of_files() {
+            return videos.any(|file| can(file, None));
+        }
+        let presets = || (0..self.presets.len()).map(Some);
+        videos.any(|video| presets().any(|preset| can(video, preset)))
     }
 
     /// Whether these are the videos of several links.

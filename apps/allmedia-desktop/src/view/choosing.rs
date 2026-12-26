@@ -657,7 +657,13 @@ impl MainView {
             return;
         };
         match (&open.about, choice) {
-            (About::Together(links), Choice::Items { items, preset }) => {
+            (
+                About::Together(links),
+                Choice::Items {
+                    items,
+                    preset: Some(preset),
+                },
+            ) => {
                 let told = links.iter().filter(|link| items.contains(&link.item));
                 let told = told.map(|link| (link.item, link.id)).collect();
                 open.is_sending = true;

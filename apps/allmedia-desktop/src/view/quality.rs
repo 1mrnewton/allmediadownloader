@@ -112,6 +112,10 @@ fn is_whole_manifest(format: &Format) -> bool {
 
 /// What there is on the page.
 pub(super) fn media(offer: &Offer) -> FileKind {
+    if offer.is_of_files() {
+        // There may be several kinds of them.
+        return FileKind::Other;
+    }
     let has_picture = match &offer.contents {
         Contents::One { formats, .. } => formats.iter().any(|format| format.kind.has_video()),
         Contents::Several(_) => true,
@@ -155,7 +159,7 @@ fn offer(found: &Inspection) -> Option<Offer> {
 /// as far as the list tells.
 fn offer_of_list(list: &Playlist) -> Result<Offer, CoreError> {
     let answers = Answers {
-        presets: &PRESETS,
+        presets: if is_of_files(list) { &[] } else { &PRESETS },
         // The core has picked nothing for its entries.
         takes: &|info, preset| match is_only_live(info) {
             true => Take::Nothing(reason(FailureKind::Unsupported)),
@@ -169,6 +173,30 @@ fn offer_of_list(list: &Playlist) -> Result<Offer, CoreError> {
     } else {
         Err(CoreError::Failed(why_nothing(list)))
     }
+}
+
+/// Whether these are links to plain files: a shared folder, a release, a post
+/// of pictures. They have no qualities, so the sheet asks for none (§5.10.2).
+fn is_of_files(list: &Playlist) -> bool {
+    /// The sites whose lists have links to nothing else, which their links
+    /// don't all show.
+    const SITES: [&str; 6] = [
+        "bluesky",
+        "gdrive",
+        "github",
+        "gitlab",
+        "mediafire",
+        "onedrive",
+    ];
+    let knows_site = SITES.contains(&&*list.extractor);
+    let mut entries = list.entries.iter();
+    !list.entries.is_empty()
+        && entries.all(|entry| match entry {
+            PlaylistEntry::Media(_) => false,
+            PlaylistEntry::Url { url } => {
+                knows_site || FileKind::from_name(url.path()) != FileKind::Other
+            }
+        })
 }
 
 /// Whether this is a live page with nothing but its streams, of which the core
@@ -252,7 +280,7 @@ pub(super) fn for_core(choice: &Choice) -> CoreChoice {
         Choice::Format(id) => CoreChoice::Formats(vec![id.clone()]),
         Choice::Items { items, preset } => CoreChoice::Items {
             items: items.clone(),
-            selector: Some(selector(*preset)),
+            selector: preset.map(selector),
         },
     }
 }
@@ -932,11 +960,18 @@ mod tests {
         );
         let several = Choice::Items {
             items: vec![0, 3],
-            preset: Preset::Audio,
+            preset: Some(Preset::Audio),
         };
         let selector = Some("ba".to_owned());
         let items = vec![0, 3];
         assert_eq!(for_core(&several), CoreChoice::Items { items, selector });
+        // Of files nobody was asked for a quality.
+        let files = Choice::Items {
+            items: vec![1],
+            preset: None,
+        };
+        let (items, selector) = (vec![1], None);
+        assert_eq!(for_core(&files), CoreChoice::Items { items, selector });
     }
 
     fn list(entries: Vec<MediaInfo>) -> Playlist {
@@ -998,6 +1033,66 @@ mod tests {
         // One is enough.
         let some = list(vec![protected(), media(vec![muxed("film", 1080)])]);
         assert!(found(Ok(Inspection::Playlist(some))).is_ok());
+    }
+
+    #[test]
+    fn a_list_of_files_has_no_qualities() {
+        let of = |extractor: &str, links: &[&str]| {
+            let url = |link: &&str| Url::parse(link).unwrap();
+            let entries = links
+                .iter()
+                .map(|link| PlaylistEntry::Url { url: url(link) });
+            Playlist {
+                extractor: extractor.into(),
+                entries: entries.collect(),
+                ..list(Vec::new())
+            }
+        };
+        let presets = |list: Playlist| {
+            let found = found(Ok(Inspection::Playlist(list)));
+            let Ok(Found::Sheet(offer)) = found else {
+                panic!("a sheet");
+            };
+            (offer.presets.len(), super::media(&offer))
+        };
+        let files = (0, FileKind::Other);
+        for (extractor, links) in [
+            // The site is known for it.
+            (
+                "gdrive",
+                ["https://drive.google.com/file/d/1Sample01/view"; 2],
+            ),
+            (
+                "mediafire",
+                ["https://mediafire.com/file/a1/data.bin/file"; 2],
+            ),
+            // Or each of the links says so: a post of pictures.
+            (
+                "x",
+                [
+                    "https://pbs.twimg.com/media/one.jpg?name=orig",
+                    "https://pbs.twimg.com/media/two.png",
+                ],
+            ),
+        ] {
+            assert_eq!(presets(of(extractor, &links)), files, "{extractor}");
+        }
+        let videos = (PRESETS.len(), FileKind::Video);
+        let embeds = [
+            "https://www.youtube.com/embed/jNQXAC9IVRw",
+            "https://cdn.example/two.jpg",
+        ];
+        assert_eq!(presets(of("generic", &embeds)), videos);
+        // A picture beside a video.
+        let mut mixed = of("x", &embeds[1..]);
+        let film = media(vec![muxed("film", 1080)]);
+        mixed.entries.push(PlaylistEntry::Media(Box::new(film)));
+        assert_eq!(presets(mixed), videos);
+        // Of a folder with nothing left in it no sheet opens.
+        let mut empty = of("gdrive", &[]);
+        let gone = LeftOut::new("gone", 0, LeftOutReason::Gone, "gone");
+        empty.left_out = vec![gone];
+        assert_eq!(why_not(empty).kind, FailureKind::NotFound);
     }
 
     #[test]
@@ -1167,7 +1262,7 @@ mod tests {
         };
         let list = Choice::Items {
             items: vec![0, 1],
-            preset: Preset::Best,
+            preset: Some(Preset::Best),
         };
         // What the core says of a list whose items it could not save.
         let disk = |problem| {

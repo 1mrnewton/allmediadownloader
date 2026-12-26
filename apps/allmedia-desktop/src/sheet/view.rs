@@ -234,14 +234,20 @@ impl FormatSheet {
     }
 }
 
-/// Where the focus goes when nothing else has it: the choice, or Cancel when
-/// there is nothing to choose.
+/// Where the focus goes when nothing else has it: the quality, or the list of
+/// files, which have none, or Cancel when there is nothing to choose.
 fn home<'a>(
-    has_quality: bool,
-    quality: &'a FocusHandle,
-    cancel: &'a FocusHandle,
+    chosen: &Choosing,
+    offer: &Offer,
+    [quality, list, cancel]: [&'a FocusHandle; 3],
 ) -> &'a FocusHandle {
-    if has_quality { quality } else { cancel }
+    if chosen.has_rows(offer) {
+        quality
+    } else if offer.is_of_files() && chosen.has_videos(offer) {
+        list
+    } else {
+        cancel
+    }
 }
 
 impl FormatSheet {
@@ -261,7 +267,7 @@ impl FormatSheet {
             .detach();
         let chosen = Choosing::new(&offer, options.preset);
         let [panel, quality, table, list, cancel] = [(); 5].map(|()| cx.focus_handle());
-        let home = home(chosen.has_rows(&offer), &quality, &cancel);
+        let home = home(&chosen, &offer, [&quality, &list, &cancel]);
         let back = FocusBack::take(home, window, cx);
         let scroll = ScrollHandle::new();
         let mut sheet = Self {
@@ -602,7 +608,8 @@ impl FormatSheet {
     // ---- keyboard ---------------------------------------------------------------
 
     fn home(&self) -> &FocusHandle {
-        home(self.has_quality(), &self.quality, &self.cancel)
+        let places = [&self.quality, &self.list, &self.cancel];
+        home(&self.chosen, &self.offer, places)
     }
 
     fn has_quality(&self) -> bool {
@@ -681,6 +688,12 @@ impl FormatSheet {
 
     fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_quality() {
+            // Of files the list is all there is to choose from.
+            if self.offer.is_of_files() && self.has_videos() {
+                window.focus(&self.list);
+                self.reveal_row(&self.list_at, self.cursor, TABLE_ROW_H, cx);
+                cx.notify();
+            }
             return;
         }
         self.change_row(|chosen, offer| chosen.step(offer, forward));
@@ -822,8 +835,10 @@ impl FormatSheet {
             .px(px(SP_16))
             .py(px(SP_8))
             .children(self.message(t))
-            .child(section("Quality", None, t).debug_selector(|| "quality".into()))
-            .child(self.presets(t, window, cx))
+            .when(!self.offer.is_of_files(), |body| {
+                body.child(section("Quality", None, t).debug_selector(|| "quality".into()))
+                    .child(self.presets(t, window, cx))
+            })
             .map(|body| match &self.offer.contents {
                 Contents::One { formats, .. } => body
                     .when(!formats.is_empty(), |body| {
@@ -852,7 +867,10 @@ impl FormatSheet {
                         )
                     }),
                 Contents::Several(_) => body
-                    .child(section("Videos", Some(self.selected().into()), t))
+                    .child(
+                        section(self.kind_of_list(), Some(self.selected().into()), t)
+                            .debug_selector(|| "list label".into()),
+                    )
                     .child(self.videos(t, window, cx)),
             });
         // The scrollbar lies over the edge of what scrolls and stays.
@@ -1126,6 +1144,15 @@ impl FormatSheet {
             })
     }
 
+    /// What stands over the list.
+    pub(crate) fn kind_of_list(&self) -> &'static str {
+        if self.offer.is_of_files() {
+            "Files"
+        } else {
+            "Videos"
+        }
+    }
+
     /// "12 of 40 selected".
     pub(crate) fn selected(&self) -> String {
         format!(
@@ -1224,7 +1251,7 @@ impl FormatSheet {
     }
 
     fn footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let remember = self.can_remember.then(|| {
+        let remember = (self.can_remember && !self.offer.is_of_files()).then(|| {
             let label = "Use this quality from now on";
             let remember = Checkbox::new("remember", label, self.remembers())
                 .disabled(!self.may_remember())

@@ -44,6 +44,7 @@ pub(crate) const SAMPLES: &[Sample] = &[
         Offer::from_playlist(&playlist(5000), &answers())
     }),
     sample("playlist-partly", playlist_partly),
+    sample("files", files),
     // Two of the batch were refused, and the others are on their way.
     Sample {
         name: "batch-refused",
@@ -350,6 +351,28 @@ fn playlist_partly() -> Offer {
         .map(|(ix, why)| LeftOut::new(format!("gone-{ix}"), 4 + 2 * ix, why, "left out"))
         .collect();
     Offer::from_playlist(&list, &answers())
+}
+
+/// A shared folder. The first links have no names of files, and one name is
+/// too long for its row.
+fn files() -> Offer {
+    let mut list = playlist(0);
+    list.title = Some("Conference recordings".into());
+    let links = [
+        "https://drive.google.com/file/d/1SampleSampleSampleSampleSample01/view",
+        "https://drive.google.com/file/d/1SampleSampleSampleSampleSample02/view",
+        "https://www.mediafire.com/file/abcdef12345ghij/Notes_%26_drafts.tar.gz/file",
+        "https://a.example/monday/slides.pdf",
+        "https://a.example/tuesday/slides.pdf",
+        "https://a.example/keeping-a-queue-fair-when-everybody-is-in-a-hurry-2160p-master.mkv",
+    ];
+    let entries = links.map(|link| PlaylistEntry::Url { url: url(link) });
+    list.entries = entries.to_vec();
+    let answers = Answers {
+        presets: &[],
+        ..answers()
+    };
+    Offer::from_playlist(&list, &answers)
 }
 
 // ---- parts ------------------------------------------------------------------------
