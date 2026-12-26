@@ -8,7 +8,7 @@
 use std::{cmp::Reverse, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use allmedia_core::{
-    Format, FormatKind, Inspection, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry,
+    Format, FormatKind, Inspection, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Url,
 };
 use gpui::{Image, SharedString};
 
@@ -334,7 +334,7 @@ impl Offer {
                     PlaylistEntry::Url { url } => VideoOffer {
                         item: None,
                         key: url.to_string(),
-                        title: format::middle(url.as_str()).into(),
+                        title: short_link(url),
                         duration: None,
                         host: None,
                         fits: Vec::new(),
@@ -776,7 +776,14 @@ fn common_uploader<'a>(
 
 /// The title, or the link when the page gives none.
 fn title(info: &MediaInfo) -> SharedString {
-    one_line(&info.title).unwrap_or_else(|| format::middle(info.webpage_url.as_str()).into())
+    one_line(&info.title).unwrap_or_else(|| short_link(&info.webpage_url))
+}
+
+/// A link that stands for a title. Its login and what comes after its `?` are
+/// left out: they may be a key, and not for everybody's eyes.
+fn short_link(link: &Url) -> SharedString {
+    let bare = allmedia_log::bare_link(link.as_str());
+    format::middle(bare.trim_end_matches('/')).into()
 }
 
 fn duration(info: &MediaInfo) -> Option<Duration> {
@@ -797,7 +804,7 @@ pub(crate) fn one_line(text: &str) -> Option<SharedString> {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{Author, Protocol, Subtitle, Url};
+    use allmedia_core::{Author, Protocol, Subtitle};
 
     use super::*;
 
@@ -1225,6 +1232,33 @@ mod tests {
         let offer = Offer::from_playlist(&playlist(entries), &first_format());
         assert_eq!(offer.uploader, None);
         assert_eq!(offer.videos()[3].title, "example.com/…/2");
+    }
+
+    #[test]
+    fn a_link_that_stands_for_a_title_keeps_its_secrets() {
+        for (link, title) in [
+            (
+                "https://bob:hunter2@cdn.example/f/one.mp4?token=hunter2",
+                "cdn.example/…/one.mp4",
+            ),
+            (
+                "https://bob:hunter2@cdn.example/one.mp4#hunter2",
+                "cdn.example/one.mp4",
+            ),
+            (
+                "https://onedrive.live.com/?cid=A1&id=A1%2142&authkey=hunter2",
+                "onedrive.live.com",
+            ),
+        ] {
+            // Of an item of a list, and of a page that has no title.
+            let entry = PlaylistEntry::Url { url: url(link) };
+            let offer = Offer::from_playlist(&playlist(vec![entry]), &first_format());
+            assert_eq!(offer.videos()[0].title, title);
+            let mut page = media(Vec::new());
+            (page.title, page.webpage_url) = (String::new(), url(link));
+            let offer = Offer::from_media(&page, &first_format());
+            assert_eq!(offer.title.unwrap(), title);
+        }
     }
 
     #[test]
