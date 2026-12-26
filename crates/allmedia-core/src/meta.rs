@@ -53,10 +53,14 @@ pub(crate) struct JobMeta {
     /// What is known of that failure.
     #[serde(skip_serializing_if = "is_default")]
     pub(crate) facts: FailureFacts,
-    /// The user wants to choose the format ([`crate::AddRequest::ask`]) and
-    /// has not done so yet.
+    /// The user wants to choose the format ([`crate::Ask::Always`]) and has
+    /// not done so yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) ask: bool,
+    /// Whether they are asked is for the settings to say
+    /// ([`crate::Ask::AsSet`]), and they have not chosen yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ask_as_set: bool,
     /// The page has been read and the job waits for that choice. Its state
     /// is `Paused` meanwhile.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -124,6 +128,7 @@ impl JobMeta {
             failure: field(id, &mut map, "failure"),
             facts,
             ask: field(id, &mut map, "ask").unwrap_or_default(),
+            ask_as_set: field(id, &mut map, "ask_as_set").unwrap_or_default(),
             awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
             chosen: field(id, &mut map, "chosen").unwrap_or_default(),
             member: field(id, &mut map, "member"),
@@ -192,6 +197,7 @@ mod tests {
                 list_too_long: true,
             },
             ask: true,
+            ask_as_set: true,
             awaiting_choice: true,
             chosen: true,
             member: Some(Member {

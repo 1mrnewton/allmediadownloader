@@ -12,7 +12,7 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
+    AddRequest, Ask, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
 use allmedia_extract::{ExtractError, Extraction, Url};
 use allmedia_store::{JobRecord, Store};
@@ -547,7 +547,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
         ..AddRequest::new(url)
     };
     let page = format!("{}/watch/list", server.base);
-    for ask in [false, true] {
+    for ask in [Ask::Never, Ask::Always, Ask::AsSet] {
         let id = core.add(single(page.clone(), ask)).await.unwrap();
         assert_eq!(
             expect_failure(&core, id, FailureKind::Unsupported).await,
@@ -556,7 +556,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
     }
     let (a, b) = (files[0].0.clone(), files[1].0.clone());
     site.set(move |url| post(url, &a, &b, false));
-    let id = core.add(single(page, false)).await.unwrap();
+    let id = core.add(single(page, Ask::Never)).await.unwrap();
     let why = expect_failure(&core, id, FailureKind::Unsupported).await;
     assert_eq!(
         why,
@@ -570,7 +570,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
     let core = Core::spawn(cfg).await.unwrap();
     core.resume(id).await.unwrap();
     expect_failure(&core, id, FailureKind::Unsupported).await;
-    assert_eq!(core.list().await.unwrap().len(), 3);
+    assert_eq!(core.list().await.unwrap().len(), 4);
     core.shutdown().await.unwrap();
 }
 

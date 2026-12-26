@@ -10,7 +10,9 @@ use std::{
 };
 
 use allmedia_extract::{Preset, Selector};
-use allmedia_settings::{Change, DOWNLOADS_AT_ONCE, Limit, Problem, Quality, SPEED, Settings};
+use allmedia_settings::{
+    AskQuality, Change, DOWNLOADS_AT_ONCE, Limit, Problem, Quality, SPEED, Settings,
+};
 use allmedia_store::{Store, StoreError};
 use tracing::{info, warn};
 
@@ -179,6 +181,11 @@ impl Preferences {
             Some(format) => parse_selector(format),
             None => parse_selector(&selector_for(&self.saved.default_quality)),
         }
+    }
+
+    /// For which links the user is asked.
+    pub(crate) fn ask_quality(&self) -> AskQuality {
+        self.saved.ask_quality
     }
 }
 

@@ -10,6 +10,7 @@ use std::{
 use allmedia_engine::{SpeedMeter, sanitize_filename};
 use allmedia_extract::Selector;
 use allmedia_net::Url;
+use allmedia_settings::AskQuality;
 use allmedia_store::{JobId, JobRecord, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
@@ -163,8 +164,7 @@ impl Actor {
             itx: self.itx.clone(),
             link,
             plan,
-            // A job that has a file already is past the question.
-            ask: entry.meta.ask && entry.rec.dest.is_none(),
+            ask: self.whether_to_ask(entry),
             chosen: entry.meta.chosen && entry.rec.dest.is_none(),
             chose_items: entry.meta.items.is_some(),
             lists: match entry.meta.no_expand {
@@ -189,6 +189,17 @@ impl Actor {
             });
         }
         self.set_state(id, JobState::Probing).await;
+    }
+
+    /// For which links the user chooses, if the job's is one of them.
+    fn whether_to_ask(&self, entry: &Entry) -> AskQuality {
+        // A job that has a file already is past the question.
+        match &entry.meta {
+            _ if entry.rec.dest.is_some() => AskQuality::Never,
+            meta if meta.ask => AskQuality::Always,
+            meta if meta.ask_as_set => self.preferences.ask_quality(),
+            _ => AskQuality::Never,
+        }
     }
 
     /// The job's own selector, or the app's.
@@ -338,6 +349,8 @@ impl Actor {
         entry.offer = offer;
         entry.meta.list_len = list_len;
         entry.meta.awaiting_choice = true;
+        // An earlier run may have picked one, when nobody was to be asked.
+        entry.meta.format = None;
         // The mark first: a job that is saved as under way with the mark on
         // it loads as waiting.
         self.save_meta(id).await;
@@ -353,6 +366,7 @@ impl Actor {
             return;
         };
         entry.meta.ask = true;
+        entry.meta.ask_as_set = false;
         entry.meta.chosen = false;
         if entry.meta.items.take().is_some() {
             return;

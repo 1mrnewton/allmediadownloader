@@ -12,7 +12,7 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Choice, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, FailureKind,
+    AddRequest, Ask, Choice, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, FailureKind,
     Inspection, JobId, JobState, JobView,
 };
 use allmedia_extract::{
@@ -523,7 +523,7 @@ async fn a_protected_stream_is_refused_as_such_and_leaves_nothing() {
 
     // A choice of one of its formats ends the same way.
     let mut request = AddRequest::new(format!("{}/watch/2", s.server.base));
-    request.ask = true;
+    request.ask = Ask::Always;
     let id = s.core.add(request).await.unwrap();
     wait_for(&s.core, id, "the question", |j| j.details.awaiting_choice).await;
     let choice = Choice::Formats(vec!["dash-1".into(), "dash-2".into()]);

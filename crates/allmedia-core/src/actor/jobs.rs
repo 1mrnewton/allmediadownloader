@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use super::{Actor, Entry, Phase, save::Part};
 use crate::{
-    AddRequest, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
+    AddRequest, Ask, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
     choice::{Offer, Offering},
     list::checked,
     media::parse_selector,
@@ -42,7 +42,8 @@ impl Actor {
             parse_selector(selector)?;
             meta.selector = Some(selector.to_owned());
         }
-        meta.ask = req.ask;
+        meta.ask = req.ask == Ask::Always;
+        meta.ask_as_set = req.ask == Ask::AsSet;
         meta.no_expand = !req.expand;
         let mut rec = JobRecord::new(
             url.as_str(),
@@ -190,6 +191,7 @@ impl Actor {
             }
         }
         entry.meta.ask = false;
+        entry.meta.ask_as_set = false;
         entry.meta.awaiting_choice = false;
         entry.meta.chosen = true;
         entry.offer = Offer::default();

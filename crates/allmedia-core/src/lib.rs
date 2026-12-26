@@ -50,7 +50,8 @@
 //!
 //! ## Letting the user choose
 //!
-//! A job added with [`AddRequest::ask`] is read first and then waits, out of
+//! A job added with [`AddRequest::ask`] is read first and then, if the user
+//! is to be asked about such a link, waits, out of
 //! the queue, until [`CoreHandle::choose`] says which format to take, or
 //! which items of a list. The wait outlives a restart.
 //!
@@ -268,10 +269,11 @@ pub struct AddRequest {
     pub paused: bool,
     /// Which format to download when the link is a page with media, in the
     /// selector language of [`allmedia_extract::Selector`]. `None` uses the
-    /// default quality ([`settings::Values::default_quality`]). The format chosen at the first look at the
-    /// page stays the job's format for good.
+    /// default quality ([`settings::Values::default_quality`]). The format chosen at the
+    /// first look at the page stays the job's format for good.
     pub format: Option<String>,
-    /// Read the link and let the user choose before anything is downloaded.
+    /// Read the link and let the user choose before anything is downloaded:
+    /// always, never, or [as the user has set it](Ask::AsSet).
     ///
     /// Once the page has been read, the job waits as [`JobState::Paused`]
     /// with [`JobDetails::awaiting_choice`] set and leaves its queue slot to
@@ -283,7 +285,7 @@ pub struct AddRequest {
     ///
     /// Of a link to several items the user chooses which to download
     /// ([`Choice::Items`]). The jobs for them don't ask again.
-    pub ask: bool,
+    pub ask: Ask,
     /// Make one job for each item when the link leads to several. On unless
     /// it is turned off; then the job fails and its words say how many items
     /// there are ([`FailureKind::Unsupported`]).
@@ -300,10 +302,30 @@ impl Default for AddRequest {
             replace: false,
             paused: false,
             format: None,
-            ask: false,
+            ask: Ask::Never,
             expand: true,
         }
     }
+}
+
+/// Whether the user chooses what to download of a link
+/// ([`AddRequest::ask`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Ask {
+    /// No: the format is picked by the selector, and of a list everything is
+    /// downloaded.
+    #[default]
+    Never,
+    /// The job waits for a choice, whatever the settings say.
+    Always,
+    /// As the user has set it ([`settings::Values::ask_quality`]): always,
+    /// only for a link to several items, or never.
+    ///
+    /// The setting counts as it is when the link is read, not when it is
+    /// added. So a change of it is for the links too that are still in the
+    /// queue; a job that waits already goes on waiting.
+    AsSet,
 }
 
 /// What the user picked for a job that waits for it

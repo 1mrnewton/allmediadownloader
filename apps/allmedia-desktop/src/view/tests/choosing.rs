@@ -282,7 +282,7 @@ impl Screen<'_> {
     fn hand_over(&mut self, video: &str) -> JobId {
         let core = self.read_core();
         let request = AddRequest {
-            ask: true,
+            ask: Ask::Always,
             ..AddRequest::new(self.server.url_for(&format!("/watch/{video}")))
         };
         wait_for(core.add(request), PATIENCE).unwrap().unwrap()

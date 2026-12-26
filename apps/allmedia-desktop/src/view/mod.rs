@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_core::{AddRequest, Ask, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use allmedia_log::crash::Report;
 use gpui::{
     AnyView, AnyWindowHandle, AsyncApp, ClipboardItem, Context, DismissEvent, Div, Entity,
@@ -429,9 +429,10 @@ impl MainView {
             self.adding.clone_from(&typed);
         }
         cx.spawn(async move |this, cx| {
-            // One that leads to media waits for the user to pick the quality.
+            // One that leads to media waits for the user to pick the quality,
+            // unless the settings say that nobody is asked.
             let request = AddRequest {
-                ask: true,
+                ask: Ask::AsSet,
                 ..AddRequest::new(&link)
             };
             let result = core.add(request).await;
