@@ -93,8 +93,9 @@ fn at(clip: &Pieces, seconds: f64) -> Pieces {
 }
 
 /// Joins clips and says what is wrong with the result, if anything is: the
-/// furthest a picture is from its sound, and what lies between two clips.
-fn wrong(name: &str, clips: &[Pieces]) -> Option<String> {
+/// furthest a picture is from its sound, and what lies between two clips when
+/// that is more than so many seconds.
+fn wrong(name: &str, clips: &[Pieces], most: f64) -> Option<String> {
     let dir = support::scratch(&format!("encoded-join-{name}"));
     let all = Pieces(clips.iter().flat_map(|clip| clip.0.clone()).collect());
     let output = match all.join(&dir) {
@@ -129,17 +130,22 @@ fn wrong(name: &str, clips: &[Pieces]) -> Option<String> {
         ended = heard[heard.len() - 1] + ONE_PACKET;
     }
     assert!(pictures.is_empty() && sound.is_empty(), "{name}");
-    (furthest.abs() > 0.1 || longest > 0.3)
+    (furthest.abs() > 0.1 || longest > most)
         .then(|| format!("off by {furthest:.2}, {longest:.2} s of nothing"))
 }
 
 /// Tries cases and says at the end which of them are wrong.
 fn all_right(cases: impl IntoIterator<Item = (String, Vec<Pieces>)>) {
+    all_in_step(cases, 0.3);
+}
+
+/// The same where so many seconds may lie between the sound of two clips.
+fn all_in_step(cases: impl IntoIterator<Item = (String, Vec<Pieces>)>, most: f64) {
     let mut count = 0;
     let mut bad = BTreeMap::new();
     for (name, clips) in cases {
         count += 1;
-        if let Some(wrong) = wrong(&name, &clips) {
+        if let Some(wrong) = wrong(&name, &clips, most) {
             bad.insert(name, wrong);
         }
     }
@@ -248,18 +254,27 @@ fn a_piece_with_its_sound_in_one_packet_keeps_it() {
 
 #[test]
 #[ignore = "needs ffmpeg"]
-fn an_advert_after_the_first_slides_moves_none_of_them() {
+fn an_advert_after_the_first_piece_of_slides_moves_none_of_them() {
     let mut cases = Vec::new();
-    for (encoder, (name, _)) in ENCODERS.iter().enumerate() {
-        for every in [5, 12] {
-            let slides = slides(encoder, every, 2);
-            for (length, clock) in [(6.0, 60.0), (6.0, 100.0), (6.0, 400.0), (0.2, 100.0)] {
+    for (encoder, (name, how)) in ENCODERS.iter().enumerate() {
+        for (every, keys) in [(5, 1), (5, 2), (12, 1), (12, 2)] {
+            let mut first = encoded(
+                &format!("cut-{name}-{every}-{keys}"),
+                &format!("{how} -g {keys}"),
+                &format!("1/{every}"),
+                "1",
+                f64::from(every * 8),
+            );
+            // Its sound may be a single packet, long before its last picture
+            // is over.
+            first.0.truncate(1);
+            for (length, clock) in [(6.0, 100.0), (6.0, 400.0), (0.2, 100.0)] {
                 let advert = at(&moving(encoder, length), clock);
-                let name = format!("{name}-{every}-{length}-{clock}");
-                let after = at(&slides, f64::from(2 * every));
-                cases.push((name, vec![slides.clone(), advert, after]));
+                let name = format!("{name}-{every}-{keys}-{length}-{clock}");
+                let clips = vec![first.clone(), advert, moving(encoder, 6.0)];
+                cases.push((name, clips));
             }
         }
     }
-    all_right(cases);
+    all_in_step(cases, 13.0);
 }
