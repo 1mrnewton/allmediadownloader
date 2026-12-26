@@ -81,8 +81,9 @@
 //! - **Size**: more than [`Limits::max_segments`] segments in one
 //!   representation; more than [`Limits::max_entries`] periods, adaptation
 //!   sets and representations together; text, links and everything else that
-//!   is kept coming to more than [`Limits::max_resolved_bytes`]; more elements, more attributes, deeper
-//!   nesting or longer attributes than [`Limits`] allows.
+//!   is kept coming to more than [`Limits::max_resolved_bytes`]; more
+//!   elements, more attributes, deeper nesting or longer attributes than
+//!   [`Limits`] allows.
 //!
 //! [`Representation::segments`] adds one: a list that goes on to the end of a
 //! period with no known end. An item of the list is an error when its link
