@@ -892,6 +892,61 @@ fn a_bootstrap_node_helps_soon_when_the_saved_nodes_are_gone() {
 }
 
 #[test]
+fn a_lookup_asks_no_address_twice_not_even_a_bootstrap_node() {
+    let (mut most, mut named) = (0, 0);
+    for seed in 0..200 {
+        let mut random = Random::new(seed);
+        // The bootstrap nodes are part of the network, as they are out there.
+        // Some nodes do not answer, and those that do name the eight closest
+        // to the torrent, which may be the ones that are being asked.
+        let network: Vec<Contact> = (1..=1 + random.below(30) as u8)
+            .map(|n| Contact {
+                id: NodeId::new(std::array::from_fn(|_| random.byte())),
+                address: SocketAddrV4::new(Ipv4Addr::new(11, 0, n, 1), 6881),
+            })
+            .collect();
+        let silent: Vec<bool> = network.iter().map(|_| random.one_in(4)).collect();
+        let mut closest = network.clone();
+        closest.sort_by_key(|contact| contact.id.distance(&NodeId::from(TORRENT)));
+        closest.truncate(8);
+        let answer = |to| {
+            let place = network.iter().position(|contact| contact.address == to)?;
+            (!silent[place]).then(|| Reply {
+                nodes: Some(closest.iter().copied().collect()),
+                ..Reply::new(network[place].id)
+            })
+        };
+        let mut options = NodeOptions::default();
+        let bootstrap = network.iter().take(4).map(|contact| contact.address);
+        options.bootstrap = bootstrap.collect();
+        named += options
+            .bootstrap
+            .iter()
+            .filter(|address| closest.iter().any(|contact| contact.address == **address))
+            .count();
+        let mut node = node(seed, options, START);
+        let lookup = node.find_peers(TORRENT, START);
+        let (asked, report) = run_with(&mut node, lookup, answer, START);
+        let addresses: BTreeSet<SocketAddrV4> = asked.iter().map(|(_, to)| *to).collect();
+        assert_eq!(addresses.len(), asked.len(), "seed {seed}: {asked:?}");
+        assert_eq!(report.queries, asked.len(), "seed {seed}");
+        // Whoever answers names the closest ones, and it has found those that
+        // are there.
+        for contact in closest.iter().filter(|_| report.answers > 0) {
+            let place = network.iter().position(|other| other == contact).unwrap();
+            assert_ne!(
+                report.closest.contains(contact),
+                silent[place],
+                "seed {seed}"
+            );
+        }
+        most = most.max(report.queries);
+    }
+    println!("at most {most} queries, {named} bootstrap nodes among the closest");
+    assert!(named > 100);
+}
+
+#[test]
 fn all_holders_are_asked_when_two_machines_name_each_other() {
     // All this node ever hears of the network is one reply. It names the
     // attacker and the four nodes that have the peer.

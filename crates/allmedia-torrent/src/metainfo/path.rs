@@ -32,11 +32,11 @@ impl Name {
     /// The one for the disk must not lose anything, or two files whose names
     /// differ only in such bytes would become one. It keeps what is plain
     /// and writes every other byte as `%XX`: the bytes that are not UTF-8,
-    /// `%` itself, and all that [`safe_part`] would turn into a `_` that
-    /// might already be there (the characters a disk cannot hold, dots and
-    /// spaces at the end, the first letter of a device name). Different
-    /// bytes always give different names, and `safe_part` leaves them as
-    /// they are.
+    /// `%` itself, and all that [`safe_part`] would drop or turn into a `_`
+    /// that might already be there (the characters that set the direction of
+    /// text, those a disk cannot hold, dots and spaces at the end, the first
+    /// letter of a device name). Different bytes always give different names,
+    /// and `safe_part` leaves them as they are.
     pub(crate) fn read(bytes: &[u8]) -> Self {
         match std::str::from_utf8(bytes) {
             Ok(text) => Self {
@@ -66,7 +66,7 @@ fn escape(bytes: &[u8]) -> String {
     let mut name = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         for character in chunk.valid().chars() {
-            if character == '%' || is_unsafe(character) {
+            if character == '%' || is_unsafe(character) || sets_direction(character) {
                 push(&mut name, character.encode_utf8(&mut [0; 4]).as_bytes());
             } else {
                 name.push(character);
@@ -149,11 +149,25 @@ pub(crate) fn check_part(part: &str, first: bool, last: bool) -> Result<(), Path
 /// dots and spaces at the end of the name (Windows drops those, which would
 /// turn `name.` into `name` and `.. ` into `..`). A name Windows reserves for
 /// a device (`CON`, `NUL`, `COM1`, `nul.txt`, ...) gets a `_` in front.
+///
+/// Dropped: the characters that only set the direction of text. They are not
+/// seen, and they can show a name in another order than it has: a program as
+/// `photoexe.jpg`. They go first, so that nothing hides behind them, neither
+/// a dot at the end nor the name of a device. A name of nothing else becomes
+/// `_`.
+///
+/// Nothing but `part` decides the result, so a download that is resumed finds
+/// its files. Two names of one folder can become the same, and
+/// [`PathTree::add_file`] is there to notice.
 pub(crate) fn safe_part(part: &str) -> String {
     let mut name: String = part
         .chars()
+        .filter(|character| !sets_direction(*character))
         .map(|character| if is_unsafe(character) { '_' } else { character })
         .collect();
+    if name.is_empty() {
+        name.push('_');
+    }
     let kept = name.trim_end_matches(['.', ' ']).len();
     let dropped = name.len() - kept;
     name.truncate(kept);
@@ -170,6 +184,21 @@ fn is_unsafe(character: char) -> bool {
             character,
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
         )
+}
+
+/// The invisible characters that change the direction of the text around them:
+/// marks, embeddings, overrides and isolates. The joiners next to them in
+/// Unicode are not among them: emoji and several scripts are written with
+/// those.
+///
+/// `sets_direction` in `allmedia-engine` (`probe.rs`) has the same list, for
+/// the names of all other downloads. This crate does without the engine, so a
+/// change there has to be made here as well.
+fn sets_direction(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// True for the names Windows gives to devices, with or without an extension
@@ -468,6 +497,67 @@ mod tests {
         // check_part refuses these, but the safe name never relies on that.
         assert_eq!(safe_part("a/b\\c"), "a_b_c");
         assert_eq!(safe_part("a\0b"), "a_b");
+    }
+
+    /// All that [`sets_direction`] is about.
+    const DIRECTION: [char; 12] = [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ];
+
+    #[test]
+    fn characters_that_set_the_direction_of_text_are_dropped() {
+        // Shown as "photoexe.jpg".
+        assert_eq!(safe_part("photo\u{202E}gpj.exe"), "photogpj.exe");
+        for c in DIRECTION {
+            for (part, safe) in [
+                // In front, in the middle and at the end.
+                (format!("{c}a.exe"), "a.exe"),
+                (format!("a{c}b.{c}{c}exe"), "ab.exe"),
+                (format!("a.exe{c}"), "a.exe"),
+                // Nothing else is there.
+                (format!("{c}"), "_"),
+                (format!("{c}{c}"), "_"),
+                // What they hide is treated as if they were not there.
+                (format!("a.{c}"), "a_"),
+                (format!("a. {c} ."), "a____"),
+                (format!(".{c}"), "_"),
+                (format!(".{c}."), "__"),
+                (format!("{c}..{c}"), "__"),
+                (format!("co{c}n.txt"), "_con.txt"),
+                (format!("{c}COM1"), "_COM1"),
+            ] {
+                assert_eq!(safe_part(&part), safe, "{}", part.escape_unicode());
+            }
+        }
+    }
+
+    #[test]
+    fn no_other_character_is_dropped() {
+        let dropped: Vec<char> = (char::MIN..=char::MAX)
+            .filter(|c| safe_part(&format!("a{c}b")) == "ab")
+            .collect();
+        assert_eq!(dropped, DIRECTION);
+        // Emoji and Persian are written with joiners.
+        for part in [
+            "👨\u{200D}👩\u{200D}👧.jpg",
+            "می\u{200C}خواهم.mp3",
+            "שלום.pdf",
+        ] {
+            assert_eq!(safe_part(part), part);
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_what_sets_the_direction_as_numbers() {
+        let on_disk = |bytes: &[u8]| safe_part(&Name::read(bytes).escaped.unwrap());
+        assert_eq!(on_disk(b"\xe2\x80\xaea\xff"), "%E2%80%AEa%FF");
+        let mut seen = std::collections::HashSet::from([on_disk(b"a\xff")]);
+        for c in DIRECTION {
+            let name = on_disk(&[format!("a{c}").as_bytes(), b"\xff"].concat());
+            assert!(name.is_ascii(), "{name}");
+            assert!(seen.insert(name), "{}", c.escape_unicode());
+        }
     }
 
     #[test]
