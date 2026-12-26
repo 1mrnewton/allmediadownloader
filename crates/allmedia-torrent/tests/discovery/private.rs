@@ -206,9 +206,11 @@ async fn without_a_tracker_it_does_not_start() {
     }
 
     // With one it goes on. What came from strangers meanwhile is forgotten,
-    // and so are those who came themselves.
+    // and so are those who came themselves. It is a new session, because the
+    // seed knows where the other one listens and would come too early.
+    let late = Session::start(with_dht(&[], None)).await.unwrap();
     let link = Magnet::new(torrent.info.info_hash()).with_tracker(&trackers[0]);
-    let handle = taker.add(TorrentRequest::magnet(link)).unwrap();
+    let handle = late.add(TorrentRequest::magnet(link)).unwrap();
     assert_eq!(handle.trackers().await.unwrap().len(), 2);
     let nobody = [SocketAddr::from(([127, 0, 0, 9], 3))];
     handle.add_peers(PeerSource::Dht, nobody).await.unwrap();
@@ -216,7 +218,7 @@ async fn without_a_tracker_it_does_not_start() {
         matches!(stats.state, TorrentState::GettingDetails(_))
     })
     .await;
-    let mut stranger = Stranger::connect(taker.local_addr(), torrent.info.info_hash(), EXTENDED)
+    let mut stranger = Stranger::connect(late.local_addr(), torrent.info.info_hash(), EXTENDED)
         .await
         .unwrap();
     stranger.introduce(Some(4), None).await.unwrap();
@@ -236,7 +238,7 @@ async fn without_a_tracker_it_does_not_start() {
     handle.choose(storage, Vec::new()).await.unwrap();
     downloaded(&handle).await;
     assert_same(&torrent, &folder);
-    for session in [session, giver, taker] {
+    for session in [session, giver, taker, late] {
         session.stop().await;
     }
 }
