@@ -5,9 +5,9 @@
 //!   download runs, to throttle, drop connections, change or replace its
 //!   file, expire its link, redirect, ask for a password, and cap
 //!   connections. A [`Gate`] holds transfers part-way until the test has
-//!   done what has to happen in the middle of a download. It can serve several files at once, also one of unknown
-//!   length, counts connections and bytes per path, and records every
-//!   request it receives.
+//!   done what has to happen in the middle of a download. The server can
+//!   have several files at once, also one of unknown length, counts
+//!   connections and bytes per path, and records every request it receives.
 //! - [`serve_pages`] and [`serve_pages_logged`]: fixed responses by path, for
 //!   code that reads pages and APIs.
 //!
