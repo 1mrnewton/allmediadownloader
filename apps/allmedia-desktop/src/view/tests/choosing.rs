@@ -362,9 +362,9 @@ fn a_preset_takes_what_it_says(cx: &mut TestAppContext) {
     let facts = sheet.read_with(screen.cx, |sheet, _| sheet.facts());
     // Compatible takes the best there is, as it is all of one kind.
     assert_eq!(
-        facts[..3],
-        ["1080p · MP4", "720p · MP4", "1080p · MP4"],
-        "{facts:?}"
+        facts,
+        ["1080p · MP4", "720p · MP4", "1080p · MP4", ""],
+        "nothing of it is sound alone"
     );
     screen.keys("enter");
     assert!(screen.file(id) == *mid);

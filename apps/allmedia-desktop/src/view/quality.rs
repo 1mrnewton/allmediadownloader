@@ -92,7 +92,9 @@ fn selector(preset: Preset) -> String {
         Preset::Best => DEFAULT_FORMAT.to_owned(),
         Preset::UpTo(lines) => CorePreset::MaxHeight(lines).selector(),
         Preset::Compatible => CorePreset::Compatible.selector(),
-        Preset::Audio => CorePreset::Audio.selector(),
+        // The core's own takes a whole video where there is no sound on its
+        // own. Nobody who asked for sound alone wants that.
+        Preset::Audio => "ba".to_owned(),
     }
 }
 
@@ -155,18 +157,25 @@ impl<'a> Picked<'a> {
 /// picture with its sound, only as the tools here allow. It has said so for
 /// what it picked itself, and the same goes for formats of the same kind.
 fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
-    let has = |has: fn(&FormatKind) -> bool| info.formats.iter().any(|f| has(&f.kind));
-    let has_sound = has(|kind| kind.has_audio());
-    if preset == Preset::Audio && !has_sound {
-        return Take::Nothing(Reason::not_offered());
-    }
+    let has = |formats: &[Format], has: fn(&FormatKind) -> bool| {
+        formats.iter().any(|format| has(&format.kind))
+    };
     let mut formats: Vec<Format> = info
         .formats
         .iter()
         .filter(|f| f.protocol != Protocol::Dash && f.track.is_none())
         .cloned()
         .collect();
-    if !has_sound {
+    if preset == Preset::Audio {
+        let is_sound = |kind: &FormatKind| *kind == FormatKind::AudioOnly;
+        if !has(&info.formats, is_sound) {
+            return Take::Nothing(Reason::not_offered());
+        }
+        if !has(&formats, is_sound) {
+            return Take::Nothing(reason(FailureKind::NeedsStreams));
+        }
+    }
+    if !has(&info.formats, |kind| kind.has_audio()) {
         // The whole of a video that has none.
         for format in &mut formats {
             format.kind = FormatKind::Muxed;
@@ -325,8 +334,28 @@ mod tests {
         ]);
         assert_eq!(told(&info, Preset::UpTo(720), None).unwrap(), ["mid"]);
         assert_eq!(told(&info, Preset::Compatible, None).unwrap(), ["high"]);
-        // Without sound on its own it is what comes with a picture.
-        assert!(told(&info, Preset::Audio, None).is_some());
+    }
+
+    #[test]
+    fn a_video_never_passes_for_audio_only() {
+        let nothing = |info: &MediaInfo| match foretold(info, Preset::Audio, None) {
+            Take::Nothing(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        let mut info = media(vec![muxed("low", 360), muxed("high", 1080)]);
+        assert_eq!(nothing(&info), Reason::not_offered());
+        // There is one, and the app can't take it yet.
+        let mut stream = format("stream", FormatKind::AudioOnly, None);
+        stream.protocol = Protocol::Dash;
+        info.formats.push(stream);
+        assert_eq!(nothing(&info), reason(FailureKind::NeedsStreams));
+        let sound = format("sound", FormatKind::AudioOnly, None);
+        info.formats.push(sound);
+        assert_eq!(told(&info, Preset::Audio, None).unwrap(), ["sound"]);
+
+        // Nor when the core is asked: it looks for sound alone.
+        let selector = Selector::parse(&selector(Preset::Audio)).unwrap();
+        assert!(selector.select(&info.formats[..2], None).is_none());
     }
 
     #[test]
