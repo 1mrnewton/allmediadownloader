@@ -211,6 +211,9 @@ pub enum TrackerState {
     Failed {
         /// Why.
         reason: String,
+        /// It did answer, and does not serve this torrent or this client. The
+        /// others gave no answer that could be used.
+        is_refusal: bool,
         /// How long until the trackers are asked again.
         next: Duration,
     },
@@ -272,6 +275,7 @@ impl TrackerList {
                 for (name, error) in errors {
                     let state = TrackerState::Failed {
                         reason: error.to_string(),
+                        is_refusal: matches!(error, Error::Failure(_)),
                         next: report.next,
                     };
                     set(name, state);
@@ -281,6 +285,7 @@ impl TrackerList {
                 for name in &self.names.clone() {
                     let state = TrackerState::Failed {
                         reason: error.to_string(),
+                        is_refusal: matches!(error, Error::Failure(_)),
                         next: report.next,
                     };
                     set(name, state);

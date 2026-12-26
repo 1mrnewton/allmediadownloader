@@ -161,6 +161,7 @@ impl Line {
                 self.found = 0;
                 let state = TrackerState::Failed {
                     reason: "no node of the DHT has answered".to_owned(),
+                    is_refusal: false,
                     next: *next,
                 };
                 self.last = Some((state, Instant::now() + *next));

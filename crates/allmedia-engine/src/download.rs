@@ -2169,6 +2169,7 @@ mod tests {
             etag: Some("\"new\"".into()),
             last_modified: last_modified.map(str::to_owned),
             filename: "f".into(),
+            content_type: None,
         };
         let varying = state(None, Some(OLD), true);
         assert!(varying.matches(&info(Some(OLD))));

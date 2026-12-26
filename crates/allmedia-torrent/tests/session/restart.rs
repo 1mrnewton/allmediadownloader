@@ -1,13 +1,15 @@
 //! Pauses, ends and new beginnings.
 
 use std::fs;
+use std::io::Write;
 use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
 use allmedia_torrent::session::{Error, PeerSource, TorrentState};
+use allmedia_torrent::storage::{DiskStorage, Selection};
 use tokio::time::sleep;
 
-use crate::storage_support::{Folder, Torrent};
+use crate::storage_support::{Folder, Torrent, check};
 use crate::support::*;
 
 fn film() -> Torrent {
@@ -224,4 +226,31 @@ async fn a_torrent_fails_with_its_disk_and_goes_on_when_that_is_better() {
     downloaded(&taken).await;
     stop([giver, taker]).await;
     assert_same(&torrent, &folder);
+}
+
+#[tokio::test]
+async fn what_the_storage_saved_will_do_as_well() {
+    let torrent = film();
+    let folder = Folder::new();
+    torrent.save(&folder.root());
+    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap();
+    check(&storage);
+    let state = storage.save_state().unwrap();
+    // A change that only another check would find.
+    let path = folder.root().join("film.mkv");
+    let file = fs::File::options().write(true).open(path).unwrap();
+    let time = file.metadata().unwrap().modified().unwrap();
+    (&file).write_all(b"not a film").unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+
+    let session = session().await;
+    let mut asked = request(&torrent, &folder);
+    asked.resume = state;
+    let handle = session.add(asked).unwrap();
+    let stats = until(&handle, "looked at", |stats| stats.bytes_wanted > 0).await;
+    assert!(stats.is_complete, "{stats:?}");
+    assert_eq!((stats.total_uploaded, stats.total_downloaded), (0, 0));
+    drop(handle);
+    stop([session]).await;
 }

@@ -42,6 +42,9 @@ pub struct ProbeInfo {
     /// that leave no doubt. A file the server has packed gets the extension
     /// that says so ([`ProbeInfo::packed`]).
     pub filename: String,
+    /// What the server says the file is, as it says it, such as
+    /// `text/html; charset=utf-8`.
+    pub content_type: Option<String>,
     /// The server sends the file packed although it was asked not to, and
     /// the file isn't a packed one by its own name or type. The packed bytes
     /// are what is downloaded, and [`ProbeInfo::total`] counts them.
@@ -309,6 +312,7 @@ pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
         etag: text(header::ETAG),
         last_modified: text(header::LAST_MODIFIED),
         filename,
+        content_type,
         packed,
         encoding,
     }
