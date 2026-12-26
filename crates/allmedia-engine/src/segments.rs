@@ -64,6 +64,15 @@ impl Segment {
     }
 }
 
+/// A range of a running download, and whether it is being filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeProgress {
+    pub segment: Segment,
+    /// A connection has the range and receives data for it. Not while it
+    /// waits: for its turn, for the first byte, or to try again.
+    pub is_receiving: bool,
+}
+
 /// Index of a segment inside a [`SegmentTable`]. Stable for the table's life:
 /// segments are only ever appended, never removed.
 pub type SegmentIdx = usize;
@@ -75,9 +84,20 @@ struct Slot {
     reserved: u64,
     /// Worker currently downloading this segment.
     owner: Option<usize>,
+    /// Its connection has brought data and is still open.
+    is_receiving: bool,
 }
 
 impl Slot {
+    fn new(seg: Segment, owner: Option<usize>) -> Self {
+        Self {
+            seg,
+            reserved: 0,
+            owner,
+            is_receiving: false,
+        }
+    }
+
     /// First byte nobody has claimed yet.
     fn free_cursor(&self) -> u64 {
         self.seg.cursor() + self.reserved
@@ -116,11 +136,7 @@ impl SegmentTable {
         for i in 0..count {
             // Spread the remainder over the first `extra` segments.
             let len = base + u64::from(i < extra);
-            slots.push(Slot {
-                seg: Segment::new(start, start + len - 1),
-                reserved: 0,
-                owner: None,
-            });
+            slots.push(Slot::new(Segment::new(start, start + len - 1), None));
             start += len;
         }
         Self { slots, min_split }
@@ -129,20 +145,23 @@ impl SegmentTable {
     /// Rebuilds a table from saved segments (resume).
     pub fn from_segments(segments: &[Segment], min_split: u64) -> Self {
         Self {
-            slots: segments
-                .iter()
-                .map(|&seg| Slot {
-                    seg,
-                    reserved: 0,
-                    owner: None,
-                })
-                .collect(),
+            slots: segments.iter().map(|&seg| Slot::new(seg, None)).collect(),
             min_split: min_split.max(1),
         }
     }
 
     pub fn segments(&self) -> Vec<Segment> {
         self.slots.iter().map(|s| s.seg).collect()
+    }
+
+    /// The segments as [`SegmentTable::segments`] gives them, and which of
+    /// them are being filled.
+    pub fn ranges(&self) -> Vec<RangeProgress> {
+        let range = |slot: &Slot| RangeProgress {
+            segment: slot.seg,
+            is_receiving: slot.is_receiving,
+        };
+        self.slots.iter().map(range).collect()
     }
 
     pub fn segment(&self, idx: SegmentIdx) -> Segment {
@@ -201,11 +220,8 @@ impl SegmentTable {
         let old_end = slot.seg.end;
         slot.seg.end = mid - 1;
 
-        self.slots.push(Slot {
-            seg: Segment::new(mid, old_end),
-            reserved: 0,
-            owner: Some(worker),
-        });
+        self.slots
+            .push(Slot::new(Segment::new(mid, old_end), Some(worker)));
         Some(self.slots.len() - 1)
     }
 
@@ -215,6 +231,12 @@ impl SegmentTable {
         let slot = &mut self.slots[idx];
         slot.owner = None;
         slot.reserved = 0;
+        slot.is_receiving = false;
+    }
+
+    /// Notes whether a connection brings data for the segment.
+    pub fn set_receiving(&mut self, idx: SegmentIdx, is_receiving: bool) {
+        self.slots[idx].is_receiving = is_receiving;
     }
 
     /// Claims up to `want` bytes at the segment's cursor for a pending write.
@@ -320,6 +342,23 @@ mod tests {
         assert_eq!(thief.start, 5 * MIB);
         assert_eq!(thief.end, 8 * MIB - 1);
         assert_tiles(&t, 8 * MIB);
+    }
+
+    #[test]
+    fn a_range_is_receiving_until_its_connection_ends() {
+        let mut t = SegmentTable::plan(4 * MIB, 2, MIB);
+        let receiving = |t: &SegmentTable| -> Vec<bool> {
+            t.ranges().iter().map(|range| range.is_receiving).collect()
+        };
+        // To have an owner is not enough: it may wait for its turn.
+        t.claim(0);
+        assert_eq!(receiving(&t), [false, false]);
+        t.set_receiving(0, true);
+        assert_eq!(receiving(&t), [true, false]);
+        t.release(0);
+        assert_eq!(receiving(&t), [false, false]);
+        let segments: Vec<_> = t.ranges().iter().map(|range| range.segment).collect();
+        assert_eq!(segments, t.segments());
     }
 
     #[test]

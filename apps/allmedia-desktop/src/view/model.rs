@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{CoreEvent, JobId, JobProgress, JobState, JobView, Settings};
+use allmedia_core::{CoreEvent, FailureFacts, JobId, JobProgress, JobState, JobView, Settings};
 
 use super::{failures, words};
 use crate::{
@@ -73,6 +73,7 @@ impl Row {
             // To the core nothing has happened.
             job.state = self.job.state.clone();
             job.details.failure = self.job.details.failure;
+            job.details.facts = self.job.details.facts.clone();
         }
         let waited = State::of(&self.job) == State::ChooseQuality;
         self.change(|row| {
@@ -218,9 +219,14 @@ impl Row {
     /// What a failed row says after its state word. `folder` is where files
     /// are saved, as it is shown.
     pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
-        let reason = self.failure_detail()?;
-        let (kind, host) = (self.job.details.failure, self.host());
-        Some(failures::sentence(kind, reason, host.as_deref(), folder))
+        self.failure_detail()?;
+        let (details, host) = (&self.job.details, self.host());
+        Some(failures::sentence(
+            details.failure,
+            &details.facts,
+            host.as_deref(),
+            folder,
+        ))
     }
 
     /// The technical text of a failure, as the core gave it. It is for a
@@ -1167,6 +1173,7 @@ impl Downloads {
         let mut job = row.job.clone();
         job.state = JobState::Paused;
         job.details.failure = None;
+        job.details.facts = FailureFacts::default();
         row.job.details.awaiting_choice = false;
         Some(job)
     }
@@ -1418,6 +1425,7 @@ mod tests {
             speed: 300,
             connections: 4,
             eta_secs: Some(2),
+            ranges: None,
         }])
     }
 

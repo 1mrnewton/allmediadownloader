@@ -3,11 +3,14 @@
 use std::{io::ErrorKind, path::Path};
 
 use allmedia_assemble::ResumeRecord;
-use allmedia_engine::ResumeState;
+use allmedia_engine::{RangeProgress, ResumeState, Segment};
 use allmedia_store::JobId;
 use serde::{Deserialize, Serialize};
 
-use crate::naming::{is_empty_file, part_path, work_path};
+use crate::{
+    naming::{is_empty_file, part_path, work_path},
+    ranges::{JobRange, job_ranges},
+};
 
 /// How far a download is. The store keeps it as text in its `resume`
 /// column.
@@ -61,6 +64,20 @@ impl Saved {
         match self {
             Self::File(state) => state.downloaded(),
             Self::Parts(record) => record.downloaded(),
+        }
+    }
+
+    /// Which bytes those are. `None` where a part is a stream, or not begun.
+    pub(crate) fn ranges(&self) -> Option<Vec<JobRange>> {
+        match self {
+            Self::File(state) => {
+                let at_rest = |segment: &Segment| RangeProgress {
+                    segment: *segment,
+                    is_receiving: false,
+                };
+                Some(job_ranges(state.segments.iter().map(at_rest)))
+            }
+            Self::Parts(record) => record.ranges().map(job_ranges),
         }
     }
 
@@ -136,5 +153,23 @@ mod tests {
         assert_eq!(Saved::read(&saved.to_json().unwrap()).unwrap(), saved);
 
         assert!(Saved::read("{}").is_err());
+    }
+
+    /// Every job's record is read when the app starts.
+    #[test]
+    fn a_record_with_numbers_that_cannot_be_is_no_reason_to_crash() {
+        let max = u64::MAX;
+        let file = format!(
+            r#"{{"total":{max},"etag":null,"last_modified":null,"segments":[
+                {{"start":{max},"end":0,"downloaded":{max}}},
+                {{"start":3,"end":{max},"downloaded":{max}}}]}}"#
+        );
+        assert!(Saved::read(&file).unwrap().ranges().is_some());
+        let parts = format!(
+            r#"{{"assembly":{{"version":1,"parts":[
+                {{"saved":{{"file":{file}}},"shape":"file H.264 (MP4)"}},
+                {{"saved":{{"file":{file}}},"shape":"file AAC (M4A)"}}]}}}}"#
+        );
+        assert!(Saved::read(&parts).unwrap().ranges().is_some());
     }
 }

@@ -10,7 +10,7 @@ use allmedia_engine::{DownloadOptions, Source};
 use allmedia_media::{Container, StreamDesc, StreamKind};
 use allmedia_stream::FetchOptions;
 
-use crate::StreamFetch;
+use crate::{StreamFetch, record::STREAM};
 
 /// One part of an assembly.
 ///
@@ -62,7 +62,7 @@ impl Part {
     /// What the part is, in words that a resume record is compared by. Holds
     /// no link.
     pub(crate) fn shape(&self) -> String {
-        let mut shape = String::from(if self.is_stream() { "stream" } else { "file" });
+        let mut shape = String::from(if self.is_stream() { STREAM } else { "file" });
         for stream in self.input() {
             shape.push_str(&format!(" {stream}"));
         }

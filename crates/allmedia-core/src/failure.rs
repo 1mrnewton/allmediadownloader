@@ -1,6 +1,6 @@
 //! Why a download failed, as a kind a UI can act on plus words for the user.
 
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, io, path::Path, str::FromStr};
 
 use allmedia_assemble::{AssembleError, PartError};
 use allmedia_engine::EngineError;
@@ -8,7 +8,7 @@ use allmedia_extract::ExtractError;
 use allmedia_media::MediaError;
 use allmedia_net::{NetError, StatusCode, Url};
 use allmedia_stream::{PieceError, StreamError};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{error, warn};
 
 /// What the user reads when a download crashed. The details are in the log.
@@ -52,7 +52,7 @@ pub enum FailureKind {
     /// The server answered with an HTTP error, or broke the protocol.
     Server,
     /// The file could not be written: no space, no permission, no folder. For
-    /// no space, [`crate::JobDetails::disk_full`] has the numbers.
+    /// no space, [`DiskProblem::Full`] has the numbers.
     Disk,
     /// The server now has another file behind the link than the one the
     /// download started with. What there was of the old one is gone; trying
@@ -72,7 +72,7 @@ pub enum FailureKind {
     Other,
 }
 
-/// A failure: its kind and the words for the user.
+/// A failure: its kind, the words for the user, and what a program can use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub kind: FailureKind,
@@ -80,6 +80,7 @@ pub struct Failure {
     /// its query and login, which can hold secrets: the words are saved,
     /// shown and logged.
     pub message: String,
+    pub facts: FailureFacts,
 }
 
 impl Failure {
@@ -87,12 +88,167 @@ impl Failure {
         Self {
             kind,
             message: shorten_links(&message.into()),
+            facts: FailureFacts::default(),
+        }
+    }
+
+    /// Something the disk did not do.
+    pub(crate) fn disk(problem: DiskProblem, message: impl Into<String>) -> Self {
+        let facts = FailureFacts {
+            disk: Some(problem),
+            ..FailureFacts::default()
+        };
+        Self::new(FailureKind::Disk, message).with(facts)
+    }
+
+    pub(crate) fn with(self, facts: FailureFacts) -> Self {
+        Self { facts, ..self }
+    }
+}
+
+/// What is known about a failure beside its kind, for a UI that has its own
+/// words. Nobody needs to look for these in [`Failure::message`].
+///
+/// Everything here may be unknown, and is for a job that failed under an
+/// older version. New facts are added as fields; outside this crate the
+/// struct is built only through [`Default`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct FailureFacts {
+    /// The HTTP status of the answer that ended the download, such as 404.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// What was wrong with the disk. Always there with
+    /// [`FailureKind::Disk`].
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_other"
+    )]
+    pub disk: Option<DiskProblem>,
+    /// The page was read, and an extractor did not understand it: the site
+    /// has changed, most likely, and an update of the app may help.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub page_not_understood: bool,
+    /// The link is a list of more items than one link may become downloads.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub list_too_long: bool,
+}
+
+impl FailureFacts {
+    /// What the versions before these facts said only in the words of a
+    /// failure, `reason`. For their records alone, where there is nothing
+    /// else to read. Only what those words are sure about: a file that was
+    /// "not found" can have been a folder, or a disk that was not connected.
+    pub(crate) fn from_old_words(kind: FailureKind, reason: &str) -> Self {
+        let mut facts = Self::default();
+        let has = |words: &str| reason.contains(words);
+        match kind {
+            FailureKind::Server | FailureKind::RateLimited => {
+                facts.status = number_after(reason, "server returned ");
+            }
+            FailureKind::Disk => {
+                let code = number_after(reason, "(os error ").map(io::Error::from_raw_os_error);
+                facts.disk = code
+                    .map(|e| DiskProblem::from(&e))
+                    .filter(|problem| matches!(problem, DiskProblem::Full { .. }));
+            }
+            FailureKind::Internal => {
+                facts.page_not_understood =
+                    has("unexpected response from the site") || has("too many redirects between");
+            }
+            FailureKind::Unsupported => {
+                facts.list_too_long =
+                    has("one link can't become more than") || has("choose no more than");
+            }
+            _ => {}
+        }
+        facts
+    }
+}
+
+/// The number that `text` has right after `words`.
+fn number_after<T: FromStr>(text: &str, words: &str) -> Option<T> {
+    let (_, rest) = text.split_once(words)?;
+    let end = rest.find(|c: char| !c.is_ascii_digit());
+    rest[..end.unwrap_or(rest.len())].parse().ok()
+}
+
+/// What can be wrong with the disk a file is to be saved on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DiskProblem {
+    /// The file doesn't fit, or a quota is used up. What was downloaded is
+    /// kept.
+    Full {
+        /// How much is needed and how much there is, if anybody knows.
+        #[serde(default)]
+        room: Option<DiskFull>,
+    },
+    /// The app may not write there, or nobody may.
+    NoPermission,
+    /// The folder is not there: deleted, or on a disk that isn't connected.
+    MissingFolder,
+    /// Any other, also one from a newer version of the app.
+    #[serde(other)]
+    Other,
+}
+
+/// `serde(other)` takes only names it does not know. A problem of a newer
+/// version can have data with its name, and one that is known can have other
+/// data: neither may cost the facts beside it.
+fn known_or_other<'de, D>(from: D) -> Result<Option<DiskProblem>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(saved) = Option::<serde_json::Value>::deserialize(from)? else {
+        return Ok(None);
+    };
+    let is_full = saved.get("full").is_some();
+    let known = serde_json::from_value(saved);
+    Ok(Some(known.unwrap_or(match is_full {
+        true => DiskProblem::Full { room: None },
+        false => DiskProblem::Other,
+    })))
+}
+
+impl DiskProblem {
+    /// The same problem after a look at `folder`, where the file goes. The
+    /// errors do not tell this much: "not found" can be the folder or a file
+    /// in it. And where a disk is not connected, making the folder anew is
+    /// refused, because the place for disks belongs to the system.
+    pub(crate) fn of_folder(self, folder: &Path) -> Self {
+        if matches!(self, Self::Full { .. }) {
+            return self;
+        }
+        match std::fs::metadata(folder) {
+            Ok(found) if !found.is_dir() => Self::MissingFolder,
+            Ok(_) if self == Self::MissingFolder => Self::Other,
+            Ok(_) => self,
+            Err(e) => match Self::from(&e) {
+                Self::MissingFolder => Self::MissingFolder,
+                // It may be there, and nobody can look.
+                _ => self,
+            },
+        }
+    }
+}
+
+impl From<&io::Error> for DiskProblem {
+    fn from(e: &io::Error) -> Self {
+        use io::ErrorKind as K;
+        match e.kind() {
+            K::StorageFull | K::QuotaExceeded => Self::Full { room: None },
+            K::PermissionDenied | K::ReadOnlyFilesystem => Self::NoPermission,
+            K::NotFound | K::NotADirectory => Self::MissingFolder,
+            _ => Self::Other,
         }
     }
 }
 
 /// How much room there was when a file did not fit on its disk
-/// ([`crate::JobDetails::disk_full`]).
+/// ([`DiskProblem::Full`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskFull {
     /// Bytes the rest of the download needs, with a few megabytes to spare.
@@ -163,7 +319,6 @@ pub(crate) struct RunFailure {
     /// For the user.
     pub(crate) failure: Failure,
     pub(crate) data: Data,
-    pub(crate) disk_full: Option<DiskFull>,
 }
 
 /// What a failure means for the bytes that were downloaded.
@@ -181,34 +336,30 @@ pub(crate) enum Data {
 impl RunFailure {
     /// What is protected is never downloaded, whoever finds it out and when:
     /// what there is of it has no use.
-    fn new(failure: Failure, data: Data, disk_full: Option<DiskFull>) -> Self {
+    fn new(failure: Failure, data: Data) -> Self {
         let data = match data {
             Data::Kept if failure.kind == FailureKind::Drm => Data::Useless,
             data => data,
         };
-        Self {
-            failure,
-            data,
-            disk_full,
-        }
+        Self { failure, data }
     }
 
     /// The same with a better reason.
     pub(crate) fn because(self, why: Failure) -> Self {
-        Self::new(why, self.data, self.disk_full)
+        Self::new(why, self.data)
     }
 }
 
 impl From<Failure> for RunFailure {
     fn from(failure: Failure) -> Self {
-        Self::new(failure, Data::Kept, None)
+        Self::new(failure, Data::Kept)
     }
 }
 
 impl From<EngineError> for RunFailure {
     fn from(e: EngineError) -> Self {
-        let (data, disk_full) = (Data::after(&e), no_room(&e));
-        Self::new(e.into(), data, disk_full)
+        let data = Data::after(&e);
+        Self::new(e.into(), data)
     }
 }
 
@@ -221,7 +372,6 @@ impl From<AssembleError> for RunFailure {
             },
             _ => None,
         };
-        let disk_full = of_a_file.and_then(no_room);
         let data = match &e {
             AssembleError::Part { .. } => of_a_file.map_or(Data::Kept, Data::after),
             // Every new try would end the same way.
@@ -233,14 +383,7 @@ impl From<AssembleError> for RunFailure {
             AssembleError::OutOfStep { .. } => Data::Useless,
             _ => Data::Kept,
         };
-        Self::new(e.into(), data, disk_full)
-    }
-}
-
-fn no_room(e: &EngineError) -> Option<DiskFull> {
-    match *e {
-        EngineError::DiskFull { needed, free } => Some(DiskFull { needed, free }),
-        _ => None,
+        Self::new(e.into(), data)
     }
 }
 
@@ -332,14 +475,22 @@ fn net_kind(e: &NetError) -> FailureKind {
     }
 }
 
+fn net_facts(e: &NetError) -> FailureFacts {
+    FailureFacts {
+        status: e.status().map(|status| status.as_u16()),
+        ..FailureFacts::default()
+    }
+}
+
 impl From<NetError> for Failure {
     fn from(e: NetError) -> Self {
-        Self::new(net_kind(&e), e.to_string())
+        Self::new(net_kind(&e), e.to_string()).with(net_facts(&e))
     }
 }
 
 impl From<ExtractError> for Failure {
     fn from(e: ExtractError) -> Self {
+        let mut facts = FailureFacts::default();
         let kind = match e.reason() {
             ExtractError::Unsupported(_) | ExtractError::NotSupported(_) => {
                 FailureKind::Unsupported
@@ -358,21 +509,31 @@ impl From<ExtractError> for Failure {
             // The site changed under an extractor, or extractors handed a
             // link round in a circle: both are fixed in the app, not by the
             // user.
-            ExtractError::Parse { .. } | ExtractError::RedirectLoop(_) => FailureKind::Internal,
-            ExtractError::Net(e) => net_kind(e),
+            ExtractError::Parse { .. } | ExtractError::RedirectLoop(_) => {
+                facts.page_not_understood = true;
+                FailureKind::Internal
+            }
+            ExtractError::Net(e) => {
+                facts = net_facts(e);
+                net_kind(e)
+            }
             _ => FailureKind::Other,
         };
-        Self::new(kind, e.to_string())
+        Self::new(kind, e.to_string()).with(facts)
     }
 }
 
 impl From<EngineError> for Failure {
     fn from(e: EngineError) -> Self {
-        if let Some(full) = no_room(&e) {
-            return Self::new(FailureKind::Disk, full.to_string());
-        }
         let kind = match &e {
-            EngineError::Net(e) => net_kind(e),
+            EngineError::Net(net) => {
+                return Self::new(net_kind(net), e.to_string()).with(net_facts(net));
+            }
+            EngineError::DiskFull { needed, free } => {
+                let (needed, free) = (*needed, *free);
+                let room = DiskFull { needed, free };
+                return Self::disk(DiskProblem::Full { room: Some(room) }, room.to_string());
+            }
             // The engine reports a crash of its own task as an I/O error
             // that wraps the task's end. Its words are for the log.
             EngineError::Io(e)
@@ -382,7 +543,7 @@ impl From<EngineError> for Failure {
                 error!("the download engine crashed: {e}");
                 return Self::new(FailureKind::Internal, CRASHED);
             }
-            EngineError::Io(_) | EngineError::DiskFull { .. } => FailureKind::Disk,
+            EngineError::Io(cause) => return Self::disk(cause.into(), e.to_string()),
             EngineError::Protocol(_) => FailureKind::Server,
             EngineError::LinkExpired => FailureKind::LinkExpired,
             EngineError::FileChanged(_) => FailureKind::FileChanged,
@@ -401,17 +562,19 @@ pub(crate) fn after_a_look(e: EngineError) -> Failure {
         _ => None,
     };
     if matches!(status, Some(StatusCode::FORBIDDEN | StatusCode::GONE)) {
-        return Failure::new(
-            FailureKind::LinkExpired,
-            "this link seems to work only once, and checking it used it up; \
-             get a fresh link where this one came from",
-        );
+        let words = "this link seems to work only once, and checking it used it up; \
+                     get a fresh link where this one came from";
+        return Failure::new(FailureKind::LinkExpired, words).with(FailureFacts {
+            status: status.map(|status| status.as_u16()),
+            ..FailureFacts::default()
+        });
     }
     e.into()
 }
 
 impl From<StreamError> for Failure {
     fn from(e: StreamError) -> Self {
+        let mut facts = FailureFacts::default();
         let kind = match &e {
             // In the words the other ways to find these out have.
             StreamError::Drm { .. } => return ExtractError::Drm.into(),
@@ -422,11 +585,16 @@ impl From<StreamError> for Failure {
                     "this is a live stream, which can't be downloaded while it runs",
                 );
             }
-            StreamError::Net(e) => net_kind(e),
+            StreamError::Net(e) => {
+                facts = net_facts(e);
+                net_kind(e)
+            }
             StreamError::Piece { cause, .. } | StreamError::Index { cause, .. } => {
+                facts = piece_facts(cause);
                 piece_kind(cause)
             }
-            StreamError::Io { .. } | StreamError::Busy { .. } => FailureKind::Disk,
+            StreamError::Io { source, .. } => return Self::disk(source.into(), e.to_string()),
+            StreamError::Busy { .. } => return Self::disk(DiskProblem::Other, e.to_string()),
             StreamError::NoSegments => FailureKind::NoMedia,
             // Well formed, and more than the app can do yet.
             StreamError::Encrypted
@@ -447,7 +615,7 @@ impl From<StreamError> for Failure {
             StreamError::BadHeader(_) | StreamError::Cancelled => FailureKind::Internal,
             _ => FailureKind::Other,
         };
-        Self::new(kind, e.to_string())
+        Self::new(kind, e.to_string()).with(facts)
     }
 }
 
@@ -466,6 +634,17 @@ fn piece_kind(e: &PieceError) -> FailureKind {
     }
 }
 
+fn piece_facts(e: &PieceError) -> FailureFacts {
+    match e {
+        PieceError::Transport(e) => net_facts(e),
+        PieceError::Status(status) => FailureFacts {
+            status: Some(*status),
+            ..FailureFacts::default()
+        },
+        _ => FailureFacts::default(),
+    }
+}
+
 impl From<AssembleError> for Failure {
     fn from(e: AssembleError) -> Self {
         let kind = match e {
@@ -478,8 +657,13 @@ impl From<AssembleError> for Failure {
             AssembleError::Finish { ref cause, .. } => {
                 // With the file it is about, which the message leaves out.
                 warn!("putting a download together failed: {cause}");
-                match **cause {
-                    MediaError::Io { .. } | MediaError::InputMissing { .. } => FailureKind::Disk,
+                match &**cause {
+                    MediaError::Io { source, .. } => {
+                        return Self::disk(source.into(), e.to_string());
+                    }
+                    MediaError::InputMissing { .. } => {
+                        return Self::disk(DiskProblem::Other, e.to_string());
+                    }
                     MediaError::Unsupported(_) | MediaError::InputUnfit { .. } => {
                         FailureKind::Unsupported
                     }
@@ -498,8 +682,12 @@ impl From<AssembleError> for Failure {
             }
             AssembleError::DestinationExists { .. }
             | AssembleError::Busy { .. }
-            | AssembleError::NotAWorkFolder { .. }
-            | AssembleError::Io { .. } => FailureKind::Disk,
+            | AssembleError::NotAWorkFolder { .. } => {
+                return Self::disk(DiskProblem::Other, e.to_string());
+            }
+            AssembleError::Io { ref source, .. } => {
+                return Self::disk(source.into(), e.to_string());
+            }
             AssembleError::Unsupported(_) => FailureKind::Unsupported,
             AssembleError::OutOfStep { .. } => FailureKind::NeedsStreams,
             AssembleError::Invalid(_) => FailureKind::Internal,
@@ -534,8 +722,10 @@ mod tests {
             let file = RunFailure::from(e);
             assert_eq!(file.failure.kind, FailureKind::Disk);
             assert_eq!(file.data, Data::Kept);
-            assert_eq!(file.disk_full, Some(DiskFull { needed, free }));
-            (file.disk_full.unwrap().missing(), file.failure.message)
+            let room = DiskFull { needed, free };
+            let full = DiskProblem::Full { room: Some(room) };
+            assert_eq!(file.failure.facts.disk, Some(full));
+            (room.missing(), file.failure.message)
         };
         const MB: u64 = 1 << 20;
         assert_eq!(
@@ -552,7 +742,7 @@ mod tests {
         assert!(words.contains("9.0 MB are free now"), "{words}");
 
         let other = RunFailure::from(EngineError::LinkExpired);
-        assert_eq!(other.disk_full, None);
+        assert_eq!(other.failure.facts, FailureFacts::default());
     }
 
     #[test]
@@ -767,6 +957,116 @@ mod tests {
             let text = error.to_string();
             assert_eq!(Failure::from(error).kind, kind, "{text}");
         }
+    }
+
+    #[test]
+    fn what_the_errors_know_becomes_facts() {
+        use io::ErrorKind as K;
+        let facts = |failure: Failure| failure.facts;
+        let with_status = |code| FailureFacts {
+            status: Some(code),
+            ..FailureFacts::default()
+        };
+        assert_eq!(
+            facts(EngineError::Net(status(404)).into()),
+            with_status(404)
+        );
+        assert_eq!(facts(status(429).into()), with_status(429));
+        assert_eq!(facts(after_a_look(status(403).into())), with_status(403));
+        assert_eq!(
+            facts(ExtractError::Net(status(500)).into()),
+            with_status(500)
+        );
+        let piece = StreamError::Piece {
+            piece: allmedia_stream::PieceId::Segment(3),
+            tries: 5,
+            cause: PieceError::Status(410),
+        };
+        assert_eq!(facts(piece.into()), with_status(410));
+
+        for error in [
+            ExtractError::parse("site", "no player data"),
+            ExtractError::RedirectLoop(url()),
+            ExtractError::Elsewhere(Box::new(Elsewhere {
+                link: url(),
+                to: url(),
+                error: ExtractError::parse("site", "no player data"),
+            })),
+        ] {
+            assert!(facts(error.into()).page_not_understood);
+        }
+        assert_eq!(
+            facts(ExtractError::NotFound.into()),
+            FailureFacts::default()
+        );
+
+        for (kind, problem) in [
+            (K::StorageFull, DiskProblem::Full { room: None }),
+            (K::QuotaExceeded, DiskProblem::Full { room: None }),
+            (K::PermissionDenied, DiskProblem::NoPermission),
+            (K::ReadOnlyFilesystem, DiskProblem::NoPermission),
+            (K::NotFound, DiskProblem::MissingFolder),
+            (K::TimedOut, DiskProblem::Other),
+        ] {
+            let io = || io::Error::from(kind);
+            let disk = |failure: Failure| {
+                assert_eq!(failure.kind, FailureKind::Disk);
+                failure.facts.disk.unwrap()
+            };
+            assert_eq!(disk(EngineError::Io(io()).into()), problem);
+            let path = || std::path::PathBuf::from("a.mp4");
+            let stream = StreamError::Io {
+                path: path(),
+                source: io(),
+            };
+            assert_eq!(disk(stream.into()), problem);
+            let folder = AssembleError::Io {
+                path: path(),
+                source: io(),
+            };
+            assert_eq!(disk(folder.into()), problem);
+            let finish = AssembleError::Finish {
+                part: None,
+                cause: Box::new(MediaError::io(path(), io())),
+            };
+            assert_eq!(disk(finish.into()), problem);
+        }
+    }
+
+    #[test]
+    fn the_words_of_an_older_version_give_what_they_are_sure_of() {
+        use FailureKind as K;
+        let read = FailureFacts::from_old_words;
+        let nothing = FailureFacts::default();
+        let words = "server returned 404 Not Found for https://a.example/server/500";
+        assert_eq!(read(K::Server, words).status, Some(404));
+        assert_eq!(read(K::Other, words), nothing);
+        let words = "server returned 429 Too Many Requests for https://a.example/";
+        assert_eq!(read(K::RateLimited, words).status, Some(429));
+        let words = "server error: wrong Content-Range";
+        assert_eq!(read(K::Server, words), nothing);
+
+        let disk = |code| {
+            // As the system words it.
+            let e = io::Error::from_raw_os_error(code);
+            read(K::Disk, &format!("disk error: {e}")).disk
+        };
+        let codes = if cfg!(windows) {
+            [112, 5, 3]
+        } else {
+            [28, 13, 2]
+        };
+        let full = Some(DiskProblem::Full { room: None });
+        assert_eq!(codes.map(disk), [full, None, None]);
+        assert_eq!(read(K::Disk, "that name is taken"), nothing);
+
+        let page = "site: unexpected response from the site (no data); the extractor may need an \
+                    update";
+        assert!(read(K::Internal, page).page_not_understood);
+        assert_eq!(read(K::Internal, CRASHED), nothing);
+        let list = "this list has 10001 items, and one link can't become more than 10000 downloads";
+        assert!(read(K::Unsupported, list).list_too_long);
+        assert_eq!(read(K::Unsupported, "this link isn't supported"), nothing);
     }
 
     #[tokio::test]

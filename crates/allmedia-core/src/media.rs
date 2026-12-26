@@ -19,7 +19,7 @@ use crate::{
     CoreError, Failure, FailureKind, FormatPick,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
-    naming::name_from_url,
+    naming::name_from_path,
     pick::{Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
 };
@@ -631,10 +631,9 @@ fn download(
     // No server names what is made of parts. A page without a title is
     // called by the end of its link.
     let stem = if title.is_empty() {
-        let name = name_from_url(info.webpage_url.as_str());
+        let name = name_from_path(&info.webpage_url).unwrap_or_else(|| info.extractor.clone());
         match name.rsplit_once('.') {
-            Some((stem, _)) if !stem.is_empty() && !name.contains("://") => stem.to_owned(),
-            _ if name.contains("://") => info.extractor.clone(),
+            Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
             _ => name,
         }
     } else {
