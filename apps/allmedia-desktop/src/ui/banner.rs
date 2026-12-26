@@ -17,7 +17,7 @@ use crate::theme::{BANNER_H, BORDER, SP_8, SP_16, TEXT_MD, TextExt, Theme};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BannerKind {
     Error,
-    #[allow(dead_code)] // For the format sheet's hints: ffmpeg is missing.
+    #[allow(dead_code)] // Drawn as §5.14 has it. No banner of the app warns yet.
     Warning,
     Info,
 }
@@ -72,7 +72,7 @@ impl Banner {
     }
 
     /// Makes it one that can be closed.
-    #[allow(dead_code)] // For the settings: the copied link.
+    #[allow(dead_code)] // Drawn as §5.14 has it. No banner can be dismissed yet.
     pub(crate) fn on_close(
         mut self,
         close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,

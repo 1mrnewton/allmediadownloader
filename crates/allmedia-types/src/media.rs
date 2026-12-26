@@ -178,6 +178,76 @@ pub struct Playlist {
     pub title: Option<String>,
     pub webpage_url: Url,
     pub entries: Vec<PlaylistEntry>,
+    /// The items that belong in the list and are not in `entries`, because
+    /// they could not be had this time. In the order of the list.
+    ///
+    /// A web page of any site is a list only while two or more of its videos
+    /// can be had. With one it is that video, as if it were alone: there is
+    /// no list then, and nothing says what became of the others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+}
+
+impl Playlist {
+    /// What is known about the item with this id, which is not in `entries`.
+    /// `None` if it was not left out: it is there, or was never in the list.
+    pub fn why_left_out(&self, id: &str) -> Option<&LeftOut> {
+        self.left_out.iter().find(|item| item.id == id)
+    }
+}
+
+/// An item of a [`Playlist`] that could not be had. It is still part of the
+/// post or list: a download of it should say what went wrong with it, and not
+/// that it is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LeftOut {
+    /// The [`MediaInfo::id`] it has when it can be had.
+    pub id: String,
+    /// Its place in the whole list, counted from 0, with the others that were
+    /// left out.
+    pub index: usize,
+    pub reason: LeftOutReason,
+    /// What went wrong, in words for the user, without a full stop.
+    pub message: String,
+}
+
+impl LeftOut {
+    pub fn new(
+        id: impl Into<String>,
+        index: usize,
+        reason: LeftOutReason,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            index,
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
+/// Why an item is not in its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LeftOutReason {
+    /// DRM. It will stay so.
+    Protected,
+    /// The server did not answer. It may later.
+    NoAnswer,
+    /// The server answered that something is wrong with it. That may be over
+    /// later.
+    ServerError,
+    /// The server refuses to give it.
+    Refused,
+    /// The server no longer has it.
+    Gone,
+    /// Anything else, such as an answer that makes no sense. Also what a
+    /// reason written by a newer version reads as.
+    #[serde(other)]
+    Other,
 }
 
 /// One playlist item. Sites often list only links, which are then extracted
@@ -381,6 +451,35 @@ mod tests {
         assert!(!json.contains("thumbnails"));
         let back: MediaInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(back, info);
+    }
+
+    #[test]
+    fn a_list_says_what_was_left_out() {
+        let mut list = Playlist {
+            extractor: "test".into(),
+            id: "1".into(),
+            title: None,
+            webpage_url: url("https://example.com/post/1"),
+            entries: vec![],
+            left_out: vec![],
+        };
+        // As it was written before there was anything to say.
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(!json.contains("left_out"));
+        assert_eq!(serde_json::from_str::<Playlist>(&json).unwrap(), list);
+
+        list.left_out = vec![LeftOut::new("1-b", 1, LeftOutReason::NoAnswer, "no answer")];
+        let json = serde_json::to_string(&list).unwrap();
+        assert_eq!(serde_json::from_str::<Playlist>(&json).unwrap(), list);
+        let why = list
+            .why_left_out("1-b")
+            .map(|item| (item.index, item.reason));
+        assert_eq!(why, Some((1, LeftOutReason::NoAnswer)));
+        assert_eq!(list.why_left_out("1-a"), None);
+
+        let newer = json.replace("no_answer", "on_holiday");
+        let read: Playlist = serde_json::from_str(&newer).unwrap();
+        assert_eq!(read.left_out[0].reason, LeftOutReason::Other);
     }
 
     #[test]

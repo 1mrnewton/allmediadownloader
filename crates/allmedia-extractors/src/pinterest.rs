@@ -32,6 +32,7 @@ const VEILED: ExtractError =
     ExtractError::NotSupported("Pinterest links with an id that starts with e1_");
 const PROFILES: ExtractError = ExtractError::NotSupported("Pinterest profiles");
 const BOARDS: ExtractError = ExtractError::NotSupported("Pinterest boards");
+const IDEAS: ExtractError = ExtractError::NotSupported("Pinterest ideas pages");
 
 /// First parts of a path that could be the name of an account, and are pages
 /// of the site itself.
@@ -109,6 +110,9 @@ enum Link {
     Profile,
     /// A board of an account, or a section of one.
     Board,
+    /// Pins the site picked, about everything or about one topic. The page has
+    /// a video that is part of its looks.
+    Ideas,
 }
 
 fn classify(url: &Url) -> Option<Link> {
@@ -130,6 +134,8 @@ fn classify(url: &Url) -> Option<Link> {
     match parts.as_slice() {
         ["pin", name, ..] if name.starts_with("e1_") => Some(Link::Veiled),
         ["pin", name, ..] => pin_id(name).map(Link::Pin),
+        // The second one forwards to the first.
+        ["ideas" | "today", ..] if is_main_site(host) => Some(Link::Ideas),
         [name, page @ ..] if is_main_site(host) && is_account(name) => match page {
             [] | ["pins" | "boards"] => Some(Link::Profile),
             // The tabs of a profile: `_created`, `_saved`.
@@ -203,6 +209,7 @@ impl Extractor for Pinterest {
                 Some(Link::Veiled) => return Err(VEILED),
                 Some(Link::Profile) => return Err(PROFILES),
                 Some(Link::Board) => return Err(BOARDS),
+                Some(Link::Ideas) => return Err(IDEAS),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let request = pin_request(&id, cx.patches())?;
@@ -221,6 +228,7 @@ fn behind_short_link(target: &Url) -> Result<String, ExtractError> {
         Some(Link::Veiled) => Err(VEILED),
         Some(Link::Profile) => Err(PROFILES),
         Some(Link::Board) => Err(BOARDS),
+        Some(Link::Ideas) => Err(IDEAS),
         _ if target.path().len() > 1 => {
             Err(ExtractError::NotSupported("Pinterest boards and profiles"))
         }
@@ -319,6 +327,7 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
                 title: Some(title),
                 webpage_url: page,
                 entries,
+                left_out: vec![],
             }))
         }
     }
@@ -651,8 +660,13 @@ mod tests {
             ("https://www.pinterest.com/sample/a/b/c/", None),
             ("https://help.pinterest.com/sample/", None),
             ("https://business.pinterest.com/insights/", None),
-            ("https://www.pinterest.com/ideas/", None),
-            ("https://www.pinterest.com/ideas/art/961238559656/", None),
+            ("https://www.pinterest.com/ideas/", Some(Link::Ideas)),
+            (
+                "https://de.pinterest.com/ideas/art/961238559656/?x=1",
+                Some(Link::Ideas),
+            ),
+            ("https://www.pinterest.com/today/", Some(Link::Ideas)),
+            ("https://help.pinterest.com/ideas/", None),
             ("https://www.pinterest.com/robots.txt", None),
             ("https://www.pinterest.com/ab/", None),
             ("https://www.pinterest.com/search/pins/?q=sea", None),
@@ -702,7 +716,8 @@ mod tests {
         for (link, want) in [
             ("https://www.pinterest.com/sample/a-board/", "boards"),
             ("https://www.pinterest.com/sample/", "Pinterest profiles"),
-            ("https://www.pinterest.com/ideas/", "boards and profiles"),
+            ("https://www.pinterest.com/ideas/", "Pinterest ideas"),
+            ("https://www.pinterest.com/search/", "boards and profiles"),
         ] {
             assert!(matches!(
                 behind(link),

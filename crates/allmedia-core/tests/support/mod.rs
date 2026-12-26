@@ -335,6 +335,7 @@ pub(crate) fn list(
         title: title.map(str::to_owned),
         webpage_url: page.clone(),
         entries,
+        left_out: vec![],
     }))
 }
 

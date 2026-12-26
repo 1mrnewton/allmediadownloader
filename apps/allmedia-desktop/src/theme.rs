@@ -7,8 +7,8 @@
 //! every surface on the next frame. Everything else is a constant.
 
 // The list is complete on purpose: it also names the values of surfaces that
-// are not built yet (sheets, settings, the details pane), so they are added
-// with tokens that already exist.
+// are not built yet (the compact list, the drop target, what the browser
+// extension shows), so they are added with tokens that already exist.
 #![allow(dead_code)]
 
 use std::sync::Arc;

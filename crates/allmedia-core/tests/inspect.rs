@@ -160,6 +160,7 @@ async fn shared_files_and_lists_come_as_they_are() {
                 title: Some("Holiday".into()),
                 webpage_url: url.clone(),
                 entries: Vec::new(),
+                left_out: vec![],
             }))
         }
     });

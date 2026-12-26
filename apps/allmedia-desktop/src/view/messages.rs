@@ -22,7 +22,7 @@ use super::{
     words,
 };
 use crate::{
-    instance::Refused,
+    refused::Refused,
     ui::{Banner, BannerKind, Button, Dialog, DialogEvent, DialogText, Toast, ToastKind},
 };
 
@@ -59,8 +59,7 @@ impl MainView {
     /// another process has handed to it. Whoever asked it has written the
     /// log's line.
     pub(crate) fn opened_links_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
-        let Refused { why, texts, of } = refused;
-        self.complain(words::opened_with(texts, *of, why), cx);
+        self.complain(refused.toast(), cx);
     }
 
     // ---- questions ----------------------------------------------------------
@@ -207,7 +206,7 @@ impl MainView {
     /// before downloads that wait for their quality.
     pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let banner = if self.folder_blocked {
-            // It gets "Choose folder…" with the settings that can change it.
+            // Nothing can change the folder yet, so there is no button.
             let text = words::folder_blocked(&self.folder_name);
             Banner::new("folder", BannerKind::Error, text)
         } else {

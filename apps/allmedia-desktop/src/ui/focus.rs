@@ -140,39 +140,65 @@ pub(crate) fn focus_keeper<W>(home: &FocusHandle, wanted: W) -> impl IntoElement
 where
     W: Fn(&App) -> bool + 'static,
 {
-    let home = home.clone();
+    focus_keeper_in(home, home, wanted)
+}
+
+/// The same for a `panel` with a control that is the place to go on from:
+/// `home`, inside it, gets the focus instead of the panel as a whole.
+pub(crate) fn focus_keeper_in<W>(
+    panel: &FocusHandle,
+    home: &FocusHandle,
+    wanted: W,
+) -> impl IntoElement + use<W>
+where
+    W: Fn(&App) -> bool + 'static,
+{
+    let (panel, home) = (panel.clone(), home.clone());
     canvas(
         |_, _, _| (),
         move |_, (), window, _| {
-            window.on_next_frame(move |window, cx| keep_focus(home, wanted, window, cx));
+            window.on_next_frame(move |window, cx| keep_focus(panel, home, wanted, window, cx));
         },
     )
     .absolute()
 }
 
 fn keep_focus(
+    panel: FocusHandle,
     home: FocusHandle,
     wanted: impl Fn(&App) -> bool + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
     let lost = window.focused(cx);
-    let held = window
-        .context_stack()
-        .iter()
-        .any(|context| context.contains(MENU) || context.contains(DIALOG));
-    if held || !wanted(cx) || home.contains_focused(window, cx) {
+    let held = in_menu(window) || has_context(window, DIALOG);
+    if held || !wanted(cx) || panel.contains_focused(window, cx) {
         return;
     }
     // A menu or a dialog that has just taken the focus is drawn only now:
     // look once more after that.
     window.on_next_frame(move |window, cx| {
-        let still = window.focused(cx) == lost && wanted(cx);
-        if still && !home.contains_focused(window, cx) {
-            window.focus(&home);
+        if window.focused(cx) == lost && wanted(cx) {
+            go_home(&panel, &home, window, cx);
         }
     });
     window.refresh();
+}
+
+fn go_home(panel: &FocusHandle, home: &FocusHandle, window: &mut Window, cx: &App) {
+    if !panel.contains_focused(window, cx) {
+        window.focus(home);
+    }
+}
+
+/// Whether an open menu has the keyboard.
+pub(crate) fn in_menu(window: &Window) -> bool {
+    has_context(window, MENU)
+}
+
+fn has_context(window: &Window, name: &str) -> bool {
+    let stack = window.context_stack();
+    stack.iter().any(|context| context.contains(name))
 }
 
 /// What had the focus before a menu or a dialog took it, and gets it back.
@@ -351,6 +377,27 @@ mod tests {
         assert_eq!(after_tab([false, true], cx), ["second", "second"]);
         // With no stop at all the focus stays where it was.
         assert_eq!(after_tab([false, false], cx), ["first", "first"]);
+    }
+
+    /// Test windows have no next frame, so this is what happens in it.
+    #[gpui::test]
+    fn a_focus_that_is_lost_goes_home(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| Panel {
+            outside: cx.focus_handle(),
+            panel: cx.focus_handle(),
+            inside: [(); 2].map(|()| (cx.focus_handle(), true)),
+        });
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            let [home, other] = view.inside.each_ref().map(|(focus, _)| focus.clone());
+            let (panel, outside) = (view.panel.clone(), view.outside.clone());
+            let gone = cx.focus_handle();
+            for (had_it, has_it) in [(&gone, &home), (&outside, &home), (&other, &other)] {
+                window.focus(had_it);
+                go_home(&panel, &home, window, cx);
+                assert_eq!(window.focused(cx).as_ref(), Some(has_it));
+            }
+        });
     }
 
     fn key(source: &str) -> Keystroke {

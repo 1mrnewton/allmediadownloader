@@ -319,6 +319,7 @@ fn from_release(page: &Url, repo: &str, release: &Value) -> Result<Extraction, E
             .into_iter()
             .map(|url| PlaylistEntry::Url { url })
             .collect(),
+        left_out: vec![],
     }))
 }
 

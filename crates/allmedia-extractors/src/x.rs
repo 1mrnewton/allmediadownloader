@@ -2,6 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
+    manifest::no_sound,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
         TITLE_CHARS, ext_from_mime, ext_from_url, link, month_number, new_format, new_media,
@@ -413,6 +414,7 @@ fn hand_back(
             title: Some(post.title),
             webpage_url: post.page,
             entries,
+            left_out: vec![],
         }));
     }
     match found.pop() {
@@ -667,6 +669,7 @@ fn formats(item: &Value) -> Vec<Format> {
             if !streams.iter().any(|f| f.id == id) {
                 streams.push(Format {
                     kind,
+                    note: no_sound(kind),
                     ..new_format(id, url, &ext)
                 });
             }
@@ -698,6 +701,7 @@ fn formats(item: &Value) -> Vec<Format> {
             height: frame.map(|(_, h)| h),
             tbr_kbps: kbps,
             vcodec: codec_in_link(&url).map(str::to_owned),
+            note: no_sound(kind),
             ..new_format(id, url, &ext)
         });
     }
@@ -1349,6 +1353,7 @@ mod tests {
         };
         assert_eq!(only.id, "http");
         assert_eq!(only.kind, FormatKind::VideoOnly);
+        assert_eq!(only.note.as_deref(), Some("no sound"));
         assert_eq!(only.protocol, Protocol::Http);
         assert_eq!(only.ext, "mp4");
         assert_eq!(only.tbr_kbps, None);

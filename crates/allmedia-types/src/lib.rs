@@ -10,8 +10,8 @@
 mod media;
 
 pub use media::{
-    Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Protocol, Subtitle,
-    Thumbnail,
+    Author, FileInfo, Format, FormatKind, LeftOut, LeftOutReason, MediaInfo, Playlist,
+    PlaylistEntry, Protocol, Subtitle, Thumbnail,
 };
 
 /// HTTP headers as plain strings, ordered so serialized output is stable.

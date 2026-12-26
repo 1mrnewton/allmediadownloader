@@ -286,6 +286,7 @@ fn playlist(count: usize) -> Offer {
         title: Some("All talks of the autumn conference".into()),
         webpage_url: url("https://example.com/list"),
         entries: entries.collect(),
+        left_out: vec![],
     };
     if let Some(PlaylistEntry::Media(info)) = list.entries.get_mut(4) {
         info.drm = true;

@@ -10,9 +10,9 @@ use std::{
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, PatchSet, Preset, Url,
-    types::{FormatKind, MediaInfo, Playlist, PlaylistEntry, Protocol},
+    types::{FormatKind, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
-use allmedia_net::{Net, NetConfig};
+use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
 use tokio::{net::TcpListener, time::timeout};
 
@@ -456,8 +456,52 @@ async fn one_broken_video_does_not_fail_the_others() {
     assert_eq!([11, 12, 13, 14].map(asked), [1, 1, 0, 0]);
 }
 
+/// Five videos and a picture, and nothing behind the videos: as patient as the
+/// app is with one request, this must not add up.
 #[tokio::test]
-async fn profiles_and_boards_are_named_without_a_request() {
+async fn a_carousel_whose_server_is_down() {
+    let numbers = [21, 22, 23, 24, 25];
+    let mut pin: serde_json::Value = serde_json::from_str(&streams(&numbers)).expect("json");
+    let example: serde_json::Value = serde_json::from_str(CAROUSEL).expect("json");
+    let slots = |pin: &serde_json::Value| {
+        pin["resource_response"]["data"]["carousel_data"]["carousel_slots"].clone()
+    };
+    let mut all = slots(&pin).as_array().expect("slots").clone();
+    all.push(slots(&example)[1].clone());
+    pin["resource_response"]["data"]["carousel_data"]["carousel_slots"] = all.into();
+
+    let pages = numbers.map(|n| playlist(&stream(n), "").with_status(503));
+    let net = NetConfig {
+        retry: RetryPolicy {
+            base_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        },
+        ..NetConfig::default()
+    };
+    let (cx, _, videos) = site_on(&net, &[("1", &pin.to_string())], pages.into()).await;
+    let found = extract(&cx, "https://www.pinterest.com/pin/1/").await;
+    let Ok(Extraction::Playlist(list)) = found else {
+        panic!("expected a playlist, got {found:?}");
+    };
+    let asked = numbers.map(|n| videos.requests_to(&stream(n)).len());
+    assert_eq!(asked, [4, 1, 0, 0, 0]);
+    assert_eq!(videos.request_log.lock().expect("log").len(), 5);
+
+    assert!(matches!(
+        list.entries.as_slice(),
+        [PlaylistEntry::Url { .. }]
+    ));
+    let places: Vec<_> = list.left_out.iter().map(|item| item.index).collect();
+    assert_eq!(places, [0, 1, 2, 3, 4]);
+    for item in &list.left_out {
+        assert_eq!(item.reason, LeftOutReason::ServerError);
+        assert!(item.message.contains("503"), "{}", item.message);
+        assert_eq!(list.why_left_out(&item.id), Some(item));
+    }
+}
+
+#[tokio::test]
+async fn pages_of_many_pins_are_named_without_a_request() {
     let (cx, site, _) = site(&[], Vec::new()).await;
     for (link, want) in [
         (
@@ -471,6 +515,15 @@ async fn profiles_and_boards_are_named_without_a_request() {
         (
             "https://www.pinterest.com/samplepinner/paper-boats/",
             "Pinterest boards aren't supported yet",
+        ),
+        // They have a video, for their looks.
+        (
+            "https://www.pinterest.com/ideas/",
+            "Pinterest ideas pages aren't supported yet",
+        ),
+        (
+            "https://www.pinterest.com/ideas/art/961238559656/",
+            "Pinterest ideas pages aren't supported yet",
         ),
     ] {
         let error = extract(&cx, link).await.expect_err(link);

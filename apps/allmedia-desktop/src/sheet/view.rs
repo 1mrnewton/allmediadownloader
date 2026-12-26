@@ -16,11 +16,8 @@ use gpui::{
 
 use super::{
     choice::{Choice, Choosing, Row},
-    list,
     offer::{Contents, FormatOffer, Offer, Preset, PresetOffer, Reason, Size, SubtitleOffer},
-    parts,
-    scrollbar::Scrollbar,
-    words,
+    parts, words,
 };
 use crate::{
     format, paths,
@@ -28,12 +25,14 @@ use crate::{
         BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
         FMT_COL_BITRATE, FMT_COL_CONTAINS, FMT_COL_QUALITY, FMT_COL_SIZE, FeaturesExt,
         LIST_COL_DURATION, LIST_COL_NUMBER, MS_PANEL_IN, MS_PANEL_OUT, OneLine, PANEL_RISE,
-        PRESET_ROW_H, ReduceMotion, SHEET_LABEL_W, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_4,
-        SP_8, SP_12, SP_16, TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
+        PRESET_ROW_H, R_LG, ReduceMotion, SHEET_LABEL_W, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN,
+        SP_4, SP_8, SP_12, SP_16, TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
         TEXT_SM_STRONG, TextExt, Theme, features_data, features_name,
     },
     ui::{
-        Button, ButtonKind, ButtonSize, Check, Checkbox, Select, TooltipExt, cut_text, fitted_line,
+        Button, ButtonKind, ButtonSize, Check, Checkbox, DIALOG, FocusBack, Scrollbar, Select,
+        TooltipExt, check_box, cut_text, cycle_focus, fitted_line, focus_keeper_in, in_menu,
+        message, panel, radio, row, rows, section, shows_ring, tab_direction,
     },
 };
 
@@ -136,7 +135,7 @@ pub(crate) struct FormatSheet {
     /// The row of the list the keyboard is on. 0 is the box for all.
     cursor: usize,
     /// What had the focus before the sheet took it.
-    back: Option<FocusHandle>,
+    back: FocusBack,
 
     scroll: ScrollHandle,
     scrollbar: Entity<Scrollbar>,
@@ -201,6 +200,16 @@ impl FormatSheet {
     }
 }
 
+/// Where the focus goes when nothing else has it: the choice, or Cancel when
+/// there is nothing to choose.
+fn home<'a>(
+    has_quality: bool,
+    quality: &'a FocusHandle,
+    cancel: &'a FocusHandle,
+) -> &'a FocusHandle {
+    if has_quality { quality } else { cancel }
+}
+
 impl FormatSheet {
     /// A sheet that takes the focus. The window draws it as the last child of
     /// its root, which it covers, and drops it on [`DismissEvent`].
@@ -216,9 +225,13 @@ impl FormatSheet {
         // The view that opened it may be dropped, and the sheet with it.
         cx.on_release_in(window, |sheet, window, cx| sheet.give_back(window, cx))
             .detach();
+        let chosen = Choosing::new(&offer, options.preset);
+        let [panel, quality, table, list, cancel] = [(); 5].map(|()| cx.focus_handle());
+        let home = home(chosen.has_rows(&offer), &quality, &cancel);
+        let back = FocusBack::take(home, window, cx);
         let scroll = ScrollHandle::new();
         let mut sheet = Self {
-            chosen: Choosing::new(&offer, options.preset),
+            chosen,
             default: options.preset,
             can_remember: options.can_remember,
             remember: false,
@@ -231,13 +244,13 @@ impl FormatSheet {
             since: Instant::now(),
             sound: None,
             subtitles: None,
-            panel: cx.focus_handle(),
-            quality: cx.focus_handle(),
-            table: cx.focus_handle(),
-            list: cx.focus_handle(),
-            cancel: cx.focus_handle(),
+            panel,
+            quality,
+            table,
+            list,
+            cancel,
             cursor: 0,
-            back: window.focused(cx),
+            back,
             scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
             scroll,
             presets_at: Place::default(),
@@ -250,10 +263,6 @@ impl FormatSheet {
             offer,
         };
         sheet.offer_languages(None, None, cx);
-        // When a mouse press opens it, the element under the pointer would
-        // take the focus back.
-        window.prevent_default();
-        window.focus(sheet.home());
         sheet
     }
 
@@ -506,14 +515,8 @@ impl FormatSheet {
 
     // ---- keyboard ---------------------------------------------------------------
 
-    /// Where the focus goes when nothing else has it: the choice, or Cancel
-    /// when there is nothing to choose.
     fn home(&self) -> &FocusHandle {
-        if self.has_quality() {
-            &self.quality
-        } else {
-            &self.cancel
-        }
+        home(self.has_quality(), &self.quality, &self.cancel)
     }
 
     fn has_quality(&self) -> bool {
@@ -527,50 +530,16 @@ impl FormatSheet {
     fn give_back(&mut self, window: &mut Window, cx: &mut App) {
         // The controls are inside the panel, but it may not have been drawn
         // yet.
-        let ours = self.panel.contains_focused(window, cx) || self.home().is_focused(window);
-        if !ours {
-            return;
+        if self.panel.contains_focused(window, cx) || self.home().is_focused(window) {
+            self.back.give_back(window);
         }
-        match self.back.take() {
-            Some(back) => window.focus(&back),
-            None => window.blur(),
-        }
-    }
-
-    /// Runs after a frame. A control that had the focus may be gone, and then
-    /// keys would go past the sheet to what lies behind.
-    fn keep_focus(sheet: Entity<Self>, window: &mut Window, cx: &mut App) {
-        let lost = |window: &mut Window, cx: &mut App| {
-            let this = sheet.read(cx);
-            let gone = !this.closing && !this.panel.contains_focused(window, cx);
-            gone && !parts::is_held(window)
-        };
-        if !lost(window, cx) {
-            return;
-        }
-        // A menu that has just taken the focus is drawn only now: look once
-        // more after that.
-        let before = window.focused(cx);
-        let sheet = sheet.downgrade();
-        window.on_next_frame(move |window, cx| {
-            let Some(sheet) = sheet.upgrade() else {
-                return;
-            };
-            let this = sheet.read(cx);
-            let still = window.focused(cx) == before && !this.closing;
-            if still && !this.panel.contains_focused(window, cx) {
-                let home = this.home().clone();
-                window.focus(&home);
-            }
-        });
-        window.refresh();
     }
 
     /// Return and Escape belong to the sheet, wherever the focus is in it.
     /// Space presses the control that has the focus.
     fn on_key_first(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // The menu of a select is over the sheet and answers first.
-        if event.keystroke.modifiers.modified() || parts::in_menu(window) {
+        if event.keystroke.modifiers.modified() || in_menu(window) {
             return;
         }
         match event.keystroke.key.as_str() {
@@ -595,8 +564,8 @@ impl FormatSheet {
     /// gets out.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if let Some(back) = parts::tab_direction(&event.keystroke) {
-            parts::cycle_focus(&self.panel, back, window, cx);
+        if let Some(back) = tab_direction(&event.keystroke) {
+            cycle_focus(&self.panel, back, window, cx);
             self.reveal_focused(window, cx);
             cx.notify();
             return;
@@ -738,6 +707,7 @@ impl FormatSheet {
                     .child(
                         cut_text("title", words::heading(&self.offer), TITLE_LINES)
                             .text(TEXT_MD_STRONG)
+                            .features(features_name())
                             .text_color(t.text_primary),
                     )
                     .when(!under.is_empty(), |text| {
@@ -758,7 +728,7 @@ impl FormatSheet {
             .px(px(SP_16))
             .py(px(SP_8))
             .children(self.message(t))
-            .child(parts::section("Quality", None, t).debug_selector(|| "quality".into()))
+            .child(section("Quality", None, t).debug_selector(|| "quality".into()))
             .child(self.presets(t, window, cx))
             .map(|body| match &self.offer.contents {
                 Contents::One { formats, .. } => body
@@ -812,7 +782,8 @@ impl FormatSheet {
 
     fn message(&self, t: &Theme) -> Option<Div> {
         let danger = matches!(self.message, Some(Message::NoSpace { .. }));
-        Some(parts::message(danger, self.message_text()?, t))
+        let message = message(danger, self.message_text()?, t).mb(px(SP_8));
+        Some(message.debug_selector(|| "message".into()))
     }
 
     /// What the message says now, if it still applies.
@@ -843,7 +814,7 @@ impl FormatSheet {
 
     fn presets(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let focus = self.quality.clone().tab_stop(self.has_quality());
-        let ringed = parts::shows_ring(&self.quality, window, cx);
+        let ringed = shows_ring(&self.quality, window, cx);
         let rows: Vec<_> = self
             .offer
             .presets
@@ -884,7 +855,7 @@ impl FormatSheet {
                     .filter(|fact| !fact.is_empty()),
             )
         };
-        parts::row(
+        row(
             ("preset", ix),
             PRESET_ROW_H,
             available,
@@ -894,7 +865,7 @@ impl FormatSheet {
         )
         .debug_selector(|| format!("preset {ix}"))
         .gap(px(SP_8))
-        .child(parts::radio(chosen, available, t))
+        .child(radio(chosen, available, t).debug_selector(|| format!("radio preset {ix}")))
         .child(
             div()
                 .flex_1()
@@ -957,7 +928,7 @@ impl FormatSheet {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let ringed = parts::shows_ring(&self.quality, window, cx);
+        let ringed = shows_ring(&self.quality, window, cx);
         let rows: Vec<_> = formats
             .iter()
             .enumerate()
@@ -998,7 +969,7 @@ impl FormatSheet {
             (t.text_disabled, t.text_disabled)
         };
         let bitrate = format.bitrate_kbps.map(words::bitrate);
-        let row = parts::row(
+        let row = row(
             ("format", ix),
             TABLE_ROW_H,
             available,
@@ -1010,7 +981,7 @@ impl FormatSheet {
             .debug_selector(|| format!("format {ix}"))
             .text(TEXT_SM)
             .text_color(rest)
-            .child(parts::radio(chosen, available, t))
+            .child(radio(chosen, available, t).debug_selector(|| format!("radio format {ix}")))
             .child(
                 cell(FMT_COL_QUALITY)
                     .text_color(first)
@@ -1063,18 +1034,21 @@ impl FormatSheet {
             format::count(self.chosen.ticked()),
             format::count(self.offer.videos().len()),
         );
-        parts::section("Videos", Some(selected.into()), t)
+        section("Videos", Some(selected.into()), t)
     }
 
     /// The box for all of them, then the videos. Only those in sight are
     /// drawn: a playlist can have thousands.
     fn videos(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let available = self.has_videos();
-        let ringed = self.cursor == 0 && parts::shows_ring(&self.list, window, cx);
-        let all = parts::row("all", TABLE_ROW_H, available, ringed, t, cx)
+        let ringed = self.cursor == 0 && shows_ring(&self.list, window, cx);
+        let all = row("all", TABLE_ROW_H, available, ringed, t, cx)
             .debug_selector(|| "all".into())
             .gap(px(SP_12))
-            .child(parts::check_box(self.chosen.all(&self.offer), available, t))
+            .child(
+                check_box(self.chosen.all(&self.offer), available, t)
+                    .debug_selector(|| "check all".into()),
+            )
             .child(
                 div()
                     .text(TEXT_MD)
@@ -1090,7 +1064,7 @@ impl FormatSheet {
             });
         let draw = cx.processor(|sheet, range: std::ops::Range<usize>, window, cx| {
             let t = Theme::of(cx);
-            let ringed = parts::shows_ring(&sheet.list, window, cx);
+            let ringed = shows_ring(&sheet.list, window, cx);
             range
                 .map(|ix| sheet.video(ix, ringed, &t, cx).into_any_element())
                 .collect::<Vec<AnyElement>>()
@@ -1100,7 +1074,7 @@ impl FormatSheet {
             .track_focus(&self.list.clone().tab_stop(available))
             .child(self.place(&self.list_at))
             .child(all)
-            .child(list::rows(self.offer.videos().len(), TABLE_ROW_H, draw))
+            .child(rows(self.offer.videos().len(), TABLE_ROW_H, draw))
     }
 
     fn video(&self, ix: usize, ringed: bool, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1109,29 +1083,30 @@ impl FormatSheet {
         let ink = |ink| if available { ink } else { t.text_disabled };
         let ticked = Check::from(self.chosen.is_ticked(ix));
         // The box for all is row 0.
-        let row = ix + 1;
-        parts::row(
+        let place = ix + 1;
+        row(
             ("video", ix),
             TABLE_ROW_H,
             available,
-            ringed && self.cursor == row,
+            ringed && self.cursor == place,
             t,
             cx,
         )
         .debug_selector(|| format!("video {ix}"))
         .gap(px(SP_12))
         .text(TEXT_SM)
-        .child(parts::check_box(ticked, available, t))
+        .child(check_box(ticked, available, t).debug_selector(|| format!("check {ix}")))
         .child(
             cell(LIST_COL_NUMBER)
                 .justify_end()
                 .text_color(ink(t.text_tertiary))
-                .child(row.to_string()),
+                .child(place.to_string()),
         )
         .child(
             cut_text("title", video.title.clone(), 1)
                 .flex_1()
                 .text(TEXT_MD)
+                .features(features_name())
                 .text_color(ink(t.text_primary)),
         )
         .child(match &video.reason {
@@ -1142,7 +1117,7 @@ impl FormatSheet {
                 .children(video.duration.map(words::media_length)),
         })
         .when(available, |line| {
-            line.on_click(cx.listener(move |sheet, _, window, cx| sheet.tick(row, window, cx)))
+            line.on_click(cx.listener(move |sheet, _, window, cx| sheet.tick(place, window, cx)))
         })
     }
 
@@ -1328,10 +1303,10 @@ impl Render for FormatSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         let tallest = window.viewport_size().height - px(SHEET_WINDOW_MARGIN);
-        let panel = parts::panel(&t)
+        let panel = panel(R_LG, &t)
             .debug_selector(|| "sheet".into())
             .track_focus(&self.panel)
-            .key_context(parts::DIALOG)
+            .key_context(DIALOG)
             .capture_key_down(cx.listener(Self::on_key_first))
             .on_key_down(cx.listener(Self::on_key))
             .relative()
@@ -1345,20 +1320,20 @@ impl Render for FormatSheet {
             .child(
                 canvas(|_, _, _| (), {
                     let sheet = cx.weak_entity();
-                    move |_, (), window, cx| {
-                        let laid_out = sheet.clone();
+                    move |_, (), _, cx| {
                         cx.defer(move |cx| {
-                            let _ = laid_out.update(cx, Self::reveal_if_due);
-                        });
-                        window.on_next_frame(move |window, cx| {
-                            if let Some(sheet) = sheet.upgrade() {
-                                Self::keep_focus(sheet, window, cx);
-                            }
+                            let _ = sheet.update(cx, Self::reveal_if_due);
                         });
                     }
                 })
                 .absolute(),
-            );
+            )
+            // While it is open, nothing behind it gets the keys. A control
+            // that had the focus may be gone.
+            .child(focus_keeper_in(&self.panel, self.home(), {
+                let sheet = cx.weak_entity();
+                move |cx| sheet.upgrade().is_some_and(|s| !s.read(cx).closing)
+            }));
 
         // The scrim takes every press, and a press on it does nothing.
         let scrim = div()

@@ -977,6 +977,112 @@ fn the_smallest_window_shows_the_presets_and_the_buttons(cx: &mut TestAppContext
     assert_eq!(sheet.bounds("footer"), footer);
 }
 
+// ---- the boxes of its states ------------------------------------------------------
+
+/// Where everything stands in the states of the sheet: name, left, top, width
+/// and height. A change of the sheet that moves something changes this file.
+const BOXES: &str = include_str!("boxes.txt");
+
+/// The parts that every state has, but for the message, the group of the
+/// qualities and the thumb.
+const FRAME: [&str; 8] = [
+    "sheet",
+    "header",
+    "body",
+    "message",
+    "quality",
+    "footer",
+    "remember box",
+    "primary",
+];
+
+#[gpui::test]
+fn every_state_has_its_boxes(cx: &mut TestAppContext) {
+    let mut now = Vec::new();
+    let mut look = |state: &str, sheet: &mut Harness, rows: &[&'static str]| {
+        now.push(format!("== {state}"));
+        for name in FRAME.iter().chain(rows) {
+            if let Some(at) = sheet.cx.debug_bounds(name) {
+                let sides = [at.left(), at.top(), at.size.width, at.size.height];
+                let [left, top, width, height] = sides.map(f32::from);
+                now.push(format!("{name}: {left} {top} {width} {height}"));
+            }
+        }
+    };
+    let presets = [
+        "preset 0",
+        "radio preset 0",
+        "preset 3",
+        "radio preset 3",
+        "all formats",
+    ];
+    let table = [
+        "preset 0",
+        "radio preset 0",
+        "format 0",
+        "radio format 0",
+        "format 1",
+        "radio format 1",
+        "thumb",
+    ];
+    let list = [
+        "preset 0",
+        "radio preset 0",
+        "all",
+        "check all",
+        "video 0",
+        "check 0",
+        "video 1",
+        "check 1",
+        "thumb",
+    ];
+
+    let mut sheet = open(one(&["a", "b"]), cx);
+    look("one video", &mut sheet, &presets);
+    sheet.click("all formats");
+    look("all its formats", &mut sheet, &table);
+    sheet.keys("down down down down");
+    look("a format is chosen", &mut sheet, &table);
+
+    let mut offer = one(&["a", "b"]);
+    offer.presets[3].reason = Some(Reason::NeedsFfmpeg);
+    formats(&mut offer)[1].reason = Some(Reason::Protected);
+    let mut sheet = open(offer, cx);
+    sheet.click("all formats");
+    look("not all is available", &mut sheet, &table);
+    look("not all is available, below", &mut sheet, &presets[2..]);
+
+    let mut sheet = open(one(&["a"]), cx);
+    sheet.update(|sheet, cx| sheet.set_message(Some(Message::Expired), cx));
+    look("with a message", &mut sheet, &presets);
+
+    let mut offer = several(3);
+    videos(&mut offer)[1].reason = Some(Reason::Protected);
+    let mut sheet = open(offer, cx);
+    look("several videos", &mut sheet, &list);
+    sheet.click("video 0");
+    look("one of them is not ticked", &mut sheet, &list);
+
+    let mut sheet = open(several(2000), cx);
+    sheet.make_window_smallest();
+    sheet.scroll_down(px(10.));
+    // The window remembers what it drew once: the second video is out of
+    // sight now.
+    look("smallest window, scrolled", &mut sheet, &list[..6]);
+    look("its thumb", &mut sheet, &["thumb"]);
+    sheet.scroll_down(px(1_000_000.));
+    look(
+        "at its end",
+        &mut sheet,
+        &["video 1999", "check 1999", "thumb"],
+    );
+
+    for (now, then) in now.iter().zip(BOXES.lines()) {
+        assert_eq!(now, then);
+    }
+    assert_eq!(now.len(), BOXES.lines().count(), "{}", now.join("\n"));
+}
+
 impl Harness<'_> {
     fn scroll_down(&mut self, by: Pixels) {
         let position = self.bounds("body").center();

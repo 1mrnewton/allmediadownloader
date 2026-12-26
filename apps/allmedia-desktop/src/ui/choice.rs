@@ -174,6 +174,14 @@ pub(crate) fn check_box(check: Check, enabled: bool, t: &Theme) -> Div {
     }
 }
 
+/// The circle of a radio button without its label, for a row that is chosen
+/// as a whole.
+pub(crate) fn radio(chosen: bool, enabled: bool, t: &Theme) -> Div {
+    let dot = div().size(px(RADIO_DOT)).rounded_full();
+    choice_box(RADIO_R, chosen, enabled, t)
+        .when(chosen, |circle| circle.child(dot.bg(on_choice(enabled, t))))
+}
+
 /// The colour of the tick, the dash and the dot.
 fn on_choice(enabled: bool, t: &Theme) -> Hsla {
     if enabled {
@@ -182,6 +190,9 @@ fn on_choice(enabled: bool, t: &Theme) -> Hsla {
         t.text_disabled
     }
 }
+
+/// What makes the box a circle: half its size.
+const RADIO_R: f32 = CHECKBOX / 2.;
 
 /// The 16 px box or circle.
 fn choice_box(radius: f32, filled: bool, enabled: bool, t: &Theme) -> Div {
@@ -262,9 +273,6 @@ impl RenderOnce for RadioGroup {
         let focus = control_focus(&self.id, self.focus, enabled, window, cx);
         let change = self.on_change.filter(|_| enabled).map(Rc::new);
         let ringed = chosen.unwrap_or(0);
-        let ink = on_choice(enabled, &t);
-        // A circle: half its size.
-        let radius = CHECKBOX / 2.;
 
         let lines: Vec<_> = self
             .options
@@ -272,13 +280,9 @@ impl RenderOnce for RadioGroup {
             .enumerate()
             .map(|(ix, label)| {
                 let on = chosen == Some(ix);
-                let circle = choice_box(radius, on, enabled, &t)
-                    .when(on, |circle| {
-                        circle.child(div().size(px(RADIO_DOT)).rounded_full().bg(ink))
-                    })
-                    .when(ix == ringed, |circle| {
-                        circle.children(ring(&focus, Ring::Outside, radius, BORDER, window, cx))
-                    });
+                let circle = radio(on, enabled, &t).when(ix == ringed, |circle| {
+                    circle.children(ring(&focus, Ring::Outside, RADIO_R, BORDER, window, cx))
+                });
                 line(ix.into(), circle, label, enabled, &t).when_some(
                     change.clone(),
                     |line, change| {

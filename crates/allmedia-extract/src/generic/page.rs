@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
-use allmedia_types::{Format, MediaInfo, Playlist, PlaylistEntry};
+use allmedia_types::{Format, LeftOut, MediaInfo, Playlist, PlaylistEntry};
 use serde_json::{Map, Value};
 use tracing::debug;
 use url::Url;
@@ -150,7 +150,7 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
         debug!(%url, videos = found.len(), "too many videos on one page");
         found.truncate(MAX_VIDEOS);
     }
-    let ids = ids::of_files(&Vec::from_iter(found.iter().map(Found::own_file)));
+    let ids = ids::of_files(url, &Vec::from_iter(found.iter().map(Found::own_file)));
     let videos = (1..)
         .zip(found.into_iter().zip(ids))
         .map(|(number, (mut found, id))| {
@@ -380,9 +380,16 @@ impl Page {
     }
 
     /// The page's media: one video, or a playlist of several. A video without
-    /// formats is left out, or stands for the page that shows it.
+    /// formats is left out, or stands for the page that shows it. The playlist
+    /// says why one is not in it, unless it is no video at all.
+    ///
+    /// One that is left alone is no playlist of one, though that could say
+    /// what became of the others: nobody would be asked for its quality, and
+    /// most pages with a protected film and its trailer are read for the first
+    /// time. A job for one of the others finds only that it is not there.
     pub(super) fn describe(&self, videos: Vec<Video>) -> Result<Extraction, ExtractError> {
         let mut entries = Vec::new();
+        let mut left_out = Vec::new();
         let mut refusal = None;
         let titles = self.titles(&videos);
         let standing = match videos.as_slice() {
@@ -396,6 +403,11 @@ impl Page {
                 let info = self.media(video, title, standing, main == Some(i));
                 entries.push(PlaylistEntry::Media(Box::new(info)));
             } else if let Some(error) = video.refusal.take() {
+                if !matches!(error, ExtractError::NoMedia(_)) {
+                    let index = entries.len() + left_out.len();
+                    let (reason, message) = ((&error).into(), error.to_string());
+                    left_out.push(LeftOut::new(video.id, index, reason, message));
+                }
                 keep_worse(&mut refusal, error);
             } else if let Some(url) = video.embed {
                 // Whichever extractor knows that site takes it.
@@ -409,6 +421,7 @@ impl Page {
                 title: Some(self.title()),
                 webpage_url: self.address.url.clone(),
                 entries,
+                left_out,
             }));
         }
         match entries.pop() {
@@ -948,14 +961,197 @@ mod tests {
             }
         }
 
-        // Where only a pass tells them apart, none is taken for another.
-        let only_pass = |name: &str| format!("/video.mp4?h={name}");
+        // Where only a pass tells them apart, none is taken for another, not
+        // even when just one is left.
+        let only_pass = |name: &str| format!("/video.mp4?sig={name}");
         let before = read(&["a", "b", "c"], 1, only_pass);
-        let after = read(&["new", "a"], 1, only_pass);
         let ids: HashSet<_> = before.iter().map(|[_, id]| id).collect();
         assert_eq!(ids.len(), 3, "{before:?}");
-        assert_eq!(before[0], after[1]);
-        assert!(!ids.contains(&after[0][1]), "{after:?}");
+        assert_eq!(before[0], read(&["new", "a"], 1, only_pass)[1]);
+        for others in [&["new", "a"][..], &["new"], &["a"]] {
+            let after = read(others, 2, only_pass);
+            assert!(!ids.contains(&after[0][1]), "{after:?}");
+        }
+    }
+
+    /// Numbers that look random and are the same in each run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 >> 33).expect("31 bits") % end
+        }
+
+        fn pick(&mut self, from: &[&str]) -> String {
+            from[self.below(from.len())].to_owned()
+        }
+    }
+
+    /// What names a video in the links of one site. It is little, so that two
+    /// videos often differ in one part only.
+    struct Site {
+        servers: [String; 2],
+        params: [String; 2],
+        names: [String; 3],
+        /// How its links are signed. See [`signed`].
+        pass: usize,
+    }
+
+    /// The signature that comes with the time at which it was made.
+    const SIGNED_AT: usize = 5;
+
+    impl Site {
+        fn some(dice: &mut Dice) -> Self {
+            let params = "guid v key hash uuid contentId slug code pid entryId streamid stream \
+                          channel ep part id file n s hx \
+                          e st se t ts time timestamp sid session sessionId start";
+            let params: Vec<_> = params.split_whitespace().collect();
+            let servers = [
+                "",
+                "https://anna.site.example",
+                "https://nina.site.example",
+                "https://cdn#.site.example",
+                "https://stream1.site.example",
+                "https://stream2.site.example",
+                "https://anna.example",
+                "https://nina.example",
+            ];
+            let names = [
+                "aaa",
+                "nnn",
+                "1",
+                "2",
+                "0a1b2c3d4e5f6a7b8c9d",
+                "ffffffffffffffffffff",
+                // Like the secret of a visitor, and like times.
+                "0b9f6c1e-5a43-4c1d-9d0e-6f2f1c7a8b01",
+                "7d1c2a90-31be-4f7e-8a55-c0de12345678",
+                "65f1a2b3c4d5e6f708192a3b",
+                "65f1a2b3c4d5e6f708192a3c",
+                "7000000000000000001",
+                "7000000000000000002",
+                "1766700000",
+                "1766786400",
+            ];
+            let params = [(); 2].map(|()| dice.pick(&params));
+            // The last kind of pass has an `e` of its own.
+            let passes = if params.iter().any(|name| name == "e") {
+                8
+            } else {
+                9
+            };
+            Self {
+                servers: [(); 2].map(|()| dice.pick(&servers)),
+                params,
+                names: [(); 3].map(|()| dice.pick(&names)),
+                pass: dice.below(passes),
+            }
+        }
+    }
+
+    /// The link to a video, without its pass.
+    fn some_video(site: &Site, dice: &mut Dice) -> String {
+        let server = &site.servers[dice.below(2)];
+        let param = &site.params[dice.below(2)];
+        let name = &site.names[dice.below(3)];
+        let path = match dice.below(6) {
+            0 => format!("/v/{name}.mp4?q=1"),
+            1 => format!("/{name}/master.m3u8?q=1"),
+            2 => "/intro.mp4?q=1".to_owned(),
+            3 => format!("/get.php?{param}={name}"),
+            4 => format!("/proxy.mp4?url=https%3A%2F%2Fcdn.example%2Fplay.mp4%3F{param}%3D{name}"),
+            _ => format!("/play.mp4?{param}={name}"),
+        };
+        format!("{server}{path}")
+    }
+
+    /// The same link with the pass of one reading.
+    fn signed(video: &str, site: &Site, dice: &mut Dice) -> String {
+        let secret = format!("{:020x}", dice.below(1 << 30));
+        let time = 1_766_000_000 + dice.below(1_000_000);
+        let pass = match site.pass {
+            0 => String::new(),
+            1 => format!("&token={secret}&expires={time}"),
+            2 => format!("&md5={secret}&expires={time}"),
+            3 => format!("&Expires={time}&Signature={secret}&Key-Pair-Id=K1"),
+            4 => format!("&X-Amz-Date=20261226T1{time}Z&X-Amz-Signature={secret}"),
+            SIGNED_AT => format!("&ts={time}&sign={secret}"),
+            6 => format!("&hdnts=exp={time}~hmac={secret}"),
+            7 => {
+                let hour = dice.below(24);
+                format!("&sv=2024-11-04&st=2026-12-26T{hour}:00:00Z&se=2026-12-28&sig={secret}")
+            }
+            _ => format!("&st=Ab{secret}&e={time}"),
+        };
+        let server = dice.below(9).to_string();
+        video.replace('#', &server) + &pass
+    }
+
+    #[test]
+    fn no_page_gives_a_job_another_video() {
+        /// The id and the video of every entry of a page with these.
+        fn read(videos: &[String], site: &Site, dice: &mut Dice) -> Vec<(String, String)> {
+            let links: Vec<_> = videos
+                .iter()
+                .map(|video| signed(video, site, dice))
+                .collect();
+            let players = links.iter().map(|link| {
+                let link = link.replace('&', "&amp;");
+                format!(r#"<video><source src="{link}" type="video/mp4"></video>"#)
+            });
+            let entries = match from_page(&page_url(), &players.collect::<String>()) {
+                Ok(Extraction::Media(only)) => vec![PlaylistEntry::Media(only)],
+                Ok(Extraction::Playlist(list)) => list.entries,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(entries.len(), videos.len(), "{links:?}");
+            let ids = entries.into_iter().map(|entry| match entry {
+                PlaylistEntry::Media(info) => {
+                    let link = |link: &&String| {
+                        page_url().join(link).ok().as_ref() == Some(&info.formats[0].url)
+                    };
+                    let at = links.iter().position(|l| link(&l)).expect("one of them");
+                    (info.id, videos[at].clone())
+                }
+                other => panic!("{other:?}"),
+            });
+            ids.collect()
+        }
+
+        let dice = &mut Dice(0x5eed);
+        let (mut stayed, mut lost, mut left) = (0, 0, 0);
+        for _ in 0..1500 {
+            let site = Site::some(dice);
+            let mut videos: Vec<String> = Vec::new();
+            while videos.len() < 6 {
+                let video = some_video(&site, dice);
+                if !videos.contains(&video) {
+                    videos.push(video);
+                }
+            }
+            // The page has the first four, and later the last four.
+            let before = read(&videos[..4], &site, dice);
+            let turned = dice.below(4);
+            videos[2..].rotate_left(turned);
+            let after = read(&videos[2..], &site, dice);
+            for (id, video) in &before {
+                let found = after.iter().filter(|(now, _)| now == id);
+                let found: Vec<_> = found.map(|(_, video)| video).collect();
+                let is_there = after.iter().any(|(_, now)| now == video);
+                match found.as_slice() {
+                    [now] if *now == video => stayed += 1,
+                    [] if !is_there => left += 1,
+                    // It may be when something was recorded.
+                    [] if site.pass == SIGNED_AT => lost += 1,
+                    _ => panic!("{video} has the id {id}, and so has {found:?}"),
+                }
+            }
+        }
+        assert_eq!((stayed + lost, left), (3000, 3000));
+        assert!(lost < 500, "{lost}");
     }
 
     #[test]
@@ -994,7 +1190,7 @@ mod tests {
             let own = if page.contains("<video") {
                 "/a.mp4"
             } else {
-                "/ld.mp4"
+                "cdn.example/ld.mp4"
             };
             assert_eq!(m.id, own);
         }

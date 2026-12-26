@@ -31,9 +31,9 @@ use crate::theme::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToastKind {
     Done,
-    #[allow(dead_code)] // For the settings: a limit that was changed.
+    #[allow(dead_code)] // Drawn as §5.14 has it. No toast of the app only informs yet.
     Info,
-    #[allow(dead_code)] // For the format sheet: another quality was taken.
+    #[allow(dead_code)] // As above. None warns yet.
     Warning,
     /// Stays until it is closed.
     Error,
@@ -79,7 +79,7 @@ impl Toast {
     }
 
     /// One thing to do about it: "Undo", "Show". It closes the toast.
-    #[allow(dead_code)] // For the format sheet: "Show" the new downloads.
+    #[allow(dead_code)] // As above. None has something to do about it yet.
     pub(crate) fn action(
         mut self,
         label: impl Into<SharedString>,

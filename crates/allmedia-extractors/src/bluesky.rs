@@ -312,6 +312,7 @@ fn from_post(
                 .into_iter()
                 .map(|url| PlaylistEntry::Url { url })
                 .collect(),
+            left_out: vec![],
         }))));
     }
 

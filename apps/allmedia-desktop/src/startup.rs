@@ -16,6 +16,7 @@ use tracing::error;
 
 use crate::{
     APP_ID, APP_NAME, Quit, follow_appearance, log, paths,
+    refused::not_added,
     theme::{
         self, BUTTON_MIN_W, CONTROL_LG, DIALOG_W, FeaturesExt, KeyboardNav, SP_8, SP_12, SP_20,
         TEXT_LG, TEXT_MD, TEXT_SM, TextExt, Theme, ThemeChoice,
@@ -81,13 +82,8 @@ impl Failure {
 
     /// The running app has not taken the links. `why` is a sentence.
     pub(crate) fn not_added(links: usize, why: impl Into<String>, error: Option<String>) -> Self {
-        let title = if links == 1 {
-            "The link wasn’t added"
-        } else {
-            "The links weren’t added"
-        };
         Self {
-            title: title.to_owned(),
+            title: not_added(links, links),
             sentence: why.into(),
             folder: None,
             error,
@@ -391,10 +387,7 @@ mod tests {
         );
         assert_eq!(
             titles(2),
-            [
-                "The links weren’t added",
-                "The links may not have been added"
-            ]
+            ["2 links weren’t added", "The links may not have been added"]
         );
     }
 

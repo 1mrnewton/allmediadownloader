@@ -416,6 +416,7 @@ fn from_release(page: &Url, project: &str, release: &Value) -> Result<Extraction
                     .into_iter()
                     .map(|f| PlaylistEntry::Url { url: f.url })
                     .collect(),
+                left_out: vec![],
             }))
         }
     }

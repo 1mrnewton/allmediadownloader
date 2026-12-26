@@ -224,6 +224,7 @@ impl Row {
         Some(failures::sentence(
             details.failure,
             &details.facts,
+            &self.job.url,
             host.as_deref(),
             folder,
         ))
@@ -413,6 +414,21 @@ pub(super) const SEPARATOR: &str = " · ";
 pub(super) fn looks_like_link(text: &str) -> bool {
     let text = text.trim_start();
     text.contains("://") || text.starts_with("magnet:")
+}
+
+/// The links in a text that was typed or pasted, which stand between spaces
+/// or on lines of their own. Whatever stands between them is given to the core
+/// as well: it may have been meant as one. A text without a link in it is one
+/// thing that is none.
+pub(super) fn links_in(text: &str) -> Vec<&str> {
+    if looks_like_link(text) {
+        text.split_whitespace().collect()
+    } else {
+        Some(text.trim())
+            .filter(|text| !text.is_empty())
+            .into_iter()
+            .collect()
+    }
 }
 
 /// What a row's bar shows.
@@ -846,6 +862,16 @@ fn ids_of(rows: &[&Row]) -> Vec<JobId> {
     rows.iter().map(|row| row.job.id).collect()
 }
 
+/// Where a download stands among the others, the oldest first: where the core
+/// lists it after the next start too. The items of a list are in the place of
+/// the link that led to them, and in the order they have there.
+fn place_of(job: &JobView) -> (i64, JobId, &[usize]) {
+    let list = job.details.playlist.as_ref();
+    let link = list.and_then(|list| list.root).unwrap_or(job.id);
+    let path = list.map_or(&[][..], |list| &list.path);
+    (job.created_at, link, path)
+}
+
 /// Whether the window has the core's list. Without it there are no rows, and
 /// that says nothing about what there is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -945,7 +971,13 @@ impl Downloads {
         match event {
             CoreEvent::Added(job) => match self.position(job.id) {
                 Some(i) => self.rows[i].set_job(job),
-                None => self.rows.push(Row::told(job)),
+                None => {
+                    // At the end, or in the middle for the items of a list.
+                    let place = place_of(&job);
+                    let before = self.rows.iter().rposition(|r| place_of(&r.job) <= place);
+                    let at = before.map_or(0, |i| i + 1);
+                    self.rows.insert(at, Row::told(job));
+                }
             },
             CoreEvent::Changed(job) => {
                 if let Some(i) = self.position(job.id) {
@@ -2207,6 +2239,39 @@ mod tests {
         assert!(!list.any_can_pause() && list.any_can_resume());
     }
 
+    /// Two links that were added in the same moment, and one before them.
+    #[test]
+    fn the_items_of_a_list_take_the_place_of_its_link() {
+        let at = |created_at| JobView {
+            created_at,
+            ..job(JobState::Queued)
+        };
+        let item = |link: &JobView, path: &[usize]| {
+            let mut item = at(link.created_at);
+            let mut place = allmedia_core::PlaylistPlace::default();
+            (place.root, place.path) = (Some(link.id), path.to_vec());
+            item.details.playlist = Some(place);
+            item
+        };
+        let (old, first, second) = (at(1), at(7), at(7));
+        let items = [&[0][..], &[1, 0], &[1, 1], &[2]].map(|path| item(&first, path));
+        let mut list = Downloads::default();
+        list.reset(vec![old.clone(), first.clone(), second.clone()]);
+        // The core tells of a list in a list last.
+        for item in [&items[0], &items[3], &items[1], &items[2]] {
+            assert!(list.apply(CoreEvent::Added(item.clone())));
+        }
+        assert!(list.apply(CoreEvent::Removed(first.id)));
+        let ids = |jobs: &[&JobView]| jobs.iter().map(|job| job.id).collect::<Vec<_>>();
+        let rows: Vec<JobId> = list.rows().iter().map(|row| row.job.id).collect();
+        let [a, b, c, d] = &items;
+        assert_eq!(rows, ids(&[&old, a, b, c, d, &second]));
+        // The next link is the newest.
+        let next = at(7);
+        list.apply(CoreEvent::Added(next.clone()));
+        assert_eq!(list.order(Filter::All)[0], next.id);
+    }
+
     #[test]
     fn a_download_that_waits_for_its_quality_is_not_a_paused_one() {
         let mut list = Downloads::default();
@@ -2488,6 +2553,26 @@ mod tests {
         assert!(!looks_like_link(""));
         assert!(!looks_like_link("example"));
         assert!(!looks_like_link("a video about magnets"));
+    }
+
+    #[test]
+    fn links_are_told_apart_by_the_space_between_them() {
+        let one = "https://example.com/1.zip";
+        for (text, links) in [
+            (one, &[one][..]),
+            ("  https://example.com/1.zip\n", &[one]),
+            (
+                "https://example.com/1.zip magnet:?xt=a\r\n\n\tnotalink",
+                &[one, "magnet:?xt=a", "notalink"],
+            ),
+            ("See https://example.com/1.zip", &["See", one]),
+            // Nothing in it could be one, so nothing in it was meant as one.
+            ("a video about magnets", &["a video about magnets"]),
+            (" example ", &["example"]),
+            (" \n", &[]),
+        ] {
+            assert_eq!(links_in(text), links, "{text:?}");
+        }
     }
 
     #[test]
