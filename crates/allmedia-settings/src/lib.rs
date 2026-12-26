@@ -1,4 +1,17 @@
-//! The app's settings as plain data, and the rules that belong to them.
+//! The app's settings as plain data, and the rules that belong to them. There
+//! is no I/O here, no clock and no state.
+//!
+//! - [`Settings`] holds every setting as a field of [`Values`]. It is changed
+//!   by one [`Change`] at a time, which is checked, and it is written and read
+//!   as JSON.
+//! - [`Category`] says which files go to which folder, and [`category_of`]
+//!   which one counts. [`read_name`], [`read_types`] and [`read_sites`] read
+//!   what a user types.
+//! - [`Slot`] is a time at which downloads run. [`slot_at`] says what counts at
+//!   a [`Moment`], and [`next_change`] for how long.
+//!
+//! The README has an example, the form of the JSON and what a caller of the
+//! schedule has to do about summer time.
 
 #![warn(missing_docs)]
 
@@ -21,3 +34,8 @@ pub use values::{
     AskQuality, CONNECTIONS, Change, DOWNLOADS_AT_ONCE, Density, Field, LINES, Limit,
     MAX_CATEGORIES, MAX_TIMES, OnClose, Quality, SPEED, ThemeChoice, Values, WhenAllDone, WhenDone,
 };
+
+/// The example in the README is compiled and run with the doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}

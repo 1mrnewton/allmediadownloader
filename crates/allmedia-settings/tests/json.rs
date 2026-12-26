@@ -88,6 +88,15 @@ fn the_form_is_this_one() {
 }
 
 #[test]
+fn the_form_in_the_readme_is_read() {
+    let readme = include_str!("../README.md");
+    let json = readme.split("```json\n").nth(1).unwrap();
+    let settings = read(json.split("```").next().unwrap());
+    assert_eq!(settings.default_quality, Quality::UpTo(1080));
+    assert_eq!((settings.times.len(), settings.categories.len()), (1, 1));
+}
+
+#[test]
 fn each_quality_has_a_form() {
     for (quality, json) in [
         (Quality::Best, r#""best""#),
