@@ -258,6 +258,28 @@ describe("three videos, one after the other in one player", () => {
   });
 });
 
+test("a feed whose numbers get shorter goes on to the next video", async () => {
+  for (const ids of [["105", "99"], ["1234", "99"], ["1001", "998"], ["101", "100", "99"]]) {
+    for (const gap of [SOON, 4000, ...GAPS.slice(1)]) {
+      const bare = ids.map((id) => `/hls/${id}.m3u8`);
+      expect(await play(bare, ...ids.map(() => gap))).toEqual([ids.length, HOME + bare.at(-1)]);
+      // The same with masters, each with a quality in a folder elsewhere or below.
+      for (const folder of ["/hls/", "/m/"]) {
+        const urls = ids.flatMap((id) => [`/m/${id}.m3u8`, `${folder}${id}/720p.m3u8`]);
+        const gaps = ids.flatMap(() => [SOON, gap]);
+        expect((await play(urls, ...gaps))[1]).toBe(HOME + urls.at(-2));
+      }
+    }
+  }
+});
+
+test("a single digit beside a longer number is a quality of it", async () => {
+  for (const counts of [["0", "1", "2"], ["3", "1"], ["01", "02"], ["f1", "f2", "a1"]]) {
+    const urls = ["1234", ...counts].map((name) => `/hls/${name}.m3u8`);
+    expect((await play(urls, SOON, SOON, SOON))[1]).toBe(HOME + urls[0]);
+  }
+});
+
 test("a master on another host is a second video, also below a version's folder", async () => {
   for (const second of [`${EDGE}/v/8/master.m3u8`, `${EDGE}/api/v2/master.m3u8`]) {
     for (const gap of GAPS) expect(await play(["/v/7/master.m3u8", second], gap)).toEqual([2, second]);

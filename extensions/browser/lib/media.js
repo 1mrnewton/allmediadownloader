@@ -197,6 +197,8 @@ const TRACK = /^(?:audio|video|subs?|subtitles|captions|chunklist|media)$/;
 /** Words that name no video. */
 const PLAIN = /^(?:index|playlist|main|stream|video|variant|level|out|output|live|hls|prog)$/;
 const COUNT = /^[af]?\d{1,2}$/;
+/** Such a count can only be that of the qualities, and not the number of a video. */
+const INDEX = /^(?:0?\d|[af]\d{1,2})$/;
 /** Words that only count or number something: "1", "b2", "a", "5678". */
 const NUMBER = /^(?:[a-z]?\d+|[a-z])$/;
 /** Such as "a81f": a short id. */
@@ -471,7 +473,9 @@ export function goesBefore(entry, later) {
   const [first, other] = [place(entry.url), place(later.url)];
   if (!soonAfter(entry, later.at) || isVariant(first) || isMaster(other)) return false;
   const alike = (text) => text.replace(/\d+/g, "0");
-  if (COUNT.test(other.name) && !COUNT.test(first.name)) return true;
+  // "0" beside "1234" is a quality of it, but "99" beside "105" may as well be the next video.
+  const isCount = COUNT.test(other.name) && !COUNT.test(first.name);
+  if (isCount && (INDEX.test(other.name) || other.folder !== first.folder)) return true;
   return saysVariant(other.name) || saysVariant(other.inside ?? "") || alike(first.name) !== alike(other.name);
 }
 
