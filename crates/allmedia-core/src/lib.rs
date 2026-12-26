@@ -102,9 +102,10 @@ pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
 pub use media::Inspection;
 pub use meta::FormatPick;
 pub use ranges::JobRange;
+use source::raised;
 use tokio::{
     runtime::Runtime,
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
 };
 
 /// How the core is set up. Built by the app from its config/paths.
@@ -474,10 +475,13 @@ impl Core {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(4096);
         let actor = actor::Actor::load(config, events.clone()).await?;
+        let closing = actor.closing();
         tokio::spawn(actor.run(cmd_rx));
         Ok(CoreHandle {
             tx: cmd_tx,
             events,
+            closing,
+            timer: tokio::runtime::Handle::current(),
             runtime: None,
         })
     }
@@ -501,9 +505,22 @@ impl Drop for RuntimeGuard {
 pub struct CoreHandle {
     tx: mpsc::UnboundedSender<Command>,
     events: broadcast::Sender<CoreEvent>,
+    /// Raised by the first call of [`CoreHandle::shutdown`], for the actor
+    /// may be busy at that moment.
+    closing: watch::Sender<bool>,
+    /// Where the core runs: a UI may ask from a thread without a timer.
+    timer: tokio::runtime::Handle,
     runtime: Option<Arc<RuntimeGuard>>,
 }
 
+/// How long an answer may take once the core is being shut down. It writes
+/// what is unsaved then, and hears nothing while the disk or another program
+/// makes it wait.
+const LAST_ANSWER: Duration = Duration::from_millis(500);
+
+/// Every call but the first [`CoreHandle::shutdown`] ends promptly once that
+/// has been called, with [`CoreError::Shutdown`] if there is no answer. What
+/// was asked for right before may be done all the same.
 impl CoreHandle {
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.events.subscribe()
@@ -513,9 +530,30 @@ impl CoreHandle {
         &self,
         make: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, CoreError> {
+        let answer = self.send(make)?;
+        tokio::select! {
+            biased;
+            answer = answer => answer.map_err(|_| CoreError::Shutdown),
+            () = self.no_answer() => Err(CoreError::Shutdown),
+        }
+    }
+
+    fn send<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<oneshot::Receiver<T>, CoreError> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(make(tx)).map_err(|_| CoreError::Shutdown)?;
-        rx.await.map_err(|_| CoreError::Shutdown)
+        Ok(rx)
+    }
+
+    /// Ends a while after the core has begun to shut down.
+    async fn no_answer(&self) {
+        raised(&mut self.closing.subscribe()).await;
+        // It ends at once where the runtime is gone.
+        let _ = (self.timer)
+            .spawn(async { tokio::time::sleep(LAST_ANSWER).await })
+            .await;
     }
 
     /// Adds a download. It starts when a queue slot is free.
@@ -673,7 +711,15 @@ impl CoreHandle {
     /// same and this answers [`CoreError::NotSaved`]: at the next start some
     /// downloads may be as they were before their last change.
     /// [`CoreError::Shutdown`]: the core had stopped before.
+    ///
+    /// Only the first call waits for as long as that takes. One that is made
+    /// while the core is stopping has the same answer if it comes soon, and
+    /// else [`CoreError::Shutdown`], which does not say that all is saved.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
-        self.ask(Command::Shutdown).await?
+        if self.closing.send_replace(true) {
+            return self.ask(Command::Shutdown).await?;
+        }
+        let answer = self.send(Command::Shutdown)?;
+        answer.await.map_err(|_| CoreError::Shutdown)?
     }
 }

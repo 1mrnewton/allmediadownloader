@@ -295,6 +295,12 @@ async fn a_disk_without_room_says_how_much_is_missing() {
         assert_eq!(s.files(), [""; 0]);
         s.restart().await;
     }
+    // Nor does a server that sends the file only as a whole.
+    s.server.state.ranges.store(false, Ordering::SeqCst);
+    s.core.resume(id).await.unwrap();
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    assert_eq!(s.files(), [""; 0]);
+    s.server.state.ranges.store(true, Ordering::SeqCst);
     // With room again it is history.
     s.server.state.announced_len.store(0, Ordering::SeqCst);
     assert!(s.completes(id).await == *s.server.body);

@@ -887,6 +887,52 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_chosen_by_its_id_says_why_whatever_else_there_is() {
+        let kit = Kit::of_test(false);
+        let ts = Pieces::In(Some(Container::Ts));
+        let drm = Pieces::No(ExtractError::Drm.into());
+        let live = Pieces::No(Failure::new(FailureKind::Unsupported, "a live stream"));
+        let stream = |kind| hls("s", kind, Some(720));
+        for (stream, pieces, kind) in [
+            (
+                stream(FormatKind::Muxed),
+                Some(&ts),
+                FailureKind::NeedsFfmpeg,
+            ),
+            (
+                stream(FormatKind::VideoOnly),
+                Some(&ts),
+                FailureKind::NeedsFfmpeg,
+            ),
+            (stream(FormatKind::Muxed), Some(&drm), FailureKind::Drm),
+            (
+                stream(FormatKind::VideoOnly),
+                Some(&live),
+                FailureKind::Unsupported,
+            ),
+            (whole("s"), None, FailureKind::NeedsStreams),
+        ] {
+            let mut playlists = Playlists::default();
+            if let Some(pieces) = pieces {
+                playlists.add(&stream, pieces.clone());
+            }
+            let alone = vec![stream.clone()];
+            let with_file = vec![stream.clone(), file("mp4", 360)];
+            let with_all = vec![stream, file("mp4", 360), video("v", 720), sound("a")];
+            for formats in [alone, with_file, with_all] {
+                let page = info(formats);
+                let offered = Offered::new(&page, &kit, &playlists);
+                let by_selector = offered.pick(&Selector::parse("s").unwrap()).unwrap_err();
+                let Err(CoreError::Failed(by_id)) = offered.chosen(vec!["s".into()]) else {
+                    panic!("{kind:?} was taken");
+                };
+                assert_eq!(by_selector.kind, kind, "{by_selector}");
+                assert_eq!(by_id, by_selector);
+            }
+        }
+    }
+
+    #[test]
     fn what_cannot_be_chosen_says_why() {
         let mut protected = info(vec![file("720", 720)]);
         protected.drm = true;

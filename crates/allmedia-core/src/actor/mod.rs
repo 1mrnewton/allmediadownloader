@@ -255,8 +255,9 @@ pub(crate) struct Actor {
     grace: Duration,
     /// What the database lacks because writing it failed.
     unsaved: Unsaved,
-    /// Raised when a shutdown begins, for the looks at links that belong to
-    /// no job ([`Actor::inspect`]).
+    /// Raised when a shutdown is asked for: it ends the looks at links that
+    /// belong to no job ([`Actor::inspect`]), and the waiting for answers
+    /// ([`crate::CoreHandle`]).
     closing: watch::Sender<bool>,
     done: bool,
 }
@@ -363,6 +364,10 @@ impl Actor {
             }
         }
         Ok(actor)
+    }
+
+    pub(crate) fn closing(&self) -> watch::Sender<bool> {
+        self.closing.clone()
     }
 
     pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -1104,6 +1109,8 @@ mod tests {
         let handle = CoreHandle {
             tx,
             events: actor.events.clone(),
+            closing: actor.closing(),
+            timer: tokio::runtime::Handle::current(),
             runtime: None,
         };
         let core = tokio::spawn(actor.run(commands));
