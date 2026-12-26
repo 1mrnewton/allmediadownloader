@@ -350,6 +350,96 @@ fn sound_tracks_with_one_name() {
     assert_eq!(notes, ["English, a3", "English, a2", "English, a1"]);
 }
 
+/// Only the worse of two tracks says how good it is. The selector must not
+/// take it for that.
+#[test]
+fn a_track_that_states_its_bitrate_is_no_better_for_it() {
+    let master = |lo: [&str; 3], hi: [&str; 3]| {
+        let track = |[group, name, link]: [&str; 3]| {
+            format!(
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{group}\",LANGUAGE=\"en\",{name},\
+                 AUTOSELECT=YES,URI=\"{link}\"\n"
+            )
+        };
+        let video = |height: u32, kbps: u32, group: &str| {
+            format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={kbps}000,RESOLUTION=640x{height},\
+                 CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"{group}\"\nv{height}.m3u8\n"
+            )
+        };
+        let tracks = track(lo) + &track(hi);
+        format!("#EXTM3U\n{tracks}") + &video(360, 900, lo[0]) + &video(1080, 5000, hi[0])
+    };
+    let en = "NAME=\"English\"";
+    let (stereo, surround) = (
+        "NAME=\"English 128k\",CHANNELS=\"2\"",
+        "NAME=\"English\",CHANNELS=\"6\"",
+    );
+    for (lo, hi, notes) in [
+        // 48k may be a sampling rate.
+        (
+            ["lo", en, "audio_32k.m3u8"],
+            ["hi", en, "audio_48k.m3u8"],
+            ["English, 32 kbit/s", "English"],
+        ),
+        (
+            ["audio-32k", en, "a.m3u8"],
+            ["audio-48k", en, "b.m3u8"],
+            ["English, 32 kbit/s", "English"],
+        ),
+        (
+            ["lo", en, "audio_64k.m3u8"],
+            ["hi", en, "audio_hq.m3u8"],
+            ["English, 64 kbit/s", "English"],
+        ),
+        (
+            ["lo", en, "mp4a/64000/a.m3u8"],
+            ["hi", en, "mp4a/hq/a.m3u8"],
+            ["English, 64 kbit/s", "English"],
+        ),
+        (
+            ["lo", stereo, "a.m3u8"],
+            ["hi", surround, "b.m3u8"],
+            ["English 128k, stereo", "English, 5.1"],
+        ),
+    ] {
+        // In either order.
+        let text = master(lo, hi);
+        let (first, second) = text.split_once("\n").expect("lines");
+        let mut lines: Vec<_> = second.lines().collect();
+        lines.swap(0, 1);
+        let turned = format!("{first}\n{}\n", lines.join("\n"));
+        for text in [text, turned] {
+            let formats = hls(&text);
+            let tracks = sounds(&formats);
+            assert!(tracks.iter().all(|(_, rate, ..)| rate.is_none()));
+            let got: Vec<_> = tracks.iter().map(|track| track.3).collect();
+            assert_eq!(got, notes);
+            let path = format!("/show/{}", hi[2]);
+            for selector in ["ba", "bv+ba", "bv*+ba/b/bv", "ba[language=en]"] {
+                let picked = Selector::parse(selector).expect("ok");
+                let (Some(Selection::Single(sound)) | Some(Selection::Merge { audio: sound, .. })) =
+                    picked.select(&formats, Some(60_000))
+                else {
+                    panic!("{selector}");
+                };
+                assert_eq!(sound.url.path(), path, "{selector}");
+            }
+        }
+    }
+
+    // Where both state one, it decides.
+    let text = master(["lo", en, "audio_192k.m3u8"], ["hi", en, "audio_96k.m3u8"]);
+    let formats = hls(&text);
+    let rates: Vec<_> = sounds(&formats).iter().map(|track| track.1).collect();
+    assert_eq!(rates, [Some(192), Some(96)]);
+    let best = Selector::parse("ba").expect("ok");
+    assert!(matches!(
+        best.select(&formats, None),
+        Some(Selection::Single(sound)) if sound.tbr_kbps == Some(192)
+    ));
+}
+
 #[test]
 fn channels_of_a_dash_manifest() {
     let one = |id: &str, codec: &str, channels: &str| {

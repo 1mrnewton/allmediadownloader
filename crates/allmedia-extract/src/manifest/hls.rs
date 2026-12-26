@@ -437,6 +437,38 @@ mod tests {
         assert_eq!(rates, [Some(64), Some(128), Some(192)]);
     }
 
+    /// The tracks of a dub are compared among themselves, for whoever asks for
+    /// its language.
+    #[test]
+    fn a_dub_whose_tracks_state_only_one_bitrate() {
+        let group = |id: &str, text: String| text.replace("\"a\"", &format!("\"{id}\""));
+        let two = |lo: &str, hi: &str| {
+            let tracks = |main: &str, dub: &str| {
+                sound(&format!("NAME=\"Main\",LANGUAGE=\"en\",DEFAULT=YES,{main}"))
+                    + &sound(&format!("NAME=\"Dub\",LANGUAGE=\"es\",{dub}"))
+            };
+            [
+                group("lo", tracks("URI=\"audio_64k\"", lo)),
+                group("hi", tracks("URI=\"audio_128k\"", hi)),
+                group("lo", variant("BANDWIDTH=900000,AUDIO=\"a\"", "v")),
+                group("hi", variant("BANDWIDTH=2000000,AUDIO=\"a\"", "w")),
+            ]
+            .concat()
+        };
+        let formats = list(&two("URI=\"es_audio_32k\"", "URI=\"es\""));
+        let shown = formats[2..].iter().map(|f| (f.url.path(), f.tbr_kbps));
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [
+                ("/show/es_audio_32k", None),
+                ("/show/es", None),
+                ("/show/audio_64k", Some(64)),
+                ("/show/audio_128k", Some(128)),
+            ]
+        );
+        assert_eq!(notes(&formats[2..4]), ["Dub, 32 kbit/s", "Dub"]);
+    }
+
     #[test]
     fn ids_of_sound_tracks() {
         for (attributes, want) in [

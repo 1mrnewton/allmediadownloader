@@ -161,23 +161,52 @@ fn words(text: &str) -> Vec<(usize, &str)> {
 }
 
 /// Keeps a track from being taken for its bitrate alone. The selector prefers
-/// the track with more bits, and here only some tracks may state theirs: a
-/// dub that does would win over the main track that does not. So a rate that
-/// is higher than any of the main track's language moves into the note.
+/// the track with more bits and counts one that states none as nothing, and
+/// here only some tracks may state theirs. So a rate moves into the note where
+/// it would win over
+///
+/// - the main track, for a dub or a comment;
+/// - a track like it, of the same language and as much recommended, that says
+///   nothing: that one may well be the better of the two.
+///
+/// It is the same among the tracks of each language, which can be asked for.
 pub(super) fn keep_the_main_track(sounds: &mut [Candidate]) {
-    let Some(main) = sounds.iter().rev().max_by_key(|sound| sound.rank()) else {
+    let mut languages: HashMap<_, Vec<usize>> = HashMap::new();
+    for (at, sound) in sounds.iter().enumerate() {
+        let language = sound.format.language.clone();
+        languages.entry(language).or_default().push(at);
+    }
+    for alike in languages.values() {
+        keep_the_main_of(sounds, alike);
+    }
+    let all: Vec<usize> = (0..sounds.len()).collect();
+    keep_the_main_of(sounds, &all);
+}
+
+/// [`keep_the_main_track`] among the tracks at these places.
+fn keep_the_main_of(sounds: &mut [Candidate], places: &[usize]) {
+    let these = || places.iter().map(|at| &sounds[*at]);
+    // Of equals the first, as in the finished list.
+    let Some(main) = these().rev().max_by_key(|sound| sound.rank()) else {
         return;
     };
-    let (preference, language) = (main.preference, main.format.language.clone());
-    let is_main =
-        |sound: &Candidate| sound.preference == preference && sound.format.language == language;
-    let rates = sounds.iter().filter(|sound| is_main(sound));
-    let highest = rates.filter_map(|sound| sound.format.tbr_kbps).max();
-    for sound in sounds.iter_mut().filter(|sound| !is_main(sound)) {
-        if sound.format.tbr_kbps > highest {
-            let rate = sound.format.tbr_kbps.take();
-            let rate = rate.map(|kbps| format!("{kbps} kbit/s"));
-            sound.format.note = joined_note([sound.format.note.as_deref(), rate.as_deref()]);
+    let is_like_main = |sound: &&Candidate| {
+        sound.preference == main.preference && sound.format.language == main.format.language
+    };
+    let rates: Option<Vec<u32>> = these()
+        .filter(is_like_main)
+        .map(|sound| sound.format.tbr_kbps)
+        .collect();
+    // Nothing to compare with if one of them doesn't say.
+    let highest = rates.and_then(|rates| rates.into_iter().max());
+    for at in places {
+        let format = &mut sounds[*at].format;
+        if format.tbr_kbps > highest
+            && let Some(kbps) = format.tbr_kbps.take()
+        {
+            let is_said = format.note.as_deref().and_then(with_unit) == Some(kbps);
+            let rate = (!is_said).then(|| format!("{kbps} kbit/s"));
+            format.note = joined_note([format.note.as_deref(), rate.as_deref()]);
         }
     }
 }
