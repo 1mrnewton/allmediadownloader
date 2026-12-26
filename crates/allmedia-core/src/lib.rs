@@ -23,10 +23,11 @@
 //! Until then its parts are in a folder `.amd-<job>` beside that file.
 //!
 //! The format is picked by the job's own selector ([`AddRequest::format`])
-//! or by the default quality in the settings. The first pick stays with the job: a
-//! resume, a restart of the app and a refreshed link all take the same
-//! format again (or the same two), and a job whose format the page no longer offers fails
-//! ([`FailureKind::FormatGone`]) instead of quietly taking another.
+//! or by the default quality in the settings. The first pick stays with the
+//! job: a resume, a restart of the app and a refreshed link all take the same
+//! format again (or the same two), and a job whose format the page no longer
+//! offers fails ([`FailureKind::FormatGone`]) instead of quietly taking
+//! another.
 //!
 //! Download links found on a page expire. When a server refuses one in the
 //! middle of a download, the page is looked at again and the download goes
@@ -195,9 +196,9 @@ pub struct CoreConfig {
     pub media: Option<MediaRouter>,
 }
 
-/// What [`Quality::Best`], the default quality, takes: the best video with the best sound, joined if the
-/// site serves them apart, else the best file with both, else the best
-/// audio.
+/// What [`Quality::Best`], the default quality, takes: the best video with
+/// the best sound, joined if the site serves them apart, else the best file
+/// with both, else the best audio.
 ///
 /// Which formats count is decided by what can be downloaded here. What no
 /// media backend can put together is passed over for the next best, so the
@@ -274,8 +275,8 @@ pub struct AddRequest {
     pub paused: bool,
     /// Which format to download when the link is a page with media, in the
     /// selector language of [`allmedia_extract::Selector`]. `None` uses the
-    /// default quality ([`settings::Values::default_quality`]). The format chosen at the
-    /// first look at the page stays the job's format for good.
+    /// default quality ([`settings::Values::default_quality`]). The format
+    /// chosen at the first look at the page stays the job's for good.
     pub format: Option<String>,
     /// Read the link and let the user choose before anything is downloaded:
     /// always, never, or [as the user has set it](Ask::AsSet).

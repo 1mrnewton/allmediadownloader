@@ -21,8 +21,8 @@ pub enum CoreError {
         scheme: &'static str,
     },
     /// [`crate::CoreConfig::format`], [`crate::AddRequest::format`], a
-    /// [`crate::Quality::Selector`] or a [`crate::Choice`] isn't a valid selector, or a choice names a format
-    /// the job doesn't have.
+    /// [`crate::Quality::Selector`] or a [`crate::Choice`] isn't a valid
+    /// selector, or a choice names a format the job doesn't have.
     InvalidFormat(String),
     /// A [`crate::Choice::Items`] names no item, or one that the list
     /// doesn't have.

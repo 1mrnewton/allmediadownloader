@@ -51,8 +51,9 @@
 //!    `cannot_offer` when its page can't be read again; whatever resumes
 //!    jobs leaves it alone.
 //! 10. Jobs that took the place of another, or came by the hundred, are
-//!     told to the UIs little by little (`announce_news`). Until its `Added` was sent (`is_told`), a job
-//!     sends no other event but `Removed`.
+//!     told to the UIs little by little (`announce_news`). Until its
+//!     `Added` was sent (`is_told`), a job sends no other event but
+//!     `Removed`.
 
 mod expand;
 mod jobs;
