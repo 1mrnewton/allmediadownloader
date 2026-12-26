@@ -184,5 +184,3 @@ footer: 281 222 558 57
 change: 442 239 67 24
 cancel: 637 235 81 32
 primary: 726 235 97 32
-  left: 186
- right: 0
