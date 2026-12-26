@@ -8,6 +8,7 @@ mod https;
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 use allmedia_engine::{DownloadOptions, DownloadRequest, Engine, UrlSource};
@@ -29,17 +30,30 @@ fn net(server: &Server) -> Net {
 
 /// Downloads `path` on eight connections and compares it with the original.
 async fn download(server: &Server, path: &str, original: &[u8]) {
+    let options = DownloadOptions {
+        max_retries: 0,
+        ..DownloadOptions::default()
+    };
+    download_with(&net(server), options, server, path, original).await;
+}
+
+async fn download_with(
+    net: &Net,
+    options: DownloadOptions,
+    server: &Server,
+    path: &str,
+    original: &[u8],
+) {
     let name = format!("http2-{}.bin", server.base.port().unwrap());
     let dest = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let source = UrlSource::new(server.base.join(path).unwrap());
     let mut request = DownloadRequest::new(Arc::new(source), &dest);
     request.options = DownloadOptions {
         connections: 8,
-        max_retries: 0,
         replace: true,
-        ..DownloadOptions::default()
+        ..options
     };
-    let done = Engine::new(net(server)).start(request).wait().await;
+    let done = Engine::new(net.clone()).start(request).wait().await;
     let saved = std::fs::read(&dest);
     let _ = std::fs::remove_file(&dest);
     done.unwrap();
@@ -116,6 +130,33 @@ async fn a_server_with_http2_only_is_downloaded_from() {
         let connections = server.state.connections.load(Ordering::SeqCst) - before;
         assert_eq!(connections, 2);
     }
+}
+
+/// The connection from the first look at a file is the only one there is. It
+/// must be the one that brings the file.
+#[tokio::test]
+async fn a_server_with_http1_only_that_allows_one_connection_is_downloaded_from() {
+    let original = Arc::new(body(8 * MIB));
+    let server = serve(Speaks::Http1, original.clone()).await;
+    server.state.most_open.store(1, Ordering::SeqCst);
+    let net = net(&server);
+    let get = |range: &str| {
+        let request = net.get(server.base.clone());
+        request.header("Range", range).build().unwrap()
+    };
+    for options in [SendOptions::new().file(), SendOptions::new().file_part()] {
+        let reply = net.send_with(get("bytes=0-0"), &options).await.unwrap();
+        assert_eq!(reply.bytes().await.unwrap().len(), 1);
+    }
+    assert_eq!(server.state.refused.load(Ordering::SeqCst), 0);
+
+    // Eight want one. Those it has no room for are turned away until there is.
+    let options = DownloadOptions {
+        max_retries: 500,
+        retry_delay: Duration::from_millis(5),
+        ..DownloadOptions::default()
+    };
+    download_with(&net, options, &server, "/f", &original).await;
 }
 
 #[tokio::test]

@@ -1,8 +1,7 @@
 use std::{
-    collections::HashMap,
     fmt,
     net::IpAddr,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -13,7 +12,7 @@ use reqwest::{
     header::{CONTENT_TYPE, HeaderMap},
 };
 use tracing::{debug, warn};
-use url::{Origin, Url};
+use url::Url;
 
 use crate::{
     HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, SendOptions, address,
@@ -24,6 +23,7 @@ use crate::{
     proxy::Proxies,
     redirect::{self, Kept},
     retry::retry_after,
+    versions::Versions,
 };
 
 /// The shared HTTP client. Cheap to clone; clones share connections and limits.
@@ -293,17 +293,22 @@ impl Net {
             let reply = redirect::execute(client, request, followed).await;
             reply.map_err(|e| self.transport_error(e))
         };
+        let versions = &self.files.versions;
         let origin = match kind {
             Kind::Page => return send(&self.client, request).await,
-            // Only `https` leads to HTTP/2, so there a request has a
-            // connection of its own in any case.
-            Kind::FilePart if request.url().scheme() == "https" => request.url().origin(),
-            Kind::File | Kind::FilePart => return send(self.files.whole()?, request).await,
+            Kind::File | Kind::FilePart => request.url().origin(),
         };
-        let known = self.files.has_http1(&origin);
-        if known == Some(false) {
-            return send(self.files.whole()?, request).await;
+        // Only `https` leads to HTTP/2, so elsewhere a request has a
+        // connection of its own in any case.
+        let is_https = request.url().scheme() == "https";
+        if kind == Kind::File || !is_https || !versions.is_worth_insisting(&origin) {
+            let reply = send(self.files.whole()?, request).await?;
+            if is_https {
+                versions.chose(origin, reply.version());
+            }
+            return Ok(reply);
         }
+
         let again = Kept::of(&request);
         let method = request.method().clone();
         let reply = send(self.files.part()?, request).await;
@@ -316,22 +321,22 @@ impl Net {
         };
         if !refused {
             if reply.is_ok() {
-                self.files.note(origin, true);
+                versions.answers_http1(origin, true);
             }
             return reply;
         }
-        let Some(request) = again.again().filter(|_| known.is_none()) else {
+        let Some(request) = again.again() else {
             return reply;
         };
         // The server may have HTTP/2 only. If the second try fails as well,
         // that was not the reason, and the first failure is as good.
         match send(self.files.whole()?, request).await {
             Ok(second) if !refuses_the_version(second.status()) => {
-                let http1 = second.version() != Version::HTTP_2;
-                if !http1 {
+                versions.chose(origin.clone(), second.version());
+                if second.version() == Version::HTTP_2 {
                     debug!(url = %ShortUrl(second.url()), "server has HTTP/2 only");
+                    versions.answers_http1(origin, false);
                 }
-                self.files.note(origin, http1);
                 Ok(second)
             }
             _ => reply,
@@ -379,8 +384,7 @@ struct FileClients {
     config: NetConfig,
     whole: OnceLock<Client>,
     part: OnceLock<Client>,
-    /// Whether a server has HTTP/1.1, for those where that is known.
-    http1: Mutex<HashMap<Origin, bool>>,
+    versions: Versions,
 }
 
 impl FileClients {
@@ -389,7 +393,7 @@ impl FileClients {
             config: config.clone(),
             whole: OnceLock::new(),
             part: OnceLock::new(),
-            http1: Mutex::default(),
+            versions: Versions::default(),
         }
     }
 
@@ -404,16 +408,6 @@ impl FileClients {
         made(&self.part, || {
             Ok(client_builder(&self.config)?.no_gzip().http1_only())
         })
-    }
-
-    fn has_http1(&self, origin: &Origin) -> Option<bool> {
-        let http1 = self.http1.lock().unwrap_or_else(|e| e.into_inner());
-        http1.get(origin).copied()
-    }
-
-    fn note(&self, origin: Origin, has_http1: bool) {
-        let mut http1 = self.http1.lock().unwrap_or_else(|e| e.into_inner());
-        http1.insert(origin, has_http1);
     }
 }
 

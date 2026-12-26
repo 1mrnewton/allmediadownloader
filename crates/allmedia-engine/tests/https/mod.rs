@@ -29,6 +29,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Speaks {
     Both,
+    Http1,
     /// Without HTTP/2 in common there is no secure connection.
     Http2,
     /// Takes the connection and hangs up.
@@ -49,7 +50,13 @@ pub(crate) type Asked = (http::Version, String, Option<String>);
 
 #[derive(Default)]
 pub(crate) struct State {
+    /// Taken ones, not those it hung up on at once.
     pub(crate) connections: AtomicUsize,
+    /// How many are open now, and how many may be. 0: any number.
+    open: AtomicUsize,
+    pub(crate) most_open: AtomicUsize,
+    /// Hung up on at once.
+    pub(crate) refused: AtomicUsize,
     pub(crate) asked: Mutex<Vec<Asked>>,
     /// Requests that wait to be answered.
     waiting: watch::Sender<usize>,
@@ -68,6 +75,7 @@ pub(crate) async fn serve(speaks: Speaks, body: Arc<Vec<u8>>) -> Server {
         .with_single_cert(vec![certificate.clone()], key.into())
         .unwrap();
     config.alpn_protocols = match speaks {
+        Speaks::Http1 => vec![b"http/1.1".to_vec()],
         Speaks::Http2 => vec![b"h2".to_vec()],
         _ => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
     };
@@ -79,9 +87,12 @@ pub(crate) async fn serve(speaks: Speaks, body: Arc<Vec<u8>>) -> Server {
     tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
-            seen.connections.fetch_add(1, Ordering::SeqCst);
+            let Some(open) = Open::take(&seen) else {
+                continue;
+            };
             let (acceptor, state, body) = (acceptor.clone(), seen.clone(), body.clone());
             tokio::spawn(async move {
+                let _open = open;
                 let Ok(socket) = acceptor.accept(socket).await else {
                     return;
                 };
@@ -97,6 +108,30 @@ pub(crate) async fn serve(speaks: Speaks, body: Arc<Vec<u8>>) -> Server {
         base: Url::parse(&base).unwrap(),
         certificate: certificate.to_vec(),
         state,
+    }
+}
+
+/// One connection, for as long as it is open.
+struct Open(Arc<State>);
+
+impl Open {
+    /// `None` if there may be no more. Only the task that accepts connections
+    /// calls this.
+    fn take(state: &Arc<State>) -> Option<Self> {
+        let most = state.most_open.load(Ordering::SeqCst);
+        if most > 0 && state.open.load(Ordering::SeqCst) >= most {
+            state.refused.fetch_add(1, Ordering::SeqCst);
+            return None;
+        }
+        state.connections.fetch_add(1, Ordering::SeqCst);
+        state.open.fetch_add(1, Ordering::SeqCst);
+        Some(Self(state.clone()))
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
