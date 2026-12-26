@@ -2,6 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
+    manifest::no_sound,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
         TITLE_CHARS, ext_from_url, is_media_ext, new_format, new_media, new_thumbnail,
@@ -24,14 +25,6 @@ const VIDEO_BASE: &str = "https://v.redd.it";
 const IMAGE_BASE: &str = "https://i.redd.it";
 /// On the page Reddit shows to networks it doesn't answer.
 const BLOCKED_TEXT: &str = "blocked by network security";
-
-/// The note on the formats of a video whose post is unknown. Only the post
-/// lists the plain files.
-const POST_HAS_FILES: &str = "the post's own link offers files with sound";
-
-/// The note on the formats of a crosspost that only names the video. Reddit
-/// doesn't say which post it was made from.
-const ORIGINAL_HAS_FILES: &str = "crosspost; the original post's link offers files with sound";
 
 /// Reddit posts: hosted videos, GIFs, pictures, galleries and link posts.
 #[derive(Debug, Clone, Copy, Default)]
@@ -210,8 +203,8 @@ async fn read_post(
 
 /// Fetches a hosted video by its own id. Reddit redirects it to its post,
 /// which offers more: the files, the title, the author. If Reddit doesn't say
-/// which post it is, the video's manifests are still there, with a note that
-/// says where the rest is.
+/// which post it is, the video's manifests are still there, with all its
+/// qualities and its sound.
 async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, ExtractError> {
     let base = cx.patches().str(ID, "web_base", WEB_BASE);
     let lookup = address(&format!("{base}/video/{id}"))?;
@@ -229,10 +222,7 @@ async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, Extra
         }
     }
 
-    let mut formats = manifests(id, FormatKind::Muxed, cx.patches());
-    for format in &mut formats {
-        format.note = Some(POST_HAS_FILES.into());
-    }
+    let formats = manifests(id, FormatKind::Muxed, cx.patches());
     let title = format!("Reddit video {id}");
     let mut info = new_media(ID, id, title, link.clone(), formats);
     info.http_headers.extend(media_headers(cx));
@@ -416,8 +406,6 @@ struct Post {
     thumbnails: Vec<Thumbnail>,
     /// The post's own page.
     page: Url,
-    /// Made from another post, which holds the media.
-    crosspost: bool,
 }
 
 impl Post {
@@ -463,6 +451,7 @@ impl Post {
                 title: Some(self.title.clone()),
                 webpage_url: self.page.clone(),
                 entries,
+                left_out: vec![],
             }));
         }
         match entries.pop() {
@@ -478,12 +467,7 @@ impl Post {
             return Ok(self.picture(url));
         }
         if let Some(id) = hosted_video_id(&url) {
-            let mut formats = manifests(&id, FormatKind::Muxed, patches);
-            if self.crosspost {
-                for format in &mut formats {
-                    format.note = Some(ORIGINAL_HAS_FILES.into());
-                }
-            }
+            let formats = manifests(&id, FormatKind::Muxed, patches);
             return Ok(self.single(None, formats));
         }
         let on_reddit = ["reddit.com", "redd.it", "redditmedia.com"]
@@ -571,7 +555,6 @@ fn from_embed(page: &str, patches: &PatchSet) -> Result<Extraction, ExtractError
             .collect(),
         id,
         page: permalink,
-        crosspost: kind == "crosspost",
     };
 
     let mut videos: Vec<_> = players
@@ -631,6 +614,7 @@ fn player_video(post: &Post, player: &html::Tag, patches: &PatchSet) -> Option<M
             height,
             tbr_kbps: small_number(&file["bitrateBps"]).map(|b| b / 1000),
             vcodec: text(&file["videoCodec"]).map(|c| c.to_ascii_lowercase()),
+            note: no_sound(kind),
             ..new_format(id, url, "mp4")
         });
     }
@@ -727,7 +711,6 @@ fn from_json(json: &Value, patches: &PatchSet) -> Result<Extraction, ExtractErro
         thumbnails: thumbnails(&source["preview"]["images"][0]),
         id,
         page,
-        crosspost: !std::ptr::eq(source, data),
     };
 
     if let Some(video) = ["secure_media", "media"]
@@ -789,7 +772,7 @@ fn video_formats(video: &Value) -> Vec<Format> {
             height: size.map(|s| s.1),
             tbr_kbps: small_number(&video["bitrate_kbps"]),
             vcodec: Some("h264".into()),
-            note: (!silent).then(|| "without sound".into()),
+            note: no_sound(FormatKind::VideoOnly),
             ..new_format(format!("fallback-{height}"), url, "mp4")
         });
     }
@@ -853,9 +836,6 @@ fn silent_preview<'a>(post: &'a Value, target: Option<&Url>) -> Option<&'a Value
 fn preview_video(post: &Post, preview: &Value) -> Extraction {
     let mut formats = video_formats(preview);
     formats.retain(|f| f.id.starts_with("fallback"));
-    for f in &mut formats {
-        f.note = None;
-    }
     post.single(preview["duration"].as_f64(), formats)
 }
 
@@ -1007,7 +987,7 @@ mod tests {
         // The post has sound, and this file does not carry it.
         assert_eq!(fallback.kind, FormatKind::VideoOnly);
         assert_eq!(fallback.protocol, Protocol::Http);
-        assert_eq!(fallback.note.as_deref(), Some("without sound"));
+        assert_eq!(fallback.note.as_deref(), Some("no sound"));
         assert_eq!((fallback.width, fallback.height), (Some(1080), Some(1920)));
         assert_eq!(info.formats[1].protocol, Protocol::Hls);
         assert_eq!(info.formats[1].kind, FormatKind::Muxed);
@@ -1025,7 +1005,7 @@ mod tests {
         let info = media(parse(include_str!("../tests/fixtures/reddit-gif.json")).expect("post"));
         assert_eq!(ids(&info), ["fallback-480", "hls", "dash"]);
         assert!(info.formats.iter().all(|f| f.kind == FormatKind::VideoOnly));
-        assert!(info.formats.iter().all(|f| f.note.is_none()));
+        assert_eq!(info.formats[0].note.as_deref(), Some("no sound"));
     }
 
     #[test]
@@ -1042,13 +1022,10 @@ mod tests {
         assert_eq!(ids(&info), ["fallback-720", "hls", "dash"]);
         assert_eq!(info.thumbnails.len(), 1);
 
-        // Where the original only names the video, the note says where the
-        // files are.
+        // Where the original only names the video, its streams are there.
         let json = reply(r#""crosspost_parent_list":[{"url":"https://v.redd.it/vid0example1"}]"#);
         let info = media(parse(&json).expect("post"));
         assert_eq!(ids(&info), ["hls", "dash"]);
-        let noted = |f: &Format| f.note.as_deref() == Some(ORIGINAL_HAS_FILES);
-        assert!(info.formats.iter().all(noted), "{:?}", info.formats);
     }
 
     #[test]
@@ -1180,8 +1157,14 @@ mod tests {
     #[test]
     fn embedded_gif_has_no_sound() {
         let page = EMBED_VIDEO.replace(" autoplay ", " autoplay gif ");
-        let info = media(embed(&page).expect("post"));
-        assert!(info.formats.iter().all(|f| f.kind == FormatKind::VideoOnly));
+        for (page, note) in [(page.as_str(), Some("no sound")), (EMBED_VIDEO, None)] {
+            let info = media(embed(page).expect("post"));
+            let is_silent = |f: &Format| f.kind == FormatKind::VideoOnly;
+            assert!(info.formats.iter().all(|f| is_silent(f) == note.is_some()));
+            let mut files = info.formats.iter().filter(|f| f.id.starts_with("mp4-"));
+            assert!(files.clone().count() > 0);
+            assert!(files.all(|f| f.note.as_deref() == note));
+        }
     }
 
     #[test]
@@ -1211,8 +1194,6 @@ mod tests {
         let info = media(embed(&embed_link("https://v.redd.it/vid0example2")).expect("post"));
         assert_eq!(ids(&info), ["hls", "dash"]);
         assert_eq!(info.formats[0].url.path(), "/vid0example2/HLSPlaylist.m3u8");
-        // Not a crosspost, so there is no other post to point to.
-        assert!(info.formats.iter().all(|f| f.note.is_none()));
 
         let Ok(Extraction::File(file)) = embed(&embed_link("https://i.redd.it/pic0.png")) else {
             panic!("expected a file");
@@ -1233,7 +1214,7 @@ mod tests {
 
     /// A crosspost shows no player, only the video's link.
     #[test]
-    fn embedded_crosspost_points_to_the_original() {
+    fn embedded_crosspost() {
         let page = include_str!("../tests/fixtures/reddit-embed-crosspost.html");
         let info = media(embed(page).expect("post"));
         // The title and author are of the post the user asked for.
@@ -1246,16 +1227,7 @@ mod tests {
             "/r/otters/comments/1cross1/look_at_this/"
         );
         assert_eq!(ids(&info), ["hls", "dash"]);
-        for format in &info.formats {
-            assert_eq!(
-                format.note.as_deref(),
-                Some(ORIGINAL_HAS_FILES),
-                "{}",
-                format.id
-            );
-        }
 
-        // The media of any other kind is all there, so nothing is noted.
         let picture = page.replace(
             "https://v.redd.it/vid0example1",
             "https://i.redd.it/pic0.png",

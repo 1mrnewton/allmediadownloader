@@ -152,6 +152,7 @@ mod tests {
                         title: None,
                         webpage_url: url.clone(),
                         entries: vec![],
+                        left_out: vec![],
                     }),
                 })
             })

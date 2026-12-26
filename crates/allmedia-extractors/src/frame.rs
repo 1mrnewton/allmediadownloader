@@ -1,59 +1,98 @@
-//! Not a site: the size of the picture in an MP4 file, for a file whose site
-//! doesn't state it. The file's index does, and a small part of the file is
-//! enough to read it.
+//! Not a site: what a file itself tells, where its site doesn't. The size of
+//! the picture in an MP4 file is in its index, and a small part of the file is
+//! enough to read it. What kind of file it is, its server states.
 
 use std::time::Duration;
 
-use allmedia_extract::{ExtractCx, Url};
+use allmedia_extract::{ExtractCx, Url, util::ext_from_mime};
+use tokio::time::Instant;
 use tracing::debug;
 
 /// How much of a file is asked for. The index says how big the picture is
 /// before it lists where everything is, which is the long part of it.
 const PART: u64 = 64 * 1024;
 
-/// How long the whole look at a file may take, a wait for a free connection
-/// included. The size is a detail of a post that is known by then: it is not
-/// worth the waits and repeats of a request for the post itself, which a
-/// server that is busy or silent can draw out to two minutes.
+/// How long the looks at the files of one post may take together, waits for a
+/// free connection included. What they tell is a detail of a post that is
+/// known by then: it is not worth the waits and repeats of a request for the post
+/// itself, which a server that is busy or silent can draw out to two minutes.
 const LIMIT: Duration = Duration::from_secs(5);
 
-/// The size of the picture in the file at `url`, as it is shown. `None` if the
-/// file can't be had, is no MP4, or takes longer than [`LIMIT`].
-///
-/// Takes one request for a file made for the web, which starts with its index.
-/// One as a camera writes it has the index at its end and takes two. Neither
-/// is repeated.
-pub(crate) async fn of_file(
-    cx: &ExtractCx,
-    url: &Url,
-    headers: &[(String, String)],
-) -> Option<(u32, u32)> {
-    within(LIMIT, look(cx, url, headers)).await
+/// Looks at the files of one post, for as long as there is time.
+pub(crate) struct Looks {
+    left: Duration,
 }
 
-async fn within<T>(limit: Duration, look: impl Future<Output = Option<T>>) -> Option<T> {
-    let found = tokio::time::timeout(limit, look).await;
-    found.unwrap_or_else(|_| {
-        debug!(?limit, "size of the picture not read in time");
-        None
-    })
+impl Default for Looks {
+    fn default() -> Self {
+        Self { left: LIMIT }
+    }
+}
+
+impl Looks {
+    /// The size of the picture in the file at `url`, as it is shown. `None` if
+    /// the file can't be had, is no MP4, or takes longer than there is time.
+    ///
+    /// Takes one request for a file made for the web, which starts with its
+    /// index. One as a camera writes it has the index at its end and takes
+    /// two. Neither is repeated, and once the time is up none is made.
+    pub(crate) async fn size_of(
+        &mut self,
+        cx: &ExtractCx,
+        url: &Url,
+        headers: &[(String, String)],
+    ) -> Option<(u32, u32)> {
+        self.within(look(cx, url, headers)).await
+    }
+
+    /// The extension for the type of media that the server states for the file
+    /// at `url`. Takes one request, for its first byte.
+    pub(crate) async fn ext_of(
+        &mut self,
+        cx: &ExtractCx,
+        url: &Url,
+        headers: &[(String, String)],
+    ) -> Option<&'static str> {
+        let first = self.within(part(cx, url, headers, 0, 1)).await?;
+        ext_from_mime(&first.content_type?)
+    }
+
+    async fn within<T>(&mut self, look: impl Future<Output = Option<T>>) -> Option<T> {
+        if self.left.is_zero() {
+            return None;
+        }
+        let start = Instant::now();
+        let found = tokio::time::timeout(self.left, look).await;
+        self.left = self.left.saturating_sub(start.elapsed());
+        found.unwrap_or_else(|_| {
+            debug!("no time left to look at the files of this post");
+            None
+        })
+    }
 }
 
 async fn look(cx: &ExtractCx, url: &Url, headers: &[(String, String)]) -> Option<(u32, u32)> {
-    let start = part(cx, url, headers, 0).await?;
+    let start = part(cx, url, headers, 0, PART).await?.bytes;
     if start.get(4..8) != Some(b"ftyp") {
         return None;
     }
     match index(&start)? {
         Index::Here(index) => in_index(index),
-        Index::At(at) => match index(&part(cx, url, headers, at).await?)? {
+        Index::At(at) => match index(&part(cx, url, headers, at, PART).await?.bytes)? {
             Index::Here(index) => in_index(index),
             Index::At(_) => None,
         },
     }
 }
 
-/// [`PART`] bytes of the file, or what there is.
+/// The start of an answer.
+struct Part {
+    /// The type of the file, as the server states it.
+    content_type: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// `len` bytes of the file, or what there is.
 ///
 /// [`ExtractCx`] repeats a request that failed, after as long a wait as the
 /// server asks for. So this one goes to the client below it, with a connection
@@ -63,8 +102,9 @@ async fn part(
     url: &Url,
     headers: &[(String, String)],
     from: u64,
-) -> Option<Vec<u8>> {
-    let range = format!("bytes={from}-{}", from.checked_add(PART - 1)?);
+    len: u64,
+) -> Option<Part> {
+    let range = format!("bytes={from}-{}", from.checked_add(len - 1)?);
     let net = cx.net();
     let _until_it_is_read = net.limiter().acquire(url).await.ok()?;
     let mut request = net.client().get(url.clone()).header("Range", range);
@@ -75,7 +115,7 @@ async fn part(
     let mut response = match response.and_then(|response| response.error_for_status()) {
         Ok(response) => response,
         Err(error) => {
-            debug!(error = %error.without_url(), "size of the picture not read");
+            debug!(error = %error.without_url(), "a file of the post can't be looked at");
             return None;
         }
     };
@@ -83,15 +123,20 @@ async fn part(
     if from > 0 && response.status().as_u16() != 206 {
         return None;
     }
+    let content_type = response.headers().get("content-type");
+    let content_type = content_type.and_then(|value| Some(value.to_str().ok()?.to_owned()));
     let mut bytes = Vec::new();
-    while (bytes.len() as u64) < PART {
+    while (bytes.len() as u64) < len {
         // Of a file that breaks off, the start may do.
         let Ok(Some(chunk)) = response.chunk().await else {
             break;
         };
         bytes.extend_from_slice(&chunk);
     }
-    Some(bytes)
+    Some(Part {
+        content_type,
+        bytes,
+    })
 }
 
 /// One of the boxes that an MP4 file is made of.
@@ -294,7 +339,8 @@ mod tests {
         server.add_body("/front.mp4", front, "a");
         server.add_body("/back.mp4", back, "b");
         for (path, requests) in [("/front.mp4", 1), ("/back.mp4", 2)] {
-            let size = of_file(&cx(), &server.url_for(path), &[]).await;
+            let looks = &mut Looks::default();
+            let size = looks.size_of(&cx(), &server.url_for(path), &[]).await;
             assert_eq!(size, Some((1080, 1620)), "{path}");
             assert_eq!(server.state.requests_to(path).len(), requests, "{path}");
         }
@@ -330,7 +376,8 @@ mod tests {
         ] {
             let url = Url::parse(&format!("{}{path}", server.base)).expect("url");
             let agent = [("User-Agent".to_owned(), "patched/1".to_owned())];
-            assert_eq!(of_file(&cx(), &url, &agent).await, want, "{path}");
+            let looks = &mut Looks::default();
+            assert_eq!(looks.size_of(&cx(), &url, &agent).await, want, "{path}");
             let asked = server.requests_to(path);
             assert_eq!(asked.len(), requests, "{path}");
             assert_eq!(asked[0].header("range"), Some("bytes=0-65535"));
@@ -346,8 +393,21 @@ mod tests {
         let address = silent.local_addr().expect("address");
         let url = Url::parse(&format!("http://{address}/a.mp4")).expect("url");
         let cx = cx();
-        let look = within(Duration::from_millis(100), look(&cx, &url, &[]));
-        assert_eq!(look.await, None);
+        let mut looks = Looks {
+            left: Duration::from_millis(100),
+        };
+        assert_eq!(looks.size_of(&cx, &url, &[]).await, None);
+        assert_eq!(looks.left, Duration::ZERO);
+        // The next file of the post is not waited for as well: it is not even
+        // asked for. A look with time would find this one.
+        let server = serve(ServerConfig::new(0)).await;
+        let file = [head(), moov(&[track(0, (720, 1280), false)])].concat();
+        server.add_body("/next.mp4", file, "a");
+        let next = server.url_for("/next.mp4");
+        assert_eq!(looks.size_of(&cx, &next, &[]).await, None);
+        assert_eq!(server.state.requests_to("/next.mp4").len(), 0);
+        let size = Looks::default().size_of(&cx, &next, &[]).await;
+        assert_eq!(size, Some((720, 1280)));
         // Nothing of it is left: the connection is free for others.
         let limiter = cx.net().limiter();
         assert_eq!(limiter.available(&url).ok(), Some(limiter.max_per_host()));

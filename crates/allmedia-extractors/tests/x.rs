@@ -440,6 +440,19 @@ async fn the_qualities_inside_the_stream() {
     assert_eq!(best.vcodec.as_deref(), Some("avc1.640028"));
     assert_eq!(best.ext, "mp4");
     assert!(best.url.as_str().ends_with("/pl/avc1/1092x1080/one.m3u8"));
+    assert_eq!(best.note.as_deref(), Some("no sound"));
+    // The site calls them all the same. Their links state the bitrates.
+    let sounds = &info.formats[1..4];
+    let sounds = sounds
+        .iter()
+        .map(|f| (f.note.as_deref(), f.tbr_kbps))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sounds,
+        [32, 64, 128].map(|kbps| (Some("Audio"), Some(kbps)))
+    );
+    // The files have their sound in them.
+    assert!(info.formats[4..].iter().all(|f| f.note.is_none()));
     let sound = &info.formats[3];
     assert_eq!(
         (sound.kind, sound.protocol),

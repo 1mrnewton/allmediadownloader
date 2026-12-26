@@ -2,6 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, html,
+    manifest::no_sound,
     types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
     util::{
         TITLE_CHARS, ext_from_mime, ext_from_url, from_base64, link, new_format, new_media,
@@ -392,7 +393,7 @@ impl<'a> Post<'a> {
                     kind,
                     width,
                     height,
-                    note: (!kind.has_audio()).then(|| "no sound".to_owned()),
+                    note: no_sound(kind),
                     ..new_format(id, url, "mp4")
                 }
             })
@@ -436,6 +437,7 @@ impl<'a> Post<'a> {
             title: Some(self.title.clone()),
             webpage_url: self.page.clone(),
             entries,
+            left_out: vec![],
         })
     }
 
@@ -618,7 +620,7 @@ fn manifest_format(set: &Element, encoding: &Element) -> Option<Format> {
         filesize: encoding
             .attr("FBContentLength")
             .and_then(|bytes| bytes.parse().ok()),
-        note: is_video.then(|| "no sound".to_owned()),
+        note: no_sound(kind),
         ..new_format(
             format!("dash-{id}"),
             url,

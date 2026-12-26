@@ -107,6 +107,7 @@ impl Site {
                 title: Some("A list".into()),
                 webpage_url: page.clone(),
                 entries: links.iter().map(entry).collect(),
+                left_out: vec![],
             }))
         });
     }

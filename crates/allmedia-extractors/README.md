@@ -17,7 +17,7 @@ in".
 | Instagram | `instagram` | Public posts, reels and carousels, share links | Profiles, not yet; stories and highlights, which need signing in |
 | MediaFire | `mediafire` | Files; public folders | Private folders; files with a password; files MediaFire holds back |
 | OneDrive | `onedrive` | Files anyone with the link can open, on OneDrive and SharePoint; shared folders on a personal OneDrive | Folders on SharePoint and OneDrive for work or school, not yet: they only open with a cookie from the share link, which the client doesn't keep; OneNote notebooks, not yet; links for people who have access already |
-| Pinterest | `pinterest` | Pins: videos, pictures, stories and carousels; `pin.it` links | Boards and profiles, not yet; links whose id starts with `e1_` |
+| Pinterest | `pinterest` | Pins: videos, pictures, stories and carousels; `pin.it` links | Boards, profiles and ideas pages, not yet; links whose id starts with `e1_` |
 | Reddit | `reddit` | Posts: videos, GIFs, pictures, galleries, links to other sites; `v.redd.it` and share links | Listings (communities, users, search), not yet; private, quarantined and banned communities |
 | TikTok | `tiktok` | Videos, short links and embeds | Photo posts, profiles, tags, music pages, searches and live rooms, not yet; private and age-restricted videos |
 | X | `x` | Posts: videos, GIFs, pictures, one item of a post, media in a quoted post | Profiles, broadcasts and Spaces, not yet; age-restricted posts |
@@ -49,10 +49,18 @@ own beside the files, with its size, codecs and bitrate. A quality is left out
 where a file has it in the same size and with its sound, because a file
 downloads better.
 
+A video without sound, or whose sound is a track of its own, has the note "no
+sound", on every site. Sound tracks often share one name: they show the bitrate,
+the codec or the channels that the manifest or its links state, and the name of
+their group where nothing else differs. Nothing is asked for that, and nothing
+is guessed. Where only some tracks of a language state a bitrate, it is in their
+notes: it must not make them look better than one that states none.
+
 Sites don't always say how big the picture in a file is. The best file is then
-asked itself: a small part of an MP4 tells. That look takes five seconds at
-most and is not repeated: the size is a detail. A file whose size stays unknown
-hides no quality, and is not the default beside one whose size is known.
+asked itself: a small part of an MP4 tells. These looks take five seconds at
+most for all videos of a post, and none is repeated: the size is a detail. A
+file whose size stays unknown hides no quality, and is not the default beside
+one whose size is known.
 
 ## Protected media
 
@@ -66,8 +74,13 @@ list says so: "Paper boat (without 1 protected video)".
 
 A post with several pictures or videos becomes a list. One video that the site
 doesn't give, or whose server fails, doesn't fail the others: it is left out,
-and the title of the list says so. Only when a server asks us to slow down is
-that the answer for the whole post.
+and the title of the list says so. The list itself says which one is missing and
+why (`Playlist::left_out`), so that a download of it doesn't take it for gone.
+Only when a server asks us to slow down is that the answer for the whole post.
+
+A server that is down is not asked again and again. After one video failed there
+without an answer or with a 5xx, the others are asked for once each, and after
+two in a row not at all.
 
 A download that goes on later finds its video in the list by its id. So the id
 says which video it is, and not where it stands: it is made of the post's id

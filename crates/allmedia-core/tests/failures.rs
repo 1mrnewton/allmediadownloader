@@ -131,6 +131,7 @@ async fn a_list_with_nothing_in_it() {
             title: None,
             webpage_url: url.clone(),
             entries: Vec::new(),
+            left_out: vec![],
         }))
     });
     let (_dir, core, id) = job_for_page("fail-empty-list", &site).await;

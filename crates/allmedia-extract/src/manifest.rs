@@ -34,6 +34,10 @@
 //!   [`Format::estimated_size`] works one out from the bitrate.
 //! - **`ext`** is the container that comes out: `mp4` for video, whatever its
 //!   segments are, `m4a` for sound, `webm` for WebM.
+//! - **Its note** is the name the manifest gives it. A video without sound in
+//!   it says [`NO_SOUND`]; a sound track says its channels when they are
+//!   stated. Sound tracks that would still look the same say what tells them
+//!   apart: their codecs, or else the ids of their groups.
 //!
 //! Formats are listed worst to best, video before sound. Of two that are the
 //! same in every way, the one the manifest names first comes last, because
@@ -59,6 +63,8 @@
 
 mod dash;
 mod hls;
+mod servers;
+mod sound;
 
 use std::{
     cmp::Reverse,
@@ -74,10 +80,23 @@ use crate::{ExtractCx, ExtractError, drm, util::new_format};
 
 pub use dash::dash_formats;
 pub use hls::hls_formats;
+pub use servers::{Down, Servers};
+
+use servers::What;
 
 /// The most formats taken from one manifest. A real one has a few dozen at
 /// most.
 pub const MAX_FORMATS: usize = 200;
+
+/// In the note of a video that has no sound in it, so that nobody takes a
+/// silent file without knowing. Mostly the sound is a track of its own, in the
+/// same list. The words are the same for every site.
+pub const NO_SOUND: &str = "no sound";
+
+/// [`NO_SOUND`] as the note of a format of this kind, or nothing.
+pub fn no_sound(kind: FormatKind) -> Option<String> {
+    (!kind.has_audio()).then(|| NO_SOUND.to_owned())
+}
 
 /// The longest a name, a language or an id made from one may be, in
 /// characters.
@@ -132,7 +151,20 @@ pub async fn read(
     url: &Url,
     headers: &[(String, String)],
 ) -> Result<Offer, ExtractError> {
-    read_once(cx, url, headers, &mut Seen::default()).await
+    read_with(cx, url, headers, &mut Servers::default()).await
+}
+
+/// [`read`] for one of the videos of a post. `servers` keeps what is known of
+/// their servers from one to the next: one that fails is not asked for each of
+/// them as patiently as for the first. Whether it
+/// [is down](Servers::why_down) is for the caller to look at before.
+pub async fn read_with(
+    cx: &ExtractCx,
+    url: &Url,
+    headers: &[(String, String)],
+    servers: &mut Servers,
+) -> Result<Offer, ExtractError> {
+    read_once(cx, url, headers, &mut Seen::default(), servers).await
 }
 
 /// What the playlists read for one page turned out to be, by the links they
@@ -164,14 +196,18 @@ pub(crate) async fn read_once(
     url: &Url,
     headers: &[(String, String)],
     seen: &mut Seen,
+    servers: &mut Servers,
 ) -> Result<Offer, ExtractError> {
     match seen.0.get(url) {
         Some(Known::Protected) => return Err(ExtractError::Drm),
         Some(Known::Quality(length)) => return Ok(one_quality(url, *length)),
         Some(Known::Nothing) | None => {}
     }
-    let offer = match cx.get_text(url, &borrowed(headers)).await {
-        Ok((base, text)) => read_text(cx, url, &base, &text, headers, seen).await,
+    let offer = match servers.get_text(cx, url, headers, What::Manifest).await {
+        Ok((base, text)) => {
+            let reply = (&base, text.as_str());
+            read_text(cx, url, reply, headers, seen, servers).await
+        }
         Err(error) => Err(error),
     };
     let known = match &offer {
@@ -186,19 +222,21 @@ pub(crate) async fn read_once(
     offer
 }
 
-/// [`read`] for a manifest that is here already: `text` came from `url`, and
-/// from `base` after redirects.
+/// [`read`] for a manifest that is here already: it was asked for at `url`,
+/// and the reply is the link it came from after redirects, and its text.
 pub(crate) async fn read_text(
     cx: &ExtractCx,
     url: &Url,
-    base: &Url,
-    text: &str,
+    (base, text): (&Url, &str),
     headers: &[(String, String)],
     seen: &mut Seen,
+    servers: &mut Servers,
 ) -> Result<Offer, ExtractError> {
     let offer = if drm::is_hls(text) {
         match allmedia_hls::parse(text, base) {
-            Ok(Playlist::Master(master)) => master_offer(cx, &master, headers, seen).await?,
+            Ok(Playlist::Master(master)) => {
+                master_offer(cx, &master, headers, seen, servers).await?
+            }
             Ok(Playlist::Media(media)) => media_offer(url, &media)?,
             Err(error) => return Err(refused("hls", text, base, &error)),
         }
@@ -238,6 +276,7 @@ async fn master_offer(
     master: &allmedia_hls::MasterPlaylist,
     headers: &[(String, String)],
     seen: &mut Seen,
+    servers: &mut Servers,
 ) -> Result<Offer, ExtractError> {
     if master.protection().is_drm() {
         return Err(ExtractError::Drm);
@@ -257,8 +296,9 @@ async fn master_offer(
     };
     let known = match seen.0.get(first) {
         Some(known) => *known,
+        None if !servers.has_variants(first) => Known::Nothing,
         None => {
-            let known = match cx.get_text(first, &borrowed(headers)).await {
+            let known = match servers.get_text(cx, first, headers, What::Variant).await {
                 Ok((base, text)) => variant(&base, &text),
                 Err(error) => {
                     debug!(url = %first, %error, "first variant not read");
@@ -372,6 +412,8 @@ struct Candidate {
     /// The bitrate in kbit/s, or for a sound track that states none, that of
     /// the best video it goes with.
     weight: u32,
+    /// The id of the HLS group a sound track is in.
+    group: Option<String>,
 }
 
 impl Candidate {
@@ -395,6 +437,7 @@ impl Candidate {
 fn finish(mut candidates: Vec<Candidate>) -> Vec<Format> {
     // Ids first, so that they do not depend on what is cut.
     number_equal(candidates.iter_mut().map(|c| &mut c.format));
+    sound::tell_apart(&mut candidates);
 
     let (mut videos, mut sounds): (Vec<_>, Vec<_>) = candidates
         .into_iter()
@@ -430,6 +473,21 @@ fn borrowed(headers: &[(String, String)]) -> Vec<(&str, &str)> {
 
 fn is_web(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
+}
+
+/// A note of several parts, each once. `None` when there is nothing to say.
+///
+/// The parts are told apart by commas, as [`is_noted`](crate::util::is_noted)
+/// reads them. So a note that is a part of another may have several itself.
+pub fn joined_note<'a>(notes: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    let mut said: Vec<&str> = Vec::new();
+    for part in notes.into_iter().flatten().flat_map(|note| note.split(',')) {
+        let part = part.trim();
+        if !part.is_empty() && !said.contains(&part) {
+            said.push(part);
+        }
+    }
+    (!said.is_empty()).then(|| said.join(", "))
 }
 
 /// Whole kbit/s. `None` for less than one: a bitrate of nothing says nothing.
@@ -556,6 +614,27 @@ mod tests {
             let got: Vec<_> = list.iter().map(|f| f.id.as_str()).collect();
             assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn the_parts_of_a_note() {
+        let note = |parts: &[Option<&str>]| joined_note(parts.iter().copied());
+        assert_eq!(note(&[]), None);
+        assert_eq!(note(&[None, Some("")]), None);
+        assert_eq!(note(&[Some("Main"), None]), Some("Main".into()));
+        assert_eq!(
+            note(&[Some("Main"), Some(NO_SOUND), Some(NO_SOUND)]),
+            Some("Main, no sound".into())
+        );
+        // Several parts at once are read as such, in either order.
+        assert_eq!(
+            note(&[Some("Main, no sound"), Some(NO_SOUND)]),
+            Some("Main, no sound".into())
+        );
+        assert_eq!(
+            note(&[Some(NO_SOUND), Some("Main, no sound"), Some("Main,HD")]),
+            Some("no sound, Main, HD".into())
+        );
     }
 
     #[test]

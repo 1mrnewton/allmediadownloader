@@ -218,6 +218,7 @@ impl Found {
                 .into_iter()
                 .map(|url| PlaylistEntry::Url { url })
                 .collect(),
+            left_out: vec![],
         }))
     }
 

@@ -62,8 +62,7 @@ async fn public_video_and_gallery() {
     assert_eq!(file.status(), StatusCode::PARTIAL_CONTENT);
 
     // The same video by its direct link. Where Reddit doesn't say which post it
-    // belongs to, the streams are all there is, and their note points to the
-    // post. Where it does, this is the post, and there is nothing to note.
+    // belongs to, the streams are all there is, with sound.
     let url = Url::parse(VIDEO_FILE).expect("url");
     let Extraction::Media(direct) = registry.extract(&cx, &url).await.expect("direct link") else {
         panic!("expected media");
@@ -76,10 +75,20 @@ async fn public_video_and_gallery() {
         assert_eq!(direct.title, "Reddit video zv89llsvexdz");
     }
     check_stream(&direct);
-    let expected = (!found_post).then_some("the post's own link offers files with sound");
-    for format in direct.formats.iter().filter(|f| f.kind.has_video()) {
-        assert_eq!(format.note.as_deref(), expected, "{}", format.id);
+    for format in info.formats.iter().chain(&direct.formats) {
+        let is_silent = format.kind == FormatKind::VideoOnly;
+        let expected = is_silent.then_some("no sound");
+        if format.kind.has_video() {
+            assert_eq!(format.note.as_deref(), expected, "{}", format.id);
+        }
     }
+    // Its sound tracks have one name, and differ in what is shown of them.
+    let sounds = direct.formats.iter().filter(|f| !f.kind.has_video());
+    let sounds: Vec<_> = sounds.map(|f| (f.note.as_deref(), f.tbr_kbps)).collect();
+    println!("sounds: {sounds:?}");
+    let different: std::collections::HashSet<_> = sounds.iter().collect();
+    assert_eq!(different.len(), sounds.len());
+    assert!(sounds.iter().all(|(_, kbps)| kbps.is_some()));
 
     let url = Url::parse(GALLERY).expect("url");
     let Extraction::Playlist(list) = registry.extract(&cx, &url).await.expect("gallery") else {

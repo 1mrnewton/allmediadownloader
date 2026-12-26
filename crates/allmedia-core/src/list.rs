@@ -346,6 +346,7 @@ mod tests {
             title: Some("  ".into()),
             webpage_url: url("https://site.example/p"),
             entries,
+            left_out: vec![],
         }
     }
 

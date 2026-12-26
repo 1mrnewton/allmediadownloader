@@ -1016,6 +1016,7 @@ mod tests {
             title: Some("A list".into()),
             webpage_url: url("https://example.com/list"),
             entries,
+            left_out: vec![],
         }
     }
 
