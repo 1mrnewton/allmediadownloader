@@ -101,9 +101,13 @@ refuses, the log says so once and everything goes on.
 | Windows | `SetThreadExecutionState`, not run yet | `powercfg /requests`, as administrator |
 | Linux | an `idle` lock of `logind`, not run yet | `systemd-inhibit --list` |
 
-On Linux it depends on the desktop. `logind` keeps to the lock, but GNOME has a
-timer of its own, and [there are reports](https://bugs.launchpad.net/ubuntu/+source/gnome-session/+bug/2015743)
-that it suspends all the same. To be tried on a real machine.
+On Linux it depends on the desktop. `logind` keeps to the lock, but GNOME goes to
+sleep by a timer of its own. From the source,
+[that timer](https://github.com/GNOME/gnome-settings-daemon/blob/master/plugins/power/gsd-power-manager.c)
+asks GNOME's session manager what is in its way, and
+[the session manager](https://github.com/GNOME/gnome-session/blob/main/gnome-session/gsm-manager.c)
+counts only what was reported to itself, not the locks of `logind` (both read on
+2026-12-26). So GNOME may go to sleep all the same. To be tried on a real machine.
 
 ## Example
 
