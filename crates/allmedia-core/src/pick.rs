@@ -304,6 +304,8 @@ impl<'a, 'k> Offered<'a, 'k> {
     /// - A media with no sound anywhere (a GIF post, a silent clip) is whole
     ///   in each of its videos, so a selector that asks for one with sound
     ///   gets the video it would have picked.
+    /// - A media with no picture anywhere (a song, a podcast) is whole in each
+    ///   of its sounds in the same way.
     /// - A sound-only format is not taken in place of a video that exists
     ///   but cannot be had. A selector that asks for sound alone still gets
     ///   it.
@@ -318,6 +320,12 @@ impl<'a, 'k> Offered<'a, 'k> {
         let duration = self.info.duration_ms;
         let has_sound = offered.iter().any(|f| f.kind.has_audio());
         let has_video = offered.iter().any(|f| f.kind.has_video());
+        // What the media is whole in, if there is nothing else.
+        let alone = if has_video {
+            FormatKind::VideoOnly
+        } else {
+            FormatKind::AudioOnly
+        };
 
         let mut left: Vec<Format> = offered
             .iter()
@@ -327,8 +335,8 @@ impl<'a, 'k> Offered<'a, 'k> {
         let mut why = None;
         let pick = loop {
             let mut ids = selected(selector, &left, duration);
-            if ids.is_none() && !has_sound {
-                ids = selected(selector, &as_whole_files(&left), duration);
+            if ids.is_none() && !(has_sound && has_video) {
+                ids = selected(selector, &as_whole_files(&left, alone), duration);
             }
             let Some(formats) = ids.and_then(|ids| self.by_ids(&ids)) else {
                 break None;
@@ -345,7 +353,7 @@ impl<'a, 'k> Offered<'a, 'k> {
         // What the selector would take if everything could be had: with the
         // formats as they are, and with every video counted as whole.
         let as_is = selected(selector, offered, duration).and_then(|ids| self.by_ids(&ids));
-        let as_whole = selected(selector, &as_whole_files(offered), duration)
+        let as_whole = selected(selector, &as_whole_files(offered, alone), duration)
             .and_then(|ids| self.by_ids(&ids));
         let only = |wanted: &Option<Vec<&Format>>, kind| matches!(wanted.as_deref(), Some([f]) if f.kind == kind);
         let out_of_reach = || {
@@ -464,11 +472,12 @@ fn selected(
     })
 }
 
-/// `formats` with every video-only one counted as a file with sound.
-fn as_whole_files(formats: &[Format]) -> Vec<Format> {
+/// `formats` with every one of `kind` counted as a file with picture and
+/// sound.
+fn as_whole_files(formats: &[Format], kind: FormatKind) -> Vec<Format> {
     let mut formats = formats.to_vec();
     for format in &mut formats {
-        if format.kind == FormatKind::VideoOnly {
+        if format.kind == kind {
             format.kind = FormatKind::Muxed;
         }
     }
@@ -696,6 +705,145 @@ mod tests {
         assert_eq!(picked(&page, DEFAULT_SELECTOR).unwrap(), "v720");
         assert_eq!(picked(&page, "b[height<=360]").unwrap(), "v360");
         assert_eq!(picked(&page, "ba"), Err(FailureKind::Other));
+    }
+
+    /// The core's default and the preset "Best" are two texts, and one choice.
+    #[test]
+    fn the_best_is_the_same_by_either_name() {
+        let webm = |id: &str, height| codec(video(id, height), "webm", "vp9");
+        let opus = |id: &str| codec(sound(id), "webm", "opus");
+        let stream = |id: &str, height| hls(id, FormatKind::Muxed, Some(height));
+        let silent = |id: &str, height| hls(id, FormatKind::VideoOnly, Some(height));
+        let track = |id: &str, kind, height| Format {
+            track: Some(id.into()),
+            ..format(id, kind, Protocol::Dash, height)
+        };
+        let (bv, ba) = (FormatKind::VideoOnly, FormatKind::AudioOnly);
+        let mut protected = info(vec![file("720", 720)]);
+        protected.drm = true;
+
+        // What is on the page, and what is taken of it without ffmpeg and
+        // with it.
+        let needs = Err(FailureKind::NeedsFfmpeg);
+        for (what, page, without, with) in [
+            (
+                "one file",
+                info(vec![file("360", 360), file("720", 720)]),
+                Ok("720"),
+                Ok("720"),
+            ),
+            (
+                "a pair and a file",
+                info(vec![file("360", 360), video("v", 1080), sound("a")]),
+                Ok("v+a"),
+                Ok("v+a"),
+            ),
+            (
+                "a pair for ffmpeg and a file",
+                info(vec![file("360", 360), webm("v", 1080), opus("a")]),
+                Ok("360"),
+                Ok("v+a"),
+            ),
+            (
+                "a pair for ffmpeg",
+                info(vec![webm("v", 1080), opus("a")]),
+                needs,
+                Ok("v+a"),
+            ),
+            (
+                "no sound",
+                info(vec![video("v360", 360), video("v720", 720)]),
+                Ok("v720"),
+                Ok("v720"),
+            ),
+            ("sound only", info(vec![sound("a")]), Ok("a"), Ok("a")),
+            (
+                "a stream",
+                info(vec![stream("s360", 360), stream("s720", 720)]),
+                Ok("s720"),
+                Ok("s720"),
+            ),
+            (
+                "a stream in two parts",
+                info(vec![silent("sv", 720), hls("sa", ba, None)]),
+                Ok("sv+sa"),
+                Ok("sv+sa"),
+            ),
+            (
+                "a stream without sound",
+                info(vec![silent("sv", 720)]),
+                Ok("sv"),
+                Ok("sv"),
+            ),
+            (
+                "a stream of sound",
+                info(vec![hls("sa", ba, None)]),
+                Ok("sa"),
+                Ok("sa"),
+            ),
+            (
+                "a manifest",
+                info(vec![track("tv", bv, Some(720)), track("ta", ba, None)]),
+                Ok("tv+ta"),
+                Ok("tv+ta"),
+            ),
+            (
+                "a manifest of sound",
+                info(vec![track("ta", ba, None)]),
+                Ok("ta"),
+                Ok("ta"),
+            ),
+            (
+                "a whole manifest",
+                info(vec![whole("d")]),
+                Err(FailureKind::NeedsStreams),
+                Err(FailureKind::NeedsStreams),
+            ),
+            (
+                "protected",
+                protected,
+                Err(FailureKind::Drm),
+                Err(FailureKind::Drm),
+            ),
+            (
+                "nothing",
+                info(vec![]),
+                Err(FailureKind::NoMedia),
+                Err(FailureKind::NoMedia),
+            ),
+        ] {
+            for (ffmpeg, expected) in [(false, without), (true, with)] {
+                let expected = expected.map(str::to_owned);
+                for selector in [DEFAULT_FORMAT, &Preset::Best.selector()] {
+                    let taken = picked_with(&page, selector, ffmpeg, &Playlists::default());
+                    assert_eq!(taken, expected, "{what}, {selector}, ffmpeg: {ffmpeg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_quality_takes_the_sound_of_a_media_without_a_picture() {
+        let page = info(vec![sound("low"), sound("high")]);
+        for selector in [
+            DEFAULT_FORMAT.to_owned(),
+            DEFAULT_SELECTOR.to_owned(),
+            Preset::MaxHeight(480).selector(),
+            Preset::Compatible.selector(),
+            Preset::Audio.selector(),
+        ] {
+            assert!(picked(&page, &selector).is_ok(), "{selector}");
+        }
+        // Who asks for a picture is not given a song.
+        assert_eq!(picked(&page, "bv"), Err(FailureKind::Other));
+        // One that cannot be had says why.
+        let page = info(vec![codec(
+            hls("a", FormatKind::AudioOnly, None),
+            "webm",
+            "opus",
+        )]);
+        let alike = [DEFAULT_FORMAT, DEFAULT_SELECTOR].map(|selector| picked(&page, selector));
+        assert_eq!(alike[0], alike[1]);
     }
 
     #[test]
