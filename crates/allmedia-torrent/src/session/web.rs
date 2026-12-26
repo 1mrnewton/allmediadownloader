@@ -219,8 +219,8 @@ struct Seed {
     unchecked: BTreeSet<u32>,
     /// Bytes per second in the last load. 0 if there was none.
     speed: u64,
-    /// When it was asked last.
-    asked: Duration,
+    /// When it was asked last. `None` comes before any time.
+    asked: Option<Duration>,
     /// Not to be looked at before.
     look: Duration,
     downloaded: u64,
@@ -269,7 +269,7 @@ impl WebSeeds {
                 is_proven: false,
                 unchecked: BTreeSet::new(),
                 speed: 0,
-                asked: Duration::ZERO,
+                asked: None,
                 look: Duration::ZERO,
                 downloaded: 0,
                 down: Rate::new(),
@@ -504,7 +504,7 @@ impl WebSeeds {
             return;
         };
         self.loads += 1;
-        seed.asked = now;
+        seed.asked = Some(now);
         seed.state = State::Loading(Load {
             number: self.loads,
             run,
@@ -898,6 +898,29 @@ mod tests {
         // for is missing too.
         assert_eq!(lengths, [8 * PIECE, 8 * PIECE]);
         assert_eq!(orders[0].part.range.end, orders[1].part.range.start);
+    }
+
+    #[test]
+    fn four_are_asked_at_a_time_and_everybody_gets_a_turn() {
+        let links: Vec<String> = (0..7).map(|at| format!("http://{at}.example/t")).collect();
+        let links: Vec<&str> = links.iter().map(String::as_str).collect();
+        let mut stage = Stage::new(1000, &links, Rule::new(false));
+        let mut open = stage.settle();
+        let mut hosts = Vec::new();
+        for _ in 0..14 {
+            assert_eq!(open.len(), MOST_LOADING);
+            assert_eq!(stage.seeds.count_loading(), MOST_LOADING);
+            assert!(stage.settle().is_empty());
+            let done = open.remove(0);
+            stage.deliver(&done, ms(1000));
+            hosts.push(done.url.host_str().map(str::to_owned));
+            open.extend(stage.settle());
+        }
+        // Whoever is done waits until those that were waiting are done.
+        for some in hosts.windows(7) {
+            let some: BTreeSet<_> = some.iter().collect();
+            assert_eq!(some.len(), 7, "{hosts:?}");
+        }
     }
 
     #[test]

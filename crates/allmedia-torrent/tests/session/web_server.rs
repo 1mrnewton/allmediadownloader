@@ -5,13 +5,16 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep};
 
 use crate::storage_support::Torrent;
+use crate::support::LIMIT;
 
 /// A request, as it came.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +55,6 @@ struct Shared {
     files: BTreeMap<String, Vec<u8>>,
     asks: Mutex<Vec<Ask>>,
     connections: AtomicUsize,
-    open: AtomicUsize,
-    most_open: AtomicUsize,
     /// Is told which request this is, from 0 on.
     behaviour: Box<Behaviour>,
 }
@@ -76,8 +77,6 @@ impl WebServer {
             files,
             asks: Mutex::default(),
             connections: AtomicUsize::new(0),
-            open: AtomicUsize::new(0),
-            most_open: AtomicUsize::new(0),
             behaviour: Box::new(behaviour),
         });
         let all = shared.clone();
@@ -86,11 +85,8 @@ impl WebServer {
                 all.connections.fetch_add(1, Ordering::Relaxed);
                 let all = all.clone();
                 tokio::spawn(async move {
-                    let open = all.open.fetch_add(1, Ordering::Relaxed) + 1;
-                    all.most_open.fetch_max(open, Ordering::Relaxed);
                     // The other side may go at any time.
                     let _ = answer(socket, &all).await;
-                    all.open.fetch_sub(1, Ordering::Relaxed);
                 });
             }
         });
@@ -122,6 +118,15 @@ impl WebServer {
         self.shared.asks.lock().unwrap().clone()
     }
 
+    /// Waits until so many requests have come.
+    pub(crate) async fn until_asked(&self, many: usize) {
+        let end = Instant::now() + LIMIT;
+        while self.asks().len() < many {
+            assert!(Instant::now() < end, "{:?}", self.asks());
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// The files that were asked for, and which bytes, in this order.
     pub(crate) fn ranges(&self) -> Vec<(String, Range<usize>)> {
         let mut ranges: Vec<_> = self
@@ -135,11 +140,6 @@ impl WebServer {
 
     pub(crate) fn connections(&self) -> usize {
         self.shared.connections.load(Ordering::Relaxed)
-    }
-
-    /// How many requests were open at the same time at most.
-    pub(crate) fn most_open(&self) -> usize {
-        self.shared.most_open.load(Ordering::Relaxed)
     }
 
     /// Those who are being answered go on until the other side goes.

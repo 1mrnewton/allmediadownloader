@@ -194,10 +194,7 @@ async fn peers_and_a_web_seed_share_the_work() {
     let session = Session::start(web_config()).await.unwrap();
     let request = web_request(&torrent, &folder, &[server.link("/t")]);
     let handle = session.add(request).unwrap();
-    until_web(&handle, 0, "loading", |web| {
-        web.state == WebSeedState::Loading
-    })
-    .await;
+    server.until_asked(1).await;
     handle
         .add_peers(PeerSource::Caller, [address(&seeder)])
         .await
@@ -210,8 +207,7 @@ async fn peers_and_a_web_seed_share_the_work() {
         stats.bytes_have == all - run
     })
     .await;
-    let from_peer = seeding.stats().uploaded;
-    assert_eq!(from_peer, all - run);
+    until(&seeding, "through", |stats| stats.uploaded == all - run).await;
     gate.send_replace(true);
     downloaded(&handle).await;
     assert_same(&torrent, &folder);
@@ -242,28 +238,25 @@ async fn a_web_seed_loads_beside_peers_that_give_little() {
 
 #[tokio::test]
 async fn no_more_than_four_web_seeds_are_asked_at_a_time() {
-    let torrent = Torrent::single("t", 16 * KIB, 640 * KIB);
+    // Enough for all seven, since each is asked for 1 MiB at first.
+    let torrent = Torrent::single("t", 64 * KIB, 8192 * KIB);
     let (gate, opened) = watch::channel(false);
     let server = WebServer::of(&torrent, move |_, _| Does::Wait(opened.clone())).await;
     let folder = Folder::new();
     let session = Session::start(web_config()).await.unwrap();
     let links: Vec<String> = (0..7).map(|at| server.link(&format!("/t?{at}"))).collect();
     let handle = session.add(web_request(&torrent, &folder, &links)).unwrap();
-    let end = Instant::now() + LIMIT;
-    while server.asks().len() < 4 {
-        assert!(Instant::now() < end, "{:?}", server.asks());
-        sleep(Duration::from_millis(5)).await;
-    }
+    server.until_asked(4).await;
     // A fifth one would be asked within a second.
     sleep(Duration::from_secs(1)).await;
-    assert_eq!(server.asks().len(), 4);
+    let all = handle.web_seeds().await.unwrap();
+    assert_eq!(server.asks().len(), 4, "{:?} {all:#?}", server.asks());
     let is_loading = |web: &WebSeedInfo| web.state == WebSeedState::Loading;
     let all = handle.web_seeds().await.unwrap();
     assert_eq!(all.iter().filter(|web| is_loading(web)).count(), 4);
     gate.send_replace(true);
     downloaded(&handle).await;
     assert_same(&torrent, &folder);
-    assert!(server.most_open() <= 4);
     server.stop();
     stop([session]).await;
 }
@@ -359,20 +352,13 @@ async fn a_pause_breaks_off_a_request_and_the_end_leaves_none() {
     let session = Session::start(web_config()).await.unwrap();
     let request = web_request(&torrent, &folder, &[server.link("/t")]);
     let handle = session.add(request.clone()).unwrap();
-    let asked = async |many: usize| {
-        let end = Instant::now() + LIMIT;
-        while server.asks().len() < many {
-            assert!(Instant::now() < end, "never asked");
-            sleep(Duration::from_millis(5)).await;
-        }
-    };
-    asked(1).await;
+    server.until_asked(1).await;
     handle.pause().await.unwrap();
     assert!(matches!(handle.stats().state, TorrentState::Paused));
     let web = handle.web_seeds().await.unwrap().remove(0);
     assert_eq!(web.state, WebSeedState::Waiting);
     handle.resume().await.unwrap();
-    asked(2).await;
+    server.until_asked(2).await;
     // The second one is under way when the torrent ends.
     handle.stop().await.unwrap();
     let handle = session.add(request).unwrap();
