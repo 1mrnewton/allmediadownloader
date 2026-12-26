@@ -32,7 +32,7 @@ fresh() {
     rm -rf "$bin"
     mkdir -p "$bin"
     for real in awk cargo codesign dirname dwarfdump env hdiutil lipo mkdir otool plutil \
-        python3 rm rustc sed strings uname vtool xcrun; do
+        python3 rm rustc sed strings uname vtool xcodebuild xcrun; do
         ln -s "$(command -v "$real")" "$bin/$real"
     done
     path=$bin
@@ -149,6 +149,12 @@ fresh
 fake rustc 'case $1 in --version) echo "rustc 1.100.0" ;; *) echo /nowhere ;; esac'
 stops "a kind of Mac that Rust can't build for" \
     "package: Rust can't build for x86_64-apple-darwin yet: rustup target add x86_64-apple-darwin" x86_64
+
+fresh
+# What Apple's own says when only the command line tools are selected.
+fake xcodebuild 'echo "xcode-select: error: tool '"'xcodebuild'"' requires Xcode" >&2; exit 1'
+stops "the command line tools without Xcode" "xcode-select: error: tool 'xcodebuild' requires Xcode
+package: this needs Xcode: install it and select it with xcode-select, or name it in DEVELOPER_DIR"
 
 fresh
 fake xcrun 'exit 1'

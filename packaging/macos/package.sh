@@ -43,7 +43,8 @@ fail() {
 
 [ "$(uname -s)" = Darwin ] || fail "this makes a macOS bundle and needs macOS, not $(uname -s)"
 
-for tool in awk codesign dwarfdump hdiutil lipo otool plutil python3 strings vtool xcrun; do
+for tool in awk codesign dwarfdump hdiutil lipo otool plutil python3 strings vtool \
+    xcodebuild xcrun; do
     command -v "$tool" >/dev/null || fail "$tool is missing; it comes with macOS or with Xcode"
 done
 for tool in cargo rustc; do
@@ -70,7 +71,10 @@ for target in $targets; do
         fail "Rust can't build for $target yet: rustup target add $target"
 done
 
-# gpui compiles its shaders. Xcode 26 and later bring the compiler separately.
+# gpui compiles its shaders, with a compiler that the command line tools alone
+# don't have. Xcode 26 and later bring it separately.
+xcodebuild -version >/dev/null ||
+    fail "this needs Xcode: install it and select it with xcode-select, or name it in DEVELOPER_DIR"
 xcrun metal --version >/dev/null 2>&1 ||
     fail "Xcode's Metal compiler is missing: xcodebuild -downloadComponent MetalToolchain"
 

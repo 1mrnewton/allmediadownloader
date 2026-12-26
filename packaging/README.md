@@ -20,8 +20,8 @@ packaging/macos/package.sh              # for the kind of Mac it runs on
 packaging/macos/package.sh universal    # for Apple silicon and Intel in one
 ```
 
-It needs Rust, Xcode with its Metal compiler (gpui compiles its shaders), and
-what macOS brings. It says what is missing before it builds anything. Nothing
+It needs Rust, Xcode with its Metal compiler (gpui compiles its shaders; the
+command line tools alone don't have it), and what macOS brings. It says what is missing before it builds anything. Nothing
 is installed, and all of it goes to `target/package/<version>-<arch>`:
 
 | Result | `arm64` | `universal` |
