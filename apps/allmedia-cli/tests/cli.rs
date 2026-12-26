@@ -1645,8 +1645,6 @@ mod midway {
     }
 }
 
-/// Ctrl-C can only be sent with the tools at hand on Unix.
-#[cfg(unix)]
 const PACKED: &str = "The server sent the file packed with gzip, so its name ends in .gz.";
 
 /// Bytes that are packed are never saved under a name that says otherwise.
@@ -1687,6 +1685,8 @@ async fn a_file_the_server_packs_gets_its_ending_after_an_exact_name() {
     assert_eq!(std::fs::read(&out).unwrap(), *server.body);
 }
 
+/// Ctrl-C can only be sent with the tools at hand on Unix.
+#[cfg(unix)]
 mod interrupted {
     use super::*;
 
