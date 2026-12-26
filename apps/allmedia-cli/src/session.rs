@@ -1,6 +1,8 @@
 //! One core at work for one command, from its start until it has let go of its
 //! database.
 
+use std::fmt::Display;
+
 use allmedia_core::{Core, CoreConfig, CoreError, CoreEvent, CoreHandle, JobId, JobView};
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
@@ -55,6 +57,15 @@ impl<'a> Session<'a> {
         })
     }
 
+    pub(crate) fn screen(&mut self) -> &mut Screen {
+        &mut self.front.screen
+    }
+
+    /// Says something that stays on the screen.
+    pub(crate) fn say(&mut self, text: impl Display) {
+        self.front.screen.say(text);
+    }
+
     /// Waits for the next event or Ctrl-C. `looking`: it isn't known yet what
     /// is behind the link, and the user is told how long that takes.
     pub(crate) async fn next(&mut self, looking: bool) -> Answer<Next> {
@@ -86,13 +97,11 @@ impl<'a> Session<'a> {
     /// Ctrl-C: the core pauses what is running and saves it. A second Ctrl-C
     /// doesn't wait for that. Returns the core's last words.
     pub(crate) async fn pause(&mut self) -> Vec<CoreEvent> {
-        self.front
-            .screen
-            .say("Pausing… (press Ctrl-C again to stop immediately)");
+        self.say("Pausing… (press Ctrl-C again to stop immediately)");
         let answer = tokio::select! {
             answer = self.core.shutdown() => answer,
             Some(()) = self.front.interrupts.recv() => {
-                self.front.screen.say(
+                self.say(
                     "Stopped immediately. The same command goes on from the last save, \
                      if there is one.",
                 );

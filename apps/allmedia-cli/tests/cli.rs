@@ -1209,8 +1209,8 @@ fn hls_pieces(name: &str) -> [Vec<u8>; 2] {
     [map, piece]
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn separate_video_and_sound_become_one_file() {
+/// A stream whose picture and sound are apart, and its link.
+async fn picture_and_sound() -> String {
     let hls = "application/vnd.apple.mpegurl";
     let master = "#EXTM3U\n\
         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Akan\",DEFAULT=YES,URI=\"/a/list.m3u8\"\n\
@@ -1229,7 +1229,12 @@ async fn separate_video_and_sound_become_one_file() {
             piece,
         ));
     }
-    let link = format!("{}/show.m3u8", serve_pages(pages).await);
+    format!("{}/show.m3u8", serve_pages(pages).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn separate_video_and_sound_become_one_file() {
+    let link = picture_and_sound().await;
     let sandbox = Sandbox::new("pair");
     sandbox.run(&["get", &link, "-f", "bv+ba"]).ok();
     let files = sandbox.files("");
@@ -1239,6 +1244,80 @@ async fn separate_video_and_sound_become_one_file() {
     for kind in [b"vide", b"soun"] {
         assert!(made.windows(4).any(|w| w == kind), "{files:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_without_sound_is_told_once_with_the_way_to_it() {
+    let link = picture_and_sound().await;
+    let sandbox = Sandbox::new("no-sound");
+    let get = |format: &[&str]| {
+        let args = [&["get", link.as_str()], format].concat();
+        sandbox.run(&args).ok().err
+    };
+    let err = get(&["-f", "bv"]);
+    let note = "\nNote: this format is the picture alone, so the file will have no sound. \
+                If the page has sound, use -f 'bv+ba' to get both.\n";
+    assert_eq!(err.matches(note).count(), 1, "{err}");
+    // What it says works, and has nothing to add.
+    for format in [&["-f", "bv+ba"][..], &["-f", "ba"], &[]] {
+        let err = get(format);
+        assert!(!err.contains("Note: "), "{err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_page_in_place_of_the_file_is_told_and_kept() {
+    let login = "<!doctype html>\n<title>Log in</title><form></form>";
+    let page = |path, name| {
+        let disposition = format!("attachment; filename=\"{name}\"");
+        Page::new(path, "text/html", login).with_header("Content-Disposition", &disposition)
+    };
+    let base = serve_pages(vec![
+        Page::new("/login.zip", "text/html", login),
+        page("/video", "clip.mp4"),
+        page("/page", "page.html"),
+        // Some servers call every file a web page.
+        Page::new("/real.zip", "text/html", "PK\u{3}\u{4} and more"),
+    ])
+    .await;
+    let sandbox = Sandbox::new("login");
+    for (path, name, is_told) in [
+        ("login.zip", "login.zip", true),
+        ("video", "clip.mp4", true),
+        ("page", "page.html", false),
+        ("real.zip", "real.zip", false),
+    ] {
+        let ran = sandbox.run(&["get", &format!("{base}/{path}")]).ok();
+        let warning = format!("\nWarning: {name} is a web page and not what its name says. ");
+        assert_eq!(ran.err.contains(&warning), is_told, "{}", ran.err);
+        assert_eq!(ran.err.contains("Warning"), is_told, "{}", ran.err);
+        assert!(sandbox.path("out").join(name).exists(), "it is kept");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_for_another_kind_of_file_is_told() {
+    let media = serve(ServerConfig::new(10)).await;
+    let webm = b"\x1a\x45\xdf\xa3\x9f\x42\x82\x84webm and more";
+    media.add_body("/clip.webm", webm.into(), "\"m\"");
+    let link = page(format!(
+        "<title>Clip</title><video src=\"{}\"></video>",
+        media.url_for("/clip.webm")
+    ))
+    .await;
+    let sandbox = Sandbox::new("other-kind");
+    let get = |name: &str| {
+        let out = sandbox.path("out").join(name);
+        let ran = sandbox.run(&["get", &link, "-o", out.to_str().unwrap()]);
+        // The name is the user's choice, so it stays.
+        assert!(out.exists());
+        ran.ok().err
+    };
+    let err = get("x.mp4");
+    let note = "\nNote: x.mp4 is a WebM file, whatever its name says. \
+                A program that goes by the name may refuse it; x.webm would be right.\n";
+    assert!(err.ends_with(note), "{err}");
+    assert!(!get("x.webm").contains("Note"));
 }
 
 /// Presses Ctrl-C. That can only be done with the tools at hand on Unix.

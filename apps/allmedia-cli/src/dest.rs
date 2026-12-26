@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::args::GetArgs;
+use crate::{args::GetArgs, kind};
 
 /// The place the user asked for. Paths are absolute.
 #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +98,30 @@ impl Dest {
             )
         })?;
         Ok(path.clone())
+    }
+
+    /// What the user should know about the finished `file`: that it isn't
+    /// what its name says.
+    pub(crate) fn remark(&self, file: &Path) -> Option<String> {
+        let name = file.file_name()?.to_string_lossy();
+        if kind::is_page_in_disguise(file) {
+            return Some(format!(
+                "Warning: {name} is a web page and not what its name says. \
+                 The site may want a login first; the link in a browser shows it."
+            ));
+        }
+        // The core gives a file the extension of its kind. Another one is of
+        // the user's choice.
+        let Self::File { .. } = self else {
+            return None;
+        };
+        let (kind, ext) = kind::misnamed_media(file)?;
+        let better = Path::new(&*name).with_extension(ext);
+        Some(format!(
+            "Note: {name} is a {kind} file, whatever its name says. \
+             A program that goes by the name may refuse it; {} would be right.",
+            better.display()
+        ))
     }
 
     /// The path as it is shown while downloading. `core` is where the core

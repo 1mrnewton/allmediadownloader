@@ -12,6 +12,7 @@ mod dest;
 mod failure;
 mod get;
 mod info;
+mod kind;
 mod link;
 mod log;
 mod paths;

@@ -136,6 +136,7 @@ impl Command {
             dest: &self.dest,
             record: &self.record,
             options: options_key(&self.args.headers, self.format()),
+            asked: self.args.format.as_deref(),
             flow: Flow::new(limit),
             had_data: false,
             had_folder: self.dest.folder().is_dir(),
@@ -180,6 +181,8 @@ struct Run<'a> {
     record: &'a Record,
     /// Stands for the headers and the format of this command.
     options: String,
+    /// The format the user asked for, if any.
+    asked: Option<&'a str>,
     flow: Flow,
     /// Some of the file was there, now or from an earlier run.
     had_data: bool,
@@ -220,7 +223,7 @@ impl Run<'_> {
                 }
                 if let Some(job) = old {
                     if !same && failure::saved(&job) > 0 && !is_finished(&job) {
-                        self.session.front.screen.say(format_args!(
+                        self.session.say(format_args!(
                             "The last run used other headers or another format; \
                              its partial download ({}) is replaced.",
                             of_total(&job)
@@ -297,10 +300,7 @@ impl Run<'_> {
             _ => {}
         }
         if job.dest.is_none() {
-            self.session
-                .front
-                .screen
-                .say("Cancelled before the download started.");
+            self.session.say("Cancelled before the download started.");
             return End::Nothing(Err(Stop::Interrupted));
         }
         // A run that is stopped before it gets to its file doesn't look for it.
@@ -312,7 +312,7 @@ impl Run<'_> {
             unsaved if left == Left::Away => {
                 let next = failure::away(&job, unsaved);
                 let folder = self.dest.folder().display();
-                self.session.front.screen.say(format_args!(
+                self.session.say(format_args!(
                     "Stopped. The folder {folder} isn't there now. {next}"
                 ));
             }
@@ -320,27 +320,23 @@ impl Run<'_> {
             // downloaded with it.
             _ if left == Left::Nothing && self.had_folder && !self.dest.folder().is_dir() => {
                 let folder = self.dest.folder().display();
-                self.session.front.screen.say(format_args!(
+                self.session.say(format_args!(
                     "Stopped. The folder {folder} is gone, so nothing could be kept, and the \
                      same command starts over. If the folder is on a disk that is not \
                      connected, connect that first."
                 ));
             }
-            Some(why) if left == Left::There || was_running => {
-                self.session.front.screen.say(format_args!(
-                    "Stopped at {}, but the progress couldn't be saved: {why}. \
+            Some(why) if left == Left::There || was_running => self.session.say(format_args!(
+                "Stopped at {}, but the progress couldn't be saved: {why}. \
                  The next run may start over.",
-                    of_total(&job)
-                ))
-            }
-            None if left == Left::There => self.session.front.screen.say(format_args!(
+                of_total(&job)
+            )),
+            None if left == Left::There => self.session.say(format_args!(
                 "Paused at {}. Run the same command again to resume.",
                 of_total(&job)
             )),
             _ => self
                 .session
-                .front
-                .screen
                 .say("Stopped. Nothing could be kept, so the next run starts over."),
         }
         End::Kept(Err(Stop::Interrupted))
@@ -356,9 +352,10 @@ impl Run<'_> {
             Ok(path) => {
                 let size = ui::bytes(job.downloaded);
                 self.session
-                    .front
-                    .screen
                     .say(format_args!("Saved {} ({size})", path.display()));
+                if let Some(remark) = self.dest.remark(&path) {
+                    self.session.say(remark);
+                }
                 // The database is deleted next; this is for when it can't be.
                 self.session.forget(job.id).await;
                 End::Nothing(Ok(()))
@@ -393,9 +390,10 @@ impl Run<'_> {
         let path = self.dest.shown(core_path(job)).display();
         let total = job.total.map_or("size unknown".into(), ui::bytes);
         self.session
-            .front
-            .screen
             .say(format_args!("Downloading {path} ({total})"));
+        if let Some(note) = no_sound(job, self.asked) {
+            self.session.say(note);
+        }
     }
 
     /// The core doesn't say whether the engine used the saved part, so
@@ -404,12 +402,12 @@ impl Run<'_> {
         let saved = ui::bytes(saved);
         let path = self.dest.shown(core_path(job)).display();
         if lost {
-            self.session.front.screen.say(format_args!(
+            self.session.say(format_args!(
                 "The saved part of {path} ({saved}) can't be used any more; starting over."
             ));
         } else {
             let total = job.total.map_or("size unknown".into(), ui::bytes);
-            self.session.front.screen.say(format_args!(
+            self.session.say(format_args!(
                 "Downloading {path} ({total}; {saved} saved by the last run)"
             ));
         }
@@ -418,7 +416,7 @@ impl Run<'_> {
     fn draw(&mut self, p: &JobProgress, state: &JobState) {
         let now = Instant::now();
         let silence = self.flow.silence(p, now);
-        let live = self.session.front.screen.is_live();
+        let live = self.session.screen().is_live();
         let every = if live { DRAW_LIVE } else { DRAW_LINES };
         if self
             .last_draw
@@ -431,18 +429,37 @@ impl Run<'_> {
         if *state == JobState::Finalizing {
             // Everything is there, so nothing arrives any more.
             self.session
-                .front
-                .screen
+                .screen()
                 .passing(format_args!("{amount}  putting the file together…"));
         } else if let Some(silence) = silence {
             self.session
-                .front
-                .screen
+                .screen()
                 .passing(format_args!("{amount}  {silence}"));
         } else {
-            self.session.front.screen.lasting(ui::status(p));
+            self.session.screen().lasting(ui::status(p));
         }
     }
+}
+
+/// What to say when the format that the user `asked` for is a picture alone.
+/// It can be what was wanted, and as easily a number out of the list of
+/// `amd info` whose note was overlooked.
+fn no_sound(job: &JobView, asked: Option<&str>) -> Option<String> {
+    let (asked, label) = (asked?, job.details.format.as_deref()?);
+    if !label.ends_with(", no sound") {
+        return None;
+    }
+    // Quotes in it, or a second choice, and it is no longer clear where the
+    // sound goes and what the shell makes of that.
+    let add = if asked.contains(['/', '\'']) {
+        "add `+ba` to the format".to_owned()
+    } else {
+        format!("use -f '{asked}+ba'")
+    };
+    Some(format!(
+        "Note: this format is the picture alone, so the file will have no sound. \
+         If the page has sound, {add} to get both."
+    ))
 }
 
 /// Where the core puts the file, or as much of that as is known.
@@ -477,7 +494,42 @@ fn of_total(job: &JobView) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+
+    #[test]
+    fn a_picture_alone_is_told_with_the_way_to_the_sound() {
+        let mut details = allmedia_core::JobDetails::default();
+        details.format = Some("1080p mp4, no sound".into());
+        let mut job = JobView {
+            id: allmedia_core::JobId::new(),
+            url: String::new(),
+            name: String::new(),
+            dest: None,
+            state: JobState::Downloading,
+            total: None,
+            downloaded: 0,
+            created_at: 0,
+            details,
+        };
+        for (asked, how) in [
+            ("137", "use -f '137+ba'"),
+            ("bv[height<=720]", "use -f 'bv[height<=720]+ba'"),
+            ("137/bv", "add `+ba` to the format"),
+            ("bv[ext='mp4']", "add `+ba` to the format"),
+        ] {
+            let note = no_sound(&job, Some(asked)).unwrap();
+            assert!(note.contains(" will have no sound. "), "{note}");
+            let end = format!("If the page has sound, {how} to get both.");
+            assert!(note.ends_with(&end), "{note}");
+            assert!(!note.contains('\n'), "one line: {note}");
+        }
+        // The default takes a silent video only if there is nothing else.
+        assert_eq!(no_sound(&job, None), None);
+        job.details.format = Some("1080p mp4".into());
+        assert_eq!(no_sound(&job, Some("b")), None);
+    }
 
     #[test]
     fn the_first_progress_can_prove_a_new_start() {
