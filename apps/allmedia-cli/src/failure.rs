@@ -6,7 +6,11 @@
 //! says which parts are there: a promise that progress was kept must not be
 //! wrong.
 
-use std::{fs::Metadata, io::ErrorKind, path::Path};
+use std::{
+    fs::{File, Metadata},
+    io::{ErrorKind, Write},
+    path::Path,
+};
 
 use allmedia_core::{CoreError, FailureKind, JobView};
 
@@ -167,15 +171,26 @@ fn has_data(job: &JobView) -> bool {
 /// when it stopped. It keeps its records in the data folder, which need not
 /// be on the disk of the download.
 pub(crate) fn core_words(e: &CoreError) -> String {
+    const DATABASE: &str = "database error: ";
+
     let words = match e {
         CoreError::NotSaved(why) => why.clone(),
         e => e.to_string(),
     };
+    let folder = paths::records();
+    let shown = folder.display();
     // SQLite has the same words for both.
     if words.contains("database or disk is full") {
-        return format!("the disk with {} is full", paths::data().display());
+        return format!("the disk with {shown} is full");
     }
-    plain(&words.replace("database error: ", ""))
+    // It has others when it can't make the files it needs beside the
+    // database, and those say no more than that it didn't work.
+    if words.contains(DATABASE)
+        && let Some(why) = trouble(&folder)
+    {
+        return why;
+    }
+    plain(&words.replace(DATABASE, &format!("the records in {shown} can't be used: ")))
 }
 
 /// The words of the system or the core without what helps only a programmer.
@@ -200,32 +215,47 @@ fn disk(reason: &str, folder: &Path) -> String {
     if reason.starts_with("not enough space") || reason.starts_with("the disk ") {
         return reason;
     }
-    // The folder is made by the download, in the nearest one that exists.
-    let is_there = folder.is_dir();
-    let spot = folder.ancestors().find(|path| path.is_dir());
     let shown = folder.display();
-    match spot.map(|spot| (spot, try_to_write(spot))) {
-        Some((_, Err(ErrorKind::PermissionDenied))) if is_there => {
-            format!("no permission to write in the folder {shown}")
-        }
-        Some((spot, Err(ErrorKind::PermissionDenied))) => format!(
-            "couldn't make the folder {shown}: no permission to write in {}",
-            spot.display()
-        ),
-        Some((_, Err(ErrorKind::ReadOnlyFilesystem))) => {
-            format!("couldn't write in {shown}: the disk is read-only")
-        }
-        _ if reason.contains(&*folder.to_string_lossy()) => reason,
-        _ => format!("couldn't write in the folder {shown}: {reason}"),
+    match trouble(folder) {
+        Some(why) => why,
+        None if reason.contains(&*folder.to_string_lossy()) => reason,
+        None => format!("couldn't write in the folder {shown}: {reason}"),
     }
 }
 
-/// Makes an empty file in `folder` and takes it away again. Only that tells
-/// whether it is allowed: rights are not all there is to it.
+/// What keeps files out of `folder`, if trying shows it. A folder that isn't
+/// there is made when it is needed, in the nearest one that is.
+fn trouble(folder: &Path) -> Option<String> {
+    let shown = folder.display();
+    let spot = folder.ancestors().find(|path| path.is_dir())?;
+    match try_to_write(spot).err()? {
+        ErrorKind::PermissionDenied if spot == folder => {
+            Some(format!("no permission to write in the folder {shown}"))
+        }
+        ErrorKind::PermissionDenied => Some(format!(
+            "couldn't make the folder {shown}: no permission to write in {}",
+            spot.display()
+        )),
+        ErrorKind::ReadOnlyFilesystem => {
+            Some(format!("couldn't write in {shown}: the disk is read-only"))
+        }
+        ErrorKind::StorageFull => Some(format!("the disk with {shown} is full")),
+        _ => None,
+    }
+}
+
+/// Makes a file in `folder` and takes it away again. Only that tells whether
+/// it is allowed, as rights are not all there is to it, and whether there is
+/// room: as much as SQLite needs to open a database.
 fn try_to_write(folder: &Path) -> Result<(), ErrorKind> {
-    let file = folder.join(format!(".amd-try-{}", std::process::id()));
-    std::fs::File::create_new(&file).map_err(|e| e.kind())?;
-    std::fs::remove_file(&file).map_err(|e| e.kind())
+    let path = folder.join(format!(".amd-try-{}", std::process::id()));
+    let mut file = File::create_new(&path).map_err(|e| e.kind())?;
+    // Some systems find out only when it goes to the disk.
+    let written = file.write_all(&[0; 64 * 1024]).and(file.sync_all());
+    drop(file);
+    written
+        .and(std::fs::remove_file(&path))
+        .map_err(|e| e.kind())
 }
 
 #[cfg(test)]

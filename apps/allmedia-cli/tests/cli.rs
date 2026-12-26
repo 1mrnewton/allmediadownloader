@@ -104,13 +104,19 @@ impl Sandbox {
 
     /// Replaces the database of the only unfinished download with an empty
     /// one that takes a new download but no change to it, as on a disk that
-    /// runs full. Returns what is said about that disk.
+    /// runs full meanwhile. It fails with the words SQLite has for that.
+    /// Returns what is said about the disk.
     fn fill_disk(&self) -> String {
         let database = self.path("data").join(&self.databases()[0]);
         let full = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../crates/allmedia-core/tests/fixtures/refuses-changes.sqlite3");
         std::fs::copy(full, database).unwrap();
-        format!("the disk with {} is full", self.path("data").display())
+        format!("the disk with {} is full", self.records())
+    }
+
+    /// The folder of the databases, as messages name it.
+    fn records(&self) -> String {
+        self.path("data").join("cli").display().to_string()
     }
 }
 
@@ -1602,8 +1608,36 @@ mod interrupted {
             assert!(!ran.err.contains(promise), "{}", ran.err);
         }
 
-        // As long as there is no room, nothing can start.
+        // The next command can't change it either. When the disk is full
+        // before it starts, SQLite has other words for that:
+        // `a_data_disk_without_room_is_named`.
         sandbox.run(&args).fails_with(&format!("error: {full}\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn records_that_cannot_be_opened_are_named_and_kept() {
+        let server = slow_server(4 * MIB).await;
+        let sandbox = Sandbox::new("no-records");
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        stop_after(&sandbox, &server, &args, 2 * MIB)
+            .await
+            .stopped();
+        // In the way of a file that SQLite makes beside the database.
+        let log = format!("{}-wal", sandbox.databases()[0]);
+        let log = sandbox.path("data").join(log);
+        std::fs::create_dir(&log).unwrap();
+        let words = format!(
+            "error: the records in {} can't be used: ",
+            sandbox.records()
+        );
+        let ran = sandbox.run(&args).fails_with(&words);
+        assert!(!ran.err.contains("database error"), "{}", ran.err);
+
+        std::fs::remove_dir(&log).unwrap();
+        let from = server.state.range_log.lock().unwrap().len();
+        sandbox.run(&args).ok();
+        assert!(!range_starts(&server, from).contains(&0));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1866,6 +1900,77 @@ mod interrupted {
             ran.err
         );
         assert!(sandbox.files("").is_empty());
+    }
+}
+
+/// On disks that really have no room left, which SQLite reports in more ways
+/// than one. Run with `cargo test -p allmedia-cli --test cli -- --ignored disk`.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts disk images"]
+async fn a_data_disk_without_room_is_named() {
+    /// Mounted for as long as this lives.
+    struct Disk(PathBuf);
+
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            let _ = hdiutil(&["detach", "-force", self.0.to_str().unwrap()]);
+        }
+    }
+
+    fn hdiutil(args: &[&str]) -> bool {
+        let done = Command::new("hdiutil").args(args).output().unwrap();
+        done.status.success()
+    }
+
+    for system in ["HFS+", "APFS"] {
+        let server = serve(ServerConfig::new(16 * MIB)).await;
+        let sandbox = Sandbox::new(&format!("full-{}", system.trim_end_matches('+')));
+        let (image, data) = (sandbox.path("disk.dmg"), sandbox.path("data"));
+        let image = image.to_str().unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let shown = data.to_str().unwrap();
+        assert!(hdiutil(&[
+            "create", "-size", "16m", "-fs", system, "-volname", "amd-test", image
+        ]));
+        assert!(hdiutil(&[
+            "attach",
+            "-nobrowse",
+            "-mountpoint",
+            shown,
+            image
+        ]));
+        let disk = Disk(data.clone());
+
+        server.set_chunk_delay("/file.bin", Duration::from_millis(20));
+        let link = server.url();
+        let args = ["get", link.as_str(), "-c", "2"];
+        let child = sandbox.command(&args).spawn().unwrap();
+        until("some data", || {
+            server.state.bytes_served_on("/file.bin") > 2 * MIB as u64
+        })
+        .await;
+        interrupt(&child);
+        finish(child).stopped();
+        server.set_chunk_delay("/file.bin", Duration::ZERO);
+
+        let filler = data.join("filler");
+        let mut file = std::fs::File::create(&filler).unwrap();
+        for size in [MIB, 4 * KIB, 1] {
+            while std::io::Write::write_all(&mut file, &vec![1; size]).is_ok() {}
+        }
+        let _ = file.sync_all();
+        drop(file);
+        let full = format!("error: the disk with {} is full\n", sandbox.records());
+        sandbox.run(&args).fails_with(&full);
+        let left = sandbox.files("data");
+        assert!(!left.iter().any(|f| f.contains("amd-try")), "{left:?}");
+
+        std::fs::remove_file(&filler).unwrap();
+        let from = server.state.range_log.lock().unwrap().len();
+        sandbox.run(&args).ok();
+        assert!(!range_starts(&server, from).contains(&0), "{system}");
+        drop(disk);
     }
 }
 

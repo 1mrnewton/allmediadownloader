@@ -54,9 +54,8 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     };
     let dest = Dest::new(&args, &default).map_err(Stop::failed)?;
     let key = dest.key(url.as_str());
-    let database = std::path::absolute(paths::data())
+    let database = std::path::absolute(paths::records())
         .map_err(|e| Stop::failed(format!("the data folder can't be used: {e}")))?
-        .join("cli")
         .join(format!("{key}.sqlite3"));
     if !database.exists() {
         dest.check_free().map_err(Stop::failed)?;
