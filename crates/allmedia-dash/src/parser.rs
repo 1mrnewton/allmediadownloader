@@ -20,7 +20,7 @@ use crate::manifest::{AdaptationSet, ContentType, FrameRate, Manifest, Period, R
 use crate::protection::{self, DrmSystem, Protection};
 use crate::room::{self, Room};
 use crate::template::{Place, Template};
-use crate::xml::{self, Node};
+use crate::xml::{self, Document, Node};
 
 /// The link that stands for "nothing at all" in an `xlink:href`.
 const RESOLVE_TO_ZERO: &str = "urn:mpeg:dash:resolve-to-zero:2013";
@@ -45,19 +45,27 @@ pub(crate) fn protection(text: &str, limits: &Limits) -> Result<Protection, Dash
 pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manifest, DashError> {
     let mut room = Room::new(limits, text)?;
     let document = xml::read(text, "MPD", &mut room)?;
+    manifest(&document, address, room)
+}
+
+fn manifest(document: &Document<'_>, address: &Url, room: Room<'_>) -> Result<Manifest, DashError> {
+    let mut parser = Parser { room, entries: 0 };
     let root = document.root();
     let live = root
         .attribute("type")
         .is_some_and(|kind| kind.eq_ignore_ascii_case("dynamic"));
     let total = fixed_duration(root, "MPD", "mediaPresentationDuration")?;
 
-    let mut periods = Vec::new();
+    // Counted here, where they are first listed: there may be as many as
+    // elements.
+    let mut nodes = Vec::new();
     for node in root.all("Period") {
         if !is_linked(node, "Period")? {
-            periods.push(node);
+            parser.count_entry()?;
+            parser.room.push(&mut nodes, node)?;
         }
     }
-    if periods.is_empty() {
+    if nodes.is_empty() {
         return Err(DashError::Empty);
     }
 
@@ -70,16 +78,19 @@ pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manife
             },
             is_named: false,
         }
-        .inside(root, &mut room)?,
+        .inside(root, &mut parser.room)?,
         protection: protection::inside(root),
         segments: None,
         period: None,
     };
-    let mut parser = Parser { room, entries: 0 };
-    let times = period_times(&periods, live, total)?;
-    let mut read = Vec::new();
-    for (node, (start, duration)) in periods.into_iter().zip(times) {
-        read.push(parser.period(node, start, duration, &outer)?);
+    parser.room.take(nodes.len() * size_of::<Span>())?;
+    let times = period_times(&nodes, live, total)?;
+    let mut outer_protection = outer.protection.clone();
+    let mut periods = Vec::new();
+    for (node, (start, duration)) in nodes.into_iter().zip(times) {
+        let (period, own) = parser.period(node, start, duration, &outer)?;
+        outer_protection = outer_protection.or(own);
+        parser.room.push(&mut periods, period)?;
     }
 
     let loose = |name| root.attribute(name).and_then(duration::parse);
@@ -88,11 +99,11 @@ pub(crate) fn parse(text: &str, address: &Url, limits: &Limits) -> Result<Manife
         duration: total,
         minimum_update_period: loose("minimumUpdatePeriod"),
         time_shift_buffer_depth: loose("timeShiftBufferDepth"),
-        availability_start_time: owned(root.attribute("availabilityStartTime")),
-        outer_protection: read
-            .iter()
-            .fold(outer.protection, |found, (_, own)| found.or(own.clone())),
-        periods: read.into_iter().map(|(period, _)| period).collect(),
+        availability_start_time: parser
+            .room
+            .copy(described(root.attribute("availabilityStartTime")))?,
+        periods,
+        outer_protection,
     })
 }
 
@@ -105,7 +116,7 @@ fn period_times(
     live: bool,
     total: Option<Duration>,
 ) -> Result<Vec<Span>, DashError> {
-    let mut times = Vec::new();
+    let mut times = Vec::with_capacity(periods.len());
     // Where the period before ends. The first one of a recording starts at
     // 0; one of a live stream that has no start is only announced.
     let mut follows = (!live).then_some(Duration::ZERO);
@@ -156,15 +167,14 @@ impl Outer {
 }
 
 impl Parser<'_> {
-    /// Counts a period, an adaptation set or a representation, which is a `T`
-    /// in the list of its kind.
-    fn count_entry<T>(&mut self) -> Result<(), DashError> {
+    /// Counts a period, an adaptation set or a representation.
+    fn count_entry(&mut self) -> Result<(), DashError> {
         self.entries += 1;
         let limit = self.room.limits.max_entries;
         if self.entries > limit {
             return Err(DashError::TooManyEntries { limit });
         }
-        self.room.grown(size_of::<T>())
+        Ok(())
     }
 
     /// A period, and what applies to it as a whole in terms of protection.
@@ -175,7 +185,6 @@ impl Parser<'_> {
         duration: Option<Duration>,
         outer: &Outer,
     ) -> Result<(Period, Protection), DashError> {
-        self.count_entry::<Period>()?;
         let outer = Outer {
             period: duration,
             ..outer.inside(node, &mut self.room)?
@@ -183,16 +192,17 @@ impl Parser<'_> {
         let mut adaptation_sets = Vec::new();
         for set in node.all("AdaptationSet") {
             if !is_linked(set, "AdaptationSet")? {
-                adaptation_sets.push(self.adaptation_set(set, &outer)?);
+                self.count_entry()?;
+                let set = self.adaptation_set(set, &outer)?;
+                self.room.push(&mut adaptation_sets, set)?;
             }
         }
         let period = Period {
-            id: owned(node.attribute("id")),
+            id: self.room.copy(described(node.attribute("id")))?,
             start,
             duration,
             adaptation_sets,
         };
-        self.room.take(room::texts(&period.id))?;
         self.room.take(protection_bytes(&outer.protection))?;
         Ok((period, outer.protection))
     }
@@ -202,53 +212,44 @@ impl Parser<'_> {
         node: Node<'_, '_>,
         outer: &Outer,
     ) -> Result<AdaptationSet, DashError> {
-        self.count_entry::<AdaptationSet>()?;
         let outer = outer.inside(node, &mut self.room)?;
         let stated = stated_content_type(node);
         let channels = channels(node);
         let mut representations = Vec::new();
         for representation in node.all("Representation") {
-            self.count_entry::<Representation>()?;
-            representations.push(self.representation(
-                representation,
-                node,
-                &outer,
-                stated.as_ref(),
-                channels,
-            )?);
+            self.count_entry()?;
+            let representation =
+                self.representation(representation, node, &outer, stated.as_ref(), channels)?;
+            self.room.push(&mut representations, representation)?;
         }
 
         let mut roles = Vec::new();
         for role in node.all("Role") {
             if has_scheme(role, ROLE_SCHEME)
-                && let Some(role) = owned(role.attribute("value"))
+                && let Some(role) = self.room.copy(described(role.attribute("value")))?
             {
-                self.room.take(room::texts([&role]))?;
-                roles.push(role);
+                self.room.push(&mut roles, role)?;
             }
         }
         let property = |node: Node<'_, '_>| {
             (node.is("EssentialProperty") || node.is("SupplementalProperty"))
                 && has_scheme(node, TRICK_MODE_SCHEME)
         };
+        // As long as the whole text, if it likes.
+        let mut labels = node.all("Label").map(|label| label.text());
+        let label = labels.find(|text| !text.is_empty());
         let set = AdaptationSet {
-            id: owned(node.attribute("id")),
+            id: self.room.copy(described(node.attribute("id")))?,
             content_type: stated
                 .or_else(|| content_type(node.attribute("mimeType"), node.attribute("codecs")))
                 .or_else(|| representations.first()?.content_type.clone()),
-            language: owned(node.attribute("lang")),
+            language: self.room.copy(described(node.attribute("lang")))?,
             roles,
-            label: node
-                .all("Label")
-                .map(|label| label.text())
-                .find(|text| !text.is_empty())
-                .map(str::to_owned),
+            label: self.room.copy(label)?,
             trick_mode: node.children().any(property),
             representations,
             own_protection: outer.protection,
         };
-        let texts = [&set.id, &set.language, &set.label];
-        self.room.take(room::texts(texts.into_iter().flatten()))?;
         let kind = set.content_type.as_ref().map_or(0, content_type_bytes);
         self.room
             .take(kind + protection_bytes(&set.own_protection))?;
@@ -285,18 +286,17 @@ impl Parser<'_> {
         let mut depends_on = Vec::new();
         let others = node.attribute("dependencyId").unwrap_or_default();
         for other in others.split_ascii_whitespace() {
-            let other = other.to_owned();
-            self.room.take(room::texts([&other]))?;
-            depends_on.push(other);
+            let other = self.room.copy(Some(other))?.unwrap_or_default();
+            self.room.push(&mut depends_on, other)?;
         }
         let addressing = self.addressing(node, id, bandwidth, &outer)?;
         self.room.take(addressing.link_bytes())?;
         let representation = Representation {
-            id: id.map(str::to_owned),
+            id: self.room.copy(id)?,
             bandwidth,
             content_type: stated.cloned().or_else(|| content_type(mime_type, codecs)),
-            mime_type: owned(mime_type),
-            codecs: codec_list(codecs),
+            mime_type: self.room.copy(described(mime_type))?,
+            codecs: codec_list(codecs, &mut self.room)?,
             width: number(inherited("width")),
             height: number(inherited("height")),
             frame_rate: inherited("frameRate").and_then(FrameRate::from_text),
@@ -307,9 +307,6 @@ impl Parser<'_> {
             addressing,
             protection: outer.protection.or(sub_protection),
         };
-        let texts = [&representation.id, &representation.mime_type];
-        let texts = texts.into_iter().flatten().chain(&representation.codecs);
-        self.room.take(room::texts(texts))?;
         let kind = representation.content_type.as_ref();
         let kind = kind.map_or(0, content_type_bytes);
         self.room
@@ -514,7 +511,7 @@ struct SegmentInfo {
 /// The `SegmentURL`s of a list.
 #[derive(Debug, Clone, Default)]
 struct Entries {
-    list: Arc<[ListEntry]>,
+    list: Arc<Vec<ListEntry>>,
     /// The line of the first that has no link of its own and needs a
     /// `BaseURL`.
     needs_base: Option<usize>,
@@ -629,10 +626,6 @@ impl SegmentInfo {
     }
 
     fn read(node: Node<'_, '_>, kind: Kind, room: &mut Room<'_>) -> Result<Self, DashError> {
-        // The two link patterns it may keep.
-        for name in ["initialization", "media"] {
-            room.take(node.attribute(name).map_or(0, str::len))?;
-        }
         let line = node.line();
         let invalid = |reason| DashError::InvalidElement {
             line,
@@ -642,12 +635,6 @@ impl SegmentInfo {
         let number = |name, reason| match node.attribute(name) {
             Some(text) => whole(text).map(Some).ok_or_else(|| invalid(reason)),
             None => Ok(None),
-        };
-        let text = |name| {
-            node.attribute(name).map(|text| Text {
-                text: Arc::from(text),
-                line,
-            })
         };
 
         let timescale = number("timescale", "timescale is not a whole number")?;
@@ -666,12 +653,14 @@ impl SegmentInfo {
             timing = Some(Timing::Timeline(Arc::new(read_timeline(timeline, room)?)));
         }
 
-        let initialization = match (kind, text("initialization")) {
-            (Kind::Template, Some(text)) => Some(Initialization::Template(text)),
-            _ => match node.first("Initialization") {
-                Some(section) => Some(read_initialization(section, kind, room)?),
-                None => None,
-            },
+        let pattern = match kind {
+            Kind::Template => shared_text(node, "initialization", room)?,
+            _ => None,
+        };
+        let initialization = match (pattern, node.first("Initialization")) {
+            (Some(pattern), _) => Some(Initialization::Template(pattern)),
+            (None, Some(section)) => Some(read_initialization(section, kind, room)?),
+            (None, None) => None,
         };
         let entries = match kind {
             Kind::List => read_entries(node, room)?,
@@ -691,10 +680,25 @@ impl SegmentInfo {
             // Without it the file is fetched whole, which is right as well.
             index_range: node.attribute("indexRange").and_then(ByteRange::from_text),
             initialization,
-            media: text("media"),
+            media: shared_text(node, "media", room)?,
             entries,
         })
     }
+}
+
+/// A link or a link pattern that the encodings inside share.
+fn shared_text(
+    node: Node<'_, '_>,
+    name: &str,
+    room: &mut Room<'_>,
+) -> Result<Option<Text>, DashError> {
+    let Some(text) = node.attribute(name) else {
+        return Ok(None);
+    };
+    Ok(Some(Text {
+        text: room.share(text)?,
+        line: node.line(),
+    }))
 }
 
 fn read_initialization(
@@ -703,11 +707,7 @@ fn read_initialization(
     room: &mut Room<'_>,
 ) -> Result<Initialization, DashError> {
     let line = node.line();
-    room.take(node.attribute("sourceURL").map_or(0, str::len))?;
-    let source = node.attribute("sourceURL").map(|text| Text {
-        text: Arc::from(text),
-        line,
-    });
+    let source = shared_text(node, "sourceURL", room)?;
     let range = byte_range(node, "Initialization", "range")?;
     // To the letter it is all of the `BaseURL`: a folder, or the file the
     // segments are parts of. Only in a `SegmentBase` does that do no harm.
@@ -740,13 +740,12 @@ fn read_entries(node: Node<'_, '_>, room: &mut Room<'_>) -> Result<Option<Entrie
         if media.is_some_and(|media| media.len() > Limits::MAX_LINK_BYTES) {
             return Err(DashError::LinkTooLong { line: child.line() });
         }
-        room.grown(size_of::<ListEntry>())?;
-        room.take(media.map_or(0, |media| room::ALLOCATION + media.len()))?;
-        entries.push(ListEntry {
+        let entry = ListEntry {
             line: child.line(),
-            media: media.map(Box::from),
+            media: room.copy(media)?.map(String::into_boxed_str),
             range: byte_range(child, "SegmentURL", "mediaRange")?,
-        });
+        };
+        room.push(&mut entries, entry)?;
     }
     let nameless = |entry: &&ListEntry| entry.media.is_none() && entry.range.is_none();
     if entries.len() > 1
@@ -762,7 +761,7 @@ fn read_entries(node: Node<'_, '_>, room: &mut Room<'_>) -> Result<Option<Entrie
     let needs_base = on_base.map(|entry| entry.line);
     Ok((!entries.is_empty()).then(|| Entries {
         needs_base,
-        list: entries.into(),
+        list: Arc::new(entries),
     }))
 }
 
@@ -828,13 +827,13 @@ fn read_timeline(node: Node<'_, '_>, room: &mut Room<'_>) -> Result<Timeline, Da
         }
         let first_number = number(node, "n", "n is not a whole number")?;
         timeline.highest_number = timeline.highest_number.max(first_number);
-        room.grown(size_of::<Run>())?;
-        timeline.runs.push(Run {
+        let run = Run {
             start,
             duration,
             count,
             number: first_number,
-        });
+        };
+        room.push(&mut timeline.runs, run)?;
     }
     Ok(timeline)
 }
@@ -903,9 +902,8 @@ fn content_type_bytes(kind: &ContentType) -> usize {
 
 /// A descriptive text. What an adaptation set says is copied to each of its
 /// representations, so one that is far too long to mean anything is dropped.
-fn owned(text: Option<&str>) -> Option<String> {
+fn described(text: Option<&str>) -> Option<&str> {
     text.filter(|text| text.len() <= MAX_DESCRIPTION_BYTES)
-        .map(str::to_owned)
 }
 
 fn number(text: Option<&str>) -> Option<u32> {
@@ -919,14 +917,17 @@ fn has_scheme(node: Node<'_, '_>, scheme: &str) -> bool {
 
 /// The entries of a `codecs` attribute. A list that is far too long to mean
 /// anything is dropped.
-fn codec_list(text: Option<&str>) -> Vec<String> {
-    let text = text.filter(|text| text.len() <= MAX_DESCRIPTION_BYTES);
-    let codecs = text.unwrap_or_default().split(',').map(str::trim);
-    let codecs = codecs.filter(|codec| !codec.is_empty());
-    if codecs.clone().count() > MAX_CODECS {
-        return Vec::new();
+fn codec_list(text: Option<&str>, room: &mut Room<'_>) -> Result<Vec<String>, DashError> {
+    let codecs = described(text).unwrap_or_default().split(',');
+    let codecs = codecs.map(str::trim).filter(|codec| !codec.is_empty());
+    let mut list = Vec::new();
+    if codecs.clone().count() <= MAX_CODECS {
+        for codec in codecs {
+            let codec = room.copy(Some(codec))?.unwrap_or_default();
+            room.push(&mut list, codec)?;
+        }
     }
-    codecs.map(str::to_owned).collect()
+    Ok(list)
 }
 
 /// What the set itself calls its content.

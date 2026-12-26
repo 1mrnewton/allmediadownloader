@@ -4,7 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use allmedia_dash::{DashError, Limits, Manifest, Url, parse, parse_with};
+use allmedia_dash::{
+    AdaptationSet, DashError, Limits, Manifest, Representation, Url, parse, parse_with,
+};
 
 fn address() -> Url {
     Url::parse("https://media.example/a/m.mpd").unwrap()
@@ -143,6 +145,12 @@ fn periods_sets_and_encodings_are_counted_together() {
     assert_eq!(parse_with(&text(7, 0), &address(), &limits), refused);
     let periods = format!("<MPD>{}</MPD>", "<Period/>".repeat(8));
     assert_eq!(parse_with(&periods, &address(), &limits), refused);
+    // Before any more of them are looked at, or listed.
+    let linked = format!(
+        "<MPD>{}<Period xlink:href='x'/></MPD>",
+        "<Period/>".repeat(8)
+    );
+    assert_eq!(parse_with(&linked, &address(), &limits), refused);
 
     assert!(parse(&text(1, 9_998), &address()).is_ok());
     assert_eq!(
@@ -551,6 +559,28 @@ fn everything_that_is_kept_beside_the_text_counts() {
         // Erring upwards has an end, too.
         assert!(more <= 5 * least, "{what}: {more} for {least}");
     }
+}
+
+/// A text has a piece of memory of its own, of 16 bytes at least, and a list
+/// has room for four with its first entry.
+#[test]
+fn what_is_small_counts_with_the_room_it_gets() {
+    let sets = |count: usize, codecs: &str| {
+        let set =
+            format!("<AdaptationSet><Representation id='v' codecs='{codecs}'/></AdaptationSet>");
+        let sets = set.repeat(count);
+        kept(&format!(
+            "<MPD><BaseURL>v</BaseURL><Period>{sets}</Period></MPD>"
+        ))
+    };
+    const MORE: usize = 256;
+    let each = (sets(2 * MORE, "") - sets(MORE, "")) / MORE;
+    let least = size_of::<AdaptationSet>() + 4 * size_of::<Representation>() + 16 + 1;
+    assert!((least..2 * least).contains(&each), "{each} of {least}");
+
+    let codecs = (sets(MORE, &["a"; 16].join(",")) - sets(MORE, "")) / MORE;
+    let least = 16 * (size_of::<String>() + 16 + 1);
+    assert!((least..2 * least).contains(&codecs), "{codecs} of {least}");
 }
 
 /// Text that is short as it is sent, and long as it is read: a server names

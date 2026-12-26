@@ -14,7 +14,7 @@ use std::num::NonZeroU32;
 
 use crate::Limits;
 use crate::error::DashError;
-use crate::room::Room;
+use crate::room::{ALLOCATION, Room};
 
 /// The elements of a text, in the order their start tags appear. The first
 /// is the root.
@@ -359,8 +359,10 @@ impl<'a> Reader<'a, '_, '_> {
             *text = Cow::Borrowed(raw);
             return Ok(());
         }
-        // From here on it is a copy: what it was so far, and this.
+        // From here on it is a copy: what it was so far, and this. There may
+        // be one for every element, so the least a copy takes counts as well.
         if let Cow::Borrowed(before) = text {
+            self.room.take(ALLOCATION)?;
             self.room.grown(before.len())?;
         }
         self.room.grown(raw.len())?;

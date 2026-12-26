@@ -198,22 +198,23 @@ impl Addressing {
     }
 
     /// The memory its links and link patterns take at most, not counting what
-    /// is shared with other representations. A text that grows while it is
-    /// put together ends up with room for up to twice its length.
+    /// is shared with other representations. A link grows while it is put
+    /// together and ends up with room for up to twice its length.
     pub(crate) fn link_bytes(&self) -> usize {
         let section = |section: &Option<Resource>| {
             let section = section.as_ref();
             section.map_or(0, |section| section.url.as_str().len())
         };
-        let bytes = match self {
-            Self::SingleFile(file) => file.url.as_str().len(),
-            Self::SegmentBase(base) => base.url.as_str().len() + section(&base.initialization),
-            Self::SegmentList(list) => section(&list.initialization),
-            Self::SegmentTemplate(template) => {
-                section(&template.initialization) + template.media.bytes()
+        match self {
+            Self::SingleFile(file) => 2 * file.url.as_str().len(),
+            Self::SegmentBase(base) => {
+                2 * (base.url.as_str().len() + section(&base.initialization))
             }
-        };
-        2 * bytes
+            Self::SegmentList(list) => 2 * section(&list.initialization),
+            Self::SegmentTemplate(template) => {
+                2 * section(&template.initialization) + template.media.bytes()
+            }
+        }
     }
 
     /// `presentationTimeOffset` in seconds: the time on the media's own clock
@@ -338,7 +339,7 @@ pub struct SegmentList {
     /// The number of the first segment.
     pub start_number: u64,
     pub(crate) links: Links,
-    pub(crate) entries: Arc<[ListEntry]>,
+    pub(crate) entries: Arc<Vec<ListEntry>>,
     pub(crate) schedule: Schedule,
 }
 
