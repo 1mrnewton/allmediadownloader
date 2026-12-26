@@ -778,10 +778,18 @@ impl CoreHandle {
     /// the question, has been read itself. So the first answer can take
     /// longer than that of `choices`, most of all without ffmpeg.
     ///
-    /// A stream whose server doesn't answer is a failure for now, and is
-    /// tried again the next time this is called. A server that fails again
-    /// and again isn't asked for the rest of its formats that no quality
-    /// takes: they have the same failure, and come first the next time.
+    /// A stream whose playlist can't be fetched, whether its server answers
+    /// with an error, breaks off or doesn't answer, is a failure for now. It
+    /// is tried again the next time this is called, after the others. It
+    /// doesn't stand in the way of what another quality takes: that is read
+    /// all the same, so with a server that is down each quality can cost the
+    /// wait for an answer. A server that fails again and again isn't asked for
+    /// the rest of its formats that no quality takes: they have the same
+    /// failure, and come first the next time.
+    ///
+    /// The exception is a server that answers 429 (too many requests). It is
+    /// asked for nothing more at this call, and everything of it that has not
+    /// been read by then has that failure, also what a quality takes.
     ///
     /// If there was no ffmpeg, it is looked for again: it can have been
     /// installed since.

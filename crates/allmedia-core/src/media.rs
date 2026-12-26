@@ -383,8 +383,10 @@ impl Media {
     /// afterwards says the same.
     ///
     /// What a selector takes is settled as for a job that runs, before
-    /// anything else is asked of the servers. So a look at everything there
-    /// is doesn't change what the download would have been without it.
+    /// anything else is asked of the servers, and the failure of one stream
+    /// says nothing about what another selector takes. So a look at everything
+    /// there is doesn't change what the download would have been without it.
+    /// Only a server that answers 429 is left alone at once.
     pub(crate) async fn offers(
         &self,
         info: &MediaInfo,
@@ -397,22 +399,26 @@ impl Media {
             let pick = Offered::new(info, kit, playlists).pick(selector);
             pick.map(|pick| pick.summary())
         };
-        // Those that failed at the last look don't stand in the way of the
-        // others this time.
+        // The first stream that one of the selectors takes and that has not
+        // been read.
+        let needed = |playlists: &Playlists| {
+            let unread = selectors.iter().filter_map(|selector| {
+                let taken = pick(playlists, selector).ok()?;
+                let mut taken = info.formats.iter().filter(|f| taken.ids.contains(&f.id));
+                taken.find(|f| playlists.lack(f))
+            });
+            unread.min_by_key(|f| playlists.has_failed(f))
+        };
+        // Those that failed at an earlier look don't stand in the way of the
+        // others this time, here as there.
         let mut formats: Vec<&Format> = info.formats.iter().collect();
         formats.sort_by_key(|f| playlists.has_failed(f));
         // One more playlist can change what is taken elsewhere.
         loop {
             let mut has_read = false;
-            for selector in selectors {
-                while let Ok(taken) = pick(playlists, selector) {
-                    let mut taken = info.formats.iter().filter(|f| taken.ids.contains(&f.id));
-                    let Some(format) = taken.find(|f| playlists.lack(f)) else {
-                        break;
-                    };
-                    read_or_note(kit, info, playlists, link, format, usize::MAX).await;
-                    has_read = true;
-                }
+            while let Some(format) = needed(playlists) {
+                read_or_note(kit, info, playlists, link, format, usize::MAX).await;
+                has_read = true;
             }
             for format in &formats {
                 while let Some(unsure) = unsure_of(info, kit, playlists, format) {
