@@ -336,9 +336,10 @@ either may redirect to one. The caller's headers were given for the origin
 (scheme, host and port) of the link passed in. A request for a link in a
 playlist that is on another one carries only those a browser sends to every
 host: `Referer`, `Origin`, `User-Agent`, `Accept` and `Accept-Language`. Many
-hosts give pieces to visitors of the right page only. A redirect to another
-origin leaves these behind as well, and a redirect back does not bring any of
-them back. The size limits hold whichever host answers.
+hosts give pieces to visitors of the right page only, so without these a stream
+that plays in the browser could not be fetched. This holds whoever gave them. A
+redirect to another origin leaves these behind as well, and a redirect back does
+not bring any of them back. The size limits hold whichever host answers.
 
 ## Progress and speed
 

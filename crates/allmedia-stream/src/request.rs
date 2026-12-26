@@ -24,7 +24,11 @@ use crate::StreamError;
 /// only what a browser that plays the stream sends to every host: `Referer`,
 /// `Origin`, `User-Agent`, `Accept` and `Accept-Language`. Many hosts serve
 /// pieces to visitors of the right page only, and that is what a `Referer` is
-/// given for. Everything else (`Cookie`, `Authorization`, a token under any
+/// given for, by an extractor as much as by a user or a browser extension
+/// that hands over the playlist's link. So these five are the exception to
+/// the rule that what comes with a link stays on its origin: they say what
+/// is being watched and with what, and prove nothing about who the user is.
+/// Everything else (`Cookie`, `Authorization`, a token under any
 /// name) is for the origin of `url` alone.
 ///
 /// A redirect to another origin leaves all of them behind, those too, and a
