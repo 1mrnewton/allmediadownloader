@@ -94,11 +94,6 @@ pub(crate) struct JobMeta {
     /// own, unless its length says otherwise ([`crate::saved::Saved`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) released: bool,
-    /// The name its file would have if that had not been taken in its folder,
-    /// so that the file has another one there. For the job that goes to
-    /// another folder ([`crate::CoreHandle::set_folder`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) wanted_name: Option<String>,
 }
 
 impl JobMeta {
@@ -146,7 +141,6 @@ impl JobMeta {
             list_len: field(id, &mut map, "list_len"),
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
-            wanted_name: field(id, &mut map, "wanted_name"),
         }
     }
 
@@ -229,7 +223,6 @@ mod tests {
             list_len: Some(3),
             items: Some(vec![0, 2]),
             released: true,
-            wanted_name: Some("clip.mp4".into()),
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

@@ -322,19 +322,15 @@ async fn another_folder_takes_the_place_of_a_destination() {
     let job = JobRecord::new("https://a.test/file.zip", "/dl");
     let id = job.id;
     store.insert_job(job).await.unwrap();
-    store.set_folder(id, "/other".into(), None).await.unwrap();
+    store.set_folder(id, "/other".into()).await.unwrap();
     let got = store.get_job(id).await.unwrap().unwrap();
     assert_eq!((got.dir, got.dest), (PathBuf::from("/other"), None));
 
-    let dest = PathBuf::from("/other/file (1).zip");
-    let numbered = "file (1).zip".to_owned();
-    store.set_destination(id, numbered, dest).await.unwrap();
-    let name = Some("file.zip".to_owned());
-    let third = PathBuf::from("/third");
-    store
-        .set_folder(id, third.clone(), name.clone())
-        .await
-        .unwrap();
+    let dest = PathBuf::from("/other/file.zip");
+    let name = "file.zip".to_owned();
+    store.set_destination(id, name.clone(), dest).await.unwrap();
+    store.set_folder(id, "/third".into()).await.unwrap();
     let got = store.get_job(id).await.unwrap().unwrap();
-    assert_eq!((got.dir, got.dest, got.filename), (third, None, name));
+    assert_eq!((got.dir, got.dest), (PathBuf::from("/third"), None));
+    assert_eq!(got.filename, Some(name));
 }

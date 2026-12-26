@@ -416,8 +416,8 @@ impl Actor {
         if !matches!(run.phase, Phase::Probing) {
             return None;
         }
-        let (wanted, place) = match self.reserve_place(entry, names) {
-            Ok(found) => found,
+        let place = match self.reserve_place(entry, names) {
+            Ok(place) => place,
             Err(failure) => {
                 self.finished(id, Err(failure.into())).await;
                 return None;
@@ -427,7 +427,6 @@ impl Actor {
         let entry = self.jobs.get_mut(&id)?;
         let name = place.dest.file_name();
         entry.rec.filename = Some(name.unwrap_or_default().to_string_lossy().into_owned());
-        entry.note_wanted(&wanted, &place.dest);
         entry.rec.dest = Some(place.dest.clone());
         entry.replace = place.replace;
         entry.to_release = None;
@@ -447,13 +446,8 @@ impl Actor {
     }
 
     /// Reserves the place the job has already, or its first one, which is
-    /// named after the first of `names` that is good for a file. Before it
-    /// stands the place that was wanted.
-    fn reserve_place(
-        &self,
-        entry: &Entry,
-        names: Vec<String>,
-    ) -> Result<(PathBuf, Place), Failure> {
+    /// named after the first of `names` that is good for a file.
+    fn reserve_place(&self, entry: &Entry, names: Vec<String>) -> Result<Place, Failure> {
         let rec = &entry.rec;
         let folder = rec.dest.as_deref().map_or(Some(&*rec.dir), Path::parent);
         let failed = |what: &Path, e: &io::Error| {
@@ -492,10 +486,7 @@ impl Actor {
                 (rec.dir.join(name), place)
             }
         };
-        match place {
-            Ok(place) => Ok((wanted, place)),
-            Err(e) => Err(failed(&part_path(&wanted), &e)),
-        }
+        place.map_err(|e| failed(&part_path(&wanted), &e))
     }
 
     /// Another place for a file whose own was taken while it was downloaded.
@@ -515,9 +506,7 @@ impl Actor {
         self.moved(id, place.dest.clone()).await;
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.replace = place.replace;
-            entry.note_wanted(&old, &place.dest);
         }
-        self.save_meta(id).await;
         remove_if_empty(&part_path(&old));
         Ok(Some(place))
     }
