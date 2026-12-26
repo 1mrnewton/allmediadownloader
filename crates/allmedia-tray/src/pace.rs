@@ -83,6 +83,9 @@ impl<S: System> Pace<S> {
         }
         let icon = (self.wanted_icon, self.system.look());
         if self.shown_menu == self.wanted_menu && self.shown_icon == icon {
+            // What did not work is not wanted any more. The next failure is
+            // another one.
+            self.failing = false;
             return None;
         }
         let waited = now.saturating_duration_since(self.last);
@@ -300,6 +303,22 @@ mod tests {
         pace.system.broken = false;
         assert_eq!(pace.flush(start + BETWEEN * 2), None);
         assert_shows(&pace, &state);
+    }
+
+    #[test]
+    fn a_failure_that_is_not_wanted_any_more_is_over() {
+        let (mut pace, start) = started(&TrayState::default());
+        // The dot is on the icon alone, so nothing else is told with it.
+        let attention = TrayState {
+            needs_attention: true,
+            ..TrayState::default()
+        };
+        pace.system.broken = true;
+        assert_eq!(pace.set(&attention, start + BETWEEN), Some(BETWEEN));
+        assert!(pace.failing, "said, and not again while it lasts");
+        assert_eq!(pace.set(&TrayState::default(), start + BETWEEN * 2), None);
+        assert_eq!(pace.system.calls, 1);
+        assert!(!pace.failing, "the next failure is said again");
     }
 
     #[test]
