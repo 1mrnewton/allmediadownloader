@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=All Media Downloader
+GenericName=Download Manager
+Comment=Download files, videos and music
+Exec=allmedia %U
+Icon=@ID@
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=download;video;audio;
+StartupWMClass=@ID@
