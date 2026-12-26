@@ -133,6 +133,14 @@ pub struct FailureFacts {
     /// The link is a list of more items than one link may become downloads.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub list_too_long: bool,
+    /// What the link is, if it is of a kind that is known and not handled: its
+    /// name in the plural, such as "GitHub repositories".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_handled: Option<String>,
+    /// What the user can do about that, as the end of a sentence: "open a
+    /// release and copy the link of a file".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instead: Option<String>,
 }
 
 impl FailureFacts {
@@ -160,6 +168,12 @@ impl FailureFacts {
             FailureKind::Unsupported => {
                 facts.list_too_long =
                     has("one link can't become more than") || has("choose no more than");
+                if let Some((before, after)) = reason.split_once(" aren't supported yet") {
+                    // A link that led elsewhere is named in front.
+                    let name = before.rsplit(": ").next().unwrap_or(before);
+                    facts.not_handled = Some(name.to_owned());
+                    facts.instead = after.strip_prefix("; ").map(str::to_owned);
+                }
             }
             _ => {}
         }
@@ -492,7 +506,14 @@ impl From<ExtractError> for Failure {
     fn from(e: ExtractError) -> Self {
         let mut facts = FailureFacts::default();
         let kind = match e.reason() {
-            ExtractError::Unsupported(_) | ExtractError::NotSupported(_) => {
+            ExtractError::Unsupported(_) => FailureKind::Unsupported,
+            ExtractError::NotSupported(what) => {
+                let (name, instead) = match what.split_once("; ") {
+                    Some((name, instead)) => (name, Some(instead)),
+                    None => (*what, None),
+                };
+                facts.not_handled = Some(name.to_owned());
+                facts.instead = instead.map(str::to_owned);
                 FailureKind::Unsupported
             }
             ExtractError::NoMedia(_) => FailureKind::NoMedia,
@@ -1067,6 +1088,31 @@ mod tests {
         let list = "this list has 10001 items, and one link can't become more than 10000 downloads";
         assert!(read(K::Unsupported, list).list_too_long);
         assert_eq!(read(K::Unsupported, "this link isn't supported"), nothing);
+    }
+
+    #[test]
+    fn a_kind_that_is_not_handled_has_a_name_and_what_to_do_instead() {
+        let hint = "open a file and copy its link";
+        let named = ExtractError::NotSupported("Photo posts");
+        let hinted = ExtractError::NotSupported("Folders; open a file and copy its link");
+        let elsewhere = ExtractError::Elsewhere(Box::new(Elsewhere {
+            link: url(),
+            to: Url::parse("https://b.example/").unwrap(),
+            error: ExtractError::NotSupported("Folders; open a file and copy its link"),
+        }));
+        for (error, name, instead) in [
+            (named, "Photo posts", None),
+            (hinted, "Folders", Some(hint)),
+            (elsewhere, "Folders", Some(hint)),
+        ] {
+            let failure = Failure::from(error);
+            let facts = &failure.facts;
+            assert_eq!(facts.not_handled.as_deref(), Some(name));
+            assert_eq!(facts.instead.as_deref(), instead);
+            // An older version saved the words alone.
+            let old = FailureFacts::from_old_words(failure.kind, &failure.message);
+            assert_eq!(old, *facts, "{}", failure.message);
+        }
     }
 
     #[tokio::test]

@@ -190,6 +190,8 @@ mod tests {
                 }),
                 page_not_understood: true,
                 list_too_long: true,
+                not_handled: Some("Photo posts".into()),
+                instead: Some("open a video".into()),
             },
             ask: true,
             awaiting_choice: true,
