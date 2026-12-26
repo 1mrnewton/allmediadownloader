@@ -8,8 +8,8 @@ use gpui::{
     point, prelude::*, px,
 };
 
-use super::{scrollbar::Scrollbar, values::Row};
-use crate::theme::SP_12;
+use super::values::Row;
+use crate::{theme::SP_12, ui::Scrollbar};
 
 #[derive(Default)]
 pub(super) struct Reveal {

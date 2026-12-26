@@ -272,7 +272,7 @@ impl Button {
     }
 
     /// A 16 px icon before the label.
-    #[allow(dead_code)] // For the settings: "Choose folder…".
+    #[allow(dead_code)] // Drawn as §5.6 has it. No window has such a button yet.
     pub(crate) fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
         self
@@ -290,7 +290,6 @@ impl Button {
 
     /// Working on the last press: a spinner before the label, no clicks, and
     /// the same width as before. Quiet buttons and links look disabled.
-    #[allow(dead_code)] // For the format sheet: reading the page.
     pub(crate) fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
@@ -309,7 +308,7 @@ impl Button {
         self
     }
 
-    #[allow(dead_code)] // For the format sheet: why a choice is off.
+    #[allow(dead_code)] // For a button that says why it is off. No window has one yet.
     pub(crate) fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
         self
@@ -444,7 +443,6 @@ impl IconButton {
     }
 
     /// Toggled on.
-    #[allow(dead_code)] // For the details pane: its button in the toolbar.
     pub(crate) fn on(mut self, on: bool) -> Self {
         self.on = on;
         self
@@ -462,7 +460,6 @@ impl IconButton {
         self
     }
 
-    #[allow(dead_code)] // For the details pane: its button gets the focus back.
     pub(crate) fn focus_handle(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
         self
@@ -544,8 +541,62 @@ pub(crate) fn primary_button(
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Context, Render, TestAppContext};
+
     use super::*;
-    use crate::theme::MARK;
+    use crate::{theme::MARK, ui::keyboard_root};
+
+    /// Three icon buttons in a row.
+    struct Row {
+        root: FocusHandle,
+        buttons: [FocusHandle; 3],
+        /// Whether Tab stops at the second one.
+        middle: bool,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let buttons = self.buttons.iter().enumerate().map(|(ix, focus)| {
+                IconButton::new(("button", ix), "close", "Close")
+                    .focus_handle(focus)
+                    .tab_stop(ix != 1 || self.middle)
+            });
+            keyboard_root(div().size_full(), &self.root).children(buttons)
+        }
+    }
+
+    #[gpui::test]
+    fn tab_passes_an_icon_button_that_is_no_stop(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (row, cx) = cx.add_window_view(|window, cx| {
+            let root = cx.focus_handle();
+            window.focus(&root);
+            Row {
+                root,
+                buttons: [(); 3].map(|()| cx.focus_handle()),
+                middle: false,
+            }
+        });
+        let mut tab = |middle: bool| {
+            row.update(cx, |row, cx| {
+                row.middle = middle;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("tab");
+            cx.update(|window, cx| {
+                let buttons = &row.read(cx).buttons;
+                buttons.iter().position(|focus| focus.is_focused(window))
+            })
+        };
+        assert_eq!(tab(false), Some(0));
+        assert_eq!(tab(false), Some(2));
+        assert_eq!(tab(false), Some(0));
+        // gpui keeps this with the handle, for all its clones, so it has to
+        // be told again when it is a stop once more.
+        assert_eq!(tab(true), Some(1));
+        assert_eq!(tab(false), Some(2));
+    }
 
     #[test]
     fn only_a_button_with_a_box_shows_that_it_works() {

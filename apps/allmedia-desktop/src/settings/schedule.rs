@@ -6,7 +6,6 @@ use gpui::{
 };
 
 use super::{
-    field::{Field, FieldEvent, Look},
     parts::{column_gap, note},
     pick::{Line, Pick, Picked},
     times::{Days, Slot, Time, clash},
@@ -19,7 +18,7 @@ use crate::{
         CONTROL_SM, PRESET_ROW_H, SCHED_COL_DAYS, SCHED_COL_LIMIT, SETTINGS_HELP_W, SP_8, SP_12,
         TABLE_HEADER_H, TEXT_MD, TEXT_SM, TIME_FIELD_W, TextExt, Theme,
     },
-    ui::{Button, IconButton},
+    ui::{Button, Field, FieldEvent, FieldLook, IconButton},
 };
 
 const HELP: &str = "Outside these times downloads wait as Scheduled. “Start now” on a row starts \
@@ -122,9 +121,9 @@ impl Schedule {
 impl SettingsView {
     fn make_time_row(ix: usize, window: &mut Window, cx: &mut Context<Self>) -> TimeRow {
         let mut field = |name, end| {
-            let look = Look {
+            let look = FieldLook {
                 width: Some(TIME_FIELD_W),
-                ..Look::default()
+                ..FieldLook::default()
             };
             let field = cx.new(|cx| Field::new(name, look, "", "", window, cx));
             cx.subscribe_in(
