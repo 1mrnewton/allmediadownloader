@@ -17,12 +17,12 @@ use allmedia_extract::{
     types::{Playlist, PlaylistEntry},
 };
 use allmedia_testkit::{Page, serve_pages};
-use gpui::{MouseDownEvent, MouseUpEvent, Point};
+use gpui::{FocusHandle, MouseDownEvent, MouseUpEvent, Point};
 
 use super::*;
 use crate::{
     sheet::{Choice, FormatSheet, Preset},
-    theme::{WINDOW_DEFAULT, WINDOW_MIN},
+    theme::{SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
 };
 
 /// Far enough apart for two links not to count as added together.
@@ -248,8 +248,8 @@ impl Screen<'_> {
         let link = format!("/watch/{video}");
         let find = move |view: &MainView| {
             let mut rows = view.list.rows().iter();
-            let row = rows.find(|row| row.job.url.ends_with(&link))?;
-            row.waits().then_some(row.job.id)
+            let row = rows.find(|row| row.waits() && row.job.url.ends_with(&link))?;
+            Some(row.job.id)
         };
         self.until("the row to wait", |view| find(view).is_some());
         self.read(|view| find(view).unwrap())
@@ -328,6 +328,10 @@ impl Screen<'_> {
             click_count,
         });
         self.cx.run_until_parked();
+    }
+
+    fn focused(&mut self) -> Option<FocusHandle> {
+        self.cx.update(|window, cx| window.focused(cx))
     }
 
     fn banner_has_focus(&mut self) -> bool {
@@ -912,9 +916,33 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
                 );
                 part
             };
+            let sheet_box = inside(&mut screen, "sheet");
+            assert_eq!(sheet_box.top(), px(SHEET_TOP));
+            assert_eq!(sheet_box.size.width, px(SHEET_W));
+            let header = inside(&mut screen, "header");
             let body = inside(&mut screen, "body");
             let footer = inside(&mut screen, "footer");
-            assert!(body.bottom() <= footer.top());
+            assert!(header.bottom() <= body.top() && body.bottom() <= footer.top());
+            assert!(footer.bottom() <= sheet_box.bottom());
+            let download = inside(&mut screen, "primary");
+            assert!(download.top() > footer.top() && download.bottom() < footer.bottom());
+            // Every preset is in sight without scrolling.
+            assert!(screen.place("preset 3").bottom() <= body.bottom());
+
+            // The quality, the table's button, Cancel and Download, one after
+            // the other, and round again either way.
+            let mut stops = vec![screen.focused()];
+            for _ in 1..4 {
+                screen.keys("tab");
+                let now = screen.focused();
+                assert!(!stops.contains(&now), "a new stop each time");
+                stops.push(now);
+            }
+            screen.keys("tab");
+            assert_eq!(screen.focused(), stops[0]);
+            screen.keys("shift-tab");
+            assert_eq!(screen.focused(), stops[3]);
+            screen.keys("tab");
 
             // The table, and down to its last row, which comes into sight.
             screen.keys("tab space shift-tab");
@@ -926,13 +954,33 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
                 row.top() >= body.top() && row.bottom() <= body.bottom(),
                 "{row:?} in {body:?}"
             );
-            // Tab goes round without leaving, and Escape goes back.
-            screen.keys("tab tab tab tab tab");
-            assert!(screen.read(|view| view.choosing.is_open()));
-            screen.keys("escape");
+            // Escape goes back, from wherever the focus is.
+            screen.keys("tab tab escape");
             screen.until("the row to go", |view| view.list.get(id).is_none());
             assert!(screen.field_has_focus());
         }
+    }
+}
+
+#[gpui::test]
+fn space_presses_the_button_that_has_the_focus(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_site("choose-space", cx);
+    // Download is the last stop, and Cancel the one before.
+    for (keys, goes_on) in [
+        ("shift-tab space", true),
+        ("shift-tab shift-tab space", false),
+    ] {
+        screen.paste("talk");
+        screen.until_sheet("talk");
+        let id = screen.until_waits("talk");
+        screen.keys(keys);
+        screen.until("an answer", |view| !view.list.waits(id));
+        if goes_on {
+            screen.file(id);
+        } else {
+            screen.until("the row to go", |view| view.list.get(id).is_none());
+        }
+        screen.until("the sheet to close", |view| !view.choosing.is_open());
     }
 }
 
