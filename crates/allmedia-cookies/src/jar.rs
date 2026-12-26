@@ -6,7 +6,7 @@ use std::{cmp::Reverse, collections::BTreeMap, fmt, path::Path, time::SystemTime
 use url::Url;
 
 use crate::{
-    Cookie, Error,
+    Cookie, CookieList, Error, Source,
     cookie::path_matches,
     domain, file,
     saved::{self, SavedCookie},
@@ -43,6 +43,7 @@ struct Kept {
     cookie: Cookie,
     /// When it was added last, in milliseconds.
     added: u64,
+    source: Option<Source>,
     /// Counts up. A cookie that replaces another takes over its age, as RFC
     /// 6265 5.3 has it.
     age: u64,
@@ -60,6 +61,19 @@ pub struct Site {
     pub cookies: usize,
     /// When the last of them was added.
     pub added: SystemTime,
+    /// What that one came from: see [`CookieJar::import`]. `None` if it was
+    /// added alone.
+    pub source: Option<Source>,
+    /// When the last of them ends. `None` if one of them has no end.
+    pub ends: Option<SystemTime>,
+}
+
+impl Site {
+    /// Whether all of its cookies have ended by `now`, so that none is sent
+    /// any more.
+    pub fn is_expired(&self, now: SystemTime) -> bool {
+        self.ends.is_some_and(|ends| ends <= now)
+    }
 }
 
 impl CookieJar {
@@ -75,19 +89,50 @@ impl CookieJar {
     /// is replaced, if both are for one host alone or both for all hosts of
     /// the domain: see [`Cookie::host_only`].
     ///
-    /// So an old cookie can stay beside the new one, and both are sent. An
-    /// import should call [`remove_site`](Self::remove_site) first: what is
-    /// there then is what was imported, and nothing else.
+    /// So an old cookie can stay beside the new one, and both are sent. To
+    /// replace all of a site's, use [`import`](Self::import).
     ///
     /// # Errors
     ///
     /// [`Error::TooManyCookies`] if the jar is full and the cookie would not
     /// replace another. The jar is as before then.
     pub fn add(&mut self, cookie: Cookie, now: SystemTime) -> Result<(), Error> {
-        self.put(cookie, time::to_millis(now))
+        self.put(cookie, time::to_millis(now), None)
     }
 
-    pub(crate) fn put(&mut self, cookie: Cookie, added: u64) -> Result<(), Error> {
+    /// Takes the cookies of one site from `list`, in place of all that the
+    /// jar has of it: what is there then is what was imported, and nothing
+    /// else. `site` is what [`CookieList::import_for`] takes. Returns the site
+    /// as it is now, under the name it has in [`sites`](Self::sites).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`CookieList::import_for`], [`Error::NothingForSite`] if the
+    /// list has no cookie of the site, and [`Error::TooManyCookies`]. The jar
+    /// is as before then.
+    pub fn import(&mut self, list: CookieList, site: &str, now: SystemTime) -> Result<Site, Error> {
+        let source = list.source();
+        let mut cookies = list.import_for(site)?;
+        let host = domain::named(site).ok_or(Error::NotASite)?;
+        let name = domain::site_of(&host);
+        // Names under `localhost` are sites of their own.
+        cookies.retain(|cookie| cookie.site() == name);
+        let mut jar = self.clone();
+        jar.remove_site(site);
+        for cookie in cookies {
+            jar.put(cookie, time::to_millis(now), source)?;
+        }
+        let imported = jar.sites().into_iter().find(|site| site.name == name);
+        *self = jar;
+        imported.ok_or(Error::NothingForSite)
+    }
+
+    pub(crate) fn put(
+        &mut self,
+        cookie: Cookie,
+        added: u64,
+        source: Option<Source>,
+    ) -> Result<(), Error> {
         let key = Key {
             domain: cookie.domain().to_owned(),
             path: cookie.path().to_owned(),
@@ -97,6 +142,7 @@ impl CookieJar {
         if let Some(kept) = self.cookies.get_mut(&key) {
             kept.cookie = cookie;
             kept.added = added;
+            kept.source = source;
             return Ok(());
         }
         if self.cookies.len() >= Self::MAX_COOKIES {
@@ -105,7 +151,13 @@ impl CookieJar {
         }
         let age = self.next;
         self.next += 1;
-        self.cookies.insert(key, Kept { cookie, added, age });
+        let kept = Kept {
+            cookie,
+            added,
+            source,
+            age,
+        };
+        self.cookies.insert(key, kept);
         Ok(())
     }
 
@@ -121,7 +173,7 @@ impl CookieJar {
             return 0;
         };
         let site = domain::site_of(&host);
-        self.keep_if(|cookie| domain::site_of(cookie.domain()) != site)
+        self.keep_if(|cookie| cookie.site() != site)
     }
 
     /// Removes the cookies that have ended by `now`, and says how many there
@@ -139,22 +191,23 @@ impl CookieJar {
 
     /// The sites the jar has cookies of, by name.
     pub fn sites(&self) -> Vec<Site> {
-        let mut sites = BTreeMap::<&str, (usize, u64)>::new();
+        let mut sites = BTreeMap::<&str, Vec<&Kept>>::new();
         for kept in self.cookies.values() {
-            let (cookies, added) = sites
-                .entry(domain::site_of(kept.cookie.domain()))
-                .or_default();
-            *cookies += 1;
-            *added = kept.added.max(*added);
+            sites.entry(kept.cookie.site()).or_default().push(kept);
         }
-        sites
-            .into_iter()
-            .map(|(name, (cookies, added))| Site {
+        let of = |(name, cookies): (&str, Vec<&Kept>)| {
+            let last = cookies.iter().max_by_key(|kept| (kept.added, kept.age))?;
+            let ends = cookies.iter().map(|kept| kept.cookie.expires_millis());
+            let ends = ends.collect::<Option<Vec<_>>>();
+            Some(Site {
                 name: name.to_owned(),
-                cookies,
-                added: time::from_millis(added),
+                cookies: cookies.len(),
+                added: time::from_millis(last.added),
+                source: last.source,
+                ends: ends.and_then(|ends| ends.into_iter().max().map(time::from_millis)),
             })
-            .collect()
+        };
+        sites.into_iter().filter_map(of).collect()
     }
 
     /// How many cookies there are, the expired ones too.
@@ -229,7 +282,7 @@ impl CookieJar {
         kept.sort_by_key(|kept| kept.age);
         saved::to_bytes(
             kept.iter()
-                .map(|kept| SavedCookie::new(&kept.cookie, kept.added))
+                .map(|kept| SavedCookie::new(&kept.cookie, kept.added, kept.source))
                 .collect(),
         )
     }
@@ -247,7 +300,7 @@ impl CookieJar {
         let mut jar = Self::new();
         for saved in saved::from_bytes(bytes)? {
             if let Ok(cookie) = saved.check() {
-                jar.put(cookie, saved.added())?;
+                jar.put(cookie, saved.added(), saved.source())?;
             }
         }
         Ok(jar)
@@ -257,7 +310,8 @@ impl CookieJar {
     ///
     /// The file is written beside the old one and then takes its place, so
     /// there is always a whole one, whenever the power fails. What a crash
-    /// leaves beside it is removed by the first save after ten minutes. On
+    /// leaves beside it is removed by the first save after ten minutes, or by
+    /// [`remove_leftovers`](Self::remove_leftovers). On
     /// Unix it has the mode 0600 from the moment it exists. On Windows it has
     /// the rights of its folder, which has to be one in the user's profile.
     ///
@@ -271,6 +325,15 @@ impl CookieJar {
     /// [`Error::Io`]. The old file is as it was then.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         Ok(file::write(path, &self.to_bytes())?)
+    }
+
+    /// Removes what a [`save`](Self::save) to `path` that was killed left
+    /// beside it, however young: there are cookies in it.
+    ///
+    /// Only for a program that knows that nobody else saves there at this
+    /// moment. The save of another one would fail, and its file stay whole.
+    pub fn remove_leftovers(path: &Path) {
+        file::remove_all_leftovers(path);
     }
 
     /// Reads a jar from the file [`save`](Self::save) wrote. If there is no

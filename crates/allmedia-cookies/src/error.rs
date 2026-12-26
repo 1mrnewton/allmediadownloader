@@ -33,6 +33,8 @@ pub enum Error {
     /// The text does not name one site: it is no host name, or one that many
     /// sites share, such as `com` or `co.uk`.
     NotASite,
+    /// There is no cookie of the site that was named.
+    NothingForSite,
     /// A saved jar cannot be read.
     Damaged,
     /// The jar was saved by a newer version, in a form this one does not
@@ -58,6 +60,7 @@ impl fmt::Display for Error {
                 "not a list of cookies in JSON (line {line}, column {column})"
             ),
             Self::NotASite => f.write_str("this is not the name of one site"),
+            Self::NothingForSite => f.write_str("there are no cookies of this site in it"),
             Self::Damaged => f.write_str("the saved cookies can't be read"),
             Self::Newer { version } => write!(
                 f,
