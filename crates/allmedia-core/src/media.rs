@@ -1,7 +1,7 @@
 //! Finding what to download behind a link: the extractors, and the formats
 //! the job takes from what they offer.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
@@ -551,7 +551,8 @@ fn unsure_of<'a>(
 
 /// The same as [`read`] where the answer is about every format and not only
 /// this one: an error is noted as well, and the others can still be had.
-/// After `enough` failures its server is not asked for the rest.
+/// After `enough` failures, of whatever kind, its server is not asked for the
+/// rest, and after a 429 at once.
 async fn read_or_note(
     kit: &Kit,
     info: &MediaInfo,
@@ -570,13 +571,16 @@ async fn read_or_note(
     let why = Failure::from(e);
     playlists.put_out_of_reach(format, why.clone());
     playlists.note_failure(format);
-    // A server that doesn't answer, wants to be left alone or fails again
-    // and again is not asked for the rest.
+    // One playlist that breaks off or doesn't come says as little about the
+    // others as one with an error status does.
     let origin = format.url.origin();
     let there = (info.formats.iter()).filter(|f| f.url.origin() == origin);
-    let failed = there.filter(|f| playlists.why_out_of_reach(f).is_some());
-    let is_enough = status.is_none_or(|status| status == StatusCode::TOO_MANY_REQUESTS)
-        || failed.count() >= enough;
+    // The tracks of a manifest fail as one.
+    let failed: HashSet<&Url> = there
+        .filter(|f| playlists.why_out_of_reach(f).is_some())
+        .map(|f| &f.url)
+        .collect();
+    let is_enough = status == Some(StatusCode::TOO_MANY_REQUESTS) || failed.len() >= enough;
     for other in &info.formats {
         // The tracks of a manifest have its link.
         let is_with_it = other.url == format.url || is_enough && other.url.origin() == origin;
