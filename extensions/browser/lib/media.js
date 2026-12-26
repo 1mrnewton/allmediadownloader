@@ -212,7 +212,6 @@ const RENDITION = /^rendition[-_.]?\d{1,2}$/i;
 const LANGUAGE = /^[a-z]{2,3}(?:-[a-z]{2,4})?$/i;
 /** Three digits or more that are no year. Behind the name of a video, or around it, they are a bitrate. */
 const BITRATE = /^(?!(?:19|20)\d\d$)\d{3,}$/;
-
 /** The usual bitrates of a sound track. Beside bitrates of a video, "film_64" is no 64th film. */
 const SOUND_RATE = /^(?:24|32|40|48|56|64|80|96)$/;
 
@@ -265,7 +264,8 @@ function isSibling(master, path) {
  */
 function isNumbered(path) {
   const parts = path.split("/");
-  const at = parts.findIndex((part) => serialOf(part) && !/^track$/.test(ownPart(part)) && !COUNTED.test(ownPart(part)));
+  const isTitle = (part) => serialOf(part) && ownPart(part) !== "track" && !COUNTED.test(ownPart(part));
+  const at = parts.findIndex(isTitle);
   return at >= 0 && (at === parts.length - 1 || parts.slice(at).some((part) => saysVariant(part) || COUNT.test(part)));
 }
 
