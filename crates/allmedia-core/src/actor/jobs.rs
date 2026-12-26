@@ -11,7 +11,7 @@ use allmedia_store::{JobId, JobRecord, JobState};
 use tokio::{task::JoinSet, time::Instant};
 use tracing::{info, warn};
 
-use super::{Actor, EVENTS_PER_TICK, Entry, Phase, expand::News, save::Part};
+use super::{Actor, EVENTS_PER_TICK, Entry, Phase, expand::News, save::Part, torrents::asked_for};
 use crate::{
     AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
     choice::{Offer, Offering},
@@ -27,7 +27,7 @@ pub(super) const NOT_WAITING: CoreError =
     CoreError::NotAllowed("this download isn't waiting for a choice");
 
 /// How long the other jobs wait for the files of a removed one to go.
-const REMOVAL: Duration = Duration::from_secs(2);
+pub(super) const REMOVAL: Duration = Duration::from_secs(2);
 
 /// How long a start waits to hear which jobs have their file already.
 const LOOKS: Duration = Duration::from_secs(5);
@@ -63,6 +63,11 @@ impl Actor {
         batch: Option<u64>,
         at_once: bool,
     ) -> Result<JobId, CoreError> {
+        if let Some(asked) = asked_for(&req).await? {
+            let (rec, meta) = self.torrent_job(req, &asked, batch)?;
+            self.keep_torrent(rec.id, asked).await;
+            return self.enlist(rec, meta, false, at_once).await;
+        }
         let url = parse_link(&req.url)?;
         let mut meta = JobMeta {
             batch,
@@ -77,6 +82,7 @@ impl Actor {
         meta.ask = req.ask == Ask::Always;
         meta.ask_as_set = req.ask == Ask::AsSet;
         meta.no_expand = !req.expand;
+        meta.keep_torrent_file = !req.open_torrent;
         let mut rec = JobRecord::new(
             url.as_str(),
             req.dir
@@ -94,6 +100,17 @@ impl Actor {
             rec.state = JobState::Paused;
         }
         rec.meta = meta.to_json();
+        self.enlist(rec, meta, replace, at_once).await
+    }
+
+    /// Puts a new job at the end of the list.
+    async fn enlist(
+        &mut self,
+        rec: JobRecord,
+        meta: JobMeta,
+        replace: bool,
+        at_once: bool,
+    ) -> Result<JobId, CoreError> {
         self.store.insert_job(rec.clone()).await?;
 
         let id = rec.id;
@@ -114,6 +131,9 @@ impl Actor {
     /// calls `schedule()` when it is done, not this function: `pause_all`
     /// would otherwise start the next queued job only to pause it.
     pub(super) async fn pause(&mut self, id: JobId) -> Result<(), CoreError> {
+        if self.is_torrent(id) {
+            return self.pause_torrent(id).await;
+        }
         let entry = self.visible_mut(id)?;
         if !entry.rec.state.can_pause() {
             return Err(CoreError::NotAllowed("this download can't be paused now"));
@@ -139,6 +159,9 @@ impl Actor {
     }
 
     pub(super) async fn resume(&mut self, id: JobId) -> Result<(), CoreError> {
+        if let Some(resumed) = self.resume_torrent(id).await {
+            return resumed;
+        }
         let entry = self.visible_mut(id)?;
         if let Some(run) = entry.run.as_mut().filter(|r| r.pause_requested) {
             // The pause has not come through yet. The download may be past
@@ -171,6 +194,9 @@ impl Actor {
     /// in the queue. What cannot be downloaded is refused where that is
     /// known already, and the job goes on waiting.
     pub(super) async fn choose(&mut self, id: JobId, choice: Choice) -> Result<(), CoreError> {
+        if self.is_torrent(id) {
+            return self.choose_files(id, choice).await;
+        }
         let tools = self.media.tools().clone();
         let entry = self.visible_mut(id)?;
         if !entry.awaits_choice() {
@@ -209,6 +235,9 @@ impl Actor {
                 return Err(CoreError::NotAllowed(
                     "this is a list: choose which of its items to download",
                 ));
+            }
+            Choice::Torrent { .. } => {
+                return Err(CoreError::NotAllowed("this download isn't a torrent"));
             }
             Choice::Selector(text) => {
                 let selector = parse_selector(text.trim())?;
@@ -292,6 +321,9 @@ impl Actor {
     }
 
     pub(super) async fn remove(&mut self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+        if self.remove_torrent(id, delete_files) {
+            return Ok(());
+        }
         let entry = self.visible_mut(id)?;
         match &mut entry.run {
             None => {}
@@ -328,7 +360,9 @@ impl Actor {
             return;
         };
         self.order.retain(|j| *j != id);
-        if let Some(dest) = &entry.rec.dest {
+        if entry.meta.torrent.is_some() {
+            self.purge_torrent(&entry, delete_files).await;
+        } else if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
             let is_complete = just_completed || entry.rec.state == JobState::Completed;
             let file = if is_complete {

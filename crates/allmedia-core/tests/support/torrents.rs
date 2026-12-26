@@ -1,0 +1,261 @@
+//! Torrents made on the spot, and cores that give and take them. All of it
+//! stays on 127.0.0.1, and nobody asks the DHT.
+
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use allmedia_core::{
+    AddRequest, Ask, Core, CoreConfig, CoreHandle, JobId, JobState, JobView, TorrentFacts,
+    TorrentFile,
+};
+use allmedia_torrent::{Info, InfoHash, Metainfo, bencode::Item};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+use super::{KIB, config, is, wait_for};
+
+pub(crate) const PIECE: usize = 32 * KIB;
+
+/// A torrent and what is in it.
+pub(crate) struct Torrent {
+    pub(crate) metainfo: Metainfo,
+    pub(crate) files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl Torrent {
+    /// A folder `name` with these files, whose bytes no other torrent has.
+    pub(crate) fn new(name: &str, files: &[(&str, usize)], trackers: &[&str]) -> Self {
+        let salt = name.bytes().map(usize::from).sum::<usize>();
+        let contents: Vec<Vec<u8>> = files
+            .iter()
+            .enumerate()
+            .map(|(at, (_, length))| allmedia_testkit::body_salted(*length, salt + at))
+            .collect();
+        let hashes: Vec<u8> = contents
+            .concat()
+            .chunks(PIECE)
+            .flat_map(|piece| *InfoHash::of(piece).as_bytes())
+            .collect();
+        let entry = |(path, length): &(&str, usize)| {
+            Item::dict([
+                ("length", Item::from(*length as i64)),
+                ("path", Item::list(path.split('/').map(Item::from))),
+            ])
+        };
+        let info = Item::dict([
+            ("files", Item::list(files.iter().map(entry))),
+            ("name", Item::from(name)),
+            ("piece length", Item::from(PIECE as i64)),
+            ("pieces", Item::from(hashes)),
+        ]);
+        let mut bytes = b"d".to_vec();
+        if !trackers.is_empty() {
+            let tier = |link: &&str| Item::list([Item::from(*link)]);
+            bytes.extend(b"13:announce-list");
+            bytes.extend(Item::list(trackers.iter().map(tier)).encode());
+        }
+        bytes.extend(b"4:info");
+        bytes.extend(info.encode());
+        bytes.push(b'e');
+        let paths = files.iter().map(|(path, _)| Path::new(name).join(path));
+        Self {
+            metainfo: Metainfo::from_bytes(&bytes).unwrap(),
+            files: paths.zip(contents).collect(),
+        }
+    }
+
+    pub(crate) fn info(&self) -> &Info {
+        self.metainfo.info()
+    }
+
+    pub(crate) fn length(&self) -> u64 {
+        self.info().total_length()
+    }
+
+    pub(crate) fn bytes(&self) -> TorrentFile {
+        TorrentFile::Bytes(self.metainfo.to_bytes().into())
+    }
+
+    /// Its link, which names a peer.
+    pub(crate) fn magnet(&self, peer: SocketAddr) -> String {
+        let magnet = self.metainfo.magnet();
+        magnet.with_peer(&peer.to_string()).to_string()
+    }
+
+    /// Puts all files where a download into `folder` would have them.
+    pub(crate) fn save(&self, folder: &Path) {
+        for (path, content) in &self.files {
+            let path = folder.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    /// Which of its files are in `folder` and right, byte for byte. One that
+    /// is there and wrong ends the test.
+    pub(crate) fn found_in(&self, folder: &Path) -> Vec<usize> {
+        let mut found = Vec::new();
+        for (at, (path, content)) in self.files.iter().enumerate() {
+            match std::fs::read(folder.join(path)) {
+                Ok(bytes) => {
+                    assert!(bytes == *content, "{} is wrong", path.display());
+                    found.push(at);
+                }
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            }
+        }
+        found
+    }
+}
+
+/// Three files, none of which begins or ends where a piece does.
+pub(crate) fn three(name: &str) -> Torrent {
+    let files = [
+        ("one.bin", 300 * KIB + 1),
+        ("two.bin", 200 * KIB + 7),
+        ("more/three.bin", 250 * KIB + 3),
+    ];
+    Torrent::new(name, &files, &[])
+}
+
+/// As [`config`], in a folder of its own in `dir`, with a database.
+pub(crate) fn torrent_config(dir: &Path) -> CoreConfig {
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+    let mut config = config(dir);
+    config.database = Some(dir.join("amd.sqlite3"));
+    config.torrents.ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    config.torrents.port = Some(0);
+    config.torrents.dht = Some(false);
+    config
+}
+
+/// A core that has all of a torrent and gives it to others.
+pub(crate) struct Seeder {
+    pub(crate) core: CoreHandle,
+    pub(crate) id: JobId,
+    pub(crate) address: SocketAddr,
+}
+
+impl Seeder {
+    pub(crate) async fn new(dir: &Path, torrent: &Torrent) -> Self {
+        Self::with(dir, torrent, |_| ()).await
+    }
+
+    pub(crate) async fn with(
+        dir: &Path,
+        torrent: &Torrent,
+        change: impl FnOnce(&mut CoreConfig),
+    ) -> Self {
+        let mut config = torrent_config(&dir.join("seeder"));
+        change(&mut config);
+        torrent.save(&config.download_dir);
+        let core = Core::spawn(config).await.unwrap();
+        let id = core
+            .add(AddRequest::torrent(torrent.bytes()))
+            .await
+            .unwrap();
+        wait_for(&core, id, "the seeder", |j| facts(j).is_seeding()).await;
+        let address = core.torrent(id).await.unwrap().listens_at.unwrap();
+        assert!(address.ip().is_loopback());
+        Self { core, id, address }
+    }
+
+    pub(crate) async fn uploaded(&self) -> u64 {
+        facts(&super::job(&self.core, self.id).await).uploaded
+    }
+
+    /// What it has sent, once nobody is connected any more.
+    pub(crate) async fn uploaded_at_last(&self) -> u64 {
+        let alone = |j: &JobView| facts(j).peers == 0;
+        facts(&wait_for(&self.core, self.id, "an end", alone).await).uploaded
+    }
+}
+
+pub(crate) fn facts(job: &JobView) -> &TorrentFacts {
+    job.details.torrent.as_ref().unwrap()
+}
+
+pub(crate) fn asking(url: String) -> AddRequest {
+    AddRequest {
+        ask: Ask::Always,
+        ..AddRequest::new(url)
+    }
+}
+
+pub(crate) async fn completed(core: &CoreHandle, id: JobId) -> JobView {
+    let ended = |j: &JobView| {
+        assert!(!matches!(j.state, JobState::Failed { .. }), "{j:?}");
+        is(JobState::Completed)(j)
+    };
+    wait_for(core, id, "the torrent", ended).await
+}
+
+/// All files below `folder`, as paths with `/`.
+pub(crate) fn files_in(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(next) = folders.pop() {
+        for entry in std::fs::read_dir(next).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(folder).unwrap();
+                found.push(name.to_str().unwrap().replace('\\', "/"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A tracker that has one answer for everybody.
+pub(crate) struct Tracker {
+    pub(crate) link: String,
+    answer: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Tracker {
+    /// It names no peer yet.
+    pub(crate) async fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link = format!("http://{}/announce", listener.local_addr().unwrap());
+        let answer = Arc::new(Mutex::new(b"d8:intervali60e5:peers0:e".to_vec()));
+        let answers = answer.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let answer = answers.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        answer.len()
+                    );
+                    let _ = stream.write_all(&[head.as_bytes(), &answer].concat()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Self { link, answer }
+    }
+
+    pub(crate) fn names(&self, peer: SocketAddr) {
+        let IpAddr::V4(ip) = peer.ip() else {
+            panic!("{peer}")
+        };
+        let mut answer = b"d8:intervali60e5:peers6:".to_vec();
+        answer.extend(ip.octets());
+        answer.extend(peer.port().to_be_bytes());
+        answer.push(b'e');
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    pub(crate) fn refuses(&self) {
+        *self.answer.lock().unwrap() = b"d14:failure reason9:not yourse".to_vec();
+    }
+}

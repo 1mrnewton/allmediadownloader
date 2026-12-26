@@ -33,6 +33,7 @@ impl Actor {
                     replies: reply.into_iter().collect(),
                     deadline: Instant::now() + self.grace,
                 });
+                self.stop_torrents();
                 for entry in self.jobs.values_mut() {
                     let Some(run) = &mut entry.run else {
                         continue;
@@ -69,6 +70,7 @@ impl Actor {
     /// asked of them holds all the same: a paused one must not start by
     /// itself next time, and a removed one must not come back.
     pub(super) async fn settle_unstopped(&mut self) {
+        self.settle_torrents().await;
         for id in self.order.clone() {
             let Some(entry) = self.jobs.get(&id) else {
                 continue;
@@ -86,7 +88,8 @@ impl Actor {
     }
 
     pub(super) async fn check_shutdown(&mut self) {
-        if self.shutdown.is_some() && self.jobs.values().all(|e| e.run.is_none()) {
+        let is_idle = !self.has_live_torrents() && self.jobs.values().all(|e| e.run.is_none());
+        if self.shutdown.is_some() && is_idle {
             self.finish_shutdown(0).await;
         }
     }
@@ -94,6 +97,7 @@ impl Actor {
     /// Writes what the database still lacks and answers whoever asked for the
     /// shutdown. `running` downloads had not stopped when the time was up.
     async fn finish_shutdown(&mut self, running: usize) {
+        self.end_torrents().await;
         let mut lost = Vec::new();
         match running {
             0 => {}

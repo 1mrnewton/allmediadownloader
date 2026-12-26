@@ -122,6 +122,7 @@ dependencies = [
  "allmedia-store",
  "allmedia-stream",
  "allmedia-testkit",
+ "allmedia-torrent",
  "cutlass-isobmff",
  "percent-encoding",
  "rusqlite",

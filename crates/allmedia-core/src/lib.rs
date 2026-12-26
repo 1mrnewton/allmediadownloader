@@ -61,6 +61,24 @@
 //! where the file goes, and [`JobDetails::batch`] tells which links were
 //! added together ([`CoreHandle::add_many`]).
 //!
+//! ## Torrents
+//!
+//! A magnet link, a torrent file ([`AddRequest::torrent`]) and a link that
+//! leads to one become jobs like all others: they wait in the same queue, and
+//! the speed limit holds for them and the rest together. With
+//! [`AddRequest::ask`] such a job waits until its files are chosen
+//! ([`Choice::Torrent`]); before that nothing is written into the download
+//! folder.
+//!
+//! When it has its files the job is [`JobState::Completed`] and gives its
+//! place in the queue away, and the torrent goes on sending until it has
+//! given enough ([`settings::Values::seed_ratio`],
+//! [`settings::Values::seed_time`]). [`JobDetails::torrent`] says how it is
+//! doing, and [`CoreHandle::torrent`] tells everything about one.
+//!
+//! All of them share one session, which has one port and starts with the
+//! first torrent ([`CoreConfig::torrents`]).
+//!
 //! ## Settings
 //!
 //! The core holds the user's [`Settings`] and keeps them in the database.
@@ -114,6 +132,7 @@ mod saved;
 mod source;
 mod task;
 mod tools;
+mod torrents;
 
 use std::{
     path::PathBuf,
@@ -147,6 +166,12 @@ use source::raised;
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot, watch},
+};
+use torrents::TorrentCommand;
+pub use torrents::{
+    BOOTSTRAP, FilePriority, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig,
+    TorrentDetails, TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo,
+    TorrentPeer, TorrentStage, TorrentTracker, TorrentTrouble,
 };
 
 /// How the core is set up. Built by the app from its config/paths.
@@ -199,6 +224,8 @@ pub struct CoreConfig {
     /// The media backends to use instead of the app's own: Cutlass, then
     /// ffmpeg. For tests, and for a build with other backends.
     pub media: Option<MediaRouter>,
+    /// How torrents reach others: the port, the DHT and how patient they are.
+    pub torrents: TorrentConfig,
 }
 
 /// What [`Quality::Best`], the default quality, takes: the best video with
@@ -236,6 +263,7 @@ impl CoreConfig {
             format: None,
             ffmpeg: None,
             media: None,
+            torrents: TorrentConfig::default(),
         }
     }
 }
@@ -303,6 +331,16 @@ pub struct AddRequest {
     /// it is turned off; then the job fails and its words say how many items
     /// there are ([`FailureKind::Unsupported`]).
     pub expand: bool,
+    /// A torrent file that somebody has already. Then `url` counts for
+    /// nothing, and the job shows the torrent's magnet link.
+    ///
+    /// The torrent has its own names for its files, so
+    /// [`AddRequest::filename`] counts for nothing, and neither do
+    /// `format` and `expand`. The same is so for a magnet link in `url`.
+    pub torrent: Option<TorrentFile>,
+    /// When the link leads to a torrent file, download the torrent. On unless
+    /// it is turned off; then the torrent file itself is downloaded.
+    pub open_torrent: bool,
 }
 
 impl Default for AddRequest {
@@ -317,6 +355,8 @@ impl Default for AddRequest {
             format: None,
             ask: Ask::Never,
             expand: true,
+            torrent: None,
+            open_torrent: true,
         }
     }
 }
@@ -373,12 +413,35 @@ pub enum Choice {
         /// [`AddRequest::format`] or the app's.
         selector: Option<String>,
     },
+    /// These files of a torrent.
+    Torrent {
+        /// Their [`TorrentEntry::index`], in any order.
+        files: Vec<usize>,
+        /// Where they go, instead of the job's folder: as with
+        /// [`CoreHandle::set_folder`].
+        folder: Option<PathBuf>,
+        /// Download them in their order, for a look at the beginning
+        /// meanwhile. This is slower, and less good for the others who
+        /// download it.
+        sequential: bool,
+        /// When it stops sending. `None` leaves it at the settings, now and
+        /// when these change.
+        seed_limit: Option<SeedLimit>,
+    },
 }
 
 impl AddRequest {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            ..Self::default()
+        }
+    }
+
+    /// For a torrent file that is on this machine, or in memory.
+    pub fn torrent(file: TorrentFile) -> Self {
+        Self {
+            torrent: Some(file),
             ..Self::default()
         }
     }
@@ -474,6 +537,11 @@ pub struct JobDetails {
     pub batch: Option<u64>,
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
+    /// The job that has the torrent already, for one that has failed with
+    /// [`FailureKind::AlreadyInList`].
+    pub same_as: Option<JobId>,
+    /// How the torrent is doing, if the job is one.
+    pub torrent: Option<TorrentFacts>,
 }
 
 /// Where a job stands in the list it came from.
@@ -562,6 +630,7 @@ pub(crate) enum Command {
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
     PauseAll(oneshot::Sender<Result<(), CoreError>>),
     ResumeAll(oneshot::Sender<Result<(), CoreError>>),
+    Torrent(TorrentCommand),
     Shutdown(oneshot::Sender<Result<(), CoreError>>),
 }
 
@@ -673,10 +742,14 @@ impl CoreHandle {
 
     /// Adds a download. It starts when a queue slot is free.
     ///
-    /// Fails with [`CoreError::UnsupportedLink`] for a magnet or FTP link,
-    /// with [`CoreError::InvalidUrl`] for anything else that isn't an `http`
-    /// or `https` link, and with [`CoreError::InvalidFormat`] for a selector in
-    /// [`AddRequest::format`] that doesn't parse.
+    /// Fails with [`CoreError::UnsupportedLink`] for an FTP link, with
+    /// [`CoreError::InvalidUrl`] for anything else that isn't an `http`,
+    /// `https` or `magnet` link, and with [`CoreError::InvalidFormat`] for a
+    /// selector in [`AddRequest::format`] that doesn't parse.
+    ///
+    /// A torrent that is in the list already is refused with
+    /// [`CoreError::SameTorrent`], and a torrent file that can't be read with
+    /// [`CoreError::Failed`] ([`FailureKind::TorrentUnreadable`]).
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
         self.ask(|r| Command::Add(request, r)).await?
     }
@@ -692,7 +765,8 @@ impl CoreHandle {
         self.ask(|r| Command::AddMany(requests, r)).await
     }
 
-    /// Pauses a job. Returns once the download has been told; its state
+    /// Pauses a job. A torrent that is complete stops sending, and stays
+    /// [`JobState::Completed`]. Returns once the download has been told; its state
     /// becomes [`JobState::Paused`] when it has written what it holds.
     pub async fn pause(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Pause(id, r)).await?
@@ -703,12 +777,18 @@ impl CoreHandle {
     ///
     /// A job that waits for a choice is not started by this
     /// ([`CoreError::NotAllowed`]): it needs [`CoreHandle::choose`].
+    ///
+    /// A torrent that is complete sends again. If it had reached a limit
+    /// ([`TorrentFacts::seeding_end`]), that one doesn't count for it any
+    /// more.
     pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Resume(id, r)).await?
     }
 
     /// Removes a job from the list. With `delete_files`, also deletes the
-    /// downloaded file and any partial data.
+    /// downloaded file and any partial data. Of a torrent these are the files
+    /// it has made, and the folders that are empty without them. Files that
+    /// were complete already when it was added stay.
     pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
         self.ask(|reply| Command::Remove {
             id,
@@ -863,6 +943,52 @@ impl CoreHandle {
         self.ask(|r| Command::SetFolder(id, folder, r)).await?
     }
 
+    /// Everything about one torrent: its files, how far they are, who is
+    /// connected and what the trackers say. For a window that shows them now;
+    /// what a row of the list needs is in [`JobDetails::torrent`].
+    ///
+    /// While it isn't known what is in it, the files are missing.
+    /// [`CoreError::NotAllowed`]: the job is no torrent.
+    pub async fn torrent(&self, id: JobId) -> Result<TorrentDetails, CoreError> {
+        self.ask(|r| Command::Torrent(TorrentCommand::Details(id, r)))
+            .await?
+    }
+
+    /// Changes how much files of a torrent are wanted, by their
+    /// [`TorrentEntry::index`]. Those that are not named stay as they are, and
+    /// what was downloaded of a file that is not wanted any more stays on
+    /// disk. This also works while it runs.
+    ///
+    /// If it was complete and one more file is wanted, it goes back into the
+    /// queue, and sends again when it has that.
+    ///
+    /// [`CoreError::InvalidItems`]: the torrent has no such file, or none
+    /// would be left that is wanted. [`CoreError::NotAllowed`]: the job is no
+    /// torrent, or waits for [`CoreHandle::choose`], or it isn't known yet
+    /// what is in it.
+    pub async fn set_files(
+        &self,
+        id: JobId,
+        files: Vec<(usize, FilePriority)>,
+    ) -> Result<(), CoreError> {
+        self.ask(|r| Command::Torrent(TorrentCommand::SetFiles(id, files, r)))
+            .await?
+    }
+
+    /// Whether a torrent downloads its pieces in the order of its files.
+    pub async fn set_sequential(&self, id: JobId, is_sequential: bool) -> Result<(), CoreError> {
+        self.ask(|r| Command::Torrent(TorrentCommand::SetSequential(id, is_sequential, r)))
+            .await?
+    }
+
+    /// Ends the sending of a torrent that is complete, for good or until
+    /// [`CoreHandle::resume`]. [`CoreError::NotAllowed`] if it isn't complete,
+    /// or has ended already.
+    pub async fn stop_seeding(&self, id: JobId) -> Result<(), CoreError> {
+        self.ask(|r| Command::Torrent(TorrentCommand::StopSeeding(id, r)))
+            .await?
+    }
+
     /// The settings as they are saved. What the app gave in its
     /// [`CoreConfig`] counts instead of them and is not among them.
     pub async fn settings(&self) -> Result<Arc<Settings>, CoreError> {
@@ -885,7 +1011,15 @@ impl CoreHandle {
     ///   download has all only after the next start,
     /// - the path of ffmpeg, for every download that starts from now on.
     ///   Nothing starts by itself because of it: one that has failed without
-    ///   ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed.
+    ///   ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed,
+    /// - the upload limit, and when torrents stop sending, but for those that
+    ///   have a limit of their own. The upload slots are for torrents that
+    ///   start from now on.
+    ///
+    /// The port for torrents and the search for peers without a tracker
+    /// ([`settings::Values::find_peers`]) count from the first torrent that
+    /// runs, and until the core stops. So a change of them after that is for
+    /// the next start.
     ///
     /// The others are kept for the app that asks for them.
     ///
@@ -914,7 +1048,8 @@ impl CoreHandle {
         self.change_setting(preferences::at_once(n)).await
     }
 
-    /// Pauses every download that is waiting or under way.
+    /// Pauses every download that is waiting or under way, and every torrent
+    /// that sends.
     ///
     /// If some of them refuse, the others are paused all the same and the
     /// call fails with [`CoreError::SomeRefused`], which says how many.

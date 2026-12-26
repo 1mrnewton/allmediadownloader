@@ -67,6 +67,15 @@ impl Saved {
     }
 }
 
+/// What the storage saved in a state that
+/// [`resume_state`](super::TorrentHandle::resume_state) or
+/// [`stop`](super::TorrentHandle::stop) gave, for a look at the files without
+/// a session: [`DiskStorage::resume`](crate::storage::DiskStorage::resume)
+/// takes it. `None` if it is not a state of this torrent.
+pub fn storage_state(resume: &[u8], info_hash: InfoHash) -> Option<Vec<u8>> {
+    Some(Saved::from_bytes(resume, info_hash)?.storage)
+}
+
 /// Takes `N` bytes off the front.
 fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
     let (taken, rest) = bytes.split_first_chunk::<N>()?;
@@ -90,6 +99,8 @@ mod tests {
         };
         let bytes = saved.to_bytes(HASH);
         assert_eq!(Saved::from_bytes(&bytes, HASH), Some(saved.clone()));
+        assert_eq!(storage_state(&bytes, HASH).unwrap(), b"whatever");
+        assert_eq!(storage_state(b"whatever", HASH), None);
         assert_eq!(Saved::from_bytes(&bytes, InfoHash::new([8; 20])), None);
         for length in 0..bytes.len() {
             assert_eq!(Saved::from_bytes(&bytes[..length], HASH), None);

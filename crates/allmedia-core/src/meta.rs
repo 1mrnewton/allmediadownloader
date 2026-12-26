@@ -11,6 +11,7 @@ use crate::{
     FailureFacts, FailureKind,
     failure::DiskProblem,
     list::{Item, Member},
+    torrents::record::TorrentMeta,
 };
 
 /// The format a download takes, or the two.
@@ -99,6 +100,16 @@ pub(crate) struct JobMeta {
     /// another folder ([`crate::CoreHandle::set_folder`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) wanted_name: Option<String>,
+    /// The job is this torrent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) torrent: Option<TorrentMeta>,
+    /// The job that had the torrent already when this one found it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) same_as: Option<JobId>,
+    /// If the link leads to a torrent file, that is what is wanted
+    /// ([`crate::AddRequest::open_torrent`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) keep_torrent_file: bool,
 }
 
 impl JobMeta {
@@ -147,6 +158,9 @@ impl JobMeta {
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
             wanted_name: field(id, &mut map, "wanted_name"),
+            torrent: field(id, &mut map, "torrent"),
+            same_as: field(id, &mut map, "same_as"),
+            keep_torrent_file: field(id, &mut map, "keep_torrent_file").unwrap_or_default(),
         }
     }
 
@@ -178,8 +192,10 @@ fn field<T: DeserializeOwned>(id: JobId, map: &mut Map<String, Value>, name: &st
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use allmedia_torrent::InfoHash;
+
     use super::*;
-    use crate::DiskFull;
+    use crate::{DiskFull, SeedLimit, SeedingEnd, Settings, torrents::record::Seeding};
 
     fn read(text: &str) -> JobMeta {
         JobMeta::read(JobId::new(), Some(text))
@@ -232,6 +248,21 @@ mod tests {
             items: Some(vec![0, 2]),
             released: true,
             wanted_name: Some("clip.mp4".into()),
+            torrent: Some(TorrentMeta {
+                files: serde_json::from_str("\"-dlnhp\"").unwrap(),
+                sequential: true,
+                seed_limit: Some(SeedLimit::of(&Settings::default())),
+                is_adopted: true,
+                is_apart: true,
+                is_open: true,
+                seeding: Seeding::Over(SeedingEnd::Ratio),
+                uploaded: 1,
+                has: 2,
+                seeded: 3,
+                ..TorrentMeta::new(InfoHash::new([7; 20]))
+            }),
+            same_as: Some(JobId::new()),
+            keep_torrent_file: true,
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

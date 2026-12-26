@@ -10,6 +10,8 @@
 //! - `progress`: progress events and the periodic save
 //! - `save`: writing jobs to the database, and what did not get there
 //! - `shutdown`: stopping without losing progress
+//! - `torrents`: all of this for the jobs that are torrents. It is with the
+//!   rest about them, in `src/torrents`
 //!
 //! Rules every part keeps:
 //!
@@ -61,6 +63,8 @@ mod progress;
 mod save;
 mod schedule;
 mod shutdown;
+#[path = "../torrents/actor.rs"]
+mod torrents;
 
 pub(crate) use save::Tried;
 
@@ -86,6 +90,7 @@ use tracing::{debug, error, info, warn};
 use expand::News;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
+use torrents::Torrents;
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
@@ -101,6 +106,7 @@ use crate::{
     source::raised,
     task::{Internal, RunControl},
     tools::Tools,
+    torrents::TorrentFacts,
 };
 
 /// The most jobs whose new place in the queue is told at one time, and the
@@ -117,6 +123,8 @@ struct Entry {
     ranges: Option<Arc<[JobRange]>>,
     /// What there is to choose, while the job waits for that choice.
     offer: Offer,
+    /// How its torrent was doing a moment ago, if it runs.
+    torrent: Option<TorrentFacts>,
     run: Option<Run>,
     meter: SpeedMeter,
     /// A file at the place the user named is to be replaced
@@ -142,6 +150,7 @@ impl Entry {
             meta,
             ranges: None,
             offer: Offer::default(),
+            torrent: None,
             run: None,
             meter: SpeedMeter::new(),
             replace: false,
@@ -253,6 +262,7 @@ pub(crate) struct Actor {
     store: Store,
     engine: Engine,
     media: Media,
+    torrents: Torrents,
     events: broadcast::Sender<CoreEvent>,
     order: Vec<JobId>,
     jobs: HashMap<JobId, Entry>,
@@ -305,7 +315,7 @@ impl Actor {
         // are there, as a rule.
         tools.look();
         let media = Media::new(
-            ExtractCx::new(net),
+            ExtractCx::new(net.clone()),
             config.extractors.clone(),
             preferences.selector()?,
             tools,
@@ -355,11 +365,14 @@ impl Actor {
         let next_batch = batches.max().map_or(1, |last| last.saturating_add(1));
 
         let (itx, irx) = mpsc::unbounded_channel();
+        let shared = (net, engine.global_limit().clone());
+        let torrents = Torrents::new(&config, shared, preferences.saved(), itx.clone());
         let mut actor = Self {
             config,
             store,
             engine,
             media,
+            torrents,
             events,
             order,
             jobs,
@@ -407,6 +420,7 @@ impl Actor {
         save.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut commands_open = true;
 
+        self.begin_torrents().await;
         self.schedule().await;
         while !self.done {
             let deadline = self.shutdown.as_ref().map(|closing| closing.deadline);
@@ -509,7 +523,8 @@ impl Actor {
                 // it can be paused at this moment: one that can't is told
                 // to the caller, not skipped.
                 let ids = self.visible_where(|e| {
-                    !e.rec.state.is_terminal() && e.rec.state != JobState::Paused
+                    (!e.rec.state.is_terminal() && e.rec.state != JobState::Paused)
+                        || e.is_seeding()
                 });
                 let mut refused = 0;
                 for id in &ids {
@@ -527,7 +542,9 @@ impl Actor {
                 // One that is still on its way to paused counts too. One
                 // that waits for a choice was not paused by anybody.
                 let ids = self.visible_where(|e| {
-                    (e.rec.state == JobState::Paused && !e.awaits_choice()) || e.is_stopping()
+                    (e.rec.state == JobState::Paused && !e.awaits_choice())
+                        || e.is_stopping()
+                        || e.is_seeding_paused()
                 });
                 let mut refused = 0;
                 for id in &ids {
@@ -539,6 +556,7 @@ impl Actor {
                 self.schedule().await;
                 let _ = reply.send(all_or_some("resumed", refused, ids.len()));
             }
+            Command::Torrent(command) => self.torrent_command(command).await,
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
         }
     }
@@ -565,7 +583,7 @@ impl Actor {
                 self.media.set_tools(self.media.tools().with_ffmpeg(ffmpeg));
             }
             // Read where they are used, or not used here.
-            _ => {}
+            field => self.torrent_setting(field),
         }
         Ok(())
     }
@@ -601,6 +619,9 @@ impl Actor {
 
     /// Answers with what a waiting job offers, from memory if it can.
     fn choices(&mut self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
+        if self.is_torrent(id) {
+            return self.torrent_choices(id, Inspection::Torrent, reply);
+        }
         let found = self.waiting(id).and_then(|(link, entry)| {
             let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
             Ok((link, selector, entry.offer.clone()))
@@ -625,6 +646,9 @@ impl Actor {
         qualities: &[Quality],
         reply: oneshot::Sender<Result<Offers, CoreError>>,
     ) {
+        if self.is_torrent(id) {
+            return self.torrent_choices(id, Offers::Torrent, reply);
+        }
         let found = self.waiting(id).and_then(|(link, entry)| {
             let selectors = qualities.iter().map(|q| parse_selector(&selector_for(q)));
             let selectors = selectors.collect::<Result<Vec<_>, _>>()?;
@@ -923,6 +947,10 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             }),
             batch: meta.batch,
             completed_at: rec.completed_at,
+            same_as: meta
+                .same_as
+                .filter(|_| has_failed && meta.failure == Some(FailureKind::AlreadyInList)),
+            torrent: entry.torrent_facts(),
         },
     }
 }

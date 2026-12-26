@@ -47,6 +47,7 @@ impl Actor {
                 ranges,
             });
         }
+        self.torrent_progress(&mut batch);
         if !batch.is_empty() {
             self.emit(CoreEvent::Progress(batch));
         }
@@ -84,6 +85,7 @@ impl Actor {
     /// Writes running downloads' progress to the database so a crash loses
     /// at most one save interval. A failure is made up for by the next save.
     pub(super) async fn save_progress(&mut self) {
+        self.save_torrents().await;
         let mut updates = Vec::new();
         for entry in self.jobs.values_mut() {
             let Some(Run {

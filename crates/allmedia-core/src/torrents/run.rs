@@ -1,0 +1,603 @@
+//! The life of a torrent in the session, in a task of its own.
+//!
+//! One run goes from the job's turn in the queue, over its completion, to the
+//! end of the sending: the queue slot is given back in the middle of it. The
+//! task is never aborted. It is told to stop, and then it lets the session
+//! close the files and keeps what that says about them.
+//!
+//! What the actor decides it is asked for: whether the torrent starts
+//! ([`Step::Details`]) and whether it can have its place ([`Step::Placed`]).
+
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use allmedia_store::JobId;
+use allmedia_torrent::{
+    InfoHash, Magnet, Metainfo,
+    picker::Priority,
+    session::{
+        DetailsSearch, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState, storage_state,
+    },
+    storage::DiskStorage,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::AbortHandle,
+    time::{MissedTickBehavior, interval},
+};
+use tracing::{error, warn};
+
+use super::{
+    facts::{SeedingEnd, TorrentTrouble, all_refuse},
+    failures,
+    hub::Hub,
+    place::{self, Place},
+    record::{Marks, Numbers},
+};
+use crate::{CoreError, Failure, FailureKind, failure::CRASHED, source::raised, task::Internal};
+
+/// How often the task looks how things are.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// How often the state of the files is saved. After a crash only what was
+/// written since then is checked.
+const SAVE: Duration = Duration::from_secs(60);
+
+/// What the actor hears of torrents.
+pub(crate) enum Event {
+    /// This port was chosen, and is to be kept.
+    Port(u16),
+    Run {
+        id: JobId,
+        /// Of an earlier run it is no news any more.
+        generation: u64,
+        step: Step,
+    },
+}
+
+pub(crate) enum Step {
+    /// The link of an ordinary job leads to this torrent. The run is over: no
+    /// other message follows.
+    Found(Box<Metainfo>),
+    /// It is known what is in the torrent.
+    Details(Arc<Metainfo>, oneshot::Sender<Go>),
+    /// Where its files could go.
+    Placed(Place, oneshot::Sender<Taken>),
+    /// The session has it. `true`: with its files, and not only to ask what
+    /// they are.
+    Joined(TorrentHandle, bool),
+    /// All wanted files are complete. It goes on, and sends.
+    Complete,
+    /// The files that were wanted last can't be had. These were wanted
+    /// before.
+    Refused(Marks),
+    /// The last message.
+    Ended(End, Option<Numbers>),
+}
+
+/// Whether a torrent starts.
+pub(crate) enum Go {
+    Start(Box<Plan>),
+    /// The user is to choose its files first. The run is over.
+    Wait,
+    Stop,
+}
+
+/// How a torrent is downloaded.
+pub(crate) struct Plan {
+    pub(crate) marks: Marks,
+    pub(crate) sequential: bool,
+    pub(crate) limit: SeedLimit,
+    pub(crate) upload_slots: usize,
+    /// Its place, if it has one.
+    pub(crate) root: Option<PathBuf>,
+    /// Something of it was there at the end of the last run.
+    pub(crate) has_begun: bool,
+    pub(crate) search: Search,
+}
+
+/// Where a place is looked for.
+pub(crate) struct Search {
+    pub(crate) folder: PathBuf,
+    /// The places of the other jobs.
+    pub(crate) others: Vec<PathBuf>,
+}
+
+/// Whether a place is free.
+pub(crate) enum Taken {
+    No,
+    /// Another job has got it, or the job goes to another folder.
+    Again(Search),
+    Stop,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum End {
+    /// Somebody wanted it to.
+    Stopped,
+    /// It was complete, and does not send any more.
+    Over(SeedingEnd),
+    Failed(Failure),
+}
+
+/// What is asked of a torrent that runs.
+pub(crate) enum Order {
+    Files {
+        files: Vec<Priority>,
+        /// For the case that it can't be done.
+        before: Marks,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    Sequential(bool),
+    Limit(SeedLimit),
+}
+
+/// What the task and the actor both see.
+#[derive(Debug, Default)]
+pub(crate) struct Shared {
+    /// Ends the reading of files: that is on a thread that can't be told
+    /// otherwise.
+    cancel: AtomicBool,
+    trouble: Mutex<Option<TorrentTrouble>>,
+}
+
+impl Shared {
+    pub(crate) fn trouble(&self) -> Option<TorrentTrouble> {
+        *self.trouble.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_trouble(&self, trouble: Option<TorrentTrouble>) {
+        *self.trouble.lock().unwrap_or_else(PoisonError::into_inner) = trouble;
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct TorrentTask {
+    pub(crate) id: JobId,
+    pub(crate) generation: u64,
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) itx: mpsc::UnboundedSender<Internal>,
+    pub(crate) info_hash: InfoHash,
+    /// What is in it, if that is known already.
+    pub(crate) metainfo: Option<Arc<Metainfo>>,
+    /// The link it came with.
+    pub(crate) magnet: Option<Magnet>,
+    /// The job is complete: files that are missing now are not downloaded
+    /// again.
+    pub(crate) only_seeds: bool,
+    /// Raised to end the run.
+    pub(crate) stop: watch::Receiver<bool>,
+    pub(crate) orders: mpsc::UnboundedReceiver<Order>,
+    pub(crate) shared: Arc<Shared>,
+}
+
+/// A torrent that the session has with its files.
+struct Joined {
+    handle: TorrentHandle,
+    storage: Arc<DiskStorage>,
+    limit: SeedLimit,
+}
+
+/// Why a run ends before the torrent has begun.
+enum Before {
+    /// The job waits for its user, and the actor knows.
+    Waits,
+    Ends(End),
+}
+
+impl From<Failure> for Before {
+    fn from(failure: Failure) -> Self {
+        Self::Ends(End::Failed(failure))
+    }
+}
+
+const STOPPED: Before = Before::Ends(End::Stopped);
+
+impl TorrentTask {
+    /// Runs it in a task of its own. The handle is for a core that has given
+    /// up waiting.
+    pub(crate) fn spawn(self) -> AbortHandle {
+        let (id, generation, itx) = (self.id, self.generation, self.itx.clone());
+        let (hub, info_hash) = (self.hub.clone(), self.info_hash);
+        let task = tokio::spawn(self.run());
+        let abort = task.abort_handle();
+        tokio::spawn(async move {
+            if let Err(e) = task.await
+                && e.is_panic()
+            {
+                error!(%id, "the task of a torrent crashed: {e}");
+                hub.forget(info_hash).await;
+                let failure = Failure::new(FailureKind::Internal, CRASHED);
+                let step = Step::Ended(End::Failed(failure), None);
+                let _ = itx.send(Internal::Torrent(Event::Run {
+                    id,
+                    generation,
+                    step,
+                }));
+            }
+        });
+        abort
+    }
+
+    fn tell(&self, step: Step) {
+        let _ = self.itx.send(Internal::Torrent(Event::Run {
+            id: self.id,
+            generation: self.generation,
+            step,
+        }));
+    }
+
+    /// Asks the actor. `None` if it is gone.
+    async fn ask<T>(&self, step: impl FnOnce(oneshot::Sender<T>) -> Step) -> Option<T> {
+        let (reply, answer) = oneshot::channel();
+        self.tell(step(reply));
+        answer.await.ok()
+    }
+
+    async fn run(mut self) {
+        let begun = self.begin().await;
+        let (end, numbers) = match begun {
+            Ok(joined) => {
+                let (end, numbers) = self.mind(joined).await;
+                (end, Some(numbers))
+            }
+            Err(Before::Waits) => return,
+            Err(Before::Ends(end)) => {
+                self.hub.forget(self.info_hash).await;
+                // Whatever went wrong while it was being stopped, or because
+                // of that.
+                let is_stopped = *self.stop.borrow();
+                (if is_stopped { End::Stopped } else { end }, None)
+            }
+        };
+        self.orders.close();
+        while let Ok(order) = self.orders.try_recv() {
+            if let Order::Files { reply, .. } = order {
+                // It is saved with the job, and holds for its next run.
+                let _ = reply.send(Ok(()));
+            }
+        }
+        self.tell(Step::Ended(end, numbers));
+    }
+
+    /// Everything until the session has the torrent and its files.
+    async fn begin(&mut self) -> Result<Joined, Before> {
+        let known = match self.metainfo.take() {
+            Some(metainfo) => Some(metainfo),
+            None => self.hub.kept.metainfo(self.id).await.map(Arc::new),
+        };
+        let metainfo = match known.filter(|known| known.info_hash() == self.info_hash) {
+            Some(metainfo) => metainfo,
+            None => self.details().await?,
+        };
+        let plan = match self
+            .ask(|reply| Step::Details(metainfo.clone(), reply))
+            .await
+        {
+            Some(Go::Start(plan)) => *plan,
+            Some(Go::Wait) => return Err(Before::Waits),
+            Some(Go::Stop) | None => return Err(STOPPED),
+        };
+        let (root, resume) = self.place(&metainfo, &plan).await?;
+        let storage = self.storage(&metainfo, &plan, root, &resume).await?;
+
+        let session = self.hub.session().await?;
+        let mut request = TorrentRequest::new(Metainfo::clone(&metainfo), storage.clone());
+        // One that has waited for the choice knows who was there.
+        let waiting = session.get(self.info_hash).filter(|handle| {
+            resume.is_empty() && matches!(handle.stats().state, TorrentState::WaitingForChoice)
+        });
+        let failed = |e: Error| match e {
+            Error::Stopped => STOPPED,
+            e => failures::of_session(&e).into(),
+        };
+        let handle = match waiting {
+            Some(handle) => {
+                let _ = handle.set_sequential(plan.sequential).await;
+                let _ = handle.set_seed_limit(plan.limit).await;
+                let priorities = plan.marks.priorities();
+                (handle.choose(storage.clone(), priorities).await).map_err(failed)?;
+                handle
+            }
+            None => {
+                self.hub.forget(self.info_hash).await;
+                request.files = plan.marks.priorities();
+                request.resume = resume;
+                request.sequential = plan.sequential;
+                request.seeding = plan.limit;
+                request.upload_slots = plan.upload_slots;
+                request.peers = self.magnet.as_ref().map(peers).unwrap_or_default();
+                self.hub.limit(&mut request);
+                session.add(request).map_err(failed)?
+            }
+        };
+        self.tell(Step::Joined(handle.clone(), true));
+        Ok(Joined {
+            handle,
+            storage,
+            limit: plan.limit,
+        })
+    }
+
+    /// Asks peers what is behind the magnet link.
+    async fn details(&mut self) -> Result<Arc<Metainfo>, Before> {
+        let Some(magnet) = self.magnet.clone() else {
+            return Err(failures::no_details().into());
+        };
+        let session = self.hub.session().await?;
+        self.hub.forget(self.info_hash).await;
+        let mut request = TorrentRequest::magnet(magnet);
+        self.hub.limit(&mut request);
+        let handle = (session.add(request)).map_err(|e| failures::of_session(&e))?;
+        self.tell(Step::Joined(handle.clone(), false));
+
+        let mut watch = Watch::new(self.hub.config().no_peers_after);
+        let patience = self.hub.config().details_patience;
+        let (mut best, mut since) = (0, Instant::now());
+        let mut tick = ticks();
+        loop {
+            tokio::select! {
+                () = raised(&mut self.stop) => return Err(STOPPED),
+                details = handle.details() => {
+                    self.shared.set_trouble(None);
+                    return match details {
+                        Ok(metainfo) => Ok(Arc::new(metainfo.clone())),
+                        Err(Error::Stopped) => Err(STOPPED),
+                        Err(e) => Err(failures::of_session(&e).into()),
+                    };
+                }
+                _ = tick.tick() => {
+                    watch.look(&handle, &self.shared).await;
+                    let stats = handle.stats();
+                    if let TorrentState::GettingDetails(DetailsSearch::Asking { percent, .. }) =
+                        stats.state
+                        && percent > best
+                    {
+                        (best, since) = (percent, Instant::now());
+                    }
+                    if since.elapsed() >= patience {
+                        return Err(failures::no_details().into());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The folder for the files, and what is known about those that are in
+    /// it.
+    async fn place(
+        &mut self,
+        metainfo: &Arc<Metainfo>,
+        plan: &Plan,
+    ) -> Result<(PathBuf, Vec<u8>), Before> {
+        if let Some(root) = &plan.root {
+            if plan.has_begun && !root.exists() {
+                return Err(match self.only_seeds {
+                    true => Before::Ends(End::Over(SeedingEnd::FilesGone)),
+                    false => failures::folder_missing(root).into(),
+                });
+            }
+            return Ok((root.clone(), self.hub.kept.resume(self.id).await));
+        }
+        let mut folder = plan.search.folder.clone();
+        let mut others = plan.search.others.clone();
+        loop {
+            let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
+            let shared = self.shared.clone();
+            let found = blocking(move || {
+                place::find(&folder, metainfo.info(), &marks, &others, &shared.cancel)
+            });
+            let place = found.await??;
+            let (root, resume) = (place.root.clone(), place.resume.clone());
+            match self.ask(|reply| Step::Placed(place, reply)).await {
+                Some(Taken::No) => return Ok((root, resume)),
+                Some(Taken::Again(search)) => Search { folder, others } = search,
+                Some(Taken::Stop) | None => return Err(STOPPED),
+            }
+        }
+    }
+
+    /// Opens the files, without making any. For a job that is complete they
+    /// are looked at first: the session would download what is missing.
+    async fn storage(
+        &self,
+        metainfo: &Arc<Metainfo>,
+        plan: &Plan,
+        root: PathBuf,
+        resume: &[u8],
+    ) -> Result<Arc<DiskStorage>, Before> {
+        let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
+        let resume = resume.to_vec();
+        let (only_seeds, shared) = (self.only_seeds, self.shared.clone());
+        blocking(move || {
+            let info = metainfo.info();
+            if !only_seeds {
+                std::fs::create_dir_all(&root).map_err(|e| {
+                    let words = format!("couldn't create {}: {e}", root.display());
+                    Failure::disk((&e).into(), words)
+                })?;
+            } else if place::are_gone(&root, info, &marks) {
+                return Err(Before::Ends(End::Over(SeedingEnd::FilesGone)));
+            }
+            let storage = DiskStorage::open(&root, info, marks.selection());
+            let storage = storage.map_err(|e| failures::of_storage(&e))?;
+            if only_seeds {
+                let saved = storage_state(&resume, info.info_hash()).unwrap_or(resume);
+                let checked = storage.resume(&saved, &mut |_| (), &shared.cancel);
+                checked.map_err(|e| failures::of_storage(&e))?;
+                if !place::is_complete(&storage) {
+                    return Err(failures::damaged().into());
+                }
+            }
+            Ok(Arc::new(storage))
+        })
+        .await?
+    }
+
+    /// Goes with the torrent until it stops, or is stopped.
+    async fn mind(&mut self, joined: Joined) -> (End, Numbers) {
+        let Joined {
+            handle,
+            storage,
+            mut limit,
+        } = joined;
+        let mut watch = Watch::new(self.hub.config().no_peers_after);
+        let mut is_complete = false;
+        let mut saved = Instant::now();
+        let mut tick = ticks();
+        let end = loop {
+            tokio::select! {
+                () = raised(&mut self.stop) => break End::Stopped,
+                Some(order) = self.orders.recv() => match order {
+                    Order::Sequential(is_sequential) => {
+                        let _ = handle.set_sequential(is_sequential).await;
+                    }
+                    Order::Limit(new) => {
+                        limit = new;
+                        let _ = handle.set_seed_limit(new).await;
+                    }
+                    Order::Files { files, before, reply } => {
+                        let set = handle.set_files(files).await;
+                        // If all of it is there already it is told once more.
+                        is_complete = false;
+                        let _ = reply.send(set.map_err(|e| {
+                            self.tell(Step::Refused(before));
+                            CoreError::Failed(failures::of_session(&e))
+                        }));
+                    }
+                },
+                done = handle.downloaded(), if !is_complete => match done {
+                    Ok(()) => {
+                        let storage = storage.clone();
+                        let made = blocking(move || storage.create_empty_files()).await;
+                        match made {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => break End::Failed(failures::of_storage(&e)),
+                            Err(e) => break End::Failed(e),
+                        }
+                        is_complete = true;
+                        self.shared.set_trouble(None);
+                        // After a crash nobody has to look at the files.
+                        self.save(&handle).await;
+                        saved = Instant::now();
+                        self.tell(Step::Complete);
+                    }
+                    Err(Error::Stopped) => break End::Stopped,
+                    Err(e) => break End::Failed(failures::of_session(&e)),
+                },
+                ended = handle.wait(), if is_complete => break match ended {
+                    Ok(()) => reached(limit, &handle).map_or(End::Stopped, End::Over),
+                    Err(Error::Stopped) => End::Stopped,
+                    Err(e) => {
+                        warn!(id = %self.id, "the torrent stopped sending: {e}");
+                        End::Over(match failures::is_files_gone(&e) {
+                            true => SeedingEnd::FilesGone,
+                            false => SeedingEnd::Failed,
+                        })
+                    }
+                },
+                _ = tick.tick() => {
+                    if !is_complete {
+                        watch.look(&handle, &self.shared).await;
+                    }
+                    if saved.elapsed() >= SAVE {
+                        self.save(&handle).await;
+                        saved = Instant::now();
+                    }
+                }
+            }
+        };
+        if let Ok(state) = handle.stop().await {
+            self.hub.kept.keep_resume(self.id, state).await;
+        }
+        (end, Numbers::of(&handle.stats()))
+    }
+
+    async fn save(&self, handle: &TorrentHandle) {
+        if let Ok(state) = handle.resume_state().await {
+            self.hub.kept.keep_resume(self.id, state).await;
+        }
+    }
+}
+
+/// Which limit has stopped a torrent, if it was one.
+fn reached(limit: SeedLimit, handle: &TorrentHandle) -> Option<SeedingEnd> {
+    let stats = handle.stats();
+    let enough = |ratio: f64| stats.total_uploaded as f64 >= ratio * stats.bytes_have as f64;
+    match limit {
+        limit if limit.ratio.is_some_and(enough) => Some(SeedingEnd::Ratio),
+        limit if limit.time.is_some() => Some(SeedingEnd::Time),
+        _ => None,
+    }
+}
+
+/// The peers a link names. One by its host is for the session to look up, and
+/// it does that while it gets the details.
+fn peers(magnet: &Magnet) -> Vec<SocketAddr> {
+    let peers = magnet.peers().iter();
+    peers.filter_map(|peer| peer.parse().ok()).collect()
+}
+
+fn ticks() -> tokio::time::Interval {
+    let mut tick = interval(LOOK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    tick
+}
+
+/// Work that waits for the disk.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Failure> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| {
+        error!("working with the files of a torrent crashed: {e}");
+        Failure::new(FailureKind::Internal, CRASHED)
+    })
+}
+
+/// Notices when nobody is there.
+struct Watch {
+    patience: Duration,
+    alone_since: Option<Instant>,
+}
+
+impl Watch {
+    fn new(patience: Duration) -> Self {
+        Self {
+            patience,
+            alone_since: None,
+        }
+    }
+
+    async fn look(&mut self, handle: &TorrentHandle, shared: &Shared) {
+        let stats = handle.stats();
+        let is_looking = matches!(
+            stats.state,
+            TorrentState::Downloading | TorrentState::GettingDetails(_)
+        );
+        if !is_looking || stats.peers > 0 {
+            self.alone_since = None;
+            shared.set_trouble(None);
+            return;
+        }
+        let since = *self.alone_since.get_or_insert_with(Instant::now);
+        let trackers = handle.trackers().await.unwrap_or_default();
+        shared.set_trouble(if all_refuse(&trackers) {
+            Some(TorrentTrouble::TrackersRefused)
+        } else if since.elapsed() >= self.patience {
+            Some(TorrentTrouble::NoPeers)
+        } else {
+            None
+        });
+    }
+}
