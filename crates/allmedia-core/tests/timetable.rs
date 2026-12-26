@@ -8,7 +8,8 @@ mod support;
 use std::{ops::Range, sync::Arc};
 
 use allmedia_core::{
-    AddRequest, Change, Core, CoreConfig, CoreHandle, JobId, JobState, JobView,
+    AddRequest, Ask, AskQuality, Change, Choice, Core, CoreConfig, CoreEvent, CoreHandle, JobId,
+    JobState, JobView,
     settings::{Days, Slot, Time},
 };
 use allmedia_testkit::{Server, ServerConfig, serve};
@@ -296,7 +297,184 @@ async fn a_download_goes_on_from_where_it_was_at_each_time() {
         had = paused.downloaded;
     }
     gate.open();
-    clock.pass(DAY).await;
+    clock.pass_to(MONDAY + 4 * DAY + 2 * HOUR).await;
     finish(&core, id, &server).await;
+    core.shutdown().await.unwrap();
+}
+
+/// A core with nothing but one hour a day for downloads, and a time in the
+/// morning of which nothing is near.
+async fn outside_of_the_times(cfg: CoreConfig) -> CoreHandle {
+    let core = Core::spawn(cfg).await.unwrap();
+    schedule(&core, vec![slot(Days::EVERY, "20:00", "21:00", None)]).await;
+    core
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_started_by_hand_runs_to_its_end_at_any_time() {
+    let dir = temp_dir("start-now");
+    let server = serve(ServerConfig::new(900 * KIB)).await;
+    let other = server.add_file("/other.bin", 900 * KIB, "\"o\"");
+    let clock = Fed::new(MONDAY + 9 * HOUR, berlin);
+    let mut cfg = by(&clock, &dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    cfg.max_active = Some(1);
+    let core = outside_of_the_times(cfg.clone()).await;
+    let gate = server.hold(server.url().path(), 300 * KIB as u64);
+    let id = core.add(AddRequest::new(server.url())).await.unwrap();
+    let link = server.url_for("/other.bin");
+    let waiting = core.add(AddRequest::new(link)).await.unwrap();
+    let evening = Some(MONDAY + 20 * HOUR);
+    assert!(waits_until(&job(&core, id).await, evening));
+
+    core.start_now(id).await.unwrap();
+    let begun = |j: &JobView| j.state == JobState::Downloading && j.downloaded > 0;
+    let started = wait_for(&core, id, "the start", begun).await;
+    assert!(!started.details.scheduled);
+    // Only that one, and once more is the same.
+    core.start_now(id).await.unwrap();
+    assert!(waits_until(&job(&core, waiting).await, evening));
+    // The evening begins and ends, and it goes on. It has the only slot.
+    clock.pass_to(MONDAY + 20 * HOUR + MINUTE).await;
+    assert_eq!(job(&core, id).await.state, JobState::Downloading);
+    let other_job = job(&core, waiting).await;
+    assert_eq!(other_job.state, JobState::Queued);
+    assert!(!other_job.details.scheduled);
+    clock.pass_to(MONDAY + 23 * HOUR).await;
+    assert_eq!(job(&core, id).await.state, JobState::Downloading);
+
+    // A restart is no reason to stop it either.
+    core.shutdown().await.unwrap();
+    let core = Core::spawn(cfg).await.unwrap();
+    wait_for(&core, id, "going on", is(JobState::Downloading)).await;
+    gate.open();
+    finish(&core, id, &server).await;
+    let tomorrow = MONDAY + DAY + 20 * HOUR;
+    assert!(waits_until(&job(&core, waiting).await, Some(tomorrow)));
+
+    // The schedule is switched off, and what waited starts.
+    change(&core, [Change::Scheduled(false)]).await;
+    let done = wait_for(&core, waiting, "the end", is(JobState::Completed)).await;
+    assert!(std::fs::read(done.dest.unwrap()).unwrap() == *other);
+    assert!(core.start_now(waiting).await.is_err(), "it is complete");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_paused_starts_only_when_the_user_says_so() {
+    let dir = temp_dir("start-paused");
+    let clock = Fed::new(MONDAY + 9 * HOUR, berlin);
+    let site = Site::new(|_| unreachable!());
+    site.go_silent(true);
+    let mut cfg = by(&clock, &dir);
+    cfg.extractors = site.registry();
+    cfg.max_active = Some(1);
+    let core = outside_of_the_times(cfg).await;
+    let mut ids = Vec::new();
+    for name in ["a", "b"] {
+        let link = format!("https://site.example/watch/{name}");
+        ids.push(core.add(AddRequest::new(link)).await.unwrap());
+    }
+    let state = async |id| job(&core, id).await.state;
+
+    // Paused while it waits, and while it runs.
+    core.pause(ids[0]).await.unwrap();
+    clock.pass_to(MONDAY + 20 * HOUR + 30 * MINUTE).await;
+    assert_eq!(state(ids[0]).await, JobState::Paused);
+    assert_eq!(state(ids[1]).await, JobState::Probing);
+    core.pause(ids[1]).await.unwrap();
+    clock.pass(3 * DAY).await;
+    for id in &ids {
+        assert_eq!(state(*id).await, JobState::Paused);
+        assert!(!job(&core, *id).await.details.scheduled);
+    }
+    change(&core, [Change::Scheduled(false)]).await;
+    assert_eq!(state(ids[0]).await, JobState::Paused);
+    change(&core, [Change::Scheduled(true)]).await;
+
+    // Resumed after the time, it waits for the next one.
+    clock.pass_to(MONDAY + 4 * DAY + 9 * HOUR).await;
+    core.resume(ids[0]).await.unwrap();
+    let evening = Some(MONDAY + 4 * DAY + 20 * HOUR);
+    assert!(waits_until(&job(&core, ids[0]).await, evening));
+    // Started by hand it doesn't, and both run, though that is one too many.
+    core.start_now(ids[1]).await.unwrap();
+    core.start_now(ids[0]).await.unwrap();
+    assert_eq!(state(ids[0]).await, JobState::Probing);
+    assert_eq!(state(ids[1]).await, JobState::Probing);
+    // A pause ends that: when it is resumed it goes by the times.
+    core.pause(ids[1]).await.unwrap();
+    core.resume(ids[1]).await.unwrap();
+    assert!(waits_until(&job(&core, ids[1]).await, evening));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_without_a_time_starts_nothing() {
+    let dir = temp_dir("times-none");
+    let clock = Fed::new(MONDAY, berlin);
+    let core = Core::spawn(by(&clock, &dir)).await.unwrap();
+    schedule(&core, vec![]).await;
+    let link = AddRequest::new("http://127.0.0.1:9/a.bin");
+    let id = core.add(link).await.unwrap();
+    clock.pass(DAY).await;
+    assert!(waits_until(&job(&core, id).await, None));
+    // The first time that is set is told without a question for the list.
+    let mut events = core.subscribe();
+    let slots = vec![slot(Days::EVERY, "20:00", "21:00", None)];
+    change(&core, [Change::Times(slots)]).await;
+    loop {
+        if let CoreEvent::Changed(job) = events.recv().await.unwrap() {
+            assert!(waits_until(&job, Some(MONDAY + DAY + 20 * HOUR)));
+            break;
+        }
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_is_asked_at_any_time_and_nothing_is_saved_before_its_time() {
+    let dir = temp_dir("times-asked");
+    let server = serve(ServerConfig::new(100 * KIB)).await;
+    let clock = Fed::new(MONDAY + 9 * HOUR, berlin);
+    let file = server.url();
+    let site = Site::new(move |url| page(url, "Clip", vec![mp4("720", 720, file.clone())]));
+    let mut cfg = by(&clock, &dir);
+    cfg.extractors = site.registry();
+    let core = outside_of_the_times(cfg).await;
+    let add = |ask, name: &str| AddRequest {
+        ask,
+        ..AddRequest::new(format!("https://site.example/watch/{name}"))
+    };
+    let evening = Some(MONDAY + 20 * HOUR);
+
+    let asked = core.add(add(Ask::Always, "a")).await.unwrap();
+    wait_for(&core, asked, "the question", |j| j.details.awaiting_choice).await;
+    let choice = Choice::Selector("b".into());
+    core.choose(asked, choice).await.unwrap();
+    assert!(waits_until(&job(&core, asked).await, evening));
+
+    // One that would be asked about if it were a list. It is none, so
+    // nothing is left to ask, and it waits with what was found out.
+    change(&core, [Change::AskQuality(AskQuality::Playlists)]).await;
+    let single = core.add(add(Ask::AsSet, "b")).await.unwrap();
+    let read = wait_for(&core, single, "the page to be read", |j| {
+        waits_until(j, evening)
+    })
+    .await;
+    assert_eq!(read.details.title.as_deref(), Some("Clip"));
+    // Nobody is asked about this one, so its page is left for later.
+    let plain = core.add(add(Ask::Never, "c")).await.unwrap();
+    assert!(waits_until(&job(&core, plain).await, evening));
+    clock.pass(HOUR).await;
+    assert_eq!(site.extractions(), 2);
+    // The server was asked how long the file is, which takes a byte of it.
+    assert_eq!(server.state.bytes_served_on(server.url().path()), 1);
+    assert!(!dir.join("downloads").exists());
+
+    clock.pass_to(MONDAY + 20 * HOUR).await;
+    for id in [asked, single, plain] {
+        wait_for(&core, id, "the end", is(JobState::Completed)).await;
+    }
     core.shutdown().await.unwrap();
 }
