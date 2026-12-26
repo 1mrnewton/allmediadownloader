@@ -153,7 +153,11 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
             "-v" | "--verbose" => out.verbose = true,
             "-f" | "--format" => {
                 let v = value(&arg)?;
-                Selector::parse(&v).map_err(|e| format!("invalid format selector `{v}`: {e}"))?;
+                Selector::parse(&v).map_err(|e| {
+                    let at = v.get(..e.at).unwrap_or(&v).chars().count() + 1;
+                    let why = e.message;
+                    format!("invalid format selector `{v}`: {why} (at character {at})")
+                })?;
                 out.format = Some(v);
             }
             "-o" | "--output" => match value(&arg)? {
@@ -359,6 +363,18 @@ mod tests {
     fn the_help_names_the_default_format() {
         let default = format!("(default {}: ", allmedia_core::DEFAULT_FORMAT);
         assert!(USAGE.contains(&default));
+    }
+
+    #[test]
+    fn a_bad_selector_is_called_that_once() {
+        let error = |selector| p(&["get", "u", "-f", selector]).unwrap_err();
+        assert_eq!(
+            error("[[["),
+            "invalid format selector `[[[`: expected a format (at character 1)"
+        );
+        // Characters are counted, not bytes.
+        let words = error("b[ext=é]+");
+        assert!(words.ends_with(" (at character 10)"), "{words}");
     }
 
     #[test]
