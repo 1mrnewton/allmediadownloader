@@ -206,7 +206,7 @@ const NUMBER = /^(?:[a-z]?\d+|[a-z])$/;
 /** Such as "a81f": a short id. */
 const HEX = /^(?=.*\d)[0-9a-f]{4,}$/;
 /** What a video is called that nobody gave a name. A track may be called so as well, but then with a 0, too. */
-const UNTITLED = /^video[-_.]?0*[1-9]\d*(?![\p{L}\p{N}])/iu;
+const UNTITLED = /^(video[-_.]?)(0*[1-9]\d*)(?![\p{L}\p{N}])/iu;
 /** The one name of a numbered folder that no video has. */
 const RENDITION = /^rendition[-_.]?\d{1,2}$/i;
 const LANGUAGE = /^[a-z]{2,3}(?:-[a-z]{2,4})?$/i;
@@ -230,12 +230,18 @@ const saysLevel = (text, known) => wordsOf(text).some((word) => isLevel(word, kn
 const ownPart = (text) =>
   wordsOf(text).filter((word) => ![MASTER, QUALITY, TRACK, PLAIN, COUNT].some((one) => one.test(word))).join(" ");
 
-/** The own part with the short number behind it, which counts the videos: "film 1" of "film-1_720p"; "" if there is none. */
+/** The own part and the short number behind it, which counts the videos: "film" and 1 of "film-1_720p"; `null` if there is none. */
 function serialOf(text) {
-  const own = ownPart(text);
+  const series = ownPart(text);
   const said = ` ${wordsOf(text).join(" ")} `;
-  const number = own && said.split(` ${own} `)[1]?.split(" ")[0];
-  return number && /^\d{1,2}$/.test(number) ? `${own} ${number}` : "";
+  const number = series && said.split(` ${series} `)[1]?.split(" ")[0];
+  return number && /^\d{1,2}$/.test(number) ? { series, number: Number(number) } : null;
+}
+
+/** The same for a name like "video-1". The sign counts: "video_1" beside "video1" is a track of it, and not of its series. */
+function untitledOf(text) {
+  const [, series, number] = UNTITLED.exec(text) ?? [];
+  return number ? { series: series.toLowerCase(), number: Number(number) } : null;
 }
 
 /** Whether a playlist is called "video-1" and nothing more. */
@@ -249,11 +255,10 @@ const isUntitled = ({ name }) => UNTITLED.exec(name)?.[0] === name;
  * as in "profile_0/index".
  */
 function isSibling(master, path) {
-  const untitled = isUntitled(master);
-  const read = (part) => (untitled ? UNTITLED.exec(part)?.[0] : serialOf(part));
+  const read = isUntitled(master) ? untitledOf : serialOf;
   const here = read(master.name);
-  const serials = path.split("/").map(read).filter(Boolean);
-  return !!here && !serials.includes(here) && serials.some((one) => untitled || ownPart(one) === ownPart(here));
+  const numbers = path.split("/").map(read).filter((one) => one && one.series === here?.series).map(({ number }) => number);
+  return numbers.length > 0 && !numbers.includes(here.number);
 }
 
 /**
