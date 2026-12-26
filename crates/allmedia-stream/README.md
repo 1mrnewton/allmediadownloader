@@ -155,9 +155,10 @@ link ends the fetch with the segment's number.
 **In which encoding.** That of a byte order mark, else the `charset` in the
 answer's `Content-Type`, else the one in the manifest's own XML declaration
 (`<?xml version="1.0" encoding="ISO-8859-1"?>`), else UTF-8. All encodings that
-browsers know are read. A declaration that names one they do not know (EBCDIC,
-say, or UTF-7) counts as none, and what is not UTF-8 then becomes `U+FFFD`. HLS
-playlists are always UTF-8, as their standard says.
+browsers know are read. A name they do not know counts as none, in the header
+(`charset=binary`) as in the declaration (EBCDIC, say, or UTF-7). With no name
+that counts, what is not UTF-8 becomes `U+FFFD`. HLS playlists are always
+UTF-8, as their standard says.
 
 **Periods.** Their pieces come one after the other, and the first piece of each
 later period is in `discontinuities`. `init` holds one initialization section

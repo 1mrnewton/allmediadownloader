@@ -4,6 +4,7 @@ use allmedia_hls::{HlsError, Playlist};
 use allmedia_net::{
     decode_text,
     header::{CONTENT_TYPE, HeaderValue},
+    names_encoding,
 };
 use url::Url;
 
@@ -42,18 +43,15 @@ impl Answer {
 
     /// A DASH manifest as text. It is XML, and so in the encoding of its byte
     /// order mark, else the one in the `Content-Type`, else the one its own
-    /// XML declaration names, else in UTF-8.
+    /// XML declaration names, else in UTF-8. A name that stands for no
+    /// encoding counts as none, wherever it is.
     ///
     /// The text takes at most three bytes for each one of the body, like that
     /// of a body that is no text at all.
     pub(crate) fn into_manifest(self) -> String {
-        let named = |given: &HeaderValue| {
-            let given = given.as_bytes().to_ascii_lowercase();
-            given.windows(7).any(|part| part == b"charset")
-        };
         let content_type = self
             .content_type
-            .filter(named)
+            .filter(names_encoding)
             .unwrap_or_else(|| type_by_declaration(&self.body));
         decode_text(self.body, Some(&content_type))
     }
@@ -273,6 +271,11 @@ mod tests {
                 "text/xml",
                 "text/html",
                 "video/mp4",
+                // Names that stand for no encoding say nothing either.
+                "application/dash+xml; charset=binary",
+                "application/dash+xml; charset=",
+                "application/dash+xml; charset",
+                "text/xml; charset=\"\"",
             ] {
                 assert_eq!(text(&body, content_type), expected, "{content_type}");
             }

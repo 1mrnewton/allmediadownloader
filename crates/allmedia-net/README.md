@@ -71,6 +71,8 @@ counts:
 5. for HTML and XML, a `<meta>` or `<?xml encoding=…?>` in the first 1024 bytes;
 6. UTF-8 if the bytes are that, else windows-1252.
 
+`names_encoding` says whether step 3 finds one.
+
 Reading text never fails for its encoding: bytes that mean nothing in it become
 `U+FFFD`. A limit is on the bytes received. The text they make takes at most
 three times as many.

@@ -39,6 +39,12 @@ pub fn decode_text(mut body: Vec<u8>, content_type: Option<&HeaderValue>) -> Str
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
+/// Whether a `Content-Type` names an encoding that [`decode_text`] knows. If
+/// not, a caller who knows better what the body is can look in it for one.
+pub fn names_encoding(content_type: &HeaderValue) -> bool {
+    charset_in(content_type.as_bytes()).is_some()
+}
+
 /// The encoding of a body without a byte order mark.
 fn encoding_of(body: &[u8], content_type: &[u8]) -> &'static Encoding {
     let media_type = content_type.split(|b| *b == b';').next().unwrap_or(b"");
@@ -324,6 +330,8 @@ mod tests {
             ("", "none"),
         ] {
             assert_eq!(name(charset_in(header.as_bytes())), want, "{header}");
+            let header = HeaderValue::from_str(header).expect("header");
+            assert_eq!(names_encoding(&header), want != "none", "{header:?}");
         }
     }
 
