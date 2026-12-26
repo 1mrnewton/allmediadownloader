@@ -67,7 +67,10 @@ impl Run {
             () = self.shared.halted() => return Ok(()),
             probe = self.engine.probe(&*source) => probe?,
         };
-        let mut request = DownloadRequest::new(source, dest);
+        if probe.packed.is_some() {
+            return Err(packed().into());
+        }
+        let mut request = DownloadRequest::new(source, dest.clone());
         request.options = self.options.files.clone();
         request.options.part_path = None;
         // Without ranges the engine downloads on one connection, and does not
@@ -101,6 +104,12 @@ impl Run {
             }
         };
         match ended {
+            // Packed after all, which the probe didn't say.
+            Ok(Outcome::Completed { path, .. }) if path != dest => {
+                self.shared.stand(index, Saved::Nothing);
+                remove(&path).await.map_err(EngineError::Io)?;
+                Err(packed().into())
+            }
             Ok(Outcome::Completed { bytes, .. }) => {
                 self.shared.stand(index, Saved::Complete { bytes });
                 Ok(())
@@ -285,6 +294,11 @@ async fn remove(path: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
+}
+
+/// The server packed a part on its own, which the media backends can't read.
+fn packed() -> EngineError {
+    EngineError::Protocol("the server sends this part packed, though it was asked not to".into())
 }
 
 /// A part's source, which does not keep a pause waiting.
