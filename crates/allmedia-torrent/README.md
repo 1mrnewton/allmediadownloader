@@ -220,7 +220,7 @@ Whatever is slow makes the others wait instead of filling the memory:
 
 | What | Limit |
 |---|---|
-| Connections of a session, of a torrent, and of a torrent with one IP address | 200, 50, and 8 in each direction, counting attempts |
+| Connections of a session, of a torrent, and of a torrent with one IP address | 200, 50, and 8 in each direction, counting attempts. 16 can come in where they replace those we dialled; see below |
 | Connections without a whole handshake | 64, and 8 from one IP address |
 | Bytes of a torrent that wait for the disk | 16 MiB, then nothing new is asked for; twice that, then nothing is read |
 | Bytes of blocks between the disk and one peer | 256 KiB |
@@ -268,7 +268,9 @@ The first line, the disk queue, the number of jobs and all times are in
 - A peer that was of no use for 20 seconds makes room if others wait, for a
   place in the torrent or for one of the eight at its IP address.
 - Two peers that dial each other at the same moment keep the connection that the
-  one with the greater id has opened, also when there is no place left.
+  one with the greater id has opened, also when there is no place left in the
+  torrent or at the IP address. Of those that others have opened, one IP address
+  can come to 16 in that way, instead of 8.
 - Whoever asks for a torrent that is not there, or that is paused, gets no
   answer.
 

@@ -713,11 +713,15 @@ impl Crowd {
         if old.is_some_and(|old| !swarm.wins_over(old, us, arrival.address, true, now)) {
             return;
         }
-        // This counts for it all the same. Else somebody whom we dial could
-        // turn those connections into incoming ones, over and over.
-        if swarm.count_from(ip, true) >= self.shared.max_peers_per_ip
-            && !swarm.evict(Some((ip, true)), now)
-        {
+        // Nor does it add to those at its IP address, for the one it replaces
+        // is there too. But that one was dialled, and we would dial somebody
+        // else instead: without a limit, an address could turn all those we
+        // dial into incoming ones, over and over.
+        let most = match old {
+            Some(_) => self.shared.max_peers_per_ip.saturating_mul(2),
+            None => self.shared.max_peers_per_ip,
+        };
+        if swarm.count_from(ip, true) >= most && !swarm.evict(Some((ip, true)), now) {
             return;
         }
         let max = self.shared.max_peers;

@@ -18,12 +18,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use allmedia_torrent::InfoHash;
 use allmedia_torrent::peer::{Bitfield, Block, ExtendedHandshake, Handshake, Message, Reserved};
 use allmedia_torrent::session::{
     PeerSource, Session, SessionConfig, TorrentHandle, TorrentRequest, TorrentState, TorrentStats,
 };
 use allmedia_torrent::storage::{CheckProgress, Error, Layout, MemoryStorage, Selection, Storage};
+use allmedia_torrent::{InfoHash, PeerId};
 use storage_support::{Folder, Torrent};
 use stranger::{FAST, Stranger, Strangers, babbles, lies, never_answers};
 use support::*;
@@ -803,17 +803,21 @@ async fn useless_peers_at_an_address_make_room_for_a_good_one_there() {
     stop([giver, session]).await;
 }
 
-#[tokio::test]
-async fn a_full_torrent_takes_the_better_of_two_connections_to_a_peer() {
+/// Has a peer with the greater id dial us while we download from it. `ours`
+/// changes our side, and so many others that do nothing have connected to us
+/// from the same IP address before.
+async fn the_better_of_two_connections_stays(ours: impl FnOnce(&mut SessionConfig), idle: usize) {
     let torrent = Torrent::single("film.mkv", 32 * KIB, 1024 * KIB);
     let mut config_of = [1, 2].map(|number| {
         let mut config = config();
-        config.peer_id = Some(allmedia_torrent::PeerId::new([number; 20]));
+        config.peer_id = Some(PeerId::new([number; 20]));
         config.timing.connect = LIMIT;
-        config.timing.redial = LIMIT;
+        // Nothing but that connection leads to the end.
+        config.timing.redial = LIMIT * 60;
+        config.timing.useless = LIMIT * 60;
         config
     });
-    config_of[0].max_peers = 1;
+    ours(&mut config_of[0]);
     let [ours, theirs] = config_of;
     // The seed has the greater id, and is slow enough to be still at it when
     // it is told of us.
@@ -827,6 +831,13 @@ async fn a_full_torrent_takes_the_better_of_two_connections_to_a_peer() {
 
     let taker = host(&torrent, false, ours).await;
     let taken = taker.torrents().remove(0);
+    let mut others = JoinSet::new();
+    for _ in 0..idle {
+        let info_hash = torrent.info.info_hash();
+        let peer = Stranger::connect(address(&taker), info_hash, FAST).await;
+        others.spawn(idles(peer.unwrap()));
+    }
+    until(&taken, "crowded", |stats| stats.peers == idle).await;
     let there = [address(&giver)];
     taken.add_peers(PeerSource::Tracker, there).await.unwrap();
     until(&taken, "downloading", |stats| stats.downloaded > 0).await;
@@ -835,13 +846,69 @@ async fn a_full_torrent_takes_the_better_of_two_connections_to_a_peer() {
     until(&given, "dialling", |stats| stats.dials == 1).await;
     // The seed's own connection stays, and the download goes on over it.
     until(&taken, "complete", |stats| {
-        assert!(stats.peers <= 1);
+        assert!(stats.peers <= idle + 1);
         stats.is_complete
     })
     .await;
     let peers = given.peers().await.unwrap();
     assert!(peers.iter().all(|peer| !peer.is_incoming), "{peers:?}");
+    others.shutdown().await;
     stop([giver, taker]).await;
+}
+
+#[tokio::test]
+async fn a_full_torrent_takes_the_better_of_two_connections_to_a_peer() {
+    the_better_of_two_connections_stays(|config| config.max_peers = 1, 0).await;
+}
+
+#[tokio::test]
+async fn so_does_one_with_all_the_peers_that_an_address_may_have() {
+    the_better_of_two_connections_stays(|config| config.max_peers_per_ip = 8, 8).await;
+}
+
+#[tokio::test]
+async fn an_address_cannot_turn_all_we_dial_into_incoming_ones() {
+    let torrent = Torrent::single("a", 32 * KIB, 100 * KIB);
+    let info_hash = torrent.info.info_hash();
+    let mut config = config();
+    config.peer_id = Some(PeerId::new([1; 20]));
+    config.max_peers_per_ip = 1;
+    config.timing.connect = LIMIT * 60;
+    config.timing.redial = LIMIT * 60;
+    config.timing.useless = LIMIT * 60;
+    let session = host(&torrent, false, config).await;
+    let handle = session.torrents().remove(0);
+    let mut open = Vec::new();
+    for number in 1..=3 {
+        // We dial somebody with a greater id, and it dials us.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = [listener.local_addr().unwrap()];
+        let source = PeerSource::Tracker;
+        handle.add_peers(source, there).await.unwrap();
+        let (socket, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        let id = PeerId::new([number as u8 + 1; 20]);
+        let first = Stranger::greet_as(id, socket, info_hash, FAST).await;
+        let mut first = first.unwrap();
+        until(&handle, "connected", |stats| stats.peers == number).await;
+        let socket = TcpStream::connect(address(&session)).await.unwrap();
+        let second = Stranger::greet_as(id, socket, info_hash, FAST).await;
+        // One of the two goes: the first one, until there are twice as many
+        // as there may be.
+        if number <= 2 {
+            assert!(first.is_closed_within(LIMIT).await);
+            open.push(second.unwrap());
+        } else {
+            if let Some(mut second) = second {
+                assert!(second.is_closed_within(LIMIT).await);
+            }
+            open.push(first);
+        }
+        let peers = handle.peers().await.unwrap();
+        let incoming = peers.iter().filter(|peer| peer.is_incoming).count();
+        assert_eq!((peers.len(), incoming), (number, number.min(2)));
+    }
+    drop(open);
+    stop([session]).await;
 }
 
 /// A storage that looks at its files until nobody wants to know any more.

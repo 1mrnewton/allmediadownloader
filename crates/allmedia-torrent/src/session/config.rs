@@ -33,6 +33,10 @@ pub struct SessionConfig {
     /// torrent opens to one IP address, with the attempts that are under
     /// way. Each of the two has its own count. Several people can share an
     /// address, but nobody needs many. The default is 8.
+    ///
+    /// There can be twice as many that others have opened, if those beyond
+    /// the limit took the place of one that the torrent had opened to the
+    /// same peer at the same moment.
     pub max_peers_per_ip: usize,
     /// How many threads may read, write and check pieces at the same time,
     /// for all torrents together. The default is 8.
