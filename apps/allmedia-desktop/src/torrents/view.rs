@@ -186,9 +186,7 @@ impl TorrentSheet {
         self.message = message;
         self.ticked_then = self.tree.ticked_size();
         if self.message_text().is_some() {
-            // It stands at the top of the body.
-            self.scroll_to(px(0.), cx);
-            self.to_reveal = false;
+            self.show_message(cx);
         }
         cx.notify();
     }
@@ -208,11 +206,14 @@ impl TorrentSheet {
         space: Option<DiskSpace>,
         cx: &mut Context<Self>,
     ) {
-        self.folder = folder;
+        let is_new = std::mem::replace(&mut self.folder, folder) != self.folder;
         self.space = space;
         if matches!(self.message, Some(Message::NoSpace(_))) {
             // That was about the disk before.
             self.message = None;
+        }
+        if is_new && self.message_text().is_some() {
+            self.show_message(cx);
         }
         cx.notify();
     }
@@ -475,6 +476,12 @@ impl TorrentSheet {
             return;
         };
         self.scroll_to(y, cx);
+    }
+
+    /// The message stands at the top of the body.
+    fn show_message(&mut self, cx: &mut App) {
+        self.scroll_to(px(0.), cx);
+        self.to_reveal = false;
     }
 
     /// Moves the body, and shows by how much where it really moves.

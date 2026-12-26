@@ -721,6 +721,29 @@ fn rows_stay_under_the_pointer_when_a_message_comes_and_goes(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn what_is_wrong_with_another_folder_is_to_be_read(cx: &mut TestAppContext) {
+    let mut sheet = open(many(50), cx);
+    sheet.make_window_smallest();
+    sheet.scroll_down(500.);
+    // The folder is the same one, and its disk has filled up meanwhile.
+    let mut set = |folder: &str, free: u64| {
+        let folder = PathBuf::from(folder);
+        sheet.update(|sheet, cx| sheet.set_folder(folder, Some(disk(free)), cx));
+        let message = sheet.message().map(|_| sheet.bounds("message"));
+        message.map(|message| sheet.is_in_sight(message))
+    };
+    assert_eq!(set("/downloads", 0), Some(false));
+    assert_eq!(set("/full", 0), Some(true));
+    // With enough space there, the rows stay where they are.
+    sheet.scroll_down(500.);
+    let row = sheet.row(21);
+    let there = Some(disk(100 * MB));
+    sheet.update(|sheet, cx| sheet.set_folder("/elsewhere".into(), there, cx));
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.row(21), row);
+}
+
+#[gpui::test]
 fn a_message_does_not_push_the_row_of_the_keyboard_out_of_sight(cx: &mut TestAppContext) {
     for smallest in [false, true] {
         let mut sheet = open_with(many(50), Some(disk(49 * MB)), cx);
