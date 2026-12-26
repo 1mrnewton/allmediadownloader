@@ -88,6 +88,12 @@ pub enum LastRun {
     /// drop. Rust ends the process without a second panic there.
     Killed,
     /// With a panic. [`unseen`] has its report.
+    ///
+    /// In one rare case it is the report of another panic. No hook is called
+    /// for one that [`panic::resume_unwind`] passes on. If that reaches a
+    /// callback of the system, on a thread that caught a panic of its own
+    /// before, the older one is taken for the reason: message, time and
+    /// backtrace are those of the older one.
     Panicked,
 }
 

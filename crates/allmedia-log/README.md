@@ -203,6 +203,11 @@ that was marked keeps its file, so `path` still leads there.
   there after all of 240 crashes, among up to 9 reports that say so. With 16
   the folder had up to 19 files, and the reason was still there after the next
   start, in all of 10 runs.
+- One reason can be the wrong one. `resume_unwind` passes a panic on without
+  calling a hook. If that panic then reaches a callback of the system, on a
+  thread that had caught another panic before, the report has the message, the
+  time and the backtrace of the older one. The panic that was passed on has a
+  report as well, from where it started, and that one says that the app went on.
 - On a full disk there are no reports, and no empty files either. If there was
   room for its start, a report without its end is shown as it is.
 - A report is about 50 KiB at most. On Unix only the owner can read it.
