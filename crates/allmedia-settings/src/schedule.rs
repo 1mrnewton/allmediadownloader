@@ -221,19 +221,18 @@ fn slot_in(slots: &[Slot], minute: u16) -> Option<&Slot> {
 /// fast they may. One slot that takes over from another with the same limit
 /// is no change. `None` if what counts now always does.
 ///
-/// It is the time until the clock on the wall shows the next change. So it is
-/// an hour too long or too short if clocks are set to or from summer time
-/// before that, and it knows nothing of a clock that the user sets or of a
-/// computer that sleeps. That does no harm to a caller that does two things:
+/// It is the time until the clock on the wall shows the next change, as if no
+/// clock were ever set. The caller does two things about those that are, to
+/// summer time, by the user, or while the computer sleeps:
 ///
-/// - When the time is over, it asks [`slot_at`] and this again, and expects
-///   nothing. If it was too early, the answer is what it was, and there is an
-///   hour left to wait.
-/// - It asks again after a few minutes in any case. Then it is never late by
-///   more than those.
+/// - When the time is over, it asks [`slot_at`] and this again instead of
+///   assuming the change. On the day summer time ends it is an hour too
+///   early then, finds nothing new and waits for the hour that is left.
+/// - It asks again after a few minutes in any case. On the day summer time
+///   begins it would be up to an hour late without that, once.
 ///
-/// An hour that comes twice then has its slots twice, and one that is left
-/// out has none.
+/// With both it is never wrong for longer than those few minutes. An hour
+/// that comes twice has its slots twice, and one that is left out has none.
 pub fn next_change(slots: &[Slot], now: Moment) -> Option<Duration> {
     let counts = |minute: u16| slot_in(slots, minute % WEEK).map(|slot| slot.limit);
     let minute = now.minute();
