@@ -224,6 +224,7 @@ impl Row {
         Some(failures::sentence(
             details.failure,
             &details.facts,
+            &self.job.url,
             host.as_deref(),
             folder,
         ))

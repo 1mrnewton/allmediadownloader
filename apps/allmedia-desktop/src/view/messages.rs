@@ -206,7 +206,7 @@ impl MainView {
     /// before downloads that wait for their quality.
     pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let banner = if self.folder_blocked {
-            // It gets "Choose folder…" with the settings that can change it.
+            // Nothing can change the folder yet, so there is no button.
             let text = words::folder_blocked(&self.folder_name);
             Banner::new("folder", BannerKind::Error, text)
         } else {
