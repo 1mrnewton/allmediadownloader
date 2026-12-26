@@ -179,7 +179,8 @@ pub(super) struct Torrent {
     wish: watch::Sender<Wish>,
     reports: mpsc::Receiver<Report>,
 
-    /// Since the torrent was added, and before that.
+    /// Since the torrent was added, and before that. The earlier ones are
+    /// from the resume state and can be any number.
     counters: Counters,
     earlier: Counters,
     seeding: Duration,
@@ -532,8 +533,11 @@ impl Torrent {
     fn save(&mut self, answer: oneshot::Sender<Result<Vec<u8>, Error>>) {
         let info_hash = self.info.info_hash();
         let state = Saved {
-            uploaded: self.earlier.uploaded + self.counters.uploaded,
-            downloaded: self.earlier.downloaded + self.counters.downloaded,
+            uploaded: self.earlier.uploaded.saturating_add(self.counters.uploaded),
+            downloaded: self
+                .earlier
+                .downloaded
+                .saturating_add(self.counters.downloaded),
             seeding: self.seeding,
             storage: self.saved.clone(),
         };
@@ -876,8 +880,8 @@ impl Torrent {
                 swarm.tick(now);
             }
             if swarm.is_complete() {
-                self.seeding += passed;
-                let sent = self.earlier.uploaded + self.counters.uploaded;
+                self.seeding = self.seeding.saturating_add(passed);
+                let sent = self.earlier.uploaded.saturating_add(self.counters.uploaded);
                 is_over = self
                     .seed_limit
                     .is_reached(sent, self.bytes_have, self.seeding);
@@ -1004,8 +1008,11 @@ impl Torrent {
         stats.buffered += self.disk.waiting();
         stats.downloaded = self.counters.downloaded;
         stats.uploaded = self.counters.uploaded;
-        stats.total_downloaded = self.earlier.downloaded + self.counters.downloaded;
-        stats.total_uploaded = self.earlier.uploaded + self.counters.uploaded;
+        stats.total_downloaded = self
+            .earlier
+            .downloaded
+            .saturating_add(self.counters.downloaded);
+        stats.total_uploaded = self.earlier.uploaded.saturating_add(self.counters.uploaded);
         stats.wasted = self.counters.wasted;
         stats.addresses = self.addresses.count();
         stats.seeding = self.seeding;

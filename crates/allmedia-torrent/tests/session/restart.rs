@@ -3,6 +3,7 @@
 use std::fs;
 use std::time::Duration;
 
+use allmedia_torrent::InfoHash;
 use allmedia_torrent::session::{Error, PeerSource, TorrentState};
 use tokio::time::sleep;
 
@@ -142,6 +143,37 @@ async fn a_state_that_nobody_looked_at_stays_as_it_was() {
         assert_eq!(given.stop().await.unwrap(), state);
     }
     stop([giver]).await;
+}
+
+#[tokio::test]
+async fn a_state_with_counters_at_their_end_does_no_harm() {
+    let torrent = film();
+    let (giver, given, folder) = seed(&torrent, |_| {}).await;
+    let mut state = given.stop().await.unwrap();
+    // Sent, received and the seconds of seeding, and the hash of it all.
+    let end = state.len() - InfoHash::LEN;
+    state[32..56].fill(0xff);
+    let hash = InfoHash::of(&state[..end]);
+    state[end..].copy_from_slice(hash.as_bytes());
+    let mut asked = request(&torrent, &folder);
+    asked.resume = state.clone();
+    let given = giver.add(asked).unwrap();
+    downloaded(&given).await;
+
+    let other = Folder::new();
+    let taker = session().await;
+    let mut asked = request(&torrent, &other);
+    asked.peers.push(address(&giver));
+    let taken = taker.add(asked).unwrap();
+    downloaded(&taken).await;
+    let total = torrent.data.len() as u64;
+    let stats = until(&given, "all sent", |stats| stats.uploaded == total).await;
+    assert_eq!(stats.total_uploaded, u64::MAX);
+    assert_eq!(stats.total_downloaded, u64::MAX);
+    let last = given.stop().await.unwrap();
+    assert_eq!(last[..56], state[..56]);
+    stop([giver, taker]).await;
+    assert_same(&torrent, &other);
 }
 
 #[tokio::test]
