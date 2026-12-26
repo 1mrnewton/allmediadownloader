@@ -108,13 +108,19 @@ const HEADERS: [&str; 2] = ["cookie", "authorization"];
 
 /// The text without what follows the name of such a header, in any of the
 /// ways a request is written into a message: `Cookie: a=b`, `cookie="a=b"`,
-/// `("set-cookie", "a=b")`, `Cookie { value: "b" }`.
+/// `("set-cookie", "a=b")`, `Cookie { value: "b" }`, `bad cookie Some("a=b")`.
 fn without_header_values(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
+    let last_sign = last_sign(&lower);
     let mut out = String::with_capacity(text.len());
     // Up to where the text has been copied, and up to where it was read.
     let (mut copied, mut read) = (0, 0);
     while let Some(after) = after_header_name(&lower, read) {
+        // Without a sign behind it the name is a word in a sentence, and so
+        // are those that follow.
+        if last_sign.is_none_or(|sign| sign < after) {
+            break;
+        }
         read = after;
         if let Some((start, end)) = header_value(&lower, after) {
             out.push_str(&text[copied..start]);
@@ -126,6 +132,28 @@ fn without_header_values(text: &str) -> String {
     out
 }
 
+/// What can stand between a header's name and its value.
+fn is_between(c: char) -> bool {
+    c.is_whitespace() || "\"'`\\,:=>()[]{}".contains(c)
+}
+
+/// Where the last sign is that something follows, and that a sentence has no
+/// use for: it may be what tells the name of a header from its value.
+fn last_sign(text: &str) -> Option<usize> {
+    let bytes = text.trim_end_matches(is_between).as_bytes();
+    (0..bytes.len()).rfind(|&at| {
+        let before = at.checked_sub(1).map(|at| bytes[at]);
+        match bytes[at] {
+            // `cookie::Jar` is a name in code.
+            b':' => before != Some(b':') && bytes.get(at + 1) != Some(&b':'),
+            // One behind a letter closes a quote, or is an apostrophe.
+            b'\'' | b'`' => !before.is_some_and(|b| b.is_ascii_alphanumeric()),
+            // A line break or a tab, which a backslash may stand for.
+            c => c.is_ascii_control() || b"\\\"=>([{".contains(&c),
+        }
+    })
+}
+
 /// The end of the next name of a header, its plural and the like included.
 fn after_header_name(lower: &str, from: usize) -> Option<usize> {
     let bytes = lower.as_bytes();
@@ -135,44 +163,39 @@ fn after_header_name(lower: &str, from: usize) -> Option<usize> {
             .find(|n| bytes[at..].starts_with(n.as_bytes()));
         Some((at, name?))
     })?;
-    let end = start + name.len();
     let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    let more = lower[end..].find(|c| !in_name(c));
-    Some(more.map_or(lower.len(), |more| end + more))
+    let mut end = start + name.len();
+    loop {
+        let rest = &lower[end..];
+        end += rest.find(|c| !in_name(c)).unwrap_or(rest.len());
+        // `cookie::Jar`
+        if !lower[end..].starts_with("::") {
+            return Some(end);
+        }
+        end += 2;
+    }
 }
 
-/// Where the value of a header is, given what follows the header's name.
+/// Where the value of a header is, given what follows the header's name. There
+/// is a sign somewhere behind the name.
 fn header_value(lower: &str, after: usize) -> Option<(usize, usize)> {
     let rest = &lower[after..];
-    // `cookie::Jar` is a name in code.
-    if rest.starts_with("::") {
-        return None;
-    }
-    let is_between = |c: char| c.is_whitespace() || "\"'`\\,:=>()[]{}".contains(c);
     let between = &rest[..rest.find(|c| !is_between(c))?];
-    let value = &rest[between.len()..];
-    let signed = between.contains(['"', ':', '=', '(', '[', '{']);
-    // `Cookie a=b`. Without a sign it is a word in a sentence.
-    let pair = || {
-        !between.is_empty()
-            && value
-                .split_whitespace()
-                .next()
-                .is_some_and(|w| w.contains('='))
-    };
-    if !signed && !pair() {
-        return None;
-    }
     let start = after + between.len();
-    let first = value.lines().next().unwrap_or_default();
-    // Inside brackets, and on a line below the name, the value may take many
-    // lines, and may have brackets of its own: where it ends is anybody's
-    // guess. `{:#?}` writes all but the plainest values like that.
-    let wrapped = between.contains(['(', '[', '{', '\n']) || leaves_open(first);
-    let end = if wrapped {
-        lower.len()
-    } else {
+    let first = lower[start..].lines().next().unwrap_or_default();
+    // Where the value ends is known only if it stands right behind the name and
+    // its sign, on the same line, and has all of its brackets there. If it does
+    // not, it may be anywhere below: `{:#?}` writes all but the plainest values
+    // over many lines, and `assert_eq!` writes both below its message.
+    let sign = between.trim_start_matches(['\\', '"', '\'', '`']);
+    let is_whole = sign.contains(['"', ':', '='])
+        && !sign.contains(['(', '[', '{', '\n'])
+        && !leaves_open(first)
+        && !first.trim_end().ends_with(':');
+    let end = if is_whole {
         end_of_folded_line(lower, start)
+    } else {
+        lower.len()
     };
     Some((start, end))
 }
@@ -382,10 +405,34 @@ mod tests {
             ("  Cookie: S\n    S\n  x\n    y", "  Cookie: …\n  x\n    y"),
             ("Cookie: S\n\n next", "Cookie: …\n\n next"),
             ("Cookie sid=S; b=S", "Cookie …"),
+            // In a sentence, up to the end of the text.
+            ("bad cookie Some(\n  \"S\",\n)\nnext", "bad cookie …"),
+            ("bad cookie value: S\nnext", "bad cookie …"),
+            ("bad cookie S: too long", "bad cookie …"),
+            ("bad cookie 'S'", "bad cookie '…"),
+            ("no cookie of a.test\nS", "no cookie …"),
+            ("wrong cookie\n  left: \"S\"", "wrong cookie\n  …"),
+            ("wrong cookie\\n  left: 1", "wrong cookie\\…"),
+            ("no \"cookie\" header in\nS", "no \"cookie\" …"),
+            ("cookie: this one:\nS", "cookie: …"),
+            ("cookie.value: S", "cookie…"),
+            ("cookie::Jar: S\nnext", "cookie::Jar: …\nnext"),
             ("cookie_header=S", "cookie_header=…"),
             ("COOKIE => S", "COOKIE => …"),
             // Words and names in code.
             ("the cookie file is damaged", "the cookie file is damaged"),
+            (
+                "\"the cookies' file is damaged\"",
+                "\"the cookies' file is damaged\"",
+            ),
+            (
+                "a: the cookie's file is damaged\n",
+                "a: the cookie's file is damaged\n",
+            ),
+            (
+                "cookie::parse in cookie::Jar",
+                "cookie::parse in cookie::Jar",
+            ),
             ("no cookies.", "no cookies."),
             ("cookies", "cookies"),
             ("allmedia_net::cookie::Jar", "allmedia_net::cookie::Jar"),
@@ -494,6 +541,60 @@ mod tests {
                     value
                 }]
             ));
+        }
+        // The same values in a sentence, on one line and on many.
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "only printed")]
+        struct Jar<'a>(&'a str, u8);
+        let jar = Jar(one, 1);
+        let values: [&dyn Debug; 9] = [
+            &one,
+            &Some(one),
+            &Some(two),
+            &nested,
+            &jar,
+            &[one, two],
+            &(1, one, two),
+            &BTreeMap::from([("sid", one), ("b", two)]),
+            &format!("{name}: {one}"),
+        ];
+        let printed = values.map(|value| [format!("{value:?}"), format!("{value:#?}")]);
+        let printed = printed.iter().flatten().map(String::as_str);
+        for value in printed.chain([one, two]) {
+            texts.extend([
+                format!("bad {name} {value}"),
+                format!("bad {name} value: {value}"),
+                format!("bad {name}\n{value}"),
+                format!("bad {name}:\n{value}"),
+                format!("bad {name}: this is what it was:\n{value}"),
+                format!("no {name} in {value}"),
+                format!("{name} for a.test: {value}"),
+                format!("{name} of a.test\n{value}"),
+                format!("{name}.value: {value}"),
+                format!("{name}::Jar: {value}"),
+                format!("invalid `{name}` header {value}"),
+                format!("invalid \"{name}\" header\n{value}"),
+            ]);
+        }
+        // As `assert_eq!` prints its two values and the message it was given.
+        for message in ["", " of a.test", " (a.test)", " is not \"x\"", "."] {
+            for (left, right) in [(one, "x"), ("x", two)] {
+                texts.push(format!(
+                    "assertion `left == right` failed: {name}{message}\n  left: {left:?}\n right: {right:?}"
+                ));
+            }
+        }
+        // Without a sign that a header has: a value in the quotes of a sentence,
+        // one that ends before its first sign, a line of a cookies.txt.
+        for text in [
+            "'SECRET'",
+            "`SECRET`",
+            "-> SECRET",
+            "SECRET: too long",
+            "SECRET (os error 22)",
+            "line .a.test\tTRUE\t/\tTRUE\t0\tsid\tSECRET",
+        ] {
+            texts.push(format!("bad {name} {text}"));
         }
         // A line that was folded.
         texts.push(format!(

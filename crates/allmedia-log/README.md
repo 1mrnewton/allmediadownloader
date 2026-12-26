@@ -221,9 +221,14 @@ The user may post it in public, so it holds less than the log:
 - a link is cut to its scheme and host, or to `<link>`, which also stands for
   the `Debug` form of a `Url`, as `unwrap` and `assert_eq!` print it;
 - the home folder is `~`;
-- what follows the name of a `Cookie` or `Authorization` header goes, mostly
-  with the rest of its line. If it goes on below that line, as `{:#?}` writes
-  most values, the rest of the message goes with it;
+- what follows the name of a `Cookie` or `Authorization` header goes, unless it
+  is a plain sentence: `the cookie file is damaged` stays. A `:`, `=` or `>`, a
+  quote, a bracket, a tab or a line break anywhere behind the name makes it
+  more than that. If a value stands right behind the name and ends on its line,
+  as in `cookie: Some("a=b"),`, that line goes, with those below it that are
+  indented deeper. Otherwise all of the message goes from there, as with
+  `bad cookie Some(` and the value below. So a message about cookies may lose
+  its end; the place of the panic and the backtrace stay;
 - so does the word after `Bearer` or `Basic`;
 - so do logins, e-mail addresses and queries that stand in no link.
 
@@ -236,8 +241,10 @@ The user may post it in public, so it holds less than the log:
 - the names of sites, and the path of a link that was written without its
   scheme (`site.example/private/page`) or with its slashes encoded in another
   way than in JSON (`https:&#47;&#47;…`);
-- the value of a cookie that is printed before the header's name, and not
-  after it;
+- the value of a cookie that is printed before the header's name and not after
+  it, as a word of a plain sentence (`bad cookie abc123`), or on a line of its
+  own below one that has something else right behind the name
+  (`cookie: refused`, and `abc123` below that);
 - any other secret, such as what follows `password=`. Keep those out of panic
   messages, as out of the log.
 
