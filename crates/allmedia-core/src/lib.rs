@@ -242,7 +242,9 @@ pub struct CoreConfig {
     pub resume_on_start: bool,
     /// How often progress events are sent.
     pub progress_interval: Duration,
-    /// How often running downloads' progress is saved to the database.
+    /// How often running downloads' progress is saved to the database, and
+    /// their files are synced to the disk: only what is there is saved as
+    /// progress, so a crash or a power cut costs about twice this.
     pub save_interval: Duration,
     /// Extractors that find the media behind a link.
     pub extractors: Registry,
@@ -452,6 +454,17 @@ pub struct Batch {
     pub jobs: Vec<Result<JobId, CoreError>>,
 }
 
+/// What [`CoreHandle::remove`] has done beside taking the job off the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Removed {
+    /// The file at the place of the download's own, which was to be deleted
+    /// and was left: it is not the one that was downloaded, or it has been
+    /// changed since. `None` if there was no such file, and if none was to be
+    /// deleted.
+    pub left: Option<PathBuf>,
+}
+
 /// Whether the user chooses what to download of a link
 /// ([`AddRequest::ask`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -508,7 +521,8 @@ impl AddRequest {
 pub struct JobView {
     pub id: JobId,
     pub url: String,
-    /// Filename if known, otherwise something readable from the URL.
+    /// Filename if known, otherwise the title of the video, otherwise
+    /// something readable from the URL.
     pub name: String,
     pub dest: Option<PathBuf>,
     pub state: JobState,
@@ -520,11 +534,11 @@ pub struct JobView {
     /// that a try begins at the start. A failure that costs what was
     /// downloaded sets it to 0, whatever it was: the server has another file
     /// by now ([`FailureKind::FileChanged`]), or the partial file was
-    /// deleted, alone or with its folder.
+    /// deleted or cut short.
     ///
-    /// It is 0 too after a try that failed while the folder was not there,
-    /// but then the job may not have lost anything: see
-    /// [`JobDetails::out_of_reach`].
+    /// It is 0 too after a try that ended while the folder was not there,
+    /// also if the folder went away in the middle of it. But then the job may
+    /// not have lost anything: see [`JobDetails::out_of_reach`].
     pub downloaded: u64,
     /// Unix milliseconds.
     pub created_at: i64,
@@ -581,8 +595,8 @@ pub struct JobDetails {
     /// back outside of them. Until then it can be paused, and
     /// [`CoreHandle::resume`] has its server looked at right away.
     pub waits_for_network: bool,
-    /// What an earlier try has saved, in bytes, if the folder it is in was
-    /// not there at the last try. [`JobView::downloaded`] is 0 then.
+    /// What was saved of the download, in bytes, if the folder it is in was
+    /// not there when the last try ended. [`JobView::downloaded`] is 0 then.
     ///
     /// Nobody can tell whether the folder was deleted, or is on a disk that
     /// is not connected. If it comes back with what was in it, the next try
@@ -725,7 +739,7 @@ pub(crate) enum Command {
     Remove {
         id: JobId,
         delete_files: bool,
-        reply: oneshot::Sender<Result<(), CoreError>>,
+        reply: oneshot::Sender<Result<Removed, CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
     Conditions(oneshot::Sender<Arc<Conditions>>),
@@ -840,11 +854,31 @@ impl CoreHandle {
         make: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, CoreError> {
         let answer = self.send(make)?;
+        self.answer(answer, self.no_answer()).await
+    }
+
+    /// Waits for the answer to a command until `too_late`, or until the core
+    /// has ended.
+    ///
+    /// That the sender of the answer is dropped is not enough to tell the
+    /// end by. A command that is sent at the very moment the core ends can
+    /// get into the queue after that was emptied for the last time, and there
+    /// it stays, with the sender, for as long as anybody has a handle.
+    async fn answer<T>(
+        &self,
+        mut answer: oneshot::Receiver<T>,
+        too_late: impl Future<Output = ()>,
+    ) -> Result<T, CoreError> {
         tokio::select! {
             biased;
-            answer = answer => answer.map_err(|_| CoreError::Shutdown),
-            () = self.no_answer() => Err(CoreError::Shutdown),
+            answer = &mut answer => return answer.map_err(|_| CoreError::Shutdown),
+            () = self.tx.closed() => {}
+            () = too_late => {}
         }
+        // Nobody sends one any more: what outlives the core, the looks at
+        // links, gives up when it begins to end. But one may have come since
+        // it was looked for above.
+        answer.try_recv().map_err(|_| CoreError::Shutdown)
     }
 
     fn send<T>(
@@ -919,9 +953,18 @@ impl CoreHandle {
         self.ask(|r| Command::StartNow(id, r)).await?
     }
 
-    /// Removes a job from the list. With `delete_files`, also deletes the
-    /// downloaded file and any partial data.
-    pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+    /// Removes a job from the list, and what there is of an unfinished
+    /// download from the disk. With `delete_files`, a finished file is
+    /// deleted too.
+    ///
+    /// Only the file that was downloaded is deleted, never one that has its
+    /// name by now or that somebody has written to since. Such a file stays,
+    /// and [`Removed::left`] names it. A job that was completed by a version
+    /// of the app that kept no more than the size is judged by that.
+    ///
+    /// A download that runs stops first, and what it has written goes after
+    /// this has returned.
+    pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<Removed, CoreError> {
         self.ask(|reply| Command::Remove {
             id,
             delete_files,
@@ -1219,6 +1262,75 @@ impl CoreHandle {
             return self.ask(Command::Shutdown).await?;
         }
         let answer = self.send(Command::Shutdown)?;
-        answer.await.map_err(|_| CoreError::Shutdown)?
+        self.answer(answer, std::future::pending()).await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::pin::pin;
+
+    use allmedia_extract::ExtractCx;
+
+    use super::*;
+    use crate::live::Sites;
+
+    /// A handle to a core that is this queue and nothing else.
+    fn handle() -> (CoreHandle, mpsc::UnboundedReceiver<Command>) {
+        let (tx, queue) = mpsc::unbounded_channel();
+        let net = allmedia_net::Net::new(&NetConfig::default()).unwrap();
+        let handle = CoreHandle {
+            tx,
+            events: broadcast::channel(1).0,
+            closing: watch::Sender::new(false),
+            sites: Sites::fixed(ExtractCx::new(net), Registry::new()),
+            timer: tokio::runtime::Handle::current(),
+            runtime: None,
+        };
+        (handle, queue)
+    }
+
+    /// Long enough for the slowest machine: only a call that never ends
+    /// takes it.
+    async fn ends<T>(call: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, call).await.expect("it ends")
+    }
+
+    /// The command gets into the queue, and nobody takes it out any more.
+    #[tokio::test]
+    async fn a_call_whose_command_stays_in_the_queue_of_a_core_that_ended_ends() {
+        let (core, mut queue) = handle();
+        let (mut list, mut stop) = (pin!(core.list()), pin!(core.shutdown()));
+        tokio::select! {
+            biased;
+            _ = &mut list => panic!("there is no core"),
+            _ = &mut stop => panic!("there is no core"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(queue.len(), 2);
+        queue.close();
+        assert!(matches!(ends(list).await, Err(CoreError::Shutdown)));
+        assert!(matches!(ends(stop).await, Err(CoreError::Shutdown)));
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_came_right_before_the_end_counts() {
+        let (core, mut queue) = handle();
+        let mut call = pin!(core.shutdown());
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("there is no core"),
+            () = std::future::ready(()) => {}
+        }
+        let Some(Command::Shutdown(reply)) = queue.recv().await else {
+            panic!("another command");
+        };
+        reply.send(Ok(())).unwrap();
+        drop(queue);
+        assert!(ends(call).await.is_ok());
     }
 }

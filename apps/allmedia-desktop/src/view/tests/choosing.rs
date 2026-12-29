@@ -1263,7 +1263,7 @@ fn a_list_waits_until_somebody_says_what_of_it(cx: &mut TestAppContext) {
         assert!(screen.server.state.requests_to(path).is_empty(), "{path}");
     }
 
-    screen.click("choose list");
+    screen.click("choose A list");
     let sheet = screen.until_sheet("A list");
     let (heading, selected) =
         sheet.read_with(screen.cx, |sheet, _| (sheet.heading(), sheet.selected()));

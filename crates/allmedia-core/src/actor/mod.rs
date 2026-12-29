@@ -39,7 +39,11 @@
 //!    another one, and loses `rec.dest` with that (`set_folder`).
 //!    What keeps the name from other processes is the partial file: it is
 //!    there from the moment the name is chosen, also for a download made of
-//!    parts, and no run goes without it. A job that stops with nothing in
+//!    parts, and no run goes without it. `meta.part` tells it from every
+//!    other file, whatever its length (`Entry::owns`): one that is damaged,
+//!    or that parts take the place of, is emptied and used again. While its
+//!    folder is not there, everything stays as it is, for the folder may
+//!    come back. A job that stops with nothing in
 //!    it gives the name back (`release`); its partial file is then not the
 //!    job's to touch until the name is reserved again.
 //! 7. A job with `removing` set is gone as far as the user knows: use
@@ -76,7 +80,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_engine::{Engine, SourceRequest, SpeedMeter};
+use allmedia_engine::{Engine, SourceRequest, SpeedMeter, sanitize_filename};
 use allmedia_extract::ExtractCx;
 use allmedia_media_ffmpeg::Discovery;
 use allmedia_net::{Net, Url};
@@ -106,7 +110,7 @@ use crate::{
     preferences::{Preferences, selector_for},
     ranges::{held, share},
     row_facts::{OfJob, RowFacts},
-    saved::Saved,
+    saved::{Saved, is_other_part, is_own_part},
     source::raised,
     task::{Internal, RunControl},
     timetable::{Scheduled, Timetable},
@@ -237,7 +241,19 @@ impl Entry {
     /// the job's own. If not, it is another download's.
     fn owns(&self, part: &Path) -> bool {
         let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
-        !self.meta.released && !saved().is_some_and(|saved| saved.is_not_at(part))
+        !self.meta.released && is_own_part(self.meta.part, saved().as_ref(), part)
+    }
+
+    /// Whether the file at `part` may go with this job. One that is only like
+    /// its own may not.
+    fn may_delete(&self, part: &Path) -> bool {
+        self.owns(part) && !is_other_part(self.meta.part, part)
+    }
+
+    /// Whether the file at `part` is the very one that was made for this job.
+    fn has_made(&self, part: &Path) -> bool {
+        let made = self.meta.part.filter(|_| !self.meta.released);
+        made.is_some_and(|made| made.is_at(part))
     }
 
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
@@ -1015,7 +1031,12 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
     JobView {
         id: rec.id,
         url: rec.url.clone(),
-        name: known_name(rec, meta).map_or_else(|| name_from_url(&rec.url), str::to_owned),
+        // The title goes through the rules for filenames, as the link does:
+        // a UI may treat a name as a path or print it to a terminal.
+        name: (known_name(rec, meta).map(str::to_owned))
+            .or_else(|| meta.title.as_deref().map(sanitize_filename))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| name_from_url(&rec.url)),
         dest: rec.dest.clone(),
         state: rec.state.clone(),
         total: rec.total,

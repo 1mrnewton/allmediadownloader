@@ -153,7 +153,7 @@ impl MainView {
         let (core, count) = (self.core.clone(), ids.len());
         cx.spawn(async move |this, cx| {
             let removed = each(ids, "removed", async |id| {
-                core.remove(id, with_file.contains(&id)).await
+                core.remove(id, with_file.contains(&id)).await.map(drop)
             })
             .await;
             let _ = this.update(cx, |this, cx| match removed {

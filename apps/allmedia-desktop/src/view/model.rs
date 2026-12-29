@@ -109,7 +109,7 @@ impl Row {
     }
 
     /// What the page calls it, as long as that is all there is to tell it by:
-    /// the core names a download by its link until it has a file for it.
+    /// the core has no name for the file yet.
     fn page_title(&self) -> Option<&str> {
         let title = self.job.details.title.as_deref()?;
         self.job.dest.is_none().then_some(title)
@@ -127,15 +127,20 @@ impl Row {
 
     /// What the file is or will be.
     pub(super) fn kind(&self) -> FileKind {
-        let named = FileKind::from_name(&words::shown_name(&self.job.name, &self.job.url));
-        match self.page_title() {
-            None => named,
-            // A title has no file type, and may end as if it had one.
-            Some(_) => self.media.unwrap_or(match named {
-                FileKind::Audio => FileKind::Audio,
-                _ => FileKind::Video,
-            }),
-        }
+        let (name, link) = (&self.job.name, &self.job.url);
+        let named = |name: &str| FileKind::from_name(&words::shown_name(name, link));
+        let Some(title) = self.page_title() else {
+            return named(name);
+        };
+        // A title has no file type, and may end as if it had one. The core
+        // calls the download by it, unless a name was chosen for the file.
+        let is_song =
+            named(link) == FileKind::Audio || (name != title && named(name) == FileKind::Audio);
+        self.media.unwrap_or(if is_song {
+            FileKind::Audio
+        } else {
+            FileKind::Video
+        })
     }
 
     pub(super) fn state(&self) -> State {
@@ -2418,6 +2423,26 @@ mod tests {
         // Some are called by their address, with all that is in it.
         page.details.title = Some("https://me:pw@example.com/a?key=1".to_owned());
         assert_eq!(Row::new(page).name(), "https://example.com/a");
+    }
+
+    /// The core calls a download by its title until it has a file, so the
+    /// type is in the link only.
+    #[test]
+    fn a_title_does_not_hide_that_the_link_is_of_a_song() {
+        let mut page = waiting();
+        page.url = "https://me:pw@example.com/song.mp3?key=1".into();
+        for title in ["song", "A song.zip"] {
+            page.name = title.to_owned();
+            page.details.title = Some(title.to_owned());
+            assert_eq!(Row::new(page.clone()).kind(), FileKind::Audio, "{title}");
+        }
+        // The end of a title says nothing, that of a chosen name does.
+        page.url = "https://example.com/watch".into();
+        page.name = "How to make an.mp3".to_owned();
+        page.details.title = Some(page.name.clone());
+        assert_eq!(Row::new(page.clone()).kind(), FileKind::Video);
+        page.name = "mine.mp3".to_owned();
+        assert_eq!(Row::new(page).kind(), FileKind::Audio);
     }
 
     #[test]
