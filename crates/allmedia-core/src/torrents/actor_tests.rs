@@ -35,6 +35,7 @@ fn torrent(files: &[(&str, usize)]) -> Metainfo {
 
 struct Stage {
     actor: Actor,
+    events: broadcast::Receiver<CoreEvent>,
     config: CoreConfig,
     id: JobId,
     torrent: Metainfo,
@@ -57,7 +58,8 @@ impl Stage {
         config.torrents.ip = std::net::Ipv4Addr::LOCALHOST.into();
         config.torrents.dht = Some(false);
         let torrent = torrent(&[("a", 40_000), ("b", 30_000)]);
-        let mut actor = Self::load(&config).await;
+        let (sender, events) = broadcast::channel(1024);
+        let mut actor = Actor::load(config.clone(), sender).await.unwrap();
         let file = TorrentFile::Bytes(torrent.to_bytes().into());
         let request = AddRequest {
             paused: true,
@@ -68,6 +70,7 @@ impl Stage {
         let (_, orders) = mpsc::unbounded_channel();
         let mut stage = Self {
             actor,
+            events,
             config,
             id,
             torrent,
@@ -235,4 +238,20 @@ async fn it_is_not_complete_while_the_session_is_to_hear_of_more_files() {
         (rec.total, rec.downloaded),
         (Some(70_000), 70_000 - missing)
     );
+}
+
+#[tokio::test]
+async fn a_torrent_is_removed_once() {
+    let mut stage = Stage::new("removed-once").await;
+    let id = stage.id;
+    stage.actor.remove(id, false).await.unwrap();
+    let again = stage.actor.remove(id, true).await;
+    assert!(matches!(again, Err(CoreError::NoSuchJob(no)) if no == id));
+    // The first one said that the files stay.
+    assert_eq!(stage.entry().removing, Some(false));
+    let mut removed = 0;
+    while let Ok(event) = stage.events.try_recv() {
+        removed += usize::from(matches!(event, CoreEvent::Removed(_)));
+    }
+    assert_eq!(removed, 1);
 }

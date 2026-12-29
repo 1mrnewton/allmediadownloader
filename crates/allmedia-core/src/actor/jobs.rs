@@ -342,6 +342,7 @@ impl Actor {
     }
 
     pub(super) async fn remove(&mut self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+        self.visible_mut(id)?;
         if self.remove_torrent(id, delete_files) {
             return Ok(());
         }
