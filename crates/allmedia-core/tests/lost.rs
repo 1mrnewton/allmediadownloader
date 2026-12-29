@@ -535,7 +535,7 @@ async fn a_real_disk_that_is_pulled_out_leaves_no_holes() {
         Mounted(to.to_owned())
     };
 
-    for fs in ["MS-DOS", "ExFAT", "APFS"] {
+    for fs in ["MS-DOS FAT32", "ExFAT", "APFS"] {
         // Synced all the time, or not once before the disk goes.
         for every in [Duration::from_millis(50), Duration::from_secs(3600)] {
             let case = format!("{fs}, {every:?}");

@@ -120,7 +120,7 @@ mod small_disk {
         time::Instant,
     };
 
-    use allmedia_engine::{DownloadHandle, Outcome, ResumeState};
+    use allmedia_engine::{DownloadHandle, Outcome, ResumeState, Segment};
 
     use super::*;
 
@@ -231,7 +231,7 @@ mod small_disk {
     #[ignore = "makes and mounts disk images"]
     async fn a_disk_that_is_pulled_out_leaves_no_holes() {
         const HELD: usize = 6 * MIB;
-        for fs in ["APFS", "HFS+", "ExFAT", "MS-DOS"] {
+        for fs in ["APFS", "HFS+", "ExFAT", "MS-DOS FAT32"] {
             for is_synced in [true, false] {
                 for is_paused in [true, false] {
                     let case = format!("{fs}, synced: {is_synced}, paused: {is_paused}");
@@ -280,6 +280,63 @@ mod small_disk {
                     let is_anew = log()[before..].iter().any(from_zero);
                     assert_eq!(is_anew, !is_synced, "{case}");
                 }
+            }
+        }
+    }
+
+    /// Looks at the disk itself, again and again while a download runs. What
+    /// the state for a resume has said a moment before is on it, byte for
+    /// byte. How much of what was only written is not, is printed.
+    #[tokio::test]
+    #[ignore = "makes and mounts disk images"]
+    async fn what_the_resume_state_says_is_on_the_disk_already() {
+        const LOOKS: u64 = 6;
+        for fs in ["APFS", "HFS+", "ExFAT", "MS-DOS FAT32"] {
+            let disk = Disk::new("claimed", fs);
+            let server = serve(ServerConfig::new(24 * MIB)).await;
+            let mut slow = request(server.url(), &disk.root().join("out.bin"));
+            slow.options.sync_every = Duration::from_millis(400);
+            slow.options.limit.set_rate(12 * MIB as u64);
+            let handle = engine().start(slow);
+            let control = handle.control();
+            let mut looks = Vec::new();
+            for n in 1..=LOOKS {
+                let next = 24 * MIB as u64 * n / (LOOKS + 1);
+                wait_for_bytes(&handle, next as usize).await;
+                let written = control.ranges().unwrap();
+                let state = control.resume_state().unwrap();
+                let then = disk.dir.0.join(format!("{n}.dmg"));
+                std::fs::copy(disk.dir.0.join("disk.dmg"), &then).unwrap();
+                looks.push((then, state, written));
+            }
+            handle.pause();
+            handle.wait().await.unwrap();
+            disk.detach();
+
+            // Some of the file, and not only all or nothing of it.
+            let is_midway = |state: &ResumeState| {
+                let claimed = state.downloaded();
+                0 < claimed && claimed < state.total
+            };
+            assert!(looks.iter().any(|(_, state, _)| is_midway(state)), "{fs}");
+            for (then, state, written) in looks {
+                disk.attach(&then);
+                let part = std::fs::read(disk.root().join("out.bin.part")).unwrap_or_default();
+                disk.detach();
+                let wrong = |segments: &[Segment]| {
+                    let place = |s: &Segment| s.start as usize..(s.start + s.downloaded) as usize;
+                    let bytes = segments.iter().flat_map(place);
+                    bytes
+                        .filter(|n| part.get(*n) != Some(&server.body[*n]))
+                        .count()
+                };
+                let written: Vec<Segment> = written.iter().map(|r| r.segment).collect();
+                println!(
+                    "{fs}: {} bytes said to be there; of those written, {} are not",
+                    state.downloaded(),
+                    wrong(&written),
+                );
+                assert_eq!(wrong(&state.segments), 0, "{fs}");
             }
         }
     }
