@@ -19,8 +19,8 @@
 //! 1. Only the actor changes job state or calls the store. A job's task
 //!    sends [`Internal`] messages and never sees an [`Entry`].
 //! 2. Every `Internal` message carries the generation of its run; a message
-//!    from an earlier run is ignored. Only [`Internal::Tried`] and
-//!    [`Internal::CannotOffer`] are of no run.
+//!    from an earlier run is ignored. Only [`Internal::Tried`],
+//!    [`Internal::Answered`] and [`Internal::CannotOffer`] are of no run.
 //! 3. State changes go through `set_state`, which updates memory, saves and
 //!    tells the UIs. What is written about a job after it was added goes
 //!    through `save`, which remembers what failed. Only `save` knows when
@@ -97,7 +97,7 @@ use timetable::{expected_name, known_name, sort};
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
     Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace,
-    choice::Offer,
+    choice::{Found, Offer},
     failure::RunFailure,
     live::Sites,
     media::{Media, link_request, parse_selector},
@@ -697,7 +697,11 @@ impl Actor {
         let (media, engine) = (self.media.clone(), self.engine.clone());
         let selector = media.default_selector();
         self.look(None, reply, async move {
-            media.inspect(&engine, link, &selector).await
+            let what = media.inspect(&engine, link, &selector).await?;
+            Ok(Found {
+                what,
+                was_asked: true,
+            })
         });
     }
 
@@ -767,12 +771,13 @@ impl Actor {
     /// site may take seconds, and the actor has jobs to mind.
     ///
     /// `of` is the job that waits for a choice, with what it had to offer. If
-    /// the look fails, so does the job, before the answer is sent.
+    /// the look fails, so does the job, before the answer is sent. If a server
+    /// has answered, there is a network, and the actor hears of that too.
     fn look<T: Send + Sync + 'static>(
         &self,
         of: Option<(JobId, Offer)>,
         mut reply: oneshot::Sender<Result<T, CoreError>>,
-        look: impl Future<Output = Result<T, Failure>> + Send + 'static,
+        look: impl Future<Output = Result<Found<T>, Failure>> + Send + 'static,
     ) {
         let mut closing = self.closing.subscribe();
         let itx = self.itx.clone();
@@ -794,6 +799,13 @@ impl Actor {
                     "the app hit an internal error with this link; try again",
                 ))
             });
+            let was_answered = match &result {
+                Ok(found) => found.was_asked,
+                Err(failure) => failure.is_an_answer(),
+            };
+            if was_answered {
+                let _ = itx.send(Internal::Answered);
+            }
             if let (Err(failure), Some((id, offer))) = (&result, of) {
                 let (done, has_failed) = oneshot::channel();
                 let _ = itx.send(Internal::CannotOffer {
@@ -804,6 +816,7 @@ impl Actor {
                 });
                 let _ = has_failed.await;
             }
+            let result = result.map(|found| found.what);
             let _ = reply.send(result.map_err(CoreError::Failed));
         });
     }

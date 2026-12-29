@@ -826,6 +826,59 @@ async fn an_answer_that_is_an_error_is_an_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_is_asked_without_a_job_is_answered_too() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    server.add_body("/t.png", PNG.to_vec(), "\"t\"");
+    server.add_body("/new.png", PNG.to_vec(), "\"n\"");
+    let dir = temp_dir("network-inspect");
+    let site = site_with("/t.png", &server);
+    let mut cfg = with_database(&dir, &site);
+    cfg.watch = without_looks(&dir).watch;
+    let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
+    let mut request = page_of(&server);
+    request.ask = Ask::Always;
+    let asks = core.add(request).await.unwrap();
+    // Its picture is here from now on.
+    wait_for(&core, asks, "the question with a picture", |j| {
+        j.details.awaiting_choice && j.details.picture.is_some()
+    })
+    .await;
+    let picture = async |path| {
+        let link = server.url_for(path);
+        let found = core.picture(link.as_str(), &server.base).await.unwrap();
+        assert!(found.is_some());
+    };
+
+    let dead: [Dead; 6] = Dead::several();
+    let gone = server.url_for("/gone.zip");
+    for (n, nobody) in dead[..5].iter().enumerate() {
+        let id = core.add(nobody.file()).await.unwrap();
+        wait_for(&core, id, "a failure", has_failed_alone).await;
+        match n {
+            0 => drop(core.inspect(server.url().as_str()).await.unwrap()),
+            1 => drop(core.inspect(gone.as_str()).await.unwrap_err()),
+            2 => picture("/new.png").await,
+            _ => {}
+        }
+    }
+    // What was here all the time is no answer.
+    picture("/t.png").await;
+    core.choices(asks).await.unwrap();
+    let last = core.add(dead[5].file()).await.unwrap();
+    wait_for(&core, last, "the wait", waits).await;
+    assert!(core.conditions().await.unwrap().no_network);
+    picture("/t.png").await;
+    core.choices(asks).await.unwrap();
+    assert!(waits(&job(&core, last).await));
+
+    core.inspect(server.url().as_str()).await.unwrap();
+    wait_for(&core, last, "a failure", has_failed_alone).await;
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false, true, false]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_bytes_of_a_download_show_that_there_is_a_network() {
     let server = serve(ServerConfig::new(3000 * KIB)).await;
     let gate = server.hold("/file.bin", 100 * KIB as u64);

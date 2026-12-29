@@ -20,6 +20,7 @@ use tracing::debug;
 use super::{Actor, Entry, Phase, Run, jobs::parse_link};
 use crate::{
     Conditions, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts,
+    choice::Found,
     failure::RunFailure,
     naming::{part_path, work_path},
     row_facts::{
@@ -377,8 +378,12 @@ impl Actor {
         });
         match (request, self.row_facts.pictures.thumbs()) {
             (Ok(request), Some(thumbs)) => self.look(None, reply, async move {
+                let was_here = thumbs.cached(&request.url).is_some();
                 let picture = thumbs.get(request).await;
-                picture.map_err(|e| picture_failure(&e))
+                let what = picture.map_err(|e| picture_failure(&e))?;
+                // Without a picture it is not known whether anybody was asked.
+                let was_asked = !was_here && what.is_some();
+                Ok(Found { what, was_asked })
             }),
             (Ok(_), None) => {
                 let _ = reply.send(Ok(None));

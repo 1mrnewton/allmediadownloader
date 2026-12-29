@@ -117,6 +117,8 @@ pub(crate) enum Internal {
         /// Dropped once the job has failed.
         done: oneshot::Sender<()>,
     },
+    /// From no run of a job: a server has said something to a look at a link.
+    Answered,
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),

@@ -327,6 +327,7 @@ impl Actor {
                 self.settle();
                 drop(done);
             }
+            Internal::Answered => self.row_facts.network.answered(),
             Internal::Tried(tried) => self.tried(tried).await,
             Internal::Crashed { id, generation } => {
                 let Some(run) = self.run_mut(id, generation) else {
