@@ -1088,3 +1088,39 @@ async fn files_that_are_there_are_not_written_over() {
     assert_eq!(files_in(&downloads), ["There/one.bin"]);
     core.shutdown().await.unwrap();
 }
+
+/// Something that never ends when it is read, and not even opens.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pipe_is_no_torrent_file_and_holds_up_nobody() {
+    let dir = temp_dir("torrent-pipe");
+    let pipe = dir.join("a.torrent");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let core = Core::spawn(torrent_config(&dir)).await.unwrap();
+    let from = |path: &Path| AddRequest::torrent(TorrentFile::Path(path.to_owned()));
+    let good = three("Good");
+    let file = dir.join("good.torrent");
+    std::fs::write(&file, good.metainfo.to_bytes()).unwrap();
+    let paused = |path| AddRequest {
+        paused: true,
+        ..from(path)
+    };
+
+    let (refused, jobs, batch) = tokio::join!(
+        core.add(from(&pipe)),
+        core.list(),
+        core.add_many(vec![from(&pipe), from(&dir), paused(&file)]),
+    );
+    assert!(jobs.unwrap().len() <= 1);
+    let batch = batch.unwrap().jobs;
+    assert!(batch[2].is_ok());
+    for refused in [&refused, &batch[0], &batch[1]] {
+        let Err(CoreError::Failed(why)) = refused else {
+            panic!("{refused:?}")
+        };
+        assert_eq!(why.facts.torrent, Some(TorrentProblem::Unreadable));
+        assert!(why.to_string().contains("not a file"), "{why}");
+    }
+    core.shutdown().await.unwrap();
+}

@@ -204,12 +204,12 @@ use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot, watch},
 };
-use torrents::TorrentCommand;
 pub use torrents::{
     FilePriority, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig, TorrentDetails,
     TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo, TorrentPeer,
     TorrentStage, TorrentTracker, TorrentTrouble,
 };
+use torrents::{TorrentCommand, asked::Adding};
 
 /// How the core is set up. Built by the app from its config/paths.
 ///
@@ -696,8 +696,8 @@ pub enum CoreEvent {
 }
 
 pub(crate) enum Command {
-    Add(AddRequest, oneshot::Sender<Result<JobId, CoreError>>),
-    AddMany(Vec<AddRequest>, oneshot::Sender<Batch>),
+    Add(Box<Adding>, oneshot::Sender<Result<JobId, CoreError>>),
+    AddMany(Vec<Adding>, oneshot::Sender<Batch>),
     Pause(JobId, oneshot::Sender<Result<(), CoreError>>),
     Resume(JobId, oneshot::Sender<Result<(), CoreError>>),
     StartNow(JobId, oneshot::Sender<Result<(), CoreError>>),
@@ -849,7 +849,18 @@ impl CoreHandle {
     /// [`CoreError::SameTorrent`], and a torrent file that can't be read with
     /// [`CoreError::Failed`] ([`TorrentProblem::Unreadable`]).
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
-        self.ask(|r| Command::Add(request, r)).await?
+        let read = self.read(vec![request]).await?.pop();
+        let adding = Box::new(read.ok_or(CoreError::Shutdown)?);
+        self.ask(|r| Command::Add(adding, r)).await?
+    }
+
+    /// Reads the torrent files among them, without the core.
+    async fn read(&self, requests: Vec<AddRequest>) -> Result<Vec<Adding>, CoreError> {
+        tokio::select! {
+            biased;
+            read = Adding::all(requests, &self.timer) => read.ok_or(CoreError::Shutdown),
+            () = self.no_answer() => Err(CoreError::Shutdown),
+        }
     }
 
     /// Adds links that belong together, such as those pasted in one go. They
@@ -860,7 +871,8 @@ impl CoreHandle {
     /// One that [`CoreHandle::add`] would refuse doesn't keep the others
     /// from being added: [`Batch::jobs`] says what became of each.
     pub async fn add_many(&self, requests: Vec<AddRequest>) -> Result<Batch, CoreError> {
-        self.ask(|r| Command::AddMany(requests, r)).await
+        let read = self.read(requests).await?;
+        self.ask(|r| Command::AddMany(read, r)).await
     }
 
     /// Pauses a job. A torrent that is complete stops sending, and stays

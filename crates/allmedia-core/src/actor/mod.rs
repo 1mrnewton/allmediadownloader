@@ -501,7 +501,7 @@ impl Actor {
         }
         match cmd {
             Command::Add(req, reply) => {
-                let _ = reply.send(self.add(req).await);
+                let _ = reply.send(self.add(*req).await);
             }
             Command::AddMany(requests, reply) => {
                 let _ = reply.send(self.add_many(requests).await);

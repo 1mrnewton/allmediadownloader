@@ -45,6 +45,14 @@ pub(crate) fn file_unreadable(path: &Path, e: &io::Error) -> Failure {
     )
 }
 
+pub(crate) fn not_a_file(path: &Path) -> Failure {
+    failure(
+        FailureKind::Unsupported,
+        TorrentProblem::Unreadable,
+        format!("couldn't read {}: it is not a file", path.display()),
+    )
+}
+
 pub(crate) fn too_large() -> Failure {
     failure(
         FailureKind::Unsupported,

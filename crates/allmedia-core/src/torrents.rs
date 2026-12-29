@@ -16,6 +16,7 @@
 //! - `facts`: what a window is told
 //! - `failures`: why a torrent can't be downloaded
 
+pub(crate) mod asked;
 pub(crate) mod facts;
 pub(crate) mod failures;
 pub(crate) mod hub;
@@ -90,7 +91,8 @@ impl Default for TorrentConfig {
 pub enum TorrentFile {
     /// What is in it.
     Bytes(Arc<[u8]>),
-    /// Where it is. It is read once, when the job is added.
+    /// Where it is. It is read once, when the job is added, and has to be a
+    /// regular file.
     Path(PathBuf),
 }
 

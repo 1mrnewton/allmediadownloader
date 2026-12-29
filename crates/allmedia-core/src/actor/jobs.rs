@@ -16,16 +16,16 @@ use super::{
     expand::News,
     save::Part,
     timetable::{expected_name, sort, sort_in},
-    torrents::asked_for,
 };
 use crate::{
-    AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
+    Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
     choice::{Offer, Offering},
     list::checked,
     media::parse_selector,
     meta::JobMeta,
     naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
+    torrents::asked::Adding,
 };
 
 /// The answer to a question about the choice of a job that has none open.
@@ -39,8 +39,8 @@ pub(super) const REMOVAL: Duration = Duration::from_secs(2);
 const LOOKS: Duration = Duration::from_secs(5);
 
 impl Actor {
-    pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
-        let added = self.add_one(req, None, true).await;
+    pub(super) async fn add(&mut self, adding: impl Into<Adding>) -> Result<JobId, CoreError> {
+        let added = self.add_one(adding.into(), None, true).await;
         if added.is_ok() {
             self.note_more_to_do();
         }
@@ -49,7 +49,7 @@ impl Actor {
     }
 
     /// Links that belong together, in one batch.
-    pub(super) async fn add_many(&mut self, requests: Vec<AddRequest>) -> Batch {
+    pub(super) async fn add_many(&mut self, requests: Vec<Adding>) -> Batch {
         let number = self.next_batch;
         // So many events at once would push others out of the channel.
         let is_few = requests.len() <= EVENTS_PER_TICK;
@@ -69,11 +69,12 @@ impl Actor {
     /// be told `at_once`, the UIs hear of this one when its turn comes.
     async fn add_one(
         &mut self,
-        req: AddRequest,
+        adding: Adding,
         batch: Option<u64>,
         at_once: bool,
     ) -> Result<JobId, CoreError> {
-        if let Some(asked) = asked_for(&req).await? {
+        let req = adding.request;
+        if let Some(asked) = adding.torrent? {
             let (rec, meta) = self.torrent_job(req, &asked, batch)?;
             self.keep_torrent(rec.id, asked).await;
             return self.enlist(rec, meta, false, at_once).await;

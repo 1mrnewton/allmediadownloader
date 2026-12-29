@@ -8,7 +8,7 @@ use allmedia_torrent::bencode::Item;
 use tokio::sync::broadcast;
 
 use super::*;
-use crate::torrents::record::OnDisk;
+use crate::torrents::{TorrentFile, record::OnDisk};
 
 const PIECE: usize = 16 * 1024;
 

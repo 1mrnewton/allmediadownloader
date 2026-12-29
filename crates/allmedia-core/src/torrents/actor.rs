@@ -32,8 +32,10 @@ use crate::{
     meta::JobMeta,
     task::Internal,
     torrents::{
-        FilePriority, MOST_BYTES, SeedLimit, SeedingEnd, TorrentCommand, TorrentDetails,
-        TorrentFacts, TorrentFile, TorrentInfo, TorrentStage, failures,
+        FilePriority, SeedLimit, SeedingEnd, TorrentCommand, TorrentDetails, TorrentFacts,
+        TorrentInfo, TorrentStage,
+        asked::Asked,
+        failures,
         hub::{Hub, Wishes},
         kept::Kept,
         place::{self, Place},
@@ -146,49 +148,6 @@ fn note_progress(entry: &mut Entry, missing: Option<u64>) {
     if let (Some(missing), Some(total)) = (missing, entry.rec.total) {
         entry.rec.downloaded = total.saturating_sub(missing);
     }
-}
-
-/// What a request adds, if it is a torrent.
-pub(super) enum Asked {
-    Magnet(Box<Magnet>),
-    File(Box<Metainfo>),
-}
-
-/// Reads what a request says about a torrent. `None`: it is for something
-/// else.
-pub(super) async fn asked_for(req: &AddRequest) -> Result<Option<Asked>, CoreError> {
-    let bytes = match &req.torrent {
-        Some(TorrentFile::Bytes(bytes)) => bytes.clone(),
-        Some(TorrentFile::Path(path)) => read(path.clone()).await.map_err(CoreError::Failed)?,
-        None => {
-            let link = req.url.trim();
-            let scheme = link.get(.."magnet:".len());
-            if !scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:")) {
-                return Ok(None);
-            }
-            let magnet = Magnet::parse(link).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
-            return Ok(Some(Asked::Magnet(Box::new(magnet))));
-        }
-    };
-    let metainfo =
-        Metainfo::from_bytes(&bytes).map_err(|e| CoreError::Failed(failures::unreadable(&e)))?;
-    Ok(Some(Asked::File(Box::new(metainfo))))
-}
-
-async fn read(path: PathBuf) -> Result<Arc<[u8]>, Failure> {
-    let read = tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        let limit = u64::try_from(MOST_BYTES).unwrap_or(u64::MAX);
-        std::fs::File::open(&path)
-            .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-            .map_err(|e| failures::file_unreadable(&path, &e))?;
-        match bytes.len() > MOST_BYTES {
-            true => Err(failures::too_large()),
-            false => Ok(bytes.into()),
-        }
-    });
-    read.await.unwrap_or_else(|_| Err(failures::stopped()))
 }
 
 impl Torrents {
