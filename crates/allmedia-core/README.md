@@ -67,16 +67,19 @@ and nothing waits for the disk or a server to find one out.
   Any answer sends all of them back to the queue, also one that a look at a
   link got (`CoreHandle::inspect`). There the schedule counts: outside of its
   times they start at the next one, except those the user has started by hand.
-  A server that takes the connection counts as an answer, even if its
-  certificate is no good or nothing follows: then the download fails and says
-  so. Behind the login page of a Wi-Fi it does the same.
+  A server that takes the connection counts as an answer, even if it resets it,
+  its certificate is no good or nothing follows: then the download fails and
+  says so. Behind the login page of a Wi-Fi it does the same.
   `CoreEvent::AllFinished` is not sent while one waits.
   `CoreConfig::wait_for_network` turns the waiting off, as the command line
   does: there each download just fails.
 
 What this can't tell: two sites that are both dead look like no network while
 nothing else answers, and being offline is not noticed when all downloads are
-from one site.
+from one site. A server that takes the connection and is then silent while it is
+made secure looks to a download like one that is not there, so two of them can
+look like no network too. That ends with the first look, which tries a bare
+connection when the time for connecting has run out.
 
 ## Settings that are kept but do nothing yet
 
