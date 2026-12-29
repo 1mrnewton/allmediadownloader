@@ -292,14 +292,7 @@ impl Actor {
                 "this download is complete, and its file stays where it is",
             ));
         }
-        // It was given back, with the name, by a job that had nothing in it.
-        let had_place = entry.rec.dest.is_some();
-        let has_begun = had_place
-            && (entry.run.is_some()
-                || !entry.meta.released
-                || entry.rec.downloaded > 0
-                || entry.out_of_reach().is_some());
-        if has_begun {
+        if entry.has_begun() {
             return Err(CoreError::NotAllowed(
                 "this download has begun, and stays in its folder",
             ));

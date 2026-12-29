@@ -34,6 +34,7 @@ pub(super) mod key {
     pub(in crate::view) const COPY: &str = on_mac("⌘C", "Ctrl+C");
     pub(in crate::view) const REMOVE: &str = on_mac("Delete", "Del");
     pub(in crate::view) const PAUSE_ALL: &str = on_mac("⇧⌘P", "Ctrl+Shift+P");
+    pub(in crate::view) const SETTINGS: &str = on_mac("⌘,", "Ctrl+,");
     pub(in crate::view) const ROW_MENU: &str = on_mac("⌥Return", "Alt+Enter");
     pub(in crate::view) const CLEAR: &str = on_mac("Escape", "Esc");
 }
@@ -119,6 +120,27 @@ pub(super) fn waiting(count: usize) -> String {
         1 => "1 download is waiting for your choice.".to_owned(),
         _ => format!(
             "{} downloads are waiting for your choice.",
+            format::count(count)
+        ),
+    }
+}
+
+/// The banner over the list while some have failed for want of ffmpeg.
+pub(super) fn need_ffmpeg(count: usize) -> String {
+    match count {
+        1 => "1 download needs ffmpeg.".to_owned(),
+        _ => format!("{} downloads need ffmpeg.", format::count(count)),
+    }
+}
+
+/// Said when `count` downloads were tried again, and can't go to the folder
+/// that has been chosen since they failed.
+pub(super) fn stay_in_folder(count: usize) -> String {
+    match count {
+        1 => "This download stays in the folder it began in. Add its link again to use another."
+            .to_owned(),
+        _ => format!(
+            "{} downloads stay in the folders they began in. Add their links again to use another.",
             format::count(count)
         ),
     }
@@ -261,14 +283,14 @@ mod tests {
     /// The store's and the network's errors have no public way to be made,
     /// so the core is made to fail with them.
     fn failed_start(change: impl FnOnce(&mut CoreConfig)) -> CoreError {
-        let dir = std::env::temp_dir();
+        let dir = crate::testing::room();
         let mut config = CoreConfig::new(&dir);
         change(&mut config);
         Core::start(config).expect_err("the core can't start")
     }
 
     fn every_error() -> Vec<CoreError> {
-        let store = failed_start(|config| config.database = Some(std::env::temp_dir()));
+        let store = failed_start(|config| config.database = Some(crate::testing::room()));
         assert!(matches!(store, CoreError::Store(_)), "{store:?}");
         let net = failed_start(|config| config.net.user_agent = "\n".to_owned());
         assert!(matches!(net, CoreError::Net(_)), "{net:?}");
@@ -471,6 +493,7 @@ mod tests {
             check(&refused::Refused::new(links, count).unwrap().toast());
         }
         check(&folder_blocked("~/Downloads"));
+        check(&need_ffmpeg(2));
         check(&removed(3));
         check(NO_COPIED_LINK);
     }

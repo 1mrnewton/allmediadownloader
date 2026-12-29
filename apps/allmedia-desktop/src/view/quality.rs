@@ -6,12 +6,12 @@
 //! the best quality takes; about any other choice it speaks when it gets it.
 //! So a preset says what it gives only where that is sure, and else nothing.
 
-use std::{borrow::Cow, sync::LazyLock};
+use std::borrow::Cow;
 
 use allmedia_core::{
     Choice as CoreChoice, CoreError, DEFAULT_FORMAT, DiskProblem, Failure, FailureFacts,
     FailureKind, Format, FormatKind, FormatPick, Inspection, LeftOutReason, MediaInfo, Playlist,
-    PlaylistEntry, Preset as CorePreset, Protocol, Selection, Selector,
+    PlaylistEntry, Preset as CorePreset, Protocol, Quality, Selection, Selector,
 };
 
 use super::{failures, words};
@@ -21,13 +21,36 @@ use crate::{
     theme::FileKind,
 };
 
-/// The presets, in the order of their rows.
-const PRESETS: [Preset; 4] = [
-    Preset::Best,
-    Preset::UpTo(720),
-    Preset::Compatible,
-    Preset::Audio,
-];
+/// The presets, in the order of their rows. The height is the one that the
+/// user has set as the default, if that is a height.
+fn presets(default: &Quality) -> [Preset; 4] {
+    let height = match preset(default) {
+        up_to @ Preset::UpTo(_) => up_to,
+        _ => Preset::UpTo(720),
+    };
+    [Preset::Best, height, Preset::Compatible, Preset::Audio]
+}
+
+/// The preset that a sheet begins with where this is the default.
+pub(super) fn preset(default: &Quality) -> Preset {
+    match default {
+        // One in the core's own language has no row.
+        Quality::Best | Quality::Selector(_) => Preset::Best,
+        Quality::UpTo(lines) => Preset::UpTo(*lines),
+        Quality::Compatible => Preset::Compatible,
+        Quality::Audio => Preset::Audio,
+    }
+}
+
+/// The default that this preset becomes.
+pub(super) fn default(preset: Preset) -> Quality {
+    match preset {
+        Preset::Best => Quality::Best,
+        Preset::UpTo(lines) => Quality::UpTo(lines),
+        Preset::Compatible => Quality::Compatible,
+        Preset::Audio => Quality::Audio,
+    }
+}
 
 /// What becomes of a download that waits for an answer.
 #[derive(Debug)]
@@ -41,17 +64,20 @@ pub(super) enum Found {
 
 /// What to do about what the core found. An error is why there is nothing to
 /// be done: no sheet opens for something that can't be downloaded at all.
-pub(super) fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreError> {
+pub(super) fn found(
+    found: Result<Inspection, CoreError>,
+    default: &Quality,
+) -> Result<Found, CoreError> {
     Ok(match found? {
         Inspection::Media {
             info,
             pick: Err(why),
             ..
         } if is_out_of_reach(&info, why.kind) => return Err(CoreError::Failed(why)),
-        Inspection::Playlist(list) => Found::Sheet(Box::new(offer_of_list(&list)?)),
+        Inspection::Playlist(list) => Found::Sheet(Box::new(offer_of_list(&list, default)?)),
         // A file is what it is. It only gets here if the link led to
         // something else before.
-        found => match offer(&found) {
+        found => match offer(&found, default) {
             Some(offer) => Found::Sheet(Box::new(offer)),
             None => Found::Take(CoreChoice::Selector(DEFAULT_FORMAT.to_owned())),
         },
@@ -128,16 +154,17 @@ pub(super) fn media(offer: &Offer) -> FileKind {
 }
 
 /// What the sheet offers for one video or sound. `None` for a file.
-fn offer(found: &Inspection) -> Option<Offer> {
+fn offer(found: &Inspection, default: &Quality) -> Option<Offer> {
     let Inspection::Media { info, pick, .. } = found else {
         return None;
     };
+    let asked = Asked::new(presets(default));
     let answers = Answers {
-        presets: &PRESETS,
+        presets: &asked.presets,
         takes: &|info, preset| match (preset, pick) {
             (Preset::Best, Ok(pick)) => Picked::of(pick).take(),
             (Preset::Best, Err(why)) => Take::Nothing(reason(why.kind)),
-            (_, pick) => foretold(info, preset, pick.as_ref().ok().map(Picked::of)),
+            (_, pick) => foretold(info, &asked, preset, pick.as_ref().ok().map(Picked::of)),
         },
         // It does not say that of a single format before it is chosen.
         reason: &|_| None,
@@ -157,13 +184,18 @@ fn offer(found: &Inspection) -> Option<Offer> {
 
 /// What the sheet offers for a list. An error when nothing in it can be had,
 /// as far as the list tells.
-fn offer_of_list(list: &Playlist) -> Result<Offer, CoreError> {
+fn offer_of_list(list: &Playlist, default: &Quality) -> Result<Offer, CoreError> {
+    let asked = Asked::new(presets(default));
     let answers = Answers {
-        presets: if is_of_files(list) { &[] } else { &PRESETS },
+        presets: if is_of_files(list) {
+            &[]
+        } else {
+            &asked.presets
+        },
         // The core has picked nothing for its entries.
         takes: &|info, preset| match is_only_live(info) {
             true => Take::Nothing(reason(FailureKind::Unsupported)),
-            false => foretold(info, preset, None),
+            false => foretold(info, &asked, preset, None),
         },
         reason: &|_| None,
     };
@@ -297,14 +329,25 @@ fn selector(preset: Preset) -> String {
     }
 }
 
-/// The same, ready to be asked.
-fn parsed(preset: Preset) -> Option<&'static Selector> {
-    static PARSED: LazyLock<Vec<Option<Selector>>> = LazyLock::new(|| {
-        let selectors = PRESETS.iter().map(|preset| selector(*preset));
-        selectors.map(|text| Selector::parse(&text).ok()).collect()
-    });
-    let at = PRESETS.iter().position(|other| *other == preset)?;
-    PARSED.get(at)?.as_ref()
+/// The presets of a sheet with their selectors, read once for all videos of a
+/// list.
+struct Asked {
+    presets: [Preset; 4],
+    selectors: [Option<Selector>; 4],
+}
+
+impl Asked {
+    fn new(presets: [Preset; 4]) -> Self {
+        Self {
+            presets,
+            selectors: presets.map(|preset| Selector::parse(&selector(preset)).ok()),
+        }
+    }
+
+    fn selector(&self, preset: Preset) -> Option<&Selector> {
+        let at = self.presets.iter().position(|other| *other == preset)?;
+        self.selectors[at].as_ref()
+    }
 }
 
 /// What the core takes when nobody chooses: the ids of the formats, and its
@@ -368,7 +411,7 @@ impl<'a> Picked<'a> {
 /// always can; a stream, or a picture with its sound, only as the tools here
 /// allow. It has said so for what it picked itself, and the same goes for
 /// formats of the same kind.
-fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
+fn foretold(info: &MediaInfo, asked: &Asked, preset: Preset, picked: Option<Picked>) -> Take {
     // A list asks this of thousands of videos, and copies take their time.
     let mut formats = Cow::Borrowed(&info.formats[..]);
     if formats.iter().any(is_whole_manifest) {
@@ -394,7 +437,7 @@ fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
             format.kind = FormatKind::Muxed;
         }
     }
-    let Some(selector) = parsed(preset) else {
+    let Some(selector) = asked.selector(preset) else {
         return Take::Untold;
     };
     let taken = match selector.select(&formats, info.duration_ms) {
@@ -502,7 +545,11 @@ fn not_made(why: &Failure) -> String {
 
 /// What the row of a download that failed so would say.
 fn in_words(why: &Failure) -> String {
-    failures::sentence(Some(why.kind), &why.facts, "", None, "the download folder")
+    let place = failures::Place {
+        folder: "the download folder",
+        is_kept: false,
+    };
+    failures::sentence(Some(why.kind), &why.facts, "", None, place)
 }
 
 fn pick_another(kind: FailureKind) -> &'static str {
@@ -602,6 +649,14 @@ mod tests {
     use allmedia_core::{Headers, JobId, LeftOut, Url};
 
     use super::*;
+
+    fn found(found: Result<Inspection, CoreError>) -> Result<Found, CoreError> {
+        super::found(found, &Quality::Best)
+    }
+
+    fn foretold(info: &MediaInfo, preset: Preset, picked: Option<Picked>) -> Take {
+        super::foretold(info, &Asked::new(presets(&Quality::Best)), preset, picked)
+    }
 
     fn link(path: &str) -> Url {
         Url::parse("https://videos.example/")
@@ -947,8 +1002,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_begins_with_the_default_and_a_preset_can_become_it() {
+        for height in [2160, 1080, 720, 480] {
+            let default = Quality::UpTo(height);
+            assert!(presets(&default).contains(&Preset::UpTo(height)));
+        }
+        for preset in presets(&Quality::Best) {
+            let own = super::default(preset);
+            assert_eq!(super::preset(&own), preset);
+            assert!(presets(&own).contains(&preset));
+        }
+        // It has no row, and the best is what it is most likely near.
+        let own = Quality::Selector("22".into());
+        assert_eq!(super::preset(&own), Preset::Best);
+    }
+
+    #[test]
     fn every_preset_is_a_selector_the_core_reads() {
-        for preset in PRESETS {
+        for preset in presets(&Quality::Best) {
             let CoreChoice::Selector(text) = for_core(&Choice::Preset(preset)) else {
                 panic!("{preset:?}");
             };
@@ -1077,7 +1148,7 @@ mod tests {
         ] {
             assert_eq!(presets(of(extractor, &links)), files, "{extractor}");
         }
-        let videos = (PRESETS.len(), FileKind::Video);
+        let videos = (4, FileKind::Video);
         let embeds = [
             "https://www.youtube.com/embed/jNQXAC9IVRw",
             "https://cdn.example/two.jpg",

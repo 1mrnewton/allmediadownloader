@@ -360,6 +360,38 @@ impl Offer {
         }
     }
 
+    /// Whether there would be more to choose from with ffmpeg.
+    pub(crate) fn wants_ffmpeg(&self) -> bool {
+        self.reasons()
+            .any(|reason| *reason == Some(Reason::NeedsFfmpeg))
+    }
+
+    /// Whether nothing at all can be downloaded, and with ffmpeg something
+    /// could.
+    pub(crate) fn lacks_ffmpeg(&self) -> bool {
+        let has_none = match &self.contents {
+            Contents::One { .. } => self.reasons().all(Option::is_some),
+            Contents::Several(_) => !self.has_some(),
+        };
+        has_none && self.wants_ffmpeg()
+    }
+
+    /// Why each thing that could be chosen can't be.
+    fn reasons(&self) -> impl Iterator<Item = &Option<Reason>> {
+        // Of several videos each has its own reasons, and the presets none.
+        let is_one = matches!(self.contents, Contents::One { .. });
+        let presets = self.presets.iter().filter(move |_| is_one);
+        let formats = self.formats().iter().map(|format| &format.reason);
+        let videos = self.videos().iter().flat_map(|video| {
+            let fits = video.fits.iter().map(|fit| &fit.reason);
+            fits.chain([&video.reason])
+        });
+        presets
+            .map(|preset| &preset.reason)
+            .chain(formats)
+            .chain(videos)
+    }
+
     /// One offer for the videos of several links, each of which has its own,
     /// with the same presets. The first of a pair finds the link again.
     pub(crate) fn from_batch<'a>(links: impl IntoIterator<Item = (String, &'a Self)>) -> Self {

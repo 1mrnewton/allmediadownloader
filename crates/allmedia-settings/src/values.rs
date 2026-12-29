@@ -200,6 +200,13 @@ macro_rules! settings {
         }
 
         impl Values {
+            /// The value of one setting, as the change to it.
+            pub fn get(&self, field: Field) -> Change {
+                match field {
+                    $(Field::$variant => Change::$variant(self.$name.clone()),)+
+                }
+            }
+
             /// Makes a change and returns the one that takes it back.
             pub(crate) fn replace(&mut self, change: Change) -> Change {
                 match change {

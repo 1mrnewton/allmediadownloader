@@ -1,7 +1,8 @@
 //! The dialog in which a category is made or edited (§5.13).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use allmedia_core::settings::{Category, read_name, read_sites, read_types};
 use gpui::{
     AnyElement, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
     KeyDownEvent, Render, SharedString, Window, div, prelude::*, px,
@@ -9,7 +10,6 @@ use gpui::{
 
 use super::{
     PathKind, PickPath,
-    categories::{Category, read_name, read_sites, read_types},
     overlay::Overlay,
     parts::{ReturnHeld, note},
 };
@@ -41,6 +41,7 @@ pub(super) struct CategoryDialog {
     name: Entity<Field>,
     types: Entity<Field>,
     sites: Entity<Field>,
+    /// As the category has it: a whole path, or one inside of `downloads`.
     folder: Option<PathBuf>,
     downloads: PathBuf,
     pick_path: PickPath,
@@ -71,7 +72,7 @@ impl CategoryDialog {
         } else {
             "New category"
         };
-        let before = category.unwrap_or_else(Category::new);
+        let before = category.unwrap_or_default();
         let mut field = |name, text: &str, data| {
             let look = FieldLook {
                 data,
@@ -126,11 +127,10 @@ impl CategoryDialog {
     }
 
     #[cfg(test)]
-    pub(super) fn error_count(&self, cx: &gpui::App) -> usize {
+    pub(super) fn errors(&self, cx: &gpui::App) -> Vec<SharedString> {
         let fields = [&self.name, &self.types, &self.sites].into_iter();
-        fields
-            .filter(|field| field.read(cx).error().is_some())
-            .count()
+        let errors = fields.filter_map(|field| field.read(cx).error().cloned());
+        errors.collect()
     }
 
     /// What is wrong with a field, if anything. A name that is not there yet
@@ -205,9 +205,11 @@ impl CategoryDialog {
             let _ = dialog.update(cx, |dialog, cx| {
                 dialog.is_picking = false;
                 if let Some(folder) = picked {
-                    // The download folder itself: it goes along when that
-                    // one changes.
-                    dialog.folder = Some(folder).filter(|folder| *folder != dialog.downloads);
+                    // The download folder itself, or one inside of it, goes
+                    // along when that one changes.
+                    let inside = folder.strip_prefix(&dialog.downloads);
+                    let folder = inside.map_or(folder.clone(), Path::to_owned);
+                    dialog.folder = Some(folder).filter(|folder| !folder.as_os_str().is_empty());
                     cx.notify();
                 }
             });
@@ -289,9 +291,12 @@ impl Render for CategoryDialog {
             let error = field.read(cx).error().cloned();
             row(label, field.clone(), error, help, &t).into_any_element()
         };
-        let folder = self.folder.as_ref().unwrap_or(&self.downloads);
+        let folder = match &self.folder {
+            Some(folder) => self.downloads.join(folder),
+            None => self.downloads.clone(),
+        };
         let folder = path_field(
-            Some(folder),
+            Some(&folder),
             "",
             Button::new("choose folder", "Choose…")
                 .on_press(cx.listener(|dialog, _, window, cx| dialog.choose_folder(window, cx))),

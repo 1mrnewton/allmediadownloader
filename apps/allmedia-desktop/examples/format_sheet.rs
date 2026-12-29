@@ -84,7 +84,7 @@ impl Gallery {
             font,
             last: "Nothing chosen yet".into(),
             theme,
-            folder: paths::Paths::detect().downloads,
+            folder: paths::Paths::detect().downloads.system,
             sheet: None,
         }
     }
@@ -93,8 +93,6 @@ impl Gallery {
         let options = Options {
             folder: self.folder.clone(),
             preset: Preset::Best,
-            can_remember: true,
-            can_change_folder: true,
         };
         let begun = Instant::now();
         let offer = (sample.offer)();
