@@ -144,7 +144,7 @@ projects are used only as a reference for how a site works.
 - [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
 - [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
-- [x] Playlists / folders expand into one job per entry. Choosing which entries: the core can and `amd get --items` does (done); one sheet for several videos in the app follows
+- [x] Playlists / folders expand into one job per entry. Which entries are wanted is chosen in one sheet in the app, and with `amd get --items`
 - [x] A page with several videos offers each of them, not one video in several qualities, and downloads each
 - [x] Pages in other encodings than UTF-8 give readable titles
 - [x] A page the server sends as an attachment is saved as the file it is
