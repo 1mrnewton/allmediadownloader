@@ -19,7 +19,7 @@ use tracing::debug;
 
 use super::{Actor, Entry, Phase, Run, jobs::parse_link};
 use crate::{
-    Conditions, CoreError, CoreEvent, DiskProblem, FailureFacts,
+    Conditions, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts,
     failure::RunFailure,
     naming::{part_path, work_path},
     row_facts::{
@@ -61,28 +61,35 @@ impl Actor {
         self.row_facts.network.answered();
     }
 
-    /// What the end of a run says about the network. Asked before the job
-    /// gets its next state.
+    /// What a failure says about the network, and whether the job is to wait
+    /// for it. Asked before the job gets its next state. One that is
+    /// `to_stop` anyway does not wait.
+    pub(super) fn judge_failure(&mut self, id: JobId, failure: &Failure, to_stop: bool) {
+        if failure.is_an_answer() {
+            self.has_answered(id);
+        } else if let Some(server) = &failure.facts.unreached
+            && let Some(entry) = self.jobs.get_mut(&id)
+        {
+            let network = &mut self.row_facts.network;
+            let miss = Miss {
+                server,
+                job: (!to_stop).then_some(id),
+                is_doubtful: std::mem::take(&mut entry.row.was_sent_on),
+            };
+            network.missed(Instant::now(), miss);
+            entry.row.is_to_wait = !to_stop && network.is_down();
+        }
+    }
+
+    /// The same for the end of a run, which need not be a failure.
     pub(super) fn judge_end(&mut self, id: JobId, result: &Result<Ended, RunFailure>) {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
-        let is_to_stop =
-            entry.removing.is_some() || (entry.run.as_ref()).is_some_and(|run| run.pause_requested);
         match result {
             Err(RunFailure { failure, .. }) => {
-                if failure.is_an_answer() {
-                    self.has_answered(id);
-                } else if let Some(server) = &failure.facts.unreached {
-                    let network = &mut self.row_facts.network;
-                    let miss = Miss {
-                        server,
-                        job: (!is_to_stop).then_some(id),
-                        is_doubtful: std::mem::take(&mut entry.row.was_sent_on),
-                    };
-                    network.missed(Instant::now(), miss);
-                    entry.row.is_to_wait = !is_to_stop && network.is_down();
-                }
+                let to_stop = entry.removing.is_some() || entry.is_stopping();
+                self.judge_failure(id, failure, to_stop);
             }
             // A small file can come in between two ticks. What is made of
             // parts that are all there needs no network.
@@ -165,9 +172,9 @@ impl Actor {
         }
     }
 
-    /// If a run that has ended showed that there is no network, tells so, and
-    /// marks the jobs that had failed before that was clear. All in one step
-    /// with the end of the run: on the next tick the network can be back, and
+    /// If a failure showed that there is no network, tells so, and marks the
+    /// jobs that had failed before that was clear. All in one step with the
+    /// failure: on the next tick the network can be back, and
     /// then it is what was told here that sends the jobs on.
     pub(super) async fn note_no_network(&mut self) {
         if self.row_facts.network.is_down() {
@@ -449,7 +456,7 @@ mod tests {
     use tokio::sync::broadcast::{self, Receiver};
 
     use super::*;
-    use crate::{AddRequest, CoreConfig, Failure, FailureKind, Unreached, meta::JobMeta};
+    use crate::{AddRequest, CoreConfig, FailureKind, Unreached, meta::JobMeta};
 
     /// An actor nobody runs, with a job for each of `N` servers. All of them
     /// run, and none does anything.

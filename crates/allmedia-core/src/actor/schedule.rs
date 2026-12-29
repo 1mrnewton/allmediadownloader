@@ -400,7 +400,8 @@ impl Actor {
     }
 
     /// There is nothing to choose from any more, and the job fails like one
-    /// whose page can't be read the first time. The next try asks again.
+    /// whose page can't be read the first time: also in that it waits for the
+    /// network if there is none. The next try asks again.
     async fn cannot_offer(&mut self, id: JobId, offer: &Offer, failure: Failure) {
         let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
         // The user may have chosen in the meantime.
@@ -411,7 +412,9 @@ impl Actor {
         entry.offer = Offer::default();
         entry.meta.awaiting_choice = false;
         entry.meta.list_len = None;
+        self.judge_failure(id, &failure, false);
         self.fail(id, failure).await;
+        self.note_no_network().await;
     }
 
     /// What the user chose cannot be had, and nothing was downloaded yet:

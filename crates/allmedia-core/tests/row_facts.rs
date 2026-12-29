@@ -948,6 +948,53 @@ async fn when_nobody_waits_nothing_is_said_about_the_network() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_with_nothing_to_choose_from_without_a_network_asks_when_it_is_back() {
+    let dir = temp_dir("network-choice");
+    let [page, a, b, c] = Dead::several();
+    let video = Url::parse(&page.file().url).unwrap();
+    let offers = move |url: &Url| {
+        let info = media(url, "Sunset", vec![mp4("hd", 1080, video.clone())]);
+        Ok(Extraction::Media(Box::new(info)))
+    };
+    let site = Site::new(offers.clone());
+    let mut cfg = without_looks(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let mut request = AddRequest::new(format!("{}/watch/1", page.base));
+    request.ask = Ask::Always;
+    let id = core.add(request).await.unwrap();
+    let asks = |j: &JobView| j.details.awaiting_choice;
+    wait_for(&core, id, "the question", asks).await;
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // What it offered was only in memory, and its server is not there.
+    let core = Core::spawn(cfg).await.unwrap();
+    site.set(|url| Err(ExtractError::PlainFile(url.clone())));
+    let dead = [a, b, c];
+    let others = all_wait(&core, &dead).await;
+    assert!(asks(&job(&core, id).await));
+    let Err(CoreError::Failed(failure)) = core.choices(id).await else {
+        panic!("something to choose from");
+    };
+    assert_eq!(failure.kind, FailureKind::Network);
+    assert!(waits(&job(&core, id).await));
+
+    site.set(offers);
+    for server in dead {
+        server.revive().await;
+    }
+    core.resume(others[0]).await.unwrap();
+    // By itself, like the others.
+    wait_for(&core, id, "the question", asks).await;
+    for id in others {
+        wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_program_that_does_not_wait_sees_every_job_fail() {
     let dir = temp_dir("network-off");
     let mut cfg = without_looks(&dir);
