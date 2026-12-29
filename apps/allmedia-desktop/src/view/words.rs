@@ -204,15 +204,16 @@ pub(super) const LIST_UNREADABLE: (&str, &str) = (
 /// Said when the clipboard has nothing that could be a link.
 pub(super) const NO_COPIED_LINK: &str = "There’s no link on the clipboard.";
 
+/// The app's own list of downloads could not be written.
+pub(super) const NOT_SAVED: &str = "Couldn’t save the download list. Open the log for details.";
+
 /// The plain sentence for an error that has no row to stand in.
 pub(crate) fn error_text(error: &CoreError) -> String {
     match error {
         CoreError::InvalidUrl(_) => refused::reason("").to_owned(),
         CoreError::UnsupportedLink { scheme } => refused::reason(&format!("{scheme}:")).to_owned(),
         CoreError::Net(e) => net_text(e.status().map(|status| status.as_u16())),
-        CoreError::Store(_) => {
-            "Couldn’t save the download list. Open the log for details.".to_owned()
-        }
+        CoreError::Store(_) => NOT_SAVED.to_owned(),
         CoreError::Io(_) => {
             "Couldn’t read or write a file on this computer. Open the log for details.".to_owned()
         }

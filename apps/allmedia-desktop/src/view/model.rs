@@ -27,8 +27,9 @@ pub(super) struct Row {
     pub(super) connections: u16,
     /// The core waits for an answer about what is behind the link, and the
     /// window has not seen yet whether that is the user's to give. Nobody is
-    /// asked about a list: all of it is taken. Until it is known, the media
-    /// is still being found.
+    /// asked about a file: it is taken as it is. Until it is known, the media
+    /// is still being found. So it is once somebody has answered, until the
+    /// core says how it goes on.
     unopened: bool,
     /// What the page has, if the window has looked: its title does not say.
     media: Option<FileKind>,
@@ -1009,6 +1010,10 @@ impl Downloads {
                 }
             }
             CoreEvent::Settings(settings) => return self.set_settings(&settings),
+            // They change nothing in the list.
+            CoreEvent::Finished { .. } | CoreEvent::AllFinished(_) | CoreEvent::MoreToDo => {
+                return false;
+            }
         }
         true
     }

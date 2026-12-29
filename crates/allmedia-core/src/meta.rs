@@ -2,6 +2,8 @@
 //! media's title, the chosen format, the kind of the last failure. It is
 //! saved as JSON in the store's `meta` column, which the store never reads.
 
+use std::path::PathBuf;
+
 use allmedia_store::JobId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -108,9 +110,33 @@ pub(crate) struct JobMeta {
     /// be deleted with the job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) file: Option<FileMark>,
+    /// The name its file would have got when its page or link was looked at
+    /// before the time for downloads. When the file is made, the name is
+    /// asked for again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) found_name: Option<String>,
+    /// The download folder as it was when the job was added, if the user has
+    /// named no other one for it. The job's category says where in there, or
+    /// beside it, its file goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sort_in: Option<PathBuf>,
+    /// The user has started it whatever the time is
+    /// ([`crate::CoreHandle::start_now`]), and not paused it since.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) start_now: bool,
+    /// It is an item of a list that the user has started like that, and not
+    /// paused since. The times are nothing to it either, but it waits for a
+    /// free slot: a list can have thousands of items.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) any_time: bool,
 }
 
 impl JobMeta {
+    /// Whether it runs whatever the time is, because the user said so.
+    pub(crate) fn is_free_of_times(&self) -> bool {
+        self.start_now || self.any_time
+    }
+
     /// Reads what [`JobMeta::to_json`] wrote. Unknown fields are ignored and
     /// missing ones are empty. A field that cannot be read is empty too and
     /// logged, and so is the whole text if it is not a JSON object: a job
@@ -158,6 +184,10 @@ impl JobMeta {
             wanted_name: field(id, &mut map, "wanted_name"),
             part: field(id, &mut map, "part"),
             file: field(id, &mut map, "file"),
+            found_name: field(id, &mut map, "found_name"),
+            sort_in: field(id, &mut map, "sort_in"),
+            start_now: field(id, &mut map, "start_now").unwrap_or_default(),
+            any_time: field(id, &mut map, "any_time").unwrap_or_default(),
         }
     }
 
@@ -248,6 +278,10 @@ mod tests {
             wanted_name: Some("clip.mp4".into()),
             part: FileId::at(here),
             file: FileMark::at(here),
+            found_name: Some("clip (HD).mp4".into()),
+            sort_in: Some("/home/ama/Downloads".into()),
+            start_now: true,
+            any_time: true,
         };
         assert!(meta.part.is_some() && meta.file.is_some());
         let text = meta.to_json().unwrap();

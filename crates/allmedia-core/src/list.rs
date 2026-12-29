@@ -237,7 +237,8 @@ pub(crate) fn may_expand(
 /// `list` or for the `chosen` ones.
 ///
 /// They have its folder, connections and format selector, and its time, so
-/// that they stand in its place after a restart too ([`order_key`]). Its
+/// that they stand in its place after a restart too ([`order_key`]). If the
+/// user started it whatever the time is, that goes for them as well. Its
 /// headers go only where the link they came with leads: to entries on the
 /// same origin. The user's filename can only be that of a single file.
 pub(crate) fn children(
@@ -275,6 +276,8 @@ pub(crate) fn children(
         path.push(index);
         let mut child = JobMeta {
             selector: meta.selector.clone(),
+            sort_in: meta.sort_in.clone(),
+            any_time: meta.is_free_of_times(),
             member: Some(Member {
                 parent: rec.id,
                 siblings,

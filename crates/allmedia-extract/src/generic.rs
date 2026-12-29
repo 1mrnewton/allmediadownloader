@@ -13,7 +13,7 @@ mod players;
 mod stated;
 mod videos;
 
-use allmedia_net::{NetResponse, header};
+use allmedia_net::{NetResponse, header, is_attachment};
 use allmedia_types::{Format, FormatKind, MediaInfo, Protocol};
 use tracing::debug;
 use url::Url;
@@ -442,17 +442,6 @@ fn names_media_or_picture(url: &Url) -> bool {
         || ext_from_url(url).is_some_and(|ext| PICTURE_EXTS.contains(&ext.as_str()))
 }
 
-/// Whether a `Content-Disposition` says that the reply is a file to save and
-/// not something to show: its type is `attachment`, in any case. Some servers
-/// leave out the `;` after it.
-fn is_attachment(disposition: &[u8]) -> bool {
-    disposition
-        .trim_ascii()
-        .split(|b| *b == b';' || b.is_ascii_whitespace())
-        .next()
-        .is_some_and(|kind| kind.eq_ignore_ascii_case(b"attachment"))
-}
-
 /// Whether both are on one host, not counting a leading `www.`: moving
 /// between `site.com` and `www.site.com` is not leaving the site.
 fn same_host(a: &Url, b: &Url) -> bool {
@@ -570,29 +559,6 @@ mod tests {
             let url = Url::parse(&format!("https://x.test/{link}")).expect("url");
             assert_eq!(may_be_file(&url, mime), may_be, "{link} {mime}");
         }
-    }
-
-    #[test]
-    fn dispositions_that_say_save_me() {
-        for (header, attachment) in [
-            ("attachment", true),
-            ("attachment; filename=\"report.html\"", true),
-            ("  ATTACHMENT ;filename=report.html", true),
-            ("Attachment\t; filename*=UTF-8''r%C3%A9sum%C3%A9.html", true),
-            ("attachment filename=report.html", true),
-            ("inline", false),
-            ("inline; filename=\"attachment\"", false),
-            ("inline; filename=\"a; attachment\"", false),
-            ("filename=\"attachment\"", false),
-            ("attachments", false),
-            ("form-data; name=attachment", false),
-            ("; attachment", false),
-            ("", false),
-        ] {
-            assert_eq!(is_attachment(header.as_bytes()), attachment, "{header:?}");
-        }
-        // A name that isn't ASCII must not hide the type.
-        assert!(is_attachment(b"attachment; filename=\"r\xe9sum\xe9.html\""));
     }
 
     #[test]

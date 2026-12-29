@@ -9,9 +9,11 @@
 //! `cargo run -p allmedia-desktop --example format_sheet` shows it.
 
 mod choice;
+mod links;
 mod names;
 mod offer;
 mod parts;
+mod query;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -21,7 +23,7 @@ mod words;
 pub(crate) use {
     choice::Choice,
     offer::{
-        Answers, Contents, FormatOffer, Offer, Picture, Preset, PresetOffer, Reason, Size,
+        Answers, Contents, Fit, FormatOffer, Offer, Picture, Preset, PresetOffer, Reason, Size,
         SoundOffer, SubtitleOffer, Take, VideoOffer, one_line,
     },
     view::{FormatSheet, Message, Options, SheetEvent},
