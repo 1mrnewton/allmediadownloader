@@ -369,6 +369,7 @@ impl TorrentTask {
             Some(handle) => {
                 let _ = handle.set_sequential(plan.sequential).await;
                 let _ = handle.set_seed_limit(plan.limit).await;
+                let _ = handle.set_upload_slots(plan.upload_slots).await;
                 let priorities = plan.marks.priorities();
                 (handle.choose(storage.clone(), priorities).await).map_err(failed)?;
                 handle

@@ -5,7 +5,11 @@
 
 mod support;
 
-use std::{path::Path, sync::atomic::Ordering, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use allmedia_core::{
     AddRequest, Ask, Change, Choice, Core, CoreError, CoreEvent, CoreHandle, FilePriority,
@@ -13,7 +17,12 @@ use allmedia_core::{
     TorrentProblem, TorrentStage, TorrentTrouble,
     settings::{Limit, RatioLimit, TimeLimit},
 };
+use allmedia_net::{Net, NetConfig};
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
+use allmedia_torrent::{
+    session::{Session, SessionConfig, Taken, Throttle, TorrentRequest},
+    storage::{MemoryStorage, Selection},
+};
 use support::{torrents::*, *};
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -700,6 +709,67 @@ async fn a_file_that_came_while_the_torrent_was_paused_stays() {
     assert_eq!(files_in(&downloads), ["Late/c"]);
     core.shutdown().await.unwrap();
     seeder.core.shutdown().await.unwrap();
+}
+
+/// So slow that whoever has it wants more for longer than the test takes.
+#[derive(Debug)]
+struct Crawl;
+
+impl Throttle for Crawl {
+    fn take(&self, _: u64) -> Taken<'_> {
+        Box::pin(tokio::time::sleep(Duration::from_millis(250)))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_magnet_link_that_waited_for_the_choice_has_the_upload_slots() {
+    let dir = temp_dir("torrent-slots");
+    let torrent = Torrent::new("Slots", &[("a", 8 << 20)], &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let core = Core::spawn(torrent_config(&dir.join("other")))
+        .await
+        .unwrap();
+    core.change_setting(Change::UploadSlots(6)).await.unwrap();
+    let id = core
+        .add(asking(torrent.magnet(seeder.address)))
+        .await
+        .unwrap();
+    offered(&core, id).await;
+    core.choose(id, files(&[0])).await.unwrap();
+    completed(&core, id).await;
+    seeder.core.shutdown().await.unwrap();
+
+    // One more than would have a turn at once if nobody had said anything.
+    let address = core.torrent(id).await.unwrap().listens_at.unwrap();
+    let mut takers = Vec::new();
+    for _ in 0..6 {
+        let mut config = SessionConfig::new(Net::new(&NetConfig::default()).unwrap());
+        config.listen = "127.0.0.1:0".parse().unwrap();
+        config.dht = None;
+        let session = Session::start(config).await.unwrap();
+        let storage = MemoryStorage::new(torrent.info(), Selection::all()).unwrap();
+        let mut request = TorrentRequest::new(torrent.metainfo.clone(), Arc::new(storage));
+        request.peers.push(address);
+        request.down = Some(Arc::new(Crawl));
+        session.add(request).unwrap();
+        takers.push(session);
+    }
+    let all_at_once = async {
+        loop {
+            let peers = core.torrent(id).await.unwrap().peers;
+            if peers.iter().filter(|peer| peer.is_served).count() == takers.len() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), all_at_once)
+        .await
+        .unwrap();
+    for session in takers {
+        session.stop().await;
+    }
+    core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

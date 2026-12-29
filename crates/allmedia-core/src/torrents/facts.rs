@@ -315,6 +315,8 @@ pub struct TorrentPeer {
     pub down_speed: u64,
     /// Bytes per second that go to it.
     pub up_speed: u64,
+    /// It has one of the upload slots, and gets what it asks for.
+    pub is_served: bool,
 }
 
 /// A tracker, or the DHT.
@@ -400,6 +402,7 @@ impl TorrentDetails {
             client: peer.client,
             down_speed: peer.down_speed,
             up_speed: peer.up_speed,
+            is_served: peer.is_served,
         };
         self.peers = peers.into_iter().map(peer).collect();
         self.trackers = trackers.into_iter().map(tracker).collect();

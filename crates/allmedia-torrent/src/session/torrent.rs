@@ -456,6 +456,7 @@ impl Torrent {
                 }
             }
             Command::SetSeeding(limit) => self.seed_limit = limit,
+            Command::SetUploadSlots(slots) => self.upload_slots = slots,
             Command::AddPeers(source, peers) => self.crowd.add_peers(source, peers),
             Command::ResumeState(answer) => self.save(answer),
             Command::Peers(answer) => {
