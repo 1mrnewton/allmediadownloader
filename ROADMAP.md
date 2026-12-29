@@ -65,7 +65,7 @@ the core from M2, and M6 is independent enough to start any time after M2.
 - [x] A finished download never replaces a file that appeared at its place meanwhile, and two downloads started together never share a partial file
 - [x] A server that refuses extra connections with 403 is treated like one that says 429 or 503, not as an expired link, also when it allows a single one
 - [x] A download that cannot fit on the disk says so before it starts
-- [ ] File names from the server are read in every usual form, and a name cannot hide its real extension with text-direction characters. Done in the accelerator; names encoded inside a plain `filename=` and the second reader the cloud links use are open
+- [x] File names from the server are read in every usual form by one shared reader, and a name cannot hide its real extension with text-direction characters
 - [x] The time left follows a change of speed within seconds
 
 **Found by the third and fourth end-to-end tests** (2026-12-25):
