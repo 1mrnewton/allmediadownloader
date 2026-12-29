@@ -223,6 +223,52 @@ async fn a_partial_file_of_another_length_is_written_anew_under_its_name() {
     }
 }
 
+/// The app chooses the folder by what the file is, and only when it is about
+/// to be made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_in_the_folder_of_its_category_is_known_too() {
+    for len in [0, 5_000_000, LONG as u64] {
+        let mut s = Setup::new("own-category", LONG).await;
+        s.cfg.timetable = true;
+        s.restart(&[]).await;
+        let body = s.server.add_file("/clip.mp4", LONG, "\"clip\"");
+        let place = s.path("Video/clip.mp4");
+        let in_folder = || files_in(place.parent().unwrap());
+        for is_changed in [false, true] {
+            let case = format!("{len} bytes, changed: {is_changed}");
+            hold_back(&s.server);
+            let id = s.add("/clip.mp4").await;
+            wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            let_through(&s.server);
+            assert_eq!(in_folder(), ["clip.mp4.amdpart"], "{case}");
+            let part = s.path("Video/clip.mp4.amdpart");
+            let part = std::fs::File::options().write(true).open(part).unwrap();
+            part.set_len(len).unwrap();
+            drop(part);
+            s.restart(&[]).await;
+
+            s.core.resume(id).await.unwrap();
+            assert_eq!(s.completes(id).await.dest.as_ref(), Some(&place), "{case}");
+            assert!(std::fs::read(&place).unwrap() == *body, "{case}");
+            assert_eq!(in_folder(), ["clip.mp4"], "{case}");
+            s.restart(&[]).await;
+
+            if is_changed {
+                std::fs::rename(&place, s.dir.join("moved.mp4")).unwrap();
+                std::fs::write(&place, "mine").unwrap();
+            }
+            let removed = s.core.remove(id, true).await.unwrap();
+            assert_eq!(removed.left.is_some(), is_changed, "{case}");
+            let left = std::fs::read(&place).ok();
+            let mine = is_changed.then_some(&b"mine"[..]);
+            assert_eq!(left.as_deref(), mine, "{case}");
+        }
+        s.core.shutdown().await.unwrap();
+    }
+}
+
 /// The same format id is one file today and a stream tomorrow, or the other
 /// way round.
 #[tokio::test(flavor = "multi_thread")]
