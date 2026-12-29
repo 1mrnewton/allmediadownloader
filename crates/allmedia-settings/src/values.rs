@@ -238,7 +238,8 @@ settings! {
     /// What follows the last download.
     when_all_done: WhenAllDone(WhenAllDone) = WhenAllDone::Nothing;
     /// A command to run after each download, as it was typed. Nothing, or
-    /// nothing but spaces, is no command.
+    /// nothing but spaces, is no command. [`read_command`](crate::read_command)
+    /// takes it apart, and one that it refuses can't be set.
     then_run: ThenRun(String) = String::new();
     /// The speed limit for all downloads together.
     limit_download: LimitDownload(Limit) = Limit::off(1024);

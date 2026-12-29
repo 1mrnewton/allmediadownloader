@@ -10,6 +10,8 @@
 //! - `progress`: progress events and the periodic save
 //! - `save`: writing jobs to the database, and what did not get there
 //! - `shutdown`: stopping without losing progress
+//! - `timetable`: the user's schedule, categories, and what follows a
+//!   download
 //!
 //! Rules every part keeps:
 //!
@@ -61,6 +63,7 @@ mod progress;
 mod save;
 mod schedule;
 mod shutdown;
+mod timetable;
 
 pub(crate) use save::Tried;
 
@@ -75,7 +78,7 @@ use allmedia_engine::{Engine, SourceRequest, SpeedMeter};
 use allmedia_extract::ExtractCx;
 use allmedia_media_ffmpeg::Discovery;
 use allmedia_net::{Net, Url};
-use allmedia_settings::{Change, Field, Quality};
+use allmedia_settings::{AskQuality, Change, Field, Quality};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -87,6 +90,7 @@ use tracing::{debug, error, info, warn};
 use expand::News;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
+use timetable::{expected_name, known_name, sort};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
@@ -102,6 +106,7 @@ use crate::{
     saved::Saved,
     source::raised,
     task::{Internal, RunControl},
+    timetable::{Scheduled, Timetable},
     tools::Tools,
 };
 
@@ -133,6 +138,14 @@ struct Entry {
     removing: Option<bool>,
     /// The queue position in the last view of this job the UIs were given.
     told_position: Option<usize>,
+    /// What that view said it waits for.
+    told_scheduled: Option<Scheduled>,
+    /// The question that its last run was to put to the user, if its page
+    /// had something to choose.
+    asked: AskQuality,
+    /// That run found nothing to ask, before the time for downloads: so the
+    /// same question is no reason to start it again before that.
+    has_looked: bool,
     /// The UIs have been told of this job, or could list it from the start.
     is_told: bool,
 }
@@ -150,6 +163,9 @@ impl Entry {
             to_release: None,
             removing: None,
             told_position: None,
+            told_scheduled: None,
+            asked: AskQuality::Never,
+            has_looked: false,
             is_told: true,
         };
         entry.read_ranges();
@@ -270,6 +286,8 @@ pub(crate) struct Actor {
     jobs: HashMap<JobId, Entry>,
     /// The settings, and what this run was given instead.
     preferences: Preferences,
+    /// What the user has set to happen by itself.
+    timetable: Timetable,
     /// [`Preferences::max_active`], where tests can set it.
     max_active: usize,
     /// Some jobs' place in the queue may not be the one the UIs were told.
@@ -310,7 +328,8 @@ impl Actor {
         *per_host = usize::from(preferences.connections()).max(*per_host);
         let net = Net::new(&config.net)?;
         let engine = Engine::new(net.clone());
-        engine.global_limit().set_rate(preferences.speed_limit());
+        let clock = config.timetable.then(|| config.clock.clone());
+        let timetable = Timetable::new(clock, preferences.saved().clone());
         let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
         let places = match config.ffmpeg_folders.clone() {
             Some(folders) => Discovery::new()
@@ -384,6 +403,7 @@ impl Actor {
             order,
             jobs,
             preferences,
+            timetable,
             max_active,
             queue_moved: false,
             news: VecDeque::new(),
@@ -397,12 +417,14 @@ impl Actor {
             closing: watch::Sender::new(false),
             done: false,
         };
+        actor.set_limit();
         // The app was cut off right after these were complete, with that
         // stored or not.
         actor.complete_placed().await;
         for id in actor.order.clone() {
             actor.drop_work(id).await;
         }
+        actor.timetable.ends().forget();
         // The first `list` tells these places; only later moves are news.
         let mut place = 0;
         for id in &actor.order {
@@ -411,6 +433,9 @@ impl Actor {
                     place += 1;
                     place
                 });
+                let name = expected_name(&entry.rec, &entry.meta);
+                sort(&actor.timetable, &entry.meta, &mut entry.rec, &name);
+                entry.told_scheduled = entry.scheduled(&actor.timetable);
             }
         }
         Ok(actor)
@@ -452,6 +477,9 @@ impl Actor {
                     self.save_progress().await;
                     self.release_the_rest().await;
                 }
+                () = &mut self.timetable.alarm, if deadline.is_none() => {
+                    self.look_at_the_clock().await;
+                }
                 () = sleep_until(retry), if retry.is_some() => self.try_again(),
                 () = sleep_until(deadline), if deadline.is_some() => {
                     self.give_up_waiting().await;
@@ -489,6 +517,11 @@ impl Actor {
             }
             Command::Resume(id, reply) => {
                 let r = self.resume(id).await;
+                self.schedule().await;
+                let _ = reply.send(r);
+            }
+            Command::StartNow(id, reply) => {
+                let r = self.start_now(id).await;
                 self.schedule().await;
                 let _ = reply.send(r);
             }
@@ -578,15 +611,13 @@ impl Actor {
     /// Saves a change of a setting, makes it count and tells everybody.
     async fn change_setting(&mut self, change: Change) -> Result<(), CoreError> {
         let field = change.field();
+        let before = self.preferences.saved().clone();
         if !self.preferences.change(&self.store, change).await? {
             return Ok(());
         }
         self.emit(CoreEvent::Settings(self.preferences.saved().clone()));
+        self.rules_changed(field, &before).await;
         match field {
-            Field::LimitDownload => {
-                let limit = self.preferences.speed_limit();
-                self.engine.global_limit().set_rate(limit);
-            }
             Field::DownloadsAtOnce => {
                 self.max_active = self.preferences.max_active();
                 self.schedule().await;
@@ -756,7 +787,7 @@ impl Actor {
                     place += 1;
                     place
                 });
-                view(e, position)
+                view(e, position, &self.timetable)
             })
             .collect()
     }
@@ -781,7 +812,8 @@ impl Actor {
         let position = self.queue_position(id);
         let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())?;
         entry.told_position = position;
-        Some(view(entry, position))
+        entry.told_scheduled = entry.scheduled(&self.timetable);
+        Some(view(entry, position, &self.timetable))
     }
 
     /// Tells the UIs how a job looks now.
@@ -817,13 +849,16 @@ impl Actor {
                 place += 1;
                 place
             });
-            if entry.is_told && entry.told_position != position {
+            let scheduled = entry.scheduled(&self.timetable);
+            let is_as_told = entry.told_position == position && entry.told_scheduled == scheduled;
+            if entry.is_told && !is_as_told {
                 if moved.len() == EVENTS_PER_TICK {
                     self.queue_moved = true;
                     break;
                 }
                 entry.told_position = position;
-                moved.push(view(entry, position));
+                entry.told_scheduled = scheduled;
+                moved.push(view(entry, position, &self.timetable));
             }
         }
         for v in moved {
@@ -896,6 +931,9 @@ impl Actor {
             return;
         }
         let completed = state == JobState::Completed;
+        if completed || matches!(state, JobState::Failed { .. }) {
+            self.timetable.ends().note();
+        }
         if completed {
             entry.rec.completed_at = Some(now_ms());
         }
@@ -908,18 +946,16 @@ impl Actor {
     }
 }
 
-fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
+fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> JobView {
     let (rec, meta) = (&entry.rec, &entry.meta);
+    let scheduled = entry.scheduled(timetable);
     // A job that was under way when the app was killed can have the facts of
     // an earlier failure saved with it.
     let has_failed = matches!(rec.state, JobState::Failed { .. });
     JobView {
         id: rec.id,
         url: rec.url.clone(),
-        name: rec
-            .filename
-            .clone()
-            .unwrap_or_else(|| name_from_url(&rec.url)),
+        name: known_name(rec, meta).map_or_else(|| name_from_url(&rec.url), str::to_owned),
         dest: rec.dest.clone(),
         state: rec.state.clone(),
         total: rec.total,
@@ -956,6 +992,9 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             }),
             batch: meta.batch,
             completed_at: rec.completed_at,
+            scheduled: scheduled.is_some(),
+            starts_at: scheduled.and_then(|s| s.starts_at.map(|at| at.saturating_mul(1000))),
+            category: entry.category(timetable).map(|one| one.name.clone()),
         },
     }
 }

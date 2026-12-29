@@ -4,6 +4,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 pub(crate) mod av;
+pub(crate) mod clock;
 pub(crate) mod warnings;
 
 use std::{
@@ -70,6 +71,8 @@ pub(crate) fn temp_dir(name: &str) -> TestDir {
 pub(crate) fn config(dir: &Path) -> CoreConfig {
     let mut c = CoreConfig::new(dir.join("downloads"));
     c.connections = Some(4);
+    // Every file in one folder, at any time. `timetable.rs` turns it on.
+    c.timetable = false;
     c.progress_interval = Duration::from_millis(20);
     c.save_interval = Duration::from_millis(50);
     // What a test sees must not depend on an ffmpeg that is installed.

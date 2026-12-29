@@ -42,7 +42,8 @@ have, at worst with what is built in.
 The core holds all of the user's settings (`allmedia-settings`), saves them and
 tells every listener when one changes. It acts on the speed limit for downloads,
 the number of downloads at once, the connections, the download folder, the
-default quality, the question for the quality and the path to ffmpeg.
+default quality, the question for the quality, the path to ffmpeg, the schedule,
+the categories and the command after a download.
 
 One of these does not count in full at once. To one server the core opens at
 most 16 connections for all downloads together, or as many as `connections`
@@ -53,13 +54,9 @@ These are stored, and nothing in the core acts on them:
 
 | Setting | What is missing |
 | --- | --- |
-| `scheduled`, `times` | The schedule: nothing starts, stops or slows down by the clock. |
-| `categories` | A finished file stays in the download folder, not in the folder of its category. |
-| `when_all_done`, `then_run` | Nothing happens when the last download is done: no sleep, no quit, no command. |
-| `when_done` | A finished file is not opened or shown. |
 | `subtitles` | No subtitles are downloaded. |
 | `limit_upload` | Nothing is uploaded, as there are no torrents yet. |
 | `watch_clipboard`, `notify`, `check_updates` | For the desktop app to act on: the core has no clipboard, no notifications and no updates. |
-| `density`, `on_close` | For the desktop app: its list has no compact rows yet, and it has no tray to stay in. |
-
-`theme` and `reduce_motion` are for the desktop app too, which follows them.
+| `when_done`, `when_all_done` | For the desktop app to act on: the core says when a download, or everything, has finished (`CoreEvent::Finished`, `CoreEvent::AllFinished`). |
+| `theme`, `reduce_motion` | Nothing: they are about the windows of the desktop app, which follows them. |
+| `density`, `on_close` | For the desktop app: it has no compact rows and no tray yet. |

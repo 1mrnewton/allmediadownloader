@@ -1,0 +1,29 @@
+{
+  "minimum_chrome_version": null,
+  "action": {
+    "default_title": "All Media Downloader",
+    "default_popup": "popup.html",
+    "default_area": "navbar",
+    "default_icon": {
+      "16": "icons/mark-16.png",
+      "32": "icons/mark-32.png"
+    },
+    "theme_icons": [
+      { "size": 16, "light": "icons/mark-light-16.png", "dark": "icons/mark-dark-16.png" },
+      { "size": 32, "light": "icons/mark-light-32.png", "dark": "icons/mark-dark-32.png" }
+    ]
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "allmedia@1mrnewton.github.io",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": {
+        "required": ["authenticationInfo", "browsingActivity", "websiteContent"]
+      }
+    }
+  }
+}

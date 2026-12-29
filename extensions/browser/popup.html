@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>All Media Downloader</title>
+    <link rel="stylesheet" href="theme.css" />
+    <link rel="stylesheet" href="popup.css" />
+    <script src="content/words.js" defer></script>
+    <script src="content/icons.js" defer></script>
+    <script src="popup.js" type="module"></script>
+  </head>
+  <body>
+    <header>
+      <h1>All Media Downloader</h1>
+      <p id="connection" role="status"></p>
+    </header>
+    <ul id="videos" aria-label="Videos on this page"></ul>
+    <p id="empty" hidden>No video found on this page.</p>
+    <p id="message" role="status" hidden></p>
+    <footer>
+      <div id="switches"></div>
+      <button id="open" class="link" type="button">Open All Media Downloader</button>
+    </footer>
+  </body>
+</html>

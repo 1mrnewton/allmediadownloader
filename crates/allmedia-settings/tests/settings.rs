@@ -224,6 +224,8 @@ fn texts_that_mean_nothing_are_refused() {
     }
     assert!(accepted(Change::ThenRun("say \"done\" &&\n true".into())));
     assert!(!accepted(Change::ThenRun("a\0b".into())));
+    assert!(!accepted(Change::ThenRun("say don't".into())));
+    assert!(!accepted(Change::ThenRun("'' done".into())));
 }
 
 #[test]

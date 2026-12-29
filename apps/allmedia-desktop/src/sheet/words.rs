@@ -43,17 +43,21 @@ impl Size {
     }
 }
 
-fn videos(n: usize) -> String {
-    let noun = if n == 1 { "video" } else { "videos" };
+/// How many there are of what: "5 videos", "1 file".
+fn number(offer: &Offer) -> String {
+    let n = offer.videos().len();
+    let noun = match (offer.is_of_files(), n) {
+        (false, 1) => "video",
+        (false, _) => "videos",
+        (true, 1) => "file",
+        (true, _) => "files",
+    };
     format!("{} {noun}", format::count(n))
 }
 
 /// The title of the sheet: the video's, the playlist's, or "5 videos".
 pub(super) fn heading(offer: &Offer) -> SharedString {
-    offer
-        .title
-        .clone()
-        .unwrap_or_else(|| videos(offer.videos().len()).into())
+    offer.title.clone().unwrap_or_else(|| number(offer).into())
 }
 
 /// The line under the title. What is unknown is left out.
@@ -66,15 +70,15 @@ pub(super) fn under_heading(offer: &Offer) -> String {
         Contents::One { duration, .. } => duration.map(media_length),
         Contents::Several(_) => None,
     };
-    let number = match &offer.contents {
+    let how_many = match &offer.contents {
         // Without a title the number is the heading.
-        Contents::Several(list) if offer.title.is_some() => Some(videos(list.len())),
+        Contents::Several(_) if offer.title.is_some() => Some(number(offer)),
         _ => None,
     };
     let text = |fact: &Option<SharedString>| fact.as_ref().map(ToString::to_string);
     joined(
         [
-            number,
+            how_many,
             text(&offer.uploader),
             length,
             text(&offer.host),
@@ -86,7 +90,6 @@ pub(super) fn under_heading(offer: &Offer) -> String {
 }
 
 /// One or two sites by name, more of them by their number.
-#[allow(dead_code)] // For the shared sheet (§5.10.2).
 pub(super) fn hosts(hosts: &[SharedString]) -> Option<SharedString> {
     match hosts {
         [] => None,

@@ -110,6 +110,18 @@ video 0: 97 346 526 28
 check 0: 105 352 16 16
 video 1: 97 374 526 28
 check 1: 105 380 16 16
+== files
+sheet: 80 48 560 280
+header: 81 49 558 69
+body: 81 118 558 152
+footer: 81 270 558 57
+primary: 511 283 112 32
+all: 97 150 526 28
+check all: 105 156 16 16
+video 0: 97 178 526 28
+check 0: 105 184 16 16
+video 1: 97 206 526 28
+check 1: 105 212 16 16
 == smallest window, scrolled
 sheet: 80 48 560 384
 header: 81 49 558 69
