@@ -363,6 +363,17 @@ impl SettingsView {
     }
 
     #[cfg(test)]
+    pub(super) fn time_errors(&self, cx: &App) -> Vec<SharedString> {
+        let fields = self
+            .schedule
+            .rows
+            .iter()
+            .flat_map(|row| [&row.start, &row.stop]);
+        let errors = fields.filter_map(|field| field.read(cx).error().cloned());
+        errors.collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn start_field(&self, ix: usize) -> &Entity<Field> {
         &self.schedule.rows[ix].start
     }

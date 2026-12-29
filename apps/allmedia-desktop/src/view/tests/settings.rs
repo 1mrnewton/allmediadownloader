@@ -5,7 +5,7 @@ use std::{cell::RefCell, fs, path::Path, rc::Rc, sync::Arc};
 
 use allmedia_core::{
     Format, FormatKind, Settings,
-    settings::{AskQuality, Change, Field, Limit, Quality, ThemeChoice as Theming},
+    settings::{AskQuality, Change, Field, Limit, Quality, Slot, ThemeChoice as Theming, Time},
 };
 use gpui::{KeyUpEvent, Keystroke, Task};
 use tokio::sync::oneshot;
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     quit::{LastSave, QUIT_WAIT},
-    settings::{Ffmpeg, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
+    settings::{Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
     settings_window::{self, Setup},
     sheet::FormatSheet,
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
@@ -200,6 +200,18 @@ impl Pane {
         }
     }
 
+    fn write(&mut self, text: &str) {
+        self.cx.simulate_input(text);
+        self.cx.run_until_parked();
+    }
+
+    /// What is wrong in the table of times, or in the dialog of a category.
+    fn errors_inside(&self) -> Vec<String> {
+        let errors = |view: &SettingsView, cx: &gpui::App| view.errors_inside(cx);
+        let errors = self.view.read_with(&self.cx, errors);
+        errors.iter().map(ToString::to_string).collect()
+    }
+
     fn close(&mut self) {
         self.cx.simulate_keystrokes("secondary-w");
         self.cx.run_until_parked();
@@ -209,9 +221,11 @@ impl Pane {
     fn click_nav(&mut self, row: Row) {
         let section = match row {
             Row::Theme | Row::ReduceMotion => "nav General",
-            Row::SaveTo | Row::DownloadsAtOnce | Row::Connections => "nav Downloads",
+            Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
+            Row::Scheduled | Row::Times => "nav Schedule",
+            Row::Categories => "nav Categories",
             _ => "nav About",
         };
         let at = self.cx.debug_bounds(section).expect(section).center();
@@ -301,12 +315,115 @@ fn the_settings_open_once_and_go_with_the_main_window(cx: &mut TestAppContext) {
     desk.quit();
 }
 
+type Section = (&'static str, &'static [(&'static str, Option<Row>)]);
+
+/// Every row of the design (§5.13), by its section and its words. `None`: there
+/// is no setting for it so far, so the window has no row that could be hidden.
+const DESIGN: [Section; 9] = [
+    (
+        "General",
+        &[
+            ("Theme", Some(Row::Theme)),
+            ("Density", Some(Row::Density)),
+            ("Reduce motion", Some(Row::ReduceMotion)),
+            ("When the window is closed", Some(Row::OnClose)),
+            ("Tell me when downloads finish or fail", Some(Row::Notify)),
+            ("Watch the clipboard for links", Some(Row::WatchClipboard)),
+        ],
+    ),
+    (
+        "Downloads",
+        &[
+            ("Save to", Some(Row::SaveTo)),
+            ("Downloads at once", Some(Row::DownloadsAtOnce)),
+            ("Connections for each download", Some(Row::Connections)),
+            ("When a download finishes", Some(Row::WhenDone)),
+            ("When everything has finished", Some(Row::WhenAllDone)),
+            ("Then run", Some(Row::ThenRun)),
+        ],
+    ),
+    (
+        "Speed",
+        &[
+            ("Limit download speed", Some(Row::LimitDownload)),
+            ("Limit upload speed", Some(Row::LimitUpload)),
+        ],
+    ),
+    (
+        "Media",
+        &[
+            ("Ask for quality", Some(Row::AskQuality)),
+            ("Default quality", Some(Row::DefaultQuality)),
+            ("Subtitles", Some(Row::Subtitles)),
+            ("ffmpeg", Some(Row::Ffmpeg)),
+        ],
+    ),
+    (
+        "Browser",
+        &[
+            ("Extension", None),
+            ("Take over downloads from the browser", None),
+            ("Show “Download this video” on pages", None),
+            ("Sites switched off", None),
+            ("Cookies", None),
+        ],
+    ),
+    (
+        "Torrents",
+        &[
+            ("Port", None),
+            ("Stop seeding at ratio", None),
+            ("Stop seeding after", None),
+            ("Upload slots", None),
+            ("Find peers without a tracker", None),
+        ],
+    ),
+    (
+        "Schedule",
+        &[
+            ("Download only at set times", Some(Row::Scheduled)),
+            ("The table of times", Some(Row::Times)),
+        ],
+    ),
+    (
+        "Categories",
+        &[("The table of categories", Some(Row::Categories))],
+    ),
+    (
+        "About",
+        &[
+            ("Version", Some(Row::Version)),
+            ("Check for updates by itself", Some(Row::CheckUpdates)),
+            ("Data", Some(Row::Data)),
+            ("Licences", Some(Row::Licences)),
+        ],
+    ),
+];
+
+#[test]
+fn every_setting_has_its_row_in_the_design() {
+    let rows = || DESIGN.iter().flat_map(|(_, rows)| rows.iter());
+    for &field in Field::ALL {
+        let row = Row::of(field);
+        assert_eq!(rows().filter(|(_, one)| *one == Some(row)).count(), 1);
+    }
+    // And the list of what is not built holds what has none, and no more.
+    let mut unbuilt = Vec::new();
+    for (section, rows) in DESIGN {
+        let without = rows.iter().filter(|(_, row)| row.is_none());
+        unbuilt.extend(without.map(|(words, _)| (section, *words)));
+    }
+    let listed = NOT_BUILT.iter().map(|(section, words, reason)| {
+        assert!(!reason.is_empty());
+        (*section, *words)
+    });
+    assert_eq!(listed.collect::<Vec<_>>(), unbuilt);
+}
+
 #[gpui::test]
 fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppContext) {
-    let fields = Field::ALL.iter().map(|field| Row::of(*field));
-    let all: Vec<Row> = fields
-        .chain([Row::Version, Row::Data, Row::Licences])
-        .collect();
+    let rows = DESIGN.iter().flat_map(|(_, rows)| rows.iter());
+    let all: Vec<Row> = rows.filter_map(|(_, row)| *row).collect();
     let ground = Ground::new("set-rows");
     let config = config(&ground);
     let mut desk = start(ground, config, cx);
@@ -328,7 +445,15 @@ fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppCont
         .read_with(desk.screen.cx, |view, _| view.section_names());
     assert_eq!(
         sections,
-        ["General", "Downloads", "Speed", "Media", "About"]
+        [
+            "General",
+            "Downloads",
+            "Speed",
+            "Media",
+            "Schedule",
+            "Categories",
+            "About"
+        ]
     );
 
     // All of it is there when the app is started again.
@@ -429,6 +554,81 @@ impl Desk<'_> {
                     "The chosen file is not ffmpeg."
                 );
             }
+            Row::ThenRun => {
+                pane.keys("tab tab tab tab");
+                let note = self.screen.folders.0.data.join("then");
+                let command = match cfg!(windows) {
+                    true => format!("cmd /c echo> {}", note.display()),
+                    false => format!("sh -c 'echo \"$1\" > \"$0\"' '{}'", note.display()),
+                };
+                pane.write(&command);
+                pane.keys("enter");
+                self.until_set("the command", |now| now.then_run == command);
+                let id = self.screen.download("/then.bin", 2000, JobState::Completed);
+                let dest = |view: &MainView| view.list.get(id).unwrap().job.dest.clone();
+                let dest = self.screen.read(dest).unwrap();
+                let end = Instant::now() + PATIENCE;
+                while fs::read_to_string(&note)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    assert!(Instant::now() < end, "timed out waiting for the command");
+                    self.screen.a_while();
+                }
+                if cfg!(unix) {
+                    let written = fs::read_to_string(&note).unwrap();
+                    assert_eq!(written.trim(), dest.to_str().unwrap());
+                }
+            }
+            Row::Scheduled => {
+                pane.keys("tab space");
+                self.until_set("the schedule", |now| now.scheduled);
+                // There is no time, so nothing downloads.
+                let link = self.screen.server.url_for("/later.bin");
+                self.screen.server.add_file("/later.bin", 2000, "\"v1\"");
+                let id = wait(self.screen.core().add(AddRequest::new(link))).unwrap();
+                self.screen.until("the wait", |view| {
+                    let row = view.list.get(id);
+                    row.is_some_and(|row| row.job.details.scheduled)
+                });
+                self.screen.a_while();
+                let requests = self.screen.server.state.requests_to("/later.bin");
+                assert!(requests.is_empty());
+                // But for what the help of the table says.
+                self.screen.press("row later.bin", MouseButton::Right);
+                self.screen.click("item Start now");
+                self.screen.file(id);
+            }
+            Row::Times => {
+                self.screen.server.add_file("/now.bin", 2000, "\"v1\"");
+                let link = self.screen.server.url_for("/now.bin");
+                let id = wait(self.screen.core().add(AddRequest::new(link))).unwrap();
+                self.screen.until_state(id, "Queued");
+                // From midnight to midnight, which is always.
+                pane.keys("tab tab enter");
+                self.until_set("a time", |now| now.times == [Slot::NEW]);
+                pane.keys("tab tab 0 enter");
+                let always = Slot {
+                    stop: Time::MIDNIGHT,
+                    ..Slot::NEW
+                };
+                self.until_set("the whole day", |now| now.times == [always]);
+                self.screen.file(id);
+            }
+            Row::Categories => {
+                // Video, of which also is what comes from this site.
+                pane.keys("tab enter tab tab");
+                pane.write("127.0.0.1");
+                pane.keys("enter");
+                let sites = |now: &Settings| now.categories[0].sites.concat() == "127.0.0.1";
+                self.until_set("the site", sites);
+                let id = self
+                    .screen
+                    .download("/sorted.bin", 2000, JobState::Completed);
+                let folder = self.screen.read(|view| view.folder.join("Video"));
+                assert_eq!(self.folder_of(id), folder);
+            }
             Row::Version => {
                 let version = pane
                     .view
@@ -453,12 +653,8 @@ impl Desk<'_> {
             | Row::WatchClipboard
             | Row::WhenDone
             | Row::WhenAllDone
-            | Row::ThenRun
             | Row::LimitUpload
             | Row::Subtitles
-            | Row::Scheduled
-            | Row::Times
-            | Row::Categories
             | Row::CheckUpdates => {
                 panic!("{row:?} is shown now: say here what it does")
             }
@@ -530,9 +726,13 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         // The nav itself is a stop. Without a limit there is no number.
         for (row, stops) in [
             (Row::Theme, 3),
-            (Row::SaveTo, 4),
+            (Row::SaveTo, 5),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),
+            // While it is off, its table is.
+            (Row::Scheduled, 2),
+            // The list, the menu of each row and the button.
+            (Row::Categories, 9),
             (Row::Version, 4),
         ] {
             let mut pane = desk.open_at(row);
@@ -580,6 +780,8 @@ fn a_refused_value_is_said_and_the_old_one_stays(cx: &mut TestAppContext) {
     let ground = Ground::new("set-refused");
     let config = config(&ground);
     let mut desk = start(ground, config, cx);
+    // For a dialog to go at once.
+    desk.move_less();
     let before = desk.settings();
 
     // Numbers: what the field can tell by itself.
@@ -598,6 +800,40 @@ fn a_refused_value_is_said_and_the_old_one_stays(cx: &mut TestAppContext) {
     desk.pane().unwrap().keys("tab 0 tab");
     desk.until_error(Row::LimitDownload);
     assert_eq!(desk.settings(), before);
+
+    // A command that can't be taken apart, and one that names no program.
+    for (command, wrong) in [
+        ("say \"all done", "There is a \" without a second one."),
+        ("'' all done", "Enter the program first."),
+    ] {
+        let mut pane = desk.open_at(Row::ThenRun);
+        pane.keys("tab tab tab tab");
+        pane.write(command);
+        pane.keys("tab");
+        assert_eq!(desk.until_error(Row::ThenRun), wrong);
+        assert_eq!(desk.settings(), before);
+        // Another section, and what was wrong is not kept.
+        pane.click_nav(Row::Theme);
+    }
+
+    // A time, and the rules of a category.
+    let core = desk.screen.core();
+    wait(core.change_setting(Change::Times(vec![Slot::NEW]))).unwrap();
+    wait(core.change_setting(Change::Scheduled(true))).unwrap();
+    desk.until_set("a time", |now| now.scheduled && now.times == [Slot::NEW]);
+    let before = desk.settings();
+    let mut pane = desk.open_at(Row::Times);
+    pane.keys("tab tab tab 2 5 tab");
+    assert_eq!(pane.errors_inside(), ["Enter a time from 00:00 to 23:59."]);
+    assert_eq!(desk.settings(), before);
+    let mut pane = desk.open_at(Row::Categories);
+    pane.keys("tab enter tab tab");
+    pane.write("nowhere");
+    pane.keys("enter");
+    let wrong = "“nowhere” is not a site. Write it like youtube.com.";
+    assert_eq!(pane.errors_inside(), [wrong]);
+    assert_eq!(desk.settings(), before);
+    pane.keys("escape");
 
     // Paths: what the core says.
     desk.open_at(Row::SaveTo);

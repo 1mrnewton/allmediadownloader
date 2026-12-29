@@ -446,6 +446,9 @@ fn refusal(error: &CoreError) -> String {
         CoreError::InvalidSetting(wrong) => match wrong.field {
             Field::SaveTo => NO_FOLDER,
             Field::Ffmpeg => "The app can’t use this file. Choose another one.",
+            // The fields have looked at everything else.
+            Field::Times => "There is no room for more times. Remove one first.",
+            Field::Categories => "There is no room for this category. Delete another one first.",
             _ => "The app can’t use this value.",
         }
         .to_owned(),

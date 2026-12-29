@@ -7,7 +7,7 @@ use allmedia_core::{
     settings::{Category, Change, Days, Limit, SPEED, Slot, Time},
 };
 
-use crate::settings::{Facts, Ffmpeg, Row, ffmpeg::FfmpegState, view::Update};
+use crate::settings::{Facts, Ffmpeg, Row, WAITING, ffmpeg::FfmpegState, view::Update};
 
 /// What the window is opened with.
 pub(crate) struct Sample {
@@ -162,23 +162,8 @@ pub(crate) const STATES: &[State] = &[
         sample.set(Change::Scheduled(true));
         sample.set(Change::Categories(Vec::new()));
     }),
-    // Only what the core can do already: most of the rows are hidden.
+    // As the app has it: the rows that would do nothing yet are hidden.
     ("few", |sample| {
-        sample.hidden = vec![
-            Row::Density,
-            Row::ReduceMotion,
-            Row::OnClose,
-            Row::Notify,
-            Row::WatchClipboard,
-            Row::WhenDone,
-            Row::WhenAllDone,
-            Row::ThenRun,
-            Row::LimitUpload,
-            Row::Subtitles,
-            Row::Ffmpeg,
-            Row::Scheduled,
-            Row::Times,
-            Row::Categories,
-        ];
+        sample.hidden = WAITING.iter().map(|(row, _)| *row).collect();
     }),
 ];

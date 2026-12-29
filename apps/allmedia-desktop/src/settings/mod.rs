@@ -25,6 +25,8 @@ pub(crate) mod view;
 mod waiting;
 mod words;
 
+#[cfg(test)]
+pub(crate) use waiting::NOT_BUILT;
 pub(crate) use {
     ffmpeg::Ffmpeg,
     values::{ChangeId, Row},

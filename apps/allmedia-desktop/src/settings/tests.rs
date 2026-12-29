@@ -1232,7 +1232,7 @@ fn the_dialog_stays_in_the_window_whatever_is_wrong(cx: &mut TestAppContext) {
         window.keys("secondary-v tab");
     }
     let dialog = window.dialog().expect("the dialog is open");
-    let errors = dialog.read_with(window.cx, |dialog, cx| dialog.error_count(cx));
+    let errors = dialog.read_with(window.cx, |dialog, cx| dialog.errors(cx).len());
     assert_eq!(errors, 3);
     let panel = window.bounds("panel");
     let height = px(SETTINGS_MIN.1);

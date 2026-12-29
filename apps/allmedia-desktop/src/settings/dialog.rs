@@ -127,11 +127,10 @@ impl CategoryDialog {
     }
 
     #[cfg(test)]
-    pub(super) fn error_count(&self, cx: &gpui::App) -> usize {
+    pub(super) fn errors(&self, cx: &gpui::App) -> Vec<SharedString> {
         let fields = [&self.name, &self.types, &self.sites].into_iter();
-        fields
-            .filter(|field| field.read(cx).error().is_some())
-            .count()
+        let errors = fields.filter_map(|field| field.read(cx).error().cloned());
+        errors.collect()
     }
 
     /// What is wrong with a field, if anything. A name that is not there yet

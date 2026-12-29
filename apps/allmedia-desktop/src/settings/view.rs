@@ -9,7 +9,7 @@ use std::{
 
 use allmedia_core::{
     Settings,
-    settings::{Change, Field as Setting, Limit},
+    settings::{Change, Field as Setting, Limit, read_command},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle,
@@ -73,7 +73,7 @@ struct Section {
 
 /// The sections in their order. One more is one more entry here, and what
 /// draws its rows in `rows.rs`. Still to come are Browser, after Media, and
-/// Torrents, after that.
+/// Torrents, after that: see `waiting.rs`.
 const SECTIONS: &[Section] = &[
     Section {
         name: "General",
@@ -638,6 +638,10 @@ impl SettingsView {
         }
         let text = field.read(cx).text(cx).to_owned();
         let Some((numbers, _)) = number_of(&self.values, row) else {
+            if let Err(wrong) = read_command(&text) {
+                field.update(cx, |field, cx| field.set_error(wrong, cx));
+                return;
+            }
             self.change(Change::ThenRun(text.trim().to_owned()), cx);
             self.write_wanted(row, window, cx);
             return;
@@ -1064,6 +1068,16 @@ impl SettingsView {
     #[cfg(test)]
     pub(crate) fn version_number(&self) -> SharedString {
         self.facts.version.clone()
+    }
+
+    /// What is wrong in the table of times, and in the dialog of a category.
+    #[cfg(test)]
+    pub(crate) fn errors_inside(&self, cx: &App) -> Vec<SharedString> {
+        let mut errors = self.time_errors(cx);
+        if let Some((Over::Category(dialog), _)) = &self.over {
+            errors.extend(dialog.read(cx).errors(cx));
+        }
+        errors
     }
 
     #[cfg(test)]
