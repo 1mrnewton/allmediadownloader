@@ -39,7 +39,7 @@ use super::{
     facts::{FilePriority, SeedingEnd, TorrentTrouble, all_refuse},
     failures,
     hub::Hub,
-    place::{self, Past, Place},
+    place::{self, Mending, Past, Place},
     record::{Marks, Numbers, OnDisk, Origin, Origins},
 };
 use crate::{CoreError, Failure, FailureKind, failure::CRASHED, source::raised, task::Internal};
@@ -139,6 +139,8 @@ pub(crate) struct Plan {
     pub(crate) origins: Origins,
     /// Such a run was the last.
     pub(crate) was_cut_off: bool,
+    /// Whether it may write to files that were complete and have changed.
+    pub(crate) mending: Mending,
     /// Something of it was there at the end of the last run.
     pub(crate) has_begun: bool,
     pub(crate) search: Search,
@@ -494,15 +496,12 @@ impl TorrentTask {
     ) -> Result<Origins, Before> {
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
         let (root, shared) = (root.to_owned(), self.shared.clone());
-        let past = Past {
-            origins,
-            saved: storage_state(resume, metainfo.info_hash()).unwrap_or(resume.to_vec()),
-            is_last: !plan.was_cut_off,
-        };
+        let past = past(plan, metainfo.info_hash(), resume, origins);
+        let mending = plan.mending;
         let settled = blocking(move || {
             let info = metainfo.info();
             let all: Vec<usize> = (0..info.files().len()).collect();
-            place::settle(&root, info, &marks, &all, &past, &shared.cancel)
+            place::settle(&root, info, &marks, &all, &past, mending, &shared.cancel)
         });
         let origins: Origins = settled.await??.into_iter().collect();
         let noted = self
@@ -514,8 +513,8 @@ impl TorrentTask {
     }
 
     /// Opens the files, without making any but those that get bytes out of
-    /// the side file. For a job that is complete they
-    /// are looked at first: the session would download what is missing.
+    /// the side file. For a job that is complete they are looked at first: the
+    /// session would download what is missing.
     async fn storage(
         &self,
         metainfo: &Arc<Metainfo>,
@@ -536,7 +535,7 @@ impl TorrentTask {
             }));
         });
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
-        let resume = resume.to_vec();
+        let past = past(plan, metainfo.info_hash(), resume, origins.clone());
         let (only_seeds, shared) = (self.only_seeds, self.shared.clone());
         blocking(move || {
             let info = metainfo.info();
@@ -551,11 +550,14 @@ impl TorrentTask {
             let storage = DiskStorage::open_among(&root, info, marks.selection(), owners);
             let storage = storage.map_err(|e| failures::of_storage(&e))?;
             if only_seeds {
-                let saved = storage_state(&resume, info.info_hash()).unwrap_or(resume);
-                let checked = storage.resume(&saved, &mut |_| (), &shared.cancel);
+                let checked = storage.resume(&past.saved, &mut |_| (), &shared.cancel);
                 checked.map_err(|e| failures::of_storage(&e))?;
                 if !place::is_complete(&storage) {
-                    return Err(failures::damaged().into());
+                    let wanted: Vec<usize> = marks.wanted().collect();
+                    let (asks, cancel) = (Mending::Asks, &shared.cancel);
+                    let which = place::settle(&root, info, &marks, &wanted, &past, asks, cancel);
+                    let which = which.err().filter(failures::is_damage);
+                    return Err(which.unwrap_or_else(failures::damaged).into());
                 }
             }
             Ok(Arc::new(storage))
@@ -679,6 +681,16 @@ impl TorrentTask {
             place::on_disk(&files.root, files.metainfo.info(), have.as_ref())
         });
         look.await.unwrap_or_default()
+    }
+}
+
+/// What the files were like when nobody had looked yet. `resume` is what the
+/// session has saved, or the storage before there was a session.
+fn past(plan: &Plan, info_hash: InfoHash, resume: &[u8], origins: Origins) -> Past {
+    Past {
+        origins,
+        saved: storage_state(resume, info_hash).unwrap_or(resume.to_vec()),
+        is_last: !plan.was_cut_off,
     }
 }
 

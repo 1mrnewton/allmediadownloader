@@ -230,8 +230,10 @@ pub enum TorrentProblem {
     /// that is added as what it is is refused at once
     /// ([`crate::CoreError::SameTorrent`]).
     AlreadyInList,
-    /// The files did not pass the torrent's check any more. Trying again
-    /// downloads the parts that are damaged.
+    /// Files that were complete are not any more as the torrent has them.
+    /// Trying again downloads the parts that are damaged, but only of files
+    /// that are the torrent's: nothing is written to one that was there
+    /// before it.
     DataDamaged,
     /// Something else, or a problem that only a newer version knows.
     #[serde(other)]

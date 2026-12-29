@@ -192,9 +192,24 @@ pub(crate) struct Past {
     pub(crate) is_last: bool,
 }
 
+/// What becomes of a file that the torrent has downloaded, and that somebody
+/// has changed since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mending {
+    /// The user knows of it and has tried again: its damaged parts are
+    /// downloaded anew.
+    Agreed,
+    /// The user is to hear of it first.
+    Asks,
+    /// The user has chosen other files, and that does not go together.
+    Refused,
+}
+
 /// Looks at the places of some files before the torrent writes there, and
 /// says for each what is there now. Fails if something is at the place of one
-/// that is wanted that is not the torrent's, nor certainly the file.
+/// that is wanted that is not the torrent's, nor certainly the file. So it
+/// does if a wanted one that was complete has changed, but for one of the
+/// torrent's if that is [agreed](Mending::Agreed).
 ///
 /// Nothing is written.
 pub(crate) fn settle(
@@ -203,6 +218,7 @@ pub(crate) fn settle(
     marks: &Marks,
     files: &[usize],
     past: &Past,
+    mending: Mending,
     cancel: &AtomicBool,
 ) -> Result<Vec<(usize, Origin)>, Failure> {
     let of_storage = |e: Error| failures::of_storage(&e);
@@ -210,9 +226,12 @@ pub(crate) fn settle(
     let changed = storage.changed_since(&past.saved).map_err(of_storage)?;
     let is_known = changed.is_some();
     let changed: HashSet<usize> = changed.unwrap_or_default().into_iter().collect();
+    let still_has = |file| storage.still_has(&past.saved, file).map_err(of_storage);
     let mut settled = Vec::with_capacity(files.len());
+    let mut damaged = Vec::new();
     for &file in files {
         let Some(path) = info.safe_path(file) else {
+            settled.push((file, Origin::Unknown));
             continue;
         };
         let path = root.join(path);
@@ -231,17 +250,35 @@ pub(crate) fn settle(
             // Whatever comes there now is not what was there.
             (_, None) => Origin::Unknown,
             (Origin::Unknown, _) if !is_wanted => Origin::Unknown,
-            (Origin::Whole | Origin::Found, _) => was,
+            (Origin::Whole | Origin::Found, _) if is_known && !changed.contains(&file) => was,
+            // It can be the same all the same, with another time.
+            (Origin::Whole | Origin::Found, Some(found))
+                if found.is_file() && (is_right()? || still_has(file)?) =>
+            {
+                was
+            }
+            (Origin::Whole | Origin::Found, _) if !is_wanted => Origin::Unknown,
+            (Origin::Found, _) => return Err(failures::theirs_changed(&path)),
+            (Origin::Whole, _) => {
+                if mending != Mending::Agreed {
+                    damaged.push(path);
+                }
+                was
+            }
             (Origin::Made, _) if !past.is_last || !is_known || !changed.contains(&file) => was,
             // Somebody has it from elsewhere.
             (_, Some(found)) if found.is_file() && is_right()? => Origin::Found,
-            (Origin::Made, _) if storage.still_has(&past.saved, file).map_err(of_storage)? => was,
+            (Origin::Made, _) if still_has(file)? => was,
             _ if !is_wanted => Origin::Unknown,
             _ => return Err(failures::in_the_way(&path)),
         };
         settled.push((file, now));
     }
-    Ok(settled)
+    match (damaged.first(), mending) {
+        (None, _) => Ok(settled),
+        (Some(path), Mending::Refused) => Err(failures::would_be_written_over(path)),
+        (Some(path), _) => Err(failures::changed(path, damaged.len() - 1)),
+    }
 }
 
 /// Whether what is at `path` is this file of the torrent, byte for byte.
@@ -342,8 +379,9 @@ impl Removal {
     /// bytes of their neighbours. Then the folders that are empty.
     ///
     /// What somebody else has put there stays, and so do the folders it is
-    /// in, also if it has taken the place of an unfinished file. And unless all is to go, so does every file that was complete once,
-    /// and every other that is not just as the torrent has left it.
+    /// in, also if it has taken the place of an unfinished file. And unless
+    /// all is to go, so does every file that was complete once, and every
+    /// other that is not just as the torrent has left it.
     pub(crate) fn run(self) {
         let Self { root, info, .. } = &self;
         // With no file selected it takes nothing out of the side file.

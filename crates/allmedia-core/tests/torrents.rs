@@ -867,6 +867,118 @@ async fn a_file_that_takes_the_place_of_an_unfinished_one_stays() {
     seeder.core.shutdown().await.unwrap();
 }
 
+/// Changes a byte of a file and adds some, as a program does that writes tags,
+/// and gives what is in it now.
+fn edited(path: &Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[70_000] ^= 1;
+    bytes.extend(b"TAG");
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_more_file_does_not_undo_what_the_user_has_changed() {
+    let dir = temp_dir("torrent-edited");
+    // Each shares a piece with the next.
+    let names = [("a", 100_000), ("b", 100_000), ("c", 100_000)];
+    let torrent = Torrent::new("Al", &names, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let config = torrent_config(&dir.join("other"));
+    let downloads = config.download_dir.clone();
+    let (first, third) = (downloads.join("Al/a"), downloads.join("Al/c"));
+    // The files are the user's own, or the torrent has made them.
+    for (is_found, is_restarted) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut core = Core::spawn(config.clone()).await.unwrap();
+        if is_found {
+            torrent.save(&downloads);
+            // The last byte of the first is in a piece with the second.
+            std::fs::remove_file(&third).unwrap();
+        }
+        let request = asking(torrent.magnet(seeder.address));
+        let id = core.add(request).await.unwrap();
+        offered(&core, id).await;
+        core.choose(id, files(&[0])).await.unwrap();
+        completed(&core, id).await;
+        assert!(first.exists(), "in no other folder");
+
+        let mine = edited(&first);
+        let more = vec![(2, FilePriority::Normal)];
+        let refused = core.set_files(id, more.clone()).await;
+        let Err(CoreError::Failed(failure)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(failure.facts.torrent, Some(TorrentProblem::DataDamaged));
+        assert!(failure.to_string().contains("Al/a"), "{failure}");
+        let after = job(&core, id).await;
+        assert_eq!(after.state, JobState::Completed);
+        assert_eq!(facts(&after).files, Some((1, 3)), "nothing has changed");
+
+        if is_restarted {
+            // It would be sent, and is not what the others want.
+            core.shutdown().await.unwrap();
+            core = Core::spawn(config.clone()).await.unwrap();
+            let (failed, words) = wait_for_failure(&core, id).await;
+            assert_eq!(problem(&failed), TorrentProblem::DataDamaged);
+            assert!(words.contains("Al/a"), "{words}");
+            assert_eq!(std::fs::read(&first).unwrap(), mine);
+            core.resume(id).await.unwrap();
+            if is_found {
+                // Trying again is no leave to write to a file of the user's.
+                let (_, words) = wait_for_failure(&core, id).await;
+                assert!(words.contains("Al/a"), "{words}");
+                assert_eq!(std::fs::read(&first).unwrap(), mine);
+            } else {
+                completed(&core, id).await;
+                assert_eq!(std::fs::read(&first).unwrap(), torrent.files[0].1);
+            }
+        }
+        if !is_restarted || is_found {
+            // Without that file there is nothing against it.
+            assert_eq!(std::fs::read(&first).unwrap(), mine);
+            let without = vec![(0, FilePriority::Skip), (2, FilePriority::Normal)];
+            core.set_files(id, without).await.unwrap();
+            if is_restarted {
+                core.resume(id).await.unwrap();
+            }
+            completed(&core, id).await;
+            assert_eq!(std::fs::read(&third).unwrap(), torrent.files[2].1);
+            assert_eq!(std::fs::read(&first).unwrap(), mine);
+        }
+        core.remove(id, false).await.unwrap();
+        core.shutdown().await.unwrap();
+        std::fs::remove_dir_all(downloads.join("Al")).unwrap();
+    }
+    seeder.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_another_time_is_still_the_same() {
+    let dir = temp_dir("torrent-touched");
+    let torrent = three("Touched");
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let config = torrent_config(&dir.join("other"));
+    let core = Core::spawn(config.clone()).await.unwrap();
+    let request = asking(torrent.magnet(seeder.address));
+    let id = core.add(request).await.unwrap();
+    offered(&core, id).await;
+    core.choose(id, files(&[0, 1])).await.unwrap();
+    completed(&core, id).await;
+    let first = config.download_dir.join(&torrent.files[0].0);
+    let later = std::time::SystemTime::now() + Duration::from_secs(9);
+    let file = std::fs::File::options().write(true).open(first).unwrap();
+    file.set_modified(later).unwrap();
+    let more = vec![(2, FilePriority::Normal)];
+    core.set_files(id, more).await.unwrap();
+    let all = |j: &allmedia_core::JobView| {
+        j.state == JobState::Completed && facts(j).files == Some((3, 3))
+    };
+    wait_for(&core, id, "all of it", all).await;
+    assert_eq!(torrent.found_in(&config.download_dir), [0, 1, 2]);
+    core.shutdown().await.unwrap();
+    seeder.core.shutdown().await.unwrap();
+}
+
 /// So slow that whoever has it wants more for longer than the test takes.
 #[derive(Debug)]
 struct Crawl;

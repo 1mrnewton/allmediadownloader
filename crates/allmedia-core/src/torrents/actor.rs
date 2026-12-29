@@ -46,7 +46,7 @@ use crate::{
         failures,
         hub::{Hub, Wishes},
         kept::Kept,
-        place::{self, Past, Place},
+        place::{self, Mending, Past, Place},
         record::{Marks, Numbers, Origin, Origins, Seeding, TorrentMeta},
         run::{
             End, Event, FileChoice, Go, Last, Looked, Order, Plan, Search, Shared, Step, Taken,
@@ -637,7 +637,9 @@ impl Actor {
                     is_last: !look.is_open,
                 };
                 let (root, never) = (&look.root, AtomicBool::new(false));
-                let origins = place::settle(root, info, &look.marks, &look.files, &past, &never)?;
+                let (marks, files) = (&look.marks, &look.files);
+                let refused = Mending::Refused;
+                let origins = place::settle(root, info, marks, files, &past, refused, &never)?;
                 Ok(Looked { origins, have })
             });
             let looked = looked.await.unwrap_or_else(|_| Err(failures::stopped()));
@@ -674,10 +676,14 @@ impl Actor {
         }
         let wants_more = marks.wants_more_than(&torrent.files);
         if let Some(root) = root {
+            // What is complete is not written to until it is to be downloaded
+            // again. By then the user can have changed any of its files.
+            let begins_again = is_complete && wants_more;
             let is_new = |file: &usize| {
                 !torrent.files.is_wanted(*file) && torrent.origins.of(*file) == Origin::Unknown
             };
-            let files: Vec<usize> = marks.wanted().filter(is_new).collect();
+            let is_unsure = |file: &usize| begins_again || is_new(file);
+            let files: Vec<usize> = marks.wanted().filter(is_unsure).collect();
             let was_looked_at = |file: &usize| {
                 let origins = looked.iter().flat_map(|looked| &looked.origins);
                 origins.map(|(at, _)| at).any(|at| at == file)
@@ -1137,6 +1143,10 @@ impl Actor {
         Go::Start(Box::new(Plan {
             origins: torrent.origins.clone(),
             was_cut_off: torrent.is_open,
+            mending: match torrent.is_told_of_damage {
+                true => Mending::Agreed,
+                false => Mending::Asks,
+            },
             marks: torrent.files.clone(),
             sequential: torrent.sequential,
             limit: limit.for_session(),
@@ -1197,6 +1207,8 @@ impl Actor {
         };
         if let Some(torrent) = &mut entry.meta.torrent {
             torrent.is_open = true;
+            // It was agreed to once.
+            torrent.is_told_of_damage = false;
         }
         self.save_meta(id).await;
         self.set_state(id, JobState::Downloading).await;
@@ -1258,6 +1270,9 @@ impl Actor {
         let run = entry.run.take();
         if let Some(torrent) = &mut entry.meta.torrent {
             torrent.origins.note_end(&last.files);
+            if let End::Failed(failure) = &end {
+                torrent.is_told_of_damage = failures::is_damage(failure);
+            }
         }
         if let Some(numbers) = last.numbers {
             if let Some(torrent) = &mut entry.meta.torrent {

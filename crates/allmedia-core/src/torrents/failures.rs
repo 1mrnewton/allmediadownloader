@@ -84,6 +84,48 @@ pub(crate) fn damaged() -> Failure {
     )
 }
 
+/// A file that the torrent has downloaded, and as many `others`, are not any
+/// more as they were. The next try writes to them.
+pub(crate) fn changed(path: &Path, others: usize) -> Failure {
+    let path = path.display();
+    let words = match others {
+        0 => format!(
+            "{path} has changed since it was downloaded; try again to download its damaged parts \
+             anew, or leave this file out"
+        ),
+        _ => format!(
+            "{path} and {others} more of the files have changed since they were downloaded; try \
+             again to download the damaged parts anew, or leave these files out"
+        ),
+    };
+    failure(FailureKind::Other, TorrentProblem::DataDamaged, words)
+}
+
+/// More files are wanted, and for that the torrent would write to one that
+/// somebody has changed.
+pub(crate) fn would_be_written_over(path: &Path) -> Failure {
+    let words = format!(
+        "{} has changed since it was downloaded, and would be written over; move it away or leave \
+         this file out",
+        path.display()
+    );
+    failure(FailureKind::Other, TorrentProblem::DataDamaged, words)
+}
+
+/// A file that was there before the torrent is not any more as it was.
+pub(crate) fn theirs_changed(path: &Path) -> Failure {
+    let words = format!(
+        "{} was there before the torrent and has changed since, so nothing is written to it; put \
+         the old one back, move it away or leave this file out",
+        path.display()
+    );
+    failure(FailureKind::Other, TorrentProblem::DataDamaged, words)
+}
+
+pub(crate) fn is_damage(failure: &Failure) -> bool {
+    failure.facts.torrent == Some(TorrentProblem::DataDamaged)
+}
+
 /// Something is at the place of a file, and it is not known to be right.
 pub(crate) fn in_the_way(path: &Path) -> Failure {
     let words = format!(

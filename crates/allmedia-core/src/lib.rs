@@ -1132,7 +1132,9 @@ impl CoreHandle {
     /// A file that is at the place of one that is wanted now, and that the
     /// torrent has not made, is never written over. If it is certainly the
     /// right one it is taken as it is. If not, this fails with
-    /// [`CoreError::Failed`] and nothing changes.
+    /// [`CoreError::Failed`] and nothing changes. The same holds if it was
+    /// complete and somebody has changed one of its files since: with one more
+    /// file wanted, that would be downloaded again.
     ///
     /// [`CoreError::InvalidItems`]: the torrent has no such file, or none
     /// would be left that is wanted. [`CoreError::NotAllowed`]: the job is no

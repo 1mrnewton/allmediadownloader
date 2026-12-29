@@ -332,6 +332,9 @@ pub(crate) struct TorrentMeta {
     /// The session has its files open to write, or had when the app was cut
     /// off: what was saved about them is not the last word.
     pub(crate) is_open: bool,
+    /// The user has heard that files have changed since they were downloaded.
+    /// If they try again, those are downloaded anew where they are damaged.
+    pub(crate) is_told_of_damage: bool,
     pub(crate) seeding: Seeding,
     /// Bytes sent, in all runs.
     pub(crate) uploaded: u64,
