@@ -724,6 +724,37 @@ async fn a_server_that_resets_the_handshake_was_reached() {
     }
 }
 
+#[tokio::test]
+async fn replies_are_counted_whatever_they_say() {
+    let config = NetConfig {
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    };
+    let net = Net::new(&config).unwrap();
+    let there = net.clone();
+    let send = async |url: &Url| drop(net.send_builder(net.get(url.clone())).await);
+
+    // Port 1 is reserved and unused.
+    send(&Url::parse("http://127.0.0.1:1/f").unwrap()).await;
+    let (silent, _) = serve(vec![Reply::hang_up()]).await;
+    send(&silent).await;
+    assert_eq!(there.answers(), 0);
+
+    let (url, _) = serve(vec![
+        Reply::ok("here"),
+        Reply::status("404 Not Found"),
+        Reply::status("302 Found"),
+    ])
+    .await;
+    send(&url).await;
+    assert_eq!(there.answers(), 1);
+    send(&url).await;
+    assert_eq!(there.answers(), 2);
+    let once = net.get(url).build().unwrap();
+    net.send_once(once, |_| true).await.unwrap();
+    assert_eq!(there.answers(), 3);
+}
+
 /// What an error says about whether the server was there: the link it was not
 /// reached at, and whether the connection was refused.
 #[tokio::test]
