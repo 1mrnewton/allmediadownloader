@@ -17,7 +17,7 @@ use allmedia_stream::{BoxFuture, FetchOptions, Fetched, StreamError};
 use tokio::sync::OnceCell;
 use tracing::{info, warn};
 
-use crate::{Failure, FailureKind};
+use crate::{Failure, FailureKind, Ffmpeg, FfmpegProgram};
 
 /// The media backends of one core. Cheap to clone.
 ///
@@ -31,8 +31,9 @@ struct Inner {
     engine: Engine,
     net: Net,
     given: Option<MediaRouter>,
-    /// Where ffmpeg is looked for.
+    /// Where ffmpeg is looked for, after the program that the user named.
     places: Discovery,
+    program: Option<PathBuf>,
     /// Those of before, until these have been found.
     before: Option<Kit>,
     kit: OnceCell<Kit>,
@@ -40,29 +41,21 @@ struct Inner {
 
 impl Tools {
     /// `given` are the backends to use instead of the app's own, and `ffmpeg`
-    /// the program to try first.
+    /// the program to try first. Then it is looked for in the `places`.
     pub(crate) fn new(
         engine: Engine,
         net: Net,
         given: Option<MediaRouter>,
-        ffmpeg: Option<PathBuf>,
-    ) -> Self {
-        Self::looking_in(engine, net, given, places(ffmpeg), None)
-    }
-
-    fn looking_in(
-        engine: Engine,
-        net: Net,
-        given: Option<MediaRouter>,
         places: Discovery,
-        before: Option<Kit>,
+        ffmpeg: Option<PathBuf>,
     ) -> Self {
         Self(Arc::new(Inner {
             engine,
             net,
             given,
             places,
-            before,
+            program: ffmpeg,
+            before: None,
             kit: OnceCell::new(),
         }))
     }
@@ -70,25 +63,39 @@ impl Tools {
     /// The same with another `ffmpeg`, which is looked for from now on. Who
     /// has a clone of these goes on with them.
     pub(crate) fn with_ffmpeg(&self, ffmpeg: Option<PathBuf>) -> Self {
-        self.anew(places(ffmpeg))
-    }
-
-    fn anew(&self, places: Discovery) -> Self {
         let Inner {
-            engine, net, given, ..
+            engine,
+            net,
+            given,
+            places,
+            ..
         } = &*self.0;
-        let before = self.kit_now().cloned();
-        let tools = Self::looking_in(engine.clone(), net.clone(), given.clone(), places, before);
+        let tools = Self(Arc::new(Inner {
+            engine: engine.clone(),
+            net: net.clone(),
+            given: given.clone(),
+            places: places.clone(),
+            program: ffmpeg,
+            before: self.kit_now().cloned(),
+            kit: OnceCell::new(),
+        }));
         tools.look();
         tools
     }
 
-    /// The same, but ffmpeg is looked for again: it can have been installed
-    /// since. `None` where that is no question.
-    pub(crate) fn again(&self) -> Option<Self> {
-        // One that is being looked for right now isn't missing yet.
+    /// The same, but ffmpeg is looked for again: what is installed can have
+    /// changed since. `None` where that is no question.
+    pub(crate) fn anew(&self) -> Option<Self> {
+        // The look that is under way right now is a new one.
+        let is_done = self.0.kit.get().is_some();
+        (is_done && self.0.given.is_none()).then(|| self.with_ffmpeg(self.0.program.clone()))
+    }
+
+    /// As [`Tools::anew`], but only if there is none: one can have been
+    /// installed since.
+    pub(crate) fn if_missing(&self) -> Option<Self> {
         let is_missing = self.0.kit.get().is_some_and(|kit| kit.lacks_ffmpeg);
-        (is_missing && self.0.given.is_none()).then(|| self.anew(self.0.places.clone()))
+        is_missing.then(|| self.anew()).flatten()
     }
 
     /// Begins to look for them, in a task of its own.
@@ -111,36 +118,48 @@ impl Tools {
 
 impl Inner {
     async fn find(&self) -> Kit {
-        let (router, lacks_ffmpeg) = match &self.given {
-            Some(router) => (router.clone(), router.backend("ffmpeg").is_none()),
+        let (router, lacks_ffmpeg, state) = match &self.given {
+            Some(router) => {
+                let lacks = router.backend("ffmpeg").is_none();
+                (router.clone(), lacks, Ffmpeg::default())
+            }
             None => {
-                let ffmpeg = find_ffmpeg(self.places.clone()).await;
-                let lacks = !matches!(
-                    ffmpeg.as_ref().map(FfmpegBackend::status),
-                    Some(Status::Ready(_))
-                );
+                let mut places = self.places.clone();
+                if let Some(program) = &self.program {
+                    places = places.with_program(program);
+                }
+                let ffmpeg = find_ffmpeg(places).await;
+                let state = ffmpeg.as_ref().map(state_of).unwrap_or_default();
+                let lacks = state.used.is_none();
                 // The first that can do something does it.
                 let mut backends: Vec<Arc<dyn MediaBackend>> =
                     vec![Arc::new(CutlassBackend::new())];
                 if let Some(ffmpeg) = ffmpeg {
                     backends.push(Arc::new(ffmpeg));
                 }
-                (MediaRouter::new(backends), lacks)
+                (MediaRouter::new(backends), lacks, state)
             }
         };
         Kit {
             assembler: Assembler::new(self.engine.clone(), self.net.clone(), Arc::new(router)),
             net: self.net.clone(),
             lacks_ffmpeg,
+            ffmpeg: state,
         }
     }
 }
 
-/// The places of this machine: `program` first, if the user named one.
-fn places(program: Option<PathBuf>) -> Discovery {
-    match program {
-        Some(program) => Discovery::new().with_program(program),
-        None => Discovery::new(),
+fn state_of(backend: &FfmpegBackend) -> Ffmpeg {
+    let used = match backend.status() {
+        Status::Ready(tool) => Some(FfmpegProgram {
+            path: tool.program.clone(),
+            version: tool.version.to_string(),
+        }),
+        Status::TooOld(_) | Status::Missing => None,
+    };
+    Ffmpeg {
+        used,
+        passed_over: backend.passed_over().to_vec(),
     }
 }
 
@@ -168,6 +187,8 @@ pub(crate) struct Kit {
     pub(crate) net: Net,
     /// There is no ffmpeg that can be used. With one, more can be done.
     pub(crate) lacks_ffmpeg: bool,
+    /// What is told of it. An app that gave its own backends knows more.
+    pub(crate) ffmpeg: Ffmpeg,
 }
 
 /// One downloaded part as the media backends see it.
@@ -363,7 +384,7 @@ impl Tools {
         let places = Discovery::new()
             .with_search_path(None)
             .with_folders(vec![folder.to_owned()]);
-        Self::looking_in(Engine::new(net.clone()), net, None, places, None)
+        Self::new(Engine::new(net.clone()), net, None, places, None)
     }
 }
 
@@ -397,6 +418,7 @@ impl Kit {
             ),
             net,
             lacks_ffmpeg: !ffmpeg,
+            ffmpeg: Ffmpeg::default(),
         }
     }
 }

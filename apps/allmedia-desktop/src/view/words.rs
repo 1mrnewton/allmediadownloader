@@ -34,6 +34,7 @@ pub(super) mod key {
     pub(in crate::view) const COPY: &str = on_mac("⌘C", "Ctrl+C");
     pub(in crate::view) const REMOVE: &str = on_mac("Delete", "Del");
     pub(in crate::view) const PAUSE_ALL: &str = on_mac("⇧⌘P", "Ctrl+Shift+P");
+    pub(in crate::view) const SETTINGS: &str = on_mac("⌘,", "Ctrl+,");
     pub(in crate::view) const ROW_MENU: &str = on_mac("⌥Return", "Alt+Enter");
     pub(in crate::view) const CLEAR: &str = on_mac("Escape", "Esc");
 }
@@ -124,6 +125,27 @@ pub(super) fn waiting(count: usize) -> String {
     }
 }
 
+/// The banner over the list while some have failed for want of ffmpeg.
+pub(super) fn need_ffmpeg(count: usize) -> String {
+    match count {
+        1 => "1 download needs ffmpeg.".to_owned(),
+        _ => format!("{} downloads need ffmpeg.", format::count(count)),
+    }
+}
+
+/// Said when `count` downloads were tried again, and can't go to the folder
+/// that has been chosen since they failed.
+pub(super) fn stay_in_folder(count: usize) -> String {
+    match count {
+        1 => "This download stays in the folder it began in. Add its link again to use another."
+            .to_owned(),
+        _ => format!(
+            "{} downloads stay in the folders they began in. Add their links again to use another.",
+            format::count(count)
+        ),
+    }
+}
+
 /// The banner over the list while the folder can't be written to.
 pub(super) fn folder_blocked(folder: &str) -> String {
     format!("Can’t write to {folder}.")
@@ -204,15 +226,16 @@ pub(super) const LIST_UNREADABLE: (&str, &str) = (
 /// Said when the clipboard has nothing that could be a link.
 pub(super) const NO_COPIED_LINK: &str = "There’s no link on the clipboard.";
 
+/// The app's own list of downloads could not be written.
+pub(super) const NOT_SAVED: &str = "Couldn’t save the download list. Open the log for details.";
+
 /// The plain sentence for an error that has no row to stand in.
 pub(crate) fn error_text(error: &CoreError) -> String {
     match error {
         CoreError::InvalidUrl(_) => refused::reason("").to_owned(),
         CoreError::UnsupportedLink { scheme } => refused::reason(&format!("{scheme}:")).to_owned(),
         CoreError::Net(e) => net_text(e.status().map(|status| status.as_u16())),
-        CoreError::Store(_) => {
-            "Couldn’t save the download list. Open the log for details.".to_owned()
-        }
+        CoreError::Store(_) => NOT_SAVED.to_owned(),
         CoreError::Io(_) => {
             "Couldn’t read or write a file on this computer. Open the log for details.".to_owned()
         }
@@ -260,14 +283,14 @@ mod tests {
     /// The store's and the network's errors have no public way to be made,
     /// so the core is made to fail with them.
     fn failed_start(change: impl FnOnce(&mut CoreConfig)) -> CoreError {
-        let dir = std::env::temp_dir();
+        let dir = crate::testing::room();
         let mut config = CoreConfig::new(&dir);
         change(&mut config);
         Core::start(config).expect_err("the core can't start")
     }
 
     fn every_error() -> Vec<CoreError> {
-        let store = failed_start(|config| config.database = Some(std::env::temp_dir()));
+        let store = failed_start(|config| config.database = Some(crate::testing::room()));
         assert!(matches!(store, CoreError::Store(_)), "{store:?}");
         let net = failed_start(|config| config.net.user_agent = "\n".to_owned());
         assert!(matches!(net, CoreError::Net(_)), "{net:?}");
@@ -470,6 +493,7 @@ mod tests {
             check(&refused::Refused::new(links, count).unwrap().toast());
         }
         check(&folder_blocked("~/Downloads"));
+        check(&need_ffmpeg(2));
         check(&removed(3));
         check(NO_COPIED_LINK);
     }

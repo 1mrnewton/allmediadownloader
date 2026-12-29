@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Registry, Selector,
+    ExtractCx, ExtractError, Extraction, Selector,
     types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_media::Container;
@@ -19,7 +19,8 @@ use crate::{
     CoreError, Failure, FailureKind, FormatPick,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
-    naming::name_from_path,
+    live::Sites,
+    naming::{name_from_path, stem_from_title},
     pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
 };
@@ -102,8 +103,7 @@ pub struct FormatOffer {
 /// What the core needs to find media behind links. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Media {
-    cx: ExtractCx,
-    registry: Registry,
+    sites: Sites,
     selector: Arc<Selector>,
     tools: Tools,
 }
@@ -148,6 +148,10 @@ pub(crate) enum Download {
         request: SourceRequest,
         /// A filename from the media's title, or the file's own name.
         name: Option<String>,
+        /// Whether an extractor found it in a page, as a video or audio. It
+        /// may be protected, and the page need not say so. A file that the
+        /// user has the link of is none of our business.
+        is_media: bool,
     },
     /// Parts that a media backend makes one file of.
     Parts {
@@ -229,10 +233,9 @@ impl Facts {
 
 impl Media {
     /// `selector` is for the jobs without one of their own.
-    pub(crate) fn new(cx: ExtractCx, registry: Registry, selector: Selector, tools: Tools) -> Self {
+    pub(crate) fn new(sites: Sites, selector: Selector, tools: Tools) -> Self {
         Self {
-            cx,
-            registry,
+            sites,
             selector: Arc::new(selector),
             tools,
         }
@@ -246,6 +249,11 @@ impl Media {
     /// As for the selector.
     pub(crate) fn set_tools(&mut self, tools: Tools) {
         self.tools = tools;
+    }
+
+    /// What pages are read with.
+    pub(crate) fn sites(&self) -> &Sites {
+        &self.sites
     }
 
     /// The media backends.
@@ -267,26 +275,27 @@ impl Media {
     /// can be made a file. Without that the answer is the hopeful one: for a
     /// look that only asks what there is, or where the links are now.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
-        let looked = match self.extract(link).await {
+        let looked = match self.sites.extract(link).await {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
                     // A post can lose items until a single one is left.
-                    Some(item) => item.take_from(vec![PlaylistEntry::Media(info)]),
-                    None => Some(info),
+                    Some(item) => item.find(vec![PlaylistEntry::Media(info)], &[]),
+                    None => Ok(info),
                 };
                 return match info {
-                    Some(info) => self.media(info, plan, link, read).await,
-                    None => item_gone().into(),
+                    Ok(info) => self.media(info, plan, link, read).await,
+                    Err(e) => e.into(),
                 };
             }
-            Ok(Extraction::Playlist(list)) if plan.item.is_some() => {
-                let item = plan.item.as_ref();
-                return match item.and_then(|item| item.take_from(list.entries)) {
-                    Some(info) => self.media(info, plan, link, read).await,
-                    None => item_gone().into(),
-                };
-            }
-            Ok(Extraction::Playlist(list)) => several(list),
+            Ok(Extraction::Playlist(list)) => match &plan.item {
+                None => several(list),
+                Some(item) => {
+                    return match item.find(list.entries, &list.left_out) {
+                        Ok(info) => self.media(info, plan, link, read).await,
+                        Err(e) => e.into(),
+                    };
+                }
+            },
             Ok(Extraction::File(file)) => shared_file(*file, link),
             // The registry follows these itself.
             Ok(Extraction::Redirect(url)) => {
@@ -299,6 +308,7 @@ impl Media {
                 download: Ok(Download::File {
                     request: link.clone(),
                     name: None,
+                    is_media: false,
                 }),
                 refused: false,
             },
@@ -441,12 +451,6 @@ impl Media {
         (qualities, formats.collect())
     }
 
-    /// Looks at `link` with the headers that came with it.
-    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
-        let cx = self.cx.with_link_headers(&link.url, &link.headers);
-        self.registry.extract(&cx, &link.url).await
-    }
-
     /// What is behind `link`, without downloading it, and what `selector`
     /// would take of it.
     pub(crate) async fn inspect(
@@ -468,7 +472,7 @@ impl Media {
 
     /// The same without a word about the formats of a media.
     pub(crate) async fn look(&self, engine: &Engine, link: SourceRequest) -> Result<Look, Failure> {
-        let found = match self.extract(&link).await {
+        let found = match self.sites.extract(&link).await {
             Ok(Extraction::Media(info)) => return Ok(Look::Media(info)),
             Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
@@ -499,7 +503,7 @@ pub(crate) enum Look {
 impl std::fmt::Debug for Media {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Media")
-            .field("registry", &self.registry)
+            .field("sites", &self.sites)
             .finish_non_exhaustive()
     }
 }
@@ -765,6 +769,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
         download: Ok(Download::File {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),
+            is_media: false,
         }),
         refused: false,
     }
@@ -798,15 +803,16 @@ fn download(
     playlists: &Playlists,
     link: &SourceRequest,
 ) -> Download {
-    let title = info.title.trim();
+    let title = stem_from_title(&info.title);
     if let (None, [format]) = (pick.container, pick.formats.as_slice()) {
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
-        let name = (format.url != info.webpage_url && !title.is_empty())
-            .then(|| format!("{title}.{}", format.ext));
+        let is_the_link = format.url == info.webpage_url;
+        let name = (!is_the_link && !title.is_empty()).then(|| format!("{title}.{}", format.ext));
         return Download::File {
             request: format_request(info, format, link),
             name,
+            is_media: !is_the_link,
         };
     }
     let parts = pick.formats.iter().map(|format| Part {
@@ -831,7 +837,7 @@ fn download(
             _ => name,
         }
     } else {
-        title.to_owned()
+        title
     };
     Download::Parts {
         parts: parts.collect(),

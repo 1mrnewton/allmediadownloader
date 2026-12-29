@@ -1,10 +1,10 @@
 //! The words of the settings window (sections 5.13 and 8 of the design
 //! system): the names of the choices, and what changes with the system.
 
+use allmedia_core::settings::{
+    AskQuality, Density, OnClose, Quality, ThemeChoice, WhenAllDone, WhenDone,
+};
 use gpui::SharedString;
-
-use super::values::{AskQuality, Density, OnClose, WhenAllDone, WhenDone};
-use crate::{sheet::Preset, theme::ThemeChoice};
 
 /// The systems that call some things by other names (§8.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,19 +50,19 @@ impl System {
 }
 
 /// A value that is chosen from a few.
-pub(super) trait Choices: Copy + PartialEq + 'static {
+pub(super) trait Choices: Clone + PartialEq + 'static {
     /// In the order they are offered.
     const ALL: &'static [Self];
 
-    fn label(self) -> SharedString;
+    fn label(&self) -> SharedString;
 
     fn labels() -> Vec<SharedString> {
         Self::ALL.iter().map(|one| one.label()).collect()
     }
 
     /// The place among [`Self::ALL`]. Past the end when it is not offered.
-    fn place(self) -> usize {
-        let place = Self::ALL.iter().position(|one| *one == self);
+    fn place(&self) -> usize {
+        let place = Self::ALL.iter().position(|one| one == self);
         place.unwrap_or(Self::ALL.len())
     }
 }
@@ -70,7 +70,7 @@ pub(super) trait Choices: Copy + PartialEq + 'static {
 impl Choices for ThemeChoice {
     const ALL: &'static [Self] = &[Self::System, Self::Light, Self::Dark];
 
-    fn label(self) -> SharedString {
+    fn label(&self) -> SharedString {
         match self {
             Self::System => "System",
             Self::Light => "Light",
@@ -83,7 +83,7 @@ impl Choices for ThemeChoice {
 impl Choices for Density {
     const ALL: &'static [Self] = &[Self::Comfortable, Self::Compact];
 
-    fn label(self) -> SharedString {
+    fn label(&self) -> SharedString {
         match self {
             Self::Comfortable => "Comfortable",
             Self::Compact => "Compact",
@@ -95,7 +95,7 @@ impl Choices for Density {
 impl Choices for OnClose {
     const ALL: &'static [Self] = &[Self::KeepRunning, Self::Quit];
 
-    fn label(self) -> SharedString {
+    fn label(&self) -> SharedString {
         match self {
             Self::KeepRunning => "Keep downloading in the background",
             Self::Quit => System::HERE.quit(),
@@ -107,7 +107,7 @@ impl Choices for OnClose {
 impl Choices for WhenDone {
     const ALL: &'static [Self] = &[Self::Nothing, Self::Show, Self::Open];
 
-    fn label(self) -> SharedString {
+    fn label(&self) -> SharedString {
         match self {
             Self::Nothing => "Do nothing",
             Self::Show => "Show it in the folder",
@@ -120,7 +120,7 @@ impl Choices for WhenDone {
 impl Choices for WhenAllDone {
     const ALL: &'static [Self] = &[Self::Nothing, Self::Sleep, Self::ShutDown];
 
-    fn label(self) -> SharedString {
+    fn label(&self) -> SharedString {
         match self {
             Self::Nothing => "Do nothing",
             Self::Sleep => "Sleep",
@@ -133,7 +133,7 @@ impl Choices for WhenAllDone {
 impl Choices for AskQuality {
     const ALL: &'static [Self] = &[Self::Always, Self::Playlists, Self::Never];
 
-    fn label(self) -> SharedString {
+    fn label(&self) -> SharedString {
         match self {
             Self::Always => "Always",
             Self::Playlists => "Only for playlists",
@@ -143,7 +143,7 @@ impl Choices for AskQuality {
     }
 }
 
-impl Choices for Preset {
+impl Choices for Quality {
     const ALL: &'static [Self] = &[
         Self::Best,
         Self::UpTo(2160),
@@ -155,12 +155,14 @@ impl Choices for Preset {
         Self::Audio,
     ];
 
-    fn label(self) -> SharedString {
+    fn label(&self) -> SharedString {
         match self {
             Self::Best => "Best available".into(),
             Self::UpTo(lines) => format!("Up to {lines}p").into(),
             Self::Compatible => "Most compatible".into(),
             Self::Audio => "Audio only".into(),
+            // Set from outside of the app, and shown as it is.
+            Self::Selector(text) => text.clone().into(),
         }
     }
 }
@@ -271,10 +273,10 @@ mod tests {
 
     #[test]
     fn every_choice_is_found_at_its_place() {
-        for (place, choice) in Preset::ALL.iter().enumerate() {
+        for (place, choice) in Quality::ALL.iter().enumerate() {
             assert_eq!(choice.place(), place);
         }
         // A saved value that is no longer offered.
-        assert_eq!(Preset::UpTo(144).place(), Preset::ALL.len());
+        assert_eq!(Quality::UpTo(144).place(), Quality::ALL.len());
     }
 }

@@ -1,0 +1,10 @@
+{
+  "name": "allmedia-browser-extension",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "theme": "bun tools/theme.js",
+    "firefox": "bun tools/firefox.js"
+  }
+}

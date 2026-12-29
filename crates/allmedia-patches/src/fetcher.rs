@@ -8,7 +8,7 @@ use std::{
 
 use allmedia_extract::PatchSet;
 use allmedia_net::{
-    Net, StatusCode, Url,
+    Net, NetError, SendOptions, StatusCode, Url,
     header::{ETAG, HeaderValue, IF_NONE_MATCH},
     shown,
 };
@@ -202,8 +202,9 @@ impl<P: Content> Fetcher<P> {
     /// use, for the start of the app. Makes no request.
     ///
     /// The file is checked again as if it had just arrived. `None` means that
-    /// there is none for this version of the app. After an error the same is
-    /// in use as before, and the next refresh puts the cache right.
+    /// there is none for this version of the app; if there is one for others,
+    /// the log says so. After an error the same is in use as before, and the
+    /// next refresh puts the cache right.
     ///
     /// Reads two small files, and blocks for that long.
     pub fn load_cached(&self) -> Result<Option<Arc<Published<P>>>, Error> {
@@ -216,7 +217,7 @@ impl<P: Content> Fetcher<P> {
         };
         let (serial, payload) = (file.serial, file.payload?);
         if !payload.is_for(inner.config.app_version) {
-            debug!(kind = %P::KIND, serial, "the cached file is for other versions");
+            info!(kind = %P::KIND, serial, "the cached file is for other versions");
             return Ok(None);
         }
         let _ = inner.take_into_use(serial, payload);
@@ -423,7 +424,7 @@ impl<P: Content> Inner<P> {
         if current.as_deref().is_some_and(stays) {
             return Refresh::NothingNew;
         }
-        info!(kind = %P::KIND, serial, "a signed file is taken into use");
+        debug!(kind = %P::KIND, serial, "a signed file is taken into use");
         let new = Arc::new(new);
         *current = Some(new.clone());
         Refresh::New(new)
@@ -444,7 +445,16 @@ async fn fetch(net: &Net, source: &Url, known: Option<&HeaderValue>) -> Result<R
     if let Some(etag) = known {
         request = request.header(IF_NONE_MATCH, etag);
     }
-    let mut reply = net.send_builder_any(request).await?;
+    let mut options = SendOptions::new();
+    if source.scheme() == "https" {
+        // Every step of a redirect, not only the last one.
+        options = options.https_only();
+    }
+    let request = request.build().map_err(NetError::from)?;
+    let mut reply = match net.send_any_with(request, &options).await {
+        Err(NetError::NotHttps { url }) => return Err(Error::Insecure(shown(&url))),
+        reply => reply?,
+    };
     if !may_fetch(reply.url(), source) {
         return Err(Error::Insecure(shown(reply.url())));
     }
@@ -452,7 +462,10 @@ async fn fetch(net: &Net, source: &Url, known: Option<&HeaderValue>) -> Result<R
         return Ok(Reply::NotModified);
     }
     if let Some(refused) = reply.status_error() {
-        return Err(refused.into());
+        return Err(match reply.retry_after() {
+            Some(after) => Error::NotNow { after, refused },
+            None => refused.into(),
+        });
     }
     if reply
         .content_length()

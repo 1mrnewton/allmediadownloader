@@ -3,16 +3,16 @@
 
 use std::path::Path;
 
+use allmedia_core::settings::{self, Category, Change, OTHER, matches_line, moved, standard};
 use gpui::{
     App, ClickEvent, Context, DismissEvent, Div, DragMoveEvent, Entity, FocusHandle, IntoElement,
     KeyDownEvent, Pixels, Stateful, Subscription, Window, div, prelude::*, px,
 };
 
 use super::{
-    categories::{Category, OTHER, matches_line, moved, standard},
     dialog::{CategoryDialog, Saved},
     parts::{column_gap, note},
-    values::{Change, Row},
+    values::Row,
     view::{Over, SettingsView},
 };
 use crate::{
@@ -98,26 +98,23 @@ impl SettingsView {
         self.categories.at = self.categories.at.min(last);
     }
 
+    /// `then` is done once the new list is the one that counts.
     fn change_categories(
         &mut self,
         list: Vec<Category>,
-        window: &mut Window,
+        then: impl FnOnce(&mut Self, &mut Window) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.change(Change::Categories(list), window, cx);
+        let then = move |view: &mut Self, window: &mut Window, _: &mut Context<Self>| {
+            then(view, window);
+            view.reveal.again();
+        };
+        self.change_then(Change::Categories(list), then, cx);
     }
 
-    fn move_category(
-        &mut self,
-        from: usize,
-        to: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let list = moved(&self.values.categories, from, to);
-        self.change_categories(list, window, cx);
-        self.categories.at = to;
-        self.reveal.again();
+    fn move_category(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let list = moved(&self.wanted().categories, from, to);
+        self.change_categories(list, move |view, _| view.categories.at = to, cx);
     }
 
     /// Opens the dialog for the category at `ix`, or for a new one.
@@ -129,36 +126,30 @@ impl SettingsView {
         let category = ix.and_then(|ix| list.get(ix)).cloned();
         let others = list.iter().enumerate().filter(|(at, _)| Some(*at) != ix);
         let taken = others.map(|(_, other)| other.name.clone()).collect();
-        let (downloads, pick_path) = (self.values.save_to.clone(), self.pick_path.clone());
+        let (downloads, pick_path) = (self.save_to().to_owned(), self.pick_path.clone());
         let held = self.return_held.clone();
         let before = category.clone();
         let dialog = cx.new(|cx| {
             CategoryDialog::open(category, taken, downloads, pick_path, held, window, cx)
         });
-        let saved = cx.subscribe_in(
-            &dialog,
-            window,
-            move |view, _, saved: &Saved, window, cx| {
-                let mut list = view.values.categories.clone();
-                // The owner may have changed the list under the dialog.
-                let at = before
-                    .as_ref()
-                    .and_then(|before| list.iter().position(|one| one == before));
-                let at = match at {
-                    Some(at) => {
-                        list[at] = saved.0.clone();
-                        at
-                    }
-                    None => {
-                        list.push(saved.0.clone());
-                        list.len() - 1
-                    }
-                };
-                view.change_categories(list, window, cx);
-                view.categories.at = at;
-                view.reveal.again();
-            },
-        );
+        let saved = cx.subscribe_in(&dialog, window, move |view, _, saved: &Saved, _, cx| {
+            let mut list = view.wanted().categories.clone();
+            // The owner may have changed the list under the dialog.
+            let at = before
+                .as_ref()
+                .and_then(|before| list.iter().position(|one| one == before));
+            let at = match at {
+                Some(at) => {
+                    list[at] = saved.0.clone();
+                    at
+                }
+                None => {
+                    list.push(saved.0.clone());
+                    list.len() - 1
+                }
+            };
+            view.change_categories(list, move |view, _| view.categories.at = at, cx);
+        });
         self.show_over(&dialog, Over::Category(dialog.clone()), vec![saved], cx);
     }
 
@@ -173,21 +164,22 @@ impl SettingsView {
         };
         // Not a dangerous one: no file is deleted.
         let dialog = Dialog::open(text, false, window, cx);
-        let answered = cx.subscribe_in(&dialog, window, move |view, _, answer, window, cx| {
+        let answered = cx.subscribe_in(&dialog, window, move |view, _, answer, _, cx| {
             if !matches!(answer, DialogEvent::Confirmed { .. }) {
                 return;
             }
-            let mut list = view.values.categories.clone();
+            let mut list = view.wanted().categories.clone();
             list.retain(|one| *one != category);
-            view.change_categories(list, window, cx);
             // The button that asked is gone with its row.
-            let next = if view.values.categories.is_empty() {
-                &view.categories.add
-            } else {
-                &view.categories.focus
+            let to_rest = |view: &mut Self, window: &mut Window| {
+                let next = if view.values.categories.is_empty() {
+                    &view.categories.add
+                } else {
+                    &view.categories.focus
+                };
+                window.focus(next);
             };
-            window.focus(next);
-            view.reveal.again();
+            view.change_categories(list, to_rest, cx);
         });
         self.show_over(&dialog, Over::Question(dialog.clone()), vec![answered], cx);
     }
@@ -208,13 +200,13 @@ impl SettingsView {
                 view.edit_category(Some(ix), window, cx);
             })
             .into(),
-            item("Move up", |view, ix, window, cx| {
-                view.move_category(ix, ix.saturating_sub(1), window, cx);
+            item("Move up", |view, ix, _, cx| {
+                view.move_category(ix, ix.saturating_sub(1), cx);
             })
             .disabled(ix == 0)
             .into(),
-            item("Move down", |view, ix, window, cx| {
-                view.move_category(ix, ix + 1, window, cx);
+            item("Move down", |view, ix, _, cx| {
+                view.move_category(ix, ix + 1, cx);
             })
             .disabled(ix >= last)
             .into(),
@@ -294,13 +286,13 @@ impl SettingsView {
     }
 
     /// The pointer let go, wherever it was.
-    fn drop_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn drop_category(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.categories.drag.take() else {
             return;
         };
         cx.notify();
         if let Some(to) = drag.gap.and_then(|gap| landing(drag.from, gap)) {
-            self.move_category(drag.from, to, window, cx);
+            self.move_category(drag.from, to, cx);
         }
     }
 
@@ -339,10 +331,11 @@ impl SettingsView {
                 buttons.child(
                     Button::new("restore", "Restore the standard categories")
                         .kind(ButtonKind::Quiet)
-                        .on_press(cx.listener(|view, _, window, cx| {
-                            let list = standard(&view.values.save_to);
-                            view.change_categories(list, window, cx);
-                            window.focus(&view.categories.focus);
+                        .on_press(cx.listener(|view, _, _, cx| {
+                            let to_list = |view: &mut Self, window: &mut Window| {
+                                window.focus(&view.categories.focus);
+                            };
+                            view.change_categories(standard(), to_list, cx);
                         })),
                 )
             });
@@ -410,7 +403,7 @@ impl SettingsView {
             .mx(px(-SP_8))
             .child(header(gap, t))
             .child(list)
-            .child(rest(&self.values.save_to, gap, t))
+            .child(rest(self.save_to(), gap, t))
     }
 
     fn category_row(
@@ -422,6 +415,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let category = &self.values.categories[ix];
+        let glyph = glyph_of(category.kind);
         let is_dragged = self.categories.drag.is_some_and(|drag| drag.from == ix);
         let hover = t.fill_hover;
         let menu = self.categories.menu.as_ref();
@@ -440,10 +434,10 @@ impl SettingsView {
             .children(menu.map(|(menu, _)| menu_below(menu)));
         let view = cx.weak_entity();
         columns(
-            icon(category.kind.icon(), category.kind.color(t)),
+            icon(glyph.icon(), glyph.color(t)),
             cut_text("name", category.name.clone(), 1),
             rules_line("matches", category),
-            folder(category.folder(&self.values.save_to), t),
+            folder(&category.folder(self.save_to()), t),
             more,
             gap,
             t,
@@ -483,13 +477,26 @@ impl SettingsView {
         // In the list or out of it: the last gap the pointer was at counts.
         .on_mouse_up(
             gpui::MouseButton::Left,
-            cx.listener(|view, _, window, cx| view.drop_category(window, cx)),
+            cx.listener(|view, _, _, cx| view.drop_category(cx)),
         )
         .on_mouse_up_out(
             gpui::MouseButton::Left,
-            cx.listener(|view, _, window, cx| view.drop_category(window, cx)),
+            cx.listener(|view, _, _, cx| view.drop_category(cx)),
         )
         .when(ringed, |row| row.child(focus_ring(Ring::Inside, R_MD, cx)))
+    }
+}
+
+/// The glyph of a category is that of its files in the list.
+fn glyph_of(kind: settings::FileKind) -> FileKind {
+    match kind {
+        settings::FileKind::Video => FileKind::Video,
+        settings::FileKind::Audio => FileKind::Audio,
+        settings::FileKind::Image => FileKind::Image,
+        settings::FileKind::Archive => FileKind::Archive,
+        settings::FileKind::Document => FileKind::Document,
+        settings::FileKind::App => FileKind::App,
+        settings::FileKind::Other => FileKind::Other,
     }
 }
 
@@ -578,10 +585,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_standard_categories_have_the_glyphs_of_their_files() {
+        for category in standard() {
+            for ext in &category.types {
+                let glyph = FileKind::from_name(&format!("file.{ext}"));
+                assert_eq!(glyph, glyph_of(category.kind), "{ext}");
+            }
+        }
+    }
+
+    #[test]
     fn a_row_lands_where_the_line_is() {
         let list = ["A", "B", "C", "D"].map(|name| Category {
             name: name.to_owned(),
-            ..Category::new()
+            ..Category::default()
         });
         let after = |from, gap| {
             landing(from, gap).map(|to| {

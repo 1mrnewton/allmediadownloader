@@ -23,7 +23,8 @@ struct Folders(PathBuf);
 
 impl Folders {
     fn new(name: &str) -> Self {
-        let dir = env::temp_dir().join(format!("amd-{name}-{}", process::id()));
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("amd-{name}-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("data")).unwrap();
         fs::create_dir_all(dir.join("elsewhere")).unwrap();

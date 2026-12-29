@@ -1,5 +1,6 @@
 //! The table of times (§5.13, Schedule).
 
+use allmedia_core::settings::{Change, Days, Slot, Time, clash};
 use gpui::{
     App, Context, Div, Entity, FocusHandle, Focusable, IntoElement, SharedString, Window, div,
     prelude::*, px,
@@ -8,8 +9,7 @@ use gpui::{
 use super::{
     parts::{column_gap, note},
     pick::{Line, Pick, Picked},
-    times::{Days, Slot, Time, clash},
-    values::{Change, Row},
+    values::Row,
     view::SettingsView,
     words::{TIME_LIMITS, time_limit},
 };
@@ -141,27 +141,19 @@ impl SettingsView {
         };
         let (start, stop) = (field("start", End::Start), field("stop", End::Stop));
         let days = cx.new(|cx| Pick::new(format!("days {ix}"), cx));
-        cx.subscribe_in(
-            &days,
-            window,
-            move |view, _, picked: &Picked, window, cx| {
-                let line = picked.0;
-                view.change_time(ix, window, cx, |slot| {
-                    slot.days = choose_days(slot.days, line);
-                });
-            },
-        )
+        cx.subscribe_in(&days, window, move |view, _, picked: &Picked, _, cx| {
+            let line = picked.0;
+            view.change_time(ix, cx, |slot| {
+                slot.days = choose_days(slot.days, line);
+            });
+        })
         .detach();
         let limit = cx.new(|cx| Pick::new(format!("limit {ix}"), cx));
-        cx.subscribe_in(
-            &limit,
-            window,
-            move |view, _, picked: &Picked, window, cx| {
-                if let Some(limit) = TIME_LIMITS.get(picked.0) {
-                    view.change_time(ix, window, cx, |slot| slot.limit = *limit);
-                }
-            },
-        )
+        cx.subscribe_in(&limit, window, move |view, _, picked: &Picked, _, cx| {
+            if let Some(limit) = TIME_LIMITS.get(picked.0) {
+                view.change_time(ix, cx, |slot| slot.limit = *limit);
+            }
+        })
         .detach();
         TimeRow {
             days,
@@ -255,50 +247,49 @@ impl SettingsView {
         field.update(cx, |field, cx| {
             field.set_text(&time.to_string(), window, cx)
         });
-        self.change_time(ix, window, cx, |slot| match end {
+        self.change_time(ix, cx, |slot| match end {
             End::Start => slot.start = time,
             End::Stop => slot.stop = time,
         });
     }
 
-    fn change_time(
-        &mut self,
-        ix: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Slot),
-    ) {
-        let mut times = self.values.times.clone();
+    fn change_time(&mut self, ix: usize, cx: &mut Context<Self>, change: impl FnOnce(&mut Slot)) {
+        let mut times = self.wanted().times.clone();
         if let Some(slot) = times.get_mut(ix) {
             change(slot);
-            self.change(Change::Times(times), window, cx);
+            self.change(Change::Times(times), cx);
         }
     }
 
     fn add_time(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle_times(window, cx);
-        let mut times = self.values.times.clone();
+        let mut times = self.wanted().times.clone();
         times.push(Slot::NEW);
-        self.change(Change::Times(times), window, cx);
         // On with the new row, which is where Tab would have to go back to.
-        if let Some(row) = self.schedule.rows.last() {
-            window.focus(&row.days.focus_handle(cx));
-        }
+        let to_row = |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if let Some(row) = view.schedule.rows.last() {
+                window.focus(&row.days.focus_handle(cx));
+            }
+        };
+        self.change_then(Change::Times(times), to_row, cx);
     }
 
     fn remove_time(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.settle_times(window, cx);
-        let mut times = self.values.times.clone();
+        let mut times = self.wanted().times.clone();
         if ix >= times.len() {
             return;
         }
         times.remove(ix);
-        self.change(Change::Times(times), window, cx);
-        self.reset_times(window, cx);
-        // The button that was pressed belongs to the next row now, or is gone.
-        let rows = &self.schedule.rows;
-        let next = rows.get(ix).or(rows.last()).map(|row| &row.remove);
-        window.focus(next.unwrap_or(&self.schedule.add));
+        let to_next = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            view.reset_times(window, cx);
+            // The button that was pressed belongs to the next row now, or is
+            // gone.
+            let rows = &view.schedule.rows;
+            let next = rows.get(ix).or(rows.last()).map(|row| &row.remove);
+            window.focus(next.unwrap_or(&view.schedule.add));
+        };
+        self.change_then(Change::Times(times), to_next, cx);
     }
 
     // ---- drawing ----------------------------------------------------------------
@@ -369,6 +360,17 @@ impl SettingsView {
     #[cfg(test)]
     pub(super) fn has_open_days(&self, ix: usize, cx: &App) -> bool {
         self.schedule.rows[ix].days.read(cx).is_open()
+    }
+
+    #[cfg(test)]
+    pub(super) fn time_errors(&self, cx: &App) -> Vec<SharedString> {
+        let fields = self
+            .schedule
+            .rows
+            .iter()
+            .flat_map(|row| [&row.start, &row.stop]);
+        let errors = fields.filter_map(|field| field.read(cx).error().cloned());
+        errors.collect()
     }
 
     #[cfg(test)]

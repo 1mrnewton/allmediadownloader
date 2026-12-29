@@ -225,6 +225,14 @@ impl Shared {
         (total, now.downloaded, part.is_stream)
     }
 
+    /// See [`DownloadControl::awaits_disk`]: every part that moves does.
+    pub(crate) fn awaits_disk(&self) -> bool {
+        let state = self.state();
+        let mut moving = state.parts.iter().filter_map(|part| part.live.as_ref());
+        let awaits = |live: &Live| matches!(live, Live::File(control) if control.awaits_disk());
+        moving.clone().next().is_some() && moving.all(awaits)
+    }
+
     pub(crate) fn record(&self) -> ResumeRecord {
         let state = self.state();
         let record = |part: &PartState| PartRecord {

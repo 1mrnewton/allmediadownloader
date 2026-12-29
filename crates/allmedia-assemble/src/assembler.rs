@@ -229,6 +229,13 @@ impl AssemblyControl {
         self.shared.record()
     }
 
+    /// The assembly was told to stop, and only a slow disk keeps it from
+    /// ending. [`resume_record`](Self::resume_record) has everything that was
+    /// written by now, so a program that has to quit can do so.
+    pub fn awaits_disk(&self) -> bool {
+        self.shared.awaits_disk()
+    }
+
     /// Stops every part, or the media operation when the parts are complete.
     /// The assembly then ends with [`Outcome::Paused`].
     pub fn pause(&self) {
