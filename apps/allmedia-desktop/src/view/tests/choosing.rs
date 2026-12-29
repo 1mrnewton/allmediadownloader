@@ -40,7 +40,7 @@ type Answer = Box<dyn Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync
 
 /// A site whose pages are under `/watch/`, each with one video.
 #[derive(Clone)]
-struct Site {
+pub(super) struct Site {
     answer: Arc<Mutex<Answer>>,
     looks: Arc<AtomicUsize>,
     /// The pages that don't answer, by how their names begin.
@@ -50,7 +50,7 @@ struct Site {
 impl Site {
     /// Each page has the video in three qualities, whose files are the
     /// server's.
-    fn new(server: &Server) -> Self {
+    pub(super) fn new(server: &Server) -> Self {
         let formats: Vec<Format> = QUALITIES
             .iter()
             .map(|(id, height, len)| {
@@ -62,7 +62,7 @@ impl Site {
         Self::with(formats)
     }
 
-    fn with(formats: Vec<Format>) -> Self {
+    pub(super) fn with(formats: Vec<Format>) -> Self {
         let site = Self {
             answer: Arc::new(Mutex::new(Box::new(|_| Err(ExtractError::NotFound)))),
             looks: Arc::default(),
@@ -73,7 +73,7 @@ impl Site {
     }
 
     /// What the pages offer from now on.
-    fn offer(&self, formats: Vec<Format>) {
+    pub(super) fn offer(&self, formats: Vec<Format>) {
         self.set(move |page| Ok(Extraction::Media(Box::new(media(page, formats.clone())))));
     }
 
@@ -132,7 +132,7 @@ impl Site {
         *self.answer.lock().unwrap() = Box::new(answer);
     }
 
-    fn config(&self, ground: &Ground) -> CoreConfig {
+    pub(super) fn config(&self, ground: &Ground) -> CoreConfig {
         let mut registry = Registry::new();
         registry.add(self.clone());
         registry.set_fallback(Generic);
@@ -170,7 +170,7 @@ impl Extractor for Site {
     }
 }
 
-fn format(id: &str, height: u32, url: &Url) -> Format {
+pub(super) fn format(id: &str, height: u32, url: &Url) -> Format {
     Format {
         id: id.into(),
         kind: FormatKind::Muxed,
@@ -261,7 +261,7 @@ fn open_site<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Site) {
 
 impl Screen<'_> {
     /// Types a link of the site into the link field and presses Return.
-    fn paste(&mut self, video: &str) {
+    pub(super) fn paste(&mut self, video: &str) {
         let link = self.server.url_for(&format!("/watch/{video}"));
         self.paste_link(link.as_str());
     }
@@ -291,7 +291,7 @@ impl Screen<'_> {
 
     /// Adds links of the site as one command line does. No page is read
     /// before the window knows of all of them. Then all are but the silent.
-    fn add_together(&mut self, site: &Site, videos: &[&str], silent: &[&'static str]) {
+    pub(super) fn add_together(&mut self, site: &Site, videos: &[&str], silent: &[&'static str]) {
         self.view.update(self.cx, |view, _| {
             view.choosing.questions.take_all_together();
         });
@@ -320,7 +320,7 @@ impl Screen<'_> {
         self.keys("secondary-l secondary-v");
     }
 
-    fn until_waits(&mut self, video: &'static str) -> JobId {
+    pub(super) fn until_waits(&mut self, video: &'static str) -> JobId {
         let link = format!("/watch/{video}");
         let find = move |view: &MainView| {
             let mut rows = view.list.rows().iter();
@@ -331,7 +331,7 @@ impl Screen<'_> {
         self.read(|view| find(view).unwrap())
     }
 
-    fn until_sheet(&mut self, video: &str) -> Entity<FormatSheet> {
+    pub(super) fn until_sheet(&mut self, video: &str) -> Entity<FormatSheet> {
         let sheet = self.until_some_sheet();
         assert_eq!(self.sheet_title().as_deref(), Some(video));
         sheet
@@ -339,7 +339,7 @@ impl Screen<'_> {
 
     /// The sheet for links that were added together. Returns the names of
     /// their videos as well.
-    fn until_shared(&mut self, count: usize) -> (Entity<FormatSheet>, Vec<String>) {
+    pub(super) fn until_shared(&mut self, count: usize) -> (Entity<FormatSheet>, Vec<String>) {
         let sheet = self.until_some_sheet();
         assert_eq!(self.sheet_title(), None);
         let (heading, names) = sheet.read_with(self.cx, |sheet, _| {
@@ -369,11 +369,11 @@ impl Screen<'_> {
         self.read(|view| view.waiting_banner().map(|waiting| waiting.count))
     }
 
-    fn state(&mut self, id: JobId) -> Option<&'static str> {
+    pub(super) fn state(&mut self, id: JobId) -> Option<&'static str> {
         self.read(|view| view.list.get(id).map(|row| row.state().word()))
     }
 
-    fn until_state(&mut self, id: JobId, word: &'static str) {
+    pub(super) fn until_state(&mut self, id: JobId, word: &'static str) {
         self.until(word, |view| {
             let row = view.list.get(id);
             row.is_some_and(|row| row.state().word() == word)
@@ -386,7 +386,7 @@ impl Screen<'_> {
     }
 
     /// The bytes of the file, once it is complete.
-    fn file(&mut self, id: JobId) -> Vec<u8> {
+    pub(super) fn file(&mut self, id: JobId) -> Vec<u8> {
         self.until("the file", |view| {
             view.list.get(id).is_some_and(|row| row.is_done())
         });
@@ -395,7 +395,7 @@ impl Screen<'_> {
     }
 
     /// The banner's button is at its end.
-    fn press_banner(&mut self) {
+    pub(super) fn press_banner(&mut self) {
         let banner = self.place("banner");
         let at = point(banner.right() - px(48.), banner.center().y);
         self.cx.simulate_mouse_move(at, None, Modifiers::default());
@@ -423,7 +423,7 @@ impl Screen<'_> {
         self.cx.run_until_parked();
     }
 
-    fn focused(&mut self) -> Option<FocusHandle> {
+    pub(super) fn focused(&mut self) -> Option<FocusHandle> {
         self.cx.update(|window, cx| window.focused(cx))
     }
 
@@ -1550,10 +1550,10 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
             // Every preset is in sight without scrolling.
             assert!(screen.place("preset 3").bottom() <= body.bottom());
 
-            // The quality, the table's button, Cancel and Download, one after
-            // the other, and round again either way.
+            // The quality, the table's button, the box, the folder's, Cancel
+            // and Download, one after the other, and round again either way.
             let mut stops = vec![screen.focused()];
-            for _ in 1..4 {
+            for _ in 1..6 {
                 screen.keys("tab");
                 let now = screen.focused();
                 assert!(!stops.contains(&now), "a new stop each time");
@@ -1562,7 +1562,7 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
             screen.keys("tab");
             assert_eq!(screen.focused(), stops[0]);
             screen.keys("shift-tab");
-            assert_eq!(screen.focused(), stops[3]);
+            assert_eq!(screen.focused(), stops[5]);
             screen.keys("tab");
 
             // The table, and down to its last row, which comes into sight.
@@ -1654,9 +1654,10 @@ fn a_shared_sheet_fits_the_smallest_window_and_needs_no_mouse(cx: &mut TestAppCo
         assert!(download.top() > footer.top() && download.bottom() < footer.bottom());
         assert!(screen.place("preset 3").bottom() <= body.bottom());
 
-        // The quality, the videos, Cancel and Download, and round again.
+        // The quality, the videos, the box, the folder's button, Cancel and
+        // Download, and round again.
         let mut stops = vec![screen.focused()];
-        for _ in 1..4 {
+        for _ in 1..6 {
             screen.keys("tab");
             let now = screen.focused();
             assert!(!stops.contains(&now), "a new stop each time");
@@ -1665,7 +1666,7 @@ fn a_shared_sheet_fits_the_smallest_window_and_needs_no_mouse(cx: &mut TestAppCo
         screen.keys("tab");
         assert_eq!(screen.focused(), stops[0]);
         screen.keys("shift-tab");
-        assert_eq!(screen.focused(), stops[3]);
+        assert_eq!(screen.focused(), stops[5]);
         screen.keys("tab");
 
         // Another quality; then every row of the list, one after the other,
@@ -1700,7 +1701,7 @@ fn a_shared_sheet_fits_the_smallest_window_and_needs_no_mouse(cx: &mut TestAppCo
         };
         assert_eq!(chosen, Some(all));
         // Cancel, by its button.
-        screen.keys("tab space");
+        screen.keys("tab tab tab space");
         screen.until("the rows to go", |view| {
             view.list.rows().is_empty() && !view.choosing.is_open()
         });

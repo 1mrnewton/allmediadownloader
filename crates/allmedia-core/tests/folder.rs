@@ -72,6 +72,7 @@ impl Setup {
     /// The folder changes to `to`: asked for, told and shown.
     async fn moves(&self, id: JobId, to: &str) -> PathBuf {
         let folder = self.dir.join(to);
+        assert!(!job(&self.core, id).await.details.keeps_folder);
         let mut events = self.core.subscribe();
         self.core.set_folder(id, &folder).await.unwrap();
         // Others can have something to tell meanwhile.
@@ -94,6 +95,7 @@ impl Setup {
 
     async fn is_refused(&self, id: JobId, to: &str) {
         let before = job(&self.core, id).await;
+        assert!(before.details.keeps_folder, "it is told before it is asked");
         let folder = self.dir.join(to);
         let refused = self.core.set_folder(id, &folder).await;
         assert!(

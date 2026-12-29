@@ -165,6 +165,7 @@ pub use allmedia_extract::{
     },
 };
 pub use allmedia_media::MediaRouter;
+pub use allmedia_media_ffmpeg::PassedOver;
 use allmedia_net::NetConfig;
 /// Everything about the settings: what each can be, the rules of categories
 /// and of the schedule. The types that are needed most are here at the top
@@ -236,6 +237,10 @@ pub struct CoreConfig {
     /// only ffmpeg can put together is left out
     /// ([`FailureKind::NeedsFfmpeg`]).
     pub ffmpeg: Option<PathBuf>,
+    /// The folders ffmpeg is looked for in, instead of `PATH` and the usual
+    /// places of this system. A path that was set is tried first all the
+    /// same. For tests, which must not depend on what is installed.
+    pub ffmpeg_folders: Option<Vec<PathBuf>>,
     /// The media backends to use instead of the app's own: Cutlass, then
     /// ffmpeg. For tests, and for a build with other backends.
     pub media: Option<MediaRouter>,
@@ -286,11 +291,31 @@ impl CoreConfig {
             live_fixes: None,
             format: None,
             ffmpeg: None,
+            ffmpeg_folders: None,
             media: None,
             timetable: true,
             clock: Arc::new(SystemClock),
         }
     }
+}
+
+/// What a look for ffmpeg came to ([`CoreHandle::ffmpeg`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ffmpeg {
+    /// The one that is used, if there is one.
+    pub used: Option<FfmpegProgram>,
+    /// The files that were tried before it and not taken, each with the
+    /// reason. The one that the settings name is the first of them when it is
+    /// of no use.
+    pub passed_over: Vec<PassedOver>,
+}
+
+/// An ffmpeg that can be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegProgram {
+    pub path: PathBuf,
+    /// As it says it itself: `8.1.1`.
+    pub version: String,
 }
 
 /// A new download.
@@ -523,6 +548,10 @@ pub struct JobDetails {
     /// The folder the file is in, or will be. [`CoreHandle::set_folder`]
     /// changes it for a job that has not begun.
     pub folder: Option<PathBuf>,
+    /// The job has begun and stays in that folder: [`CoreHandle::set_folder`]
+    /// refuses it. What it has on disk is there, or was when the folder could
+    /// last be seen.
+    pub keeps_folder: bool,
     /// The list this job is an item of.
     pub playlist: Option<PlaylistPlace>,
     /// The number of the links that were added together with this one
@@ -652,6 +681,7 @@ pub(crate) enum Command {
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
+    Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
     Settings(oneshot::Sender<Arc<Settings>>),
     ChangeSetting(Change, oneshot::Sender<Result<(), CoreError>>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
@@ -1018,6 +1048,20 @@ impl CoreHandle {
     /// Then nothing has changed.
     pub async fn change_setting(&self, change: Change) -> Result<(), CoreError> {
         self.ask(|r| Command::ChangeSetting(change, r)).await?
+    }
+
+    /// Which ffmpeg is used, and what was found that is none. If it is being
+    /// looked for right now, after a start or a [`Change::Ffmpeg`], this waits
+    /// for that.
+    ///
+    /// `look_again` looks anew: the user may have installed one since. As
+    /// after a change of the setting nothing starts by itself, and what has
+    /// failed without ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed.
+    ///
+    /// Of backends that the app has given itself ([`CoreConfig::media`])
+    /// nothing is known here.
+    pub async fn ffmpeg(&self, look_again: bool) -> Result<Ffmpeg, CoreError> {
+        self.ask(|r| Command::Ffmpeg(look_again, r)).await
     }
 
     /// Sets the speed limit for all downloads together, in bytes per second.

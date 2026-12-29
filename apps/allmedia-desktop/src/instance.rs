@@ -425,7 +425,7 @@ mod tests {
         }
 
         fn serve(claimed: Claimed, folders: &Folders) -> (Self, Tasks) {
-            let core = start_core(&folders.0).unwrap();
+            let core = start_core(&folders.0.paths()).unwrap();
             let (reception, tasks) = claimed.serve(core.clone());
             let last_save = LastSave::new(core.clone(), QUIT_WAIT).closing(Some(reception));
             (Self { core, last_save }, tasks)
@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn a_start_during_quitting_waits_and_is_the_app() {
         let folders = Folders::new("next");
-        let core = start_core(&folders.0).unwrap();
+        let core = start_core(&folders.0.paths()).unwrap();
         let (reception, _tasks) = claimed(&folders).serve(core.clone());
         reception.close();
         // The place is free, and the download list is not yet.

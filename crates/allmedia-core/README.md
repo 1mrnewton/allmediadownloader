@@ -58,4 +58,5 @@ These are stored, and nothing in the core acts on them:
 | `limit_upload` | Nothing is uploaded, as there are no torrents yet. |
 | `watch_clipboard`, `notify`, `check_updates` | For the desktop app to act on: the core has no clipboard, no notifications and no updates. |
 | `when_done`, `when_all_done` | For the desktop app to act on: the core says when a download, or everything, has finished (`CoreEvent::Finished`, `CoreEvent::AllFinished`). |
-| `theme`, `density`, `reduce_motion`, `on_close` | For the desktop app: they are about its window. |
+| `theme`, `reduce_motion` | Nothing: they are about the windows of the desktop app, which follows them. |
+| `density`, `on_close` | For the desktop app: it has no compact rows and no tray yet. |

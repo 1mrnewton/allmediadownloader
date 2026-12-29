@@ -81,7 +81,7 @@ impl Gallery {
             font,
             last: "Nothing chosen yet".into(),
             theme,
-            folder: paths::Paths::detect().downloads,
+            folder: paths::Paths::detect().downloads.system,
             sheet: None,
         }
     }

@@ -129,16 +129,9 @@ other way round. `slower` is that rule.
 - Paths are saved as text. One that is not Unicode, which Linux allows, is
   refused.
 
-## The copies in the desktop
+## In the desktop
 
-The settings window still has what this crate was made from, under
-`apps/allmedia-desktop/src/settings/`:
-
-| File | Here | What differs |
-|---|---|---|
-| `times.rs`, all of it | `src/schedule.rs` | `slot_at` takes a `Moment` |
-| `categories.rs`, all of it | `src/categories.rs` | `standard()` needs no folder; `Category::folder` returns a path of its own; `Category::default()` instead of `new()`; a `FileKind` that the window maps to that of its theme; `read_sites` takes `www.a` and `www.com` as sites, which the window refuses, reads `www.www.a.com` the same however often, and makes capitals beyond ASCII small (`Σ.a` is `σ.a`), or refuses them where that is no host (`İ.a`) |
-| `values.rs`: the enums, `Limit`, `SettingsValues`, `Change`, the least and the most of each `Numbers` | `src/values.rs`, `src/check.rs` | `apply` can refuse; `save_to` can be `None`; `Quality` instead of the sheet's `Preset`; `ThemeChoice` is mapped like `FileKind` |
-
-`Row`, reading and stepping typed numbers, and `Reported` in `values.rs` belong to
-the window and stay there.
+The settings window has these types from here, through the core. What is its own
+is what it draws: the rows, the numbers its fields step through, the names of
+the choices, and the glyph of a category, which it compares with those of the
+files in the list.

@@ -1,8 +1,16 @@
 //! The window itself: the sections, the changes that go out to its owner and
 //! the answers that come back.
 
-use std::{collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
+use allmedia_core::{
+    Settings,
+    settings::{Change, Field as Setting, Limit, read_command},
+};
 use gpui::{
     AnyElement, App, Bounds, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle,
     Focusable, IntoElement, KeyDownEvent, PathPromptOptions, Render, ScrollHandle, SharedString,
@@ -13,17 +21,16 @@ use gpui::{
 use super::{
     category_table::CategoryTable,
     dialog::CategoryDialog,
+    ffmpeg::Ffmpeg,
     licences::Licences,
     parts::ReturnHeld,
     reveal::Reveal,
     schedule::Schedule,
-    values::{
-        CONNECTIONS, Change, ChangeId, DOWNLOADS_AT_ONCE, Limit, Numbers, Reported, Row, SPEED,
-        SettingsValues,
-    },
+    values::{CONNECTIONS, ChangeId, DOWNLOADS_AT_ONCE, Numbers, Row, SPEED, Then, Wishes},
     words::{Choices, LANGUAGES},
 };
 use crate::{
+    paths::SaveFolder,
     theme::{
         BORDER, FeaturesExt, NAV_ITEM_H, NAV_MARKER, NUMBER_FIELD_W, R_BAR, R_MD, Ring,
         SETTINGS_CONTENT_W, SETTINGS_DEFAULT, SETTINGS_MIN, SETTINGS_NAV_W, SIDEBAR_TOP,
@@ -66,7 +73,7 @@ struct Section {
 
 /// The sections in their order. One more is one more entry here, and what
 /// draws its rows in `rows.rs`. Still to come are Browser, after Media, and
-/// Torrents, after that.
+/// Torrents, after that: see `waiting.rs`.
 const SECTIONS: &[Section] = &[
     Section {
         name: "General",
@@ -128,6 +135,7 @@ pub(crate) struct Facts {
 
 /// What is known of a newer version (§5.23).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Only the first comes up until the app updates itself.
 pub(crate) enum Update {
     /// The system's package manager updates the app. Nothing is shown.
     BySystem,
@@ -150,24 +158,12 @@ pub(crate) enum Update {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Ffmpeg {
-    Found {
-        version: SharedString,
-        path: PathBuf,
-    },
-    NotFound,
-    /// The user chose a file, and it is something else.
-    OtherFile {
-        path: PathBuf,
-    },
-}
-
 /// What the window tells its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsEvent {
-    /// One setting has a new value. It is in force already;
-    /// [`SettingsView::refuse`] takes it back.
+    /// The user wants a setting to have a new value. It has the old one until
+    /// this is answered with [`SettingsView::confirm`], and keeps it after
+    /// [`SettingsView::refuse`].
     Changed {
         id: ChangeId,
         change: Change,
@@ -175,6 +171,8 @@ pub(crate) enum SettingsEvent {
     CheckForUpdates,
     DownloadUpdate,
     Restart,
+    /// The user may have installed one since the last look.
+    LookForFfmpeg,
     OpenDataFolder,
     OpenCrashReports,
 }
@@ -184,6 +182,12 @@ pub(crate) enum SettingsEvent {
 pub(crate) enum PathKind {
     Folder,
     Program,
+}
+
+/// The change to this download folder. The system's own is not written down, so
+/// that it is found where the system has it.
+pub(crate) fn save_to(folder: PathBuf, downloads: &Path) -> Change {
+    Change::SaveTo(Some(folder).filter(|folder| folder != downloads))
 }
 
 /// Asks the user for a path. `None` when they choose nothing.
@@ -206,6 +210,7 @@ pub(crate) fn system_picker() -> PickPath {
 /// What the window needs besides the values.
 pub(crate) struct Options {
     pub(crate) font: &'static str,
+    pub(crate) downloads: SaveFolder,
     /// Rows whose setting nobody acts on yet. A section without a row left is
     /// not in the nav.
     pub(crate) hidden: Vec<Row>,
@@ -230,12 +235,15 @@ impl Over {
 }
 
 pub(crate) struct SettingsView {
-    pub(super) values: SettingsValues,
+    /// What counts, as far as the window has been told.
+    pub(super) values: Settings,
+    /// What the user wants besides that.
+    wishes: Wishes,
+    downloads: SaveFolder,
     pub(super) facts: Facts,
     pub(super) pick_path: PickPath,
     font: &'static str,
     hidden: Vec<Row>,
-    reported: Reported,
     /// Why the last change of a row was refused. A field says it itself.
     refused: HashMap<Row, SharedString>,
     /// Holds the focus while no control has it.
@@ -249,11 +257,36 @@ pub(crate) struct SettingsView {
     pub(super) schedule: Schedule,
     pub(super) categories: CategoryTable,
     pub(super) is_picking: bool,
+    /// The line that installs ffmpeg has just been copied.
+    pub(super) is_line_copied: bool,
     pub(super) return_held: ReturnHeld,
     pub(super) over: Option<(Over, Vec<Subscription>)>,
     scroll: ScrollHandle,
     scrollbar: Entity<Scrollbar>,
     pub(super) reveal: Reveal,
+}
+
+fn limit_of(settings: &Settings, row: Row) -> Option<Limit> {
+    match row {
+        Row::LimitDownload => Some(settings.limit_download),
+        Row::LimitUpload => Some(settings.limit_upload),
+        _ => None,
+    }
+}
+
+/// The number of a row that has one, and which numbers it takes.
+fn number_of(settings: &Settings, row: Row) -> Option<(Numbers, u32)> {
+    match row {
+        Row::DownloadsAtOnce => Some((DOWNLOADS_AT_ONCE, settings.downloads_at_once)),
+        Row::Connections => Some((CONNECTIONS, settings.connections)),
+        row => limit_of(settings, row).map(|limit| (SPEED, limit.kbs)),
+    }
+}
+
+/// What the field of a row says, if it has one.
+fn text_of(settings: &Settings, row: Row) -> Option<String> {
+    let number = number_of(settings, row).map(|(_, number)| number.to_string());
+    number.or_else(|| (row == Row::ThenRun).then(|| settings.then_run.clone()))
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -266,7 +299,7 @@ impl Focusable for SettingsView {
 
 impl SettingsView {
     pub(crate) fn new(
-        values: SettingsValues,
+        values: Settings,
         facts: Facts,
         options: Options,
         window: &mut Window,
@@ -283,11 +316,12 @@ impl SettingsView {
         let scroll = ScrollHandle::new();
         let mut view = Self {
             values,
+            wishes: Wishes::default(),
+            downloads: options.downloads,
             facts,
             pick_path: options.pick_path,
             font: options.font,
             hidden: options.hidden,
-            reported: Reported::default(),
             refused: HashMap::new(),
             root,
             nav: cx.focus_handle(),
@@ -298,6 +332,7 @@ impl SettingsView {
             schedule: Schedule::new(cx),
             categories: CategoryTable::new(cx),
             is_picking: false,
+            is_line_copied: false,
             return_held: ReturnHeld::default(),
             over: None,
             scrollbar: cx.new(|_| Scrollbar::new(scroll.clone())),
@@ -323,29 +358,46 @@ impl SettingsView {
 
     // ---- for the owner ----------------------------------------------------------
 
-    pub(crate) fn values(&self) -> &SettingsValues {
-        &self.values
+    /// The settings that count now, whoever changed them: this window, the
+    /// meter's menu, another one. What is just being typed stays.
+    pub(crate) fn set(&mut self, now: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let is_new = |field: &&Setting| now.get(**field) != self.values.get(**field);
+        let changed: Vec<_> = Setting::ALL.iter().filter(is_new).copied().collect();
+        self.values = now.clone();
+        for row in changed.into_iter().map(Row::of) {
+            self.refused.remove(&row);
+            self.sync_answered(row, window, cx);
+        }
+        cx.notify();
     }
 
-    /// Something else has changed a setting: the meter's menu, another
-    /// window. It is shown, and not reported.
-    pub(crate) fn set(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
-        let row = change.row();
-        self.reported.forget(row);
-        self.refused.remove(&row);
-        self.values.apply(change);
-        self.sync(row, window, cx);
-        cx.notify();
+    /// The change has been made, and these are the settings now.
+    pub(crate) fn confirm(
+        &mut self,
+        id: ChangeId,
+        now: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set(now, window, cx);
+        let Some(wish) = self.wishes.take(id) else {
+            return;
+        };
+        self.sync_answered(wish.row(), window, cx);
+        if let Some(then) = wish.then {
+            then(self, window, cx);
+        }
     }
 
     pub(crate) fn set_facts(&mut self, facts: Facts, cx: &mut Context<Self>) {
         self.facts = facts;
+        self.is_line_copied = false;
         cx.notify();
     }
 
-    /// Takes a reported change back and says why, in one sentence. The answer
-    /// may come late: if the user has changed the same setting again since,
-    /// that one stays, and so does what they are typing.
+    /// The change can't be made, for this reason, which is one sentence. The
+    /// answer may come late: if the user wants something else in the same row
+    /// by now, only that counts, and what they are typing stays.
     pub(crate) fn refuse(
         &mut self,
         id: ChangeId,
@@ -353,11 +405,13 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(back) = self.reported.refuse(id) else {
+        let Some(wish) = self.wishes.take(id) else {
             return;
         };
-        let (row, reason) = (back.row(), reason.into());
-        self.values.apply(back);
+        let (row, reason) = (wish.row(), reason.into());
+        if self.wishes.has(row) {
+            return;
+        }
         self.sync_behind(row, window, cx);
         match self.fields.get(&row) {
             Some(field) => field.update(cx, |field, cx| field.set_error(reason, cx)),
@@ -392,24 +446,69 @@ impl SettingsView {
 
     // ---- changes ----------------------------------------------------------------
 
-    /// The user has set something. It is in force at once, and reported once.
-    pub(super) fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
-        let row = change.row();
-        let back = self.values.apply(change.clone());
-        if back == change {
+    /// The settings with everything that the user wants. The next change is
+    /// one to these: the answer to the last may still be on its way.
+    pub(super) fn wanted(&self) -> Settings {
+        let mut wanted = self.values.clone();
+        for change in self.wishes.changes() {
+            // One that no setting can have will be refused.
+            let _ = wanted.apply(change.clone());
+        }
+        wanted
+    }
+
+    /// The download folder.
+    pub(crate) fn save_to(&self) -> &Path {
+        self.downloads.folder(&self.values)
+    }
+
+    /// Whether the environment names the download folder. What is chosen here
+    /// does not count then.
+    pub(super) fn is_folder_given(&self) -> bool {
+        self.downloads.given.is_some()
+    }
+
+    /// The user sets something.
+    pub(super) fn change(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.wish(change, None, cx);
+    }
+
+    /// The same, and does `then` once it has been made.
+    pub(super) fn change_then(
+        &mut self,
+        change: Change,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.wish(change, Some(Box::new(then)), cx);
+    }
+
+    fn wish(&mut self, change: Change, then: Option<Then>, cx: &mut Context<Self>) {
+        let field = change.field();
+        if self.wanted().get(field) == change {
             return;
         }
+        let row = Row::of(field);
         self.refused.remove(&row);
-        let id = self.reported.add(back);
-        self.sync(row, window, cx);
+        let id = self.wishes.add(change.clone(), then);
+        // It has taken the choice, which does not count yet.
+        self.sync_select(row, cx);
         cx.emit(SettingsEvent::Changed { id, change });
         cx.notify();
+    }
+
+    /// Makes the controls of a row show its value, unless the user wants
+    /// another one by now, which has no answer yet.
+    fn sync_answered(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.wishes.has(row) {
+            self.sync_behind(row, window, cx);
+        }
     }
 
     /// Makes the controls of a row show its value.
     fn sync(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_field(row, window, cx);
-        self.sync_select(row, window, cx);
+        self.sync_select(row, cx);
         match row {
             Row::Scheduled | Row::Times => self.sync_times(window, cx),
             Row::Categories => self.sync_categories(),
@@ -478,9 +577,15 @@ impl SettingsView {
 
     /// The text of the value of a row that has a field.
     fn field_text(&self, row: Row) -> Option<String> {
-        self.number(row)
-            .map(|(_, number)| number.to_string())
-            .or_else(|| (row == Row::ThenRun).then(|| self.values.then_run.clone()))
+        text_of(&self.values, row)
+    }
+
+    /// The text as the app writes it, of what the user wants. It stands in the
+    /// field as if they had typed it like that.
+    fn write_wanted(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(text), Some(field)) = (text_of(&self.wanted(), row), self.fields.get(&row)) {
+            field.update(cx, |field, cx| field.set_text(&text, window, cx));
+        }
     }
 
     fn sync_field(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
@@ -495,20 +600,7 @@ impl SettingsView {
     }
 
     fn limit(&self, row: Row) -> Option<Limit> {
-        match row {
-            Row::LimitDownload => Some(self.values.limit_download),
-            Row::LimitUpload => Some(self.values.limit_upload),
-            _ => None,
-        }
-    }
-
-    /// The number of a row that has one, and which numbers it takes.
-    fn number(&self, row: Row) -> Option<(Numbers, u32)> {
-        match row {
-            Row::DownloadsAtOnce => Some((DOWNLOADS_AT_ONCE, self.values.downloads_at_once)),
-            Row::Connections => Some((CONNECTIONS, self.values.connections)),
-            row => self.limit(row).map(|limit| (SPEED, limit.kbs)),
-        }
+        limit_of(&self.values, row)
     }
 
     fn change_number(
@@ -518,22 +610,23 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let wanted = self.wanted();
         let change = match row {
             Row::DownloadsAtOnce => Change::DownloadsAtOnce(number),
             Row::Connections => Change::Connections(number),
             Row::LimitDownload => Change::LimitDownload(Limit {
                 kbs: number,
-                ..self.values.limit_download
+                ..wanted.limit_download
             }),
             Row::LimitUpload => Change::LimitUpload(Limit {
                 kbs: number,
-                ..self.values.limit_upload
+                ..wanted.limit_upload
             }),
             _ => return,
         };
-        self.change(change, window, cx);
-        // Written as the app writes it, also when it was the same number.
-        self.sync_field(row, window, cx);
+        self.change(change, cx);
+        // Also when it was the same number.
+        self.write_wanted(row, window, cx);
     }
 
     /// The user is done with a field. What is wrong stays in it, with the
@@ -544,9 +637,13 @@ impl SettingsView {
             return;
         }
         let text = field.read(cx).text(cx).to_owned();
-        let Some((numbers, _)) = self.number(row) else {
-            self.change(Change::ThenRun(text.trim().to_owned()), window, cx);
-            self.sync_field(row, window, cx);
+        let Some((numbers, _)) = number_of(&self.values, row) else {
+            if let Err(wrong) = read_command(&text) {
+                field.update(cx, |field, cx| field.set_error(wrong, cx));
+                return;
+            }
+            self.change(Change::ThenRun(text.trim().to_owned()), cx);
+            self.write_wanted(row, window, cx);
             return;
         };
         match numbers.read(&text) {
@@ -565,7 +662,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((numbers, number)) = self.number(row) {
+        if let Some((numbers, number)) = number_of(&self.wanted(), row) {
             let typed = numbers.read(self.fields[&row].read(cx).text(cx));
             let to = numbers.step(typed.unwrap_or(number), up, big);
             self.change_number(row, to, window, cx);
@@ -580,15 +677,20 @@ impl SettingsView {
 
     /// The names a select offers, and the place of the value among them.
     fn options(&self, row: Row) -> Option<(Vec<SharedString>, usize)> {
-        fn of<T: Choices>(value: T) -> Option<(Vec<SharedString>, usize)> {
-            Some((T::labels(), value.place()))
+        fn of<T: Choices>(value: &T) -> Option<(Vec<SharedString>, usize)> {
+            let (mut names, place) = (T::labels(), value.place());
+            if place == names.len() {
+                // One that is not offered. It is shown as it is.
+                names.push(value.label());
+            }
+            Some((names, place))
         }
         match row {
-            Row::OnClose => of(self.values.on_close),
-            Row::WhenDone => of(self.values.when_done),
-            Row::WhenAllDone => of(self.values.when_all_done),
-            Row::AskQuality => of(self.values.ask_quality),
-            Row::DefaultQuality => of(self.values.default_quality),
+            Row::OnClose => of(&self.values.on_close),
+            Row::WhenDone => of(&self.values.when_done),
+            Row::WhenAllDone => of(&self.values.when_all_done),
+            Row::AskQuality => of(&self.values.ask_quality),
+            Row::DefaultQuality => of(&self.values.default_quality),
             Row::Subtitles => {
                 let names = LANGUAGES.iter().map(|(_, name)| (*name).into());
                 let mut names: Vec<_> = std::iter::once("None".into()).chain(names).collect();
@@ -612,7 +714,7 @@ impl SettingsView {
     /// The change that choosing the option at `ix` makes.
     fn chosen(&self, row: Row, ix: usize) -> Option<Change> {
         fn at<T: Choices>(ix: usize) -> Option<T> {
-            T::ALL.get(ix).copied()
+            T::ALL.get(ix).cloned()
         }
         Some(match row {
             Row::OnClose => Change::OnClose(at(ix)?),
@@ -636,32 +738,19 @@ impl SettingsView {
             return;
         };
         let select = cx.new(|cx| Select::new(names, place, cx));
-        let heard = cx.subscribe_in(
-            &select,
-            window,
-            move |view, _, chosen: &Selected, window, cx| {
-                if let Some(change) = view.chosen(row, chosen.0) {
-                    view.change(change, window, cx);
-                }
-            },
-        );
+        let heard = cx.subscribe_in(&select, window, move |view, _, chosen: &Selected, _, cx| {
+            if let Some(change) = view.chosen(row, chosen.0) {
+                view.change(change, cx);
+            }
+        });
         self.selects.insert(row, (select, heard));
     }
 
-    /// A select keeps its own value and cannot be told another, so one that
-    /// is to show something else is made anew. The focus stays with it.
-    fn sync_select(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((select, _)) = self.selects.get(&row) else {
-            return;
-        };
-        let place = self.options(row).map(|(_, place)| place);
-        if Some(select.read(cx).chosen()) == place {
-            return;
-        }
-        let had_focus = select.focus_handle(cx).is_focused(window);
-        self.make_select(row, window, cx);
-        if had_focus {
-            window.focus(&self.select(row).focus_handle(cx));
+    fn sync_select(&mut self, row: Row, cx: &mut Context<Self>) {
+        if let (Some((select, _)), Some((names, place))) =
+            (self.selects.get(&row), self.options(row))
+        {
+            select.update(cx, |select, cx| select.show(names, place, cx));
         }
     }
 
@@ -707,10 +796,14 @@ impl SettingsView {
         cx.spawn_in(window, async move |view, cx| {
             let picked = picked.await;
             // The window may be gone by now.
-            let _ = view.update_in(cx, |view, window, cx| {
+            let _ = view.update_in(cx, |view, _, cx| {
                 view.is_picking = false;
                 if let Some(path) = picked {
-                    view.change(change(path), window, cx);
+                    let change = match change(path) {
+                        Change::SaveTo(Some(folder)) => save_to(folder, &view.downloads.system),
+                        change => change,
+                    };
+                    view.change(change, cx);
                 }
             });
         })
@@ -719,7 +812,7 @@ impl SettingsView {
 
     // ---- sections ---------------------------------------------------------------
 
-    fn is_shown(&self, row: Row) -> bool {
+    pub(super) fn is_shown(&self, row: Row) -> bool {
         // Where the system updates the app, there is nothing to look for.
         let is_moot = row == Row::CheckUpdates && self.facts.update == Update::BySystem;
         !is_moot && !self.hidden.contains(&row)
@@ -737,7 +830,7 @@ impl SettingsView {
     }
 
     /// The rows of the section on show, group by group.
-    pub(super) fn shown_groups(&self) -> Vec<Vec<Row>> {
+    pub(crate) fn shown_groups(&self) -> Vec<Vec<Row>> {
         let groups = SECTIONS[self.section].groups.iter();
         groups
             .map(|group| {
@@ -760,8 +853,11 @@ impl SettingsView {
         self.settle(window, cx);
         self.section = ix;
         self.refused.clear();
+        self.is_line_copied = false;
         for row in self.fields.keys().copied().collect::<Vec<_>>() {
-            self.sync_field(row, window, cx);
+            if !self.wishes.has(row) {
+                self.sync_field(row, window, cx);
+            }
         }
         self.reset_times(window, cx);
         self.scroll.set_offset(point(px(0.), px(0.)));
@@ -957,8 +1053,35 @@ impl SettingsView {
             .child(self.reveal.keeper(&self.scroll, &self.scrollbar))
     }
 
+    /// What counts, once every change has its answer.
     #[cfg(test)]
-    pub(super) fn section_names(&self) -> Vec<&'static str> {
+    pub(crate) fn settled(&self) -> Option<&Settings> {
+        let mut unanswered = self.wishes.changes();
+        unanswered.next().is_none().then_some(&self.values)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ffmpeg_shown(&self) -> &Ffmpeg {
+        &self.facts.ffmpeg
+    }
+
+    #[cfg(test)]
+    pub(crate) fn version_number(&self) -> SharedString {
+        self.facts.version.clone()
+    }
+
+    /// What is wrong in the table of times, and in the dialog of a category.
+    #[cfg(test)]
+    pub(crate) fn errors_inside(&self, cx: &App) -> Vec<SharedString> {
+        let mut errors = self.time_errors(cx);
+        if let Some((Over::Category(dialog), _)) = &self.over {
+            errors.extend(dialog.read(cx).errors(cx));
+        }
+        errors
+    }
+
+    #[cfg(test)]
+    pub(crate) fn section_names(&self) -> Vec<&'static str> {
         self.shown_sections().map(|ix| SECTIONS[ix].name).collect()
     }
 

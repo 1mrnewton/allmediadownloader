@@ -17,10 +17,7 @@ use gpui::{
 
 use super::{names::Names, *};
 use crate::{
-    theme::{
-        BORDER, CONTROL_LG, PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, SP_12, TABLE_ROW_H,
-        Theme, WINDOW_MIN,
-    },
+    theme::{PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, TABLE_ROW_H, Theme, WINDOW_MIN},
     ui::keyboard_root,
 };
 
@@ -85,8 +82,6 @@ fn open_as<'a>(
     let mut options = Options {
         folder: PathBuf::from("/downloads"),
         preset,
-        can_remember: true,
-        can_change_folder: true,
     };
     change(&mut options);
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -330,7 +325,7 @@ fn return_downloads_what_is_chosen_once(cx: &mut TestAppContext) {
     let wanted = SheetEvent::Download {
         choice: Choice::Preset(Preset::UpTo(720)),
         remember: false,
-        folder: PathBuf::from("/downloads"),
+        folder: None,
         sound: None,
         subtitles: None,
     };
@@ -377,8 +372,6 @@ fn what_a_sheet_offers_is_new_as_it_comes_up_and_as_it_changes(cx: &mut TestAppC
     let options = Options {
         folder: PathBuf::from("/downloads"),
         preset: Preset::Best,
-        can_remember: true,
-        can_change_folder: true,
     };
     let fresh = sheet.cx.update(|window, cx| {
         let fresh = cx.new(|cx| FormatSheet::new(one(&["a"]), options, window, cx));
@@ -622,9 +615,22 @@ fn with_nothing_available_there_is_no_download(cx: &mut TestAppContext) {
     formats(&mut offer)[0].reason = Some(Reason::NeedsFfmpeg);
     let mut sheet = open(offer, cx);
     assert_eq!(sheet.chosen(), None);
+    // With where to go about it.
+    let message = "Every format of this video needs ffmpeg, and it isn’t installed.";
+    assert_eq!(sheet.message().as_deref(), Some(message));
+    assert!(
+        sheet
+            .sheet
+            .read_with(sheet.cx, |sheet, _| sheet.wants_ffmpeg())
+    );
     sheet.click("primary");
     sheet.keys("down enter");
     assert_eq!(sheet.events(), []);
+    // It has come since.
+    sheet.update(|sheet, cx| sheet.set_offer(one(&["a"]), cx));
+    assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.chosen(), Some(Choice::Preset(Preset::Best)));
+
     // The keyboard is still in the sheet.
     sheet.keys("escape");
     assert_eq!(sheet.events(), [SheetEvent::Cancel]);
@@ -1232,30 +1238,6 @@ fn the_videos_that_are_refused_stay_and_say_why(cx: &mut TestAppContext) {
     sheet.update(|sheet, cx| sheet.refuse_some(Preset::Best, refused(), text, cx));
     assert_eq!(sheet.message(), None);
     assert_eq!(sheet.chosen(), Some(lower));
-}
-
-#[gpui::test]
-fn what_cannot_be_done_is_not_offered(cx: &mut TestAppContext) {
-    let limits = |options: &mut Options| {
-        options.can_remember = false;
-        options.can_change_folder = false;
-    };
-    let mut sheet = open_as(one(&["a"]), Preset::Best, limits, cx);
-    assert!(sheet.cx.debug_bounds("remember box").is_none());
-    // One line is left of the footer.
-    let line = 2. * SP_12 + CONTROL_LG + BORDER;
-    assert_eq!(sheet.bounds("footer").size.height, px(line));
-    // The quality, the table's button, Cancel and Download.
-    let first = sheet.focused();
-    let mut seen = vec![first.clone()];
-    for _ in 1..4 {
-        sheet.keys("tab");
-        let now = sheet.focused();
-        assert!(!seen.contains(&now));
-        seen.push(now);
-    }
-    sheet.keys("tab");
-    assert_eq!(sheet.focused(), first);
 }
 
 #[gpui::test]
