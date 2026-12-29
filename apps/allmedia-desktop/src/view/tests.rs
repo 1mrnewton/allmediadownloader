@@ -484,7 +484,7 @@ fn the_row_menu_has_only_what_applies(cx: &mut TestAppContext) {
 
     let open_and_link = format!("Open · {} · Copy link", words::SHOW_IN_FOLDER);
     for (what, ids, items) in [
-        ("queued", vec![queued], "Pause | Copy link"),
+        ("queued", vec![queued], "Pause · Start now | Copy link"),
         ("finding media", vec![finding], "Pause | Copy link"),
         ("downloading", vec![running], "Pause | Copy link"),
         ("paused", vec![paused], "Resume | Copy link"),
@@ -524,7 +524,7 @@ fn the_row_menu_has_only_what_applies(cx: &mut TestAppContext) {
             vec![
                 queued, finding, running, paused, finishing, done, broken, waiting,
             ],
-            &format!("Pause · Choose quality… | {open_and_link} · Copy details"),
+            &format!("Pause · Start now · Choose quality… | {open_and_link} · Copy details"),
         ),
     ] {
         let entries = screen

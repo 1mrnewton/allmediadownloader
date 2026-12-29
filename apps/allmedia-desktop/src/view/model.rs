@@ -1166,6 +1166,12 @@ impl Downloads {
         ids_of(&resume.into_iter().rev().collect::<Vec<_>>())
     }
 
+    /// Those that wait for their turn or for their time, the oldest first.
+    pub(super) fn queued(&self, ids: &[JobId]) -> Vec<JobId> {
+        let queued = self.those(ids, |row| row.state() == State::Queued);
+        ids_of(&queued.into_iter().rev().collect::<Vec<_>>())
+    }
+
     /// Every download that waits for its quality, the oldest first.
     pub(super) fn waiting(&self) -> Vec<JobId> {
         let waiting = self.rows.iter().filter(|row| row.waits());
