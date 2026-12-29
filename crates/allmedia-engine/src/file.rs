@@ -86,6 +86,12 @@ impl PartFile {
         self.file.sync_all().map_err(|e| gone_or(e, &self.path))
     }
 
+    /// Whether the file is still where it was opened. Blocks: a disk on the
+    /// network that has gone may never say so.
+    pub(crate) fn is_in_place(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok() && !is_another_file(&self.file, &self.path)
+    }
+
     /// Moves the file to its final name, which it returns: `dest`, or with
     /// `replace` off and something there already, the next free name after it
     /// ([`numbered`]). With a `check` only if that has nothing against it.
