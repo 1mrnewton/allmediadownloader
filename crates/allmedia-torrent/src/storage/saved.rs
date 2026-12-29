@@ -40,7 +40,8 @@ pub(super) enum Stamp {
         seconds: i64,
         nanos: u32,
     },
-    /// The file is there, and the disk keeps no times.
+    /// The file is there, and the disk keeps no times, or somebody else has
+    /// changed it.
     Timeless,
 }
 
@@ -62,6 +63,14 @@ impl Stamp {
             length: found.len(),
             seconds: sign * i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
             nanos: since.subsec_nanos(),
+        }
+    }
+
+    /// How long the file is, if that is known.
+    pub(super) fn length(self) -> Option<u64> {
+        match self {
+            Self::Changed { length, .. } => Some(length),
+            Self::Absent | Self::Parked | Self::Timeless => None,
         }
     }
 

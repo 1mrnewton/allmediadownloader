@@ -1,0 +1,204 @@
+//! A folder in which some of the files are somebody else's.
+
+#![allow(clippy::unwrap_used)]
+
+mod common;
+#[path = "storage/support.rs"]
+#[allow(dead_code, reason = "each test file uses its own part of this")]
+mod support;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use allmedia_torrent::storage::{DiskStorage, Error, Owner, Owners, Selection, Storage};
+use support::{Folder, Torrent, check};
+
+const KIB: usize = 1024;
+/// Whatever that is, it is not what the torrent has.
+const MINE: &[u8] = b"mine";
+
+/// Pieces 0 and 1 are the first file's, with a part of the second in 1. Of
+/// that one is also 2, and the third begins in 3.
+fn three() -> Torrent {
+    let files = [("a", 24 * KIB), ("b", 32 * KIB), ("c", 40 * KIB)];
+    Torrent::new("t", 16 * KIB, &files)
+}
+
+type Made = Arc<Mutex<Vec<usize>>>;
+
+fn open(
+    torrent: &Torrent,
+    folder: &Folder,
+    selection: Selection,
+    owners: &[Owner],
+) -> (Result<DiskStorage, Error>, Made) {
+    let made = Made::default();
+    let root = folder.root();
+    let owners = Owners::new(owners.iter().copied(), {
+        let (made, root) = (made.clone(), root.clone());
+        move |file| {
+            // It is there, and there is nothing in it yet.
+            let path = root.join("t").join(["a", "b", "c"][file]);
+            assert_eq!(fs::read(path).unwrap(), b"");
+            made.lock().unwrap().push(file);
+        }
+    });
+    let storage = DiskStorage::open_among(root, &torrent.info, selection, owners);
+    (storage, made)
+}
+
+fn put(folder: &Folder, name: &str, content: &[u8]) -> PathBuf {
+    let path = folder.root().join("t").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // As from a download elsewhere: another file, not other bytes in this one.
+    let new = folder.outer().join("new");
+    fs::write(&new, content).unwrap();
+    fs::rename(new, &path).unwrap();
+    path
+}
+
+fn is_in_the_way(result: Result<(), Error>, path: &PathBuf) {
+    assert!(
+        matches!(&result, Err(Error::InTheWay(at)) if at == path),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_file_is_the_torrents_once_the_storage_has_made_it() {
+    let torrent = three();
+    let folder = Folder::new();
+    let (storage, made) = open(&torrent, &folder, Selection::all(), &[]);
+    let storage = storage.unwrap();
+    assert!(made.lock().unwrap().is_empty());
+    torrent.fetch(&storage, 0);
+    assert_eq!(*made.lock().unwrap(), [0]);
+
+    // That one has come since the storage was opened.
+    let path = put(&folder, "b", MINE);
+    let block = torrent.blocks(2)[0];
+    is_in_the_way(storage.write_block(block, torrent.data_of(block)), &path);
+    assert_eq!(fs::read(&path).unwrap(), MINE);
+    assert_eq!(*made.lock().unwrap(), [0]);
+    drop(storage);
+
+    // And here nobody knows of it.
+    let owners = [Owner::Torrent, Owner::Torrent, Owner::Unknown];
+    fs::remove_file(&path).unwrap();
+    let (storage, made) = open(&torrent, &folder, Selection::all(), &owners);
+    let storage = storage.unwrap();
+    // It was not there, so this is another.
+    put(&folder, "b", MINE);
+    is_in_the_way(storage.write_block(block, torrent.data_of(block)), &path);
+    fs::remove_file(&path).unwrap();
+    torrent.fetch(&storage, 2);
+    assert_eq!(*made.lock().unwrap(), [1]);
+}
+
+#[test]
+fn a_file_nobody_wants_and_somebody_has_stays_as_it_is() {
+    let torrent = three();
+    let folder = Folder::new();
+    // Right, but for its first byte, which is in a piece of the first file.
+    let mut content = torrent.files[1].clone();
+    content[0] ^= 1;
+    let path = put(&folder, "b", &content);
+    let (storage, made) = open(&torrent, &folder, Selection::only([0]), &[]);
+    let storage = storage.unwrap();
+    // What is right in it is found, and can be given to others.
+    assert_eq!(support::missing(&check(&storage).0), [0, 1, 3, 4, 5]);
+    assert_eq!(torrent.fetch_wanted(&storage), [0, 1]);
+    for block in [torrent.blocks(1)[0], torrent.blocks(2)[0]] {
+        assert_eq!(storage.read_block(block).unwrap(), torrent.data_of(block));
+    }
+    assert_eq!(*made.lock().unwrap(), [0]);
+    assert_eq!(fs::read(&path).unwrap(), content);
+    let saved = storage.save_state().unwrap();
+    // Wanted, it would get its bytes out of the side file.
+    is_in_the_way(storage.set_selection(Selection::all()), &path);
+    assert_eq!(fs::read(&path).unwrap(), content);
+    drop(storage);
+
+    // Another one has come. What was right in the first is not in this.
+    put(&folder, "b", MINE);
+    let owners = [Owner::Torrent];
+    let (storage, _) = open(&torrent, &folder, Selection::only([0]), &owners);
+    let storage = storage.unwrap();
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let have = storage.resume(&saved, &mut |_| (), &never).unwrap();
+    assert_eq!(support::missing(&have), [2, 3, 4, 5]);
+}
+
+#[test]
+fn a_right_file_of_the_user_is_read_and_never_written_to() {
+    let torrent = three();
+    let folder = Folder::new();
+    let path = put(&folder, "a", &torrent.files[0]);
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    let owners = [Owner::User];
+    let (storage, made) = open(&torrent, &folder, Selection::all(), &owners);
+    let storage = storage.unwrap();
+    assert_eq!(support::missing(&check(&storage).0), [1, 2, 3, 4, 5]);
+    // The second piece has bytes of both.
+    assert_eq!(torrent.fetch_wanted(&storage), [1, 2, 3, 4, 5]);
+    assert_eq!(*made.lock().unwrap(), [1, 2]);
+    let after = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(
+        (fs::read(&path).unwrap(), after),
+        (torrent.files[0].clone(), before)
+    );
+}
+
+#[test]
+fn a_file_that_takes_the_place_of_the_torrents_is_not_written_to() {
+    let torrent = three();
+    let folder = Folder::new();
+    let (storage, _) = open(&torrent, &folder, Selection::all(), &[]);
+    let storage = storage.unwrap();
+    torrent.fetch(&storage, 0);
+    torrent.fetch(&storage, 3);
+    let state = storage.save_state().unwrap();
+    let left = |saved: &[u8]| {
+        let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([]));
+        storage.unwrap().left_in_part(saved).unwrap()
+    };
+    assert_eq!(left(&state), [0, 1, 2]);
+
+    // While the storage has it open, and when it opens it again.
+    torrent.fetch(&storage, 4);
+    let path = put(&folder, "c", MINE);
+    let state = storage.save_state().unwrap();
+    assert_eq!(left(&state), [0, 1], "that one is not from the torrent");
+    let block = torrent.blocks(5)[0];
+    is_in_the_way(storage.write_block(block, torrent.data_of(block)), &path);
+    assert_eq!(fs::read(&path).unwrap(), MINE);
+    // The others go on.
+    torrent.fetch(&storage, 1);
+}
+
+#[test]
+fn what_somebody_has_put_into_an_empty_file_stays() {
+    let torrent = Torrent::new("t", 16 * KIB, &[("a", 9), ("b", 0)]);
+    let folder = Folder::new();
+    let (storage, made) = open(&torrent, &folder, Selection::all(), &[]);
+    torrent.fetch(&storage.unwrap(), 0);
+    assert_eq!(*made.lock().unwrap(), [0, 1]);
+    let path = folder.root().join("t/b");
+    fs::write(&path, MINE).unwrap();
+    for (owner, is_refused) in [
+        (Owner::Torrent, false),
+        (Owner::User, false),
+        (Owner::Unknown, true),
+    ] {
+        let owners = [Owner::Torrent, owner];
+        let (storage, _) = open(&torrent, &folder, Selection::all(), &owners);
+        let result = storage.unwrap().create_empty_files();
+        if is_refused {
+            is_in_the_way(result, &path);
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), MINE);
+    }
+}

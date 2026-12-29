@@ -60,6 +60,7 @@ mod handles;
 mod layout;
 mod memory;
 mod names;
+mod owners;
 mod parts;
 mod pieces;
 mod root;
@@ -70,6 +71,7 @@ pub use disk::DiskStorage;
 pub use error::Error;
 pub use layout::{Layout, Span};
 pub use memory::MemoryStorage;
+pub use owners::{Owner, Owners};
 pub use selection::Selection;
 
 /// Keeps the pieces of one torrent.
