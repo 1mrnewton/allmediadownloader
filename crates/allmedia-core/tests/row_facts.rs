@@ -671,6 +671,24 @@ async fn odd_server(address: SocketAddr, answer: Option<&'static [u8]>) {
     });
 }
 
+/// Something that takes every connection at `address`, reads the first message
+/// and resets the connection, or with `resets` off never says a word.
+async fn no_handshake(address: SocketAddr, resets: bool) {
+    let listener = TcpListener::bind(address).await.unwrap();
+    tokio::spawn(async move {
+        let mut silent = Vec::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if resets {
+                let _ = socket.read(&mut [0; 4096]).await;
+                socket.set_zero_linger().unwrap();
+            } else {
+                silent.push(socket);
+            }
+        }
+    });
+}
+
 /// With looks for the network that follow each other quickly.
 fn without_network(dir: &Path) -> CoreConfig {
     let mut cfg = config(dir);
@@ -910,11 +928,7 @@ async fn a_server_without_a_good_secure_connection_is_there() {
     let core = Core::spawn(without_network(&dir)).await.unwrap();
     let mut events = core.subscribe();
     let dead: [Dead; 3] = Dead::several();
-    let mut ids = Vec::new();
-    for server in &dead {
-        let link = format!("https://{}/file.bin", server.address);
-        ids.push(core.add(AddRequest::new(link)).await.unwrap());
-    }
+    let ids = add_secure(&core, &dead).await;
     for id in &ids {
         wait_for(&core, *id, "the wait", waits).await;
     }
@@ -931,6 +945,72 @@ async fn a_server_without_a_good_secure_connection_is_there() {
         assert!(reason.contains("TLS"), "{reason}");
         assert_eq!(failed.details.facts.unreached, None);
     }
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false, true, false]);
+}
+
+/// Adds a file of each server with an `https` link.
+async fn add_secure(core: &CoreHandle, servers: &[Dead]) -> Vec<JobId> {
+    let mut ids = Vec::new();
+    for server in servers {
+        let link = format!("https://{}/file.bin", server.address);
+        ids.push(core.add(AddRequest::new(link)).await.unwrap());
+    }
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_resets_the_secure_connection_is_there() {
+    let dir = temp_dir("network-tls-reset");
+    let core = Core::spawn(without_network(&dir)).await.unwrap();
+    let mut events = core.subscribe();
+    // Servers that run and do this are never taken for no network.
+    let alive: [Dead; 3] = Dead::several();
+    for server in &alive {
+        no_handshake(server.address, true).await;
+    }
+    for id in add_secure(&core, &alive).await {
+        let failed = wait_for(&core, id, "a failure", has_failed_alone).await;
+        assert_eq!(failed.details.facts.unreached, None);
+    }
+    assert_eq!(network_news(&mut events), [false]);
+
+    // And they end the wait for it.
+    let dead: [Dead; 3] = Dead::several();
+    let ids = add_secure(&core, &dead).await;
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    for server in &dead {
+        no_handshake(server.address, true).await;
+    }
+    for id in ids {
+        wait_for(&core, id, "a failure", has_failed_alone).await;
+    }
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false, true, false]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_silent_when_the_connection_is_made_secure_is_there() {
+    let dir = temp_dir("network-tls-silent");
+    let mut cfg = without_network(&dir);
+    // The time for connecting runs out, and not that for an answer.
+    cfg.net.connect_timeout = Duration::from_millis(500);
+    let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
+    let dead: [Dead; 3] = Dead::several();
+    let ids = add_secure(&core, &dead).await;
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    for server in &dead {
+        no_handshake(server.address, false).await;
+    }
+    for id in ids {
+        wait_for(&core, id, "a failure", has_failed_alone).await;
+    }
+    assert!(!core.conditions().await.unwrap().no_network);
     core.shutdown().await.unwrap();
     assert_eq!(network_news(&mut events), [false, true, false]);
 }
