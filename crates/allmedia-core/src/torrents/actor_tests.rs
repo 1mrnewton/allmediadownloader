@@ -204,6 +204,10 @@ async fn a_pause_that_is_taken_back_right_before_the_end_does_not_hold() {
 async fn it_is_not_complete_while_the_session_is_to_hear_of_more_files() {
     let mut stage = Stage::new("complete-early").await;
     let skip = vec![(1, FilePriority::Skip)];
+    let dest = stage.config.download_dir.join("Test");
+    stage.actor.jobs.get_mut(&stage.id).unwrap().rec.dest = Some(dest);
+    let torrent = stage.actor.torrent_mut(stage.id).unwrap();
+    torrent.origins.set(1, Origin::Made);
     let set = async |stage: &mut Stage, files| {
         let (reply, answer) = oneshot::channel();
         let command = TorrentCommand::SetFiles(stage.id, files, reply);
@@ -270,5 +274,34 @@ async fn one_that_is_added_again_waits_until_the_first_has_gone() {
     stage.end(End::Stopped).await;
     assert!(!stage.actor.jobs.contains_key(&first));
     assert!(is_running(&stage));
+    stage.actor.stop_torrents();
+}
+
+#[tokio::test]
+async fn other_files_before_it_has_a_place_are_for_the_next_run() {
+    let mut stage = Stage::new("no-place").await;
+    let (reply, answer) = oneshot::channel();
+    let files = vec![(1, FilePriority::Skip)];
+    let command = TorrentCommand::SetFiles(stage.id, files, reply);
+    stage.actor.torrent_command(command).await;
+    answer.await.unwrap().unwrap();
+    assert!(stage.is_told_to_stop());
+    // It has just found one.
+    let root = stage.config.download_dir.clone();
+    let place = Place {
+        dest: root.join("Test"),
+        root,
+        is_apart: false,
+        is_adopted: true,
+        resume: Vec::new(),
+    };
+    let (reply, taken) = oneshot::channel();
+    stage.tell(Step::Placed(place, reply)).await;
+    assert!(matches!(taken.await, Ok(Taken::Stop)));
+    assert_eq!(stage.entry().rec.dest, None);
+    stage.tell(Step::Ended(End::Stopped, Last::default())).await;
+    // It is its turn again at once.
+    assert!(stage.entry().run.is_some());
+    assert_eq!(stage.entry().rec.total, Some(40_000));
     stage.actor.stop_torrents();
 }

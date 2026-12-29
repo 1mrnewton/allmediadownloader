@@ -626,6 +626,7 @@ impl Actor {
         }
         let is_complete = entry.rec.state == JobState::Completed;
         let (root, runs) = (entry.root(), entry.run.is_some());
+        let has_place = root.is_some();
         let torrent = entry.meta.torrent.as_mut().ok_or(NO_TORRENT)?;
         let known = known.ok_or(NO_DETAILS)?;
         let mut marks = torrent.files.clone();
@@ -692,8 +693,10 @@ impl Actor {
             return Ok(Chosen::Done);
         }
         self.announce(id);
-        if runs && is_there {
-            // It goes back into the queue when this run has ended.
+        if runs && (is_there || !has_place) {
+            // It goes back into the queue when this run has ended. Without a
+            // place for its files it may be looking for one, and for the files
+            // that were wanted before.
             self.stop_torrent(id);
             return Ok(Chosen::Done);
         }
@@ -1110,7 +1113,9 @@ impl Actor {
     /// since it looked.
     async fn placed(&mut self, id: JobId, place: Place) -> Taken {
         let search = self.search(id);
-        let is_ending = self.shutdown.is_some();
+        // Other files may be wanted now than it has looked for.
+        let is_told = |live: &Live| *live.stop.borrow();
+        let is_ending = self.shutdown.is_some() || self.torrents.live.get(&id).is_some_and(is_told);
         let Some(entry) = self.jobs.get_mut(&id) else {
             return Taken::Stop;
         };
