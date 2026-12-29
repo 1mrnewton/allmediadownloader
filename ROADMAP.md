@@ -277,9 +277,9 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 
 ## M8 Live fixes 🚧
 
-- [ ] `allmedia-patches`: fetch the signed patch file from GitHub, check its ed25519 signature, cache it (§6). The library is built; the core uses it next
+- [ ] `allmedia-patches`: fetch the signed patch file from GitHub, check its ed25519 signature, cache it (§6). The core fetches the file, checks it and uses it at once (done); the apps switch it on next. It needs the maintainer's key and an address
 - [x] Offline signing tool for the maintainer
-- [ ] If constants aren't enough: signed JS extractors running in `allmedia-js`. The library runs them step by step (`allmedia-scripts`); the core uses it next
+- [x] If constants aren't enough: signed JS extractors running in `allmedia-js`, step by step (`allmedia-scripts`), in place of a built-in one or beside them
 
 **Done when:** a broken site's `doc_id` or client version can be fixed by
 publishing a patch file, with no app release.
