@@ -60,9 +60,10 @@ and nothing waits for the disk or a server to find one out.
 - **No network.** Two hosts that say nothing within 90 seconds, or three if
   some refuse the connection, with no answer from anybody in between. Servers
   of one site are one host. Then nothing is started, and the jobs that failed
-  for it wait (`JobDetails::waits_for_network`). A server that one of them needs
-  gets a `HEAD` request without the user's headers, after 5 seconds and then
-  ever more rarely, up to once a minute. No other host is ever asked. Any answer
+  for it wait (`JobDetails::waits_for_network`). The server of one that waits,
+  or that would start now, gets a `HEAD` request without the user's headers,
+  after 5 seconds and then ever more rarely, down to once a minute. No other
+  host is asked for this. Any answer
   sends all of them back to the queue, where the schedule counts: outside of its
   times they start at the next one, except those the user has started by hand.
   Until then `CoreEvent::AllFinished` is not sent.
