@@ -203,6 +203,27 @@ mod tests {
         }
     }
 
+    /// The reply as builds had it that knew nothing of links left out.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "reply", rename_all = "snake_case")]
+    enum Older {
+        Accepted,
+        Refused(Refusal),
+    }
+
+    #[test]
+    fn an_older_build_reads_a_yes_with_links_left_out() {
+        let read = |reply: &Reply| {
+            let sent = serde_json::to_string(reply).unwrap();
+            serde_json::from_str::<Older>(&sent).unwrap()
+        };
+        assert_eq!(read(&Reply::Accepted), Older::Accepted);
+        assert_eq!(read(&without_the_third()), Older::Accepted);
+        let refusal = Refusal::new(Reason::Declined, "no");
+        let refused = Reply::Refused(refusal.clone());
+        assert_eq!(read(&refused), Older::Refused(refusal));
+    }
+
     #[test]
     fn a_newer_reason_is_still_a_refusal() {
         let json = r#"{"reply":"refused","reason":"full_moon","message":"no","more":1}"#;
