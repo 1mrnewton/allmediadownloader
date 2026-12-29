@@ -1,12 +1,14 @@
 //! Torrents as a kind of download.
 //!
-//! A job that is a torrent has [`TorrentMeta`] in its record. Its run is not
+//! A job that is a torrent has [`record::TorrentMeta`] in its record. Its run is not
 //! a [`crate::task::JobTask`] but a [`run::TorrentTask`], which talks to the
 //! one session of the app ([`hub::Hub`]). The rest of the job is like any
 //! other: its place in the queue, its state, its row in the database.
 //!
 //! - `actor`: what the core's actor does with these jobs. It is a part of the
 //!   actor, and here to be with the rest
+//! - `asked`: what a request says about a torrent, read before the actor hears
+//!   of it
 //! - `run`: the life of a torrent in the session, in a task of its own
 //! - `hub`: the session, started with the first torrent, and its limits
 //! - `kept`: what is saved beside the database: the torrent files, how far
@@ -61,7 +63,7 @@ pub struct TorrentConfig {
     pub dht: Option<bool>,
     /// The nodes from which the DHT is joined, as `host:port`. They are asked
     /// only while too few others are known: the first time, as a rule. The
-    /// default is [`WELL_KNOWN_BOOTSTRAP`](allmedia_torrent::dht::WELL_KNOWN_BOOTSTRAP).
+    /// default is [`WELL_KNOWN_BOOTSTRAP`].
     pub bootstrap: Vec<String>,
     /// How long a magnet link may take to get its details from peers, before
     /// the job fails ([`crate::TorrentProblem::NoDetails`]). It counts
