@@ -33,6 +33,7 @@ use tracing::info;
 use super::{
     Actor, EVENTS_PER_TICK, Entry,
     save::{Part, Unsaved},
+    timetable::{expected_name, sort},
     view,
 };
 use crate::{
@@ -45,6 +46,8 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum News {
     Added(JobId),
+    /// Something about it that a new rule of the user's has changed.
+    Changed(JobId),
     Removed(JobId),
 }
 
@@ -195,6 +198,8 @@ impl Actor {
         }
         for (rec, meta) in new {
             let mut entry = Entry::new(rec, meta);
+            let name = expected_name(&entry.rec, &entry.meta);
+            sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             entry.is_told = false;
             let id = entry.rec.id;
             self.jobs.insert(id, entry);
@@ -221,15 +226,25 @@ impl Actor {
         for news in next {
             let event = match news {
                 News::Removed(id) => CoreEvent::Removed(id),
-                News::Added(id) => {
+                News::Added(id) | News::Changed(id) => {
                     // It may be gone again.
                     let Some(entry) = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())
                     else {
                         continue;
                     };
+                    let is_new = matches!(news, News::Added(_));
+                    // Its `Added` will tell the change too.
+                    if !is_new && !entry.is_told {
+                        continue;
+                    }
                     entry.is_told = true;
                     entry.told_position = places.get(&id).copied();
-                    CoreEvent::Added(view(entry, entry.told_position))
+                    entry.told_scheduled = entry.scheduled(&self.timetable);
+                    let view = view(entry, entry.told_position, &self.timetable);
+                    match is_new {
+                        true => CoreEvent::Added(view),
+                        false => CoreEvent::Changed(view),
+                    }
                 }
             };
             self.emit(event);

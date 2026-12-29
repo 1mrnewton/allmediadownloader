@@ -34,6 +34,14 @@ pub(crate) struct Place {
     pub(crate) replace: bool,
 }
 
+/// The first of `names` that is good for a file, made safe.
+pub(crate) fn first_good(names: impl IntoIterator<Item = String>) -> String {
+    (names.into_iter())
+        .map(|name| sanitize_filename(&name))
+        .find(|name| !name.is_empty())
+        .unwrap_or_else(|| "download".into())
+}
+
 /// Reserves `dir/name`, or `dir/name (1).ext`, `(2)`, … if that is taken: by
 /// a file, by a download that is under way, or by another job (`taken`).
 ///

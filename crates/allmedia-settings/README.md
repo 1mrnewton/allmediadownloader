@@ -62,6 +62,11 @@ asks what is wrong with its values, in `src/check.rs`.
   `allmedia_extract::Preset` and `Selector`.
 - **Speeds** are in KB/s, and a KB has 1024 bytes.
 
+- **The command** after a download is kept as it was typed. `read_command` makes
+  it a program and its arguments: white space divides, and what stands between
+  two `"` or two `'` belongs together. No shell reads it, and nothing else in it
+  has a meaning, `\` and `$` included. A quote without its second one is refused.
+
 ## The JSON
 
 One object with a field for each setting. Every field may be missing.
@@ -80,9 +85,13 @@ One object with a field for each setting. Every field may be missing.
 - A field that is missing has its default. One that is wrong too, and it is
   reported with its name and what it was. Of a list only the entries that are
   wrong are left out, so one of them does not cost all categories.
+- A category whose `kind` is not known has the kind `other`, and is saved with
+  that from then on. The kind only picks the glyph, so this is no problem to
+  report, and the rules and the folder stay as they are.
 - A field with a name that is not known is kept, byte for byte: a newer version
-  wrote it. This does not go for more facts within a category or a row of the
-  schedule. A later version puts those into a field of their own.
+  wrote it. This does not go for more facts within a category, a row of the
+  schedule or a speed limit (`limit_download`, `limit_upload`). A later version
+  puts those into a field of their own.
 - What is no JSON object, or has more than 1 MiB, gives the defaults and one
   problem. `apply` refuses what would make the settings longer than that.
 - `version` is for settings that move. A new setting needs no new version, and
@@ -107,6 +116,11 @@ Then an hour that comes twice has its rows twice, one that is left out has none,
 and the schedule is never wrong for longer than those few minutes.
 `tests/next_change.rs` follows such a caller through both nights.
 
+The limit of a row and the general one (`limit_download`) both count: of those
+that are on, the smaller. So a row can make downloads slower than usual and
+never faster. Without a row's limit the general one is all there is, and the
+other way round. `slower` is that rule.
+
 ## Limits
 
 - A site with letters beyond ASCII is kept as it is typed (`bücher.example`).
@@ -115,16 +129,9 @@ and the schedule is never wrong for longer than those few minutes.
 - Paths are saved as text. One that is not Unicode, which Linux allows, is
   refused.
 
-## The copies in the desktop
+## In the desktop
 
-The settings window still has what this crate was made from, under
-`apps/allmedia-desktop/src/settings/`:
-
-| File | Here | What differs |
-|---|---|---|
-| `times.rs`, all of it | `src/schedule.rs` | `slot_at` takes a `Moment` |
-| `categories.rs`, all of it | `src/categories.rs` | `standard()` needs no folder; `Category::folder` returns a path of its own; `Category::default()` instead of `new()`; a `FileKind` that the window maps to that of its theme |
-| `values.rs`: the enums, `Limit`, `SettingsValues`, `Change`, the least and the most of each `Numbers` | `src/values.rs`, `src/check.rs` | `apply` can refuse; `save_to` can be `None`; `Quality` instead of the sheet's `Preset`; `ThemeChoice` is mapped like `FileKind` |
-
-`Row`, reading and stepping typed numbers, and `Reported` in `values.rs` belong to
-the window and stay there.
+The settings window has these types from here, through the core. What is its own
+is what it draws: the rows, the numbers its fields step through, the names of
+the choices, and the glyph of a category, which it compares with those of the
+files in the list.

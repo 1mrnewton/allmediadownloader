@@ -127,6 +127,7 @@ dependencies = [
  "allmedia-testkit",
  "allmedia-thumbs",
  "cutlass-isobmff",
+ "idna",
  "percent-encoding",
  "rusqlite",
  "serde",

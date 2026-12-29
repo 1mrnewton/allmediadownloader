@@ -102,11 +102,38 @@
 //! - the default quality, for downloads whose format isn't picked yet;
 //! - the path to ffmpeg, for downloads that begin or go on from then on.
 //!   Those that failed for want of it ([`FailureKind::NeedsFfmpeg`]) can be
-//!   resumed; nothing starts by itself.
+//!   resumed; nothing starts by itself;
+//! - the schedule and its speed limits, the categories, and the command after
+//!   a download: see below.
 //!
 //! What an app gives in [`CoreConfig`] counts instead, for one run, and is
 //! never saved. The README of this crate has the settings that are only kept
 //! so far.
+//!
+//! ## The user's timetable
+//!
+//! What the user has set to happen by itself, unless
+//! [`CoreConfig::timetable`] turns all of it off:
+//!
+//! - **The schedule.** Outside of its times nothing is downloaded. A job is
+//!   then [`JobState::Queued`] like any other, with [`JobDetails::scheduled`].
+//!   What runs when a time is over is paused with its progress and goes on at
+//!   the next one; what the user paused stays paused.
+//!   [`CoreHandle::start_now`] starts a job anyway. A page that the user is to
+//!   be asked about is read at any time, so that they are asked while they
+//!   are there.
+//! - **The speed limit** in force is the smaller of the general one and that
+//!   of the time ([`settings::slower`]).
+//! - **The categories.** A download without a folder of its own goes to that
+//!   of its category ([`AddRequest::dir`]). A file stays where it is when the
+//!   rules change.
+//! - **After each download** the core runs the user's command
+//!   ([`settings::read_command`]) with the path of the file as the last
+//!   argument, and sends [`CoreEvent::Finished`].
+//! - **After the last one** it sends [`CoreEvent::AllFinished`].
+//!
+//! To open a file, to show it, and to ask whether the computer is to sleep are
+//! for the app.
 //!
 //! ## Threading
 //!
@@ -140,6 +167,7 @@ mod row_facts;
 mod saved;
 mod source;
 mod task;
+mod timetable;
 mod tools;
 
 use std::{
@@ -152,11 +180,12 @@ pub use allmedia_engine::Packing;
 pub use allmedia_extract::{
     Preset, Registry, Selection, Selector, Url,
     types::{
-        Author, FileInfo, Format, FormatKind, Headers, MediaInfo, Playlist, PlaylistEntry,
-        Protocol, Subtitle, Thumbnail,
+        Author, FileInfo, Format, FormatKind, Headers, LeftOut, LeftOutReason, MediaInfo, Playlist,
+        PlaylistEntry, Protocol, Subtitle, Thumbnail,
     },
 };
 pub use allmedia_media::MediaRouter;
+pub use allmedia_media_ffmpeg::PassedOver;
 use allmedia_net::NetConfig;
 /// Everything about the settings: what each can be, the rules of categories
 /// and of the schedule. The types that are needed most are here at the top
@@ -174,6 +203,7 @@ pub use preferences::selector_for;
 pub use ranges::JobRange;
 pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
 use source::raised;
+pub use timetable::{Clock, SystemClock};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot, watch},
@@ -229,6 +259,10 @@ pub struct CoreConfig {
     /// only ffmpeg can put together is left out
     /// ([`FailureKind::NeedsFfmpeg`]).
     pub ffmpeg: Option<PathBuf>,
+    /// The folders ffmpeg is looked for in, instead of `PATH` and the usual
+    /// places of this system. A path that was set is tried first all the
+    /// same. For tests, which must not depend on what is installed.
+    pub ffmpeg_folders: Option<Vec<PathBuf>>,
     /// The media backends to use instead of the app's own: Cutlass, then
     /// ffmpeg. For tests, and for a build with other backends.
     pub media: Option<MediaRouter>,
@@ -243,6 +277,16 @@ pub struct CoreConfig {
     pub wait_for_network: bool,
     /// How the core looks at the disks and for the network.
     pub watch: Watch,
+    /// Whether what the user has set to happen by itself does: the schedule,
+    /// the folders of the categories, and what follows a download. On, unless
+    /// it is turned off. Then downloads run at any time and go to the folder
+    /// for new downloads, no command is run, and none of
+    /// [`CoreEvent::Finished`], [`CoreEvent::AllFinished`] and
+    /// [`CoreEvent::MoreToDo`] is sent. For a program that is given one thing
+    /// to do, such as the command line.
+    pub timetable: bool,
+    /// The clock that the schedule goes by. For tests.
+    pub clock: Arc<dyn Clock>,
 }
 
 /// What [`Quality::Best`], the default quality, takes: the best video with
@@ -280,12 +324,34 @@ impl CoreConfig {
             live_fixes: None,
             format: None,
             ffmpeg: None,
+            ffmpeg_folders: None,
             media: None,
             pictures: true,
             wait_for_network: true,
             watch: Watch::default(),
+            timetable: true,
+            clock: Arc::new(SystemClock),
         }
     }
+}
+
+/// What a look for ffmpeg came to ([`CoreHandle::ffmpeg`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ffmpeg {
+    /// The one that is used, if there is one.
+    pub used: Option<FfmpegProgram>,
+    /// The files that were tried before it and not taken, each with the
+    /// reason. The one that the settings name is the first of them when it is
+    /// of no use.
+    pub passed_over: Vec<PassedOver>,
+}
+
+/// An ffmpeg that can be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegProgram {
+    pub path: PathBuf,
+    /// As it says it itself: `8.1.1`.
+    pub version: String,
 }
 
 /// A new download.
@@ -299,8 +365,13 @@ pub struct AddRequest {
     /// Headers that belong to a single request (`Host`, `Range`,
     /// `Accept-Encoding`, `Connection`) are left out.
     pub headers: Vec<(String, String)>,
-    /// Folder; defaults to the one for new downloads
-    /// ([`settings::Values::save_to`]).
+    /// Folder. The file goes there whatever its category is.
+    ///
+    /// Without one it goes to the folder of its category
+    /// ([`settings::Values::categories`]) or, if it has none, to the one for
+    /// new downloads ([`settings::Values::save_to`]). That is decided for good
+    /// when its name is known, before the first byte is saved. Until then
+    /// [`JobDetails::folder`] is where it would go by what is known.
     pub dir: Option<PathBuf>,
     /// Filename; defaults to the server's. A list of several items doesn't
     /// use it.
@@ -532,6 +603,10 @@ pub struct JobDetails {
     /// The folder the file is in, or will be. [`CoreHandle::set_folder`]
     /// changes it for a job that has not begun.
     pub folder: Option<PathBuf>,
+    /// The job has begun and stays in that folder: [`CoreHandle::set_folder`]
+    /// refuses it. What it has on disk is there, or was when the folder could
+    /// last be seen.
+    pub keeps_folder: bool,
     /// The list this job is an item of.
     pub playlist: Option<PlaylistPlace>,
     /// The number of the links that were added together with this one
@@ -541,6 +616,19 @@ pub struct JobDetails {
     pub batch: Option<u64>,
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
+    /// The job, which is [`JobState::Queued`], waits for one of the times at
+    /// which the user wants downloads to run
+    /// ([`settings::Values::scheduled`]). [`CoreHandle::start_now`] starts it
+    /// all the same.
+    pub scheduled: bool,
+    /// When that time comes, in Unix milliseconds. `None` with `scheduled`:
+    /// never, for the user has set no time.
+    pub starts_at: Option<i64>,
+    /// The name of the job's category as the user's rules are now
+    /// ([`settings::Values::categories`]), whatever folder the file is in. By
+    /// what is known of the file, so it can change until the download begins.
+    /// `None`: none fits, which is [`settings::OTHER`].
+    pub category: Option<String>,
 }
 
 /// Where a job stands in the list it came from.
@@ -601,6 +689,29 @@ pub enum CoreEvent {
     /// Something has changed that is not about one download, such as the
     /// room on a disk. All of it as it is now.
     Conditions(Arc<Conditions>),
+    /// A download has completed, right after the [`CoreEvent::Changed`] that
+    /// says so. Sent once for each, and not for one that was complete when
+    /// the core started.
+    Finished {
+        id: JobId,
+        /// Where its file is.
+        file: PathBuf,
+        /// What the user wants done with it ([`settings::Values::when_done`]).
+        /// That is for the app to do.
+        then: settings::WhenDone,
+    },
+    /// A download has completed or failed, and now there is nothing left to
+    /// do: none runs, waits in the queue or for its time, or for a choice.
+    /// Those that the user paused don't count, but pausing or removing the
+    /// last one is no such moment.
+    ///
+    /// Sent once, with what the user wants done then
+    /// ([`settings::Values::when_all_done`]), which is for the app to do. It
+    /// asks first, and [`CoreEvent::MoreToDo`] takes the question back.
+    AllFinished(settings::WhenAllDone),
+    /// After [`CoreEvent::AllFinished`]: a download was added, resumed or
+    /// started again.
+    MoreToDo,
 }
 
 pub(crate) enum Command {
@@ -608,6 +719,7 @@ pub(crate) enum Command {
     AddMany(Vec<AddRequest>, oneshot::Sender<Batch>),
     Pause(JobId, oneshot::Sender<Result<(), CoreError>>),
     Resume(JobId, oneshot::Sender<Result<(), CoreError>>),
+    StartNow(JobId, oneshot::Sender<Result<(), CoreError>>),
     Remove {
         id: JobId,
         delete_files: bool,
@@ -633,6 +745,7 @@ pub(crate) enum Command {
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
+    Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
     Settings(oneshot::Sender<Arc<Settings>>),
     ChangeSetting(Change, oneshot::Sender<Result<(), CoreError>>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
@@ -784,6 +897,24 @@ impl CoreHandle {
     /// ([`CoreError::NotAllowed`]): it needs [`CoreHandle::choose`].
     pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Resume(id, r)).await?
+    }
+
+    /// Starts a job right away: outside of the times for downloads
+    /// ([`JobDetails::scheduled`]), and also when as many run already as are
+    /// to run at once. It goes on to its end, whatever time it is by then,
+    /// after a failure and a restart too, unless it is paused. After that it
+    /// goes by the times like the others.
+    ///
+    /// The items of a list that is started like this don't go by the times
+    /// either. But each waits for its turn, for a list can be long: no more
+    /// of them start than are to run at once.
+    ///
+    /// A job that is paused or has failed is resumed with this. One that runs
+    /// is not stopped any more when the time is over.
+    /// [`CoreError::NotAllowed`] for one that is complete or waits for a
+    /// choice.
+    pub async fn start_now(&self, id: JobId) -> Result<(), CoreError> {
+        self.ask(|r| Command::StartNow(id, r)).await?
     }
 
     /// Removes a job from the list. With `delete_files`, also deletes the
@@ -996,7 +1127,14 @@ impl CoreHandle {
     ///   download has all only after the next start,
     /// - the path of ffmpeg, for every download that starts from now on.
     ///   Nothing starts by itself because of it: one that has failed without
-    ///   ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed.
+    ///   ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed,
+    /// - the schedule. Downloads that are outside of its times now are paused
+    ///   and wait, and those that waited and are within them start. So does
+    ///   everything that waited when it is switched off,
+    /// - the categories. Downloads that have no file yet go to the folders of
+    ///   the new ones; a file that was begun or is complete stays where it is,
+    /// - the command after a download, and what is told to the app with
+    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`].
     ///
     /// The others are kept for the app that asks for them.
     ///
@@ -1006,6 +1144,20 @@ impl CoreHandle {
     /// Then nothing has changed.
     pub async fn change_setting(&self, change: Change) -> Result<(), CoreError> {
         self.ask(|r| Command::ChangeSetting(change, r)).await?
+    }
+
+    /// Which ffmpeg is used, and what was found that is none. If it is being
+    /// looked for right now, after a start or a [`Change::Ffmpeg`], this waits
+    /// for that.
+    ///
+    /// `look_again` looks anew: the user may have installed one since. As
+    /// after a change of the setting nothing starts by itself, and what has
+    /// failed without ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed.
+    ///
+    /// Of backends that the app has given itself ([`CoreConfig::media`])
+    /// nothing is known here.
+    pub async fn ffmpeg(&self, look_again: bool) -> Result<Ffmpeg, CoreError> {
+        self.ask(|r| Command::Ffmpeg(look_again, r)).await
     }
 
     /// Sets the speed limit for all downloads together, in bytes per second.

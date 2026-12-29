@@ -28,6 +28,9 @@ allmedia-scripts = { path = "../allmedia-scripts" }
 # What can be set, with its rules and its JSON.
 allmedia-settings = { path = "../allmedia-settings" }
 allmedia-store.workspace = true
+# Turns the host of a link into the name people type for it, for the sites of
+# a category. Already in the tree through `url`.
+idna = "1"
 # Reading a stream's playlist before it is chosen, and its AES-128 keys.
 allmedia-stream = { path = "../allmedia-stream" }
 # The small picture of each download, fetched safely and kept in a folder.

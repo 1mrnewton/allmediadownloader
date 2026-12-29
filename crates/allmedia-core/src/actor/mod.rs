@@ -11,6 +11,8 @@
 //! - `row_facts`: what the rows show beside the jobs, such as their pictures
 //! - `save`: writing jobs to the database, and what did not get there
 //! - `shutdown`: stopping without losing progress
+//! - `timetable`: the user's schedule, categories, and what follows a
+//!   download
 //!
 //! Rules every part keeps:
 //!
@@ -63,6 +65,7 @@ mod row_facts;
 mod save;
 mod schedule;
 mod shutdown;
+mod timetable;
 
 pub(crate) use save::Tried;
 
@@ -75,8 +78,9 @@ use std::{
 
 use allmedia_engine::{Engine, SourceRequest, SpeedMeter};
 use allmedia_extract::ExtractCx;
+use allmedia_media_ffmpeg::Discovery;
 use allmedia_net::{Net, Url};
-use allmedia_settings::{Change, Field, Quality};
+use allmedia_settings::{AskQuality, Change, Field, Quality};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -88,6 +92,7 @@ use tracing::{debug, error, info, warn};
 use expand::News;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
+use timetable::{expected_name, known_name, sort};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
@@ -104,6 +109,7 @@ use crate::{
     saved::Saved,
     source::raised,
     task::{Internal, RunControl},
+    timetable::{Scheduled, Timetable},
     tools::Tools,
 };
 
@@ -135,6 +141,14 @@ struct Entry {
     removing: Option<bool>,
     /// The queue position in the last view of this job the UIs were given.
     told_position: Option<usize>,
+    /// What that view said it waits for.
+    told_scheduled: Option<Scheduled>,
+    /// The question that its last run was to put to the user, if its page
+    /// had something to choose.
+    asked: AskQuality,
+    /// That run found nothing to ask, before the time for downloads: so the
+    /// same question is no reason to start it again before that.
+    has_looked: bool,
     /// The UIs have been told of this job, or could list it from the start.
     is_told: bool,
     /// What its row shows beside the job.
@@ -154,6 +168,9 @@ impl Entry {
             to_release: None,
             removing: None,
             told_position: None,
+            told_scheduled: None,
+            asked: AskQuality::Never,
+            has_looked: false,
             is_told: true,
             row: OfJob::default(),
         };
@@ -195,6 +212,16 @@ impl Entry {
     fn folder(&self) -> &Path {
         let of_file = self.rec.dest.as_deref().and_then(Path::parent);
         of_file.unwrap_or(&self.rec.dir)
+    }
+
+    /// Whether something of it is in its folder, or may be. A job that had
+    /// nothing there has given the place back, with the name.
+    fn has_begun(&self) -> bool {
+        self.rec.dest.is_some()
+            && (self.run.is_some()
+                || !self.meta.released
+                || self.rec.downloaded > 0
+                || self.out_of_reach().is_some())
     }
 
     /// Its file goes to `got`, and was to go to `wanted`. The first name that
@@ -276,6 +303,8 @@ pub(crate) struct Actor {
     jobs: HashMap<JobId, Entry>,
     /// The settings, and what this run was given instead.
     preferences: Preferences,
+    /// What the user has set to happen by itself.
+    timetable: Timetable,
     /// [`Preferences::max_active`], where tests can set it.
     max_active: usize,
     /// Some jobs' place in the queue may not be the one the UIs were told.
@@ -319,9 +348,17 @@ impl Actor {
         let net = Net::new(&config.net)?;
         let row_facts = RowFacts::new(&config, &net);
         let engine = Engine::new(net.clone());
-        engine.global_limit().set_rate(preferences.speed_limit());
+        let clock = config.timetable.then(|| config.clock.clone());
+        let timetable = Timetable::new(clock, preferences.saved().clone());
         let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
-        let tools = Tools::new(engine.clone(), net.clone(), config.media.clone(), ffmpeg);
+        let places = match config.ffmpeg_folders.clone() {
+            Some(folders) => Discovery::new()
+                .with_search_path(None)
+                .with_folders(folders),
+            None => Discovery::new(),
+        };
+        let given = config.media.clone();
+        let tools = Tools::new(engine.clone(), net.clone(), given, places, ffmpeg);
         // Nobody waits for them here: by the time a page has been read they
         // are there, as a rule.
         tools.look();
@@ -386,6 +423,7 @@ impl Actor {
             order,
             jobs,
             preferences,
+            timetable,
             max_active,
             queue_moved: false,
             news: VecDeque::new(),
@@ -400,6 +438,7 @@ impl Actor {
             closing: watch::Sender::new(false),
             done: false,
         };
+        actor.set_limit();
         // The app was cut off right after these were complete, with that
         // stored or not.
         actor.complete_placed().await;
@@ -418,6 +457,7 @@ impl Actor {
         for id in actor.order.clone().into_iter().rev() {
             actor.find_picture(id, false);
         }
+        actor.timetable.ends().forget();
         // The first `list` tells these places; only later moves are news.
         let mut place = 0;
         for id in &actor.order {
@@ -426,6 +466,9 @@ impl Actor {
                     place += 1;
                     place
                 });
+                let name = expected_name(&entry.rec, &entry.meta);
+                sort(&actor.timetable, &entry.meta, &mut entry.rec, &name);
+                entry.told_scheduled = entry.scheduled(&actor.timetable);
             }
         }
         Ok(actor)
@@ -467,6 +510,9 @@ impl Actor {
                     self.save_progress().await;
                     self.release_the_rest().await;
                 }
+                () = &mut self.timetable.alarm, if deadline.is_none() => {
+                    self.look_at_the_clock().await;
+                }
                 () = sleep_until(retry), if retry.is_some() => self.try_again(),
                 () = sleep_until(deadline), if deadline.is_some() => {
                     self.give_up_waiting().await;
@@ -507,6 +553,11 @@ impl Actor {
                 self.schedule().await;
                 let _ = reply.send(r);
             }
+            Command::StartNow(id, reply) => {
+                let r = self.start_now(id).await;
+                self.schedule().await;
+                let _ = reply.send(r);
+            }
             Command::Remove {
                 id,
                 delete_files,
@@ -537,6 +588,13 @@ impl Actor {
             }
             Command::SetFolder(id, folder, reply) => {
                 let _ = reply.send(self.set_folder(id, folder).await);
+            }
+            Command::Ffmpeg(look_again, reply) => {
+                if look_again && let Some(tools) = self.media.tools().anew() {
+                    self.media.set_tools(tools);
+                }
+                let tools = self.media.tools().clone();
+                tokio::spawn(async move { reply.send(tools.kit().await.ffmpeg.clone()) });
             }
             Command::Settings(reply) => {
                 let _ = reply.send(self.preferences.saved().clone());
@@ -591,15 +649,13 @@ impl Actor {
     /// Saves a change of a setting, makes it count and tells everybody.
     async fn change_setting(&mut self, change: Change) -> Result<(), CoreError> {
         let field = change.field();
+        let before = self.preferences.saved().clone();
         if !self.preferences.change(&self.store, change).await? {
             return Ok(());
         }
         self.emit(CoreEvent::Settings(self.preferences.saved().clone()));
+        self.rules_changed(field, &before).await;
         match field {
-            Field::LimitDownload => {
-                let limit = self.preferences.speed_limit();
-                self.engine.global_limit().set_rate(limit);
-            }
             Field::DownloadsAtOnce => {
                 self.max_active = self.preferences.max_active();
                 self.schedule().await;
@@ -619,7 +675,7 @@ impl Actor {
     /// Looks for ffmpeg again if there was none: it can have been installed
     /// since. For a job that is of no use without it.
     fn look_for_ffmpeg(&mut self) {
-        if let Some(tools) = self.media.tools().again() {
+        if let Some(tools) = self.media.tools().if_missing() {
             self.media.set_tools(tools);
         }
     }
@@ -770,7 +826,7 @@ impl Actor {
                     place += 1;
                     place
                 });
-                view(e, position)
+                view(e, position, &self.timetable)
             })
             .collect()
     }
@@ -795,7 +851,8 @@ impl Actor {
         let position = self.queue_position(id);
         let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())?;
         entry.told_position = position;
-        Some(view(entry, position))
+        entry.told_scheduled = entry.scheduled(&self.timetable);
+        Some(view(entry, position, &self.timetable))
     }
 
     /// Tells the UIs how a job looks now.
@@ -831,13 +888,16 @@ impl Actor {
                 place += 1;
                 place
             });
-            if entry.is_told && entry.told_position != position {
+            let scheduled = entry.scheduled(&self.timetable);
+            let is_as_told = entry.told_position == position && entry.told_scheduled == scheduled;
+            if entry.is_told && !is_as_told {
                 if moved.len() == EVENTS_PER_TICK {
                     self.queue_moved = true;
                     break;
                 }
                 entry.told_position = position;
-                moved.push(view(entry, position));
+                entry.told_scheduled = scheduled;
+                moved.push(view(entry, position, &self.timetable));
             }
         }
         for v in moved {
@@ -912,6 +972,9 @@ impl Actor {
             return;
         }
         let completed = state == JobState::Completed;
+        if completed || matches!(state, JobState::Failed { .. }) {
+            self.timetable.ends().note();
+        }
         if completed {
             entry.rec.completed_at = Some(now_ms());
         }
@@ -924,18 +987,16 @@ impl Actor {
     }
 }
 
-fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
+fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> JobView {
     let (rec, meta) = (&entry.rec, &entry.meta);
+    let scheduled = entry.scheduled(timetable);
     // A job that was under way when the app was killed can have the facts of
     // an earlier failure saved with it.
     let has_failed = matches!(rec.state, JobState::Failed { .. });
     JobView {
         id: rec.id,
         url: rec.url.clone(),
-        name: rec
-            .filename
-            .clone()
-            .unwrap_or_else(|| name_from_url(&rec.url)),
+        name: known_name(rec, meta).map_or_else(|| name_from_url(&rec.url), str::to_owned),
         dest: rec.dest.clone(),
         state: rec.state.clone(),
         total: rec.total,
@@ -965,6 +1026,7 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             folder: Some(entry.folder().to_owned()),
+            keeps_folder: entry.has_begun(),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {
                 title: m.title.clone(),
                 index: m.path.last().copied().unwrap_or_default(),
@@ -974,6 +1036,9 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             }),
             batch: meta.batch,
             completed_at: rec.completed_at,
+            scheduled: scheduled.is_some(),
+            starts_at: scheduled.and_then(|s| s.starts_at.map(|at| at.saturating_mul(1000))),
+            category: entry.category(timetable).map(|one| one.name.clone()),
         },
     }
 }

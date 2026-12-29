@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use allmedia_settings::{
     AskQuality, CONNECTIONS, Category, Change, DOWNLOADS_AT_ONCE, Days, Density, Field, FileKind,
     LINES, Limit, OnClose, Quality, SPEED, Slot, ThemeChoice, Time, WhenAllDone, WhenDone, moved,
-    read_name, read_sites, read_types, standard,
+    read_command, read_name, read_sites, read_types, standard,
 };
 
 /// A xorshift generator.
@@ -116,6 +116,16 @@ pub(crate) fn text(random: &mut Random, most: usize) -> String {
     (0..count).map(|_| random.pick(PIECES)).collect()
 }
 
+/// Odd text that is a command, or none.
+fn command(random: &mut Random) -> String {
+    loop {
+        let text = text(random, 20);
+        if read_command(&text).is_ok() {
+            return text;
+        }
+    }
+}
+
 /// A whole path on this system.
 pub(crate) fn whole(rest: &str) -> PathBuf {
     PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }).join(rest)
@@ -202,7 +212,7 @@ pub(crate) fn change(field: Field, random: &mut Random) -> Change {
             WhenAllDone::Sleep,
             WhenAllDone::ShutDown,
         ])),
-        Field::ThenRun => Change::ThenRun(text(random, 20)),
+        Field::ThenRun => Change::ThenRun(command(random)),
         Field::LimitDownload => Change::LimitDownload(limit),
         Field::LimitUpload => Change::LimitUpload(limit),
         Field::AskQuality => Change::AskQuality(random.pick(&[
