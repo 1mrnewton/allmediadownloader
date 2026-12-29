@@ -496,6 +496,17 @@ async fn a_link_that_was_wanted_itself_is_taken_as_it_is() {
     assert!(read(&s.completes(id).await) == s.body(2));
     assert_eq!(s.site.extractions(), 0);
 
+    // A file that no player loads was chosen from the page's menu.
+    for name in ["slides.pdf", "code.tar.gz", "Photo.JPG"] {
+        let path = format!("/files/{name}");
+        s.server.add_body(&path, s.body(4), "\"4\"");
+        let id = s.add(s.caught(&path, "/watch/release")).await;
+        let done = s.completes(id).await;
+        assert_eq!(done.name, name);
+        assert!(read(&done) == s.body(4));
+    }
+    assert_eq!(s.site.extractions(), 0);
+
     // A link to another post of the site was not caught from a player.
     let own = s.server.url_for(OWN);
     s.site.set(move |url| match url.path() {

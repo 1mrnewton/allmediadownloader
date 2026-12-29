@@ -44,11 +44,12 @@
 //! A link can come with the page it was caught on ([`AddRequest::page`]). If
 //! the page's site has an extractor, the page is read first, and what it has
 //! is the download. If it has nothing (it is a feed, the post is gone, the
-//! site wants a sign-in), the caught link is used instead, and for a page of
-//! any other site at once. The page's title then names what has no name of
-//! its own. Protected media stays protected: the caught link is no way
-//! around that, and on YouTube it is none around any other answer. Which of
-//! the two links a job went for stays with it.
+//! site wants a sign-in), the caught link is used instead. It is used at once
+//! for a page of any other site, and if it is a document, a picture or
+//! another file that no player loads. The page's title then names what has no
+//! name of its own. Protected media stays protected: the caught link is no
+//! way around that, and on YouTube it is none around any other answer. Which
+//! of the two links a job went for stays with it.
 //!
 //! ## What a job knows
 //!

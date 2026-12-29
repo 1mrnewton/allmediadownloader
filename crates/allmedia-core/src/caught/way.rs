@@ -6,6 +6,7 @@ use allmedia_extract::{
     util::{ext_from_url, is_media_ext},
 };
 use allmedia_net::Url;
+use allmedia_settings::{self as settings, Category, FileKind};
 use tracing::info;
 
 use super::{Caught, Decided, Seen, Way};
@@ -14,6 +15,7 @@ use crate::{
     list::{Item, none_had},
     live::Sites,
     media::{Download, Looked},
+    naming::name_from_path,
     task::{Internal, JobTask},
 };
 
@@ -120,7 +122,7 @@ impl Caught {
         let site = sites.site_of(page)?;
         match FINAL.contains(&site) {
             true => Some(Reading::Only),
-            false => (!self.wants_link).then_some(Reading::First),
+            false => (!self.wants_link && !is_other_file(link)).then_some(Reading::First),
         }
     }
 }
@@ -128,6 +130,18 @@ impl Caught {
 /// Whether a link ends like a media file or a stream.
 fn is_media_link(link: &Url) -> bool {
     ext_from_url(link).is_some_and(|ext| is_media_ext(&ext))
+}
+
+/// Whether a link ends like a document, a picture, a program or an archive.
+/// No player loads one: the user has chosen it on the page, and the page's
+/// video would not be what they want.
+fn is_other_file(link: &Url) -> bool {
+    let Some(name) = name_from_path(link) else {
+        return false;
+    };
+    let has_it = |one: &Category| one.matches(&name, None);
+    let of = settings::standard().into_iter().find(has_it);
+    of.is_some_and(|one| !matches!(one.kind, FileKind::Video | FileKind::Audio))
 }
 
 /// Whether the link led to something, whatever becomes of it.
