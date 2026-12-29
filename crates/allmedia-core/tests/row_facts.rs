@@ -646,6 +646,31 @@ impl Dead {
     }
 }
 
+/// Something that listens at `address` and reads what comes, and answers with
+/// `answer`, or not at all to a `HEAD` if there is none.
+async fn odd_server(address: SocketAddr, answer: Option<&'static [u8]>) {
+    let listener = TcpListener::bind(address).await.unwrap();
+    tokio::spawn(async move {
+        let mut silent = Vec::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = [0; 4096];
+            let read = socket.read(&mut head).await.unwrap_or(0);
+            let is_head = head[..read].starts_with(b"HEAD ");
+            let answer = match answer {
+                Some(answer) => answer,
+                None if is_head => {
+                    silent.push(socket);
+                    continue;
+                }
+                None => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfiles",
+            };
+            let _ = socket.write_all(answer).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+}
+
 /// With looks for the network that follow each other quickly.
 fn without_network(dir: &Path) -> CoreConfig {
     let mut cfg = config(dir);
@@ -822,6 +847,55 @@ async fn the_bytes_of_a_download_show_that_there_is_a_network() {
     wait_for(&core, id, "completion", is(JobState::Completed)).await;
     for id in &waiting {
         wait_for(&core, *id, "a failure", has_failed_alone).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_a_good_secure_connection_is_there() {
+    let dir = temp_dir("network-tls");
+    let core = Core::spawn(without_network(&dir)).await.unwrap();
+    let mut events = core.subscribe();
+    let dead: [Dead; 3] = Dead::several();
+    let mut ids = Vec::new();
+    for server in &dead {
+        let link = format!("https://{}/file.bin", server.address);
+        ids.push(core.add(AddRequest::new(link)).await.unwrap());
+    }
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    for server in &dead {
+        let answer = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        odd_server(server.address, Some(answer)).await;
+    }
+    // Each fails for its own reason, and says which.
+    for id in ids {
+        let failed = wait_for(&core, id, "a failure", has_failed_alone).await;
+        let JobState::Failed { reason } = &failed.state else {
+            panic!("{failed:?}");
+        };
+        assert!(reason.contains("TLS"), "{reason}");
+        assert_eq!(failed.details.facts.unreached, None);
+    }
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false, true, false]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_leaves_the_look_without_an_answer_is_there() {
+    let dir = temp_dir("network-silent");
+    let mut cfg = without_network(&dir);
+    cfg.net.connect_timeout = Duration::from_secs(1);
+    cfg.net.read_timeout = Duration::from_secs(2);
+    let core = Core::spawn(cfg).await.unwrap();
+    let dead: [Dead; 3] = Dead::several();
+    let ids = all_wait(&core, &dead).await;
+    for server in &dead {
+        odd_server(server.address, None).await;
+    }
+    for id in ids {
+        wait_for(&core, id, "completion", is(JobState::Completed)).await;
     }
     core.shutdown().await.unwrap();
 }

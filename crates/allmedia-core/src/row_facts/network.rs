@@ -35,8 +35,10 @@ const SILENT: usize = 2;
 /// that works; but some routers give it for all of a network that is down.
 const SILENT_OR_REFUSING: usize = 3;
 
-/// How long one look may take.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// How long one look may take in all. The limits of [`Net`] for connecting and
+/// for an answer are shorter and come first: only they tell a server that is
+/// not there from one that is silent.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub(crate) struct Network {
@@ -199,7 +201,10 @@ pub(crate) fn is_same_host(server: &str, other: &str) -> bool {
     host_of(server) == host_of(other)
 }
 
-/// Asks `server` for nothing much. Whatever it says, it is there.
+/// Asks `server` for nothing much. Whatever it says, it is there, and also if
+/// it says nothing once there is a connection. It is the same as for a
+/// download that fails ([`NetError::unreached`]): if a server could be gone
+/// here and there for a download, the wait for it would never end.
 pub(crate) async fn is_there(net: Net, server: &str) -> bool {
     let Ok(link) = Url::parse(server) else {
         return false;
@@ -214,10 +219,15 @@ pub(crate) async fn is_there(net: Net, server: &str) -> bool {
     let answer = tokio::time::timeout(PATIENCE, net.send_once(request, |_| true)).await;
     match answer {
         Ok(Ok(_)) => true,
-        // It hung up, or talks some other language.
-        Ok(Err(NetError::Transport(e))) if !(e.is_connect() || e.is_timeout()) => true,
+        // It hung up, is silent, talks some other language, or has a
+        // certificate that is no good. Or the proxy is there and says no.
+        Ok(Err(e @ (NetError::Transport(_) | NetError::Proxy { .. }))) => {
+            let is_there = e.unreached().is_none();
+            debug!(is_there, "looked for the network: {e}");
+            is_there
+        }
         Ok(Err(e)) => {
-            debug!("still no network: {e}");
+            debug!("couldn't look for the network: {e}");
             false
         }
         Err(_) => false,
