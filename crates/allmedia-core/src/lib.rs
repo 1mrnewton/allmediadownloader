@@ -71,8 +71,8 @@
 //! It also has whether there is no network at all
 //! ([`Conditions::no_network`]). Jobs that fail for that reason are marked
 //! ([`JobDetails::waits_for_network`]), the queue stands still, and all of
-//! them go on by themselves when the network is back. A paused job stays
-//! paused.
+//! them go on by themselves when the network is back, or at the next of the
+//! schedule's times. A paused job stays paused.
 //!
 //! ## Letting the user choose
 //!
@@ -577,7 +577,8 @@ pub struct JobDetails {
     pub has_room: bool,
     /// The job has failed because there is no network
     /// ([`Conditions::no_network`]). It goes on by itself when that is back,
-    /// also after a restart. Until then it can be paused, and
+    /// also after a restart, or at the next of the schedule's times if it is
+    /// back outside of them. Until then it can be paused, and
     /// [`CoreHandle::resume`] has its server looked at right away.
     pub waits_for_network: bool,
     /// What an earlier try has saved, in bytes, if the folder it is in was

@@ -37,6 +37,42 @@ Nothing else waits for any of this: not the start, not a download, not the
 shutdown. Whatever is wrong with a file, the extractors go on with what they
 have, at worst with what is built in.
 
+## What a list shows beside the downloads
+
+Three facts that are no part of a download but belong next to it. The code is
+in [`src/row_facts`](src/row_facts), and `src/actor/row_facts.rs` looks after
+it on the progress tick. A fact is told when it changes, not with every tick,
+and nothing waits for the disk or a server to find one out.
+
+- **Pictures.** `JobDetails::picture` is a file on this machine, in the folder
+  `thumbnails` beside the database. What is there at the start is shown without
+  a request. Others are fetched four at a time, and one that can't be had
+  changes nothing about its download. `CoreHandle::picture` gets one for a link
+  without a job. `CoreConfig::pictures` turns them off.
+- **Free space.** `CoreHandle::conditions` has the disk of the folder for new
+  downloads and of every folder a download writes to, waits for a choice in or
+  found full. They are looked at every 10 seconds while somebody listens or
+  something runs, and a second after a download has begun or ended. A disk is
+  low when what runs needs more than is free, with 8 MiB to spare. A download
+  made of parts needs room for the parts and for the file. A job that failed
+  for a full disk says when there is room again (`JobDetails::has_room`) and
+  doesn't start by itself.
+- **No network.** Two hosts that say nothing within 90 seconds, or three if
+  some refuse the connection, with no answer from anybody in between. Servers
+  of one site are one host. Then nothing is started, and the jobs that failed
+  for it wait (`JobDetails::waits_for_network`). A server that one of them needs
+  gets a `HEAD` request without the user's headers, after 5 seconds and then
+  ever more rarely, up to once a minute. No other host is ever asked. Any answer
+  sends all of them back to the queue, where the schedule counts: outside of its
+  times they start at the next one, except those the user has started by hand.
+  Until then `CoreEvent::AllFinished` is not sent.
+  `CoreConfig::wait_for_network` turns the waiting off, as the command line
+  does: there each download just fails.
+
+What this can't tell: two sites that are both dead look like no network while
+nothing else answers, and being offline is not noticed when all downloads are
+from one site.
+
 ## Settings that are kept but do nothing yet
 
 The core holds all of the user's settings (`allmedia-settings`), saves them and
