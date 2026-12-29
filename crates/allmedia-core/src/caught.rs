@@ -186,6 +186,15 @@ pub(crate) fn row_name(rec: &JobRecord, meta: &JobMeta) -> Option<String> {
     is_better.then(|| title.stem()).flatten()
 }
 
+/// What the file of a job that was caught on a page will probably be called,
+/// before its link was looked at: enough to tell what kind of file it is. A
+/// stream is saved as a video, and never under the name of its playlist.
+pub(crate) fn likely_name(rec: &JobRecord, meta: &JobMeta) -> Option<String> {
+    let title = meta.caught.as_ref()?.page_title();
+    let end = name_from_path(&web_link(&rec.url)?);
+    names::likely(title.as_ref(), end.as_deref())
+}
+
 /// `filename`, unless it only repeats the end of the link it came with. The
 /// extension gives such names, and they are no wish of anybody's: the server,
 /// the site and the page's title are asked before.

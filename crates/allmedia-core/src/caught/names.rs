@@ -128,6 +128,27 @@ pub(super) fn in_one_line(title: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
+/// The name for what a link leads to that ends in `end`, on a page with this
+/// `title`.
+pub(super) fn likely(title: Option<&PageTitle>, end: Option<&str>) -> Option<String> {
+    let (stem, ext) = end.map_or(("", None), split);
+    let is_stream = ext.is_some_and(|ext| {
+        let playlists = ["m3u8", "mpd"];
+        playlists.iter().any(|one| ext.eq_ignore_ascii_case(one))
+    });
+    let ext = if is_stream { Some("mp4") } else { ext };
+    let titles = title.filter(|_| end.is_none_or(says_nothing));
+    let titles = titles.and_then(PageTitle::stem);
+    let stem = titles.unwrap_or_else(|| stem.to_owned());
+    if stem.is_empty() {
+        return None;
+    }
+    Some(match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    })
+}
+
 /// Whether the end of `link` says nothing about what it leads to.
 pub(super) fn says_nothing_of(link: &Url) -> bool {
     name_from_path(link).is_none_or(|name| says_nothing(&name))
@@ -261,6 +282,35 @@ mod tests {
         assert_eq!(instead("videoplayback"), is("A talk_ part 1_2"));
         assert_eq!(instead("lecture.mp4"), None);
         assert_eq!(PageTitle::new("...").instead_of("video.mp4"), None);
+    }
+
+    #[test]
+    fn a_name_before_the_link_was_looked_at() {
+        let title = PageTitle::new("A talk: part 1/2");
+        for (end, with, without) in [
+            (
+                Some("master.m3u8"),
+                "A talk_ part 1_2.mp4",
+                Some("master.mp4"),
+            ),
+            (Some("Harbour.M3U8"), "Harbour.mp4", Some("Harbour.mp4")),
+            (
+                Some("manifest.mpd"),
+                "A talk_ part 1_2.mp4",
+                Some("manifest.mp4"),
+            ),
+            (Some("7.webm"), "A talk_ part 1_2.webm", Some("7.webm")),
+            (Some("report.pdf"), "report.pdf", Some("report.pdf")),
+            (
+                Some("videoplayback"),
+                "A talk_ part 1_2",
+                Some("videoplayback"),
+            ),
+            (None, "A talk_ part 1_2", None),
+        ] {
+            assert_eq!(likely(Some(&title), end).as_deref(), Some(with), "{end:?}");
+            assert_eq!(likely(None, end).as_deref(), without, "{end:?}");
+        }
     }
 
     #[test]
