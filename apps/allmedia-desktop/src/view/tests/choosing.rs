@@ -21,9 +21,9 @@ use allmedia_extract::{
 use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
 use gpui::{FocusHandle, MouseDownEvent, MouseUpEvent, Point};
 
-use super::{super::choosing::A_MOMENT, *};
+use super::*;
 use crate::{
-    sheet::{Choice, FormatSheet, Preset},
+    sheet::{Choice, FormatSheet, Message, Preset},
     theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
 };
 
@@ -40,7 +40,7 @@ type Answer = Box<dyn Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync
 
 /// A site whose pages are under `/watch/`, each with one video.
 #[derive(Clone)]
-struct Site {
+pub(super) struct Site {
     answer: Arc<Mutex<Answer>>,
     looks: Arc<AtomicUsize>,
     /// The pages that don't answer, by how their names begin.
@@ -50,7 +50,7 @@ struct Site {
 impl Site {
     /// Each page has the video in three qualities, whose files are the
     /// server's.
-    fn new(server: &Server) -> Self {
+    pub(super) fn new(server: &Server) -> Self {
         let formats: Vec<Format> = QUALITIES
             .iter()
             .map(|(id, height, len)| {
@@ -62,7 +62,7 @@ impl Site {
         Self::with(formats)
     }
 
-    fn with(formats: Vec<Format>) -> Self {
+    pub(super) fn with(formats: Vec<Format>) -> Self {
         let site = Self {
             answer: Arc::new(Mutex::new(Box::new(|_| Err(ExtractError::NotFound)))),
             looks: Arc::default(),
@@ -73,7 +73,7 @@ impl Site {
     }
 
     /// What the pages offer from now on.
-    fn offer(&self, formats: Vec<Format>) {
+    pub(super) fn offer(&self, formats: Vec<Format>) {
         self.set(move |page| Ok(Extraction::Media(Box::new(media(page, formats.clone())))));
     }
 
@@ -89,22 +89,22 @@ impl Site {
         silent.iter().any(|begin| name.starts_with(begin))
     }
 
-    /// `/watch/list` leads to these links from now on. The other pages offer
-    /// what they did.
+    /// `/watch/list`, and whatever begins so, leads to these links from now
+    /// on. The other pages offer what they did.
     fn list(&self, links: Vec<Url>) {
         let before = std::mem::replace(
             &mut *self.answer.lock().unwrap(),
             Box::new(|_| Err(ExtractError::NotFound)),
         );
         self.set(move |page| {
-            if page.path() != "/watch/list" {
+            let Some(rest) = page.path().strip_prefix("/watch/list") else {
                 return before(page);
-            }
+            };
             let entry = |url: &Url| PlaylistEntry::Url { url: url.clone() };
             Ok(Extraction::Playlist(Playlist {
                 extractor: "testsite".into(),
                 id: "list".into(),
-                title: Some("A list".into()),
+                title: Some(format!("A list{rest}")),
                 webpage_url: page.clone(),
                 entries: links.iter().map(entry).collect(),
                 left_out: vec![],
@@ -132,7 +132,7 @@ impl Site {
         *self.answer.lock().unwrap() = Box::new(answer);
     }
 
-    fn config(&self, ground: &Ground) -> CoreConfig {
+    pub(super) fn config(&self, ground: &Ground) -> CoreConfig {
         let mut registry = Registry::new();
         registry.add(self.clone());
         registry.set_fallback(Generic);
@@ -170,7 +170,7 @@ impl Extractor for Site {
     }
 }
 
-fn format(id: &str, height: u32, url: &Url) -> Format {
+pub(super) fn format(id: &str, height: u32, url: &Url) -> Format {
     Format {
         id: id.into(),
         kind: FormatKind::Muxed,
@@ -261,7 +261,7 @@ fn open_site<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Site) {
 
 impl Screen<'_> {
     /// Types a link of the site into the link field and presses Return.
-    fn paste(&mut self, video: &str) {
+    pub(super) fn paste(&mut self, video: &str) {
         let link = self.server.url_for(&format!("/watch/{video}"));
         self.paste_link(link.as_str());
     }
@@ -291,7 +291,7 @@ impl Screen<'_> {
 
     /// Adds links of the site as one command line does. No page is read
     /// before the window knows of all of them. Then all are but the silent.
-    fn add_together(&mut self, site: &Site, videos: &[&str], silent: &[&'static str]) {
+    pub(super) fn add_together(&mut self, site: &Site, videos: &[&str], silent: &[&'static str]) {
         self.view.update(self.cx, |view, _| {
             view.choosing.questions.take_all_together();
         });
@@ -320,7 +320,7 @@ impl Screen<'_> {
         self.keys("secondary-l secondary-v");
     }
 
-    fn until_waits(&mut self, video: &'static str) -> JobId {
+    pub(super) fn until_waits(&mut self, video: &'static str) -> JobId {
         let link = format!("/watch/{video}");
         let find = move |view: &MainView| {
             let mut rows = view.list.rows().iter();
@@ -331,9 +331,26 @@ impl Screen<'_> {
         self.read(|view| find(view).unwrap())
     }
 
-    fn until_sheet(&mut self, video: &str) -> Entity<FormatSheet> {
-        self.until("the sheet", |view| view.choosing.is_open());
+    pub(super) fn until_sheet(&mut self, video: &str) -> Entity<FormatSheet> {
+        let sheet = self.until_some_sheet();
         assert_eq!(self.sheet_title().as_deref(), Some(video));
+        sheet
+    }
+
+    /// The sheet for links that were added together. Returns the names of
+    /// their videos as well.
+    pub(super) fn until_shared(&mut self, count: usize) -> (Entity<FormatSheet>, Vec<String>) {
+        let sheet = self.until_some_sheet();
+        assert_eq!(self.sheet_title(), None);
+        let (heading, names) = sheet.read_with(self.cx, |sheet, _| {
+            (sheet.heading().0, sheet.videos_named())
+        });
+        assert_eq!(heading, format!("{count} videos"));
+        (sheet, names)
+    }
+
+    fn until_some_sheet(&mut self) -> Entity<FormatSheet> {
+        self.until("the sheet", |view| view.choosing.is_open());
         let sheet = self.read(|view| view.choosing.sheet().unwrap());
         // It takes no answer before anybody can have seen it.
         while !sheet.read_with(self.cx, |sheet, _| sheet.is_seen()) {
@@ -352,11 +369,11 @@ impl Screen<'_> {
         self.read(|view| view.waiting_banner().map(|waiting| waiting.count))
     }
 
-    fn state(&mut self, id: JobId) -> Option<&'static str> {
+    pub(super) fn state(&mut self, id: JobId) -> Option<&'static str> {
         self.read(|view| view.list.get(id).map(|row| row.state().word()))
     }
 
-    fn until_state(&mut self, id: JobId, word: &'static str) {
+    pub(super) fn until_state(&mut self, id: JobId, word: &'static str) {
         self.until(word, |view| {
             let row = view.list.get(id);
             row.is_some_and(|row| row.state().word() == word)
@@ -369,7 +386,7 @@ impl Screen<'_> {
     }
 
     /// The bytes of the file, once it is complete.
-    fn file(&mut self, id: JobId) -> Vec<u8> {
+    pub(super) fn file(&mut self, id: JobId) -> Vec<u8> {
         self.until("the file", |view| {
             view.list.get(id).is_some_and(|row| row.is_done())
         });
@@ -378,7 +395,7 @@ impl Screen<'_> {
     }
 
     /// The banner's button is at its end.
-    fn press_banner(&mut self) {
+    pub(super) fn press_banner(&mut self) {
         let banner = self.place("banner");
         let at = point(banner.right() - px(48.), banner.center().y);
         self.cx.simulate_mouse_move(at, None, Modifiers::default());
@@ -406,7 +423,7 @@ impl Screen<'_> {
         self.cx.run_until_parked();
     }
 
-    fn focused(&mut self) -> Option<FocusHandle> {
+    pub(super) fn focused(&mut self) -> Option<FocusHandle> {
         self.cx.update(|window, cx| window.focused(cx))
     }
 
@@ -647,7 +664,8 @@ fn a_restart_changes_nothing_for_a_download_that_waits(cx: &mut TestAppContext) 
     assert_eq!(site.looks.load(Ordering::SeqCst), looks, "nobody has asked");
 
     screen.press_banner();
-    screen.until_sheet(titles[0]);
+    let (_, shared) = screen.until_shared(2);
+    assert_eq!(shared, titles);
     screen.keys("enter");
     assert!(screen.file(id) == *small);
 }
@@ -670,14 +688,14 @@ fn a_plain_file_downloads_without_a_question(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_banner_goes_through_all_that_wait(cx: &mut TestAppContext) {
-    let (mut screen, _site) = open_site("choose-banner", cx);
+    let (mut screen, site) = open_site("choose-banner", cx);
+    let link = screen.server.url_for("/low.mp4");
+    site.list(vec![link.clone(), link]);
     screen.write("the next link");
-    for video in ["first", "second", "third"] {
+    for video in ["first", "list", "third"] {
         screen.hand_over(video);
     }
-    let first = screen.until_waits("first");
-    let second = screen.until_waits("second");
-    let third = screen.until_waits("third");
+    let [first, list, third] = ["first", "list", "third"].map(|name| screen.until_waits(name));
     screen.a_while();
     assert_eq!(screen.counted(), Some(3));
 
@@ -690,31 +708,28 @@ fn the_banner_goes_through_all_that_wait(cx: &mut TestAppContext) {
     }
     assert!(screen.banner_has_focus());
     screen.keys("enter");
-    screen.until_sheet("first");
+    // The videos share one, and the list has its own.
+    let (_, names) = screen.until_shared(2);
+    assert_eq!(names, ["first", "third"]);
     screen.keys("enter");
     screen.until("the next sheet", |view| {
-        !view.list.waits(first) && view.choosing.is_open()
+        let gone_on = !view.list.waits(first) && !view.list.waits(third);
+        gone_on && view.choosing.is_open()
     });
-    screen.until_sheet("second");
+    screen.until_sheet("A list");
     screen.keys("escape");
     screen.until("the sheet to close", |view| !view.choosing.is_open());
     screen.a_while();
-    // Cancel ends the round. What is left is counted, and the focus is where
-    // it was.
+    // What is left is counted, and the focus is where it was.
     assert!(!screen.read(|view| view.choosing.is_open()));
-    assert_eq!(screen.counted(), Some(2));
+    assert_eq!(screen.counted(), Some(1));
     assert!(screen.banner_has_focus());
 
     screen.keys("space");
-    screen.until_sheet("second");
-    screen.keys("enter");
-    screen.until("the next sheet", |view| {
-        !view.list.waits(second) && view.choosing.is_open()
-    });
-    screen.until_sheet("third");
+    screen.until_sheet("A list");
     screen.keys("enter");
     screen.until("the last to go on", |view| {
-        !view.list.waits(third) && !view.choosing.is_open()
+        !view.list.waits(list) && !view.choosing.is_open()
     });
     screen.a_while();
     // The banner is gone, and its button with it.
@@ -723,16 +738,109 @@ fn the_banner_goes_through_all_that_wait(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn links_opened_together_are_asked_about_together(cx: &mut TestAppContext) {
-    let (mut screen, site) = open_site("choose-batch", cx);
-    screen.add_together(&site, &["first", "second"], &[]);
-    screen.until_sheet("first");
+fn cancel_ends_a_round_that_was_begun_by_hand(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-cancel-round", cx);
+    site.list(vec![screen.server.url_for("/low.mp4")]);
+    screen.write("the next link");
+    let names = ["first", "second", "list"];
+    for name in names {
+        screen.hand_over(name);
+    }
+    let ids = names.map(|name| screen.until_waits(name));
+    screen.press_banner();
+    screen.until_shared(2);
     screen.keys("escape");
-    // That was about the first alone.
+    screen.until("the sheet to close", |view| !view.choosing.is_open());
+    screen.a_while();
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    for id in ids {
+        assert_eq!(screen.state(id), Some("Choose quality"));
+    }
+    assert_eq!(screen.counted(), Some(3));
+}
+
+#[gpui::test]
+fn cancel_takes_away_all_that_a_sheet_opened_for_by_itself(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-batch", cx);
+    site.list(vec![screen.server.url_for("/low.mp4")]);
+    screen.add_together(&site, &["first", "list", "second"], &[]);
+    let (_, names) = screen.until_shared(2);
+    assert_eq!(names, ["first", "second"]);
+    assert_eq!(screen.counted(), None, "the sheet asks already");
+    screen.keys("escape");
+    // That was not about the list.
     screen.until("the next sheet", |view| {
         view.list.rows().len() == 1 && view.choosing.is_open()
     });
-    screen.until_sheet("second");
+    screen.until_sheet("A list");
+    screen.keys("escape");
+    screen.until("the list to go", |view| view.list.rows().is_empty());
+    // One toast for the two of them, and none for the one.
+    assert_eq!(screen.told(), ["Removed 2 downloads."]);
+}
+
+#[gpui::test]
+fn what_is_not_ticked_goes_as_with_cancel(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-unticked", cx);
+    let mid = screen.server.add_file("/mid.mp4", 120_000, "\"v1\"");
+    screen.add_together(&site, &["first", "second", "third"], &[]);
+    let (sheet, _) = screen.until_shared(3);
+    let ids = ["first", "second", "third"].map(|name| screen.until_waits(name));
+    screen.click("preset 1");
+    screen.click("video 1");
+    let label = sheet.read_with(screen.cx, |sheet, _| sheet.primary_label());
+    assert_eq!(label, "Download 2");
+    screen.keys("enter");
+    screen.until("the row to go", |view| view.list.rows().len() == 2);
+    assert_eq!(screen.state(ids[1]), None);
+    for id in [ids[0], ids[2]] {
+        assert!(screen.file(id) == *mid);
+    }
+
+    // Asked for by hand: it goes on waiting.
+    screen.write("the next link");
+    screen.hand_over("fourth");
+    screen.hand_over("fifth");
+    let [fourth, fifth] = ["fourth", "fifth"].map(|name| screen.until_waits(name));
+    screen.press_banner();
+    screen.until_shared(2);
+    screen.click("video 0");
+    screen.keys("enter");
+    screen.file(fifth);
+    screen.until("the sheet to close", |view| !view.choosing.is_open());
+    assert_eq!(screen.state(fourth), Some("Choose quality"));
+    assert_eq!(screen.counted(), Some(1));
+}
+
+#[gpui::test]
+fn one_that_goes_away_leaves_the_sheet_it_shared(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-gone-of-three", cx);
+    screen.add_together(&site, &["first", "second", "third"], &[]);
+    let (sheet, _) = screen.until_shared(3);
+    let ids = ["first", "second", "third"].map(|name| screen.until_waits(name));
+    let core = screen.read_core();
+    let remove = |id| wait_for(core.remove(id, false), PATIENCE).unwrap().unwrap();
+    let left = |screen: &mut Screen| sheet.read_with(screen.cx, |sheet, _| sheet.videos_named());
+    screen.click("video 2");
+    remove(ids[1]);
+    screen.until("two rows", |view| view.list.rows().len() == 2);
+    screen.a_while();
+    assert_eq!(left(&mut screen), ["first", "third"]);
+    let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+    let first = Choice::Items {
+        items: vec![0],
+        preset: Some(Preset::Best),
+    };
+    assert_eq!(chosen, Some(first), "the third is still not wanted");
+    // The last one has the sheet of a single video.
+    remove(ids[0]);
+    screen.until("one row", |view| view.list.rows().len() == 1);
+    screen.a_while();
+    assert_eq!(screen.sheet_title().as_deref(), Some("third"));
+    let formats = sheet.read_with(screen.cx, |sheet, _| sheet.formats().len());
+    assert_eq!(formats, 3);
+    remove(ids[2]);
+    screen.until("the sheet to close", |view| !view.choosing.is_open());
 }
 
 #[gpui::test]
@@ -759,20 +867,21 @@ fn a_video_does_not_wait_in_secret_for_a_slow_file(cx: &mut TestAppContext) {
 
     let core = screen.read_core();
     wait_for(core.pause(slow), PATIENCE).unwrap().unwrap();
-    screen.until_sheet("first");
+    let (_, names) = screen.until_shared(2);
+    assert_eq!(names, ["first", "last"]);
     screen.keys("enter");
-    screen.until("the next sheet", |view| {
-        !view.list.waits(first) && view.choosing.is_open()
+    screen.until("them to go on", |view| {
+        !view.list.waits(first) && !view.list.waits(last)
     });
-    screen.until_sheet("last");
 }
 
 #[gpui::test]
 fn a_double_click_answers_one_sheet_and_not_the_next(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-double-click", cx);
-    screen.add_together(&site, &["first", "second"], &[]);
-    screen.until_sheet("first");
-    let first = screen.until_waits("first");
+    site.list(vec![screen.server.url_for("/low.mp4")]);
+    screen.add_together(&site, &["list-1", "list-2"], &[]);
+    screen.until_sheet("A list-1");
+    let first = screen.until_waits("list-1");
     let at = screen.place("primary").center();
     screen.click_at(at, 1);
     screen.until("the next sheet", |view| {
@@ -780,13 +889,13 @@ fn a_double_click_answers_one_sheet_and_not_the_next(cx: &mut TestAppContext) {
     });
     // Its Download stands where that of the first stood.
     screen.click_at(at, 2);
-    let second = screen.until_waits("second");
-    screen.until_sheet("second");
+    let second = screen.until_waits("list-2");
+    screen.until_sheet("A list-2");
     screen.a_while();
     assert_eq!(screen.state(second), Some("Choose quality"));
     // The next press is about this one.
     screen.click_at(at, 1);
-    screen.file(second);
+    screen.until("it to go on", |view| view.list.get(second).is_none());
 }
 
 #[gpui::test]
@@ -1048,10 +1157,11 @@ fn a_server_that_does_not_answer_is_waited_for_once(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_banner_tells_when_the_next_sheet_takes_long(cx: &mut TestAppContext) {
+fn the_banner_tells_that_the_pages_are_being_read(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-slow-next", cx);
     screen.write("the next link");
-    for video in ["first", "second"] {
+    let names = ["first", "second", "third"];
+    for video in names {
         screen.hand_over(video);
         screen.until_waits(video);
     }
@@ -1059,28 +1169,32 @@ fn the_banner_tells_when_the_next_sheet_takes_long(cx: &mut TestAppContext) {
     let ground = screen.quit();
     let config = site.config(&ground);
     let mut screen = open_on(ground, config, cx);
-    let first = screen.until_waits("first");
-    screen.until_waits("second");
-    site.silence(&["second"]);
+    let [first, second, third] = names.map(|name| screen.until_waits(name));
+    site.silence(&["second", "third"]);
     screen.press_banner();
-    screen.until_sheet("first");
-    screen.keys("enter");
-    screen.until("the first to go on", |view| {
-        !view.list.waits(first) && !view.choosing.is_open()
+    screen.until("the first to be read", |view| {
+        !view.choosing.is_reading(first)
     });
     screen.a_while();
-    let banner = |screen: &mut Screen| {
-        screen.read(|view| view.waiting_banner().map(|now| (now.count, now.is_busy)))
-    };
-    // Nothing shows between two sheets, for a moment.
-    assert_eq!(banner(&mut screen), None);
-    screen.cx.executor().advance_clock(A_MOMENT);
-    screen.a_while();
-    assert_eq!(banner(&mut screen), Some((1, true)));
-    screen.place("banner");
+    // They are to share a sheet, so it waits for all of them.
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    let banner = screen.read(|view| view.waiting_banner().map(|now| (now.count, now.is_busy)));
+    assert_eq!(banner, Some((3, true)));
+    assert!(screen.read(|view| view.choosing.is_reading(second)));
+    // One that goes away meanwhile is not waited for, nor asked about.
+    let core = screen.read_core();
+    wait_for(core.remove(second, false), PATIENCE)
+        .unwrap()
+        .unwrap();
+    screen.until("the row to go", |view| view.list.rows().len() == 2);
     site.silence(&[]);
-    screen.until_sheet("second");
-    assert_eq!(banner(&mut screen), None);
+    let (_, shared) = screen.until_shared(2);
+    assert_eq!(shared, ["first", "third"]);
+    assert_eq!(screen.counted(), None);
+    screen.keys("enter");
+    screen.until("them to go on", |view| {
+        !view.list.waits(first) && !view.list.waits(third)
+    });
 }
 
 #[gpui::test]
@@ -1133,24 +1247,68 @@ fn a_manifest_on_a_dead_server_fails_in_its_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_list_is_taken_whole_without_a_question(cx: &mut TestAppContext) {
+fn a_list_waits_until_somebody_says_what_of_it(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-list", cx);
     let paths = ["/one.bin", "/two.bin", "/three.bin"];
     let bodies = paths.map(|path| screen.server.add_file(path, 40_000 + path.len(), "\"v1\""));
     site.list(paths.map(|path| screen.server.url_for(path)).to_vec());
 
-    // Whatever else the user does: there is nothing to ask.
     screen.write("the next link");
-    screen.cx.deactivate_window();
-    let list = screen.hand_over("list");
-    screen.until("three downloads", |view| view.list.rows().len() == 3);
-    for (at, body) in bodies.iter().enumerate() {
-        let id = screen.read(|view| view.list.rows()[at].job.id);
-        assert!(id != list && screen.file(id) == **body, "{}", paths[at]);
-    }
+    screen.hand_over("list");
+    let list = screen.until_waits("list");
+    screen.a_while();
     assert!(!screen.read(|view| view.choosing.is_open()));
+    assert_eq!(screen.counted(), Some(1));
+    for path in paths {
+        assert!(screen.server.state.requests_to(path).is_empty(), "{path}");
+    }
+
+    screen.click("choose A list");
+    let sheet = screen.until_sheet("A list");
+    let (heading, selected) =
+        sheet.read_with(screen.cx, |sheet, _| (sheet.heading(), sheet.selected()));
+    assert_eq!(heading.1, "3 videos · 127.0.0.1");
+    assert_eq!(selected, "3 of 3 selected");
+    screen.click("video 1");
+    screen.keys("enter");
+    screen.until("two downloads", |view| {
+        view.list.rows().len() == 2 && view.list.get(list).is_none()
+    });
+    for (at, body) in [&bodies[0], &bodies[2]].into_iter().enumerate() {
+        let id = screen.read(|view| view.list.rows()[at].job.id);
+        assert!(screen.file(id) == **body);
+    }
+    assert!(screen.server.state.requests_to(paths[1]).is_empty());
     assert_eq!(screen.counted(), None);
     assert_eq!(screen.typed(), "the next link");
+}
+
+#[gpui::test]
+fn a_shared_folder_asks_for_files_and_no_quality(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-files", cx);
+    let paths = ["/a/talk.zip", "/b/talk.zip", "/b/notes.pdf"];
+    let bodies = paths.map(|path| screen.server.add_file(path, 40_000 + path.len(), "\"v1\""));
+    site.list(paths.map(|path| screen.server.url_for(path)).to_vec());
+
+    screen.hand_over("list");
+    let list = screen.until_waits("list");
+    let sheet = screen.until_sheet("A list");
+    let (heading, named, presets) = sheet.read_with(screen.cx, |sheet, _| {
+        (sheet.heading(), sheet.videos_named(), sheet.offered())
+    });
+    assert_eq!(heading.1, "3 files · 127.0.0.1");
+    assert_eq!(named, ["a/talk.zip", "b/talk.zip", "notes.pdf"]);
+    assert_eq!(presets, []);
+    // Not the second.
+    screen.keys("down down space enter");
+    screen.until("two downloads", |view| {
+        view.list.rows().len() == 2 && view.list.get(list).is_none()
+    });
+    for (at, body) in [&bodies[0], &bodies[2]].into_iter().enumerate() {
+        let id = screen.read(|view| view.list.rows()[at].job.id);
+        assert!(screen.file(id) == **body);
+    }
+    assert!(screen.server.state.requests_to(paths[1]).is_empty());
 }
 
 /// The names in the list, the newest at the top.
@@ -1201,6 +1359,9 @@ fn the_items_of_a_list_stand_where_its_link_did(cx: &mut TestAppContext) {
     add(file(&screen, "after")).unwrap();
     screen.until("the three links", |view| view.list.rows().len() == 3);
     site.silence(&["inner"]);
+    screen.until_some_sheet();
+    screen.keys("enter");
+    // The inner one asks nothing: it has its answer from the outer.
     screen.until("the outer list", |view| view.list.rows().len() == 5);
     let shown = ["after.bin", "four.bin", "inner", "one.bin", "before.bin"];
     assert_eq!(listed(&mut screen), shown);
@@ -1226,21 +1387,24 @@ fn the_items_of_a_list_stand_where_its_link_did(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_video_added_together_with_a_list_is_asked_about(cx: &mut TestAppContext) {
+fn a_list_and_videos_added_together_have_a_sheet_each(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-list-and-video", cx);
     site.list(vec![
         screen.server.url_for("/watch/its-first"),
         screen.server.url_for("/watch/its-second"),
     ]);
-    screen.add_together(&site, &["list", "alone"], &["alone", "its"]);
-    screen.until("the list's own", |view| view.list.rows().len() == 3);
-    screen.a_while();
-    // It waits for none of them.
-    site.silence(&["its"]);
-    screen.until_sheet("alone");
+    screen.add_together(&site, &["list", "alone", "other"], &["its"]);
+    // In the order they were added.
+    screen.until_sheet("A list");
+    screen.keys("enter");
+    screen.until("the next sheet", |view| {
+        view.list.rows().len() == 4 && view.choosing.is_open()
+    });
+    let (_, names) = screen.until_shared(2);
+    assert_eq!(names, ["alone", "other"]);
     screen.keys("escape");
-    screen.until("the row to go", |view| view.list.rows().len() == 2);
-    // They are nobody's question.
+    screen.until("the rows to go", |view| view.list.rows().len() == 2);
+    // Those of the list have their answer.
     site.silence(&[]);
     screen.until("the list to be done", |view| {
         view.list.rows().iter().all(|row| row.is_done())
@@ -1250,40 +1414,67 @@ fn a_video_added_together_with_a_list_is_asked_about(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_list_that_is_too_long_fails_with_a_sentence(cx: &mut TestAppContext) {
+fn a_list_that_is_too_long_is_made_shorter_in_the_sheet(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-too-long", cx);
+    let body = screen.server.add_file("/0.bin", 40_000, "\"v1\"");
     // One more than the core makes downloads of.
     let link = |n: usize| screen.server.url_for(&format!("/{n}.bin"));
     site.list((0..10_001).map(link).collect());
-    let id = screen.hand_over("list");
-    screen.until_state(id, "Failed");
-    let sentence = "This list is too long to download at once. Add a shorter one, or links to \
-                    single items.";
-    assert_eq!(screen.why(id), sentence);
-    assert_eq!(
-        screen.read(|view| view.list.counts().attention),
-        1,
-        "among those that need attention"
-    );
-    assert_eq!(screen.counted(), None);
+    screen.paste("list");
+    let sheet = screen.until_sheet("A list");
+    let id = screen.until_waits("list");
+    let look = |screen: &mut Screen| {
+        sheet.read_with(screen.cx, |sheet, _| {
+            (sheet.primary_label(), sheet.message_text())
+        })
+    };
+    assert_eq!(look(&mut screen), ("Download 10,001".to_owned(), None));
+    screen.keys("enter");
+    let end = Instant::now() + PATIENCE;
+    while look(&mut screen).1.is_none() {
+        assert!(Instant::now() < end, "no word of the refusal");
+        screen.a_while();
+    }
+    let text = "One link can become 10,000 downloads at most. Untick some of these.";
+    assert_eq!(look(&mut screen).1.as_deref(), Some(text));
+    assert_eq!(screen.state(id), Some("Choose quality"));
 
-    // It is no shorter for being tried again.
-    screen.click("retry list");
-    screen.until_state(id, "Failed");
-    assert_eq!(screen.why(id), sentence);
-    // By now it is.
-    let body = screen.server.add_file("/one.bin", 40_000, "\"v1\"");
-    let ground = screen.quit();
-    site.list(vec![ground.server.url_for("/one.bin")]);
-    let config = site.config(&ground);
-    let mut screen = open_on(ground, config, cx);
-    screen.until("the row", |view| view.list.waits(id));
-    screen.click("choose list");
+    // None of them, and then the first.
+    screen.keys("tab space");
+    assert_eq!(look(&mut screen), ("Download".to_owned(), None));
+    screen.keys("down space enter");
     screen.until("the one of the list", |view| {
         view.list.rows().len() == 1 && view.list.get(id).is_none()
     });
     let one = screen.read(|view| view.list.rows()[0].job.id);
     assert!(screen.file(one) == *body);
+}
+
+#[gpui::test]
+fn a_list_with_nothing_to_be_had_fails_in_its_row(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-list-protected", cx);
+    let link = screen.server.url_for("/low.mp4");
+    let count = AtomicUsize::new(1);
+    site.set(move |page| {
+        let mut film = media(page, vec![format("low", 360, &link)]);
+        film.drm = true;
+        let film = PlaylistEntry::Media(Box::new(film));
+        Ok(Extraction::Playlist(Playlist {
+            extractor: "testsite".into(),
+            id: "list".into(),
+            title: Some("Films".into()),
+            webpage_url: page.clone(),
+            entries: vec![film; count.fetch_add(1, Ordering::SeqCst)],
+            left_out: vec![],
+        }))
+    });
+    for name in ["one", "two"] {
+        let id = screen.hand_over(name);
+        screen.until_state(id, "Failed");
+        let sentence = "This video is DRM-protected and can’t be downloaded.";
+        assert_eq!(screen.why(id), sentence);
+        assert!(!screen.read(|view| view.choosing.is_open()));
+    }
 }
 
 #[gpui::test]
@@ -1359,10 +1550,10 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
             // Every preset is in sight without scrolling.
             assert!(screen.place("preset 3").bottom() <= body.bottom());
 
-            // The quality, the table's button, Cancel and Download, one after
-            // the other, and round again either way.
+            // The quality, the table's button, the box, the folder's, Cancel
+            // and Download, one after the other, and round again either way.
             let mut stops = vec![screen.focused()];
-            for _ in 1..4 {
+            for _ in 1..6 {
                 screen.keys("tab");
                 let now = screen.focused();
                 assert!(!stops.contains(&now), "a new stop each time");
@@ -1371,7 +1562,7 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
             screen.keys("tab");
             assert_eq!(screen.focused(), stops[0]);
             screen.keys("shift-tab");
-            assert_eq!(screen.focused(), stops[3]);
+            assert_eq!(screen.focused(), stops[5]);
             screen.keys("tab");
 
             // The table, and down to its last row, which comes into sight.
@@ -1389,6 +1580,131 @@ fn the_sheet_fits_every_window_and_needs_no_mouse(cx: &mut TestAppContext) {
             screen.until("the row to go", |view| view.list.get(id).is_none());
             assert!(screen.field_has_focus());
         }
+    }
+}
+
+#[gpui::test]
+fn a_shared_sheet_keeps_its_ticks_when_the_pages_are_read_again(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-shared-again", cx);
+    let mid = screen.server.add_file("/mid.mp4", 120_000, "\"v1\"");
+    screen.add_together(&site, &["first", "second", "third"], &[]);
+    let (sheet, names) = screen.until_shared(3);
+    let ids = ["first", "second", "third"].map(|name| screen.until_waits(name));
+    screen.click("preset 1");
+    screen.click("video 1");
+    let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+    let before = sheet.update(screen.cx, |sheet, cx| {
+        sheet.set_message(Some(Message::Expired), cx);
+        sheet.since()
+    });
+    screen.a_while();
+    let look = |screen: &mut Screen| {
+        sheet.read_with(screen.cx, |sheet, _| {
+            (sheet.primary_label(), sheet.message_text())
+        })
+    };
+    let said = "Some links have expired. Their pages have to be read again.";
+    assert_eq!(look(&mut screen), ("Read again".into(), Some(said.into())));
+    screen.keys("enter");
+    let end = Instant::now() + PATIENCE;
+    while sheet.read_with(screen.cx, |sheet, _| sheet.since()) == before {
+        assert!(Instant::now() < end, "the pages were not read");
+        screen.a_while();
+    }
+    screen.until_some_sheet();
+    assert_eq!(look(&mut screen), ("Download 2".into(), None));
+    assert_eq!(
+        sheet.read_with(screen.cx, |sheet, _| sheet.videos_named()),
+        names
+    );
+    assert_eq!(
+        sheet.read_with(screen.cx, |sheet, _| sheet.chosen()),
+        chosen
+    );
+    screen.keys("enter");
+    for id in [ids[0], ids[2]] {
+        assert!(screen.file(id) == *mid);
+    }
+    screen.until("the other to go", |view| view.list.rows().len() == 2);
+}
+
+/// As [`the_sheet_fits_every_window_and_needs_no_mouse`], for a sheet that
+/// several links share.
+#[gpui::test]
+fn a_shared_sheet_fits_the_smallest_window_and_needs_no_mouse(cx: &mut TestAppContext) {
+    const NAMES: [&str; 12] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    let (mut screen, site) = open_site("choose-shared-size", cx);
+    let (width, height) = WINDOW_MIN;
+    assert_eq!((width, height), (720., 480.));
+    screen.cx.simulate_resize(size(px(width), px(height)));
+    for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+        screen.cx.update(|window, cx| {
+            cx.set_global(theme.theme(window.appearance()));
+            window.refresh();
+        });
+        screen.add_together(&site, &NAMES, &[]);
+        let (sheet, _) = screen.until_shared(NAMES.len());
+        screen.a_while();
+        let sheet_box = screen.place("sheet");
+        let [header, body, footer] = ["header", "body", "footer"].map(|name| screen.place(name));
+        assert!(sheet_box.top() >= px(0.) && sheet_box.bottom() <= px(height));
+        assert!(header.bottom() <= body.top() && body.bottom() <= footer.top());
+        assert!(footer.bottom() <= sheet_box.bottom());
+        let download = screen.place("primary");
+        assert!(download.top() > footer.top() && download.bottom() < footer.bottom());
+        assert!(screen.place("preset 3").bottom() <= body.bottom());
+
+        // The quality, the videos, the box, the folder's button, Cancel and
+        // Download, and round again.
+        let mut stops = vec![screen.focused()];
+        for _ in 1..6 {
+            screen.keys("tab");
+            let now = screen.focused();
+            assert!(!stops.contains(&now), "a new stop each time");
+            stops.push(now);
+        }
+        screen.keys("tab");
+        assert_eq!(screen.focused(), stops[0]);
+        screen.keys("shift-tab");
+        assert_eq!(screen.focused(), stops[5]);
+        screen.keys("tab");
+
+        // Another quality; then every row of the list, one after the other,
+        // each in sight when its turn comes.
+        screen.keys("down");
+        let label = |screen: &mut Screen| {
+            sheet.read_with(screen.cx, |sheet, _| {
+                (sheet.primary_label(), sheet.selected())
+            })
+        };
+        screen.keys("tab space");
+        let none = ("Download".to_owned(), "0 of 12 selected".to_owned());
+        assert_eq!(label(&mut screen), none);
+        let rows = [
+            "video 0", "video 1", "video 2", "video 3", "video 4", "video 5", "video 6", "video 7",
+            "video 8", "video 9", "video 10", "video 11",
+        ];
+        for row in rows {
+            screen.keys("down space");
+            let (body, row) = (screen.place("body"), screen.place(row));
+            assert!(
+                row.top() >= body.top() && row.bottom() <= body.bottom(),
+                "{row:?} in {body:?}"
+            );
+        }
+        let every = ("Download 12".to_owned(), "12 of 12 selected".to_owned());
+        assert_eq!(label(&mut screen), every);
+        let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
+        let all = Choice::Items {
+            items: (0..12).collect(),
+            preset: Some(Preset::UpTo(720)),
+        };
+        assert_eq!(chosen, Some(all));
+        // Cancel, by its button.
+        screen.keys("tab tab tab space");
+        screen.until("the rows to go", |view| {
+            view.list.rows().is_empty() && !view.choosing.is_open()
+        });
     }
 }
 
@@ -1491,14 +1807,15 @@ fn a_file_is_chosen_by_its_folder_where_nothing_else_tells(cx: &mut TestAppConte
     assert!(screen.file(id) == *files[1]);
 }
 
-/// The same with three videos on one page.
+/// The same with five videos on one page.
 #[gpui::test]
-fn a_page_with_three_videos_becomes_three_downloads(cx: &mut TestAppContext) {
-    let ground = Ground::new("choose-page-of-three");
-    let names = ["Morning", "Noon", "Evening"];
-    let files = names.map(|name| {
-        let path = format!("/{name}.mp4");
-        ground.server.add_file(&path, 50_000 + name.len(), "\"v1\"")
+fn a_page_with_five_videos_becomes_the_three_that_are_ticked(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-page-of-five");
+    let names = ["Dawn", "Morning", "Noon", "Evening", "Midnight"];
+    let paths = names.map(|name| format!("/{name}.mp4"));
+    let files = paths.each_ref().map(|path| {
+        let len = 50_000 + 100 * path.len();
+        ground.server.add_file(path, len, "\"v1\"")
     });
     let videos = names.map(|name| {
         let link = ground.server.url_for(&format!("/{name}.mp4"));
@@ -1513,11 +1830,179 @@ fn a_page_with_three_videos_becomes_three_downloads(cx: &mut TestAppContext) {
     let config = CoreConfig::new(&ground.folders.0.downloads);
     let mut screen = open_on(ground, config, cx);
     screen.paste_link(&format!("{base}/day.html"));
+    let sheet = screen.until_sheet("A day");
+    let (listed, heading) = sheet.read_with(screen.cx, |sheet, _| {
+        (sheet.videos_named(), sheet.heading().1)
+    });
+    assert_eq!(listed, names);
+    assert_eq!(heading, "5 videos · 127.0.0.1");
+    assert_eq!(screen.read(|view| view.list.rows().len()), 1);
+
+    // One with the mouse and one with the keyboard.
+    screen.click("video 1");
+    screen.keys("end space");
+    let (label, selected) = sheet.read_with(screen.cx, |sheet, _| {
+        (sheet.primary_label(), sheet.selected())
+    });
+    assert_eq!((&*label, &*selected), ("Download 3", "3 of 5 selected"));
+    screen.keys("enter");
     screen.until("three downloads", |view| view.list.rows().len() == 3);
-    for (at, body) in files.iter().enumerate() {
+    for (at, ticked) in [0, 2, 3].into_iter().enumerate() {
         let id = screen.read(|view| view.list.rows()[at].job.id);
-        assert!(screen.file(id) == **body, "{}", names[at]);
+        assert!(screen.file(id) == *files[ticked], "{}", names[ticked]);
+    }
+    for not_ticked in [1, 4] {
+        let asked = screen.server.state.requests_to(&paths[not_ticked]);
+        assert!(asked.is_empty(), "{}", names[not_ticked]);
     }
     assert!(!screen.read(|view| view.choosing.is_open()));
     assert_eq!(screen.counted(), None);
+    assert_eq!(screen.read(|view| view.list.rows().len()), 3);
+}
+
+/// Two real pages, and one of a site whose picture is a stream that nothing
+/// here can take. Its sound is a file.
+#[gpui::test]
+fn links_pasted_together_get_one_quality_and_one_that_is_refused_stays(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-three-pages");
+    let heights = [("sea", [360, 720, 1080]), ("stars", [240, 480, 1440])];
+    let mut files = Vec::new();
+    let mut pages = Vec::new();
+    for (name, heights) in heights {
+        let sources = heights.map(|height| {
+            let path = format!("/{name}-{height}.mp4");
+            let body = ground.server.add_file(&path, 40_000 + height, "\"v1\"");
+            files.push((path.clone(), body));
+            let link = ground.server.url_for(&path);
+            format!("<source src=\"{link}\" type=\"video/mp4\" label=\"{height}p\">")
+        });
+        let page = format!(
+            "<html><head><title>The {name}</title></head><body><video>{}</video></body></html>",
+            sources.concat()
+        );
+        pages.push(Page::new(&format!("/{name}.html"), "text/html", page));
+    }
+    let base = ground.runtime.block_on(serve_pages(pages));
+    let sound = ground.server.add_file("/sound.m4a", 30_000, "\"v1\"");
+    let site = Site::with(sound_beside_a_stream(&ground.server).into());
+    let config = site.config(&ground);
+    let mut screen = open_on(ground, config, cx);
+    screen.view.update(screen.cx, |view, _| {
+        view.choosing.questions.take_all_together();
+    });
+    let talk = screen.server.url_for("/watch/talk");
+    // No page is read before the window knows of all three.
+    site.silence(&[""]);
+    screen.paste_link(&format!("{base}/sea.html\n{talk}\n{base}/stars.html"));
+    screen.until("three rows", |view| view.list.rows().len() == 3);
+    site.silence(&[]);
+    let (sheet, names) = screen.until_shared(3);
+    assert_eq!(names, ["The sea", "talk", "The stars"]);
+    let ids = [0, 1, 2].map(|at| screen.read(|view| view.list.rows()[at].job.id));
+
+    screen.keys("down enter");
+    // Two go on, each with the best that fits.
+    let sent = |path: &str| &files.iter().find(|file| file.0 == path).unwrap().1;
+    assert!(screen.file(ids[0]) == **sent("/sea-720.mp4"));
+    assert!(screen.file(ids[2]) == **sent("/stars-480.mp4"));
+    // The third stays, in a sheet of its own by now, and in its row.
+    let end = Instant::now() + PATIENCE;
+    let said = loop {
+        let said = sheet.read_with(screen.cx, |sheet, _| sheet.message_text());
+        if let Some(said) = said {
+            break said;
+        }
+        assert!(Instant::now() < end, "no word of the refusal");
+        screen.a_while();
+    };
+    assert!(said.ends_with("Pick another one."), "{said}");
+    assert_eq!(screen.sheet_title().as_deref(), Some("talk"));
+    assert_eq!(screen.state(ids[1]), Some("Choose quality"));
+    let (chosen, offered) =
+        sheet.read_with(screen.cx, |sheet, _| (sheet.chosen(), sheet.offered()));
+    assert_eq!(chosen, None);
+    assert!(!offered.contains(&Preset::UpTo(720)), "{offered:?}");
+    // It is another sheet than the one that was answered.
+    screen.until_some_sheet();
+    screen.click("preset 3");
+    screen.keys("enter");
+    assert!(screen.file(ids[1]) == *sound);
+    screen.until("the sheet to close", |view| !view.choosing.is_open());
+    assert_eq!(screen.read(|view| view.list.rows().len()), 3);
+}
+
+/// What can be had of it here is the sound alone.
+fn sound_beside_a_stream(server: &Server) -> [Format; 2] {
+    let stream = Format {
+        protocol: Protocol::Hls,
+        ..format("stream", 720, &server.url_for("/mid.m3u8"))
+    };
+    let sound = Format {
+        kind: FormatKind::AudioOnly,
+        ext: "m4a".into(),
+        vcodec: None,
+        height: None,
+        ..format("sound", 0, &server.url_for("/sound.m4a"))
+    };
+    [stream, sound]
+}
+
+/// More than one is refused, so they go on sharing the sheet.
+#[gpui::test]
+fn those_that_are_refused_say_why_in_the_sheet_they_share(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-two-refused");
+    let site = Site::new(&ground.server);
+    let sound = ground.server.add_file("/sound.m4a", 30_000, "\"v1\"");
+    let whole = format("mid", 720, &ground.server.url_for("/mid.mp4"));
+    let stream = sound_beside_a_stream(&ground.server).to_vec();
+    site.set(move |page| {
+        let formats = match page.path() {
+            "/watch/whole" => vec![whole.clone()],
+            _ => stream.clone(),
+        };
+        Ok(Extraction::Media(Box::new(media(page, formats))))
+    });
+    let config = site.config(&ground);
+    let mut screen = open_on(ground, config, cx);
+    screen.add_together(&site, &["one", "whole", "two", "unwanted"], &[]);
+    let (sheet, _) = screen.until_shared(4);
+    let ids = ["one", "whole", "two", "unwanted"].map(|name| screen.until_waits(name));
+    screen.click("preset 1");
+    screen.click("video 3");
+    screen.keys("enter");
+    screen.file(ids[1]);
+    let look = |screen: &mut Screen| {
+        sheet.read_with(screen.cx, |sheet, _| {
+            (sheet.primary_label(), sheet.message_text())
+        })
+    };
+    let end = Instant::now() + PATIENCE;
+    while look(&mut screen).1.is_none() {
+        assert!(Instant::now() < end, "no word of the refusal");
+        screen.a_while();
+    }
+    let (label, said) = look(&mut screen);
+    assert_eq!(label, "Download");
+    let said = said.unwrap();
+    assert!(said.starts_with("2 videos "), "{said}");
+    assert!(said.contains("The others have started."), "{said}");
+    let (names, whys) = sheet.read_with(screen.cx, |sheet, _| {
+        (sheet.videos_named(), sheet.reasons())
+    });
+    assert_eq!(names, ["one", "two", "unwanted"]);
+    assert_eq!(whys.iter().filter(|why| why.is_some()).count(), 2);
+    for id in [ids[0], ids[2], ids[3]] {
+        assert_eq!(screen.state(id), Some("Choose quality"));
+    }
+    // Another quality for the two. The last was not wanted all along.
+    screen.until_some_sheet();
+    screen.click("preset 3");
+    assert_eq!(look(&mut screen), ("Download 2".to_owned(), None));
+    screen.keys("enter");
+    screen.until("the sheet to close", |view| !view.choosing.is_open());
+    screen.until("the last to go", |view| view.list.rows().len() == 3);
+    assert_eq!(screen.state(ids[3]), None);
+    for id in [ids[0], ids[2]] {
+        assert!(screen.file(id) == *sound);
+    }
 }

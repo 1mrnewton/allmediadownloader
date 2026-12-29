@@ -11,9 +11,14 @@ use allmedia_store::{JobId, JobRecord, JobState};
 use tokio::{task::JoinSet, time::Instant};
 use tracing::{info, warn};
 
-use super::{Actor, EVENTS_PER_TICK, Entry, Phase, expand::News, save::Part};
+use super::{
+    Actor, EVENTS_PER_TICK, Entry, Phase,
+    expand::News,
+    save::Part,
+    timetable::{expected_name, sort, sort_in},
+};
 use crate::{
-    AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind,
+    AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind, Removed,
     caught::{self, Caught},
     choice::{Offer, Offering},
     list::checked,
@@ -21,6 +26,7 @@ use crate::{
     meta::JobMeta,
     naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
+    saved::{FileMark, Finished},
 };
 
 /// The answer to a question about the choice of a job that has none open.
@@ -36,6 +42,9 @@ const LOOKS: Duration = Duration::from_secs(5);
 impl Actor {
     pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
         let added = self.add_one(req, None, true).await;
+        if added.is_ok() {
+            self.note_more_to_do();
+        }
         self.schedule().await;
         added
     }
@@ -51,6 +60,7 @@ impl Actor {
         }
         if jobs.iter().any(Result::is_ok) {
             self.next_batch = number.saturating_add(1);
+            self.note_more_to_do();
         }
         self.schedule().await;
         Batch { number, jobs }
@@ -79,10 +89,13 @@ impl Actor {
         meta.ask_as_set = req.ask == Ask::AsSet;
         meta.no_expand = !req.expand;
         let page = req.page.as_ref();
+        let downloads = self.preferences.folder();
+        if req.dir.is_none() {
+            meta.sort_in = sort_in(&self.timetable, downloads);
+        }
         let mut rec = JobRecord::new(
             url.as_str(),
-            req.dir
-                .unwrap_or_else(|| self.preferences.folder().to_owned()),
+            req.dir.unwrap_or_else(|| downloads.to_owned()),
         );
         rec.headers = req.headers;
         rec.filename = req
@@ -97,6 +110,8 @@ impl Actor {
         if req.paused {
             rec.state = JobState::Paused;
         }
+        let name = expected_name(&rec, &meta);
+        sort(&self.timetable, &meta, &mut rec, &name);
         rec.meta = meta.to_json();
         self.store.insert_job(rec.clone()).await?;
 
@@ -122,6 +137,8 @@ impl Actor {
         if !entry.rec.state.can_pause() {
             return Err(CoreError::NotAllowed("this download can't be paused now"));
         }
+        self.forget_start_now(id).await;
+        let entry = self.visible_mut(id)?;
         match &mut entry.run {
             None => self.set_state(id, JobState::Paused).await,
             Some(run) => match &run.phase {
@@ -249,19 +266,13 @@ impl Actor {
                 "this download is complete, and its file stays where it is",
             ));
         }
-        // It was given back, with the name, by a job that had nothing in it.
-        let had_place = entry.rec.dest.is_some();
-        let has_begun = had_place
-            && (entry.run.is_some()
-                || !entry.meta.released
-                || entry.rec.downloaded > 0
-                || entry.out_of_reach().is_some());
-        if has_begun {
+        if entry.has_begun() {
             return Err(CoreError::NotAllowed(
                 "this download has begun, and stays in its folder",
             ));
         }
-        if entry.folder() == folder {
+        let is_same = entry.folder() == folder;
+        if is_same && entry.meta.sort_in.is_none() {
             return Ok(());
         }
         // An older place that is written late would undo this.
@@ -279,23 +290,31 @@ impl Actor {
         entry.rec.filename = name;
         // The leave was for a file in the old folder. Nobody has said
         // anything about one that is in this.
-        entry.replace = false;
-        if let Some(old) = entry.rec.dest.take() {
+        entry.replace &= is_same;
+        // The user has chosen, so this no longer goes by the category.
+        entry.meta.sort_in = None;
+        let old = entry.rec.dest.take();
+        if old.is_some() {
             entry.meta.released = false;
             entry.meta.wanted_name = None;
-            let had_parts = entry.rec.resume.take().is_some();
-            entry.read_ranges();
-            self.save_meta(id).await;
-            if had_parts {
-                self.save(id, Part::Progress).await;
-                remove_work_folder(work_path(&old, id)).await;
-            }
+            entry.meta.part = None;
+        }
+        let had_parts = old.is_some() && entry.rec.resume.take().is_some();
+        entry.read_ranges();
+        self.save_meta(id).await;
+        if let Some(old) = old.filter(|_| had_parts) {
+            self.save(id, Part::Progress).await;
+            remove_work_folder(work_path(&old, id)).await;
         }
         self.announce(id);
         Ok(())
     }
 
-    pub(super) async fn remove(&mut self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+    pub(super) async fn remove(
+        &mut self,
+        id: JobId,
+        delete_files: bool,
+    ) -> Result<Removed, CoreError> {
         let entry = self.visible_mut(id)?;
         match &mut entry.run {
             None => {}
@@ -313,13 +332,12 @@ impl Actor {
                     run.pause_requested = true;
                     entry.removing = Some(delete_files);
                     self.emit(CoreEvent::Removed(id));
-                    return Ok(());
+                    return Ok(Removed::default());
                 }
             },
         }
         self.emit(CoreEvent::Removed(id));
-        self.purge(id, delete_files, false).await;
-        Ok(())
+        Ok(self.purge(id, delete_files, false).await)
     }
 
     /// Deletes a stopped job from memory, disk and the database.
@@ -327,34 +345,54 @@ impl Actor {
     /// `just_completed`: the run that ended a moment ago finished the file.
     /// The saved state doesn't say so, because a job that is being removed
     /// gets no further state.
-    pub(super) async fn purge(&mut self, id: JobId, delete_files: bool, just_completed: bool) {
+    pub(super) async fn purge(
+        &mut self,
+        id: JobId,
+        delete_files: bool,
+        just_completed: bool,
+    ) -> Removed {
+        let mut removed = Removed::default();
         let Some(entry) = self.jobs.remove(&id) else {
-            return;
+            return removed;
         };
         self.order.retain(|j| *j != id);
         if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
             let is_complete = just_completed || entry.rec.state == JobState::Completed;
-            let file = if is_complete {
-                Some(dest.clone())
+            let file = if just_completed {
+                // Nobody has had it for longer than a moment.
+                Some((dest.clone(), Finished::Own))
+            } else if is_complete {
+                let found = Finished::at(dest, entry.meta.file, entry.rec.total);
+                Some((dest.clone(), found))
             } else {
                 // It may have been finished without anybody hearing of it.
                 let placed = allmedia_assemble::placed(&work, dest);
                 let placed = tokio::time::timeout(REMOVAL, placed).await;
-                placed.ok().flatten().map(|(file, _)| file)
+                placed.ok().flatten().map(|(file, bytes)| {
+                    let found = Finished::at(&file, None, Some(bytes));
+                    (file, found)
+                })
             };
             // Partial data is useless without its record, so it always goes.
-            // A job that is complete has none.
+            // A job that is complete has none. Of a folder that was copied it
+            // stays: there it can't be told from another download's.
             let part = part_path(dest);
-            if !is_complete && entry.owns(&part) {
+            if !is_complete && entry.may_delete(&part) {
                 remove_file_quietly(&part);
             }
             remove_work_folder(work).await;
-            if let Some(file) = file.filter(|_| delete_files) {
-                remove_file_quietly(&file);
+            match file.filter(|_| delete_files) {
+                Some((file, Finished::Own)) => remove_file_quietly(&file),
+                Some((file, Finished::Anothers)) => {
+                    info!(%id, "{} is not the file that was downloaded: it stays", file.display());
+                    removed.left = Some(file);
+                }
+                Some((_, Finished::Nothing)) | None => {}
             }
         }
         self.save(id, Part::Removal).await;
+        removed
     }
 
     /// Completes the jobs whose file got its place right before the app was
@@ -386,12 +424,14 @@ impl Actor {
             entry.meta.failure = None;
             entry.meta.facts = FailureFacts::default();
             entry.rec.filename = file.file_name().map(|n| n.to_string_lossy().into_owned());
+            entry.meta.file = FileMark::at(&file);
             // It kept the name while there was no file yet.
             if let Some(dest) = entry.rec.dest.replace(file)
                 && !entry.meta.released
             {
                 remove_if_empty(&part_path(&dest));
             }
+            entry.meta.part = None;
             entry.rec.total = Some(bytes);
             entry.rec.downloaded = bytes;
             // Says that there is a work folder: see `drop_work`. The app may

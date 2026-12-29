@@ -109,7 +109,7 @@ mod tests {
         let file = start(&folders.0.data).unwrap();
         assert_eq!(file, folders.0.data.join("logs").join("allmedia.log"));
 
-        let core = start_core(&folders.0).unwrap();
+        let core = start_core(&folders.0.paths()).unwrap();
         let link = AddRequest::new(format!("{base}/gone.mp4?token=t0psecret"));
         wait_for(core.add(link), PATIENCE).unwrap().unwrap();
         wait_until("the download to fail", || {

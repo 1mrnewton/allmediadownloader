@@ -47,6 +47,10 @@ pub enum EngineError {
     /// mix two files, so the download stops; the text says what differed.
     /// Starting again from zero gets the new file.
     FileChanged(String),
+    /// [`DownloadOptions::check`](crate::DownloadOptions::check) has turned
+    /// the complete file down, for this reason. It is still under its partial
+    /// name, and nothing at the destination was touched.
+    Rejected(String),
 }
 
 impl EngineError {
@@ -108,7 +112,11 @@ impl EngineError {
                 .is_some_and(allmedia_net::RetryPolicy::is_retryable_status),
             Self::Protocol(_) => true, // usually a dropped connection mid-body
             // Asking again can't bring the old file back.
-            Self::Io(_) | Self::DiskFull { .. } | Self::LinkExpired | Self::FileChanged(_) => false,
+            Self::Io(_)
+            | Self::DiskFull { .. }
+            | Self::LinkExpired
+            | Self::FileChanged(_)
+            | Self::Rejected(_) => false,
         }
     }
 }
@@ -158,6 +166,7 @@ impl fmt::Display for EngineError {
                     "the file changed on the server during the download: {what}"
                 )
             }
+            Self::Rejected(why) => write!(f, "the file can't be kept: {why}"),
         }
     }
 }

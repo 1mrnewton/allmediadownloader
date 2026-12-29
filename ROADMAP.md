@@ -65,7 +65,7 @@ the core from M2, and M6 is independent enough to start any time after M2.
 - [x] A finished download never replaces a file that appeared at its place meanwhile, and two downloads started together never share a partial file
 - [x] A server that refuses extra connections with 403 is treated like one that says 429 or 503, not as an expired link, also when it allows a single one
 - [x] A download that cannot fit on the disk says so before it starts
-- [ ] File names from the server are read in every usual form, and a name cannot hide its real extension with text-direction characters. Done in the accelerator; names encoded inside a plain `filename=` and the second reader the cloud links use are open
+- [x] File names from the server are read in every usual form by one shared reader, and a name cannot hide its real extension with text-direction characters
 - [x] The time left follows a change of speed within seconds
 
 **Found by the third and fourth end-to-end tests** (2026-12-25):
@@ -144,7 +144,7 @@ projects are used only as a reference for how a site works.
 - [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
 - [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
-- [x] Playlists / folders expand into one job per entry. Choosing which entries: the core can and `amd get --items` does (done); one sheet for several videos in the app follows
+- [x] Playlists / folders expand into one job per entry. Which entries are wanted is chosen in one sheet in the app, and with `amd get --items`
 - [x] A page with several videos offers each of them, not one video in several qualities, and downloads each
 - [x] Pages in other encodings than UTF-8 give readable titles
 - [x] A page the server sends as an attachment is saved as the file it is
@@ -208,7 +208,7 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 
 - [x] `allmedia-ipc`: single instance; a second launch forwards its links to the running app
 - [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox. The program is built and puts its manifests in place itself; the app and the installers call it next
-- [ ] MV3 extension: take over browser downloads, "Download with AMD" menu
+- [ ] MV3 extension: take over browser downloads, "Download with AMD" menu. Built (`extensions/browser`) and tested with a stand-in for the browser, like everything below that the extension does by itself; not yet tried in a real browser
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
 - [ ] Link refresh through the browser for expired, session-bound links
 - [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain
@@ -218,7 +218,7 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 - [ ] Extension watches each tab's requests (`webRequest`, observe only) for media files and for HLS (`.m3u8`) / DASH (`.mpd`) manifests, by file extension and MIME type; also reads `<video>` / `<audio>` tags that have a direct `src`
 - [ ] One entry per video per tab: skip stream segments, ads and tiny clips; clear the list when the tab navigates
 - [ ] "Download this video" button next to the player, and a count on the toolbar icon that opens the list of what was caught
-- [ ] Hand-off to the app through the native host: media link, page link, page title and the headers the browser sent (Referer, Origin)
+- [ ] Hand-off to the app through the native host: media link, page link, page title and the headers the browser sent (Referer, Origin). The extension and the host send all of it; the app keeps the page and its title next
 - [ ] In the app: a page from a supported site goes to its extractor; anything else downloads from the caught link. A file goes to the accelerator, a manifest to the M4 fetchers, with its qualities shown in the format sheet from M3
 - [ ] DRM-protected video (Netflix and other film and TV streaming): the button says so and nothing downloads
 - [ ] Switch it off per site or everywhere
@@ -265,7 +265,7 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 ## M7 Polish & ship 🚧
 
 - [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
-- [ ] Settings window (the window and the settings as data are built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions
+- [ ] Settings window (the window and the settings as data are built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions. The core keeps the schedule, sorts downloads into their folders, runs the command after a download and tells when everything has finished; the window follows
 - [ ] Tray / menu bar and notifications. The libraries for all three and for keeping the computer awake are built; the app uses them next
 - [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. Scripts build the macOS bundle and `.dmg`, the `.deb` and the AppImage, and the sources of the `.msi` are written, all unsigned. The Linux and Windows ones have not been tried on those systems
 - [ ] Installers register the native host, `magnet:`, `.torrent` and `allmedia:` links
@@ -277,9 +277,9 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 
 ## M8 Live fixes 🚧
 
-- [ ] `allmedia-patches`: fetch the signed patch file from GitHub, check its ed25519 signature, cache it (§6). The library is built; the core uses it next
+- [ ] `allmedia-patches`: fetch the signed patch file from GitHub, check its ed25519 signature, cache it (§6). The core fetches the file, checks it and uses it at once (done); the apps switch it on next. It needs the maintainer's key and an address
 - [x] Offline signing tool for the maintainer
-- [ ] If constants aren't enough: signed JS extractors running in `allmedia-js`. The library runs them step by step (`allmedia-scripts`); the core uses it next
+- [x] If constants aren't enough: signed JS extractors running in `allmedia-js`, step by step (`allmedia-scripts`), in place of a built-in one or beside them
 
 **Done when:** a broken site's `doc_id` or client version can be fixed by
 publishing a patch file, with no app release.

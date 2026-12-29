@@ -6,8 +6,8 @@
 mod common;
 
 use allmedia_settings::{
-    Category, Change, Days, Field, Invalid, MAX_CATEGORIES, MAX_TIMES, OnClose, Problem, Quality,
-    Settings, Slot, ThemeChoice, Time, standard,
+    Category, Change, Days, Field, FileKind, Invalid, MAX_CATEGORIES, MAX_TIMES, OnClose, Problem,
+    Quality, Settings, Slot, ThemeChoice, Time, standard,
 };
 use common::{Random, change};
 use serde_json::Value;
@@ -263,7 +263,7 @@ fn only_the_wrong_row_of_a_list_is_lost() {
 
     let json = r#"{"categories":[
         {"name":"Films","types":["mkv"]},
-        {"name":"Torrents","kind":"something new","types":["torrent"]},
+        {"name":"Torrents","types":"torrent"},
         {"name":"films"},
         {"name":"Songs","types":["MP3"]},
         {"name":"Clips","sites":["youtube.com"],"colour":"red"}
@@ -282,6 +282,43 @@ fn only_the_wrong_row_of_a_list_is_lost() {
     assert_eq!((settings, names.len()), (Settings::default(), 2));
     // Unless the user has deleted them all.
     assert_eq!(read(r#"{"categories":[]}"#).categories, []);
+}
+
+#[test]
+fn a_category_of_an_unknown_kind_stays_with_its_rules() {
+    for kind in [
+        r#""font""#,
+        r#""Video""#,
+        "null",
+        "7",
+        "1e999",
+        r#"{"font":{"x":[1]}}"#,
+    ] {
+        let json = format!(
+            r#"{{"categories":[
+                {{"name":"Fonts","kind":{kind},"types":["ttf"],"sites":["a.example"],"folder":"Fonts"}},
+                {{"name":"Films","kind":"video","types":["mkv"]}}
+            ]}}"#
+        );
+        // It is no problem: nothing is lost but the glyph.
+        let settings = read(&json);
+        let fonts = Category {
+            name: "Fonts".into(),
+            kind: FileKind::Other,
+            types: vec!["ttf".into()],
+            sites: vec!["a.example".into()],
+            folder: Some("Fonts".into()),
+        };
+        assert_eq!(settings.categories[0], fonts, "{kind}");
+        assert_eq!(settings.categories[1].kind, FileKind::Video);
+        // From then on it is saved as what it was read as.
+        assert!(
+            settings
+                .to_json()
+                .contains(r#""name":"Fonts","kind":"other""#)
+        );
+        assert_eq!(read(&settings.to_json()), settings);
+    }
 }
 
 #[test]

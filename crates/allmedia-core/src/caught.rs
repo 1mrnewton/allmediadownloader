@@ -18,12 +18,13 @@ mod way;
 use std::{borrow::Cow, sync::Arc};
 
 use allmedia_engine::SourceRequest;
-use allmedia_extract::{ExtractError, Extraction, types::PlaylistEntry};
+use allmedia_extract::{Extraction, types::PlaylistEntry};
 use allmedia_net::Url;
 use allmedia_store::JobRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    Failure,
     list::Item,
     media::{Media, link_request},
     meta::JobMeta,
@@ -211,17 +212,16 @@ impl Seen {
     }
 
     /// The media the job is, out of what its page has.
-    pub(crate) fn item_of(&self, found: Extraction) -> Result<Extraction, ExtractError> {
+    pub(crate) fn item_of(&self, found: Extraction) -> Result<Extraction, Failure> {
         let Self::Item(item) = self else {
             return Ok(found);
         };
-        let entries = match found {
-            Extraction::Media(info) => vec![PlaylistEntry::Media(info)],
-            Extraction::Playlist(list) => list.entries,
+        let info = match found {
+            Extraction::Media(info) => item.find(vec![PlaylistEntry::Media(info)], &[]),
+            Extraction::Playlist(list) => item.find(list.entries, &list.left_out),
             other => return Ok(other),
         };
-        let info = item.take_from(entries).ok_or(ExtractError::NotFound)?;
-        Ok(Extraction::Media(info))
+        info.map(Extraction::Media)
     }
 
     /// Filenames for the file of a server that calls it `servers`.

@@ -13,7 +13,7 @@
 //! `ALLMEDIA_THEME=dark` or `light` sets the theme. `ALLMEDIA_WINDOW=min`
 //! opens the smallest window the app can have.
 
-use std::{fs, io, process, rc::Rc, time::Duration};
+use std::{fs, io, path::Path, process, rc::Rc, time::Duration};
 
 use allmedia_log::crash::{Report, unseen};
 use gpui::{
@@ -68,7 +68,8 @@ const KEY_PAUSE: Duration = Duration::from_millis(120);
 
 /// The report as the app would find it at its next start.
 fn found(text: &str) -> io::Result<Option<Report>> {
-    let folder = std::env::temp_dir().join(format!("allmedia-crash-dialog-{}", process::id()));
+    let output = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target");
+    let folder = Path::new(output).join(format!("crash-dialog-{}", process::id()));
     fs::create_dir_all(&folder)?;
     let read = || {
         fs::write(folder.join("crash-20261225T095519123Z-1-1-new.txt"), text)?;

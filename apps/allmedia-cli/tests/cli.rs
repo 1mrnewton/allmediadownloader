@@ -2036,8 +2036,9 @@ mod midway {
             .await
             .fails_with(&format!("error: the folder {} is gone\n", out.display()));
         assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
-        let next = "\nWhat was downloaded went with it, so the same command starts over. ";
-        assert!(ran.err.contains(next), "{}", ran.err);
+        // It may be on a disk that was pulled out: nobody can tell.
+        let next = " was in it. If the folder comes back, the same command goes on from there.\n";
+        assert!(ran.err.ends_with(next), "{}", ran.err);
         assert!(!goes_on(&sandbox, &server));
     }
 
@@ -2051,13 +2052,7 @@ mod midway {
             .await
             .fails_with(" is gone\n");
         std::fs::rename(&away, &out).unwrap();
-        // Whether it still trusts the partial file is up to the core. The
-        // download has to work either way.
-        let ran = sandbox.run(&["get", server.url().as_str(), "-c", "2"]).ok();
-        let (_, saved) = ran.err.split_once("Saved ").unwrap();
-        let (saved, _) = saved.split_once(" (16.0 MiB)").unwrap();
-        assert!(std::fs::read(saved).unwrap() == *server.body);
-        assert!(sandbox.files("data").is_empty());
+        assert!(goes_on(&sandbox, &server));
     }
 
     #[cfg(unix)]
@@ -2299,8 +2294,18 @@ mod interrupted {
         let (out, away) = (sandbox.path("out"), sandbox.path("away"));
         let shown = out.display();
         let args = ["get", &link, "--items", "2,4-5", "-c", "1"];
-        let lost = |item| {
-            format!("\nItem {item}: stopped; nothing could be kept, so it starts over\nNot begun: ")
+        // How far it was is up to the moment. Whether that was deleted with
+        // the folder, nobody can tell.
+        let end = |ran: &Ran, item: usize, not_begun: &str| {
+            let (_, end) = ran
+                .err
+                .split_once(&format!("Item {item}: stopped at "))
+                .unwrap();
+            let (_, end) = end.split_once(" of 4.0 MiB\n").unwrap();
+            let next = format!(
+                "Not begun: {not_begun}\nStopped. The folder {shown} is gone. If it comes back, "
+            );
+            assert!(end.starts_with(&next), "{}", ran.err);
         };
         let not_there = " was saved, and isn't there any more\n";
         let wrong = |ran: &Ran| {
@@ -2309,24 +2314,16 @@ mod interrupted {
                 .find(|words| ran.err.contains(words))
         };
 
-        // The first of them, so there is nothing for the next run.
         let delete = || std::fs::remove_dir_all(&out).unwrap();
         let ran = stop_at_clip(&sandbox, &media, &args, 2, delete).await;
-        let end = format!(
-            "{}4-5\nStopped. The folder {shown} is gone, so nothing could be kept, ",
-            lost(2)
-        );
-        assert!(ran.err.contains(&end), "{}", ran.err);
+        end(&ran, 2, "4-5");
         assert_eq!(wrong(&ran), None, "{}", ran.err);
-        assert_eq!(sandbox.files(""), [""; 0]);
+        assert_eq!(sandbox.databases().len(), 1);
 
         // The second. The first is complete, and went with the folder.
         let ran = stop_at_clip(&sandbox, &media, &args, 4, delete).await;
-        let end = format!(
-            "{not_there}{}5\nStopped. The folder {shown} is gone. If it comes back, ",
-            &lost(4)[1..]
-        );
-        assert!(ran.err.contains(&end), "{}", ran.err);
+        assert!(ran.err.contains(not_there), "{}", ran.err);
+        end(&ran, 4, "5");
         assert!(ran.err.contains("\nItem 2: failed: "), "{}", ran.err);
         assert_eq!(wrong(&ran), None, "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);

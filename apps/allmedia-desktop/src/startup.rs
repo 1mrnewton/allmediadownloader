@@ -15,11 +15,12 @@ use gpui::{
 use tracing::error;
 
 use crate::{
-    APP_ID, APP_NAME, Quit, follow_appearance, format, log, paths,
+    APP_ID, APP_NAME, Quit, format, log, paths,
     refused::not_added,
+    settings_window::follow_appearance,
     theme::{
         self, BUTTON_MIN_W, CONTROL_LG, DIALOG_W, FeaturesExt, KeyboardNav, SP_8, SP_12, SP_20,
-        TEXT_LG, TEXT_MD, TEXT_SM, TextExt, Theme, ThemeChoice,
+        TEXT_LG, TEXT_MD, TEXT_SM, TextExt, Theme,
     },
     ui::{Button, ButtonKind, ButtonSize, keyboard_root},
 };
@@ -145,7 +146,7 @@ impl Display for Failure {
 
 /// Opens the window. From here on every way out of the app, the system's
 /// included, ends it with exit code 1.
-pub(crate) fn open(failure: Failure, font: &'static str, choice: ThemeChoice, cx: &mut App) {
+pub(crate) fn open(failure: Failure, font: &'static str, cx: &mut App) {
     // gpui ends the app with code 0 on its own.
     cx.on_app_quit(|_| async { process::exit(1) }).detach();
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -164,7 +165,7 @@ pub(crate) fn open(failure: Failure, font: &'static str, choice: ThemeChoice, cx
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {
-        follow_appearance(choice, window, cx);
+        follow_appearance(window, cx);
         window.on_window_should_close(cx, |_, cx| {
             cx.quit();
             false

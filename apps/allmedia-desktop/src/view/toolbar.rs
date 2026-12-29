@@ -1,5 +1,5 @@
-//! The toolbar: the link field, the Download button and pause all or
-//! resume all.
+//! The toolbar: the link field, the Download button, pause all or resume
+//! all, and the settings.
 
 use gpui::{
     App, ClickEvent, Context, Div, Focusable, SharedString, Stateful, Window, div, prelude::*, px,
@@ -12,6 +12,7 @@ use super::{
     words::key,
 };
 use crate::{
+    settings_window,
     theme::{
         self, BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, FeaturesExt, R_MD, Ring, SIDEBAR_W, SP_4,
         SP_6, SP_8, SP_12, SP_16, TEXT_SM, TOOLBAR_H, TextExt, Theme,
@@ -58,7 +59,12 @@ impl MainView {
                                 }
                             })),
                     )
-                    .child(self.render_pause_all(cx)),
+                    .child(self.render_pause_all(cx))
+                    .child(
+                        IconButton::new("settings", "settings", "Settings")
+                            .shortcut(key::SETTINGS)
+                            .on_press(|_, _, cx| settings_window::open(None, cx)),
+                    ),
             )
     }
 

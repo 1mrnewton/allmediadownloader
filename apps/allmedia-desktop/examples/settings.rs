@@ -16,6 +16,10 @@
 
 use std::time::Duration;
 
+use allmedia_core::{
+    Settings,
+    settings::{Change, ThemeChoice as Chosen},
+};
 use gpui::{
     App, AppContext, Application, Context, Entity, Keystroke, Window, WindowBounds, WindowHandle,
     prelude::*, px, size,
@@ -36,22 +40,18 @@ mod input;
 mod paths;
 #[path = "settings/samples.rs"]
 mod samples;
+#[allow(dead_code, unused_imports)]
 #[path = "../src/settings/mod.rs"]
 mod settings;
-// The settings name the same qualities as the sheet.
-#[allow(dead_code, unused_imports)]
-#[path = "../src/sheet/mod.rs"]
-mod sheet;
 #[path = "../src/theme.rs"]
 mod theme;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
-use samples::{STATES, Sample, found};
+use samples::{STATES, Sample, found, not_ffmpeg};
 use settings::{
-    Change, Facts, Ffmpeg, Options, Row, SettingsEvent, SettingsView, Update, system_picker,
-    window_options,
+    Facts, Options, Row, SettingsEvent, SettingsView, system_picker, view::Update, window_options,
 };
 use theme::{ReduceMotion, SETTINGS_MIN, Theme, ThemeChoice};
 
@@ -77,13 +77,14 @@ const SECTIONS: [(&str, Row); 7] = [
 struct Owner {
     view: Entity<SettingsView>,
     facts: Facts,
-    theme: ThemeChoice,
+    settings: Settings,
 }
 
 impl Owner {
     fn new(
         view: Entity<SettingsView>,
         facts: Facts,
+        settings: Settings,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -96,9 +97,9 @@ impl Owner {
             cx.observe_window_appearance(window, |owner, window, cx| owner.set_theme(window, cx))
                 .detach();
             let mut owner = Self {
-                theme: view.read(cx).values().theme,
                 view,
                 facts,
+                settings,
             };
             owner.set_theme(window, cx);
             owner
@@ -106,7 +107,11 @@ impl Owner {
     }
 
     fn set_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.set_global(self.theme.theme(window.appearance()));
+        cx.set_global(
+            ThemeChoice::System
+                .or(self.settings.theme)
+                .theme(window.appearance()),
+        );
         window.refresh();
     }
 
@@ -125,7 +130,7 @@ impl Owner {
         match event {
             SettingsEvent::Changed { id, change } => {
                 let refusal = match change {
-                    Change::SaveTo(path) if !paths::shown(path).starts_with('~') => {
+                    Change::SaveTo(Some(path)) if !paths::shown(path).starts_with('~') => {
                         Some("Nothing can be saved in this folder.")
                     }
                     Change::ThenRun(command) if command.contains("missing") => {
@@ -133,13 +138,19 @@ impl Owner {
                     }
                     _ => None,
                 };
+                let id = *id;
                 if let Some(reason) = refusal {
                     println!("refused: {reason}");
-                    let id = *id;
                     self.view
                         .update(cx, |view, cx| view.refuse(id, reason, window, cx));
                     return;
                 }
+                if let Err(e) = self.settings.apply(change.clone()) {
+                    eprintln!("{e}");
+                }
+                let now = self.settings.clone();
+                self.view
+                    .update(cx, |view, cx| view.confirm(id, &now, window, cx));
                 self.follow(change, window, cx);
             }
             SettingsEvent::CheckForUpdates => {
@@ -154,24 +165,23 @@ impl Owner {
                 let checked = "just now".into();
                 self.tell(|facts| facts.update = Update::UpToDate { checked }, cx);
             }
-            SettingsEvent::OpenDataFolder | SettingsEvent::OpenCrashReports => {}
+            SettingsEvent::LookForFfmpeg
+            | SettingsEvent::OpenDataFolder
+            | SettingsEvent::OpenCrashReports => {}
         }
     }
 
     /// Acts on what can be seen in this window.
     fn follow(&mut self, change: &Change, window: &mut Window, cx: &mut Context<Self>) {
         match change {
-            Change::Theme(theme) => {
-                self.theme = *theme;
-                self.set_theme(window, cx);
-            }
+            Change::Theme(_) => self.set_theme(window, cx),
             Change::ReduceMotion(on) => cx.set_global(ReduceMotion(*on)),
             Change::Ffmpeg(path) => {
                 let ffmpeg = match path {
                     None => found("/opt/homebrew/bin/ffmpeg"),
                     // The file is not looked into.
                     Some(path) if path.ends_with("ffmpeg") => found(&path.to_string_lossy()),
-                    Some(path) => Ffmpeg::OtherFile { path: path.clone() },
+                    Some(_) => not_ffmpeg(),
                 };
                 self.tell(|facts| facts.ffmpeg = ffmpeg, cx);
             }
@@ -269,7 +279,11 @@ fn main() {
                 section,
                 keys,
             } = asked();
-            sample.values.theme = ThemeChoice::from_env();
+            sample.set(Change::Theme(match ThemeChoice::from_env() {
+                ThemeChoice::System => Chosen::System,
+                ThemeChoice::Light => Chosen::Light,
+                ThemeChoice::Dark => Chosen::Dark,
+            }));
             let mut options = window_options(cx);
             if std::env::var("ALLMEDIA_WINDOW").is_ok_and(|size| size == "min") {
                 let (width, height) = SETTINGS_MIN;
@@ -277,9 +291,10 @@ fn main() {
                     Some(WindowBounds::centered(size(px(width), px(height)), cx));
             }
             let opened = cx.open_window(options, |window, cx| {
-                let facts = sample.facts.clone();
+                let (facts, values) = (sample.facts.clone(), sample.values.clone());
                 let options = Options {
                     font,
+                    downloads: paths::Paths::detect().downloads,
                     hidden: sample.hidden,
                     pick_path: system_picker(),
                 };
@@ -291,7 +306,7 @@ fn main() {
                     }
                     view
                 });
-                let owner = Owner::new(view.clone(), facts, window, cx);
+                let owner = Owner::new(view.clone(), facts, values, window, cx);
                 window.on_window_should_close(cx, move |window, cx| {
                     owner.update(cx, |owner, cx| owner.close(window, cx));
                     true

@@ -69,11 +69,11 @@ impl JobTask {
             && let Some(list) = looked.list.take()
         {
             match only_with(&list, &self.link.url) {
-                Some(index) => match item_at(&list, index) {
+                Some(index) => match Item::at(&list, index) {
                     // It has a link of its own, and that is the caught one.
                     None => return None,
                     Some(it) => {
-                        let info = it.take_from(list.entries)?;
+                        let info = it.find(list.entries, &list.left_out).ok()?;
                         self.plan.item = Some(it.clone());
                         looked = self.media.media(info, &self.plan, &page, read).await;
                         item = Some(it);
@@ -176,19 +176,4 @@ fn only_with(list: &Playlist, link: &Url) -> Option<usize> {
     let mut found = (0..list.entries.len()).filter(|index| has_it(&list.entries[*index]));
     let only = found.next()?;
     found.next().is_none().then_some(only)
-}
-
-/// The entry at `index` as an item to be found again. `None` for one with a
-/// link of its own.
-fn item_at(list: &Playlist, index: usize) -> Option<Item> {
-    let PlaylistEntry::Media(info) = list.entries.get(index)? else {
-        return None;
-    };
-    let is_same = |entry: &&PlaylistEntry| matches!(entry, PlaylistEntry::Media(other) if other.id == info.id);
-    let is_clear = !info.id.is_empty() && list.entries.iter().filter(is_same).count() == 1;
-    Some(Item {
-        id: info.id.clone(),
-        index,
-        unclear_among: (!is_clear).then_some(list.entries.len()),
-    })
 }

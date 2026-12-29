@@ -4,7 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 use crate::check::shortened;
 
@@ -33,8 +34,9 @@ pub enum FileKind {
 pub struct Category {
     /// As [`read_name`] returns it. No two have the same.
     pub name: String,
-    /// Picks the glyph.
-    #[serde(default)]
+    /// Picks the glyph. In saved settings, a kind that this version does not
+    /// know is [`FileKind::Other`]: it is no reason to lose the rules.
+    #[serde(default, deserialize_with = "known_kind")]
     pub kind: FileKind,
     /// Extensions in lower case, without the dot, as [`read_types`] returns
     /// them.
@@ -47,6 +49,13 @@ pub struct Category {
     /// A whole path, or one inside of the download folder. `None` is the
     /// download folder itself. [`Category::folder`] puts them together.
     pub folder: Option<PathBuf>,
+}
+
+/// Reads a kind, whatever stands there.
+fn known_kind<'de, D: Deserializer<'de>>(from: D) -> Result<FileKind, D::Error> {
+    // Raw, because not every number in JSON is one that Rust can hold.
+    let kind = Box::<RawValue>::deserialize(from)?;
+    Ok(serde_json::from_str(kind.get()).unwrap_or_default())
 }
 
 impl Category {

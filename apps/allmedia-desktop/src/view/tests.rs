@@ -16,6 +16,7 @@ use tokio::runtime::Runtime;
 use super::{model::Area, *};
 mod choosing;
 mod crashed;
+mod settings;
 
 use crate::{
     do_for_others, input,
@@ -75,6 +76,10 @@ fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Scree
         server,
         runtime,
     } = ground;
+    let downloads = SaveFolder {
+        system: config.download_dir.clone(),
+        given: config.save_to.clone(),
+    };
     let core = Core::start(config).unwrap();
     // The core answers from threads of its own.
     cx.executor().allow_parking();
@@ -83,9 +88,8 @@ fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Scree
         cx.set_global(ReduceMotion(true));
         input::bind_keys(cx);
     });
-    let folder = folders.0.downloads.clone();
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        MainView::new(core, ".SystemUIFont", folder, window, cx)
+        MainView::new(core, ".SystemUIFont", downloads, window, cx)
     });
     cx.simulate_resize(size(px(1120.), px(720.)));
     cx.update(|window, _| window.activate_window());
@@ -480,7 +484,7 @@ fn the_row_menu_has_only_what_applies(cx: &mut TestAppContext) {
 
     let open_and_link = format!("Open · {} · Copy link", words::SHOW_IN_FOLDER);
     for (what, ids, items) in [
-        ("queued", vec![queued], "Pause | Copy link"),
+        ("queued", vec![queued], "Pause · Start now | Copy link"),
         ("finding media", vec![finding], "Pause | Copy link"),
         ("downloading", vec![running], "Pause | Copy link"),
         ("paused", vec![paused], "Resume | Copy link"),
@@ -520,7 +524,7 @@ fn the_row_menu_has_only_what_applies(cx: &mut TestAppContext) {
             vec![
                 queued, finding, running, paused, finishing, done, broken, waiting,
             ],
-            &format!("Pause · Choose quality… | {open_and_link} · Copy details"),
+            &format!("Pause · Start now · Choose quality… | {open_and_link} · Copy details"),
         ),
     ] {
         let entries = screen
@@ -1237,10 +1241,10 @@ fn tab_goes_through_the_window_in_the_order_it_is_read(cx: &mut TestAppContext) 
     };
     assert!(screen.field_has_focus());
     screen.cx.simulate_input("x");
-    // Download, Pause all.
+    // Download, Pause all, Settings.
     screen.keys("tab");
     assert!(!screen.field_has_focus() && !nav(&mut screen));
-    screen.keys("tab tab");
+    screen.keys("tab tab tab");
     assert!(nav(&mut screen));
     // The arrows move the ring, and Return chooses.
     screen.keys("down down");
@@ -1281,9 +1285,9 @@ fn tab_lands_on_the_first_row_of_a_list_at_rest(cx: &mut TestAppContext) {
     let mut screen = open("tab-idle", cx);
     screen.show("b.zip", JobState::Completed);
     let first = screen.show("a.zip", failed());
-    // Neither Download nor Pause all has anything to do: the filters, and
-    // then the list.
-    screen.keys("tab");
+    // Neither Download nor Pause all has anything to do: the settings, the
+    // filters, and then the list.
+    screen.keys("tab tab");
     assert!(screen.has_drawn("ring All") && !screen.has_drawn("ring a.zip"));
     screen.keys("tab");
     assert!(screen.list_has_focus());
@@ -1309,7 +1313,7 @@ fn tab_lands_on_the_first_row_of_a_list_at_rest(cx: &mut TestAppContext) {
 fn tab_comes_back_to_the_chosen_filter(cx: &mut TestAppContext) {
     let mut screen = open("tab-filters", cx);
     screen.show("a.zip", JobState::Completed);
-    screen.keys("tab down down");
+    screen.keys("tab tab down down");
     assert_eq!(screen.read(|view| view.nav_at), Filter::Paused);
     // Before it comes back: what changes on the way in is not drawn.
     screen.keys("tab");
@@ -1379,7 +1383,7 @@ fn wait<T>(future: impl Future<Output = T>) -> T {
 
 /// The core without a database: nothing is written.
 fn core() -> CoreHandle {
-    Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts")
+    Core::start(CoreConfig::new(crate::testing::room())).expect("the core starts")
 }
 
 #[test]

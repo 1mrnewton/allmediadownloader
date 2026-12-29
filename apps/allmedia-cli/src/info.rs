@@ -39,7 +39,8 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     let mut look = Look::start(&mut screen);
     // Everything stays in memory, and the download folder is never used:
     // this core only looks.
-    let config = CoreConfig::new(PathBuf::new());
+    let mut config = CoreConfig::new(PathBuf::new());
+    config.timetable = false;
     let net = Net::new(&config.net).map_err(|e| Stop::failed(e.to_string()))?;
     let core = Core::spawn(config).await?;
     let answer = look_at(&core, net, &url, args.headers);
