@@ -208,7 +208,7 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 
 - [x] `allmedia-ipc`: single instance; a second launch forwards its links to the running app
 - [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox. The program is built and puts its manifests in place itself; the app and the installers call it next
-- [ ] MV3 extension: take over browser downloads, "Download with AMD" menu
+- [ ] MV3 extension: take over browser downloads, "Download with AMD" menu. Built (`extensions/browser`) and tested with a stand-in for the browser, like everything below that the extension does by itself; not yet tried in a real browser
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
 - [ ] Link refresh through the browser for expired, session-bound links
 - [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain
@@ -218,7 +218,7 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 - [ ] Extension watches each tab's requests (`webRequest`, observe only) for media files and for HLS (`.m3u8`) / DASH (`.mpd`) manifests, by file extension and MIME type; also reads `<video>` / `<audio>` tags that have a direct `src`
 - [ ] One entry per video per tab: skip stream segments, ads and tiny clips; clear the list when the tab navigates
 - [ ] "Download this video" button next to the player, and a count on the toolbar icon that opens the list of what was caught
-- [ ] Hand-off to the app through the native host: media link, page link, page title and the headers the browser sent (Referer, Origin)
+- [ ] Hand-off to the app through the native host: media link, page link, page title and the headers the browser sent (Referer, Origin). The extension and the host send all of it; the app keeps the page and its title next
 - [ ] In the app: a page from a supported site goes to its extractor; anything else downloads from the caught link. A file goes to the accelerator, a manifest to the M4 fetchers, with its qualities shown in the format sheet from M3
 - [ ] DRM-protected video (Netflix and other film and TV streaming): the button says so and nothing downloads
 - [ ] Switch it off per site or everywhere
