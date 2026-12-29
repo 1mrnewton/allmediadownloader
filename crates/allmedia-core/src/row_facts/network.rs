@@ -15,6 +15,7 @@ use std::{
 
 use allmedia_net::{Net, NetError, Url, header::HeaderValue};
 use allmedia_store::JobId;
+use tokio::{net::TcpStream, task::JoinSet};
 use tracing::{debug, info};
 
 use crate::Unreached;
@@ -39,6 +40,9 @@ const SILENT_OR_REFUSING: usize = 3;
 /// for an answer are shorter and come first: only they tell a server that is
 /// not there from one that is silent.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// How long a server may take to accept a connection and nothing more.
+const TO_ACCEPT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(crate) struct Network {
@@ -212,37 +216,95 @@ pub(crate) fn is_same_host(server: &str, other: &str) -> bool {
     host_of(server) == host_of(other)
 }
 
+/// What a look at a server finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// Nobody that could be reached.
+    Nobody,
+    /// It takes connections, and nothing came of one in the time for
+    /// connecting. A download that needs it ends as if nobody were there.
+    Accepts,
+    /// A download gets as far as this too: see [`NetError::unreached`].
+    Answers,
+}
+
 /// Asks `server` for nothing much. Whatever it says, it is there, and also if
-/// it says nothing once there is a connection. It is the same as for a
-/// download that fails ([`NetError::unreached`]): if a server could be gone
-/// here and there for a download, the wait for it would never end.
-pub(crate) async fn is_there(net: Net, server: &str) -> bool {
+/// it says nothing once there is a connection.
+///
+/// It goes by the same as a download that fails ([`NetError::unreached`]), but
+/// for one case: a server that is silent while the connection is made secure
+/// looks to a download like one that is not there. So when the time for
+/// connecting has run out, a bare connection tells the two apart, or the wait
+/// for it would never end.
+pub(crate) async fn ask(net: Net, server: &str) -> Seen {
     let Ok(link) = Url::parse(server) else {
-        return false;
+        return Seen::Nobody;
     };
     // The header is for servers that would send a whole page all the same.
     let request = net.request(allmedia_net::Method::HEAD, link);
     let request = request.header("range", HeaderValue::from_static("bytes=0-0"));
     let Ok(request) = request.build() else {
-        return false;
+        return Seen::Nobody;
     };
     // Any address will do: the job asks the same server.
     let answer = tokio::time::timeout(PATIENCE, net.send_once(request, |_| true)).await;
     match answer {
-        Ok(Ok(_)) => true,
+        Ok(Ok(_)) => Seen::Answers,
         // It hung up, is silent, talks some other language, or has a
         // certificate that is no good. Or the proxy is there and says no.
         Ok(Err(e @ (NetError::Transport(_) | NetError::Proxy { .. }))) => {
-            let is_there = e.unreached().is_none();
-            debug!(is_there, "looked for the network: {e}");
-            is_there
+            let seen = match e.unreached() {
+                None => Seen::Answers,
+                // Through a proxy this is the proxy, so nobody is asked
+                // around it.
+                Some(unreached) if has_timed_out(&e) && accepts(unreached).await => Seen::Accepts,
+                Some(_) => Seen::Nobody,
+            };
+            debug!(?seen, "looked for the network: {e}");
+            seen
         }
         Ok(Err(e)) => {
             debug!("couldn't look for the network: {e}");
-            false
+            Seen::Nobody
         }
-        Err(_) => false,
+        Err(_) => Seen::Nobody,
     }
+}
+
+fn has_timed_out(e: &NetError) -> bool {
+    match e {
+        NetError::Transport(e) => e.is_timeout(),
+        NetError::Proxy { source, .. } => source.as_ref().is_some_and(|e| e.is_timeout()),
+        _ => false,
+    }
+}
+
+/// Whether `server` takes a connection. Nothing is sent over it.
+async fn accepts(server: &Url) -> bool {
+    let (Some(host), Some(port)) = (server.host_str(), server.port_or_known_default()) else {
+        return false;
+    };
+    // An IPv6 address stands in brackets in a link.
+    let host = host.trim_matches(['[', ']']);
+    let accepts = async {
+        let Ok(addresses) = tokio::net::lookup_host((host, port)).await else {
+            return false;
+        };
+        // All at once: one of a kind that doesn't work here says nothing until
+        // the time is up.
+        let mut tries = JoinSet::new();
+        for address in addresses {
+            tries.spawn(TcpStream::connect(address));
+        }
+        while let Some(tried) = tries.join_next().await {
+            if matches!(tried, Ok(Ok(_))) {
+                return true;
+            }
+        }
+        false
+    };
+    let accepts = tokio::time::timeout(TO_ACCEPT, accepts).await;
+    accepts.unwrap_or(false)
 }
 
 /// What the servers of a link are counted by. Two of one site are one host, as

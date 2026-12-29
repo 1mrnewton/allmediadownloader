@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 
 pub use disks::{DiskLook, DiskSpace, LookAtDisk};
 pub(crate) use disks::{Disks, Place, SPARE, Written, is_news, to_store};
-pub(crate) use network::{Miss, Network, is_same_host, is_there};
+pub(crate) use network::{Miss, Network, Seen, ask, is_same_host};
 pub(crate) use pictures::{Fetched, Pictures, picture_failure, picture_request};
 
 use crate::CoreConfig;
@@ -91,9 +91,9 @@ pub(crate) struct RowFacts {
     pub(crate) pictures: Pictures,
     pub(crate) disks: Disks,
     pub(crate) network: Network,
-    /// Asks the server that [`Network::whom_to_ask`] names, and gives its name
-    /// back if it is there. At most one is in here.
-    pub(crate) look: JoinSet<Option<String>>,
+    /// Asks the server that [`Network::whom_to_ask`] names, and tells what
+    /// came of it. At most one is in here.
+    pub(crate) look: JoinSet<(String, Seen)>,
     pub(crate) net: Net,
     /// As the UIs were told.
     pub(crate) conditions: Arc<Conditions>,

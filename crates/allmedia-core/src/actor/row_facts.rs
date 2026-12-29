@@ -24,7 +24,7 @@ use crate::{
     failure::RunFailure,
     naming::{part_path, work_path},
     row_facts::{
-        Fetched, Miss, Place, SPARE, Written, is_news, is_same_host, is_there, picture_failure,
+        Fetched, Miss, Place, SPARE, Seen, Written, ask, is_news, is_same_host, picture_failure,
         picture_request, to_store,
     },
     task::Ended,
@@ -112,8 +112,10 @@ impl Actor {
     async fn watch_network(&mut self, now: Instant) {
         let mut found = None;
         while let Some(answer) = self.row_facts.look.try_join_next() {
-            found = answer.ok().flatten();
-            self.row_facts.network.looked(now, found.is_some());
+            // A look that crashed has found nobody.
+            let (server, seen) = answer.unwrap_or((String::new(), Seen::Nobody));
+            found = (seen == Seen::Answers).then_some(server);
+            self.row_facts.network.looked(now, seen != Seen::Nobody);
         }
         if self.row_facts.network.is_down() {
             let is_of_use =
@@ -144,8 +146,10 @@ impl Actor {
         if let Some(server) = self.row_facts.network.whom_to_ask(now, &servers) {
             debug!(server, "looking for the network");
             let net = self.row_facts.net.clone();
-            let ask = async move { is_there(net, &server).await.then_some(server) };
-            self.row_facts.look.spawn(ask);
+            self.row_facts.look.spawn(async move {
+                let seen = ask(net, &server).await;
+                (server, seen)
+            });
         }
     }
 
@@ -208,7 +212,9 @@ impl Actor {
 
     /// Sends on all that has waited: to the queue, where the user's schedule
     /// counts as for any other. `found` is the server that has answered,
-    /// if it was asked for this.
+    /// if it was asked for this. Not one that only takes connections: its job
+    /// can fail as if nobody were there, and if that said anything about the
+    /// network, the job would wait for it again and again.
     async fn network_is_back(&mut self, found: Option<String>) {
         for id in self.visible_where(Entry::waits_for_network) {
             let server = self.jobs.get(&id).and_then(server_of);
