@@ -6,9 +6,12 @@
 //! [`Phase::Starting`], which says to everybody else: not to be aborted, and
 //! without a control. What stops it is in [`Live`]. That is there for as long
 //! as the torrent has a task, so also while the job is complete and sends.
+//!
+//! It waits for its time in [`Torrents::held`] if it is complete, and in the
+//! queue if not: see `actor::timetable`.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -66,6 +69,8 @@ pub(super) struct Torrents {
     /// wanted, and the choices that have come since. Each has its turn, or an
     /// older one could win.
     looks: HashMap<JobId, VecDeque<FileChoice>>,
+    /// Complete torrents that go on sending when it is time for that.
+    held: HashSet<JobId>,
 }
 
 /// A torrent that has a task.
@@ -79,7 +84,7 @@ struct Live {
     /// The session has its files. Before that there is only something to say
     /// about the details.
     has_files: bool,
-    /// The user has taken the end back.
+    /// The end is taken back, by the user or because it is time again.
     again: bool,
     told: Instant,
 }
@@ -166,6 +171,7 @@ impl Torrents {
             live: HashMap::new(),
             known: HashMap::new(),
             looks: HashMap::new(),
+            held: HashSet::new(),
         }
     }
 }
@@ -239,9 +245,54 @@ impl Actor {
         self.torrents.hub.kept.tidy(jobs).await;
         if self.config.resume_on_start {
             for id in self.visible_where(Entry::is_seeding) {
-                self.run_torrent(id).await;
+                self.send(id).await;
             }
         }
+    }
+
+    // ---- the user's times --------------------------------------------------
+
+    /// Has a complete torrent send, now or when it is time.
+    async fn send(&mut self, id: JobId) {
+        if self.is_out_of_time(id) {
+            self.torrents.held.insert(id);
+        } else {
+            self.run_torrent(id).await;
+        }
+    }
+
+    /// The times have begun, or there are none any more.
+    pub(super) async fn send_again(&mut self) {
+        let held = std::mem::take(&mut self.torrents.held);
+        for id in self.visible_where(Entry::is_seeding) {
+            if !held.contains(&id) {
+                continue;
+            }
+            match self.torrents.live.get_mut(&id) {
+                // It is still stopping.
+                Some(live) => live.again = true,
+                None => self.run_torrent(id).await,
+            }
+        }
+    }
+
+    /// Stops a torrent for which it is not the time. One that downloads goes
+    /// back into the queue when it has stopped. One that is to ask its user
+    /// something gets its details, as pages are read: see `details_of`.
+    /// `false`: it is none, or does nothing.
+    pub(super) fn hold_torrent(&mut self, id: JobId) -> bool {
+        let entry = self.jobs.get(&id);
+        let Some(entry) = entry.filter(|_| self.torrents.live.contains_key(&id)) else {
+            return false;
+        };
+        let is_to_ask = entry.run.is_some() && entry.is_to_ask(&self.timetable);
+        if entry.is_seeding() {
+            self.torrents.held.insert(id);
+        }
+        if !is_to_ask {
+            self.stop_torrent(id);
+        }
+        true
     }
 
     // ---- what the user does ------------------------------------------------
@@ -340,6 +391,8 @@ impl Actor {
         if is_complete && !entry.is_seeding() || !is_complete && !entry.rec.state.can_pause() {
             return Err(CoreError::NotAllowed("this download can't be paused now"));
         }
+        self.forget_start_now(id).await;
+        let entry = self.visible_mut(id)?;
         if is_complete {
             if let Some(torrent) = &mut entry.meta.torrent {
                 torrent.seeding = Seeding::Paused;
@@ -368,14 +421,17 @@ impl Actor {
     /// `None`: this is for the rest of [`Actor::resume`] to do.
     pub(super) async fn resume_torrent(&mut self, id: JobId) -> Option<Result<(), CoreError>> {
         let settings = SeedLimit::of(self.preferences.saved());
-        let is_live = self.torrents.live.contains_key(&id);
+        let live = self.torrents.live.get(&id);
+        let is_on = live.is_some_and(|live| !*live.stop.borrow());
+        // It waits for its time, and only `start_now` changes that.
+        let is_held = self.torrents.held.contains(&id) && self.is_out_of_time(id);
         let entry = self.visible_mut(id).ok()?;
         if entry.meta.torrent.is_some() && entry.awaits_choice() {
             return Some(Err(CHOOSE_FIRST));
         }
         let seeding = entry.seeding()?;
         let torrent = entry.meta.torrent.as_mut()?;
-        if seeding == Seeding::On && is_live {
+        if seeding == Seeding::On && (is_on || is_held) {
             return Some(Err(CoreError::NotAllowed("this download isn't paused")));
         }
         // It has reached that one, and would end again at once.
@@ -393,7 +449,7 @@ impl Actor {
         match self.torrents.live.get_mut(&id) {
             // It is still stopping.
             Some(live) => live.again = true,
-            None => self.run_torrent(id).await,
+            None => self.send(id).await,
         }
         self.announce(id);
         Some(Ok(()))
@@ -864,6 +920,7 @@ impl Actor {
             told: Instant::now(),
         };
         self.torrents.live.insert(id, live);
+        self.torrents.held.remove(&id);
     }
 
     pub(super) async fn torrent_event(&mut self, event: Event) {
@@ -993,7 +1050,9 @@ impl Actor {
         }
         let info = metainfo.info();
         let settings = self.preferences.saved().clone();
+        let ask_quality = self.preferences.ask_quality();
         let is_ending = self.shutdown.is_some();
+        let is_early = self.is_out_of_time(id);
         let Some(entry) = self.jobs.get_mut(&id) else {
             return Go::Stop;
         };
@@ -1028,13 +1087,24 @@ impl Actor {
         let Some(entry) = self.jobs.get_mut(&id) else {
             return Go::Stop;
         };
-        if asks {
+        if is_early && !has_run {
+            return Go::Stop;
+        }
+        // What there was to ask is known now. Before its time it was here for
+        // nothing else.
+        entry.asked = entry.question(ask_quality);
+        entry.has_looked = true;
+        if asks || is_early {
             entry.run = None;
             entry.torrent = None;
-            entry.meta.awaiting_choice = true;
+            entry.meta.awaiting_choice = asks;
             self.torrents.live.remove(&id);
             self.save_meta(id).await;
-            self.set_state(id, JobState::Paused).await;
+            let state = match asks {
+                true => JobState::Paused,
+                false => JobState::Queued,
+            };
+            self.set_state(id, state).await;
             return Go::Wait;
         }
         self.announce(id);
@@ -1158,6 +1228,12 @@ impl Actor {
         self.save(id, Part::Progress).await;
         self.save_meta(id).await;
         self.set_state(id, JobState::Completed).await;
+        self.follow(id).await;
+        // That the user has started it was for the download.
+        self.forget_start_now(id).await;
+        if self.is_out_of_time(id) {
+            self.hold_torrent(id);
+        }
         self.schedule().await;
         self.check_shutdown().await;
     }
@@ -1213,17 +1289,22 @@ impl Actor {
                     if let Some(torrent) = torrent {
                         torrent.seeding = Seeding::Over(end);
                     }
+                    self.forget_start_now(id).await;
                     self.save_meta(id).await;
                     self.announce(id);
                 }
                 End::Failed(failure) if is_on => {
                     info!(%id, kind = ?failure.kind, "torrent failed: {failure}");
+                    // The download had ended long before, and nobody is to
+                    // hear that everything has finished because of this.
+                    let ends = std::mem::take(self.timetable.ends());
                     self.fail(id, failure).await;
+                    *self.timetable.ends() = ends;
                 }
                 _ => {
                     self.save_meta(id).await;
                     if is_on && !is_ending && live.is_some_and(|live| live.again) {
-                        self.run_torrent(id).await;
+                        self.send(id).await;
                     }
                     self.announce(id);
                 }
@@ -1262,6 +1343,7 @@ impl Actor {
         }
         let known = self.metainfo(id).await;
         self.torrents.known.remove(&id);
+        self.torrents.held.remove(&id);
         let hub = self.torrents.hub.clone();
         let info_hash = torrent.info_hash.parse::<InfoHash>().ok();
         let root = entry.root();

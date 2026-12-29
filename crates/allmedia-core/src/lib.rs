@@ -117,7 +117,8 @@
 //! - **The schedule.** Outside of its times nothing is downloaded. A job is
 //!   then [`JobState::Queued`] like any other, with [`JobDetails::scheduled`].
 //!   What runs when a time is over is paused with its progress and goes on at
-//!   the next one; what the user paused stays paused.
+//!   the next one; what the user paused stays paused. A torrent that is
+//!   complete does not send either.
 //!   [`CoreHandle::start_now`] starts a job anyway. A page that the user is to
 //!   be asked about is read at any time, so that they are asked while they
 //!   are there.
@@ -598,7 +599,8 @@ pub struct JobDetails {
     /// The job, which is [`JobState::Queued`], waits for one of the times at
     /// which the user wants downloads to run
     /// ([`settings::Values::scheduled`]). [`CoreHandle::start_now`] starts it
-    /// all the same.
+    /// all the same. Or it is a torrent that is [`JobState::Completed`], and
+    /// goes on sending then.
     pub scheduled: bool,
     /// When that time comes, in Unix milliseconds. `None` with `scheduled`:
     /// never, for the user has set no time.
@@ -675,7 +677,7 @@ pub enum CoreEvent {
     /// the core started.
     Finished {
         id: JobId,
-        /// Where its file is.
+        /// Where its file is. Of a torrent with several, their folder.
         file: PathBuf,
         /// What the user wants done with it ([`settings::Values::when_done`]).
         /// That is for the app to do.
@@ -909,6 +911,10 @@ impl CoreHandle {
     /// is not stopped any more when the time is over.
     /// [`CoreError::NotAllowed`] for one that is complete or waits for a
     /// choice.
+    ///
+    /// A torrent goes by the times again when it is complete, and stops
+    /// sending outside of them. With this it sends all the same, until it is
+    /// paused or has given enough.
     pub async fn start_now(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::StartNow(id, r)).await?
     }
