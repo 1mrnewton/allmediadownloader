@@ -202,3 +202,42 @@ fn what_somebody_has_put_into_an_empty_file_stays() {
         assert_eq!(fs::read(&path).unwrap(), MINE);
     }
 }
+
+#[test]
+fn a_file_that_has_changed_is_told_from_the_one_that_was_left() {
+    let torrent = three();
+    let folder = Folder::new();
+    let (storage, _) = open(&torrent, &folder, Selection::all(), &[]);
+    let storage = storage.unwrap();
+    for piece in [0, 1, 3] {
+        torrent.fetch(&storage, piece);
+    }
+    let state = storage.save_state().unwrap();
+    drop(storage);
+    let plain = || DiskStorage::open(folder.root(), &torrent.info, Selection::only([])).unwrap();
+    assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![]));
+    assert_eq!(plain().changed_since(b"").unwrap(), None);
+
+    // The same bytes, others in what was there, and one that is longer.
+    let path = |name: &str| folder.root().join("t").join(name);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    let change = |name: &str, change: &dyn Fn(&mut Vec<u8>)| {
+        let mut content = fs::read(path(name)).unwrap();
+        change(&mut content);
+        fs::write(path(name), content).unwrap();
+        let file = fs::File::options().write(true).open(path(name)).unwrap();
+        file.set_modified(later).unwrap();
+    };
+    change("a", &|_| ());
+    assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![0]));
+    assert!(plain().still_has(&state, 0).unwrap());
+    change("b", &|content| content[0] ^= 1);
+    change("c", &|content| content.push(0));
+    assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![0, 1, 2]));
+    for file in [1, 2] {
+        assert!(!plain().still_has(&state, file).unwrap());
+    }
+    // It has gone, which is no other file at its place.
+    fs::remove_file(path("a")).unwrap();
+    assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![1, 2]));
+}

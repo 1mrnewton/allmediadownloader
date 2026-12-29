@@ -333,6 +333,53 @@ impl DiskStorage {
         }
         Ok(found)
     }
+
+    /// The files that are there and not as they were when a state was
+    /// [saved](Self::save_state), or that somebody else had changed by then.
+    /// `None` if the bytes are no state of this torrent.
+    ///
+    /// As [`resume`](Self::resume), it is for before the first block is
+    /// written.
+    pub fn changed_since(&self, saved: &[u8]) -> Result<Option<Vec<usize>>, Error> {
+        let layout = self.pieces.layout();
+        let Some((then, ..)) = Saved::from_bytes(saved, self.info_hash, layout) else {
+            return Ok(None);
+        };
+        self.files.folder.handles.close_idle();
+        let now = self.files.stamps(&self.files.selection())?;
+        let files = 0..layout.file_count();
+        let is_changed = |file: &usize| {
+            let is_there = !matches!(now.files[*file], Stamp::Absent | Stamp::Parked);
+            is_there && !now.is_same_file(&then, *file)
+        };
+        Ok(Some(files.filter(is_changed).collect()))
+    }
+
+    /// Whether a file that has [changed](Self::changed_since) is still the
+    /// one of the state: every piece of it that was there is right, there was
+    /// one, and it is as long as it was. Reads those pieces.
+    pub fn still_has(&self, saved: &[u8], file: usize) -> Result<bool, Error> {
+        let layout = self.pieces.layout();
+        let state = Saved::from_bytes(saved, self.info_hash, layout);
+        let Some((then, known, had)) = state else {
+            return Ok(false);
+        };
+        let now = self.files.stamps(&self.files.selection())?;
+        let length = then.files[file].length();
+        if length.is_some() && length != now.files[file].length() {
+            return Ok(false);
+        }
+        let mut has_any = false;
+        for piece in layout.pieces_of(file) {
+            if known.get(piece) && had.get(piece) {
+                has_any = true;
+                if !self.verify(piece)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(has_any)
+    }
 }
 
 /// The first name in a path.
