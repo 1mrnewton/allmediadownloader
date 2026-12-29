@@ -10,11 +10,14 @@ use std::{
 use allmedia_torrent::{
     Info,
     peer::Bitfield,
-    storage::{DiskStorage, Error, Storage},
+    storage::{DiskStorage, Error, Layout, Selection, Storage},
 };
 use tracing::warn;
 
-use super::{failures, record::Marks};
+use super::{
+    failures,
+    record::{Marks, OnDisk, Origin, Origins},
+};
 use crate::Failure;
 
 /// Where the files of a torrent go.
@@ -144,44 +147,71 @@ pub(crate) fn pieces(root: &Path, info: &Info, marks: &Marks, saved: &[u8]) -> O
     }
 }
 
+/// Which files are there, and which of them have all of their `have` pieces.
+pub(crate) fn on_disk(root: &Path, info: &Info, have: Option<&Bitfield>) -> OnDisk {
+    if !root.is_dir() {
+        return OnDisk::default();
+    }
+    let layout = Layout::new(info);
+    let mut found = OnDisk::default();
+    for file in 0..layout.file_count() {
+        let Some(path) = info.safe_path(file) else {
+            continue;
+        };
+        if !exists(&root.join(path)) {
+            found.missing.push(file);
+        } else if let Some(have) = have
+            && layout.pieces_of(file).all(|piece| have.get(piece))
+        {
+            found.whole.push(file);
+        }
+    }
+    found
+}
+
 /// The files of a torrent that is removed.
 #[derive(Debug)]
 pub(crate) struct Removal {
     pub(crate) root: PathBuf,
     pub(crate) info: Info,
-    pub(crate) marks: Marks,
+    pub(crate) origins: Origins,
     pub(crate) is_apart: bool,
-    /// Complete files go too.
+    /// The user wants the files deleted.
     pub(crate) all: bool,
     /// The state of the storage at the end of the last run. `None`: nobody
-    /// knows which files are complete.
+    /// knows what has become of the files since.
     pub(crate) saved: Option<Vec<u8>>,
 }
 
 impl Removal {
-    /// Deletes the files that the torrent has made, and what is of no use to
-    /// anybody without it: files that are not complete, and the bytes of
-    /// their neighbours. Then the folders that are empty. What somebody else
-    /// has put there stays, and so do the folders it is in.
+    /// Deletes the files that the torrent has made, or else only what is of
+    /// no use to anybody without it: files that were never complete, and the
+    /// bytes of their neighbours. Then the folders that are empty.
+    ///
+    /// What somebody else has put there stays, and so do the folders it is
+    /// in. And unless all is to go, so does every file that was complete once,
+    /// and every other that is not just as the torrent has left it.
     pub(crate) fn run(self) {
         let Self { root, info, .. } = &self;
-        let storage = DiskStorage::open(root, info, self.marks.selection());
-        let side_file = storage.ok().and_then(|storage| storage.side_file());
+        // With no file selected it takes nothing out of the side file.
+        let storage = DiskStorage::open(root, info, Selection::only([])).ok();
+        let side_file = storage.as_ref().and_then(DiskStorage::side_file);
         let mut useless: Vec<PathBuf> = side_file.into_iter().collect();
-        let have = match (&self.saved, self.all) {
-            (Some(saved), false) => pieces(root, info, &self.marks, saved),
-            _ => None,
+        let in_part = match (&storage, &self.saved) {
+            (Some(storage), Some(saved)) if !self.all => storage.left_in_part(saved),
+            _ => Ok(Vec::new()),
         };
-        let layout = allmedia_torrent::storage::Layout::new(info);
-        for (file, mark) in self.marks.0.iter().enumerate() {
-            let is_useless = || {
-                let have = have.as_ref();
-                have.is_some_and(|have| !layout.pieces_of(file).all(|piece| have.get(piece)))
+        let in_part = in_part.unwrap_or_else(|e| {
+            warn!("couldn't find out which files of a torrent are unfinished: {e}");
+            Vec::new()
+        });
+        for file in 0..info.files().len() {
+            let is_useless = match self.origins.of(file) {
+                Origin::Made => self.all || in_part.contains(&file),
+                Origin::Whole => self.all,
+                Origin::Found | Origin::Unknown => false,
             };
-            if mark.is_ours()
-                && (self.all || is_useless())
-                && let Some(path) = info.safe_path(file)
-            {
+            if is_useless && let Some(path) = info.safe_path(file) {
                 useless.push(root.join(path));
             }
         }

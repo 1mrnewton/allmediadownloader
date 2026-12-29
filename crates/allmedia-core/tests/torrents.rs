@@ -456,13 +456,6 @@ async fn removal_takes_what_the_torrent_has_made() {
         completed(&core, id).await;
         id
     };
-    let is_gone = async |id: JobId| {
-        core.remove(id, true).await.unwrap();
-        // Told as gone at once; the files follow when they are closed.
-        let kept = dir.join(format!("other/torrents/{id}.torrent"));
-        wait_until("the removal", || !kept.exists()).await;
-    };
-
     let id = get(files(&[0, 2])).await;
     assert_eq!(
         files_in(&downloads).len(),
@@ -470,7 +463,7 @@ async fn removal_takes_what_the_torrent_has_made() {
         "and the bytes of a neighbour"
     );
     std::fs::write(downloads.join("Gone/more/mine.txt"), "mine").unwrap();
-    is_gone(id).await;
+    removed(&core, &dir, id, true).await;
     assert_eq!(files_in(&downloads), ["Gone/more/mine.txt"]);
 
     // The folder is somebody else's now, so the torrent has one of its own.
@@ -478,15 +471,13 @@ async fn removal_takes_what_the_torrent_has_made() {
     let dest = job(&core, id).await.dest.unwrap();
     assert_eq!(dest, downloads.join("Gone (1)/Gone"));
     assert_eq!(torrent.found_in(&downloads.join("Gone (1)")), [0, 1, 2]);
-    is_gone(id).await;
+    removed(&core, &dir, id, true).await;
     assert!(!downloads.join("Gone (1)").exists());
 
     // Without its files, what is complete stays.
     std::fs::remove_dir_all(downloads.join("Gone")).unwrap();
     let id = get(files(&[1])).await;
-    core.remove(id, false).await.unwrap();
-    let kept = dir.join(format!("other/torrents/{id}.torrent"));
-    wait_until("the removal", || !kept.exists()).await;
+    removed(&core, &dir, id, false).await;
     assert_eq!(files_in(&downloads), ["Gone/two.bin"]);
     core.shutdown().await.unwrap();
 
@@ -494,6 +485,111 @@ async fn removal_takes_what_the_torrent_has_made() {
     seeder.core.remove(seeder.id, true).await.unwrap();
     seeder.core.shutdown().await.unwrap();
     assert_eq!(torrent.found_in(&dir.join("seeder/downloads")), [0, 1, 2]);
+}
+
+/// Removes a torrent of the core in `other` below `dir`, and waits for its
+/// files to be dealt with.
+async fn removed(core: &CoreHandle, dir: &Path, id: JobId, delete_files: bool) {
+    core.remove(id, delete_files).await.unwrap();
+    // Told as gone at once; the files follow when they are closed.
+    let kept = dir.join(format!("other/torrents/{id}.torrent"));
+    wait_until("the removal", || !kept.exists()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_leaves_every_file_that_was_complete_once() {
+    let dir = temp_dir("torrent-kept");
+    // Each shares a piece with the next.
+    let names = [("a", 100_000), ("b", 100_000), ("c", 100_000), ("d", 9)];
+    let torrent = Torrent::new("Kept", &names, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let config = torrent_config(&dir.join("other"));
+    let downloads = config.download_dir.clone();
+    let all = ["Kept/a", "Kept/b", "Kept/c", "Kept/d"];
+    let second = downloads.join("Kept/b");
+    let touched = || {
+        let file = std::fs::File::options().write(true).open(&second).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(9);
+        file.set_modified(later).unwrap();
+    };
+    let longer = || {
+        let mut bytes = std::fs::read(&second).unwrap();
+        bytes.extend(b"TAG");
+        std::fs::write(&second, bytes).unwrap();
+    };
+    for (change, is_restarted) in [
+        (&touched as &dyn Fn(), false),
+        (&longer, false),
+        (&touched, true),
+        (&longer, true),
+    ] {
+        let mut core = Core::spawn(config.clone()).await.unwrap();
+        let magnet = torrent.magnet(seeder.address);
+        let id = core.add(AddRequest::new(magnet)).await.unwrap();
+        completed(&core, id).await;
+        if is_restarted {
+            core.shutdown().await.unwrap();
+            change();
+            let before = std::fs::read(&second).unwrap();
+            core = Core::spawn(config.clone()).await.unwrap();
+            if before.len() > 100_000 {
+                let (failed, _) = wait_for_failure(&core, id).await;
+                assert_eq!(problem(&failed), TorrentProblem::DataDamaged);
+            }
+            removed(&core, &dir, id, false).await;
+            assert_eq!(std::fs::read(&second).unwrap(), before);
+        } else {
+            change();
+            removed(&core, &dir, id, false).await;
+        }
+        assert_eq!(files_in(&downloads), all);
+        core.shutdown().await.unwrap();
+        std::fs::remove_dir_all(downloads.join("Kept")).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_takes_what_was_never_finished() {
+    let dir = temp_dir("torrent-unfinished");
+    let names = [("a", 90_000), ("b", 900_000), ("c", 1_100_000)];
+    let torrent = Torrent::new("Part", &names, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    for change in [false, true] {
+        let mut config = torrent_config(&dir.join("other"));
+        config.speed_limit = Some(400 * 1024);
+        let downloads = config.download_dir.clone();
+        let core = Core::spawn(config).await.unwrap();
+        let magnet = torrent.magnet(seeder.address);
+        let id = core.add(asking(magnet)).await.unwrap();
+        offered(&core, id).await;
+        let choice = Choice::Torrent {
+            files: vec![0, 1, 2],
+            folder: None,
+            sequential: true,
+            seed_limit: None,
+        };
+        core.choose(id, choice).await.unwrap();
+        let some = 90_000 + 4 * PIECE as u64;
+        wait_for(&core, id, "some of it", |j| j.downloaded >= some).await;
+        core.pause(id).await.unwrap();
+        wait_for(&core, id, "the pause", is(JobState::Paused)).await;
+        let second = downloads.join("Part/b");
+        assert!(second.exists() && !torrent.found_in_part(&downloads).contains(&1));
+        if change {
+            // Whatever that is, it is not what the torrent has left.
+            std::fs::write(&second, "mine").unwrap();
+        }
+        removed(&core, &dir, id, false).await;
+        let left: &[&str] = if change {
+            &["Part/a", "Part/b"]
+        } else {
+            &["Part/a"]
+        };
+        assert_eq!(files_in(&downloads), left);
+        core.shutdown().await.unwrap();
+        std::fs::remove_dir_all(downloads.join("Part")).unwrap();
+    }
+    seeder.core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

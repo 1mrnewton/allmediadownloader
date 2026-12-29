@@ -286,10 +286,10 @@ mod tests {
             start_now: true,
             any_time: true,
             torrent: Some(TorrentMeta {
-                files: serde_json::from_str("\"-dlnhp\"").unwrap(),
+                files: serde_json::from_str("\"-lnhp\"").unwrap(),
                 sequential: true,
                 seed_limit: Some(SeedLimit::of(&Settings::default())),
-                is_adopted: true,
+                origins: serde_json::from_str("\"-mwf\"").unwrap(),
                 is_apart: true,
                 is_open: true,
                 seeding: Seeding::Over(SeedingEnd::Ratio),

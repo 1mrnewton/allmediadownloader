@@ -36,8 +36,8 @@ use crate::{
         hub::{Hub, Wishes},
         kept::Kept,
         place::{self, Place},
-        record::{Marks, Numbers, Seeding, TorrentMeta},
-        run::{End, Event, Go, Order, Plan, Search, Shared, Step, Taken, TorrentTask},
+        record::{Marks, Numbers, Origin, Seeding, TorrentMeta},
+        run::{End, Event, Go, Last, Order, Plan, Search, Shared, Step, Taken, TorrentTask},
     },
 };
 
@@ -740,6 +740,7 @@ impl Actor {
             stop: stopped,
             orders: ordered,
             shared: shared.clone(),
+            files: None,
         };
         let task = task.spawn();
         if !only_seeds {
@@ -823,7 +824,12 @@ impl Actor {
                 self.save_meta(id).await;
                 self.announce(id);
             }
-            Step::Ended(end, numbers) => self.torrent_ended(id, end, numbers).await,
+            Step::Whole(files) => {
+                if let Some(torrent) = self.torrent_mut(id) {
+                    torrent.origins.note_whole(files);
+                }
+            }
+            Step::Ended(end, last) => self.torrent_ended(id, end, last).await,
         }
     }
 
@@ -968,7 +974,14 @@ impl Actor {
         entry.rec.filename = name.or(entry.rec.filename.take());
         entry.rec.dest = Some(place.dest);
         if let Some(torrent) = &mut entry.meta.torrent {
-            torrent.is_adopted = place.is_adopted;
+            // Nothing was there, or all that is wanted.
+            let origin = match place.is_adopted {
+                true => Origin::Found,
+                false => Origin::Made,
+            };
+            for file in torrent.files.wanted() {
+                torrent.origins.set(file, origin);
+            }
             torrent.is_apart = place.is_apart;
         }
         // The mark first: without it the files would be taken for
@@ -1012,6 +1025,7 @@ impl Actor {
         if let Some(torrent) = &mut entry.meta.torrent {
             torrent.seeding = Seeding::On;
             torrent.note(Numbers::of(&stats));
+            torrent.origins.note_whole(torrent.files.wanted());
         }
         self.save(id, Part::Progress).await;
         self.save_meta(id).await;
@@ -1020,7 +1034,7 @@ impl Actor {
         self.check_shutdown().await;
     }
 
-    async fn torrent_ended(&mut self, id: JobId, end: End, numbers: Option<Numbers>) {
+    async fn torrent_ended(&mut self, id: JobId, end: End, last: Last) {
         let live = self.torrents.live.remove(&id);
         let is_ending = self.shutdown.is_some();
         let Some(entry) = self.jobs.get_mut(&id) else {
@@ -1028,7 +1042,10 @@ impl Actor {
         };
         entry.torrent = None;
         let run = entry.run.take();
-        if let Some(numbers) = numbers {
+        if let Some(torrent) = &mut entry.meta.torrent {
+            torrent.origins.note_end(&last.files);
+        }
+        if let Some(numbers) = last.numbers {
             if let Some(torrent) = &mut entry.meta.torrent {
                 torrent.note(numbers);
                 torrent.is_open = false;
@@ -1112,11 +1129,7 @@ impl Actor {
         let hub = self.torrents.hub.clone();
         let info_hash = torrent.info_hash.parse::<InfoHash>().ok();
         let root = entry.root();
-        let marks = match torrent.is_adopted {
-            // Its files were there before.
-            true => torrent.files.none(),
-            false => torrent.files.clone(),
-        };
+        let origins = torrent.origins.clone();
         let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
         let removal = tokio::spawn(async move {
             if let Some(info_hash) = info_hash {
@@ -1128,7 +1141,7 @@ impl Actor {
                     saved: storage_state(&state, known.info_hash()).filter(|_| !is_open),
                     info: known.info().clone(),
                     root,
-                    marks,
+                    origins,
                     is_apart,
                     all: delete_files,
                 };

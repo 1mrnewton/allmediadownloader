@@ -36,11 +36,7 @@ impl SeedLimit {
 /// A file of a torrent, as the user wants it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileMark {
-    /// Not wanted, and it never was: whatever is at its place is not the
-    /// torrent's.
-    Never,
-    /// Not wanted any more. Some of it may have been written.
-    Dropped,
+    Unwanted,
     Low,
     Normal,
     High,
@@ -49,9 +45,8 @@ pub(crate) enum FileMark {
 }
 
 impl FileMark {
-    const LETTERS: [(Self, char); 6] = [
-        (Self::Never, '-'),
-        (Self::Dropped, 'd'),
+    const LETTERS: [(Self, char); 5] = [
+        (Self::Unwanted, '-'),
         (Self::Low, 'l'),
         (Self::Normal, 'n'),
         (Self::High, 'h'),
@@ -62,14 +57,9 @@ impl FileMark {
         matches!(self, Self::Low | Self::Normal | Self::High)
     }
 
-    /// Whether the torrent may have written it.
-    pub(crate) fn is_ours(self) -> bool {
-        self.is_wanted() || self == Self::Dropped
-    }
-
     pub(crate) fn priority(self) -> FilePriority {
         match self {
-            Self::Never | Self::Dropped | Self::Padding => FilePriority::Skip,
+            Self::Unwanted | Self::Padding => FilePriority::Skip,
             Self::Low => FilePriority::Low,
             Self::Normal => FilePriority::Normal,
             Self::High => FilePriority::High,
@@ -80,8 +70,7 @@ impl FileMark {
     pub(crate) fn set(self, priority: FilePriority) -> Self {
         match priority {
             _ if self == Self::Padding => self,
-            FilePriority::Skip if self.is_ours() => Self::Dropped,
-            FilePriority::Skip => Self::Never,
+            FilePriority::Skip => Self::Unwanted,
             FilePriority::Low => Self::Low,
             FilePriority::Normal => Self::Normal,
             FilePriority::High => Self::High,
@@ -108,14 +97,9 @@ impl Marks {
         let mark = |(at, mark): (usize, &FileMark)| match chosen.contains(&at) {
             _ if *mark == FileMark::Padding => FileMark::Padding,
             true => FileMark::Normal,
-            false => FileMark::Never,
+            false => FileMark::Unwanted,
         };
         Self(self.0.iter().enumerate().map(mark).collect())
-    }
-
-    /// None of them, and none of them is the torrent's.
-    pub(crate) fn none(&self) -> Self {
-        self.only(&[])
     }
 
     pub(crate) fn is_file(&self, at: usize) -> bool {
@@ -160,26 +144,122 @@ impl Marks {
     }
 }
 
+/// What the torrent has to do with what is at the place of a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Nothing, as far as anybody knows. Whatever is there is somebody else's.
+    #[default]
+    Unknown,
+    /// Nothing was there when the torrent began to write, so what is there is
+    /// the torrent's.
+    Made,
+    /// The torrent has made it, and it was complete once. From then on it is
+    /// the user's as well: it goes only if they want the files deleted.
+    Whole,
+    /// It was there and right before the torrent had it.
+    Found,
+}
+
+impl Origin {
+    const LETTERS: [(Self, char); 4] = [
+        (Self::Unknown, '-'),
+        (Self::Made, 'm'),
+        (Self::Whole, 'w'),
+        (Self::Found, 'f'),
+    ];
+}
+
+/// One for each file of the torrent, in its order. Those after the last are
+/// not known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Origins(Vec<Origin>);
+
+impl Origins {
+    pub(crate) fn of(&self, file: usize) -> Origin {
+        self.0.get(file).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn set(&mut self, file: usize, origin: Origin) {
+        if self.0.len() <= file {
+            self.0.resize(file + 1, Origin::Unknown);
+        }
+        self.0[file] = origin;
+    }
+
+    /// These files are complete now.
+    pub(crate) fn note_whole(&mut self, files: impl IntoIterator<Item = usize>) {
+        for file in files {
+            if self.of(file) == Origin::Made {
+                self.set(file, Origin::Whole);
+            }
+        }
+    }
+
+    /// How things are at the end of a run. A file that is not there was never
+    /// made, or somebody has taken it away: what comes to its place now is not
+    /// the torrent's.
+    pub(crate) fn note_end(&mut self, files: &OnDisk) {
+        self.note_whole(files.whole.iter().copied());
+        for file in &files.missing {
+            if self.of(*file) != Origin::Unknown {
+                self.set(*file, Origin::Unknown);
+            }
+        }
+    }
+}
+
+/// What there is of the files of a torrent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OnDisk {
+    /// Those with all of their pieces.
+    pub(crate) whole: Vec<usize>,
+    /// Those that aren't there. None if their folder isn't either: it can be
+    /// on a disk that is not connected.
+    pub(crate) missing: Vec<usize>,
+}
+
 /// A letter for each: a torrent can have thousands of files.
+fn write_letters<T: PartialEq, S: Serializer>(
+    known: &[(T, char)],
+    items: &[T],
+    to: S,
+) -> Result<S::Ok, S::Error> {
+    let letter = |item: &T| known.iter().find(|(known, _)| known == item);
+    let letters = items.iter().filter_map(letter).map(|(_, letter)| *letter);
+    to.collect_str(&letters.collect::<String>())
+}
+
+fn read_letters<'de, T: Copy, D: Deserializer<'de>>(
+    known: &[(T, char)],
+    from: D,
+) -> Result<Vec<T>, D::Error> {
+    let item = |letter: char| known.iter().find(|(_, known)| *known == letter);
+    let items = String::deserialize(from)?;
+    let items = items.chars().map(|letter| Some(item(letter)?.0)).collect();
+    Option::ok_or_else(items, || serde::de::Error::custom("not a mark of a file"))
+}
+
 impl Serialize for Marks {
     fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
-        let letter = |mark: &FileMark| {
-            let known = FileMark::LETTERS.iter().find(|(known, _)| known == mark);
-            known.map(|(_, letter)| *letter)
-        };
-        to.collect_str(&self.0.iter().filter_map(letter).collect::<String>())
+        write_letters(&FileMark::LETTERS, &self.0, to)
     }
 }
 
 impl<'de> Deserialize<'de> for Marks {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        let mark = |letter: char| {
-            let known = FileMark::LETTERS.iter().find(|(_, known)| *known == letter);
-            known.map(|(mark, _)| *mark)
-        };
-        let marks = String::deserialize(from)?.chars().map(mark).collect();
-        Option::<Vec<_>>::map(marks, Self)
-            .ok_or_else(|| serde::de::Error::custom("not a mark of a file"))
+        read_letters(&FileMark::LETTERS, from).map(Self)
+    }
+}
+
+impl Serialize for Origins {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        write_letters(&Origin::LETTERS, &self.0, to)
+    }
+}
+
+impl<'de> Deserialize<'de> for Origins {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        read_letters(&Origin::LETTERS, from).map(Self)
     }
 }
 
@@ -202,12 +282,11 @@ pub(crate) struct TorrentMeta {
     pub(crate) info_hash: String,
     /// Empty until it is known what is in the torrent.
     pub(crate) files: Marks,
+    /// Which of the files are the torrent's to delete.
+    pub(crate) origins: Origins,
     pub(crate) sequential: bool,
     /// `None`: as in the settings.
     pub(crate) seed_limit: Option<SeedLimit>,
-    /// Its files were there and complete when it was added, so they are not
-    /// the torrent's to delete.
-    pub(crate) is_adopted: bool,
     /// Its files are in a folder of their own, because their name was taken
     /// in the folder of the job.
     pub(crate) is_apart: bool,
@@ -275,15 +354,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_that_was_wanted_stays_the_torrents() {
-        use FileMark::{Dropped, High, Never, Normal, Padding};
-        use FilePriority as P;
-        assert_eq!(Never.set(P::Skip), Never);
-        assert_eq!(Normal.set(P::Skip), Dropped);
-        assert_eq!(Dropped.set(P::Skip), Dropped);
-        assert_eq!(Dropped.set(P::High), High);
-        assert_eq!(Padding.set(P::High), Padding);
-        assert!(!Never.is_ours() && !Padding.is_ours() && Dropped.is_ours());
+    fn what_the_torrent_has_made_is_known_until_it_is_gone() {
+        use Origin::{Found, Made, Unknown, Whole};
+        let mut origins = Origins(vec![Made, Made, Found, Whole]);
+        let known = |origins: &Origins| [0, 1, 2, 3, 4].map(|file| origins.of(file));
+        // The last two are complete, but not by the torrent's doing.
+        origins.note_whole([1, 2, 4]);
+        assert_eq!(known(&origins), [Made, Whole, Found, Whole, Unknown]);
+        origins.note_end(&OnDisk {
+            whole: vec![0, 2],
+            missing: vec![1, 2, 9],
+        });
+        assert_eq!(known(&origins), [Whole, Unknown, Unknown, Whole, Unknown]);
+        assert_eq!(origins.0.len(), 4, "nothing to say about others");
+        origins.set(5, Made);
+        let text = serde_json::to_string(&origins).unwrap();
+        assert_eq!(text, "\"w--w-m\"");
+        assert_eq!(serde_json::from_str::<Origins>(&text).unwrap(), origins);
+        assert!(serde_json::from_str::<Origins>("\"x\"").is_err());
     }
 
     #[test]
@@ -298,12 +386,12 @@ mod tests {
 
     #[test]
     fn choosing_leaves_the_padding_alone() {
-        use FileMark::{Never, Normal, Padding};
+        use FileMark::{Normal, Padding, Unwanted};
         let all = Marks(vec![Normal, Padding, Normal]);
         assert_eq!(all.count(), 2);
         assert!(all.is_file(0) && !all.is_file(1) && !all.is_file(3));
         let one = all.only(&[2]);
-        assert_eq!(one.0, [Never, Padding, Normal]);
+        assert_eq!(one.0, [Unwanted, Padding, Normal]);
         assert!(all.wants_more_than(&one) && !one.wants_more_than(&all));
         assert_eq!(one.wanted().collect::<Vec<_>>(), [2]);
     }

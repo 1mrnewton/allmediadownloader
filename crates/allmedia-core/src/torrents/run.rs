@@ -25,7 +25,7 @@ use allmedia_torrent::{
     session::{
         DetailsSearch, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState, storage_state,
     },
-    storage::DiskStorage,
+    storage::{DiskStorage, Storage},
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -39,7 +39,7 @@ use super::{
     failures,
     hub::Hub,
     place::{self, Place},
-    record::{Marks, Numbers},
+    record::{Marks, Numbers, OnDisk},
 };
 use crate::{CoreError, Failure, FailureKind, failure::CRASHED, source::raised, task::Internal};
 
@@ -78,8 +78,18 @@ pub(crate) enum Step {
     /// The files that were wanted last can't be had. These were wanted
     /// before.
     Refused(Marks),
+    /// These files are complete, whatever becomes of the others.
+    Whole(Vec<usize>),
     /// The last message.
-    Ended(End, Option<Numbers>),
+    Ended(End, Last),
+}
+
+/// How things are at the end of a run.
+#[derive(Debug, Default)]
+pub(crate) struct Last {
+    /// `None` if the session never had the files.
+    pub(crate) numbers: Option<Numbers>,
+    pub(crate) files: OnDisk,
 }
 
 /// Whether a torrent starts.
@@ -180,6 +190,17 @@ pub(crate) struct TorrentTask {
     pub(crate) stop: watch::Receiver<bool>,
     pub(crate) orders: mpsc::UnboundedReceiver<Order>,
     pub(crate) shared: Arc<Shared>,
+    /// Once it has a place for them.
+    pub(crate) files: Option<Files>,
+}
+
+/// The files of a run.
+#[derive(Clone)]
+pub(crate) struct Files {
+    root: PathBuf,
+    metainfo: Arc<Metainfo>,
+    /// As long as this is missing nothing was written.
+    storage: Option<Arc<DiskStorage>>,
 }
 
 /// A torrent that the session has with its files.
@@ -219,7 +240,7 @@ impl TorrentTask {
                 error!(%id, "the task of a torrent crashed: {e}");
                 hub.forget(info_hash).await;
                 let failure = Failure::new(FailureKind::Internal, CRASHED);
-                let step = Step::Ended(End::Failed(failure), None);
+                let step = Step::Ended(End::Failed(failure), Last::default());
                 let _ = itx.send(Internal::Torrent(Event::Run {
                     id,
                     generation,
@@ -268,7 +289,8 @@ impl TorrentTask {
                 let _ = reply.send(Ok(()));
             }
         }
-        self.tell(Step::Ended(end, numbers));
+        let files = self.look().await;
+        self.tell(Step::Ended(end, Last { numbers, files }));
     }
 
     /// Everything until the session has the torrent and its files.
@@ -290,7 +312,15 @@ impl TorrentTask {
             Some(Go::Stop) | None => return Err(STOPPED),
         };
         let (root, resume) = self.place(&metainfo, &plan).await?;
+        let mut files = Files {
+            root: root.clone(),
+            metainfo: metainfo.clone(),
+            storage: None,
+        };
+        self.files = Some(files.clone());
         let storage = self.storage(&metainfo, &plan, root, &resume).await?;
+        files.storage = Some(storage.clone());
+        self.files = Some(files);
 
         let session = self.hub.session().await?;
         let mut request = TorrentRequest::new(Metainfo::clone(&metainfo), storage.clone());
@@ -528,6 +558,19 @@ impl TorrentTask {
         if let Ok(state) = handle.resume_state().await {
             self.hub.kept.keep_resume(self.id, state).await;
         }
+        self.tell(Step::Whole(self.look().await.whole));
+    }
+
+    /// Which files are there, and which are complete.
+    async fn look(&self) -> OnDisk {
+        let Some(files) = self.files.clone() else {
+            return OnDisk::default();
+        };
+        let look = blocking(move || {
+            let have = files.storage.map(|storage| storage.have());
+            place::on_disk(&files.root, files.metainfo.info(), have.as_ref())
+        });
+        look.await.unwrap_or_default()
     }
 }
 
