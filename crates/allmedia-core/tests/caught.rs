@@ -6,18 +6,20 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use allmedia_core::{
-    AddRequest, Ask, CaughtPage, Choice, Core, CoreConfig, CoreHandle, FailureKind, Inspection,
-    JobId, JobState, JobView, Offers, Quality,
+    AddRequest, Ask, AskQuality, CaughtPage, Change, Choice, Core, CoreConfig, CoreHandle,
+    FailureKind, Inspection, JobId, JobState, JobView, Offers, Quality,
+    settings::{Category, Days, Slot, Time, read_sites, standard},
 };
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
     types::{LeftOut, LeftOutReason, MediaInfo},
 };
+use allmedia_store::{JobRecord, Store};
 use allmedia_testkit::{Page, Server, ServerConfig, body_salted, serve, serve_pages_logged};
-use support::{av::*, *};
+use support::{av::*, clock::Fed, *};
 
 const TITLE: &str = "A talk: part 1/2";
 const NAMED: &str = "A talk_ part 1_2";
@@ -372,6 +374,8 @@ impl Extractor for Reader {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_headers_of_a_caught_link_stay_on_its_origin() {
     const COOKIE: &str = "sid=t0psecret";
+    /// What the browser said to the server of the link, and to no other.
+    const SEEN: &str = "https://seen.example/";
     let cdn = serve_pages_logged(vec![
         Page::new("/7f3a.mp4", "video/mp4", "caught"),
         Page::new("/own.mp4", "video/mp4", "own"),
@@ -395,7 +399,8 @@ async fn the_headers_of_a_caught_link_stay_on_its_origin() {
     let core = Core::spawn(cfg).await.unwrap();
     let get = async |link: String, on: &str| {
         let mut request = caught(link, format!("{}{on}", pages.base));
-        request.headers = vec![("Cookie".into(), COOKIE.into())];
+        let headers = [("Cookie", COOKIE), ("Referer", SEEN), ("User-Agent", SEEN)];
+        request.headers = headers.map(|(k, v)| (k.into(), v.into())).to_vec();
         let id = core.add(request).await.unwrap();
         let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
         String::from_utf8(read(&done)).unwrap()
@@ -408,16 +413,24 @@ async fn the_headers_of_a_caught_link_stay_on_its_origin() {
         cookies
     };
     let secret = [Some(COOKIE.to_owned())];
+    let is_told = |of: Vec<allmedia_testkit::RequestRecord>| {
+        let names = ["referer", "user-agent"];
+        of.iter()
+            .any(|r| names.iter().any(|name| r.header(name) == Some(SEEN)))
+    };
 
     let link = format!("{}/7f3a.mp4", cdn.base);
     assert_eq!(get(link.clone(), "/watch/feed").await, "caught");
     assert_eq!(cookies(cdn.requests_to("/7f3a.mp4")), secret);
+    assert!(is_told(cdn.requests_to("/7f3a.mp4")));
     assert_eq!(cookies(pages.requests_to("/watch/feed")), [None]);
+    assert!(!is_told(pages.requests_to("/watch/feed")));
 
     // What the page has is the page's, wherever it is.
     assert_eq!(get(link, "/watch/post").await, "own");
     assert_eq!(cookies(pages.requests_to("/watch/post")), [None]);
     assert_eq!(cookies(cdn.requests_to("/own.mp4")), [None]);
+    assert!(!is_told(pages.requests_to("/watch/post")) && !is_told(cdn.requests_to("/own.mp4")));
 
     // On one origin they are for the page too.
     let link = format!("{}/other.mp4", pages.base);
@@ -664,4 +677,204 @@ async fn a_page_that_is_no_link_still_has_a_title() {
         assert_eq!(done.details.page_host, None, "{on}");
     }
     s.core.shutdown().await.unwrap();
+}
+
+// ---- with the user's categories and times ------------------------------------------
+
+/// Midnight in UTC, some day.
+const MIDNIGHT: i64 = 1_804_464_000;
+const HOUR: i64 = 60 * 60;
+
+impl Setup {
+    /// The same with the user's categories and times, by this clock.
+    async fn by(&mut self, clock: &Fed) {
+        self.cfg.timetable = true;
+        self.cfg.clock = Arc::new(clock.clone());
+        self.restart().await;
+    }
+
+    async fn change(&self, change: Change) {
+        self.core.change_setting(change).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_link_goes_to_the_folder_of_its_category() {
+    let mut s = Setup::new("caught-sorted").await;
+    s.by(&Fed::new(MIDNIGHT, |_| 0)).await;
+    let own = Category {
+        name: "Talks".into(),
+        sites: read_sites("talks.example").unwrap(),
+        folder: Some("Talks".into()),
+        ..Category::default()
+    };
+    // The rules for the types come first.
+    let mut categories = standard();
+    categories.push(own.clone());
+    s.change(Change::Categories(categories)).await;
+
+    let stream = serve_stream(&s.server, "/abc/", "");
+    let master = s.server.url_for("/abc/master.m3u8");
+    let list = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.64000a\"\n";
+    let list = format!("{list}{stream}\n");
+    s.server.add_body(master.path(), list.into(), "\"m\"");
+    s.server.add_body("/v/7", s.body(6), "\"6\"");
+    for (link, on, folder, file) in [
+        (master.path(), "https://blog.example/7", "Video", "mp4"),
+        (CAUGHT, "https://blog.example/7", "Video", "mp4"),
+        // Nothing tells what it is but the site of its page.
+        ("/v/7", "https://talks.example/7", "Talks", ""),
+    ] {
+        let named = match file {
+            "" => NAMED.to_owned(),
+            ext => format!("{NAMED}.{ext}"),
+        };
+        let mut request = caught(s.server.url_for(link), on);
+        request.paused = true;
+        let id = s.add(request).await;
+        let before = job(&s.core, id).await;
+        assert_eq!(before.name, NAMED, "{link}");
+        if link != CAUGHT {
+            // It is only the server that says what the other one is.
+            let expected = Some(s.downloads().join(folder));
+            assert_eq!(before.details.folder, expected, "{link}");
+            assert_eq!(before.details.category.as_deref(), Some(folder), "{link}");
+        }
+        s.core.resume(id).await.unwrap();
+        let done = s.completes(id).await;
+        assert_eq!(done.dest, Some(s.downloads().join(folder).join(named)));
+        assert_eq!(done.details.category.as_deref(), Some(folder), "{link}");
+        s.core.remove(id, true).await.unwrap();
+    }
+
+    // The site of the page counts for what its extractor found, too.
+    s.change(Change::Categories(vec![own])).await;
+    s.has_media();
+    for wants_link in [false, true] {
+        let mut request = caught(s.server.url_for(CAUGHT), "https://talks.example/watch/1");
+        request.page.as_mut().unwrap().wants_link = wants_link;
+        let id = s.add(request).await;
+        let done = s.completes(id).await;
+        assert_eq!(done.details.category.as_deref(), Some("Talks"));
+        let folder = done.dest.as_ref().unwrap().parent().unwrap().to_owned();
+        assert_eq!(folder, s.downloads().join("Talks"));
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_link_waits_for_its_time_like_any_other() {
+    let mut s = Setup::new("caught-times").await;
+    let clock = Fed::new(MIDNIGHT + 9 * HOUR, |_| 0);
+    s.by(&clock).await;
+    s.change(Change::Times(vec![Slot {
+        days: Days::EVERY,
+        start: Time::parse("20:00").unwrap(),
+        stop: Time::parse("21:00").unwrap(),
+        limit: None,
+    }]))
+    .await;
+    s.change(Change::Scheduled(true)).await;
+    s.change(Change::AskQuality(AskQuality::Playlists)).await;
+    serve_stream(&s.server, "/hls/", "");
+    let stream = "/hls/index.m3u8";
+    let evening = Some((MIDNIGHT + 20 * HOUR) * 1000);
+    let waits = |j: &JobView| {
+        j.state == JobState::Queued && j.details.scheduled && j.details.starts_at == evening
+    };
+    let add = async |ask, link, on| {
+        let request = AddRequest {
+            ask,
+            ..s.caught(link, on)
+        };
+        s.add(request).await
+    };
+
+    // Nobody is asked about this one, so nothing is read for it either.
+    let quiet = add(Ask::Never, stream, "/watch/feed").await;
+    let view = job(&s.core, quiet).await;
+    assert!(waits(&view), "{view:?}");
+    assert_eq!(view.name, NAMED);
+    assert_eq!(view.details.category.as_deref(), Some("Video"));
+    assert_eq!(s.site.extractions(), 0);
+
+    // The page has nothing, and the link has something to choose from.
+    let asked = add(Ask::Always, stream, "/watch/feed").await;
+    wait_for(&s.core, asked, "the question", |j| {
+        j.details.awaiting_choice
+    })
+    .await;
+    assert_eq!(s.site.extractions(), 1);
+    let choice = Choice::Selector("b".into());
+    s.core.choose(asked, choice).await.unwrap();
+    assert!(waits(&job(&s.core, asked).await));
+
+    // It would be asked about if it were a list. It is a file.
+    let looked_at = add(Ask::AsSet, CAUGHT, "/watch/feed").await;
+    let named = format!("{NAMED}.mp4");
+    let view = wait_for(&s.core, looked_at, "the look at it", |j| {
+        waits(j) && j.name == named
+    })
+    .await;
+    assert_eq!(view.details.category.as_deref(), Some("Video"));
+    assert_eq!(s.site.extractions(), 2);
+    assert_eq!(s.requests_to("/hls/seg1.m4s"), 0);
+    assert!(!s.downloads().exists());
+
+    // The page has a post by the evening. The two that were looked at have
+    // gone for the link, and go on with that also after a restart.
+    s.has_media();
+    s.restart().await;
+    clock.pass_to(MIDNIGHT + 20 * HOUR).await;
+    let folder = s.downloads().join("Video");
+    let done = s.completes(looked_at).await;
+    assert_eq!(done.dest.as_ref().unwrap().parent(), Some(&*folder));
+    assert!(read(&done) == s.body(2));
+    let done = s.completes(asked).await;
+    assert_eq!(movie(&read(&done)), streamed());
+    assert!(done.name.starts_with(NAMED), "{}", done.name);
+    let done = s.completes(quiet).await;
+    assert_eq!(done.name, "Sunset.mp4");
+    s.core.shutdown().await.unwrap();
+}
+
+// ---- records -------------------------------------------------------------------------
+
+/// What the version before wrote about a paused download, letter for letter:
+/// it knew nothing of pages.
+const BEFORE: &str =
+    r#"{"title":"Sunset","site":"testsite","format":{"ids":["720"],"label":"720p mp4"},"batch":1}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_without_a_page_opens_and_goes_on() {
+    let mut s = Setup::new("caught-older").await;
+    s.has_media();
+    s.core.shutdown().await.unwrap();
+    let rec = JobRecord {
+        state: JobState::Paused,
+        meta: Some(BEFORE.into()),
+        ..JobRecord::new(s.server.url_for("/watch/post"), s.downloads())
+    };
+    let id = rec.id;
+    let store = Store::open(s.cfg.database.as_deref().unwrap()).unwrap();
+    store.insert_job(rec).await.unwrap();
+    store.close().await;
+    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+    let before = job(&s.core, id).await;
+    assert_eq!(before.name, "Sunset");
+    assert_eq!(before.details.page_host, None);
+    s.core.resume(id).await.unwrap();
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "Sunset.mp4");
+    assert!(read(&done) == s.body(1));
+
+    // And one of a link without a page is still written as it was.
+    let id = s.add(AddRequest::new(s.server.url_for(CAUGHT))).await;
+    s.completes(id).await;
+    s.core.shutdown().await.unwrap();
+    let store = Store::open(s.cfg.database.as_deref().unwrap()).unwrap();
+    let written = store.list_jobs().await.unwrap();
+    let written = written.iter().find(|rec| rec.id == id).unwrap();
+    assert!(!written.meta.as_ref().unwrap().contains("caught"));
+    store.close().await;
 }
