@@ -10,7 +10,7 @@
 
 use std::{
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -26,7 +26,7 @@ use allmedia_torrent::{
     session::{
         DetailsSearch, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState, storage_state,
     },
-    storage::{DiskStorage, Storage},
+    storage::{DiskStorage, Owners, Storage},
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -39,8 +39,8 @@ use super::{
     facts::{FilePriority, SeedingEnd, TorrentTrouble, all_refuse},
     failures,
     hub::Hub,
-    place::{self, Place},
-    record::{Marks, Numbers, OnDisk, Origin},
+    place::{self, Past, Place},
+    record::{Marks, Numbers, OnDisk, Origin, Origins},
 };
 use crate::{CoreError, Failure, FailureKind, failure::CRASHED, source::raised, task::Internal};
 
@@ -61,7 +61,7 @@ pub(crate) struct FileChoice {
 /// What the disk says before other files are wanted.
 #[derive(Default)]
 pub(crate) struct Looked {
-    /// Of the files that are wanted anew.
+    /// Of the files that were to be looked at.
     pub(crate) origins: Vec<(usize, Origin)>,
     /// The pieces that are there, as far as that is known.
     pub(crate) have: Option<Bitfield>,
@@ -89,9 +89,12 @@ pub(crate) enum Step {
     Details(Arc<Metainfo>, oneshot::Sender<Go>),
     /// Where its files could go.
     Placed(Place, oneshot::Sender<Taken>),
-    /// It is about to write files that it has not written before, and this is
-    /// what was at their places.
-    Origins(Vec<(usize, Origin)>, oneshot::Sender<()>),
+    /// It is about to write, and this is what is at the places of the files.
+    Origins(Origins, oneshot::Sender<()>),
+    /// The storage has made this file. That is in the list of [`Kept`] too.
+    ///
+    /// [`Kept`]: super::kept::Kept
+    Made(usize),
     /// The session has it. `true`: with its files, and not only to ask what
     /// they are.
     Joined(TorrentHandle, bool),
@@ -131,8 +134,11 @@ pub(crate) struct Plan {
     pub(crate) upload_slots: usize,
     /// Its place, if it has one.
     pub(crate) root: Option<PathBuf>,
-    /// Wanted files of which it isn't known what is at their places in there.
-    pub(crate) unsure: Vec<usize>,
+    /// What is known about the files in there, without those that a run has
+    /// made that was cut off.
+    pub(crate) origins: Origins,
+    /// Such a run was the last.
+    pub(crate) was_cut_off: bool,
     /// Something of it was there at the end of the last run.
     pub(crate) has_begun: bool,
     pub(crate) search: Search,
@@ -336,14 +342,11 @@ impl TorrentTask {
             Some(Go::Wait) => return Err(Before::Waits),
             Some(Go::Stop) | None => return Err(STOPPED),
         };
-        let (root, resume) = self.place(&metainfo, &plan).await?;
-        if !plan.unsure.is_empty() && !self.only_seeds {
-            let (root, metainfo) = (root.clone(), metainfo.clone());
-            let (unsure, shared) = (plan.unsure.clone(), self.shared.clone());
-            let look = move || place::origins(&root, metainfo.info(), &unsure, &shared.cancel);
-            let origins = blocking(look).await??;
-            let noted = self.ask(|reply| Step::Origins(origins, reply)).await;
-            noted.ok_or(STOPPED)?;
+        let (root, resume, mut origins) = self.place(&metainfo, &plan).await?;
+        if !self.only_seeds {
+            origins = self
+                .settle(&metainfo, &plan, &root, &resume, origins)
+                .await?;
         }
         let mut files = Files {
             root: root.clone(),
@@ -351,7 +354,9 @@ impl TorrentTask {
             storage: None,
         };
         self.files = Some(files.clone());
-        let storage = self.storage(&metainfo, &plan, root, &resume).await?;
+        let storage = self
+            .storage(&metainfo, &plan, root, &resume, &origins)
+            .await?;
         files.storage = Some(storage.clone());
         self.files = Some(files);
 
@@ -438,13 +443,13 @@ impl TorrentTask {
         }
     }
 
-    /// The folder for the files, and what is known about those that are in
-    /// it.
+    /// The folder for the files, and what is known about the pieces and the
+    /// files that are in it.
     async fn place(
         &mut self,
         metainfo: &Arc<Metainfo>,
         plan: &Plan,
-    ) -> Result<(PathBuf, Vec<u8>), Before> {
+    ) -> Result<(PathBuf, Vec<u8>, Origins), Before> {
         if let Some(root) = &plan.root {
             if plan.has_begun && !root.exists() {
                 return Err(match self.only_seeds {
@@ -452,7 +457,10 @@ impl TorrentTask {
                     false => failures::folder_missing(root).into(),
                 });
             }
-            return Ok((root.clone(), self.hub.kept.resume(self.id).await));
+            let mut origins = plan.origins.clone();
+            origins.note_made(self.hub.kept.made(self.id).await);
+            let resume = self.hub.kept.resume(self.id).await;
+            return Ok((root.clone(), resume, origins));
         }
         let mut folder = plan.search.folder.clone();
         let mut others = plan.search.others.clone();
@@ -464,15 +472,49 @@ impl TorrentTask {
             });
             let place = found.await??;
             let (root, resume) = (place.root.clone(), place.resume.clone());
+            let origins = place.origins(&plan.marks);
             match self.ask(|reply| Step::Placed(place, reply)).await {
-                Some(Taken::No) => return Ok((root, resume)),
+                Some(Taken::No) => return Ok((root, resume, origins)),
                 Some(Taken::Again(search)) => Search { folder, others } = search,
                 Some(Taken::Stop) | None => return Err(STOPPED),
             }
         }
     }
 
-    /// Opens the files, without making any. For a job that is complete they
+    /// Looks at the places of all files before anything is written, and has
+    /// the actor save what is there: without that nobody would know after a
+    /// crash what is the user's.
+    async fn settle(
+        &self,
+        metainfo: &Arc<Metainfo>,
+        plan: &Plan,
+        root: &Path,
+        resume: &[u8],
+        origins: Origins,
+    ) -> Result<Origins, Before> {
+        let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
+        let (root, shared) = (root.to_owned(), self.shared.clone());
+        let past = Past {
+            origins,
+            saved: storage_state(resume, metainfo.info_hash()).unwrap_or(resume.to_vec()),
+            is_last: !plan.was_cut_off,
+        };
+        let settled = blocking(move || {
+            let info = metainfo.info();
+            let all: Vec<usize> = (0..info.files().len()).collect();
+            place::settle(&root, info, &marks, &all, &past, &shared.cancel)
+        });
+        let origins: Origins = settled.await??.into_iter().collect();
+        let noted = self
+            .ask(|reply| Step::Origins(origins.clone(), reply))
+            .await;
+        noted.ok_or(STOPPED)?;
+        self.hub.kept.forget_made(self.id).await;
+        Ok(origins)
+    }
+
+    /// Opens the files, without making any but those that get bytes out of
+    /// the side file. For a job that is complete they
     /// are looked at first: the session would download what is missing.
     async fn storage(
         &self,
@@ -480,7 +522,19 @@ impl TorrentTask {
         plan: &Plan,
         root: PathBuf,
         resume: &[u8],
+        origins: &Origins,
     ) -> Result<Arc<DiskStorage>, Before> {
+        let (id, generation) = (self.id, self.generation);
+        let (kept, itx) = (self.hub.kept.clone(), self.itx.clone());
+        let owners = Owners::new(origins.owners(), move |file| {
+            // First of all what outlives a crash.
+            kept.note_made(id, file);
+            let _ = itx.send(Internal::Torrent(Event::Run {
+                id,
+                generation,
+                step: Step::Made(file),
+            }));
+        });
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
         let resume = resume.to_vec();
         let (only_seeds, shared) = (self.only_seeds, self.shared.clone());
@@ -494,7 +548,7 @@ impl TorrentTask {
             } else if place::are_gone(&root, info, &marks) {
                 return Err(Before::Ends(End::Over(SeedingEnd::FilesGone)));
             }
-            let storage = DiskStorage::open(&root, info, marks.selection());
+            let storage = DiskStorage::open_among(&root, info, marks.selection(), owners);
             let storage = storage.map_err(|e| failures::of_storage(&e))?;
             if only_seeds {
                 let saved = storage_state(&resume, info.info_hash()).unwrap_or(resume);
@@ -606,10 +660,13 @@ impl TorrentTask {
     }
 
     async fn save(&self, handle: &TorrentHandle) {
+        // Before the state: then that says how they are for good, and any
+        // change after it is the user's.
+        let whole = self.look().await.whole;
         if let Ok(state) = handle.resume_state().await {
             self.hub.kept.keep_resume(self.id, state).await;
         }
-        self.tell(Step::Whole(self.look().await.whole));
+        self.tell(Step::Whole(whole));
     }
 
     /// Which files are there, and which are complete.

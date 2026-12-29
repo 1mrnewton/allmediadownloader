@@ -46,8 +46,8 @@ use crate::{
         failures,
         hub::{Hub, Wishes},
         kept::Kept,
-        place::{self, Place},
-        record::{Marks, Numbers, Origin, Seeding, TorrentMeta},
+        place::{self, Past, Place},
+        record::{Marks, Numbers, Origin, Origins, Seeding, TorrentMeta},
         run::{
             End, Event, FileChoice, Go, Last, Looked, Order, Plan, Search, Shared, Step, Taken,
             TorrentTask,
@@ -113,9 +113,12 @@ enum Chosen {
 struct Look {
     root: PathBuf,
     metainfo: Arc<Metainfo>,
-    /// Files that are wanted now, and of which it isn't known what is at their
-    /// places.
-    unsure: Vec<usize>,
+    /// How the files would be wanted.
+    marks: Marks,
+    /// Those whose places are to be looked at.
+    files: Vec<usize>,
+    origins: Origins,
+    is_open: bool,
 }
 
 struct Ordered {
@@ -627,11 +630,15 @@ impl Actor {
             let looked = tokio::task::spawn_blocking(move || {
                 let info = look.metainfo.info();
                 let saved = storage_state(&saved, info.info_hash()).unwrap_or_default();
-                let never = AtomicBool::new(false);
-                Ok(Looked {
-                    origins: place::origins(&look.root, info, &look.unsure, &never)?,
-                    have: place::pieces(&look.root, info, &saved),
-                })
+                let have = place::pieces(&look.root, info, &saved);
+                let past = Past {
+                    origins: look.origins,
+                    saved,
+                    is_last: !look.is_open,
+                };
+                let (root, never) = (&look.root, AtomicBool::new(false));
+                let origins = place::settle(root, info, &look.marks, &look.files, &past, &never)?;
+                Ok(Looked { origins, have })
             });
             let looked = looked.await.unwrap_or_else(|_| Err(failures::stopped()));
             let _ = itx.send(Internal::Torrent(Event::Looked(id, choice, looked)));
@@ -668,22 +675,23 @@ impl Actor {
         let wants_more = marks.wants_more_than(&torrent.files);
         if let Some(root) = root {
             let is_new = |file: &usize| {
-                let was_wanted = (torrent.files.0.get(*file)).is_some_and(|mark| mark.is_wanted());
-                !was_wanted && torrent.origins.of(*file) == Origin::Unknown
+                !torrent.files.is_wanted(*file) && torrent.origins.of(*file) == Origin::Unknown
             };
-            let mut unsure: Vec<usize> = marks.wanted().filter(is_new).collect();
+            let files: Vec<usize> = marks.wanted().filter(is_new).collect();
             let was_looked_at = |file: &usize| {
                 let origins = looked.iter().flat_map(|looked| &looked.origins);
                 origins.map(|(at, _)| at).any(|at| at == file)
             };
             // Without a run nobody else counts what there is.
             let is_unknown = looked.is_none() && !runs && (!is_complete || wants_more);
-            if is_unknown || !unsure.iter().all(was_looked_at) {
-                unsure.sort_unstable();
+            if is_unknown || !files.iter().all(was_looked_at) {
                 return Ok(Chosen::Look(Look {
                     root,
                     metainfo: known,
-                    unsure,
+                    marks,
+                    files,
+                    origins: torrent.origins.clone(),
+                    is_open: torrent.is_open,
                 }));
             }
         }
@@ -691,13 +699,9 @@ impl Actor {
         let total = marks.size(known.info());
         entry.rec.total = Some(total);
         let Looked { origins, have } = looked.unwrap_or_default();
-        // A file that is there already is found by the check of a new run.
+        // A file that is there already is found by the check of a new run,
+        // and one that is not is made by the storage.
         let is_there = origins.iter().any(|(_, origin)| *origin == Origin::Found);
-        if runs && !is_there {
-            for (file, origin) in origins {
-                torrent.origins.set(file, origin);
-            }
-        }
         if is_complete && !wants_more {
             entry.rec.downloaded = total;
         } else if !runs {
@@ -978,14 +982,15 @@ impl Actor {
             }
             Step::Origins(origins, reply) => {
                 if let Some(torrent) = self.torrent_mut(id) {
-                    for (file, origin) in origins {
-                        torrent.origins.set(file, origin);
-                    }
+                    torrent.origins = origins;
                 }
-                // First of all: without it the files would be taken for
-                // somebody else's after a crash.
                 self.save_meta(id).await;
                 let _ = reply.send(());
+            }
+            Step::Made(file) => {
+                if let Some(torrent) = self.torrent_mut(id) {
+                    torrent.origins.set(file, Origin::Made);
+                }
             }
             Step::Joined(handle, has_files) => {
                 live.handle = Some(handle);
@@ -1129,9 +1134,9 @@ impl Actor {
             return Go::Stop;
         };
         let limit = torrent.seed_limit.unwrap_or(SeedLimit::of(&settings));
-        let is_unsure = |file: &usize| torrent.origins.of(*file) == Origin::Unknown;
         Go::Start(Box::new(Plan {
-            unsure: torrent.files.wanted().filter(is_unsure).collect(),
+            origins: torrent.origins.clone(),
+            was_cut_off: torrent.is_open,
             marks: torrent.files.clone(),
             sequential: torrent.sequential,
             limit: limit.for_session(),
@@ -1173,20 +1178,11 @@ impl Actor {
         }
         let name = place.dest.file_name().map(|n| n.to_string_lossy().into());
         entry.rec.filename = name.or(entry.rec.filename.take());
-        entry.rec.dest = Some(place.dest);
         if let Some(torrent) = &mut entry.meta.torrent {
-            // Nothing was there, or all that is wanted.
-            let origin = match place.is_adopted {
-                true => Origin::Found,
-                false => Origin::Made,
-            };
-            for file in torrent.files.wanted() {
-                torrent.origins.set(file, origin);
-            }
+            torrent.origins = place.origins(&torrent.files);
             torrent.is_apart = place.is_apart;
         }
-        // The mark first: without it the files would be taken for
-        // somebody else's.
+        entry.rec.dest = Some(place.dest);
         self.save_meta(id).await;
         self.save(id, Part::Destination).await;
         self.announce(id);
@@ -1360,7 +1356,7 @@ impl Actor {
         let hub = self.torrents.hub.clone();
         let info_hash = torrent.info_hash.parse::<InfoHash>().ok();
         let root = entry.root();
-        let origins = torrent.origins.clone();
+        let mut origins = torrent.origins.clone();
         let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
         let removal = tokio::spawn(async move {
             if let Some(info_hash) = info_hash {
@@ -1368,6 +1364,7 @@ impl Actor {
             }
             if let (Some(root), Some(known)) = (root, known) {
                 let state = hub.kept.resume(id).await;
+                origins.note_made(hub.kept.made(id).await);
                 let removal = place::Removal {
                     saved: storage_state(&state, known.info_hash()).filter(|_| !is_open),
                     info: known.info().clone(),

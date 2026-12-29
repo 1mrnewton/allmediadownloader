@@ -117,6 +117,7 @@ pub(crate) fn of_session(e: &session::Error) -> Failure {
 pub(crate) fn of_storage(e: &storage::Error) -> Failure {
     use storage::Error as E;
     let problem = match e {
+        E::InTheWay(path) => return in_the_way(path),
         E::DiskFull(_) => DiskProblem::Full { room: None },
         E::NoPermission(_) => DiskProblem::NoPermission,
         E::Missing(_) => DiskProblem::MissingFolder,

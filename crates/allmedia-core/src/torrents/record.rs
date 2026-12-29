@@ -4,7 +4,11 @@ use std::time::Duration;
 
 use allmedia_settings::{RatioLimit, TimeLimit, Values};
 use allmedia_torrent::{
-    Info, InfoHash, peer::Bitfield, picker::Priority, session, storage::Selection,
+    Info, InfoHash,
+    peer::Bitfield,
+    picker::Priority,
+    session,
+    storage::{Owner, Selection},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -114,6 +118,10 @@ impl Marks {
         self.0.iter().filter(is_file).count()
     }
 
+    pub(crate) fn is_wanted(&self, at: usize) -> bool {
+        self.0.get(at).is_some_and(|mark| mark.is_wanted())
+    }
+
     pub(crate) fn wanted(&self) -> impl Iterator<Item = usize> {
         let marks = self.0.iter().enumerate();
         marks.filter_map(|(at, mark)| mark.is_wanted().then_some(at))
@@ -152,8 +160,8 @@ pub(crate) enum Origin {
     /// Nothing, as far as anybody knows. Whatever is there is somebody else's.
     #[default]
     Unknown,
-    /// Nothing was there when the torrent began to write, so what is there is
-    /// the torrent's.
+    /// The storage has made it, where nothing was. That a file is wanted and
+    /// its place is free is not enough: somebody else can be the first.
     Made,
     /// The torrent has made it, and it was complete once. From then on it is
     /// the user's as well: it goes only if they want the files deleted.
@@ -188,6 +196,23 @@ impl Origins {
         self.0[file] = origin;
     }
 
+    pub(crate) fn note_made(&mut self, files: impl IntoIterator<Item = usize>) {
+        for file in files {
+            if self.of(file) == Origin::Unknown {
+                self.set(file, Origin::Made);
+            }
+        }
+    }
+
+    /// What the storage may do with the files.
+    pub(crate) fn owners(&self) -> impl Iterator<Item = Owner> {
+        self.0.iter().map(|origin| match origin {
+            Origin::Unknown => Owner::Unknown,
+            Origin::Made | Origin::Whole => Owner::Torrent,
+            Origin::Found => Owner::User,
+        })
+    }
+
     /// These files are complete now.
     pub(crate) fn note_whole(&mut self, files: impl IntoIterator<Item = usize>) {
         for file in files {
@@ -207,6 +232,16 @@ impl Origins {
                 self.set(*file, Origin::Unknown);
             }
         }
+    }
+}
+
+impl FromIterator<(usize, Origin)> for Origins {
+    fn from_iter<T: IntoIterator<Item = (usize, Origin)>>(files: T) -> Self {
+        let mut origins = Self::default();
+        for (file, origin) in files {
+            origins.set(file, origin);
+        }
+        origins
     }
 }
 

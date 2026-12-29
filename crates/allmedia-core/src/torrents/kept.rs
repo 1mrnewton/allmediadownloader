@@ -3,15 +3,18 @@
 //!
 //! In the folder `torrents` next to the database are, for each job, its
 //! torrent file (`<job>.torrent`) and what the session had to say about the
-//! pieces on the disk when it was last asked (`<job>.resume`). `dht.nodes`
-//! is for all of them.
+//! pieces on the disk when it was last asked (`<job>.resume`). While it runs
+//! there is also a list of the files that it has made (`<job>.made`): after a
+//! crash nothing else tells them from those of the user. `dht.nodes` is for
+//! all of them.
 //!
 //! A core without a database keeps it in memory.
 
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -23,6 +26,7 @@ use tracing::warn;
 const FOLDER: &str = "torrents";
 const METAINFO: &str = "torrent";
 const RESUME: &str = "resume";
+const MADE: &str = "made";
 const DHT: &str = "dht.nodes";
 
 /// Clones share it.
@@ -64,6 +68,31 @@ impl Kept {
         self.write(file(id, RESUME), state).await;
     }
 
+    /// Adds a file of the torrent to those that it has made. Waits for the
+    /// disk.
+    pub(crate) fn note_made(&self, id: JobId, made: usize) {
+        if let Err(e) = self
+            .0
+            .append(&file(id, MADE), format!("{made}\n").as_bytes())
+        {
+            warn!(%id, "couldn't save that file {made} of the torrent was made: {e}");
+        }
+    }
+
+    pub(crate) async fn made(&self, id: JobId) -> Vec<usize> {
+        let bytes = self.read(file(id, MADE)).await.unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        // One that was cut off has no end.
+        let lines = text.split_inclusive('\n');
+        let lines = lines.filter_map(|line| line.strip_suffix('\n'));
+        lines.filter_map(|line| line.parse().ok()).collect()
+    }
+
+    /// The files are saved with the job now.
+    pub(crate) async fn forget_made(&self, id: JobId) {
+        self.with(move |place| place.remove(&file(id, MADE))).await;
+    }
+
     pub(crate) async fn dht(&self) -> Option<Vec<u8>> {
         self.read(DHT.to_owned()).await
     }
@@ -74,7 +103,7 @@ impl Kept {
 
     pub(crate) async fn forget(&self, id: JobId) {
         self.with(move |place| {
-            for kind in [METAINFO, RESUME] {
+            for kind in [METAINFO, RESUME, MADE] {
                 place.remove(&file(id, kind));
             }
         })
@@ -149,6 +178,22 @@ impl Place {
         }
     }
 
+    fn append(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Folder(folder) => {
+                fs::create_dir_all(folder)?;
+                let mut file = fs::File::options();
+                let mut file = file.append(true).create(true).open(folder.join(name))?;
+                file.write_all(bytes)
+            }
+            Self::Memory(files) => {
+                let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
+                files.entry(name.to_owned()).or_default().extend(bytes);
+                Ok(())
+            }
+        }
+    }
+
     fn remove(&self, name: &str) {
         match self {
             Self::Folder(folder) => remove_quietly(&folder.join(name)),
@@ -170,7 +215,7 @@ impl Place {
             let of = path.file_stem().and_then(OsStr::to_str);
             let of = of.and_then(|stem| stem.parse::<JobId>().ok());
             let is_useless = match kind {
-                Some(METAINFO | RESUME) => of.is_some_and(|id| !jobs.contains(&id)),
+                Some(METAINFO | RESUME | MADE) => of.is_some_and(|id| !jobs.contains(&id)),
                 Some("new") => true,
                 _ => false,
             };
@@ -217,6 +262,27 @@ mod tests {
         kept.forget(one).await;
         let left = fs::read_dir(dir.join(FOLDER)).unwrap().count();
         assert_eq!(left, 1);
+    }
+
+    #[tokio::test]
+    async fn the_files_that_a_torrent_has_made_are_listed_one_by_one() {
+        let dir = TestDir::new("made");
+        for kept in [Kept::new(Some(&dir.join("jobs.sqlite3"))), Kept::new(None)] {
+            let id = JobId::new();
+            assert!(kept.made(id).await.is_empty());
+            kept.note_made(id, 12);
+            kept.note_made(id, 0);
+            kept.tidy(HashSet::from([id])).await;
+            assert_eq!(kept.made(id).await, [12, 0]);
+            // The app was cut off in the middle of a number.
+            kept.0.append(&file(id, MADE), b"34").unwrap();
+            assert_eq!(kept.made(id).await, [12, 0]);
+            kept.forget_made(id).await;
+            assert!(kept.made(id).await.is_empty());
+            kept.note_made(id, 1);
+            kept.forget(id).await;
+            assert!(kept.made(id).await.is_empty());
+        }
     }
 
     #[tokio::test]

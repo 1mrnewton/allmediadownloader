@@ -707,6 +707,166 @@ async fn a_file_that_came_while_the_torrent_was_paused_stays() {
     seeder.core.shutdown().await.unwrap();
 }
 
+/// Puts a file there as a download from elsewhere does: it is another file,
+/// and not other bytes in the one that was there.
+fn put(dir: &Path, path: &Path, content: &[u8]) {
+    let new = dir.join("new");
+    std::fs::write(&new, content).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::rename(new, path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_comes_before_the_torrent_has_made_its_own_is_not_deleted() {
+    let dir = temp_dir("torrent-first");
+    let config = torrent_config(&dir.join("other"));
+    let downloads = config.download_dir.clone();
+    let core = Core::spawn(config).await.unwrap();
+    let film = Torrent::single("Film.mkv", 200_000);
+    let folder = three("Season");
+    for torrent in [&film, &folder] {
+        let (path, right) = &torrent.files[0];
+        let place = downloads.join(path);
+        for (content, is_paused, delete_files) in [
+            (&right[..], false, false),
+            (b"mine", false, false),
+            (right, true, false),
+            (b"mine", true, false),
+            (right, false, true),
+            (b"mine", true, true),
+        ] {
+            // Nobody has it, so it stands there without a byte.
+            let request = AddRequest::torrent(torrent.bytes());
+            let id = core.add(request).await.unwrap();
+            wait_for(&core, id, "it to run", is(JobState::Downloading)).await;
+            put(&dir, &place, content);
+            if is_paused {
+                core.pause(id).await.unwrap();
+                wait_for(&core, id, "the pause", is(JobState::Paused)).await;
+            }
+            removed(&core, &dir, id, delete_files).await;
+            assert_eq!(files_in(&downloads).len(), 1);
+            assert_eq!(std::fs::read(&place).unwrap(), content);
+            std::fs::remove_file(&place).unwrap();
+            let _ = std::fs::remove_dir(downloads.join("Season"));
+        }
+    }
+
+    // The right one is what the torrent has looked for, and still the user's.
+    let place = downloads.join("Film.mkv");
+    let request = AddRequest::torrent(film.bytes());
+    let id = core.add(request).await.unwrap();
+    wait_for(&core, id, "it to run", is(JobState::Downloading)).await;
+    put(&dir, &place, &film.files[0].1);
+    core.pause(id).await.unwrap();
+    wait_for(&core, id, "the pause", is(JobState::Paused)).await;
+    core.resume(id).await.unwrap();
+    completed(&core, id).await;
+    removed(&core, &dir, id, true).await;
+    assert_eq!(film.found_in(&downloads), [0]);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_comes_before_the_torrent_has_made_its_own_is_not_written_over() {
+    let dir = temp_dir("torrent-second");
+    let tracker = Tracker::new().await;
+    // The last begins where a piece does, and is to come last.
+    let names = [("a", 100_000), ("b", 30 * PIECE - 100_000), ("c", 300_000)];
+    let torrent = Torrent::new("Second", &names, &[&tracker.link]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let mut config = torrent_config(&dir.join("other"));
+    config.speed_limit = Some(400 * 1024);
+    let mine = config.download_dir.join("Second/c");
+    let mut core = Core::spawn(config.clone()).await.unwrap();
+    let request = AddRequest::torrent(torrent.bytes());
+    let id = core.add(request).await.unwrap();
+    wait_for(&core, id, "it to run", is(JobState::Downloading)).await;
+    let refused = async |core: &CoreHandle| {
+        let (failed, words) = wait_for_failure(core, id).await;
+        assert!(words.contains("there is a file"), "{words}");
+        assert!(words.contains("Second"), "{words}");
+        assert_eq!(std::fs::read(&mine).unwrap(), b"thirteen byte");
+        failed
+    };
+
+    // Between two runs of one core, and of two.
+    put(&dir, &mine, b"thirteen byte");
+    core.pause(id).await.unwrap();
+    wait_for(&core, id, "the pause", is(JobState::Paused)).await;
+    tracker.names(seeder.address);
+    for is_restarted in [false, true] {
+        if is_restarted {
+            core.shutdown().await.unwrap();
+            core = Core::spawn(config.clone()).await.unwrap();
+        }
+        core.resume(id).await.unwrap();
+        assert_eq!(refused(&core).await.downloaded, 0);
+    }
+
+    // While it runs, and has others to write first.
+    std::fs::remove_file(&mine).unwrap();
+    let low = vec![(2, FilePriority::Low)];
+    core.set_files(id, low).await.unwrap();
+    core.resume(id).await.unwrap();
+    let some = 3 * PIECE as u64;
+    wait_for(&core, id, "some of it", |j| j.downloaded >= some).await;
+    put(&dir, &mine, b"thirteen byte");
+    assert!(refused(&core).await.downloaded > 0);
+
+    // Without that file it goes on, and removal takes only its own.
+    let skip = vec![(2, FilePriority::Skip)];
+    core.set_files(id, skip).await.unwrap();
+    core.resume(id).await.unwrap();
+    completed(&core, id).await;
+    assert_eq!(torrent.found_in_part(&config.download_dir), [0, 1]);
+    removed(&core, &dir, id, true).await;
+    assert_eq!(files_in(&config.download_dir), ["Second/c"]);
+    assert_eq!(std::fs::read(&mine).unwrap(), b"thirteen byte");
+    core.shutdown().await.unwrap();
+    seeder.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_takes_the_place_of_an_unfinished_one_stays() {
+    let dir = temp_dir("torrent-swapped");
+    let torrent = Torrent::single("Film.mkv", 2_000_000);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let right = &torrent.files[0].1;
+    let mut wrong = right.clone();
+    // In a piece that comes first.
+    wrong[9] ^= 1;
+    for (content, is_paused, delete_files) in [
+        (&right[..], false, false),
+        (&wrong, false, false),
+        (b"mine", false, false),
+        (right, true, false),
+        (&wrong, true, true),
+        (b"mine", true, true),
+        (b"mine", false, true),
+    ] {
+        let (config, core, id) = begun(&dir, &torrent, &seeder).await;
+        let place = config.download_dir.join("Film.mkv");
+        assert!(place.exists());
+        core.set_sequential(id, true).await.unwrap();
+        if is_paused {
+            core.pause(id).await.unwrap();
+            wait_for(&core, id, "the pause", is(JobState::Paused)).await;
+        }
+        put(&dir, &place, content);
+        if is_paused && content != right {
+            core.resume(id).await.unwrap();
+            let (_, words) = wait_for_failure(&core, id).await;
+            assert!(words.contains("there is a file"), "{words}");
+        }
+        removed(&core, &dir, id, delete_files).await;
+        assert_eq!(std::fs::read(&place).unwrap(), content);
+        core.shutdown().await.unwrap();
+        std::fs::remove_file(&place).unwrap();
+    }
+    seeder.core.shutdown().await.unwrap();
+}
+
 /// So slow that whoever has it wants more for longer than the test takes.
 #[derive(Debug)]
 struct Crawl;
