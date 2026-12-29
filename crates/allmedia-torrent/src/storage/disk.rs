@@ -416,7 +416,9 @@ impl Storage for DiskStorage {
     }
 
     fn verify(&self, piece: u32) -> Result<bool, Error> {
-        self.pieces.verify(&self.files, piece)
+        let is_good = self.pieces.verify(&self.files, piece)?;
+        self.files.look_at_places(self.layout(), piece, is_good)?;
+        Ok(is_good)
     }
 
     fn check(
@@ -500,6 +502,32 @@ impl Disk {
     fn cut_to_length(&self, file: usize, opened: &File) -> std::io::Result<()> {
         if opened.metadata()?.len() > self.lengths[file] {
             opened.set_len(self.lengths[file])?;
+        }
+        Ok(())
+    }
+
+    /// Fails if somebody has put another file at the place of one that this
+    /// piece is in. As long as that is open here nothing else tells: the bytes
+    /// go to the one that has lost its place.
+    fn look_at_places(&self, layout: &Layout, piece: u32, is_good: bool) -> Result<(), Error> {
+        let Some(watch) = &self.watch else {
+            return Ok(());
+        };
+        for span in layout.spans(piece, 0..u64::MAX) {
+            let file = span.file;
+            if span.is_empty() || self.parked_in(file).is_some() {
+                continue;
+            }
+            let path = self.path(file);
+            let Some(found) = self.folder.root.look(path)? else {
+                continue;
+            };
+            // Nobody writes to a file of the user's here. If it is not right
+            // any more, the piece never is.
+            let is_known = || is_good || watch.owner(file) != Owner::User;
+            if watch.is_replaced(file, &found) || !is_known() && watch.is_other(file, found) {
+                return Err(Error::InTheWay(self.folder.root.full(path)));
+            }
         }
         Ok(())
     }

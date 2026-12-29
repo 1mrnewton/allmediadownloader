@@ -148,6 +148,20 @@ fn a_right_file_of_the_user_is_read_and_never_written_to() {
         (fs::read(&path).unwrap(), after),
         (torrent.files[0].clone(), before)
     );
+
+    // It changes while a piece that it is in is still to come: no peer can
+    // send one that is right with this.
+    fs::remove_file(folder.root().join("t/b")).unwrap();
+    let (storage, _) = open(&torrent, &folder, Selection::all(), &owners);
+    let storage = storage.unwrap();
+    let mut content = torrent.files[0].clone();
+    content.push(0);
+    content[20 * KIB] ^= 1;
+    fs::write(&path, &content).unwrap();
+    let block = torrent.blocks(1)[0];
+    storage.write_block(block, torrent.data_of(block)).unwrap();
+    is_in_the_way(storage.verify(1).map(|_| ()), &path);
+    assert_eq!(fs::read(&path).unwrap(), content);
 }
 
 #[test]
@@ -175,6 +189,16 @@ fn a_file_that_takes_the_place_of_the_torrents_is_not_written_to() {
     assert_eq!(fs::read(&path).unwrap(), MINE);
     // The others go on.
     torrent.fetch(&storage, 1);
+
+    // It is open here, so the bytes go to the one that is gone.
+    #[cfg(unix)]
+    {
+        let path = put(&folder, "b", MINE);
+        let block = torrent.blocks(2)[0];
+        storage.write_block(block, torrent.data_of(block)).unwrap();
+        is_in_the_way(storage.verify(2).map(|_| ()), &path);
+        assert_eq!(fs::read(&path).unwrap(), MINE);
+    }
 }
 
 #[test]

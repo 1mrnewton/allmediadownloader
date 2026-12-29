@@ -133,29 +133,44 @@ impl Watch {
     /// The time alone says little: a disk in the network can set it later.
     pub(super) fn look(&self, file: usize, opened: &File, path: &Path) -> Result<(), Error> {
         let found = opened.metadata().map_err(|error| Error::io(path, error))?;
-        let (length, now) = (found.len(), Left::of(found));
-        let Some(left) = self.lock()[file].1 else {
-            return Ok(());
-        };
-        let is_same = now.id == left.id && left.stamp.length() == Some(length);
-        if now.stamp != left.stamp && !is_same {
+        if self.is_other(file, found) {
             return Err(Error::InTheWay(path.to_owned()));
         }
         Ok(())
     }
 
-    /// What to save about this file, where the disk says `now`: if somebody
-    /// else has changed it, then only that it is there.
+    /// Whether `found`, which is at the place of a file, is another than the
+    /// one that the storage has open or has left there, as far as the system
+    /// tells them apart. Others may be writing to it.
+    pub(super) fn is_replaced(&self, file: usize, found: &Metadata) -> bool {
+        let left = self.lock()[file].1.and_then(|left| left.id);
+        left.is_some() && left != id(found)
+    }
+
+    /// Whether `found`, which is at the place of a file, is certainly not as
+    /// the storage has left that. Nobody may be writing to it.
+    pub(super) fn is_other(&self, file: usize, found: Metadata) -> bool {
+        let (length, now) = (found.len(), Left::of(found));
+        self.lock()[file].1.is_some_and(|left| {
+            let is_same = now.id == left.id && left.stamp.length() == Some(length);
+            now.stamp != left.stamp && !is_same
+        })
+    }
+
+    /// What to save about this file, where the disk says `now`: if that is
+    /// not how the storage knows it, then only that it is there.
     pub(super) fn stamp(&self, file: usize, now: Stamp) -> Stamp {
-        let (owner, left) = self.lock()[file];
+        let left = self.lock()[file].1.map(|left| left.stamp);
+        // On Windows the time is brought up to date when a file is closed, so
+        // it is later than that of the last byte.
         let is_left = match left {
-            _ if owner == Owner::Unknown || now == Stamp::Absent => true,
-            // The time is brought up to date when a file is closed, so here
-            // it is later than that of the last byte.
-            Some(left) if cfg!(windows) => left.stamp.length() == now.length(),
-            Some(left) => left.stamp == now,
-            None => true,
+            Some(left) if cfg!(windows) => left.length() == now.length(),
+            left => left == Some(now),
         };
-        if is_left { now } else { Stamp::Timeless }
+        if is_left || now == Stamp::Absent {
+            now
+        } else {
+            Stamp::Timeless
+        }
     }
 }
