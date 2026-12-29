@@ -403,7 +403,8 @@ const SLOW: Duration = Duration::from_secs(3);
 /// How many times [`SLOW`] a download waits for that sync.
 const PATIENCE: u32 = 20;
 
-/// How long a disk may take to say whether the partial file is there.
+/// How long a disk has to say whether the partial file is there, until the
+/// next time.
 const LOOK: Duration = Duration::from_secs(1);
 
 /// A connection writes what it has received at least this often, however
@@ -1059,19 +1060,23 @@ fn rest_after(took: Duration, every: Duration) -> Duration {
 /// when there is no use in it any more.
 ///
 /// A disk that takes its time but has the partial file is slow, and what was
-/// written to it counts. One that has gone or doesn't answer has what was
-/// synced before.
+/// written to it counts. One that has gone has what was synced before. One
+/// that doesn't answer may be either: some let nobody look at a file while it
+/// is synced.
 async fn patience(shared: Arc<Shared>, file: PartFile) {
     stopped(&mut shared.signal.subscribe()).await;
+    let mut asked = None;
     for _ in 0..PATIENCE {
         tokio::time::sleep(SLOW).await;
-        let file = file.clone();
-        let look = tokio::task::spawn_blocking(move || file.is_in_place());
-        if !matches!(tokio::time::timeout(LOOK, look).await, Ok(Ok(true))) {
-            shared.synced.distrust();
-            return;
+        let mut look = asked.take().unwrap_or_else(|| {
+            let file = file.clone();
+            tokio::task::spawn_blocking(move || file.is_in_place())
+        });
+        match tokio::time::timeout(LOOK, &mut look).await {
+            Ok(Ok(true)) => shared.synced.trust(),
+            Ok(_) => return shared.synced.distrust(),
+            Err(_) => asked = Some(look),
         }
-        shared.synced.trust();
     }
 }
 
