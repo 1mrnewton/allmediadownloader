@@ -418,6 +418,11 @@ impl FormatSheet {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn folder(&self) -> &std::path::Path {
+        &self.folder
+    }
+
     /// The user has picked this folder.
     pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.folder = folder;

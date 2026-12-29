@@ -291,7 +291,7 @@ impl Screen<'_> {
 
     /// Adds links of the site as one command line does. No page is read
     /// before the window knows of all of them. Then all are but the silent.
-    fn add_together(&mut self, site: &Site, videos: &[&str], silent: &[&'static str]) {
+    pub(super) fn add_together(&mut self, site: &Site, videos: &[&str], silent: &[&'static str]) {
         self.view.update(self.cx, |view, _| {
             view.choosing.questions.take_all_together();
         });
@@ -339,7 +339,7 @@ impl Screen<'_> {
 
     /// The sheet for links that were added together. Returns the names of
     /// their videos as well.
-    fn until_shared(&mut self, count: usize) -> (Entity<FormatSheet>, Vec<String>) {
+    pub(super) fn until_shared(&mut self, count: usize) -> (Entity<FormatSheet>, Vec<String>) {
         let sheet = self.until_some_sheet();
         assert_eq!(self.sheet_title(), None);
         let (heading, names) = sheet.read_with(self.cx, |sheet, _| {

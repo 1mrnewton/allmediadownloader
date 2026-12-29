@@ -19,6 +19,7 @@ use crate::{
     quit::{LastSave, QUIT_WAIT},
     settings::{Ffmpeg, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
     settings_window::{self, Setup},
+    sheet::FormatSheet,
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
 };
 
@@ -711,6 +712,43 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     close_folder(&shut, 0o755);
 }
 
+/// A file that goes by its category goes to that one's place in the folder
+/// that is chosen now.
+#[cfg(unix)]
+#[gpui::test]
+fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
+    let ground = Ground::new("set-category-folder");
+    let config = config(&ground);
+    let shut = ground.folders.0.downloads.clone();
+    let good = ground.folders.0.data.join("good");
+    fs::create_dir_all(&good).unwrap();
+    close_folder(&shut, 0o555);
+    let mut desk = start(ground, config, cx);
+    let song = desk.screen.server.add_file("/song.mp3", 3000, "\"v1\"");
+    let link = desk.screen.server.url_for("/song.mp3");
+    let id = wait(desk.screen.core().add(AddRequest::new(link))).unwrap();
+    let is_failed = |view: &MainView| {
+        let row = view.list.get(id);
+        row.is_some_and(|row| row.failure_message("").is_some())
+    };
+    desk.screen.until("the failure", is_failed);
+    // The folder is another one than that for downloads, and yet none that
+    // files like it have left.
+    assert!(desk.screen.read(|view| view.stuck(id).is_none()));
+
+    let core = desk.screen.core();
+    wait(core.change_setting(Change::SaveTo(Some(good.clone())))).unwrap();
+    desk.screen.until("the folder", |view| {
+        view.folder == *good && !view.folder_blocked
+    });
+    desk.screen.click("retry song.mp3");
+    assert!(desk.screen.file(id) == *song);
+    let dest = |view: &MainView| view.list.get(id).unwrap().job.dest.clone();
+    let audio = good.join("Audio").join("song.mp3");
+    assert_eq!(desk.screen.read(dest), Some(audio));
+    close_folder(&shut, 0o755);
+}
+
 /// Its file can't move, so the settings are no way out for it.
 #[cfg(unix)]
 #[gpui::test]
@@ -748,7 +786,8 @@ fn a_download_that_has_begun_says_that_it_stays_in_its_folder(cx: &mut TestAppCo
     desk.screen.focus_list();
     desk.screen.keys("space");
     let sentence = says(&mut desk);
-    let way_out = "/downloads any more. Make it writable, or add the link again.";
+    assert!(sentence.starts_with("The download stays in "), "{sentence}");
+    let way_out = "/downloads. Make the folder writable, or add the link again.";
     assert!(sentence.ends_with(way_out), "{sentence}");
     assert!(desk.screen.told().is_empty(), "the row has said it");
 
@@ -757,11 +796,7 @@ fn a_download_that_has_begun_says_that_it_stays_in_its_folder(cx: &mut TestAppCo
     set(&desk, Change::SaveTo(Some(good.clone())));
     desk.screen.until("the folder", |view| view.folder == *good);
     desk.screen.click("retry big.bin");
-    let end = Instant::now() + PATIENCE;
-    while desk.screen.told() != [words::stay_in_folder(1)] {
-        assert!(Instant::now() < end, "timed out waiting for the toast");
-        desk.screen.a_while();
-    }
+    desk.until_told(&words::stay_in_folder(1));
     assert_eq!(says(&mut desk), sentence);
     assert_eq!(fs::read_dir(&good).unwrap().count(), 0);
 
@@ -784,24 +819,14 @@ fn a_quality_for_from_now_on_needs_no_more_sheet(cx: &mut TestAppContext) {
     let config = site.config(&ground);
     let mut desk = start(ground, config, cx);
     // For the toast to stand still.
-    wait(
-        desk.screen
-            .core()
-            .change_setting(Change::ReduceMotion(true)),
-    )
-    .unwrap();
+    desk.move_less();
     desk.screen.paste("talk");
     desk.screen.until_sheet("talk");
     let id = desk.screen.until_waits("talk");
     // 720p, and past the table's button to the box.
     desk.screen.keys("down tab tab space enter");
     assert!(desk.screen.file(id) == *mid);
-    let text = "Quality saved. Single videos now start at once.";
-    let end = Instant::now() + PATIENCE;
-    while desk.screen.told() != [text] {
-        assert!(Instant::now() < end, "timed out waiting for the toast");
-        desk.screen.a_while();
-    }
+    desk.until_told("Quality saved. Single videos now start at once.");
     let now = desk.settings();
     assert_eq!(now.default_quality, Quality::UpTo(720));
     assert_eq!(now.ask_quality, AskQuality::Playlists);
@@ -843,13 +868,53 @@ fn a_sheet_can_send_its_file_to_another_folder(cx: &mut TestAppContext) {
     // Past the table's button and the box to the folder's, and back.
     desk.screen.keys("tab tab tab space");
     desk.screen.keys("shift-tab shift-tab shift-tab enter");
-    desk.screen.file(id);
-    let dest = |view: &MainView| view.list.get(id).unwrap().job.dest.clone();
-    assert_eq!(desk.screen.read(dest).unwrap().parent(), Some(&*other));
+    assert_eq!(desk.folder_of(id), other);
     assert_eq!(desk.settings().save_to, None, "only this one");
 }
 
 // ---- ffmpeg ---------------------------------------------------------------------
+
+type Pickers = Rc<RefCell<Vec<oneshot::Sender<PathBuf>>>>;
+
+impl Desk<'_> {
+    /// Pickers that answer when the test says so, the last one last.
+    fn late_pickers(&mut self) -> Pickers {
+        let pickers = Pickers::default();
+        let pick_path: PickPath = Rc::new({
+            let pickers = pickers.clone();
+            move |_, _, cx| {
+                let (answer, picked) = oneshot::channel();
+                pickers.borrow_mut().push(answer);
+                cx.spawn(async move |_| picked.await.ok())
+            }
+        });
+        let view = self.screen.view.clone();
+        view.update(self.screen.cx, |view, _| view.pick_path = pick_path);
+        pickers
+    }
+
+    /// Has a sheet go at once.
+    fn move_less(&mut self) {
+        let core = self.screen.core();
+        wait(core.change_setting(Change::ReduceMotion(true))).unwrap();
+        self.until_set("less motion", |now| now.reduce_motion);
+    }
+
+    fn folder_of(&mut self, id: JobId) -> PathBuf {
+        self.screen.file(id);
+        let dest = |view: &MainView| view.list.get(id).unwrap().job.dest.clone();
+        let dest = self.screen.read(dest).unwrap();
+        dest.parent().unwrap().to_owned()
+    }
+
+    fn until_told(&mut self, text: &str) {
+        let end = Instant::now() + PATIENCE;
+        while self.screen.told() != [text] {
+            assert!(Instant::now() < end, "timed out waiting for the toast");
+            self.screen.a_while();
+        }
+    }
+}
 
 /// The system's picker is a window beside the app's: a sheet can be closed
 /// under it, and the next one opened.
@@ -859,23 +924,8 @@ fn a_folder_goes_to_the_sheet_that_asked_for_it(cx: &mut TestAppContext) {
     let site = Site::new(&ground.server);
     let config = site.config(&ground);
     let mut desk = start(ground, config, cx);
-    // For the sheet to go at once.
-    let core = desk.screen.core();
-    wait(core.change_setting(Change::ReduceMotion(true))).unwrap();
-    desk.until_set("less motion", |now| now.reduce_motion);
-    // Pickers that answer when the test says so.
-    type Answer = oneshot::Sender<PathBuf>;
-    let pickers: Rc<RefCell<Vec<Answer>>> = Rc::default();
-    let pick_path: PickPath = Rc::new({
-        let pickers = pickers.clone();
-        move |_, _, cx| {
-            let (answer, picked) = oneshot::channel();
-            pickers.borrow_mut().push(answer);
-            cx.spawn(async move |_| picked.await.ok())
-        }
-    });
-    let view = desk.screen.view.clone();
-    view.update(desk.screen.cx, |view, _| view.pick_path = pick_path);
+    desk.move_less();
+    let pickers = desk.late_pickers();
     let data = desk.screen.folders.0.data.clone();
     let [late, own] = ["late", "own"].map(|name| data.join(name));
     fs::create_dir_all(&late).unwrap();
@@ -904,10 +954,97 @@ fn a_folder_goes_to_the_sheet_that_asked_for_it(cx: &mut TestAppContext) {
     let _ = late_picker.send(late.clone());
     desk.screen.cx.run_until_parked();
     desk.screen.keys("shift-tab shift-tab shift-tab enter");
-    desk.screen.file(second);
-    let dest = |view: &MainView| view.list.get(second).unwrap().job.dest.clone();
-    assert_eq!(desk.screen.read(dest).unwrap().parent(), Some(&*own));
+    assert_eq!(desk.folder_of(second), own);
     assert_eq!(fs::read_dir(&late).unwrap().count(), 0);
+}
+
+/// The same where one of the sheets, or both, are for several downloads.
+#[gpui::test]
+fn a_folder_goes_to_the_shared_sheet_that_asked_for_it(cx: &mut TestAppContext) {
+    let ground = Ground::new("set-late-shared");
+    let site = Site::new(&ground.server);
+    let config = site.config(&ground);
+    let mut desk = start(ground, config, cx);
+    desk.move_less();
+    let pickers = desk.late_pickers();
+    let data = desk.screen.folders.0.data.clone();
+    let [late, own] = ["late", "own"].map(|name| data.join(name));
+    fs::create_dir_all(&late).unwrap();
+    fs::create_dir_all(&own).unwrap();
+    let close = |desk: &mut Desk| {
+        desk.screen.keys("escape");
+        desk.screen.until("the end of the sheet", |view| {
+            !view.choosing.is_open() && view.list.rows().is_empty()
+        });
+    };
+
+    // One video asks, and the answer finds two.
+    desk.screen.paste("talk");
+    desk.screen.until_sheet("talk");
+    desk.screen.keys("tab tab tab space");
+    assert_eq!(pickers.borrow().len(), 1);
+    close(&mut desk);
+    desk.screen.add_together(&site, &["first", "second"], &[]);
+    let (sheet, _) = desk.screen.until_shared(2);
+    let answer = pickers.borrow_mut().pop().unwrap();
+    let _ = answer.send(late.clone());
+    desk.screen.cx.run_until_parked();
+    let shown = |desk: &mut Desk, sheet: &Entity<FormatSheet>| {
+        sheet.read_with(desk.screen.cx, |sheet, _| sheet.folder().to_owned())
+    };
+    assert_eq!(shown(&mut desk, &sheet), desk.screen.folders.0.downloads);
+
+    // Two ask, and the answer finds two others.
+    desk.screen.keys("tab tab tab space");
+    close(&mut desk);
+    desk.screen.add_together(&site, &["third", "fourth"], &[]);
+    let (sheet, _) = desk.screen.until_shared(2);
+    let ids = desk.screen.read(|view| {
+        let rows = view.list.rows().iter();
+        rows.map(|row| row.job.id).collect::<Vec<_>>()
+    });
+    desk.screen.keys("tab tab tab space");
+    let own_picker = pickers.borrow_mut().pop().unwrap();
+    let late_picker = pickers.borrow_mut().pop().unwrap();
+    let _ = late_picker.send(late.clone());
+    desk.screen.cx.run_until_parked();
+    assert_eq!(shown(&mut desk, &sheet), desk.screen.folders.0.downloads);
+    own_picker.send(own.clone()).unwrap();
+    desk.screen.cx.run_until_parked();
+    assert_eq!(shown(&mut desk, &sheet), own);
+
+    // It is for all of them, and for these alone.
+    desk.screen.keys("shift-tab shift-tab shift-tab enter");
+    for id in ids {
+        assert_eq!(desk.folder_of(id), own);
+    }
+    assert_eq!(fs::read_dir(&late).unwrap().count(), 0);
+    assert_eq!(desk.settings().save_to, None);
+}
+
+#[gpui::test]
+fn a_shared_sheet_can_set_the_quality_for_from_now_on(cx: &mut TestAppContext) {
+    let ground = Ground::new("set-quality-shared");
+    let site = Site::new(&ground.server);
+    let mid = ground.server.add_file("/mid.mp4", 120_000, "\"v1\"");
+    let config = site.config(&ground);
+    let mut desk = start(ground, config, cx);
+    desk.move_less();
+    desk.screen.add_together(&site, &["first", "second"], &[]);
+    desk.screen.until_shared(2);
+    let ids = desk.screen.read(|view| {
+        let rows = view.list.rows().iter();
+        rows.map(|row| row.job.id).collect::<Vec<_>>()
+    });
+    // 720p, and past the list to the box.
+    desk.screen.keys("down tab tab space enter");
+    for id in ids {
+        assert!(desk.screen.file(id) == *mid);
+    }
+    desk.until_told("Quality saved. Single videos now start at once.");
+    let now = desk.settings();
+    assert_eq!(now.default_quality, Quality::UpTo(720));
+    assert_eq!(now.ask_quality, AskQuality::Playlists);
 }
 
 /// Answers as an ffmpeg does, and writes its own path where the joined file

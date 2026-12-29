@@ -86,7 +86,7 @@ pub(super) fn sentence(
             }
             // The settings would change nothing for this one.
             _ if place.is_kept => format!(
-                "Can’t write to {} any more. Make it writable, or add the link again.",
+                "The download stays in {}. Make the folder writable, or add the link again.",
                 short(place.folder)
             ),
             _ => format!(
@@ -483,7 +483,7 @@ mod tests {
         let facts = disk(DiskProblem::NoPermission);
         assert_eq!(
             sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place),
-            "Can’t write to ~/Downloads any more. Make it writable, or add the link again."
+            "The download stays in ~/Downloads. Make the folder writable, or add the link again."
         );
     }
 

@@ -154,6 +154,8 @@ struct NotALink {
 #[derive(Clone)]
 struct Stuck {
     own: PathBuf,
+    /// Where it would go if it were added now.
+    wanted: PathBuf,
     /// It has begun there, and can go to no other.
     is_kept: bool,
 }
@@ -577,22 +579,21 @@ impl MainView {
         if ids.is_empty() {
             return;
         }
-        // One whose folder can't be written to goes to the one that has been
-        // chosen since, or it would fail as before.
+        // One whose folder can't be written to goes to where files like it are
+        // saved by now, or it would fail as before.
         let stuck: HashMap<JobId, Stuck> = ids
             .iter()
             .filter_map(|id| Some((*id, self.stuck(*id)?)))
             .collect();
-        let (folder, background) = (self.folder.clone(), cx.background_executor().clone());
-        let core = self.core.clone();
+        let (core, background) = (self.core.clone(), cx.background_executor().clone());
         cx.spawn(async move |this, cx| {
             let staying = Cell::new(0);
             let resume = async |id| {
-                if let Some(Stuck { own, is_kept }) = stuck.get(&id).cloned() {
-                    let can = background.spawn(async move { messages::can_write(&own) });
-                    match (can.await, is_kept) {
+                if let Some(stuck) = stuck.get(&id).cloned() {
+                    let can = background.spawn(async move { messages::can_write(&stuck.own) });
+                    match (can.await, stuck.is_kept) {
                         (true, _) => {}
-                        (false, false) => core.set_folder(id, &folder).await?,
+                        (false, false) => core.set_folder(id, stuck.wanted).await?,
                         // It is tried where it is, and its row says how it went.
                         (false, true) => staying.update(|count| count + 1),
                     }
@@ -613,12 +614,22 @@ impl MainView {
     }
 
     /// What there is to know before this download is tried again, if it could
-    /// not write to its folder and files are saved in another one now.
+    /// not write to its folder and files like it are saved in another one now.
     fn stuck(&self, id: JobId) -> Option<Stuck> {
         let details = &self.list.get(id)?.job.details;
-        let own = details.folder.as_ref().filter(|own| **own != self.folder)?;
-        failures::is_about_folder(details.failure, &details.facts).then(|| Stuck {
-            own: own.clone(),
+        if !failures::is_about_folder(details.failure, &details.facts) {
+            return None;
+        }
+        let mut categories = self.settings.categories.iter();
+        let category = categories.find(|one| Some(&one.name) == details.category.as_ref());
+        let wanted = match category {
+            Some(category) => category.folder(&self.folder),
+            None => self.folder.clone(),
+        };
+        let own = details.folder.clone().filter(|own| *own != wanted)?;
+        Some(Stuck {
+            own,
+            wanted,
             is_kept: details.keeps_folder,
         })
     }
