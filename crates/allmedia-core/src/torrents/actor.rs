@@ -19,6 +19,7 @@ use allmedia_settings::{AskQuality, Change, Field};
 use allmedia_store::{JobId, JobKind, JobRecord, JobState};
 use allmedia_torrent::{
     InfoHash, Magnet, Metainfo,
+    peer::Bitfield,
     picker::Priority,
     session::{TorrentHandle, storage_state},
 };
@@ -949,7 +950,7 @@ impl Actor {
                     self.torrent_joined(id).await;
                 }
             }
-            Step::Complete => self.torrent_complete(id).await,
+            Step::Complete(numbers, have) => self.torrent_complete(id, numbers, have).await,
             Step::Refused(before) => {
                 let known = self.metainfo(id).await;
                 if let Some(entry) = self.jobs.get_mut(&id)
@@ -1144,27 +1145,37 @@ impl Actor {
         self.set_state(id, JobState::Downloading).await;
     }
 
-    async fn torrent_complete(&mut self, id: JobId) {
+    async fn torrent_complete(&mut self, id: JobId, numbers: Numbers, have: Bitfield) {
         let known = self.metainfo(id).await;
-        let handle = self.torrents.live.get(&id).and_then(|l| l.handle.clone());
-        let (Some(entry), Some(handle)) = (self.jobs.get_mut(&id), handle) else {
+        let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
+        let (Some(entry), Some(known)) = (entry, known) else {
             return;
         };
-        let stats = handle.stats();
-        // More files are wanted by now, or it was complete before.
-        if !stats.is_complete || entry.removing.is_some() || entry.run.is_none() {
+        let Some(torrent) = &mut entry.meta.torrent else {
+            return;
+        };
+        // The session is still to hear that more files are wanted, and says
+        // this once more when it has those.
+        if place::missing(known.info(), &torrent.files, &have) > 0 {
             return;
         }
-        entry.run = None;
-        entry.rec.total = known.and_then(|known| {
-            let torrent = entry.meta.torrent.as_ref()?;
-            Some(torrent.files.size(known.info()))
-        });
-        entry.rec.downloaded = entry.rec.total.unwrap_or(0);
-        if let Some(torrent) = &mut entry.meta.torrent {
-            torrent.seeding = Seeding::On;
-            torrent.note(Numbers::of(&stats));
-            torrent.origins.note_whole(torrent.files.wanted());
+        // Without a run it was complete before.
+        let Some(run) = entry.run.take() else {
+            return;
+        };
+        let total = torrent.files.size(known.info());
+        (entry.rec.total, entry.rec.downloaded) = (Some(total), total);
+        // A pause that came while the last piece was written holds: the
+        // session is about to stop.
+        torrent.seeding = match run.pause_requested {
+            true => Seeding::Paused,
+            false => Seeding::On,
+        };
+        torrent.note(numbers);
+        torrent.origins.note_whole(torrent.files.wanted());
+        if let Some(live) = self.torrents.live.get_mut(&id) {
+            // The user has taken a pause back that the task has heard of.
+            live.again |= !run.pause_requested && *live.stop.borrow();
         }
         self.save(id, Part::Progress).await;
         self.save_meta(id).await;
@@ -1397,3 +1408,7 @@ impl Actor {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "actor_tests.rs"]
+mod tests;

@@ -95,8 +95,9 @@ pub(crate) enum Step {
     /// The session has it. `true`: with its files, and not only to ask what
     /// they are.
     Joined(TorrentHandle, bool),
-    /// All wanted files are complete. It goes on, and sends.
-    Complete,
+    /// All files that the session knows to be wanted are complete, with these
+    /// pieces. It goes on, and sends.
+    Complete(Numbers, Bitfield),
     /// The files that were wanted last can't be had. These were wanted
     /// before.
     Refused(Marks),
@@ -541,19 +542,11 @@ impl TorrentTask {
                 },
                 done = handle.downloaded(), if !is_complete => match done {
                     Ok(()) => {
-                        let storage = storage.clone();
-                        let made = blocking(move || storage.create_empty_files()).await;
-                        match made {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => break End::Failed(failures::of_storage(&e)),
-                            Err(e) => break End::Failed(e),
+                        if let Err(failure) = self.complete(&handle, &storage).await {
+                            break End::Failed(failure);
                         }
                         is_complete = true;
-                        self.shared.set_trouble(None);
-                        // After a crash nobody has to look at the files.
-                        self.save(&handle).await;
                         saved = Instant::now();
-                        self.tell(Step::Complete);
                     }
                     Err(Error::Stopped) => break End::Stopped,
                     Err(e) => break End::Failed(failures::of_session(&e)),
@@ -583,7 +576,32 @@ impl TorrentTask {
         if let Ok(state) = handle.stop().await {
             self.hub.kept.keep_resume(self.id, state).await;
         }
+        // The last pieces can have come just before it was stopped, or while
+        // it stopped.
+        if end == End::Stopped
+            && !is_complete
+            && handle.stats().is_complete
+            && let Err(failure) = self.complete(&handle, &storage).await
+        {
+            return (End::Failed(failure), Numbers::of(&handle.stats()));
+        }
         (end, Numbers::of(&handle.stats()))
+    }
+
+    /// All pieces of the wanted files are there.
+    async fn complete(
+        &self,
+        handle: &TorrentHandle,
+        storage: &Arc<DiskStorage>,
+    ) -> Result<(), Failure> {
+        let disk = storage.clone();
+        let made = blocking(move || disk.create_empty_files()).await?;
+        made.map_err(|e| failures::of_storage(&e))?;
+        self.shared.set_trouble(None);
+        // After a crash nobody has to look at the files.
+        self.save(handle).await;
+        self.tell(Step::Complete(Numbers::of(&handle.stats()), storage.have()));
+        Ok(())
     }
 
     async fn save(&self, handle: &TorrentHandle) {
