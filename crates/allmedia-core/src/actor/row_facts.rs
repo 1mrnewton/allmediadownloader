@@ -336,11 +336,14 @@ impl Actor {
         let may_ask = !self.row_facts.network.is_down();
         let request_of = |id| wanted_picture(jobs.get(&id)?);
         let come = (self.row_facts.pictures).step(now, may_ask, request_of);
-        for Fetched { id, link, picture } in come {
-            let Ok(Some(picture)) = picture else {
+        for fetched in come {
+            let Fetched { id, link, .. } = fetched;
+            let Ok(Some(picture)) = fetched.picture else {
                 continue;
             };
-            self.row_facts.network.answered();
+            if !fetched.was_here {
+                self.row_facts.network.answered();
+            }
             let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
             // Its page may have told another link in the meantime.
             if let Some(entry) = entry

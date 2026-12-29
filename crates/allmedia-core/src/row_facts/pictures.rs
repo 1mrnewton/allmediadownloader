@@ -26,6 +26,9 @@ const FOLDER: &str = "thumbnails";
 /// Pictures that are fetched at the same time. As many as [`Thumbs`] does.
 const AT_ONCE: usize = 4;
 
+/// Pictures that are told in one step. A whole list can have the same one.
+const MOST_AT_ONCE: usize = 50;
+
 /// The most that may wait. A picture that is not among them is asked for when
 /// its job runs, or at the next start. The folder has no room for many more:
 /// they would push out one another, and be fetched again each time.
@@ -65,6 +68,9 @@ pub(crate) struct Fetched {
     /// `None`: there is none that can be used. A failure means that it is not
     /// known, and that it is tried again.
     pub(crate) picture: Result<Option<Thumb>, Failure>,
+    /// It was here by now, for another job with the same link. So its server
+    /// has not said anything.
+    pub(crate) was_here: bool,
 }
 
 impl Pictures {
@@ -167,10 +173,11 @@ impl Pictures {
                 id: wanted.id,
                 link,
                 picture: answer.map_err(|e| picture_failure(&e)),
+                was_here: false,
             });
         }
         if may_ask {
-            self.begin(now, request_of);
+            self.begin(now, request_of, &mut come);
         }
         come
     }
@@ -183,7 +190,12 @@ impl Pictures {
         }
     }
 
-    fn begin(&mut self, now: Instant, request_of: impl Fn(JobId) -> Option<ThumbRequest>) {
+    fn begin(
+        &mut self,
+        now: Instant,
+        request_of: impl Fn(JobId) -> Option<ThumbRequest>,
+        come: &mut Vec<Fetched>,
+    ) {
         let Some(thumbs) = &self.thumbs else {
             return;
         };
@@ -195,6 +207,19 @@ impl Pictures {
             let Some(request) = request_of(wanted.id) else {
                 continue;
             };
+            if let Some(picture) = thumbs.cached(&request.url) {
+                come.push(Fetched {
+                    id: wanted.id,
+                    link: request.url,
+                    picture: Ok(Some(picture)),
+                    was_here: true,
+                });
+                // Each is a look at the disk and an event.
+                if come.len() >= MOST_AT_ONCE {
+                    break;
+                }
+                continue;
+            }
             debug!(id = %wanted.id, "fetching its picture");
             let thumbs = thumbs.clone();
             let task = self.tasks.spawn(async move {
@@ -360,5 +385,37 @@ mod tests {
         assert_eq!(offline.pictures.tasks.len(), 0, "it must not ask now");
         offline.pictures.step(offline.now, true, request);
         assert_eq!(offline.pictures.tasks.len(), AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn a_list_with_one_picture_asks_for_it_once_and_knows_when_nobody_was_asked() {
+        let png = include_bytes!("../../../allmedia-thumbs/tests/pictures/plain.png");
+        let server = allmedia_testkit::serve(allmedia_testkit::ServerConfig::new(1)).await;
+        server.add_body("/t.png", png.to_vec(), "\"t\"");
+        let page = Url::parse(&server.base).unwrap();
+        let link = page.join("/t.png").unwrap();
+        let mut offline = Offline::new("same", 2 * MOST_AT_ONCE);
+        let request = |_| Some(picture_request(link.clone(), &page, &[]));
+        let pictures = &mut offline.pictures;
+        pictures.want(offline.jobs[0], false);
+        let first = loop {
+            if let Some(first) = pictures.step(offline.now, true, request).pop() {
+                break first;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        assert!(first.picture.unwrap().is_some() && !first.was_here);
+
+        for id in &offline.jobs[1..] {
+            pictures.want(*id, false);
+        }
+        for many in [MOST_AT_ONCE, MOST_AT_ONCE - 1, 0] {
+            let come = pictures.step(offline.now, true, request);
+            assert_eq!(come.len(), many);
+            let is_from_here = |f: &Fetched| f.was_here && matches!(f.picture, Ok(Some(_)));
+            assert!(come.iter().all(is_from_here));
+        }
+        assert!(pictures.is_idle());
+        assert_eq!(server.state.requests_to("/t.png").len(), 1);
     }
 }
