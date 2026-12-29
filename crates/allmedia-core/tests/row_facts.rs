@@ -18,12 +18,13 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Ask, Change, Conditions, Core, CoreConfig, CoreError, CoreEvent, DiskLook,
-    DiskProblem, FailureKind, JobState, JobView, LookAtDisk, Url,
+    AddRequest, Ask, Change, Conditions, Core, CoreConfig, CoreError, CoreEvent, CoreHandle,
+    DiskLook, DiskProblem, FailureKind, JobId, JobState, JobView, LookAtDisk, Url,
+    settings::{Category, Days, Slot, Time},
 };
 use allmedia_extract::{ExtractError, Extraction, types::Thumbnail};
 use allmedia_testkit::{Server, ServerConfig, serve};
-use support::*;
+use support::{clock::Fed, *};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -939,5 +940,238 @@ async fn a_job_that_waits_for_the_network_goes_on_after_a_restart() {
     for id in ids {
         wait_for(&core, id, "completion", is(JobState::Completed)).await;
     }
+    core.shutdown().await.unwrap();
+}
+
+// ---- with the timetable -----------------------------------------------------
+
+const HOUR: i64 = 60 * 60;
+
+/// Adds a file of each server and waits until all of them wait.
+async fn all_wait<const N: usize>(core: &CoreHandle, dead: &[Dead; N]) -> [JobId; N] {
+    let mut ids = Vec::new();
+    for server in dead {
+        ids.push(core.add(server.file()).await.unwrap());
+    }
+    for id in &ids {
+        wait_for(core, *id, "the wait", waits).await;
+    }
+    ids.try_into().unwrap()
+}
+
+/// How often it was said that everything has finished, and how many downloads
+/// had completed when it was said first.
+fn ends(events: &mut Receiver<CoreEvent>) -> (usize, usize) {
+    let (mut ends, mut completed) = (0, 0);
+    while let Ok(event) = events.try_recv() {
+        match event {
+            CoreEvent::AllFinished(_) => ends += 1,
+            CoreEvent::Finished { .. } if ends == 0 => completed += 1,
+            _ => {}
+        }
+    }
+    (ends, completed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_for_the_network_is_not_finished() {
+    let dir = temp_dir("network-finished");
+    let mut cfg = without_looks(&dir);
+    cfg.timetable = true;
+    // The first has ended before the last one shows what it was.
+    cfg.max_active = Some(1);
+    let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
+    let dead: [Dead; 3] = Dead::several();
+    // In one batch: after the first one alone, everything has finished.
+    let requests = dead.iter().map(Dead::file).collect();
+    let added = core.add_many(requests).await.unwrap();
+    let ids: Vec<JobId> = added.jobs.into_iter().map(Result::unwrap).collect();
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    wait_for_conditions(&mut events, |c| c.no_network).await;
+    assert_eq!(ends(&mut events), (0, 0));
+
+    for server in dead {
+        server.revive().await;
+    }
+    core.resume(ids[1]).await.unwrap();
+    for id in &ids {
+        wait_for(&core, *id, "completion", is(JobState::Completed)).await;
+    }
+    core.shutdown().await.unwrap();
+    assert_eq!(ends(&mut events), (1, 3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_what_waits_for_the_network_finishes_nothing() {
+    let dir = temp_dir("network-pause-end");
+    let mut cfg = without_looks(&dir);
+    cfg.timetable = true;
+    let core = Core::spawn(cfg).await.unwrap();
+    let dead: [Dead; 3] = Dead::several();
+    all_wait(&core, &dead).await;
+    let mut events = core.subscribe();
+    core.pause_all().await.unwrap();
+    while core.conditions().await.unwrap().no_network {
+        told(&mut events).await;
+    }
+    core.shutdown().await.unwrap();
+    assert_eq!(ends(&mut events), (0, 0));
+}
+
+/// A core that downloads between eight and nine in the evening. It is half
+/// past eight on the first day of 1970, in UTC.
+async fn in_the_evening(mut cfg: CoreConfig) -> (CoreHandle, Fed) {
+    let clock = Fed::new(20 * HOUR + HOUR / 2, |_| 0);
+    cfg.timetable = true;
+    cfg.clock = Arc::new(clock.clone());
+    let core = Core::spawn(cfg).await.unwrap();
+    let evening = Slot {
+        days: Days::EVERY,
+        start: Time::parse("20:00").unwrap(),
+        stop: Time::parse("21:00").unwrap(),
+        limit: None,
+    };
+    for change in [Change::Times(vec![evening]), Change::Scheduled(true)] {
+        core.change_setting(change).await.unwrap();
+    }
+    (core, clock)
+}
+
+fn waits_for_tomorrow(j: &JobView) -> bool {
+    j.state == JobState::Queued
+        && !j.details.waits_for_network
+        && j.details.starts_at == Some((24 + 20) * HOUR * 1000)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_network_is_back_the_schedule_still_counts() {
+    let dir = temp_dir("network-schedule");
+    let (core, clock) = in_the_evening(without_network(&dir)).await;
+    let [a, b, by_hand, unasked] = Dead::several();
+    let mut request = by_hand.file();
+    request.paused = true;
+    let at_once = core.add(request).await.unwrap();
+    core.start_now(at_once).await.unwrap();
+    let mut ids = Vec::new();
+    for server in [&a, &b] {
+        ids.push(core.add(server.file()).await.unwrap());
+    }
+    for id in ids.iter().chain([&at_once]) {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    clock.pass_to(22 * HOUR).await;
+    // That it is too late changes nothing about the wait.
+    assert!(waits(&job(&core, ids[0]).await));
+    // This one needs no network before tomorrow.
+    let later = core.add(unasked.file()).await.unwrap();
+    assert!(waits_for_tomorrow(&job(&core, later).await));
+    let of_later = unasked.revive().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(core.conditions().await.unwrap().no_network);
+    assert_eq!(of_later.all(), [""; 0]);
+
+    by_hand.revive().await;
+    wait_for(&core, at_once, "completion", is(JobState::Completed)).await;
+    let others = [a.revive().await, b.revive().await];
+    for id in &ids {
+        assert!(waits_for_tomorrow(&job(&core, *id).await));
+    }
+    // Nobody has anything to ask of their servers now.
+    for heads in &others {
+        assert_eq!(heads.all(), [""; 0]);
+    }
+    clock.pass_to(44 * HOUR).await;
+    for id in ids.iter().chain([&later]) {
+        wait_for(&core, *id, "completion", is(JobState::Completed)).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_that_is_gone_again_when_the_time_comes_is_noticed() {
+    let dir = temp_dir("network-schedule-again");
+    let (core, clock) = in_the_evening(without_looks(&dir)).await;
+    let [a, b, c, alive] = Dead::several();
+    let ids = all_wait(&core, &[a, b, c]).await;
+    clock.pass_to(22 * HOUR).await;
+    // Another server shows that the network is back.
+    let mut request = alive.file();
+    request.paused = true;
+    let other = core.add(request).await.unwrap();
+    alive.revive().await;
+    core.start_now(other).await.unwrap();
+    wait_for(&core, other, "completion", is(JobState::Completed)).await;
+    for id in ids {
+        assert!(waits_for_tomorrow(&job(&core, id).await));
+    }
+    clock.pass_to(44 * HOUR).await;
+    for id in ids {
+        wait_for(&core, id, "the wait", waits).await;
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_started_by_hand_that_is_paused_without_a_network_goes_by_the_times_again() {
+    let dir = temp_dir("network-start-now");
+    let (core, clock) = in_the_evening(without_looks(&dir)).await;
+    clock.pass_to(22 * HOUR).await;
+    let dead: [Dead; 3] = Dead::several();
+    let mut ids = Vec::new();
+    for server in &dead {
+        let id = core.add(server.file()).await.unwrap();
+        assert!(waits_for_tomorrow(&job(&core, id).await));
+        core.start_now(id).await.unwrap();
+        ids.push(id);
+    }
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    core.pause(ids[0]).await.unwrap();
+    core.resume(ids[0]).await.unwrap();
+    assert!(waits_for_tomorrow(&job(&core, ids[0]).await));
+    // Starting it by hand looks for the network at once.
+    let [first, ..] = dead;
+    let heads = first.revive().await;
+    core.start_now(ids[0]).await.unwrap();
+    wait_for(&core, ids[0], "completion", is(JobState::Completed)).await;
+    assert!(heads.all()[0].starts_with("HEAD / "));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_of_a_category_counts_for_its_own_disk() {
+    let server = serve(ServerConfig::new(3000 * KIB)).await;
+    let gate = server.hold("/file.bin", 0);
+    let dir = temp_dir("disk-category");
+    let programs = temp_dir("disk-category-programs");
+    let disks = Disks::default();
+    disks.set(&dir, GIB);
+    disks.set(&programs, 9 * MIB);
+    let mut cfg = disks.config(&dir);
+    cfg.timetable = true;
+    let core = Core::spawn(cfg).await.unwrap();
+    let category = Category {
+        name: "Programs".into(),
+        folder: Some(programs.to_path_buf()),
+        types: vec!["bin".into()],
+        ..Category::default()
+    };
+    core.change_setting(Change::Categories(vec![category]))
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let id = core.add(AddRequest::new(server.url())).await.unwrap();
+    let is_low = |c: &Conditions| c.disk_of(&programs).is_some_and(|disk| disk.is_low());
+    let low = wait_for_conditions(&mut events, is_low).await;
+    assert_eq!(low.disks.len(), 2);
+    assert!(low.disks[0].is_for_new && !low.disks[0].is_low());
+    assert!(!low.disks[1].is_for_new);
+    gate.open();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert!(done.dest.unwrap().starts_with(&*programs));
     core.shutdown().await.unwrap();
 }
