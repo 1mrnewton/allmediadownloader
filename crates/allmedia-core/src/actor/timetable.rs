@@ -229,7 +229,11 @@ impl Actor {
         match field {
             Field::Scheduled | Field::Times => self.look_at_the_clock().await,
             Field::LimitDownload => self.set_limit(),
-            Field::Categories => self.sort_again(before),
+            Field::Categories => {
+                self.sort_again(before);
+                // One that waits for a choice can belong to another disk now.
+                self.row_facts.disks.look_soon();
+            }
             // Others may have a page to read before their time, also some that
             // were looked at with less to ask.
             Field::AskQuality => self.schedule().await,
