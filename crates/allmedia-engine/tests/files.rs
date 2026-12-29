@@ -307,8 +307,8 @@ async fn a_file_that_is_turned_down_replaces_nothing() {
 }
 
 /// What the system still has in memory is lost when the disk is pulled out,
-/// so the state for a resume does not claim it. The
-/// tests in `room.rs` pull real disks out.
+/// so the state for a resume does not claim it. The tests in `room.rs` pull
+/// real disks out.
 #[tokio::test]
 async fn the_resume_state_claims_only_what_was_synced() {
     let (server, _gate) = held_server(true).await;
