@@ -223,6 +223,39 @@ async fn a_partial_file_of_another_length_is_written_anew_under_its_name() {
     }
 }
 
+/// The app and the command line have a database each and can have one folder.
+/// Two partial files of one link are alike in name and length.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_leaves_the_partial_file_of_another_download_of_the_link() {
+    for delete_files in [false, true] {
+        let s = Setup::new("own-twice", LONG).await;
+        let body = s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+        hold_back(&s.server);
+        let first = s.add("/sh1.bin").await;
+        wait_for(&s.core, first, "some of it", |j| j.downloaded > 0).await;
+        s.core.pause(first).await.unwrap();
+        wait_for(&s.core, first, "pause", is(JobState::Paused)).await;
+        std::fs::remove_file(s.path("sh1.bin.amdpart")).unwrap();
+
+        let mut cfg = s.cfg.clone();
+        cfg.database = Some(s.dir.join("other.sqlite3"));
+        let other = Core::spawn(cfg).await.unwrap();
+        let link = s.server.url_for("/sh1.bin");
+        let second = other.add(AddRequest::new(link)).await.unwrap();
+        wait_for(&other, second, "some of it", |j| j.downloaded > 0).await;
+        assert_eq!(s.files(), ["sh1.bin.amdpart"]);
+
+        s.core.remove(first, delete_files).await.unwrap();
+        assert_eq!(s.files(), ["sh1.bin.amdpart"]);
+        let_through(&s.server);
+        wait_for(&other, second, "completion", is(JobState::Completed)).await;
+        assert!(std::fs::read(s.path("sh1.bin")).unwrap() == *body);
+        assert_eq!(s.files(), ["sh1.bin"]);
+        other.shutdown().await.unwrap();
+        s.core.shutdown().await.unwrap();
+    }
+}
+
 /// The app chooses the folder by what the file is, and only when it is about
 /// to be made.
 #[tokio::test(flavor = "multi_thread")]

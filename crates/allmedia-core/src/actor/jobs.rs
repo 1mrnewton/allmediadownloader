@@ -378,9 +378,10 @@ impl Actor {
                 })
             };
             // Partial data is useless without its record, so it always goes.
-            // A job that is complete has none.
+            // A job that is complete has none. Of a folder that was copied it
+            // stays: there it can't be told from another download's.
             let part = part_path(dest);
-            if !is_complete && entry.owns(&part) {
+            if !is_complete && entry.may_delete(&part) {
                 remove_file_quietly(&part);
             }
             remove_work_folder(work).await;

@@ -106,7 +106,7 @@ use crate::{
     naming::name_from_url,
     preferences::{Preferences, selector_for},
     ranges::{held, share},
-    saved::{Saved, is_own_part},
+    saved::{Saved, is_other_part, is_own_part},
     source::raised,
     task::{Internal, RunControl},
     timetable::{Scheduled, Timetable},
@@ -225,6 +225,12 @@ impl Entry {
     fn owns(&self, part: &Path) -> bool {
         let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
         !self.meta.released && is_own_part(self.meta.part, saved().as_ref(), part)
+    }
+
+    /// Whether the file at `part` may go with this job. One that is only like
+    /// its own may not.
+    fn may_delete(&self, part: &Path) -> bool {
+        self.owns(part) && !is_other_part(self.meta.part, part)
     }
 
     /// Whether the file at `part` is the very one that was made for this job.

@@ -156,7 +156,9 @@ impl Finished {
 ///
 /// If it is not known to be the same file, what is in it tells. It is for
 /// jobs from before the id was saved, and for a folder that was copied: then
-/// it is another file with the same data.
+/// it is another file with the same data. That is enough to go on from it,
+/// but not to delete it ([`is_other_part`]): another download of the same
+/// link has made a file just like it.
 pub(crate) fn is_own_part(id: Option<FileId>, saved: Option<&Saved>, part: &Path) -> bool {
     let is_known = match (id, FileId::at(part)) {
         (Some(id), Some(found)) if id.is(found) => return true,
@@ -168,6 +170,13 @@ pub(crate) fn is_own_part(id: Option<FileId>, saved: Option<&Saved>, part: &Path
         // is taken for another's.
         _ => !is_known || is_empty_file(part),
     }
+}
+
+/// Whether the file at `part` is known not to be the one that was made for
+/// the job. Such a file is never deleted, whatever is in it.
+pub(crate) fn is_other_part(id: Option<FileId>, part: &Path) -> bool {
+    let other = |id: FileId| FileId::at(part).is_some_and(|found| !id.is(found));
+    id.is_some_and(other)
 }
 
 /// Whether the data that a [`Saved`] describes is there.
@@ -378,6 +387,7 @@ mod tests {
         for saved in [None, Some(&some), Some(&none), Some(&parts)] {
             assert!(is_own_part(own, saved, &part), "{saved:?}");
         }
+        assert!(!is_other_part(own, &part));
         // Another file: with the length of the job's own, with some other,
         // and with nothing in it.
         for (text, by_length, by_emptiness) in [
@@ -387,6 +397,8 @@ mod tests {
         ] {
             std::fs::remove_file(&part).unwrap();
             std::fs::write(&part, text).unwrap();
+            assert!(is_other_part(own, &part), "{text}");
+            assert!(!is_other_part(None, &part), "{text}");
             assert_eq!(is_own_part(own, Some(&some), &part), by_length, "{text}");
             for saved in [None, Some(&none), Some(&parts)] {
                 let is_own = is_own_part(own, saved, &part);

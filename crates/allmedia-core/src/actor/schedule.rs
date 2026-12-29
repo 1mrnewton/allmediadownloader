@@ -29,7 +29,7 @@ use crate::{
         Place, first_good, is_empty_file, next_dest, part_path, reserve_again, reserve_dest,
         work_path,
     },
-    saved::{FileId, FileMark, OnDisk, Saved, is_own_part},
+    saved::{FileId, FileMark, OnDisk, Saved, is_other_part, is_own_part},
     task::{Ended, Internal, JobTask, Lists},
 };
 
@@ -764,6 +764,7 @@ impl Actor {
         // another download took the name, the next run would write into that
         // one's file.
         entry.meta.released = true;
+        let made = entry.meta.part;
         self.save_meta(id).await;
         if self.unsaved.has(id, Part::Meta) {
             if let Some(entry) = self.jobs.get_mut(&id) {
@@ -775,7 +776,7 @@ impl Actor {
             }
             return;
         }
-        if is_ours {
+        if is_ours && !is_other_part(made, &part) {
             remove_file_quietly(&part);
         }
     }
