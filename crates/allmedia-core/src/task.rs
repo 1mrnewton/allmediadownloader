@@ -229,6 +229,15 @@ impl RunControl {
         matches!(self.download, Running::Parts(_))
     }
 
+    /// It was told to stop and only waits for a slow disk: what
+    /// [`saved`](Self::saved) says has everything already.
+    pub(crate) fn awaits_disk(&self) -> bool {
+        match &self.download {
+            Running::File(control) => control.awaits_disk(),
+            Running::Parts(control) => control.awaits_disk(),
+        }
+    }
+
     /// What the next run can go on from, if this one ended now.
     pub(crate) fn saved(&self) -> Option<Saved> {
         match &self.download {
