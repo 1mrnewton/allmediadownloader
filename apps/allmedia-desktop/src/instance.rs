@@ -420,10 +420,11 @@ fn request_for(link: Link) -> AddRequest {
     // with where it was started instead of a page that somebody looked at:
     // that has no title. The user has chosen this very file.
     let wants_link = link.file_name.is_some() && link.page_title.is_none();
-    let title = link.page_title;
-    let page = link.page_url.map(|url| CaughtPage {
-        url,
-        title,
+    // A page that has no address on the web can still have a title.
+    let has_page = link.page_url.is_some() || link.page_title.is_some();
+    let page = has_page.then(|| CaughtPage {
+        url: link.page_url.unwrap_or_default(),
+        title: link.page_title,
         wants_link,
     });
     AddRequest {
@@ -772,7 +773,74 @@ mod tests {
         assert_eq!(caught(None, None), page(None, false));
         // What the browser was about to download itself.
         assert_eq!(caught(None, Some("v.mp4")), page(None, true));
-        assert!(request_for(Link::new("https://a.example/")).page.is_none());
+        let bare = || Link::new("https://a.example/");
+        assert!(request_for(bare()).page.is_none());
+        // The extension leaves out an address that is not of the web.
+        let titled = request_for(Link {
+            page_title: Some("A".to_owned()),
+            ..bare()
+        });
+        let page = titled.page.unwrap();
+        assert_eq!((&*page.url, page.title.as_deref()), ("", Some("A")));
+    }
+
+    /// The messages that the native host's tests send through the host.
+    const FROM_EXTENSION: &str =
+        include_str!("../../allmedia-native-host/tests/from-extension.json");
+
+    #[test]
+    fn what_the_extension_sends_is_in_the_core_with_everything() {
+        let folders = Folders::new("from-extension");
+        let app = App::start(&folders);
+        let (_runtime, server) = file_server();
+        let stream = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n1.ts\n#EXT-X-ENDLIST\n";
+        let bodies = [
+            ("/v/master.m3u8?sig=s3cr3t", stream.as_bytes().to_vec()),
+            ("/v/The%20clip.mp4?sig=s3cr3t", vec![2; 2000]),
+            ("/get/7?sig=s3cr3t", vec![3; 3000]),
+            ("/Report.pdf?sig=s3cr3t", vec![4; 4000]),
+        ];
+        for (path, body) in &bodies {
+            server.add_body(path, body.clone(), path);
+        }
+        let here = FROM_EXTENSION
+            .replace("https://cdn.test", &server.base)
+            .replace("https://files.test", &server.base);
+        let messages: Vec<serde_json::Value> = serde_json::from_str(&here).unwrap();
+        let secret = "session=s3cr3t";
+        let (site, watch) = ("https://site.test/", "https://site.test/watch?v=7");
+        let expected = [
+            ("A talk_ part 1_2", Some(secret), Some(site)),
+            ("The clip.mp4", Some(secret), Some(site)),
+            ("Slides (1).zip", None, Some(watch)),
+            ("Report.pdf", None, None),
+        ];
+        assert_eq!(messages.len(), expected.len());
+        for ((message, (path, body)), (name, cookie, referer)) in
+            messages.iter().zip(&bodies).zip(expected)
+        {
+            let links: Vec<Link> = serde_json::from_value(message["links"].clone()).unwrap();
+            let url = links[0].url.clone();
+            assert_eq!(send(&folders, links).unwrap(), Reply::Accepted);
+            let job = || app.jobs().into_iter().find(|job| job.url == url).unwrap();
+            let is_file = !path.contains(".m3u8");
+            wait_until("the server to be asked", || match is_file {
+                true => job().state == JobState::Completed,
+                false => !server.state.requests_to(path).is_empty(),
+            });
+            let job = job();
+            assert!(job.name.starts_with(name), "{job:?}");
+            assert_eq!(job.details.page_host.as_deref(), Some("site.test"));
+            if is_file {
+                let file = job.dest.unwrap();
+                assert_eq!(file.file_name().unwrap(), name);
+                assert_eq!(fs::read(file).unwrap(), *body);
+            }
+            for request in server.state.requests_to(path) {
+                assert_eq!(request.header("cookie"), cookie, "{path}");
+                assert_eq!(request.header("referer"), referer, "{path}");
+            }
+        }
     }
 
     #[test]
