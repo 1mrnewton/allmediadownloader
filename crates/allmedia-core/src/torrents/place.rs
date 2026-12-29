@@ -2,14 +2,15 @@
 //! the disk: call it on a thread made for that.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use allmedia_torrent::{
-    Info,
-    peer::Bitfield,
+    Info, InfoHash,
+    peer::{Bitfield, Block},
     storage::{DiskStorage, Error, Layout, Selection, Storage},
 };
 use tracing::warn;
@@ -135,16 +136,135 @@ pub(crate) fn is_complete(storage: &DiskStorage) -> bool {
 /// What is known of the pieces of a torrent that does not run, without
 /// reading its files: what was saved, as far as they have not changed since.
 /// `None` where nothing can be said.
-pub(crate) fn pieces(root: &Path, info: &Info, marks: &Marks, saved: &[u8]) -> Option<Bitfield> {
+pub(crate) fn pieces(root: &Path, info: &Info, saved: &[u8]) -> Option<Bitfield> {
     if saved.is_empty() {
         return None;
     }
-    let storage = DiskStorage::open(root, info, marks.selection()).ok()?;
+    // With no file selected nothing is written: of those that are, it would
+    // take the bytes out of the side file.
+    let storage = DiskStorage::open(root, info, Selection::only([])).ok()?;
     // Called off before its first piece: what is believed holds.
     match storage.resume(saved, &mut |_| (), &AtomicBool::new(true)) {
         Ok(_) | Err(Error::Cancelled) => Some(storage.have()),
         Err(_) => None,
     }
+}
+
+/// The bytes of the pieces that the wanted files need and that are not there.
+pub(crate) fn missing(info: &Info, marks: &Marks, have: &Bitfield) -> u64 {
+    let layout = Layout::new(info);
+    let (mut bytes, mut next) = (0, 0);
+    for file in marks.wanted() {
+        // The files are in order, and the first piece can be that of the one
+        // before.
+        let pieces = layout.pieces_of(file);
+        for piece in pieces.start.max(next)..pieces.end {
+            let size = layout.piece_size(piece).unwrap_or(0);
+            bytes += if have.get(piece) { 0 } else { size };
+        }
+        next = next.max(pieces.end);
+    }
+    bytes
+}
+
+/// The longest piece that is read to see whether a file is right. Hardly any
+/// torrent has pieces of more than 32 MiB.
+const LONGEST_PIECE: u64 = 64 << 20;
+
+/// Looks at the places of files that the torrent has not written yet, before
+/// it does. Fails if anything is there that is not certainly the file.
+///
+/// Nothing is written.
+pub(crate) fn origins(
+    root: &Path,
+    info: &Info,
+    files: &[usize],
+    cancel: &AtomicBool,
+) -> Result<Vec<(usize, Origin)>, Failure> {
+    let mut storage = None;
+    let mut origins = Vec::new();
+    for file in files {
+        let Some(path) = info.safe_path(*file) else {
+            continue;
+        };
+        let path = root.join(path);
+        let found = match fs::symlink_metadata(&path) {
+            Ok(found) => found,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                origins.push((*file, Origin::Made));
+                continue;
+            }
+            Err(e) => {
+                let words = format!("couldn't look at {}: {e}", path.display());
+                return Err(Failure::disk((&e).into(), words));
+            }
+        };
+        let storage = match &mut storage {
+            Some(storage) => storage,
+            none => {
+                let opened = DiskStorage::open(root, info, Selection::only([]));
+                none.insert(opened.map_err(|e| failures::of_storage(&e))?)
+            }
+        };
+        if !found.is_file() || !is_right(&path, *file, info, storage, cancel)? {
+            return Err(failures::in_the_way(&path));
+        }
+        origins.push((*file, Origin::Found));
+    }
+    Ok(origins)
+}
+
+/// Whether what is at `path` is this file of the torrent, byte for byte.
+/// `false` also if that can't be told, because a piece that it shares with
+/// other files is not there.
+fn is_right(
+    path: &Path,
+    file: usize,
+    info: &Info,
+    storage: &DiskStorage,
+    cancel: &AtomicBool,
+) -> Result<bool, Failure> {
+    let layout = storage.layout();
+    let unreadable = |e: io::Error| {
+        let words = format!("couldn't read {}: {e}", path.display());
+        Failure::disk((&e).into(), words)
+    };
+    let mut content = fs::File::open(path).map_err(unreadable)?;
+    if content.metadata().map_err(unreadable)?.len() != layout.file_length(file) {
+        return Ok(false);
+    }
+    for piece in layout.pieces_of(file) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(failures::of_storage(&Error::Cancelled));
+        }
+        let size = layout.piece_size(piece).unwrap_or(0);
+        let mut spans = layout.spans(piece, 0..u64::MAX);
+        let span = spans.find(|span| span.file == file && !span.is_empty());
+        let (Some(span), true) = (span, size <= LONGEST_PIECE) else {
+            return Ok(false);
+        };
+        // Both are at most the size of the piece.
+        let length = (span.at.end - span.at.start) as usize;
+        let mut bytes = vec![0; length];
+        content.read_exact(&mut bytes).map_err(unreadable)?;
+        let is_good = if length as u64 == size {
+            info.pieces().get(piece as usize) == Some(InfoHash::of(&bytes).as_bytes())
+        } else {
+            // The bytes of its neighbours are where the storage has them, and
+            // those of this file may be in the side file.
+            let block = Block {
+                index: piece,
+                begin: span.at.start as u32,
+                length: length as u32,
+            };
+            storage.verify(piece).unwrap_or(false)
+                && storage.read_block(block).is_ok_and(|right| right == bytes)
+        };
+        if !is_good {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Which files are there, and which of them have all of their `have` pieces.
@@ -153,7 +273,10 @@ pub(crate) fn on_disk(root: &Path, info: &Info, have: Option<&Bitfield>) -> OnDi
         return OnDisk::default();
     }
     let layout = Layout::new(info);
-    let mut found = OnDisk::default();
+    let mut found = OnDisk {
+        have: have.cloned(),
+        ..OnDisk::default()
+    };
     for file in 0..layout.file_count() {
         let Some(path) = info.safe_path(file) else {
             continue;

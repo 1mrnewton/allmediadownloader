@@ -593,6 +593,108 @@ async fn removal_takes_what_was_never_finished() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_the_user_is_not_written_over_nor_deleted() {
+    let dir = temp_dir("torrent-mine");
+    let torrent = three("Mine");
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let config = torrent_config(&dir.join("other"));
+    let downloads = config.download_dir.clone();
+    let place = downloads.join(&torrent.files[1].0);
+    let right = &torrent.files[1].1;
+    let mut wrong = right.clone();
+    wrong[70_000] ^= 1;
+    let want = |file| vec![(file, FilePriority::Normal)];
+    let is_in_the_way = |refused: Result<(), CoreError>| match refused {
+        Err(CoreError::Failed(why)) => why.to_string().contains("two.bin"),
+        other => panic!("{other:?}"),
+    };
+    let start = async |chosen: &[usize]| {
+        let core = Core::spawn(config.clone()).await.unwrap();
+        let magnet = torrent.magnet(seeder.address);
+        let id = core.add(asking(magnet)).await.unwrap();
+        offered(&core, id).await;
+        core.choose(id, files(chosen)).await.unwrap();
+        completed(&core, id).await;
+        (core, id)
+    };
+
+    // While it sends, and while it does not. Of the same length, or shorter.
+    let (core, id) = start(&[0]).await;
+    for (content, is_paused) in [(&wrong[..], false), (b"mine", true)] {
+        if is_paused {
+            core.pause(id).await.unwrap();
+        }
+        std::fs::write(&place, content).unwrap();
+        assert!(is_in_the_way(core.set_files(id, want(1)).await));
+        let done = job(&core, id).await;
+        assert_eq!(done.state, JobState::Completed, "nothing has changed");
+        assert_eq!(done.total, Some(torrent.files[0].1.len() as u64));
+        assert_eq!(std::fs::read(&place).unwrap(), content);
+    }
+    // Another file is no matter.
+    core.set_files(id, want(2)).await.unwrap();
+    completed(&core, id).await;
+    removed(&core, &dir, id, true).await;
+    assert_eq!(files_in(&downloads), ["Mine/two.bin"]);
+    assert_eq!(std::fs::read(&place).unwrap(), b"mine");
+    core.shutdown().await.unwrap();
+    std::fs::remove_dir_all(downloads.join("Mine")).unwrap();
+
+    // The very file: it is taken as it is, and stays the user's. The pieces
+    // it shares with the others are there, or nobody could tell.
+    let (core, id) = start(&[0, 2]).await;
+    std::fs::write(&place, right).unwrap();
+    let sent = seeder.uploaded().await;
+    core.set_files(id, want(1)).await.unwrap();
+    let done = completed(&core, id).await;
+    let size = torrent.length();
+    assert_eq!((done.total, done.downloaded), (Some(size), size));
+    let sent = seeder.uploaded().await - sent;
+    assert_eq!(sent, 0, "all of it was there");
+    removed(&core, &dir, id, true).await;
+    assert_eq!(files_in(&downloads), ["Mine/two.bin"]);
+    assert_eq!(std::fs::read(&place).unwrap(), *right);
+    core.shutdown().await.unwrap();
+    seeder.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_came_while_the_torrent_was_paused_stays() {
+    let dir = temp_dir("torrent-late");
+    let names = [("a", 400_000), ("b", 900_000), ("c", 300_000)];
+    let torrent = Torrent::new("Late", &names, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let mut config = torrent_config(&dir.join("other"));
+    config.speed_limit = Some(400 * 1024);
+    let downloads = config.download_dir.clone();
+    let core = Core::spawn(config).await.unwrap();
+    let magnet = torrent.magnet(seeder.address);
+    let id = core.add(asking(magnet)).await.unwrap();
+    offered(&core, id).await;
+    core.choose(id, files(&[1])).await.unwrap();
+    wait_for(&core, id, "some of it", |j| j.downloaded > 0).await;
+    // One is chosen while it runs, and another while it does not.
+    let mine = downloads.join("Late/c");
+    std::fs::write(&mine, "mine").unwrap();
+    let normal = FilePriority::Normal;
+    assert!(core.set_files(id, vec![(2, normal)]).await.is_err());
+    assert_eq!(job(&core, id).await.state, JobState::Downloading);
+    core.pause(id).await.unwrap();
+    wait_for(&core, id, "the pause", is(JobState::Paused)).await;
+    std::fs::remove_file(&mine).unwrap();
+    core.set_files(id, vec![(2, normal)]).await.unwrap();
+    std::fs::write(&mine, "mine").unwrap();
+    core.resume(id).await.unwrap();
+    let (failed, words) = wait_for_failure(&core, id).await;
+    assert!(failed.downloaded > 0 && words.contains("Late"), "{words}");
+    assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+    removed(&core, &dir, id, true).await;
+    assert_eq!(files_in(&downloads), ["Late/c"]);
+    core.shutdown().await.unwrap();
+    seeder.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_question_waits_for_its_answer_over_a_restart() {
     let dir = temp_dir("torrent-question");
     let tracker = Tracker::new().await;

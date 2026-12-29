@@ -76,6 +76,16 @@ pub(crate) fn damaged() -> Failure {
     )
 }
 
+/// Something is at the place of a file, and it is not known to be right.
+pub(crate) fn in_the_way(path: &Path) -> Failure {
+    let words = format!(
+        "there is a file {} already, and it isn't known to be the one of the torrent; move it away \
+         or leave this file out",
+        path.display()
+    );
+    Failure::disk(DiskProblem::Other, words)
+}
+
 /// The folder with what was downloaded is not there.
 pub(crate) fn folder_missing(folder: &Path) -> Failure {
     let words = format!("the folder {} isn't there", folder.display());

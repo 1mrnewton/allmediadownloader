@@ -8,9 +8,9 @@
 //! as the torrent has a task, so also while the job is complete and sends.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -37,7 +37,10 @@ use crate::{
         kept::Kept,
         place::{self, Place},
         record::{Marks, Numbers, Origin, Seeding, TorrentMeta},
-        run::{End, Event, Go, Last, Order, Plan, Search, Shared, Step, Taken, TorrentTask},
+        run::{
+            End, Event, FileChoice, Go, Last, Looked, Order, Plan, Search, Shared, Step, Taken,
+            TorrentTask,
+        },
     },
 };
 
@@ -56,6 +59,10 @@ pub(super) struct Torrents {
     live: HashMap<JobId, Live>,
     /// What is in them, as far as somebody has asked.
     known: HashMap<JobId, Arc<Metainfo>>,
+    /// Jobs for which somebody looks at the disk before other files are
+    /// wanted, and the choices that have come since. Each has its turn, or an
+    /// older one could win.
+    looks: HashMap<JobId, VecDeque<FileChoice>>,
 }
 
 /// A torrent that has a task.
@@ -81,7 +88,23 @@ impl Live {
     }
 }
 
-/// A choice of files that the session is still to hear of.
+/// What becomes of a choice of files.
+enum Chosen {
+    Done,
+    /// The session is still to hear of it.
+    Ordered(Ordered),
+    /// Somebody is to look at the disk first.
+    Look(Look),
+}
+
+struct Look {
+    root: PathBuf,
+    metainfo: Arc<Metainfo>,
+    /// Files that are wanted now, and of which it isn't known what is at their
+    /// places.
+    unsure: Vec<usize>,
+}
+
 struct Ordered {
     orders: mpsc::UnboundedSender<Order>,
     files: Vec<Priority>,
@@ -115,10 +138,11 @@ fn name_of(metainfo: &Metainfo) -> Option<String> {
     Some(name.to_string_lossy().into_owned())
 }
 
-/// How far a download is, by the bytes of the wanted files. The session counts
-/// whole pieces, and those at the ends of a file have bytes of its neighbours.
-fn note_progress(entry: &mut Entry, numbers: Numbers) {
-    if let (Some(missing), Some(total)) = (numbers.missing, entry.rec.total) {
+/// How far a download is, by the bytes of the wanted files. What is missing is
+/// counted in whole pieces, and those at the ends of a file have bytes of its
+/// neighbours.
+fn note_progress(entry: &mut Entry, missing: Option<u64>) {
+    if let (Some(missing), Some(total)) = (missing, entry.rec.total) {
         entry.rec.downloaded = total.saturating_sub(missing);
     }
 }
@@ -181,6 +205,7 @@ impl Torrents {
             hub: Arc::new(hub),
             live: HashMap::new(),
             known: HashMap::new(),
+            looks: HashMap::new(),
         }
     }
 }
@@ -503,16 +528,7 @@ impl Actor {
         match command {
             TorrentCommand::Details(id, reply) => self.torrent_details(id, reply),
             TorrentCommand::SetFiles(id, files, reply) => {
-                match self.set_files(id, &files).await {
-                    Ok(Some(order)) => order.send(reply),
-                    Ok(None) => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                    }
-                }
-                self.schedule().await;
+                self.take_choice(id, FileChoice { files, reply }).await;
             }
             TorrentCommand::SetSequential(id, is_sequential, reply) => {
                 let _ = reply.send(self.set_sequential(id, is_sequential).await);
@@ -523,18 +539,83 @@ impl Actor {
         }
     }
 
-    /// `Some`: the session is still to hear of it.
+    async fn take_choice(&mut self, id: JobId, choice: FileChoice) {
+        match self.torrents.looks.get_mut(&id) {
+            Some(waiting) => waiting.push_back(choice),
+            None => self.carry_out(id, choice, None).await,
+        }
+    }
+
+    /// The disk has been looked at for a choice of files.
+    async fn looked(&mut self, id: JobId, choice: FileChoice, looked: Result<Looked, Failure>) {
+        let waiting = self.torrents.looks.remove(&id).unwrap_or_default();
+        if self.shutdown.is_some() {
+            return;
+        }
+        match looked {
+            Ok(looked) => self.carry_out(id, choice, Some(looked)).await,
+            Err(failure) => {
+                let _ = choice.reply.send(Err(CoreError::Failed(failure)));
+            }
+        }
+        for choice in waiting {
+            self.take_choice(id, choice).await;
+        }
+    }
+
+    async fn carry_out(&mut self, id: JobId, choice: FileChoice, looked: Option<Looked>) {
+        match self.set_files(id, &choice.files, looked).await {
+            Ok(Chosen::Done) => {
+                let _ = choice.reply.send(Ok(()));
+            }
+            Ok(Chosen::Ordered(order)) => order.send(choice.reply),
+            Ok(Chosen::Look(look)) => {
+                self.torrents.looks.insert(id, VecDeque::new());
+                self.look_for(id, choice, look);
+                return;
+            }
+            Err(e) => {
+                let _ = choice.reply.send(Err(e));
+            }
+        }
+        self.schedule().await;
+    }
+
+    /// Looks at the files of a torrent in a task: that can take long, and the
+    /// disk may be one that does not answer.
+    fn look_for(&self, id: JobId, choice: FileChoice, look: Look) {
+        let kept = self.torrents.hub.kept.clone();
+        let itx = self.itx.clone();
+        tokio::spawn(async move {
+            let saved = kept.resume(id).await;
+            let looked = tokio::task::spawn_blocking(move || {
+                let info = look.metainfo.info();
+                let saved = storage_state(&saved, info.info_hash()).unwrap_or_default();
+                let never = AtomicBool::new(false);
+                Ok(Looked {
+                    origins: place::origins(&look.root, info, &look.unsure, &never)?,
+                    have: place::pieces(&look.root, info, &saved),
+                })
+            });
+            let looked = looked.await.unwrap_or_else(|_| Err(failures::stopped()));
+            let _ = itx.send(Internal::Torrent(Event::Looked(id, choice, looked)));
+        });
+    }
+
+    /// Nothing has changed if this says that the disk is to be looked at first.
     async fn set_files(
         &mut self,
         id: JobId,
         files: &[(usize, FilePriority)],
-    ) -> Result<Option<Ordered>, CoreError> {
+        looked: Option<Looked>,
+    ) -> Result<Chosen, CoreError> {
         let known = self.metainfo(id).await;
         let entry = self.visible_mut(id)?;
         if entry.awaits_choice() {
             return Err(CHOOSE_FIRST);
         }
         let is_complete = entry.rec.state == JobState::Completed;
+        let (root, runs) = (entry.root(), entry.run.is_some());
         let torrent = entry.meta.torrent.as_mut().ok_or(NO_TORRENT)?;
         let known = known.ok_or(NO_DETAILS)?;
         let mut marks = torrent.files.clone();
@@ -547,9 +628,46 @@ impl Actor {
         if marks.wanted().next().is_none() {
             return Err(no_file_chosen());
         }
+        let wants_more = marks.wants_more_than(&torrent.files);
+        if let Some(root) = root {
+            let is_new = |file: &usize| {
+                let was_wanted = (torrent.files.0.get(*file)).is_some_and(|mark| mark.is_wanted());
+                !was_wanted && torrent.origins.of(*file) == Origin::Unknown
+            };
+            let mut unsure: Vec<usize> = marks.wanted().filter(is_new).collect();
+            let was_looked_at = |file: &usize| {
+                let origins = looked.iter().flat_map(|looked| &looked.origins);
+                origins.map(|(at, _)| at).any(|at| at == file)
+            };
+            // Without a run nobody else counts what there is.
+            let is_unknown = looked.is_none() && !runs && (!is_complete || wants_more);
+            if is_unknown || !unsure.iter().all(was_looked_at) {
+                unsure.sort_unstable();
+                return Ok(Chosen::Look(Look {
+                    root,
+                    metainfo: known,
+                    unsure,
+                }));
+            }
+        }
         let before = std::mem::replace(&mut torrent.files, marks.clone());
-        let wants_more = marks.wants_more_than(&before);
-        entry.rec.total = Some(marks.size(known.info()));
+        let total = marks.size(known.info());
+        entry.rec.total = Some(total);
+        let Looked { origins, have } = looked.unwrap_or_default();
+        // A file that is there already is found by the check of a new run.
+        let is_there = origins.iter().any(|(_, origin)| *origin == Origin::Found);
+        if runs && !is_there {
+            for (file, origin) in origins {
+                torrent.origins.set(file, origin);
+            }
+        }
+        if is_complete && !wants_more {
+            entry.rec.downloaded = total;
+        } else if !runs {
+            entry.rec.downloaded = entry.rec.downloaded.min(total);
+            let missing = have.map(|have| place::missing(known.info(), &marks, &have));
+            note_progress(entry, missing);
+        }
         self.save(id, Part::Progress).await;
         self.save_meta(id).await;
         if is_complete && wants_more {
@@ -561,14 +679,21 @@ impl Actor {
             self.save_meta(id).await;
             self.stop_torrent(id);
             self.set_state(id, JobState::Queued).await;
-            return Ok(None);
+            return Ok(Chosen::Done);
         }
         self.announce(id);
+        if runs && is_there {
+            // It goes back into the queue when this run has ended.
+            self.stop_torrent(id);
+            return Ok(Chosen::Done);
+        }
         let live = self.torrents.live.get(&id);
-        Ok(live.map(|live| Ordered {
-            orders: live.orders.clone(),
-            files: marks.priorities(),
-            before,
+        Ok(live.map_or(Chosen::Done, |live| {
+            Chosen::Ordered(Ordered {
+                orders: live.orders.clone(),
+                files: marks.priorities(),
+                before,
+            })
         }))
     }
 
@@ -634,11 +759,11 @@ impl Actor {
                 (Some((handle, true)), ..) => handle.pieces().await.ok().flatten(),
                 (_, Some(known), Some(root)) => {
                     let saved = hub.kept.resume(id).await;
-                    let (known, marks) = (known.clone(), torrent.files.clone());
+                    let known = known.clone();
                     let look = tokio::task::spawn_blocking(move || {
                         let info = known.info();
                         let saved = storage_state(&saved, info.info_hash())?;
-                        place::pieces(&root, info, &marks, &saved)
+                        place::pieces(&root, info, &saved)
                     });
                     look.await.ok().flatten()
                 }
@@ -774,6 +899,7 @@ impl Actor {
                 }
                 return;
             }
+            Event::Looked(id, choice, looked) => return self.looked(id, choice, looked).await,
             Event::Run {
                 id,
                 generation,
@@ -804,6 +930,17 @@ impl Actor {
             Step::Placed(place, reply) => {
                 let taken = self.placed(id, place).await;
                 let _ = reply.send(taken);
+            }
+            Step::Origins(origins, reply) => {
+                if let Some(torrent) = self.torrent_mut(id) {
+                    for (file, origin) in origins {
+                        torrent.origins.set(file, origin);
+                    }
+                }
+                // First of all: without it the files would be taken for
+                // somebody else's after a crash.
+                self.save_meta(id).await;
+                let _ = reply.send(());
             }
             Step::Joined(handle, has_files) => {
                 live.handle = Some(handle);
@@ -932,7 +1069,9 @@ impl Actor {
             return Go::Stop;
         };
         let limit = torrent.seed_limit.unwrap_or(SeedLimit::of(&settings));
+        let is_unsure = |file: &usize| torrent.origins.of(*file) == Origin::Unknown;
         Go::Start(Box::new(Plan {
+            unsure: torrent.files.wanted().filter(is_unsure).collect(),
             marks: torrent.files.clone(),
             sequential: torrent.sequential,
             limit: limit.for_session(),
@@ -1035,6 +1174,7 @@ impl Actor {
     }
 
     async fn torrent_ended(&mut self, id: JobId, end: End, last: Last) {
+        let known = self.metainfo(id).await;
         let live = self.torrents.live.remove(&id);
         let is_ending = self.shutdown.is_some();
         let Some(entry) = self.jobs.get_mut(&id) else {
@@ -1050,8 +1190,15 @@ impl Actor {
                 torrent.note(numbers);
                 torrent.is_open = false;
             }
-            if run.is_some() {
-                note_progress(entry, numbers);
+            // Counted anew: the session may not have heard of the last choice
+            // of files.
+            if run.is_some()
+                && numbers.missing.is_some()
+                && let (Some(torrent), Some(known)) = (&entry.meta.torrent, &known)
+                && let Some(have) = &last.files.have
+            {
+                let missing = place::missing(known.info(), &torrent.files, have);
+                note_progress(entry, Some(missing));
             }
         }
         if let Some(delete_files) = entry.removing {
@@ -1198,7 +1345,7 @@ impl Actor {
             let is_checking = matches!(facts.stage, TorrentStage::Checking { .. });
             if entry.run.is_some() && live.has_files {
                 if !is_checking {
-                    note_progress(entry, numbers);
+                    note_progress(entry, numbers.missing);
                 }
                 let left = numbers.missing.filter(|_| stats.down_speed > 0);
                 if entry.is_told {

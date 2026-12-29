@@ -903,8 +903,11 @@ impl CoreHandle {
 
     /// Removes a job from the list. With `delete_files`, also deletes the
     /// downloaded file and any partial data. Of a torrent these are the files
-    /// it has made, and the folders that are empty without them. Files that
-    /// were complete already when it was added stay.
+    /// it has made, and the folders that are empty without them. A file that
+    /// was there before the torrent had it stays.
+    ///
+    /// Without `delete_files` only partial data goes: of a torrent the files
+    /// that were never complete, and only as the torrent has left them.
     pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
         self.ask(|reply| Command::Remove {
             id,
@@ -1077,6 +1080,11 @@ impl CoreHandle {
     ///
     /// If it was complete and one more file is wanted, it goes back into the
     /// queue, and sends again when it has that.
+    ///
+    /// A file that is at the place of one that is wanted now, and that the
+    /// torrent has not made, is never written over. If it is certainly the
+    /// right one it is taken as it is. If not, this fails with
+    /// [`CoreError::Failed`] and nothing changes.
     ///
     /// [`CoreError::InvalidItems`]: the torrent has no such file, or none
     /// would be left that is wanted. [`CoreError::NotAllowed`]: the job is no

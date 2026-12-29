@@ -21,6 +21,7 @@ use std::{
 use allmedia_store::JobId;
 use allmedia_torrent::{
     InfoHash, Magnet, Metainfo,
+    peer::Bitfield,
     picker::Priority,
     session::{
         DetailsSearch, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState, storage_state,
@@ -35,11 +36,11 @@ use tokio::{
 use tracing::{error, warn};
 
 use super::{
-    facts::{SeedingEnd, TorrentTrouble, all_refuse},
+    facts::{FilePriority, SeedingEnd, TorrentTrouble, all_refuse},
     failures,
     hub::Hub,
     place::{self, Place},
-    record::{Marks, Numbers, OnDisk},
+    record::{Marks, Numbers, OnDisk, Origin},
 };
 use crate::{CoreError, Failure, FailureKind, failure::CRASHED, source::raised, task::Internal};
 
@@ -50,8 +51,26 @@ const LOOK: Duration = Duration::from_secs(1);
 /// written since then is checked.
 const SAVE: Duration = Duration::from_secs(60);
 
+/// Files that the user wants or does not want any more, and who waits to hear
+/// that this is so.
+pub(crate) struct FileChoice {
+    pub(crate) files: Vec<(usize, FilePriority)>,
+    pub(crate) reply: oneshot::Sender<Result<(), CoreError>>,
+}
+
+/// What the disk says before other files are wanted.
+#[derive(Default)]
+pub(crate) struct Looked {
+    /// Of the files that are wanted anew.
+    pub(crate) origins: Vec<(usize, Origin)>,
+    /// The pieces that are there, as far as that is known.
+    pub(crate) have: Option<Bitfield>,
+}
+
 /// What the actor hears of torrents.
 pub(crate) enum Event {
+    /// Somebody has looked at the disk for a choice of files.
+    Looked(JobId, FileChoice, Result<Looked, Failure>),
     /// This port was chosen, and is to be kept.
     Port(u16),
     Run {
@@ -70,6 +89,9 @@ pub(crate) enum Step {
     Details(Arc<Metainfo>, oneshot::Sender<Go>),
     /// Where its files could go.
     Placed(Place, oneshot::Sender<Taken>),
+    /// It is about to write files that it has not written before, and this is
+    /// what was at their places.
+    Origins(Vec<(usize, Origin)>, oneshot::Sender<()>),
     /// The session has it. `true`: with its files, and not only to ask what
     /// they are.
     Joined(TorrentHandle, bool),
@@ -108,6 +130,8 @@ pub(crate) struct Plan {
     pub(crate) upload_slots: usize,
     /// Its place, if it has one.
     pub(crate) root: Option<PathBuf>,
+    /// Wanted files of which it isn't known what is at their places in there.
+    pub(crate) unsure: Vec<usize>,
     /// Something of it was there at the end of the last run.
     pub(crate) has_begun: bool,
     pub(crate) search: Search,
@@ -312,6 +336,14 @@ impl TorrentTask {
             Some(Go::Stop) | None => return Err(STOPPED),
         };
         let (root, resume) = self.place(&metainfo, &plan).await?;
+        if !plan.unsure.is_empty() && !self.only_seeds {
+            let (root, metainfo) = (root.clone(), metainfo.clone());
+            let (unsure, shared) = (plan.unsure.clone(), self.shared.clone());
+            let look = move || place::origins(&root, metainfo.info(), &unsure, &shared.cancel);
+            let origins = blocking(look).await??;
+            let noted = self.ask(|reply| Step::Origins(origins, reply)).await;
+            noted.ok_or(STOPPED)?;
+        }
         let mut files = Files {
             root: root.clone(),
             metainfo: metainfo.clone(),

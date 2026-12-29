@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use allmedia_settings::{RatioLimit, TimeLimit, Values};
-use allmedia_torrent::{Info, InfoHash, picker::Priority, session, storage::Selection};
+use allmedia_torrent::{
+    Info, InfoHash, peer::Bitfield, picker::Priority, session, storage::Selection,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::facts::{FilePriority, SeedingEnd};
@@ -216,6 +218,8 @@ pub(crate) struct OnDisk {
     /// Those that aren't there. None if their folder isn't either: it can be
     /// on a disk that is not connected.
     pub(crate) missing: Vec<usize>,
+    /// The pieces that are there, if somebody has looked.
+    pub(crate) have: Option<Bitfield>,
 }
 
 /// A letter for each: a torrent can have thousands of files.
@@ -364,6 +368,7 @@ mod tests {
         origins.note_end(&OnDisk {
             whole: vec![0, 2],
             missing: vec![1, 2, 9],
+            have: None,
         });
         assert_eq!(known(&origins), [Whole, Unknown, Unknown, Whole, Unknown]);
         assert_eq!(origins.0.len(), 4, "nothing to say about others");
