@@ -70,6 +70,25 @@ impl Torrent {
         }
     }
 
+    /// One file, without a folder.
+    pub(crate) fn single(name: &str, length: usize) -> Self {
+        let salt = name.bytes().map(usize::from).sum();
+        let content = allmedia_testkit::body_salted(length, salt);
+        let hashes = content.chunks(PIECE).map(InfoHash::of);
+        let hashes: Vec<u8> = hashes.flat_map(|hash| *hash.as_bytes()).collect();
+        let info = Item::dict([
+            ("length", Item::from(length as i64)),
+            ("name", Item::from(name)),
+            ("piece length", Item::from(PIECE as i64)),
+            ("pieces", Item::from(hashes)),
+        ]);
+        let bytes = [&b"d4:info"[..], &info.encode(), b"e"].concat();
+        Self {
+            metainfo: Metainfo::from_bytes(&bytes).unwrap(),
+            files: vec![(name.into(), content)],
+        }
+    }
+
     pub(crate) fn info(&self) -> &Info {
         self.metainfo.info()
     }

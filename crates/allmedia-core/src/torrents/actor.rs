@@ -29,7 +29,12 @@ use allmedia_torrent::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
-use super::{Actor, Entry, Phase, Run, jobs::REMOVAL, save::Part};
+use super::{
+    Actor, Entry, Phase, Run,
+    jobs::REMOVAL,
+    save::Part,
+    timetable::{expected_name, sort, sort_in},
+};
 use crate::{
     AddRequest, Ask, Choice, CoreConfig, CoreError, CoreEvent, Failure, JobProgress, Settings,
     meta::JobMeta,
@@ -321,6 +326,9 @@ impl Actor {
         }
         let mut torrent = TorrentMeta::new(info_hash);
         let folder = self.preferences.folder().to_owned();
+        // Like every download it goes to the folder of its category, by the
+        // name of its file or of its folder.
+        let sort_in = (req.dir.is_none()).then(|| sort_in(&self.timetable, &folder));
         let mut rec = JobRecord::new(url, req.dir.unwrap_or(folder));
         rec.kind = JobKind::Torrent;
         rec.headers = req.headers;
@@ -333,8 +341,11 @@ impl Actor {
             batch,
             ask: req.ask == Ask::Always,
             ask_as_set: req.ask == Ask::AsSet,
+            sort_in: sort_in.flatten(),
             ..JobMeta::default()
         };
+        let expected = expected_name(&rec, &meta);
+        sort(&self.timetable, &meta, &mut rec, &expected);
         if let Asked::File(metainfo) = asked {
             torrent.files = Marks::all(metainfo.info());
             rec.total = Some(torrent.files.size(metainfo.info()));
@@ -1066,6 +1077,8 @@ impl Actor {
         entry.rec.total = Some(torrent.files.size(info));
         if entry.rec.dest.is_none() {
             entry.rec.filename = name_of(&metainfo).or(entry.rec.filename.take());
+            let expected = expected_name(&entry.rec, &entry.meta);
+            sort(&self.timetable, &entry.meta, &mut entry.rec, &expected);
             let (dir, name) = (entry.rec.dir.clone(), entry.rec.filename.clone());
             // Only a name to show: the next start finds it out again.
             if let Err(e) = self.store.set_folder(id, dir, name).await {

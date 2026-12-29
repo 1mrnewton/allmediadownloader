@@ -252,3 +252,50 @@ async fn the_user_is_asked_about_a_torrent_before_its_time() {
         seeder.core.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_goes_to_the_folder_of_its_category() {
+    let dir = temp_dir("times-sort");
+    let clock = Fed::new(OPENS, |_| 0);
+    let mut config = torrent_config(&dir.join("other"));
+    keeps_to(&clock, &mut config);
+    let downloads = config.download_dir.clone();
+    let core = Core::spawn(config).await.unwrap();
+    let single = |name: &str| Torrent::single(name, 90_000);
+    let films = Torrent::new("Films", &[("a.mkv", 90_000), ("b.mkv", 90_000)], &[]);
+    let own = dir.join("own");
+    let mut seeders = Vec::new();
+    // The link of the first says nothing about its name.
+    for (at, (torrent, is_named, folder, there)) in [
+        (single("Film.mkv"), false, None, "Video/Film.mkv"),
+        (single("Song.mp3"), true, None, "Audio/Song.mp3"),
+        (films, true, None, "Films/a.mkv"),
+        (single("Show.mkv"), true, Some(own.clone()), "Show.mkv"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seeder = Seeder::new(&dir.join(at.to_string()), &torrent).await;
+        let magnet = match is_named {
+            true => torrent.magnet(seeder.address),
+            false => format!(
+                "magnet:?xt=urn:btih:{}&x.pe={}",
+                torrent.info().info_hash(),
+                seeder.address
+            ),
+        };
+        let request = AddRequest {
+            dir: folder.clone(),
+            ..AddRequest::new(magnet)
+        };
+        let id = core.add(request).await.unwrap();
+        let done = completed(&core, id).await;
+        let folder = folder.unwrap_or(downloads.clone());
+        assert!(folder.join(there).is_file(), "{there}: {done:?}");
+        seeders.push(seeder);
+    }
+    core.shutdown().await.unwrap();
+    for seeder in seeders {
+        seeder.core.shutdown().await.unwrap();
+    }
+}
