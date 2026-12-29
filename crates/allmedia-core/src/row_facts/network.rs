@@ -56,6 +56,8 @@ struct Silent {
     refused: bool,
     is_doubtful: bool,
     jobs: HashSet<JobId>,
+    /// When each of its servers failed last.
+    servers: HashMap<String, Instant>,
 }
 
 /// One server that could not be reached.
@@ -75,7 +77,7 @@ struct Down {
     next: Instant,
     pause: Duration,
     is_looking: bool,
-    /// When each server was asked last.
+    /// When each server was asked last, by a look or by a download.
     asked: HashMap<String, Instant>,
     /// The one to ask next, whatever that says.
     first: Option<String>,
@@ -103,6 +105,7 @@ impl Network {
         }
         if let Some(down) = &mut self.down {
             down.to_mark.extend(miss.job);
+            down.asked.insert(miss.server.server.clone(), now);
             return;
         }
         self.silent
@@ -113,24 +116,30 @@ impl Network {
             refused: true,
             is_doubtful: true,
             jobs: HashSet::new(),
+            servers: HashMap::new(),
         });
         host.last = now;
         host.refused &= miss.server.refused;
         host.is_doubtful &= miss.is_doubtful;
         host.jobs.extend(miss.job);
+        host.servers.insert(miss.server.server.clone(), now);
 
         let saying_nothing = self.silent.values().filter(|host| !host.refused).count();
         let is_enough = saying_nothing >= SILENT || self.silent.len() >= SILENT_OR_REFUSING;
         if is_enough && self.silent.values().any(|host| !host.is_doubtful) {
             info!(hosts = self.silent.len(), "no network: nothing answers");
-            let silent = std::mem::take(&mut self.silent);
+            let (mut asked, mut to_mark) = (HashMap::new(), Vec::new());
+            for host in std::mem::take(&mut self.silent).into_values() {
+                asked.extend(host.servers);
+                to_mark.extend(host.jobs);
+            }
             self.down = Some(Down {
                 next: now + self.pauses.0,
                 pause: self.pauses.0,
                 is_looking: false,
-                asked: HashMap::new(),
+                asked,
                 first: None,
-                to_mark: silent.into_values().flat_map(|host| host.jobs).collect(),
+                to_mark,
             });
         }
     }
@@ -166,8 +175,10 @@ impl Network {
     }
 
     /// Which of the servers that jobs wait for is to be asked now, if any: the
-    /// one that was not asked for the longest time. The caller asks it and
-    /// tells what came of it with [`Network::looked`].
+    /// one that was not asked for the longest time, so first of all one that
+    /// nobody has tried: those that have just failed may be gone for a reason
+    /// of their own. The caller asks it and tells what came of it with
+    /// [`Network::looked`].
     pub(crate) fn whom_to_ask(&mut self, now: Instant, servers: &[String]) -> Option<String> {
         if !self.is_due(now) {
             return None;
@@ -418,6 +429,29 @@ mod tests {
         network.looked(now, true);
         assert!(!network.is_down());
         assert_eq!(network.whom_to_ask(now + LONGEST_PAUSE, &more), None);
+    }
+
+    #[test]
+    fn a_server_that_nobody_has_tried_is_asked_first() {
+        let (mut network, start) = network();
+        let [a, b, c, good] = ["a", "b", "c", "good"].map(|name| format!("http://{name}.example"));
+        network.missed(start, miss(&silent(&b), None));
+        network.missed(start + SECOND, miss(&silent(&a), None));
+        assert!(network.is_down());
+        // One that was still running fails later.
+        network.missed(start + SECOND * 2, miss(&silent(&c), None));
+        // In the order of the queue.
+        let servers = [a.clone(), b.clone(), c.clone(), good.clone()];
+        let mut now = start;
+        let asked = [good, b, a, c].map(|server| {
+            now += LONGEST_PAUSE;
+            let asked = network.whom_to_ask(now, &servers);
+            network.looked(now, false);
+            (asked, Some(server))
+        });
+        for (asked, wanted) in asked {
+            assert_eq!(asked, wanted);
+        }
     }
 
     #[test]
