@@ -682,7 +682,15 @@ async fn a_file_that_came_while_the_torrent_was_paused_stays() {
     core.pause(id).await.unwrap();
     wait_for(&core, id, "the pause", is(JobState::Paused)).await;
     std::fs::remove_file(&mine).unwrap();
+    let before = job(&core, id).await;
+    assert_eq!(before.total, Some(900_000));
     core.set_files(id, vec![(2, normal)]).await.unwrap();
+    let more = job(&core, id).await;
+    // The pieces at its ends are partly another's, so it is no exact sum.
+    let missing = |j: &allmedia_core::JobView| j.total.unwrap() - j.downloaded;
+    assert_eq!(more.total, Some(1_200_000));
+    let anew = missing(&more) - missing(&before);
+    assert!(anew.abs_diff(300_000) <= 2 * PIECE as u64, "{anew}");
     std::fs::write(&mine, "mine").unwrap();
     core.resume(id).await.unwrap();
     let (failed, words) = wait_for_failure(&core, id).await;
@@ -791,6 +799,12 @@ async fn files_can_be_chosen_again_while_it_runs_and_after() {
     let details = core.torrent(id).await.unwrap();
     let has: Vec<u64> = details.files.iter().map(|f| f.has).collect();
     assert_eq!((has[0], has[2]), (400_000, 300_000));
+
+    // One less: that is all of it as well.
+    core.set_files(id, vec![(2, Skip)]).await.unwrap();
+    let done = job(&core, id).await;
+    assert_eq!(done.state, JobState::Completed);
+    assert_eq!((done.total, done.downloaded), (Some(400_000), 400_000));
     core.shutdown().await.unwrap();
 }
 
