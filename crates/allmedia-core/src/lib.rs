@@ -206,9 +206,9 @@ use tokio::{
 };
 use torrents::TorrentCommand;
 pub use torrents::{
-    BOOTSTRAP, FilePriority, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig,
-    TorrentDetails, TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo,
-    TorrentPeer, TorrentStage, TorrentTracker, TorrentTrouble,
+    FilePriority, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig, TorrentDetails,
+    TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo, TorrentPeer,
+    TorrentStage, TorrentTracker, TorrentTrouble,
 };
 
 /// How the core is set up. Built by the app from its config/paths.

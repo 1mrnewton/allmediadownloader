@@ -33,6 +33,7 @@ use std::{
 };
 
 use allmedia_store::JobId;
+use allmedia_torrent::dht::WELL_KNOWN_BOOTSTRAP;
 use tokio::sync::oneshot;
 
 use crate::CoreError;
@@ -59,7 +60,7 @@ pub struct TorrentConfig {
     pub dht: Option<bool>,
     /// The nodes from which the DHT is joined, as `host:port`. They are asked
     /// only while too few others are known: the first time, as a rule. The
-    /// default is [`BOOTSTRAP`].
+    /// default is [`WELL_KNOWN_BOOTSTRAP`](allmedia_torrent::dht::WELL_KNOWN_BOOTSTRAP).
     pub bootstrap: Vec<String>,
     /// How long a magnet link may take to get its details from peers, before
     /// the job fails ([`crate::TorrentProblem::NoDetails`]). It counts
@@ -70,25 +71,13 @@ pub struct TorrentConfig {
     pub no_peers_after: Duration,
 }
 
-/// Nodes that are there to let others into the DHT.
-pub const BOOTSTRAP: [&str; 4] = [
-    // BitTorrent, Inc. (Rainberry), which makes the BitTorrent client.
-    "router.bittorrent.com:6881",
-    // The same company, for its client uTorrent.
-    "router.utorrent.com:6881",
-    // The Transmission project.
-    "dht.transmissionbt.com:6881",
-    // Arvid Norberg, who maintains the libtorrent library.
-    "dht.libtorrent.org:25401",
-];
-
 impl Default for TorrentConfig {
     fn default() -> Self {
         Self {
             ip: Ipv4Addr::UNSPECIFIED.into(),
             port: None,
             dht: None,
-            bootstrap: BOOTSTRAP.map(str::to_owned).to_vec(),
+            bootstrap: WELL_KNOWN_BOOTSTRAP.map(str::to_owned).to_vec(),
             details_patience: Duration::from_secs(10 * 60),
             no_peers_after: Duration::from_secs(30),
         }
