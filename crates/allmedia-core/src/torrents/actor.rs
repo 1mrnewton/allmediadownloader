@@ -1,0 +1,1239 @@
+//! What the actor does with the jobs that are torrents. This is a part of
+//! [`super`], and only here to be with the other files about torrents.
+//!
+//! Such a job holds its queue slot like any other, by `entry.run`, while it
+//! gets its details, checks its files and downloads. Its phase stays
+//! [`Phase::Starting`], which says to everybody else: not to be aborted, and
+//! without a control. What stops it is in [`Live`]. That is there for as long
+//! as the torrent has a task, so also while the job is complete and sends.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use allmedia_engine::sanitize_filename;
+use allmedia_settings::{AskQuality, Change, Field};
+use allmedia_store::{JobId, JobKind, JobRecord, JobState};
+use allmedia_torrent::{
+    InfoHash, Magnet, Metainfo,
+    picker::Priority,
+    session::{TorrentHandle, storage_state},
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{info, warn};
+
+use super::{Actor, Entry, Phase, Run, jobs::REMOVAL, save::Part};
+use crate::{
+    AddRequest, Ask, Choice, CoreConfig, CoreError, CoreEvent, Failure, JobProgress, Settings,
+    meta::JobMeta,
+    task::Internal,
+    torrents::{
+        FilePriority, MOST_BYTES, SeedLimit, SeedingEnd, TorrentCommand, TorrentDetails,
+        TorrentFacts, TorrentFile, TorrentInfo, TorrentStage, failures,
+        hub::{Hub, Wishes},
+        kept::Kept,
+        place::{self, Place},
+        record::{Marks, Numbers, Seeding, TorrentMeta},
+        run::{End, Event, Go, Order, Plan, Search, Shared, Step, Taken, TorrentTask},
+    },
+};
+
+/// How often the numbers of a torrent are told.
+const TOLD: Duration = Duration::from_secs(1);
+
+const NO_TORRENT: CoreError = CoreError::NotAllowed("this download isn't a torrent");
+const NO_DETAILS: CoreError =
+    CoreError::NotAllowed("it isn't known yet what is in this torrent; wait until it is");
+const CHOOSE_FIRST: CoreError =
+    CoreError::NotAllowed("choose which files of this torrent to download first");
+
+/// The torrents of the app.
+pub(super) struct Torrents {
+    hub: Arc<Hub>,
+    live: HashMap<JobId, Live>,
+    /// What is in them, as far as somebody has asked.
+    known: HashMap<JobId, Arc<Metainfo>>,
+}
+
+/// A torrent that has a task.
+struct Live {
+    generation: u64,
+    /// Raised to end it. If this goes away, it ends too.
+    stop: watch::Sender<bool>,
+    shared: Arc<Shared>,
+    orders: mpsc::UnboundedSender<Order>,
+    handle: Option<TorrentHandle>,
+    /// The session has its files. Before that there is only something to say
+    /// about the details.
+    has_files: bool,
+    /// The user has taken the end back.
+    again: bool,
+    told: Instant,
+}
+
+impl Live {
+    fn stop(&self) {
+        self.shared.cancel();
+        self.stop.send_replace(true);
+    }
+}
+
+/// A choice of files that the session is still to hear of.
+struct Ordered {
+    orders: mpsc::UnboundedSender<Order>,
+    files: Vec<Priority>,
+    before: Marks,
+}
+
+impl Ordered {
+    fn send(self, reply: oneshot::Sender<Result<(), CoreError>>) {
+        let order = Order::Files {
+            files: self.files,
+            before: self.before,
+            reply,
+        };
+        if let Err(mpsc::error::SendError(Order::Files { reply, .. })) = self.orders.send(order) {
+            // The run has just ended. The choice is saved for the next.
+            let _ = reply.send(Ok(()));
+        }
+    }
+}
+
+fn no_such_file(at: usize) -> CoreError {
+    CoreError::InvalidItems(format!("the torrent has no file number {at}"))
+}
+
+fn no_file_chosen() -> CoreError {
+    CoreError::InvalidItems("choose at least one file of the torrent".into())
+}
+
+fn name_of(metainfo: &Metainfo) -> Option<String> {
+    let name = place::name_on_disk(metainfo.info())?;
+    Some(name.to_string_lossy().into_owned())
+}
+
+/// How far a download is, by the bytes of the wanted files. The session counts
+/// whole pieces, and those at the ends of a file have bytes of its neighbours.
+fn note_progress(entry: &mut Entry, numbers: Numbers) {
+    if let (Some(missing), Some(total)) = (numbers.missing, entry.rec.total) {
+        entry.rec.downloaded = total.saturating_sub(missing);
+    }
+}
+
+/// What a request adds, if it is a torrent.
+pub(super) enum Asked {
+    Magnet(Box<Magnet>),
+    File(Box<Metainfo>),
+}
+
+/// Reads what a request says about a torrent. `None`: it is for something
+/// else.
+pub(super) async fn asked_for(req: &AddRequest) -> Result<Option<Asked>, CoreError> {
+    let bytes = match &req.torrent {
+        Some(TorrentFile::Bytes(bytes)) => bytes.clone(),
+        Some(TorrentFile::Path(path)) => read(path.clone()).await.map_err(CoreError::Failed)?,
+        None => {
+            let link = req.url.trim();
+            let scheme = link.get(.."magnet:".len());
+            if !scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:")) {
+                return Ok(None);
+            }
+            let magnet = Magnet::parse(link).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+            return Ok(Some(Asked::Magnet(Box::new(magnet))));
+        }
+    };
+    let metainfo =
+        Metainfo::from_bytes(&bytes).map_err(|e| CoreError::Failed(failures::unreadable(&e)))?;
+    Ok(Some(Asked::File(Box::new(metainfo))))
+}
+
+async fn read(path: PathBuf) -> Result<Arc<[u8]>, Failure> {
+    let read = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(MOST_BYTES).unwrap_or(u64::MAX);
+        std::fs::File::open(&path)
+            .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+            .map_err(|e| failures::file_unreadable(&path, &e))?;
+        match bytes.len() > MOST_BYTES {
+            true => Err(failures::too_large()),
+            false => Ok(bytes.into()),
+        }
+    });
+    read.await.unwrap_or_else(|_| Err(failures::stopped()))
+}
+
+impl Torrents {
+    pub(super) fn new(
+        config: &CoreConfig,
+        (net, down): (allmedia_net::Net, allmedia_engine::RateLimiter),
+        settings: &Settings,
+        itx: mpsc::UnboundedSender<Internal>,
+    ) -> Self {
+        let kept = Kept::new(config.database.as_deref());
+        let hub = Hub::new(config.torrents.clone(), net, down, kept, itx, of(settings));
+        let up = settings.limit_upload.bytes_per_second();
+        hub.up.set_rate(up.unwrap_or(0));
+        Self {
+            hub: Arc::new(hub),
+            live: HashMap::new(),
+            known: HashMap::new(),
+        }
+    }
+}
+
+fn of(settings: &Settings) -> Wishes {
+    Wishes {
+        port: settings.torrent_port,
+        find_peers: settings.find_peers,
+    }
+}
+
+impl Entry {
+    /// Complete, and sending or about to.
+    pub(super) fn is_seeding(&self) -> bool {
+        self.seeding() == Some(Seeding::On)
+    }
+
+    pub(super) fn is_seeding_paused(&self) -> bool {
+        self.seeding() == Some(Seeding::Paused)
+    }
+
+    fn seeding(&self) -> Option<Seeding> {
+        let is_complete = self.rec.state == JobState::Completed;
+        let meta = self.meta.torrent.as_ref().filter(|_| is_complete)?;
+        Some(meta.seeding)
+    }
+
+    /// The folder the torrent has its files in.
+    fn root(&self) -> Option<PathBuf> {
+        let dest = self.rec.dest.as_deref()?;
+        dest.parent().map(Path::to_owned)
+    }
+
+    pub(super) fn torrent_facts(&self) -> Option<TorrentFacts> {
+        let meta = self.meta.torrent.as_ref()?;
+        let is_complete = self.rec.state == JobState::Completed;
+        Some(TorrentFacts::of(meta, self.torrent.as_ref(), is_complete))
+    }
+}
+
+impl Actor {
+    pub(super) fn is_torrent(&self, id: JobId) -> bool {
+        let entry = self.jobs.get(&id);
+        entry.is_some_and(|entry| entry.meta.torrent.is_some())
+    }
+
+    /// The job that has this torrent already.
+    fn job_of(&self, info_hash: InfoHash) -> Option<JobId> {
+        let has = |entry: &Entry| {
+            let meta = entry.meta.torrent.as_ref();
+            entry.removing.is_none() && meta.is_some_and(|meta| meta.is(info_hash))
+        };
+        self.visible_where(has).first().copied()
+    }
+
+    // ---- at the start ------------------------------------------------------
+
+    /// Goes on sending what was sent when the app stopped, and forgets what
+    /// was kept for jobs that are gone.
+    pub(super) async fn begin_torrents(&mut self) {
+        let jobs = self.jobs.keys().copied().collect();
+        self.torrents.hub.kept.tidy(jobs).await;
+        if self.config.resume_on_start {
+            for id in self.visible_where(Entry::is_seeding) {
+                self.run_torrent(id).await;
+            }
+        }
+    }
+
+    // ---- what the user does ------------------------------------------------
+
+    /// The job for a new torrent, for the caller to put into the list.
+    pub(super) fn torrent_job(
+        &mut self,
+        req: AddRequest,
+        asked: &Asked,
+        batch: Option<u64>,
+    ) -> Result<(JobRecord, JobMeta), CoreError> {
+        let (info_hash, url, name) = match asked {
+            Asked::Magnet(magnet) => (
+                magnet.info_hash(),
+                req.url.trim().to_owned(),
+                magnet.name().map(sanitize_filename),
+            ),
+            Asked::File(metainfo) => (
+                metainfo.info_hash(),
+                metainfo.magnet().to_string(),
+                name_of(metainfo),
+            ),
+        };
+        if let Some(other) = self.job_of(info_hash) {
+            return Err(CoreError::SameTorrent(other));
+        }
+        let mut torrent = TorrentMeta::new(info_hash);
+        let folder = self.preferences.folder().to_owned();
+        let mut rec = JobRecord::new(url, req.dir.unwrap_or(folder));
+        rec.kind = JobKind::Torrent;
+        rec.headers = req.headers;
+        rec.filename = name.filter(|name| !name.is_empty());
+        rec.connections = self.preferences.connections();
+        if req.paused {
+            rec.state = JobState::Paused;
+        }
+        let mut meta = JobMeta {
+            batch,
+            ask: req.ask == Ask::Always,
+            ask_as_set: req.ask == Ask::AsSet,
+            ..JobMeta::default()
+        };
+        if let Asked::File(metainfo) = asked {
+            torrent.files = Marks::all(metainfo.info());
+            rec.total = Some(torrent.files.size(metainfo.info()));
+            if self.asks_about(&meta, &torrent) {
+                rec.state = JobState::Paused;
+                meta.awaiting_choice = true;
+            }
+        }
+        meta.torrent = Some(torrent);
+        rec.meta = meta.to_json();
+        Ok((rec, meta))
+    }
+
+    /// Keeps the torrent file of a job that is about to be in the list.
+    pub(super) async fn keep_torrent(&mut self, id: JobId, asked: Asked) {
+        if let Asked::File(metainfo) = asked {
+            self.know(id, metainfo.into()).await;
+        }
+    }
+
+    async fn know(&mut self, id: JobId, metainfo: Arc<Metainfo>) {
+        self.torrents.hub.kept.keep_metainfo(id, &metainfo).await;
+        self.torrents.known.insert(id, metainfo);
+    }
+
+    /// What is in the torrent of a job, if that is known.
+    async fn metainfo(&mut self, id: JobId) -> Option<Arc<Metainfo>> {
+        if let Some(known) = self.torrents.known.get(&id) {
+            return Some(known.clone());
+        }
+        let metainfo = Arc::new(self.torrents.hub.kept.metainfo(id).await?);
+        self.torrents.known.insert(id, metainfo.clone());
+        Some(metainfo)
+    }
+
+    /// Whether the user is asked which files of the torrent they want.
+    fn asks_about(&self, meta: &JobMeta, torrent: &TorrentMeta) -> bool {
+        let asks = match meta {
+            meta if meta.chosen => AskQuality::Never,
+            meta if meta.ask => AskQuality::Always,
+            meta if meta.ask_as_set => self.preferences.ask_quality(),
+            _ => AskQuality::Never,
+        };
+        match asks {
+            AskQuality::Always => true,
+            AskQuality::Playlists => torrent.files.count() > 1,
+            AskQuality::Never => false,
+        }
+    }
+
+    pub(super) async fn pause_torrent(&mut self, id: JobId) -> Result<(), CoreError> {
+        let entry = self.visible_mut(id)?;
+        let is_complete = entry.rec.state == JobState::Completed;
+        if is_complete && !entry.is_seeding() || !is_complete && !entry.rec.state.can_pause() {
+            return Err(CoreError::NotAllowed("this download can't be paused now"));
+        }
+        if is_complete {
+            if let Some(torrent) = &mut entry.meta.torrent {
+                torrent.seeding = Seeding::Paused;
+            }
+            self.save_meta(id).await;
+            self.stop_torrent(id);
+            self.announce(id);
+        } else if let Some(run) = &mut entry.run {
+            // `Step::Ended` says when it has stopped.
+            run.pause_requested = true;
+            self.stop_torrent(id);
+        } else {
+            self.set_state(id, JobState::Paused).await;
+        }
+        Ok(())
+    }
+
+    /// Tells the task of a torrent to end.
+    fn stop_torrent(&mut self, id: JobId) {
+        if let Some(live) = self.torrents.live.get_mut(&id) {
+            live.again = false;
+            live.stop();
+        }
+    }
+
+    /// `None`: this is for the rest of [`Actor::resume`] to do.
+    pub(super) async fn resume_torrent(&mut self, id: JobId) -> Option<Result<(), CoreError>> {
+        let settings = SeedLimit::of(self.preferences.saved());
+        let is_live = self.torrents.live.contains_key(&id);
+        let entry = self.visible_mut(id).ok()?;
+        if entry.meta.torrent.is_some() && entry.awaits_choice() {
+            return Some(Err(CHOOSE_FIRST));
+        }
+        let seeding = entry.seeding()?;
+        let torrent = entry.meta.torrent.as_mut()?;
+        if seeding == Seeding::On && is_live {
+            return Some(Err(CoreError::NotAllowed("this download isn't paused")));
+        }
+        // It has reached that one, and would end again at once.
+        let mut limit = torrent.seed_limit.unwrap_or(settings);
+        match seeding {
+            Seeding::Over(SeedingEnd::Ratio) => limit.ratio.on = false,
+            Seeding::Over(SeedingEnd::Time) => limit.time.on = false,
+            _ => {}
+        }
+        if limit != torrent.seed_limit.unwrap_or(settings) {
+            torrent.seed_limit = Some(limit);
+        }
+        torrent.seeding = Seeding::On;
+        self.save_meta(id).await;
+        match self.torrents.live.get_mut(&id) {
+            // It is still stopping.
+            Some(live) => live.again = true,
+            None => self.run_torrent(id).await,
+        }
+        self.announce(id);
+        Some(Ok(()))
+    }
+
+    pub(super) async fn choose_files(
+        &mut self,
+        id: JobId,
+        choice: Choice,
+    ) -> Result<(), CoreError> {
+        let entry = self.visible_mut(id)?;
+        if !entry.awaits_choice() {
+            return Err(super::jobs::NOT_WAITING);
+        }
+        let torrent = entry.meta.torrent.as_ref().ok_or(NO_TORRENT)?;
+        let mut torrent = torrent.clone();
+        let folder = match choice {
+            // Whatever is thought to be best: that is all of it.
+            Choice::Selector(_) => None,
+            Choice::Torrent {
+                files,
+                folder,
+                sequential,
+                seed_limit,
+            } => {
+                if let Some(limit) = seed_limit {
+                    // The rules are those of the settings.
+                    let mut rules = Settings::default();
+                    rules.apply(Change::SeedRatio(limit.ratio))?;
+                    rules.apply(Change::SeedTime(limit.time))?;
+                }
+                if let Some(no_file) = files.iter().find(|at| !torrent.files.is_file(**at)) {
+                    return Err(no_such_file(*no_file));
+                }
+                torrent.files = torrent.files.only(&files);
+                torrent.sequential = sequential;
+                torrent.seed_limit = seed_limit;
+                folder
+            }
+            _ => {
+                return Err(CoreError::NotAllowed(
+                    "this is a torrent: choose which of its files to download",
+                ));
+            }
+        };
+        if torrent.files.wanted().next().is_none() {
+            return Err(no_file_chosen());
+        }
+        if let Some(folder) = folder {
+            self.set_folder(id, folder).await?;
+        }
+        let known = self.metainfo(id).await;
+        let entry = self.visible_mut(id)?;
+        if let Some(known) = known {
+            entry.rec.total = Some(torrent.files.size(known.info()));
+        }
+        entry.meta.torrent = Some(torrent);
+        entry.meta.ask = false;
+        entry.meta.ask_as_set = false;
+        entry.meta.awaiting_choice = false;
+        entry.meta.chosen = true;
+        self.save(id, Part::Progress).await;
+        self.save_meta(id).await;
+        self.set_state(id, JobState::Queued).await;
+        Ok(())
+    }
+
+    /// Answers with what there is to choose of a torrent.
+    pub(super) fn torrent_choices<T: Send + Sync + 'static>(
+        &mut self,
+        id: JobId,
+        make: impl FnOnce(Box<TorrentInfo>) -> T + Send + 'static,
+        reply: oneshot::Sender<Result<T, CoreError>>,
+    ) {
+        let entry = self.visible_mut(id).map(|entry| &*entry);
+        let offer = match entry {
+            Ok(entry) if entry.awaits_choice() => entry.offer.clone(),
+            Ok(_) => {
+                let _ = reply.send(Err(super::jobs::NOT_WAITING));
+                return;
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let known = self.torrents.known.get(&id).cloned();
+        let kept = self.torrents.hub.kept.clone();
+        self.look(Some((id, offer)), reply, async move {
+            let metainfo = match known {
+                Some(known) => Some(known),
+                None => kept.metainfo(id).await.map(Arc::new),
+            };
+            // The next try asks the peers again.
+            let metainfo = metainfo.ok_or_else(failures::no_details)?;
+            Ok(make(Box::new(TorrentInfo::of(&metainfo))))
+        });
+    }
+
+    pub(super) async fn torrent_command(&mut self, command: TorrentCommand) {
+        match command {
+            TorrentCommand::Details(id, reply) => self.torrent_details(id, reply),
+            TorrentCommand::SetFiles(id, files, reply) => {
+                match self.set_files(id, &files).await {
+                    Ok(Some(order)) => order.send(reply),
+                    Ok(None) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+                self.schedule().await;
+            }
+            TorrentCommand::SetSequential(id, is_sequential, reply) => {
+                let _ = reply.send(self.set_sequential(id, is_sequential).await);
+            }
+            TorrentCommand::StopSeeding(id, reply) => {
+                let _ = reply.send(self.stop_seeding(id).await);
+            }
+        }
+    }
+
+    /// `Some`: the session is still to hear of it.
+    async fn set_files(
+        &mut self,
+        id: JobId,
+        files: &[(usize, FilePriority)],
+    ) -> Result<Option<Ordered>, CoreError> {
+        let known = self.metainfo(id).await;
+        let entry = self.visible_mut(id)?;
+        if entry.awaits_choice() {
+            return Err(CHOOSE_FIRST);
+        }
+        let is_complete = entry.rec.state == JobState::Completed;
+        let torrent = entry.meta.torrent.as_mut().ok_or(NO_TORRENT)?;
+        let known = known.ok_or(NO_DETAILS)?;
+        let mut marks = torrent.files.clone();
+        for (at, priority) in files {
+            match marks.0.get_mut(*at) {
+                Some(mark) if torrent.files.is_file(*at) => *mark = mark.set(*priority),
+                _ => return Err(no_such_file(*at)),
+            }
+        }
+        if marks.wanted().next().is_none() {
+            return Err(no_file_chosen());
+        }
+        let before = std::mem::replace(&mut torrent.files, marks.clone());
+        let wants_more = marks.wants_more_than(&before);
+        entry.rec.total = Some(marks.size(known.info()));
+        self.save(id, Part::Progress).await;
+        self.save_meta(id).await;
+        if is_complete && wants_more {
+            // Another download, with a place in the queue. If it is sending
+            // now, that ends first.
+            if let Some(torrent) = self.torrent_mut(id) {
+                torrent.seeding = Seeding::On;
+            }
+            self.save_meta(id).await;
+            self.stop_torrent(id);
+            self.set_state(id, JobState::Queued).await;
+            return Ok(None);
+        }
+        self.announce(id);
+        let live = self.torrents.live.get(&id);
+        Ok(live.map(|live| Ordered {
+            orders: live.orders.clone(),
+            files: marks.priorities(),
+            before,
+        }))
+    }
+
+    async fn set_sequential(&mut self, id: JobId, is_sequential: bool) -> Result<(), CoreError> {
+        let entry = self.visible_mut(id)?;
+        entry.meta.torrent.as_mut().ok_or(NO_TORRENT)?.sequential = is_sequential;
+        self.save_meta(id).await;
+        if let Some(live) = self.torrents.live.get(&id) {
+            let _ = live.orders.send(Order::Sequential(is_sequential));
+        }
+        self.announce(id);
+        Ok(())
+    }
+
+    async fn stop_seeding(&mut self, id: JobId) -> Result<(), CoreError> {
+        let entry = self.visible_mut(id)?;
+        let is_over = matches!(entry.seeding(), None | Some(Seeding::Over(_)));
+        let torrent = entry.meta.torrent.as_mut().ok_or(NO_TORRENT)?;
+        if is_over {
+            return Err(CoreError::NotAllowed("this torrent isn't seeding"));
+        }
+        torrent.seeding = Seeding::Over(SeedingEnd::Stopped);
+        self.save_meta(id).await;
+        self.stop_torrent(id);
+        self.announce(id);
+        Ok(())
+    }
+
+    fn torrent_mut(&mut self, id: JobId) -> Option<&mut TorrentMeta> {
+        self.jobs.get_mut(&id)?.meta.torrent.as_mut()
+    }
+
+    /// Everything about one torrent. Asking the session and looking at the
+    /// files is for a task of its own.
+    fn torrent_details(
+        &mut self,
+        id: JobId,
+        reply: oneshot::Sender<Result<TorrentDetails, CoreError>>,
+    ) {
+        let entry = self.visible_mut(id);
+        let asked = entry.and_then(|entry| {
+            let torrent = entry.meta.torrent.clone().ok_or(NO_TORRENT)?;
+            Ok((torrent, entry.root(), entry.rec.filename.clone()))
+        });
+        let (torrent, root, name) = match asked {
+            Ok(asked) => asked,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let known = self.torrents.known.get(&id).cloned();
+        let hub = self.torrents.hub.clone();
+        let live = self.torrents.live.get(&id);
+        let handle = live.and_then(|live| Some((live.handle.clone()?, live.has_files)));
+        tokio::spawn(async move {
+            let known = match known {
+                Some(known) => Some(known),
+                None => hub.kept.metainfo(id).await.map(Arc::new),
+            };
+            let runs = handle.as_ref().is_some_and(|(_, has_files)| *has_files);
+            let have = match (&handle, &known, root) {
+                (Some((handle, true)), ..) => handle.pieces().await.ok().flatten(),
+                (_, Some(known), Some(root)) => {
+                    let saved = hub.kept.resume(id).await;
+                    let (known, marks) = (known.clone(), torrent.files.clone());
+                    let look = tokio::task::spawn_blocking(move || {
+                        let info = known.info();
+                        let saved = storage_state(&saved, info.info_hash())?;
+                        place::pieces(&root, info, &marks, &saved)
+                    });
+                    look.await.ok().flatten()
+                }
+                _ => None,
+            };
+            let mut details = match &known {
+                Some(known) => TorrentDetails::of(known, &torrent.files, have.as_ref()),
+                None => TorrentDetails::nameless(&torrent.info_hash, name),
+            };
+            if let Some((handle, _)) = handle
+                && (runs || known.is_none())
+            {
+                let peers = handle.peers().await.unwrap_or_default();
+                let trackers = handle.trackers().await.unwrap_or_default();
+                details.met(peers, trackers, handle.stats().pieces);
+            }
+            details.listens_at = hub.address().await;
+            let _ = reply.send(Ok(details));
+        });
+    }
+
+    /// A setting has changed. What is not here counts later: the upload
+    /// slots for a torrent that starts, the port and the search for peers
+    /// for the next start of the app, if there was a torrent in this one.
+    pub(super) fn torrent_setting(&mut self, field: Field) {
+        let settings = self.preferences.saved().clone();
+        match field {
+            Field::LimitUpload => {
+                let limit = settings.limit_upload.bytes_per_second();
+                self.torrents.hub.up.set_rate(limit.unwrap_or(0));
+            }
+            Field::SeedRatio | Field::SeedTime => {
+                let limit = SeedLimit::of(&settings).for_session();
+                for (id, live) in &self.torrents.live {
+                    let torrent = self.jobs.get(id).and_then(|e| e.meta.torrent.as_ref());
+                    if torrent.is_some_and(|torrent| torrent.seed_limit.is_none()) {
+                        let _ = live.orders.send(Order::Limit(limit));
+                    }
+                }
+            }
+            Field::TorrentPort | Field::FindPeers => self.torrents.hub.wish(of(&settings)),
+            _ => {}
+        }
+    }
+
+    // ---- a run -------------------------------------------------------------
+
+    /// Starts the download of a job whose turn it is. `false`: that is not
+    /// for this to do.
+    pub(super) async fn start_torrent(&mut self, id: JobId) -> bool {
+        if !self.is_torrent(id) {
+            return false;
+        }
+        if self.torrents.live.contains_key(&id) {
+            // Its last run has not ended yet. It is started when it has.
+            return true;
+        }
+        let known = self.metainfo(id).await;
+        let Some(entry) = self.jobs.get(&id) else {
+            return true;
+        };
+        if known.is_none() && Magnet::parse(&entry.rec.url).is_err() {
+            // Its torrent file is lost, and has to be fetched again.
+            return false;
+        }
+        self.run_torrent(id).await;
+        self.set_state(id, JobState::Probing).await;
+        true
+    }
+
+    /// Gives a torrent its task, and a job that is not complete the slot.
+    async fn run_torrent(&mut self, id: JobId) {
+        let metainfo = self.metainfo(id).await;
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let magnet = Magnet::parse(&entry.rec.url).ok();
+        let torrent = entry.meta.torrent.as_ref();
+        let Some(info_hash) = torrent.and_then(|torrent| torrent.info_hash.parse().ok()) else {
+            // Nobody but the app writes it.
+            warn!(%id, "the torrent of this download isn't known any more");
+            return;
+        };
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let (stop, stopped) = watch::channel(false);
+        let (orders, ordered) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared::default());
+        let only_seeds = entry.rec.state == JobState::Completed;
+        let task = TorrentTask {
+            id,
+            generation,
+            hub: self.torrents.hub.clone(),
+            itx: self.itx.clone(),
+            info_hash,
+            metainfo,
+            magnet,
+            only_seeds,
+            stop: stopped,
+            orders: ordered,
+            shared: shared.clone(),
+        };
+        let task = task.spawn();
+        if !only_seeds {
+            entry.run = Some(Run {
+                generation,
+                task,
+                phase: Phase::Starting,
+                pause_requested: false,
+            });
+        }
+        let live = Live {
+            generation,
+            stop,
+            shared,
+            orders,
+            handle: None,
+            has_files: false,
+            again: false,
+            told: Instant::now(),
+        };
+        self.torrents.live.insert(id, live);
+    }
+
+    pub(super) async fn torrent_event(&mut self, event: Event) {
+        let (id, generation, step) = match event {
+            Event::Port(port) => {
+                // Kept, so that a router can be told once.
+                let change = Change::TorrentPort(Some(port));
+                if let Err(e) = self.change_setting(change).await {
+                    warn!("couldn't save the port for torrents: {e}");
+                }
+                return;
+            }
+            Event::Run {
+                id,
+                generation,
+                step,
+            } => (id, generation, step),
+        };
+        if let Step::Found(metainfo) = step {
+            if self.run_mut(id, generation).is_some() {
+                self.found_torrent(id, (*metainfo).into()).await;
+            }
+            return;
+        }
+        let live = self.torrents.live.get_mut(&id);
+        let Some(live) = live.filter(|live| live.generation == generation) else {
+            return;
+        };
+        match step {
+            Step::Found(_) => {}
+            Step::Details(metainfo, reply) => {
+                let go = self.details_of(id, metainfo).await;
+                let waits = matches!(go, Go::Wait);
+                let _ = reply.send(go);
+                if waits {
+                    self.schedule().await;
+                    self.check_shutdown().await;
+                }
+            }
+            Step::Placed(place, reply) => {
+                let taken = self.placed(id, place).await;
+                let _ = reply.send(taken);
+            }
+            Step::Joined(handle, has_files) => {
+                live.handle = Some(handle);
+                live.has_files = has_files;
+                if has_files {
+                    self.torrent_joined(id).await;
+                }
+            }
+            Step::Complete => self.torrent_complete(id).await,
+            Step::Refused(before) => {
+                let known = self.metainfo(id).await;
+                if let Some(entry) = self.jobs.get_mut(&id)
+                    && let Some(torrent) = &mut entry.meta.torrent
+                {
+                    entry.rec.total = known.map(|known| before.size(known.info()));
+                    torrent.files = before;
+                }
+                self.save_meta(id).await;
+                self.announce(id);
+            }
+            Step::Ended(end, numbers) => self.torrent_ended(id, end, numbers).await,
+        }
+    }
+
+    /// The link of a job has led to a torrent file. The job is a torrent from
+    /// now on.
+    async fn found_torrent(&mut self, id: JobId, metainfo: Arc<Metainfo>) {
+        let info_hash = metainfo.info_hash();
+        let other = self.job_of(info_hash).filter(|other| *other != id);
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let run = entry.run.take();
+        let before = entry.meta.torrent.clone();
+        let failure = match other {
+            Some(other) => {
+                entry.meta.same_as = Some(other);
+                Some(failures::already_in_list())
+            }
+            None => before
+                .as_ref()
+                .filter(|before| !before.is(info_hash) && entry.rec.dest.is_some())
+                .map(|_| failures::another_torrent()),
+        };
+        if entry.removing.is_some() {
+            drop(run);
+            self.purge(id, false, false).await;
+        } else if let Some(failure) = failure {
+            self.fail(id, failure).await;
+        } else {
+            if !before.is_some_and(|before| before.is(info_hash)) {
+                entry.meta.torrent = Some(TorrentMeta::new(info_hash));
+            }
+            self.know(id, metainfo).await;
+            self.save_meta(id).await;
+            // It is the next in the queue, or waits: `Go` says which.
+            self.set_state(id, JobState::Queued).await;
+        }
+        self.schedule().await;
+        self.check_shutdown().await;
+    }
+
+    /// It is known what is in a torrent: it starts, or the user is asked.
+    async fn details_of(&mut self, id: JobId, metainfo: Arc<Metainfo>) -> Go {
+        let is_new = !self.torrents.known.contains_key(&id);
+        if is_new {
+            self.know(id, metainfo.clone()).await;
+        }
+        let info = metainfo.info();
+        let settings = self.preferences.saved().clone();
+        let is_ending = self.shutdown.is_some();
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return Go::Stop;
+        };
+        let is_stopping = entry.is_stopping() || entry.removing.is_some() || is_ending;
+        let Some(torrent) = &mut entry.meta.torrent else {
+            return Go::Stop;
+        };
+        if torrent.files.0.len() != info.files().len() {
+            torrent.files = Marks::all(info);
+        }
+        entry.rec.total = Some(torrent.files.size(info));
+        if entry.rec.dest.is_none() {
+            entry.rec.filename = name_of(&metainfo).or(entry.rec.filename.take());
+            let (dir, name) = (entry.rec.dir.clone(), entry.rec.filename.clone());
+            // Only a name to show: the next start finds it out again.
+            if let Err(e) = self.store.set_folder(id, dir, name).await {
+                warn!(%id, "couldn't save the name of the torrent: {e}");
+            }
+        }
+        self.save(id, Part::Progress).await;
+        self.save_meta(id).await;
+        let has_run = self.jobs.get(&id).is_some_and(|entry| entry.run.is_some());
+        let asks = has_run
+            && self.jobs.get(&id).is_some_and(|entry| {
+                let torrent = entry.meta.torrent.as_ref();
+                entry.rec.dest.is_none()
+                    && torrent.is_some_and(|torrent| self.asks_about(&entry.meta, torrent))
+            });
+        if is_stopping {
+            return Go::Stop;
+        }
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return Go::Stop;
+        };
+        if asks {
+            entry.run = None;
+            entry.torrent = None;
+            entry.meta.awaiting_choice = true;
+            self.torrents.live.remove(&id);
+            self.save_meta(id).await;
+            self.set_state(id, JobState::Paused).await;
+            return Go::Wait;
+        }
+        self.announce(id);
+        let search = self.search(id);
+        let Some(entry) = self.jobs.get(&id) else {
+            return Go::Stop;
+        };
+        let Some(torrent) = &entry.meta.torrent else {
+            return Go::Stop;
+        };
+        let limit = torrent.seed_limit.unwrap_or(SeedLimit::of(&settings));
+        Go::Start(Box::new(Plan {
+            marks: torrent.files.clone(),
+            sequential: torrent.sequential,
+            limit: limit.for_session(),
+            upload_slots: usize::try_from(settings.upload_slots).unwrap_or(usize::MAX),
+            root: entry.root(),
+            has_begun: entry.rec.downloaded > 0,
+            search,
+        }))
+    }
+
+    fn search(&self, id: JobId) -> Search {
+        let folder = self.jobs.get(&id).map(|entry| entry.rec.dir.clone());
+        let others = self.dests_of_others(id, false);
+        Search {
+            folder: folder.unwrap_or_default(),
+            others: others.into_iter().map(Path::to_owned).collect(),
+        }
+    }
+
+    /// Gives a torrent the place it has found, unless something has changed
+    /// since it looked.
+    async fn placed(&mut self, id: JobId, place: Place) -> Taken {
+        let search = self.search(id);
+        let is_ending = self.shutdown.is_some();
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return Taken::Stop;
+        };
+        if is_ending || entry.is_stopping() || entry.removing.is_some() {
+            return Taken::Stop;
+        }
+        let is_there = match place.is_apart {
+            true => place.root.parent() == Some(&*search.folder),
+            false => place.root == search.folder,
+        };
+        if !is_there || search.others.contains(&place.dest) {
+            return Taken::Again(search);
+        }
+        let name = place.dest.file_name().map(|n| n.to_string_lossy().into());
+        entry.rec.filename = name.or(entry.rec.filename.take());
+        entry.rec.dest = Some(place.dest);
+        if let Some(torrent) = &mut entry.meta.torrent {
+            torrent.is_adopted = place.is_adopted;
+            torrent.is_apart = place.is_apart;
+        }
+        // The mark first: without it the files would be taken for
+        // somebody else's.
+        self.save_meta(id).await;
+        self.save(id, Part::Destination).await;
+        self.announce(id);
+        Taken::No
+    }
+
+    /// The session has a torrent with its files, and may write.
+    async fn torrent_joined(&mut self, id: JobId) {
+        let entry = self.jobs.get_mut(&id).filter(|entry| entry.run.is_some());
+        let Some(entry) = entry.filter(|entry| entry.removing.is_none()) else {
+            return;
+        };
+        if let Some(torrent) = &mut entry.meta.torrent {
+            torrent.is_open = true;
+        }
+        self.save_meta(id).await;
+        self.set_state(id, JobState::Downloading).await;
+    }
+
+    async fn torrent_complete(&mut self, id: JobId) {
+        let known = self.metainfo(id).await;
+        let handle = self.torrents.live.get(&id).and_then(|l| l.handle.clone());
+        let (Some(entry), Some(handle)) = (self.jobs.get_mut(&id), handle) else {
+            return;
+        };
+        let stats = handle.stats();
+        // More files are wanted by now, or it was complete before.
+        if !stats.is_complete || entry.removing.is_some() || entry.run.is_none() {
+            return;
+        }
+        entry.run = None;
+        entry.rec.total = known.and_then(|known| {
+            let torrent = entry.meta.torrent.as_ref()?;
+            Some(torrent.files.size(known.info()))
+        });
+        entry.rec.downloaded = entry.rec.total.unwrap_or(0);
+        if let Some(torrent) = &mut entry.meta.torrent {
+            torrent.seeding = Seeding::On;
+            torrent.note(Numbers::of(&stats));
+        }
+        self.save(id, Part::Progress).await;
+        self.save_meta(id).await;
+        self.set_state(id, JobState::Completed).await;
+        self.schedule().await;
+        self.check_shutdown().await;
+    }
+
+    async fn torrent_ended(&mut self, id: JobId, end: End, numbers: Option<Numbers>) {
+        let live = self.torrents.live.remove(&id);
+        let is_ending = self.shutdown.is_some();
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.torrent = None;
+        let run = entry.run.take();
+        if let Some(numbers) = numbers {
+            if let Some(torrent) = &mut entry.meta.torrent {
+                torrent.note(numbers);
+                torrent.is_open = false;
+            }
+            if run.is_some() {
+                note_progress(entry, numbers);
+            }
+        }
+        if let Some(delete_files) = entry.removing {
+            self.purge(id, delete_files, false).await;
+        } else if let Some(run) = run {
+            self.save(id, Part::Progress).await;
+            self.save_meta(id).await;
+            match end {
+                End::Failed(failure) => {
+                    info!(%id, kind = ?failure.kind, "torrent failed: {failure}");
+                    self.fail(id, failure).await;
+                }
+                // Stopped by a shutdown, or by a pause that was taken back.
+                _ if !run.pause_requested => self.set_state(id, JobState::Queued).await,
+                _ => self.set_state(id, JobState::Paused).await,
+            }
+        } else if entry.rec.state == JobState::Completed {
+            let torrent = entry.meta.torrent.as_mut();
+            let is_on = torrent.as_ref().is_some_and(|t| t.seeding == Seeding::On);
+            match end {
+                End::Over(end) if is_on => {
+                    info!(%id, ?end, "the torrent has stopped sending");
+                    if let Some(torrent) = torrent {
+                        torrent.seeding = Seeding::Over(end);
+                    }
+                    self.save_meta(id).await;
+                    self.announce(id);
+                }
+                End::Failed(failure) if is_on => {
+                    info!(%id, kind = ?failure.kind, "torrent failed: {failure}");
+                    self.fail(id, failure).await;
+                }
+                _ => {
+                    self.save_meta(id).await;
+                    if is_on && !is_ending && live.is_some_and(|live| live.again) {
+                        self.run_torrent(id).await;
+                    }
+                    self.announce(id);
+                }
+            }
+        } else {
+            // More files are wanted of one that was sending.
+            self.save_meta(id).await;
+        }
+        self.schedule().await;
+        self.check_shutdown().await;
+    }
+
+    // ---- removal and the end -----------------------------------------------
+
+    /// Lets the session close the files of a torrent that is removed.
+    /// `false`: it has none open.
+    pub(super) fn remove_torrent(&mut self, id: JobId, delete_files: bool) -> bool {
+        if !self.torrents.live.contains_key(&id) {
+            return false;
+        }
+        self.stop_torrent(id);
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.removing = Some(delete_files);
+        }
+        self.emit(CoreEvent::Removed(id));
+        true
+    }
+
+    /// The part of [`Actor::purge`] that is about the files of a torrent.
+    pub(super) async fn purge_torrent(&mut self, entry: &Entry, delete_files: bool) {
+        let (id, Some(torrent)) = (entry.rec.id, &entry.meta.torrent) else {
+            return;
+        };
+        if let Some(live) = self.torrents.live.remove(&id) {
+            live.stop();
+        }
+        let known = self.metainfo(id).await;
+        self.torrents.known.remove(&id);
+        let hub = self.torrents.hub.clone();
+        let info_hash = torrent.info_hash.parse::<InfoHash>().ok();
+        let root = entry.root();
+        let marks = match torrent.is_adopted {
+            // Its files were there before.
+            true => torrent.files.none(),
+            false => torrent.files.clone(),
+        };
+        let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
+        let removal = tokio::spawn(async move {
+            if let Some(info_hash) = info_hash {
+                hub.forget(info_hash).await;
+            }
+            if let (Some(root), Some(known)) = (root, known) {
+                let state = hub.kept.resume(id).await;
+                let removal = place::Removal {
+                    saved: storage_state(&state, known.info_hash()).filter(|_| !is_open),
+                    info: known.info().clone(),
+                    root,
+                    marks,
+                    is_apart,
+                    all: delete_files,
+                };
+                let _ = tokio::task::spawn_blocking(move || removal.run()).await;
+            }
+            hub.kept.forget(id).await;
+        });
+        // It goes on by itself if it takes longer.
+        let _ = tokio::time::timeout(REMOVAL, removal).await;
+    }
+
+    /// Tells all torrents to stop.
+    pub(super) fn stop_torrents(&mut self) {
+        for live in self.torrents.live.values() {
+            live.stop();
+        }
+    }
+
+    pub(super) fn has_live_torrents(&self) -> bool {
+        !self.torrents.live.is_empty()
+    }
+
+    /// Time is up. A torrent that was sending when it was removed has no run
+    /// to say so.
+    pub(super) async fn settle_torrents(&mut self) {
+        let gone = |entry: &&Entry| entry.run.is_none() && entry.meta.torrent.is_some();
+        let gone = self.jobs.values().filter(gone);
+        let gone = gone.filter_map(|entry| Some((entry.rec.id, entry.removing?)));
+        for (id, delete_files) in gone.collect::<Vec<_>>() {
+            self.purge(id, delete_files, false).await;
+        }
+    }
+
+    pub(super) async fn end_torrents(&mut self) {
+        self.torrents.hub.stop().await;
+    }
+
+    // ---- progress ----------------------------------------------------------
+
+    /// Takes in how the torrents are, and adds those that download to what is
+    /// told now.
+    pub(super) fn torrent_progress(&mut self, batch: &mut Vec<JobProgress>) {
+        let mut news = Vec::new();
+        for (id, live) in &mut self.torrents.live {
+            let (Some(entry), Some(handle)) = (self.jobs.get_mut(id), &live.handle) else {
+                continue;
+            };
+            if entry.removing.is_some() {
+                continue;
+            }
+            let stats = handle.stats();
+            let facts = TorrentFacts::live(&stats, live.shared.trouble());
+            let numbers = Numbers::of(&stats);
+            let is_checking = matches!(facts.stage, TorrentStage::Checking { .. });
+            if entry.run.is_some() && live.has_files {
+                if !is_checking {
+                    note_progress(entry, numbers);
+                }
+                let left = numbers.missing.filter(|_| stats.down_speed > 0);
+                if entry.is_told {
+                    batch.push(JobProgress {
+                        id: *id,
+                        downloaded: entry.rec.downloaded,
+                        total: entry.rec.total,
+                        speed: stats.down_speed,
+                        connections: u16::try_from(stats.peers).unwrap_or(u16::MAX),
+                        eta_secs: left.map(|left| left.div_ceil(stats.down_speed.max(1))),
+                        ranges: None,
+                    });
+                }
+            }
+            let told = entry.torrent.as_ref();
+            let is_news = told.is_none_or(|told| facts.is_other_than(told));
+            let is_due = live.told.elapsed() >= TOLD && told != Some(&facts);
+            if is_news || is_due {
+                live.told = Instant::now();
+                entry.torrent = Some(facts);
+                news.push(*id);
+            }
+        }
+        for id in news {
+            self.announce(id);
+        }
+    }
+
+    /// Writes down how far the torrents are.
+    pub(super) async fn save_torrents(&mut self) {
+        let live: Vec<JobId> = self.torrents.live.keys().copied().collect();
+        for id in live {
+            let handle = self.torrents.live.get(&id).filter(|live| live.has_files);
+            let handle = handle.and_then(|live| live.handle.clone());
+            let (Some(entry), Some(handle)) = (self.jobs.get_mut(&id), handle) else {
+                continue;
+            };
+            let numbers = Numbers::of(&handle.stats());
+            if numbers.missing.is_none() {
+                continue;
+            }
+            if let Some(torrent) = &mut entry.meta.torrent {
+                torrent.note(numbers);
+            }
+            if entry.run.is_some() {
+                self.save(id, Part::Progress).await;
+            }
+            self.save_meta(id).await;
+        }
+    }
+}

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use allmedia_torrent::PeerId;
 use allmedia_torrent::bencode::Item;
-use allmedia_torrent::session::{Session, TorrentHandle, TrackerState};
+use allmedia_torrent::session::{Session, TorrentHandle, TrackerInfo, TrackerState};
 use allmedia_torrent::tracker::udp::{Request, Response};
 use allmedia_torrent::tracker::{Announce, Event};
 use tokio::time::{sleep, timeout};
@@ -216,4 +216,36 @@ async fn a_tracker_that_never_answers_holds_up_nobody() {
         // The first one is dropped with all it has.
     }
     assert_no_tasks(1).await;
+}
+
+#[tokio::test]
+async fn a_tracker_that_refuses_is_told_from_one_that_is_not_there() {
+    let torrent = album();
+    let tracker = HttpTracker::saying(b"d14:failure reason9:not yourse").await;
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = format!("http://{}/announce", nobody.local_addr().unwrap());
+    drop(nobody);
+    let trackers = [tracker.link("/announce"), gone];
+    let folder = Folder::new();
+    let session = session().await;
+    let handle = session
+        .add(request_with(&torrent, &folder, &trackers))
+        .unwrap();
+    let refused = async {
+        loop {
+            let asked = handle.trackers().await.unwrap();
+            let refused = |tracker: &TrackerInfo| match &tracker.state {
+                TrackerState::Failed { is_refusal, .. } => Some(*is_refusal),
+                _ => None,
+            };
+            if let Some(refused) = asked.iter().map(refused).collect::<Option<Vec<_>>>() {
+                return refused;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let refused = timeout(LIMIT, refused).await.unwrap();
+    let trackers = handle.trackers().await.unwrap();
+    assert_eq!(refused, [true, false], "{trackers:?}");
+    session.stop().await;
 }

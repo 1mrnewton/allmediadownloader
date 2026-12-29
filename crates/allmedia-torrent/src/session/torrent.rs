@@ -200,7 +200,12 @@ impl Torrent {
             true => vec![Priority::Normal; info.files().len()],
             false => files,
         };
-        let saved = Saved::from_bytes(&resume, info.info_hash()).unwrap_or_default();
+        // Of anything but a state of this torrent the storage makes nothing.
+        let bare = || Saved {
+            storage: resume.clone(),
+            ..Saved::default()
+        };
+        let saved = Saved::from_bytes(&resume, info.info_hash()).unwrap_or_else(bare);
         // The storage and the picker have been able to count them.
         let pieces = info.piece_count() as u32;
         Self {

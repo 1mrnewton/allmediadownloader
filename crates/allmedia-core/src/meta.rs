@@ -13,6 +13,7 @@ use crate::{
     FailureFacts, FailureKind,
     failure::DiskProblem,
     list::{Item, Member},
+    torrents::record::TorrentMeta,
 };
 
 /// The format a download takes, or the two.
@@ -120,6 +121,16 @@ pub(crate) struct JobMeta {
     /// free slot: a list can have thousands of items.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) any_time: bool,
+    /// The job is this torrent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) torrent: Option<TorrentMeta>,
+    /// The job that had the torrent already when this one found it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) same_as: Option<JobId>,
+    /// If the link leads to a torrent file, that is what is wanted
+    /// ([`crate::AddRequest::open_torrent`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) keep_torrent_file: bool,
 }
 
 impl JobMeta {
@@ -177,6 +188,9 @@ impl JobMeta {
             sort_in: field(id, &mut map, "sort_in"),
             start_now: field(id, &mut map, "start_now").unwrap_or_default(),
             any_time: field(id, &mut map, "any_time").unwrap_or_default(),
+            torrent: field(id, &mut map, "torrent"),
+            same_as: field(id, &mut map, "same_as"),
+            keep_torrent_file: field(id, &mut map, "keep_torrent_file").unwrap_or_default(),
         }
     }
 
@@ -208,8 +222,12 @@ fn field<T: DeserializeOwned>(id: JobId, map: &mut Map<String, Value>, name: &st
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use allmedia_torrent::InfoHash;
+
     use super::*;
-    use crate::DiskFull;
+    use crate::{
+        DiskFull, SeedLimit, SeedingEnd, Settings, TorrentProblem, torrents::record::Seeding,
+    };
 
     fn read(text: &str) -> JobMeta {
         JobMeta::read(JobId::new(), Some(text))
@@ -237,6 +255,7 @@ mod tests {
                 list_too_long: true,
                 not_handled: Some("Photo posts".into()),
                 instead: Some("open a video".into()),
+                torrent: Some(TorrentProblem::DataDamaged),
             },
             ask: true,
             ask_as_set: true,
@@ -266,6 +285,21 @@ mod tests {
             sort_in: Some("/home/ama/Downloads".into()),
             start_now: true,
             any_time: true,
+            torrent: Some(TorrentMeta {
+                files: serde_json::from_str("\"-dlnhp\"").unwrap(),
+                sequential: true,
+                seed_limit: Some(SeedLimit::of(&Settings::default())),
+                is_adopted: true,
+                is_apart: true,
+                is_open: true,
+                seeding: Seeding::Over(SeedingEnd::Ratio),
+                uploaded: 1,
+                has: 2,
+                seeded: 3,
+                ..TorrentMeta::new(InfoHash::new([7; 20]))
+            }),
+            same_as: Some(JobId::new()),
+            keep_torrent_file: true,
         };
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);
@@ -325,6 +359,8 @@ mod tests {
             assert_eq!(meta.facts.disk, Some(problem), "{disk}");
         }
         assert_eq!(read(r#"{"facts":{"disk":null}}"#).facts.disk, None);
+        let later = read(r#"{"facts":{"torrent":"from_later","status":1}}"#);
+        assert_eq!(later.facts.torrent, Some(TorrentProblem::Other));
         let full = read(r#"{"facts":{"disk":{"full":{}}}}"#);
         assert_eq!(full.facts.disk, Some(DiskProblem::Full { room: None }));
     }

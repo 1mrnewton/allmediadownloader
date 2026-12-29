@@ -202,8 +202,11 @@ struct Reader {
 
 impl Reader {
     async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
-        let cx = self.cx.with_link_headers(&link.url, &link.headers);
-        self.registry.extract(&cx, &link.url).await
+        self.registry.extract(&self.cx(link), &link.url).await
+    }
+
+    fn cx(&self, link: &SourceRequest) -> ExtractCx {
+        self.cx.with_link_headers(&link.url, &link.headers)
     }
 }
 
@@ -271,6 +274,11 @@ impl Sites {
         }
         info!(url = shown(&link.url), "trying the page again, repaired");
         now.extract(link).await
+    }
+
+    /// For another request to `link`, with the headers that came with it.
+    pub(crate) fn cx(&self, link: &SourceRequest) -> ExtractCx {
+        self.0.current().cx(link)
     }
 
     pub(crate) fn status(&self) -> LiveStatus {

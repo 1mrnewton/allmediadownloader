@@ -364,8 +364,10 @@ fn only_the_selected_file_appears() {
     let torrent = three();
     let folder = Folder::new();
     let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap();
+    assert_eq!(storage.side_file(), None);
     assert_eq!(torrent.fetch_wanted(&storage), [1, 2, 3, 4]);
     assert_eq!(folder.files(), [SIDE_FILE, "three/second"]);
+    assert_eq!(storage.side_file(), Some(folder.root().join(SIDE_FILE)));
     assert_eq!(
         fs::read(storage.path(1).unwrap()).unwrap(),
         torrent.files[1]

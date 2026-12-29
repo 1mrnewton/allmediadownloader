@@ -141,6 +141,15 @@ impl DiskStorage {
         Some(self.files.folder.root.full(path))
     }
 
+    /// The file beside the torrent's own with the bytes of files that are not
+    /// selected, if there is one now. It is of no use to anybody but a storage
+    /// of this torrent, so whoever deletes the torrent's files deletes it too,
+    /// once no storage uses it.
+    pub fn side_file(&self) -> Option<PathBuf> {
+        let path = self.files.parts.as_ref()?.path()?;
+        Some(self.files.folder.root.full(path))
+    }
+
     /// Makes the selected files that have no bytes, where they are not there
     /// yet.
     ///

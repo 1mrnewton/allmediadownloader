@@ -136,7 +136,7 @@ async fn links_added_together_have_one_number_and_their_order() {
         &*first.jobs,
         [
             Ok(_),
-            Err(CoreError::UnsupportedLink { scheme: "magnet" }),
+            Err(CoreError::InvalidUrl(_)),
             Ok(_),
             Err(CoreError::InvalidUrl(_))
         ]

@@ -23,6 +23,7 @@ use crate::{
     naming::{name_from_path, stem_from_title},
     pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
+    torrents::TorrentInfo,
 };
 
 /// What is behind a link, as [`crate::CoreHandle::inspect`] found it.
@@ -44,6 +45,9 @@ pub enum Inspection {
     /// Several items: an album, a folder, a post with more than one video
     /// or picture.
     Playlist(Playlist),
+    /// A torrent, whose files can be chosen ([`crate::Choice::Torrent`]). Only
+    /// [`crate::CoreHandle::choices`] answers with it, for a job that is one.
+    Torrent(Box<TorrentInfo>),
     /// A link straight to a file, as its server describes it.
     #[non_exhaustive]
     Plain {
@@ -78,6 +82,8 @@ pub enum Offers {
     /// A list: the user chooses items ([`crate::Choice::Items`]). What each of
     /// them offers is not known before its own page is read.
     Playlist(Playlist),
+    /// A torrent: the user chooses files ([`crate::Choice::Torrent`]).
+    Torrent(Box<TorrentInfo>),
     /// The page has changed, and the link leads to a file now. There is
     /// nothing to choose, and any [`crate::Choice::Selector`] starts it.
     File,
@@ -441,6 +447,24 @@ impl Media {
         let offered = Offered::new(info, kit, playlists);
         let formats = info.formats.iter().map(|format| offered.offer(format));
         (qualities, formats.collect())
+    }
+
+    /// The body behind `link`. `None` if it is longer than `most`.
+    pub(crate) async fn fetch(
+        &self,
+        link: &SourceRequest,
+        most: usize,
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        let cx = self.sites.cx(link);
+        let mut response = cx.get(&link.url, &[]).await.map_err(Failure::from)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(Failure::from)? {
+            body.extend_from_slice(&chunk);
+            if body.len() > most {
+                return Ok(None);
+            }
+        }
+        Ok(Some(body))
     }
 
     /// What is behind `link`, without downloading it, and what `selector`
