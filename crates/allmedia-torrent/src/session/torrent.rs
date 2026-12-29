@@ -708,6 +708,8 @@ impl Torrent {
         self.crowd.hang_up().await;
         // What has arrived is still written and checked. Nothing new comes.
         self.drain().await;
+        // The last that anybody hears of the pieces.
+        self.publish();
         self.disk.apart(|storage| {
             if let Err(error) = storage.sync() {
                 // The state is still good unless the power fails.
