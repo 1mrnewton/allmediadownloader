@@ -8,7 +8,7 @@
 //! and the first answer of any kind ends it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     time::{Duration, Instant},
 };
@@ -46,8 +46,6 @@ pub(crate) struct Network {
     /// Hosts that could not be reached since anything has answered.
     silent: HashMap<String, Silent>,
     down: Option<Down>,
-    /// It was down and is not any more, and nobody has asked for that yet.
-    is_back: bool,
 }
 
 #[derive(Debug)]
@@ -55,7 +53,7 @@ struct Silent {
     last: Instant,
     refused: bool,
     is_doubtful: bool,
-    jobs: Vec<JobId>,
+    jobs: HashSet<JobId>,
 }
 
 /// One server that could not be reached.
@@ -90,7 +88,6 @@ impl Network {
             pauses: (first_pause, longest_pause),
             silent: HashMap::new(),
             down: None,
-            is_back: false,
         }
     }
 
@@ -113,7 +110,7 @@ impl Network {
             last: now,
             refused: true,
             is_doubtful: true,
-            jobs: Vec::new(),
+            jobs: HashSet::new(),
         });
         host.last = now;
         host.refused &= miss.server.refused;
@@ -124,7 +121,6 @@ impl Network {
         let is_enough = saying_nothing >= SILENT || self.silent.len() >= SILENT_OR_REFUSING;
         if is_enough && self.silent.values().any(|host| !host.is_doubtful) {
             info!(hosts = self.silent.len(), "no network: nothing answers");
-            self.is_back = false;
             let silent = std::mem::take(&mut self.silent);
             self.down = Some(Down {
                 next: now + self.pauses.0,
@@ -142,14 +138,7 @@ impl Network {
         self.silent.clear();
         if self.down.take().is_some() {
             info!("no longer without a network");
-            self.is_back = true;
         }
-    }
-
-    /// Whether what has waited is to be sent on, once. It can have come and
-    /// gone between two ticks, so this does not go by what the UIs know.
-    pub(crate) fn take_return(&mut self) -> bool {
-        std::mem::take(&mut self.is_back)
     }
 
     /// The jobs that have failed because the network is down, once.
@@ -168,14 +157,20 @@ impl Network {
         }
     }
 
+    /// Whether it is time for a look.
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        let is_due = |down: &Down| !down.is_looking && now >= down.next;
+        self.down.as_ref().is_some_and(is_due)
+    }
+
     /// Which of the servers that jobs wait for is to be asked now, if any: the
     /// one that was not asked for the longest time. The caller asks it and
     /// tells what came of it with [`Network::looked`].
     pub(crate) fn whom_to_ask(&mut self, now: Instant, servers: &[String]) -> Option<String> {
-        let down = self.down.as_mut()?;
-        if down.is_looking || now < down.next {
+        if !self.is_due(now) {
             return None;
         }
+        let down = self.down.as_mut()?;
         let first = down.first.take().filter(|first| servers.contains(first));
         let longest_ago = || servers.iter().min_by_key(|s| down.asked.get(*s)).cloned();
         let server = first.or_else(longest_ago)?;

@@ -99,8 +99,8 @@ impl Actor {
         }
     }
 
-    /// While there is no network, asks for it now and then. Tells when it goes
-    /// and when it comes, and sends on what has waited for it.
+    /// While there is no network, asks for it now and then. Tells when it is
+    /// back, and sends on what has waited for it.
     async fn watch_network(&mut self, now: Instant) {
         let mut found = None;
         while let Some(answer) = self.row_facts.look.try_join_next() {
@@ -108,57 +108,71 @@ impl Actor {
             self.row_facts.network.looked(now, found.is_some());
         }
         if self.row_facts.network.is_down() {
-            let servers = self.servers_waited_for();
-            if servers.is_empty() && self.jobs.values().all(|entry| entry.run.is_none()) {
+            let is_of_use =
+                |entry: &Entry| entry.run.is_some() || self.wanted_server(entry).is_some();
+            if !self.jobs.values().any(is_of_use) {
                 // Nobody needs it, and nobody could be asked for it.
                 self.row_facts.network.answered();
-            } else if let Some(server) = self.row_facts.network.whom_to_ask(now, &servers) {
-                debug!(server, "looking for the network");
-                let net = self.row_facts.net.clone();
-                let ask = async move { is_there(net, &server).await.then_some(server) };
-                self.row_facts.look.spawn(ask);
+            } else if self.row_facts.network.is_due(now) {
+                self.look_for_network(now);
             }
         }
 
-        let is_down = self.row_facts.network.is_down();
-        let was_down = self.row_facts.conditions.no_network;
-        if is_down != was_down {
-            self.tell_conditions(|conditions| conditions.no_network = is_down);
-        }
-        if self.row_facts.network.take_return() {
+        if self.row_facts.conditions.no_network && !self.row_facts.network.is_down() {
+            self.tell_conditions(|conditions| conditions.no_network = false);
             self.network_is_back(found).await;
         }
     }
 
-    /// Where the jobs that wait for the network want to go, in list order.
-    fn servers_waited_for(&self) -> Vec<String> {
+    /// Asks one of the servers that jobs wait for. The list of them is made
+    /// only for this: it can come from thousands of jobs.
+    fn look_for_network(&mut self, now: Instant) {
         let jobs = self.order.iter().filter_map(|id| self.jobs.get(id));
-        let waiting = jobs.filter(|entry| {
-            let is_next = entry.rec.state == JobState::Queued && entry.run.is_none();
-            entry.removing.is_none() && (is_next || entry.waits_for_network())
-        });
         let mut known = HashSet::new();
-        waiting
-            .filter_map(server_of)
-            .filter(|server| known.insert(server.clone()))
-            .collect()
+        let servers = jobs
+            .filter_map(|entry| self.wanted_server(entry))
+            .filter(|server| known.insert(server.clone()));
+        let servers: Vec<String> = servers.collect();
+        if let Some(server) = self.row_facts.network.whom_to_ask(now, &servers) {
+            debug!(server, "looking for the network");
+            let net = self.row_facts.net.clone();
+            let ask = async move { is_there(net, &server).await.then_some(server) };
+            self.row_facts.look.spawn(ask);
+        }
+    }
+
+    /// Where a job would go now if there were a network. `None` for one that
+    /// has no need of it: its server is nobody to ask. Such is one that is
+    /// paused, and one that waits in the queue for its time.
+    fn wanted_server(&self, entry: &Entry) -> Option<String> {
+        let is_next =
+            entry.is_waiting() && entry.run.is_none() && entry.scheduled(&self.timetable).is_none();
+        let is_wanted = is_next || entry.waits_for_network();
+        if !is_wanted || entry.removing.is_some() {
+            return None;
+        }
+        server_of(entry)
     }
 
     /// The user wants this job to run, so if there is no network, its server
     /// is asked now and not after the pause.
     pub(super) fn look_for_network_of(&mut self, id: JobId) {
-        let job = self.jobs.get(&id);
-        let queued = job.filter(|entry| entry.rec.state == JobState::Queued);
         if self.row_facts.network.is_down()
-            && let Some(server) = queued.and_then(server_of)
+            && let Some(entry) = self.jobs.get(&id)
+            && let Some(server) = self.wanted_server(entry)
         {
             self.row_facts.network.hurry(Instant::now(), server);
         }
     }
 
-    /// Marks the jobs that had failed before it was clear that it was for want
-    /// of a network.
-    pub(super) async fn mark_those_that_wait(&mut self) {
+    /// If a run that has ended showed that there is no network, tells so, and
+    /// marks the jobs that had failed before that was clear. All in one step
+    /// with the end of the run: on the next tick the network can be back, and
+    /// then it is what was told here that sends the jobs on.
+    pub(super) async fn note_no_network(&mut self) {
+        if self.row_facts.network.is_down() {
+            self.tell_conditions(|conditions| conditions.no_network = true);
+        }
         for id in self.row_facts.network.take_waiting() {
             let Ok(entry) = self.visible_mut(id) else {
                 continue;
@@ -184,15 +198,21 @@ impl Actor {
         }
     }
 
-    /// Sends on all that has waited. `found` is the server that has answered,
+    /// Sends on all that has waited: to the queue, where the user's schedule
+    /// counts as for any other. `found` is the server that has answered,
     /// if it was asked for this.
     async fn network_is_back(&mut self, found: Option<String>) {
         for id in self.visible_where(Entry::waits_for_network) {
-            if let Some(entry) = self.jobs.get_mut(&id) {
-                let is_its = |found| server_of(entry).is_some_and(|own| is_same_host(&own, found));
-                entry.row.was_sent_on = !found.as_deref().is_some_and(is_its);
-            }
+            let server = self.jobs.get(&id).and_then(server_of);
+            let has_answered = (server.zip(found.as_ref()))
+                .is_some_and(|(server, found)| is_same_host(&server, found));
             self.end_wait(id, JobState::Queued).await;
+            if let Some(entry) = self.jobs.get_mut(&id) {
+                // When its time comes, it is long ago that the network came
+                // back, and says nothing about its server.
+                let waits_for_its_time = entry.scheduled(&self.timetable).is_some();
+                entry.row.was_sent_on = !has_answered && !waits_for_its_time;
+            }
         }
         self.row_facts.pictures.try_again();
         self.schedule().await;
@@ -500,7 +520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_network_that_is_back_before_anybody_was_told_sends_all_on() {
+    async fn a_network_that_is_back_before_the_next_tick_sends_all_on() {
         let (mut actor, [a, b], mut heard) = running().await;
         let queued = AddRequest::new("http://127.0.0.1:9/file.bin");
         let queued = actor.add(queued).await.unwrap();
@@ -514,8 +534,11 @@ mod tests {
         let states = [a, b, queued].map(|id| actor.jobs[&id].rec.state.clone());
         let want = [JobState::Probing, JobState::Queued, JobState::Queued];
         assert_eq!(states, want);
-        while let Ok(event) = heard.try_recv() {
-            assert!(!matches!(event, CoreEvent::Conditions(_)), "{event:?}");
-        }
+        let told = std::iter::from_fn(|| heard.try_recv().ok());
+        let told = told.filter_map(|event| match event {
+            CoreEvent::Conditions(now) => Some(now.no_network),
+            _ => None,
+        });
+        assert_eq!(told.collect::<Vec<_>>(), [true, false]);
     }
 }

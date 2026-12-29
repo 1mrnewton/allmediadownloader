@@ -723,7 +723,7 @@ impl Actor {
         }
 
         // Before anybody asks whether everything has finished.
-        self.mark_those_that_wait().await;
+        self.note_no_network().await;
         self.schedule().await;
         self.check_shutdown().await;
     }

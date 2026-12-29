@@ -204,6 +204,7 @@ impl Actor {
         }
         self.save_meta(id).await;
         self.announce(id);
+        self.look_for_network_of(id);
         Ok(())
     }
 

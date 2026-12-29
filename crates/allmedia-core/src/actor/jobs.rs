@@ -131,6 +131,7 @@ impl Actor {
     pub(super) async fn pause(&mut self, id: JobId) -> Result<(), CoreError> {
         let entry = self.visible_mut(id)?;
         if entry.waits_for_network() {
+            self.forget_start_now(id).await;
             self.end_wait(id, JobState::Paused).await;
             return Ok(());
         }
