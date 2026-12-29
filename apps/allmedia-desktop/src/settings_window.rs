@@ -30,6 +30,7 @@ use tracing::{error, warn};
 
 use crate::{
     APP_ID,
+    paths::SaveFolder,
     settings::{
         ChangeId, Facts, Ffmpeg, NO_UPDATES, Options, PickPath, Row, SettingsEvent, SettingsView,
         WAITING, window_options,
@@ -50,8 +51,7 @@ pub(crate) struct Setup {
     pub(crate) font: &'static str,
     /// The data folder.
     pub(crate) data: PathBuf,
-    /// The system's folder for downloads.
-    pub(crate) downloads: PathBuf,
+    pub(crate) downloads: SaveFolder,
     /// The theme that the environment forces for this run.
     pub(crate) forced: ThemeChoice,
     pub(crate) pick_path: PickPath,

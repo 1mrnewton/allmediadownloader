@@ -253,7 +253,7 @@ impl MainView {
         let set = |this: &mut Self, folder, cx: &mut Context<Self>| {
             this.picking = None;
             if let Some(folder) = folder {
-                let change = save_to(folder, &this.system_folder);
+                let change = save_to(folder, &this.downloads.system);
                 this.run(cx, async move |core| core.change_setting(change).await);
             }
         };
@@ -265,8 +265,14 @@ impl MainView {
     pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let banner = if self.folder_blocked {
             let text = words::folder_blocked(&self.folder_name);
-            let choose = Button::new("choose-folder", "Choose folder…")
-                .on_press(cx.listener(|this, _, window, cx| this.choose_folder(window, cx)));
+            // Another folder would change nothing for as long as the
+            // environment names this one. The settings say so.
+            let choose = match &self.downloads.given {
+                Some(_) => Button::new("folder-settings", "Settings…")
+                    .on_press(|_, _, cx| settings_window::open(Some(Row::SaveTo), cx)),
+                None => Button::new("choose-folder", "Choose folder…")
+                    .on_press(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),
+            };
             Banner::new("folder", BannerKind::Error, text).button(choose)
         } else if let count @ 1.. = self.list.need_ffmpeg()
             && !self.has_ffmpeg

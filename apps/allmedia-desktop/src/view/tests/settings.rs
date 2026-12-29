@@ -62,7 +62,7 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
         core: screen.core(),
         font: ".SystemUIFont",
         data: screen.folders.0.data.clone(),
-        downloads: screen.folders.0.downloads.clone(),
+        downloads: screen.read(|view| view.downloads.clone()),
         forced: ThemeChoice::System,
         pick_path: pick_path.clone(),
         open_path: Rc::new({
@@ -747,6 +747,88 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     let audio = good.join("Audio").join("song.mp3");
     assert_eq!(desk.screen.read(dest), Some(audio));
     close_folder(&shut, 0o755);
+}
+
+/// `ALLMEDIA_DOWNLOAD_DIR` keeps a run away from the user's folders, also from
+/// one that they have set.
+#[gpui::test]
+fn a_folder_from_the_environment_counts_for_the_run_and_is_not_saved(cx: &mut TestAppContext) {
+    let ground = Ground::new("set-given");
+    let data = ground.folders.0.data.clone();
+    let [set, given] = ["set", "given"].map(|name| data.join(name));
+    let mut desk = {
+        let config = config(&ground);
+        let desk = start(ground, config, cx);
+        let change = Change::SaveTo(Some(set.clone()));
+        wait(desk.screen.core().change_setting(change)).unwrap();
+        let ground = desk.quit();
+        let config = CoreConfig {
+            save_to: Some(given.clone()),
+            ..self::config(&ground)
+        };
+        start(ground, config, cx)
+    };
+    assert_eq!(desk.screen.read(|view| view.folder.clone()), given);
+    let id = desk
+        .screen
+        .download("/first.bin", 2000, JobState::Completed);
+    assert_eq!(desk.folder_of(id), given);
+
+    let mut pane = desk.open_at(Row::SaveTo);
+    let said = |pane: &Pane| {
+        let look =
+            |view: &SettingsView, _: &gpui::App| (view.save_to().to_owned(), view.save_to_help());
+        pane.view.read_with(&pane.cx, look)
+    };
+    let (shown, help) = said(&pane);
+    assert_eq!(shown, given);
+    assert!(help.starts_with("ALLMEDIA_DOWNLOAD_DIR sets"), "{help}");
+    // The button is off: the first stop is the number.
+    desk.picks.replace(Some(data.join("other")));
+    pane.keys("tab 7 enter");
+    desk.until_set("the number", |now| now.downloads_at_once == 7);
+    assert!(desk.picks.borrow().is_some(), "nobody was asked");
+    assert_eq!(desk.settings().save_to.as_ref(), Some(&set));
+    pane.close();
+
+    // A change from elsewhere is for later as well.
+    let other = data.join("elsewhere");
+    let change = Change::SaveTo(Some(other.clone()));
+    wait(desk.screen.core().change_setting(change)).unwrap();
+    desk.until_set("the change", |now| now.save_to.as_ref() == Some(&other));
+    desk.screen.a_while();
+    assert_eq!(desk.screen.read(|view| view.folder.clone()), given);
+
+    // Without the variable it is the user's folder again.
+    let ground = desk.quit();
+    let config = config(&ground);
+    let mut desk = start(ground, config, cx);
+    let id = desk
+        .screen
+        .download("/second.bin", 2000, JobState::Completed);
+    assert_eq!(desk.folder_of(id), other);
+    let pane = desk.open_at(Row::SaveTo);
+    let (shown, help) = said(&pane);
+    assert_eq!(shown, other);
+    assert!(help.starts_with("Categories can"), "{help}");
+}
+
+/// As the app starts it.
+#[test]
+fn the_core_of_the_app_keeps_to_the_folder_of_the_environment() {
+    let ground = Ground::new("set-given-core");
+    let mut paths = ground.folders.0.paths();
+    let [set, given] = ["set", "given"].map(|name| paths.data.join(name));
+    let core = crate::start_core(&paths).unwrap();
+    wait(core.change_setting(Change::SaveTo(Some(set.clone())))).unwrap();
+    wait(core.shutdown()).unwrap();
+    paths.downloads.given = Some(given.clone());
+    let core = crate::start_core(&paths).unwrap();
+    let id = wait(core.add(AddRequest::new(ground.server.url_for("/some.bin")))).unwrap();
+    let jobs = wait(core.list()).unwrap();
+    assert_eq!((jobs[0].id, &jobs[0].details.folder), (id, &Some(given)));
+    assert_eq!(wait(core.settings()).unwrap().save_to, Some(set));
+    wait(core.shutdown()).unwrap();
 }
 
 /// Its file can't move, so the settings are no way out for it.

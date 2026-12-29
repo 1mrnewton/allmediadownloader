@@ -199,7 +199,8 @@ impl Started {
 fn start_core(paths: &Paths) -> Result<CoreHandle, Failure> {
     let until = Instant::now() + LIST_WAIT;
     loop {
-        let mut config = CoreConfig::new(&paths.downloads);
+        let mut config = CoreConfig::new(&paths.downloads.system);
+        config.save_to.clone_from(&paths.downloads.given);
         config.database = Some(paths.data.join("downloads.sqlite3"));
         match Core::start(config) {
             Err(e) if e.is_in_use() && Instant::now() < until => {
@@ -264,7 +265,7 @@ fn open_main(
     };
     let opened = cx.open_window(options, {
         let core = core.clone();
-        let folder = paths.downloads.clone();
+        let downloads = paths.downloads.clone();
         move |window, cx| {
             settings_window::follow_appearance(window, cx);
             // Closing the main window quits, after saving.
@@ -272,7 +273,7 @@ fn open_main(
                 quit(last_save.clone(), cx);
                 false
             });
-            cx.new(|cx| MainView::new(core, font, folder, window, cx))
+            cx.new(|cx| MainView::new(core, font, downloads, window, cx))
         }
     });
     let window = match opened {

@@ -26,7 +26,7 @@ use crate::{
     format::Day,
     input::{Submit, TextInput},
     instance::add_each,
-    paths,
+    paths::{self, SaveFolder},
     refused::Refused,
     settings::{PickPath, system_picker},
     theme::{
@@ -73,10 +73,9 @@ pub(crate) struct MainView {
     /// could not be registered.
     font: SharedString,
     settings: Arc<Settings>,
-    /// The system's folder for downloads. Files are saved there until the
-    /// settings name another one.
-    system_folder: PathBuf,
-    /// Where files are saved, and how that is shown.
+    /// What says beside the settings where files are saved.
+    downloads: SaveFolder,
+    /// Where they are saved now, and how that is shown.
     folder: PathBuf,
     folder_name: String,
     /// Whether the last look for ffmpeg found one. It is only known once it
@@ -172,7 +171,7 @@ impl MainView {
     pub(crate) fn new(
         core: CoreHandle,
         font: &'static str,
-        folder: PathBuf,
+        downloads: SaveFolder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -240,13 +239,15 @@ impl MainView {
 
         let (stage, scroll) = (Stage::default(), UniformListScrollHandle::new());
         let main = cx.entity();
+        let settings = Arc::<Settings>::default();
+        let folder = downloads.folder(&settings).to_owned();
         let mut view = Self {
             core,
             window: window.window_handle(),
             font: font.into(),
-            settings: Arc::default(),
+            settings,
             folder_name: paths::shown(&folder),
-            system_folder: folder.clone(),
+            downloads,
             folder,
             pick_path: system_picker(),
             picking: None,
@@ -422,7 +423,7 @@ impl MainView {
             // They offer what the default was then.
             self.choosing.forget_found();
         }
-        let folder = self.settings.download_folder(&self.system_folder);
+        let folder = self.downloads.folder(&self.settings);
         if self.folder != folder {
             self.folder = folder.to_owned();
             self.folder_name = paths::shown(&self.folder);

@@ -23,6 +23,7 @@ use gpui::{
 use super::{dialog::CategoryDialog, ffmpeg::FfmpegState, view::Update, *};
 use crate::{
     input,
+    paths::SaveFolder,
     theme::{FONT_UI, KeyboardNav, ReduceMotion, SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
 };
 
@@ -89,7 +90,10 @@ fn open_with(row: Row, values: Settings, hidden: Vec<Row>, cx: &mut TestAppConte
     let pickers: Rc<Cell<usize>> = Rc::default();
     let options = Options {
         font: FONT_UI,
-        downloads: "/downloads".into(),
+        downloads: SaveFolder {
+            system: "/downloads".into(),
+            given: None,
+        },
         hidden,
         pick_path: Rc::new({
             let (picks, pickers) = (picks.clone(), pickers.clone());

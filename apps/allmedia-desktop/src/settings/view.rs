@@ -30,6 +30,7 @@ use super::{
     words::{Choices, LANGUAGES},
 };
 use crate::{
+    paths::SaveFolder,
     theme::{
         BORDER, FeaturesExt, NAV_ITEM_H, NAV_MARKER, NUMBER_FIELD_W, R_BAR, R_MD, Ring,
         SETTINGS_CONTENT_W, SETTINGS_DEFAULT, SETTINGS_MIN, SETTINGS_NAV_W, SIDEBAR_TOP,
@@ -209,9 +210,7 @@ pub(crate) fn system_picker() -> PickPath {
 /// What the window needs besides the values.
 pub(crate) struct Options {
     pub(crate) font: &'static str,
-    /// The system's Downloads folder, which is the download folder until
-    /// another one is chosen.
-    pub(crate) downloads: PathBuf,
+    pub(crate) downloads: SaveFolder,
     /// Rows whose setting nobody acts on yet. A section without a row left is
     /// not in the nav.
     pub(crate) hidden: Vec<Row>,
@@ -240,7 +239,7 @@ pub(crate) struct SettingsView {
     pub(super) values: Settings,
     /// What the user wants besides that.
     wishes: Wishes,
-    downloads: PathBuf,
+    downloads: SaveFolder,
     pub(super) facts: Facts,
     pub(super) pick_path: PickPath,
     font: &'static str,
@@ -459,8 +458,14 @@ impl SettingsView {
     }
 
     /// The download folder.
-    pub(super) fn save_to(&self) -> &Path {
-        self.values.download_folder(&self.downloads)
+    pub(crate) fn save_to(&self) -> &Path {
+        self.downloads.folder(&self.values)
+    }
+
+    /// Whether the environment names the download folder. What is chosen here
+    /// does not count then.
+    pub(super) fn is_folder_given(&self) -> bool {
+        self.downloads.given.is_some()
     }
 
     /// The user sets something.
@@ -791,7 +796,7 @@ impl SettingsView {
                 view.is_picking = false;
                 if let Some(path) = picked {
                     let change = match change(path) {
-                        Change::SaveTo(Some(folder)) => save_to(folder, &view.downloads),
+                        Change::SaveTo(Some(folder)) => save_to(folder, &view.downloads.system),
                         change => change,
                     };
                     view.change(change, cx);

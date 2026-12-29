@@ -20,6 +20,10 @@ use crate::{
     ui::{Button, ButtonKind, ButtonSize, Checkbox, Segmented, path_field},
 };
 
+/// Under a folder that is not that of the setting.
+const FOLDER_GIVEN: &str = "ALLMEDIA_DOWNLOAD_DIR sets this folder for this run of the app. The one \
+                            chosen here before is kept, and counts again without it.";
+
 /// A row of the form.
 struct FormRow {
     label: &'static str,
@@ -53,11 +57,6 @@ impl FormRow {
     fn help(mut self, help: impl Into<SharedString>) -> Self {
         self.help = Some(help.into());
         self
-    }
-
-    /// Help that says something of another row, which may not be there.
-    fn help_if(self, holds: bool, help: &'static str) -> Self {
-        if holds { self.help(help) } else { self }
     }
 
     fn error(mut self, error: Option<SharedString>) -> Self {
@@ -185,15 +184,13 @@ impl SettingsView {
                         PathKind::Folder,
                         |path| Change::SaveTo(Some(path)),
                         cx,
-                    ),
+                    )
+                    .disabled(self.is_folder_given()),
                     t,
                 )
                 .max_w_full(),
             )
-            .help_if(
-                self.is_shown(Row::Categories),
-                "Categories can send some kinds of file to other folders.",
-            ),
+            .help(self.save_to_help()),
             Row::DownloadsAtOnce => FormRow::new("Downloads at once", self.field(row).clone())
                 .help("The rest wait in the queue."),
             Row::Connections => {
@@ -276,6 +273,14 @@ impl SettingsView {
             Row::Scheduled | Row::Times | Row::Categories => FormRow::new("", div()),
         };
         drawn.error(self.error(row, cx))
+    }
+
+    pub(crate) fn save_to_help(&self) -> &'static str {
+        if self.is_folder_given() {
+            FOLDER_GIVEN
+        } else {
+            "Categories can send some kinds of file to other folders."
+        }
     }
 
     /// What is said to be wrong with the value of this row.

@@ -76,6 +76,10 @@ fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Scree
         server,
         runtime,
     } = ground;
+    let downloads = SaveFolder {
+        system: config.download_dir.clone(),
+        given: config.save_to.clone(),
+    };
     let core = Core::start(config).unwrap();
     // The core answers from threads of its own.
     cx.executor().allow_parking();
@@ -84,9 +88,8 @@ fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Scree
         cx.set_global(ReduceMotion(true));
         input::bind_keys(cx);
     });
-    let folder = folders.0.downloads.clone();
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        MainView::new(core, ".SystemUIFont", folder, window, cx)
+        MainView::new(core, ".SystemUIFont", downloads, window, cx)
     });
     cx.simulate_resize(size(px(1120.), px(720.)));
     cx.update(|window, _| window.activate_window());
