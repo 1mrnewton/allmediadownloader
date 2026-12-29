@@ -701,9 +701,10 @@ pub enum CoreEvent {
         then: settings::WhenDone,
     },
     /// A download has completed or failed, and now there is nothing left to
-    /// do: none runs, waits in the queue or for its time, or for a choice.
-    /// Those that the user paused don't count, but pausing or removing the
-    /// last one is no such moment.
+    /// do: none runs, waits in the queue or for its time, for the network
+    /// ([`JobDetails::waits_for_network`]), or for a choice. Those that the
+    /// user paused don't count, but pausing or removing the last one is no
+    /// such moment.
     ///
     /// Sent once, with what the user wants done then
     /// ([`settings::Values::when_all_done`]), which is for the app to do. It

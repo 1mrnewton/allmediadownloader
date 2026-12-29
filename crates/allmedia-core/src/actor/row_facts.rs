@@ -125,10 +125,7 @@ impl Actor {
         if is_down != was_down {
             self.tell_conditions(|conditions| conditions.no_network = is_down);
         }
-        for id in self.row_facts.network.take_waiting() {
-            self.begin_wait(id).await;
-        }
-        if was_down && !is_down {
+        if self.row_facts.network.take_return() {
             self.network_is_back(found).await;
         }
     }
@@ -159,17 +156,19 @@ impl Actor {
         }
     }
 
-    /// Marks a job that had failed before it was clear that it was for want of
-    /// a network.
-    async fn begin_wait(&mut self, id: JobId) {
-        let Ok(entry) = self.visible_mut(id) else {
-            return;
-        };
-        let has_failed = matches!(entry.rec.state, JobState::Failed { .. });
-        if has_failed && entry.meta.facts.unreached.is_some() && !entry.meta.waits_for_network {
-            entry.meta.waits_for_network = true;
-            self.save_meta(id).await;
-            self.announce(id);
+    /// Marks the jobs that had failed before it was clear that it was for want
+    /// of a network.
+    pub(super) async fn mark_those_that_wait(&mut self) {
+        for id in self.row_facts.network.take_waiting() {
+            let Ok(entry) = self.visible_mut(id) else {
+                continue;
+            };
+            let has_failed = matches!(entry.rec.state, JobState::Failed { .. });
+            if has_failed && entry.meta.facts.unreached.is_some() && !entry.meta.waits_for_network {
+                entry.meta.waits_for_network = true;
+                self.save_meta(id).await;
+                self.announce(id);
+            }
         }
     }
 
@@ -417,4 +416,106 @@ fn wanted_picture(entry: &Entry) -> Option<ThumbRequest> {
     let link = parse_link(entry.meta.thumbnail.as_deref()?).ok()?;
     let page = parse_link(&entry.rec.url).ok()?;
     Some(picture_request(link, &page, &entry.rec.headers))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use allmedia_extract::Registry;
+    use tokio::sync::broadcast::{self, Receiver};
+
+    use super::*;
+    use crate::{AddRequest, CoreConfig, Failure, FailureKind, Unreached, meta::JobMeta};
+
+    /// An actor nobody runs, with a job for each of `N` servers. All of them
+    /// run, and none does anything.
+    async fn running<const N: usize>() -> (Actor, [JobId; N], Receiver<CoreEvent>) {
+        let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
+        config.extractors = Registry::new();
+        let (events, heard) = broadcast::channel(1024);
+        let mut actor = Actor::load(config, events).await.unwrap();
+        // The test says what runs.
+        actor.max_active = 0;
+        let mut ids = Vec::new();
+        for n in 0..N {
+            // On this machine every port is a server of its own.
+            let link = format!("http://127.0.0.1:{}/file.bin", n + 1);
+            let id = actor.add(AddRequest::new(link)).await.unwrap();
+            let task = tokio::spawn(std::future::pending::<()>());
+            actor.jobs.get_mut(&id).unwrap().run = Some(Run {
+                generation: u64::MAX,
+                task: task.abort_handle(),
+                phase: Phase::Probing,
+                pause_requested: false,
+            });
+            actor.set_state(id, JobState::Probing).await;
+            ids.push(id);
+        }
+        (actor, ids.try_into().unwrap(), heard)
+    }
+
+    /// The run of a job ends because its server says nothing.
+    async fn ends_unreached(actor: &mut Actor, id: JobId) {
+        let server = server_of(&actor.jobs[&id]).unwrap();
+        let facts = FailureFacts {
+            unreached: Some(Box::new(Unreached {
+                server,
+                ..Unreached::default()
+            })),
+            ..FailureFacts::default()
+        };
+        let failure = Failure::new(FailureKind::Network, "nobody there").with(facts);
+        actor.finished(id, Err(failure.into())).await;
+    }
+
+    fn meta(actor: &Actor, id: JobId) -> &JobMeta {
+        &actor.jobs[&id].meta
+    }
+
+    fn told_of_the_end(heard: &mut Receiver<CoreEvent>) -> usize {
+        std::iter::from_fn(|| heard.try_recv().ok())
+            .filter(|event| matches!(event, CoreEvent::AllFinished(_)))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn nothing_has_finished_when_the_last_to_end_shows_that_others_wait() {
+        let (mut actor, [first, last], mut heard) = running().await;
+        ends_unreached(&mut actor, first).await;
+        assert!(!meta(&actor, first).waits_for_network, "it may be alone");
+        // The user has had enough of this one, so it does not wait.
+        let run = actor.jobs.get_mut(&last).unwrap().run.as_mut();
+        run.unwrap().pause_requested = true;
+        ends_unreached(&mut actor, last).await;
+        assert!(meta(&actor, first).waits_for_network);
+        assert!(!meta(&actor, last).waits_for_network);
+        assert_eq!(told_of_the_end(&mut heard), 0);
+        // Pausing the one that waits finishes nothing either.
+        actor.pause(first).await.unwrap();
+        actor.schedule().await;
+        actor.look_around().await;
+        assert!(!actor.row_facts.network.is_down());
+        assert_eq!(told_of_the_end(&mut heard), 0);
+    }
+
+    #[tokio::test]
+    async fn a_network_that_is_back_before_anybody_was_told_sends_all_on() {
+        let (mut actor, [a, b], mut heard) = running().await;
+        let queued = AddRequest::new("http://127.0.0.1:9/file.bin");
+        let queued = actor.add(queued).await.unwrap();
+        ends_unreached(&mut actor, a).await;
+        ends_unreached(&mut actor, b).await;
+        assert!(actor.jobs[&a].waits_for_network() && actor.jobs[&b].waits_for_network());
+        // Bytes of another download, in the same moment.
+        actor.row_facts.network.answered();
+        actor.max_active = 1;
+        actor.look_around().await;
+        let states = [a, b, queued].map(|id| actor.jobs[&id].rec.state.clone());
+        let want = [JobState::Probing, JobState::Queued, JobState::Queued];
+        assert_eq!(states, want);
+        while let Ok(event) = heard.try_recv() {
+            assert!(!matches!(event, CoreEvent::Conditions(_)), "{event:?}");
+        }
+    }
 }

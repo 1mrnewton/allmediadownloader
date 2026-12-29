@@ -46,6 +46,8 @@ pub(crate) struct Network {
     /// Hosts that could not be reached since anything has answered.
     silent: HashMap<String, Silent>,
     down: Option<Down>,
+    /// It was down and is not any more, and nobody has asked for that yet.
+    is_back: bool,
 }
 
 #[derive(Debug)]
@@ -88,6 +90,7 @@ impl Network {
             pauses: (first_pause, longest_pause),
             silent: HashMap::new(),
             down: None,
+            is_back: false,
         }
     }
 
@@ -121,6 +124,7 @@ impl Network {
         let is_enough = saying_nothing >= SILENT || self.silent.len() >= SILENT_OR_REFUSING;
         if is_enough && self.silent.values().any(|host| !host.is_doubtful) {
             info!(hosts = self.silent.len(), "no network: nothing answers");
+            self.is_back = false;
             let silent = std::mem::take(&mut self.silent);
             self.down = Some(Down {
                 next: now + self.pauses.0,
@@ -138,7 +142,14 @@ impl Network {
         self.silent.clear();
         if self.down.take().is_some() {
             info!("no longer without a network");
+            self.is_back = true;
         }
+    }
+
+    /// Whether what has waited is to be sent on, once. It can have come and
+    /// gone between two ticks, so this does not go by what the UIs know.
+    pub(crate) fn take_return(&mut self) -> bool {
+        std::mem::take(&mut self.is_back)
     }
 
     /// The jobs that have failed because the network is down, once.

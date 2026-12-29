@@ -61,10 +61,12 @@ impl Entry {
         timetable.category(&expected_name(&self.rec, &self.meta), &self.rec.url)
     }
 
-    /// Whether it still has something to do.
+    /// Whether it still has something to do. One that waits for the network
+    /// has: it goes on by itself.
     fn is_busy(&self) -> bool {
         let runs = || self.run.as_ref().is_some_and(|run| !run.pause_requested);
-        self.removing.is_none() && (self.is_waiting() || self.awaits_choice() || runs())
+        let waits = || self.is_waiting() || self.awaits_choice() || self.waits_for_network();
+        self.removing.is_none() && (waits() || runs())
     }
 }
 

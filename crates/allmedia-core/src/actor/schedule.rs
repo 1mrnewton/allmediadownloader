@@ -108,10 +108,15 @@ impl Actor {
         }
         // Without a network one after the other would only fail. They go on
         // when it is back.
-        if self.row_facts.network.is_down() {
-            self.queue_moved = true;
-            return;
+        if !self.row_facts.network.is_down() {
+            self.start_what_is_ready().await;
         }
+        // Told on the next progress tick.
+        self.queue_moved = true;
+        self.settle();
+    }
+
+    async fn start_what_is_ready(&mut self) {
         let mut running = self.jobs.values().filter(|e| e.run.is_some()).count();
         for id in self.order.clone() {
             let ready = self.jobs.get(&id).is_some_and(|e| {
@@ -130,9 +135,6 @@ impl Actor {
                 }
             }
         }
-        // Told on the next progress tick.
-        self.queue_moved = true;
-        self.settle();
     }
 
     async fn start(&mut self, id: JobId) {
@@ -720,6 +722,8 @@ impl Actor {
             }
         }
 
+        // Before anybody asks whether everything has finished.
+        self.mark_those_that_wait().await;
         self.schedule().await;
         self.check_shutdown().await;
     }
