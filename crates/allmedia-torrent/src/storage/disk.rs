@@ -263,6 +263,41 @@ impl DiskStorage {
         self.pieces.replace_found(found);
         self.pieces.check(files, &known, progress, cancel)
     }
+
+    /// The files that were left unfinished when a state was
+    /// [saved](Self::save_state): each lacks a piece, and is just as it was
+    /// then. One that somebody has changed since is not among them, and neither
+    /// is one of which nothing is known for sure.
+    ///
+    /// This is for whoever tidies up after a torrent that is given up. As
+    /// [`resume`](Self::resume), it is for before the first block is written.
+    pub fn left_in_part(&self, saved: &[u8]) -> Result<Vec<usize>, Error> {
+        let layout = self.pieces.layout();
+        let state = Saved::from_bytes(saved, self.info_hash, layout);
+        let Some((then, known, had)) = state else {
+            return Ok(Vec::new());
+        };
+        self.files.folder.handles.close_idle();
+        let now = self.files.stamps(&self.files.selection())?;
+        let mut found = Vec::new();
+        for file in (0..layout.file_count()).filter(|file| now.is_same_file(&then, *file)) {
+            for piece in layout.pieces_of(file) {
+                let is_missing = if known.get(piece) {
+                    !had.get(piece)
+                } else {
+                    // It was being written, so it says something only if all
+                    // of it is as it was.
+                    let mut spans = layout.spans(piece, 0..u64::MAX);
+                    spans.all(|span| now.is_as_it_was(&then, span.file)) && !self.verify(piece)?
+                };
+                if is_missing {
+                    found.push(file);
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// The first name in a path.

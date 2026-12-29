@@ -168,6 +168,19 @@ impl Saved {
         }
     }
 
+    /// True if a file has a place of its own, now and `then`, and nobody
+    /// touched it.
+    pub(super) fn is_same_file(&self, then: &Self, file: usize) -> bool {
+        self.files[file].is_untouched_since(then.files[file])
+    }
+
+    /// As [`is_as_in`](Self::is_as_in), or the file was missing and is missing
+    /// still.
+    pub(super) fn is_as_it_was(&self, then: &Self, file: usize) -> bool {
+        let both = (self.files[file], then.files[file]);
+        both == (Stamp::Absent, Stamp::Absent) || self.is_as_in(then, file)
+    }
+
     /// True if a file is long enough to have this part of it, and not too
     /// long; `length` is what it should have. A state can have been saved
     /// after somebody cut a file short.
