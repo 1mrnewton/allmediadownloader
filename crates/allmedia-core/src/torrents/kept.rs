@@ -195,16 +195,16 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::torrents::test_dir::TestDir;
 
     #[tokio::test]
     async fn what_belongs_to_no_job_goes() {
-        let dir = std::env::temp_dir().join(format!("amd-kept-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TestDir::new("kept");
         let kept = Kept::new(Some(&dir.join("jobs.sqlite3")));
         let (one, other) = (JobId::new(), JobId::new());
         // Nothing is made before there is something to keep.
         kept.tidy(HashSet::new()).await;
-        assert!(kept.resume(one).await.is_empty() && !dir.exists());
+        assert!(kept.resume(one).await.is_empty() && !dir.join(FOLDER).exists());
 
         kept.keep_resume(one, b"one".to_vec()).await;
         kept.keep_resume(other, b"other".to_vec()).await;
@@ -217,7 +217,6 @@ mod tests {
         kept.forget(one).await;
         let left = fs::read_dir(dir.join(FOLDER)).unwrap().count();
         assert_eq!(left, 1);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

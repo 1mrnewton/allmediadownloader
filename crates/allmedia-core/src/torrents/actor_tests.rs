@@ -17,7 +17,7 @@ use tokio::sync::broadcast;
 use super::*;
 use crate::{
     Command,
-    torrents::{TorrentFile, record::OnDisk},
+    torrents::{TorrentFile, record::OnDisk, test_dir::TestDir},
 };
 
 const PIECE: usize = 16 * 1024;
@@ -62,15 +62,15 @@ struct Stage {
     /// What the task of the torrent would hear.
     stop: watch::Receiver<bool>,
     orders: mpsc::UnboundedReceiver<Order>,
+    /// The last to go: everything else is in it.
+    dir: TestDir,
 }
 
 const GENERATION: u64 = 1000;
 
 impl Stage {
     async fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("amd-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new(name);
         let mut config = config(&dir);
         config.extractors = Registry::new();
         let torrent = torrent(&[("a", 40_000), ("b", 30_000)]);
@@ -92,6 +92,7 @@ impl Stage {
             torrent,
             stop,
             orders,
+            dir,
         };
         stage.begin().await;
         stage
@@ -194,7 +195,11 @@ async fn a_pause_right_before_the_end_of_the_download_holds() {
     assert!(!stage.actor.has_live_torrents());
 
     let Stage {
-        actor, config, id, ..
+        actor,
+        config,
+        id,
+        dir: _dir,
+        ..
     } = stage;
     drop(actor);
     let mut actor = Stage::load(&config).await;
@@ -328,8 +333,7 @@ async fn other_files_before_it_has_a_place_are_for_the_next_run() {
 async fn a_torrent_and_a_file_take_their_bytes_from_the_same_limit() {
     const FILE: usize = 700_000;
     const TORRENT: usize = 900_000;
-    let dir = std::env::temp_dir().join(format!("amd-one-limit-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = TestDir::new("one-limit");
     std::fs::create_dir_all(dir.join("giver/Test")).unwrap();
     let torrent = torrent(&[("a", TORRENT)]);
     std::fs::write(dir.join("giver/Test/a"), vec![0; TORRENT]).unwrap();

@@ -26,6 +26,8 @@ pub(crate) mod kept;
 pub(crate) mod place;
 pub(crate) mod record;
 pub(crate) mod run;
+#[cfg(test)]
+pub(crate) mod test_dir;
 
 use std::{
     fmt,
