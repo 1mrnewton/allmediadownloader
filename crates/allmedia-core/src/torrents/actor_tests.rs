@@ -3,12 +3,22 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::net::Ipv4Addr;
+
 use allmedia_extract::Registry;
-use allmedia_torrent::bencode::Item;
+use allmedia_settings::Limit;
+use allmedia_torrent::{
+    bencode::Item,
+    session::{Session, SessionConfig, TorrentRequest},
+    storage::{DiskStorage, Selection},
+};
 use tokio::sync::broadcast;
 
 use super::*;
-use crate::torrents::{TorrentFile, record::OnDisk};
+use crate::{
+    Command,
+    torrents::{TorrentFile, record::OnDisk},
+};
 
 const PIECE: usize = 16 * 1024;
 
@@ -33,6 +43,16 @@ fn torrent(files: &[(&str, usize)]) -> Metainfo {
     Metainfo::from_bytes(&bytes).unwrap()
 }
 
+/// Everything is in this folder, and nobody else is reached.
+fn config(dir: &Path) -> CoreConfig {
+    let mut config = CoreConfig::new(dir.join("downloads"));
+    config.database = Some(dir.join("jobs.sqlite3"));
+    config.torrents.port = Some(0);
+    config.torrents.ip = Ipv4Addr::LOCALHOST.into();
+    config.torrents.dht = Some(false);
+    config
+}
+
 struct Stage {
     actor: Actor,
     events: broadcast::Receiver<CoreEvent>,
@@ -51,12 +71,8 @@ impl Stage {
         let dir = std::env::temp_dir().join(format!("amd-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = CoreConfig::new(dir.join("downloads"));
-        config.database = Some(dir.join("jobs.sqlite3"));
+        let mut config = config(&dir);
         config.extractors = Registry::new();
-        config.torrents.port = Some(0);
-        config.torrents.ip = std::net::Ipv4Addr::LOCALHOST.into();
-        config.torrents.dht = Some(false);
         let torrent = torrent(&[("a", 40_000), ("b", 30_000)]);
         let (sender, events) = broadcast::channel(1024);
         let mut actor = Actor::load(config.clone(), sender).await.unwrap();
@@ -304,4 +320,66 @@ async fn other_files_before_it_has_a_place_are_for_the_next_run() {
     assert!(stage.entry().run.is_some());
     assert_eq!(stage.entry().rec.total, Some(40_000));
     stage.actor.stop_torrents();
+}
+
+/// What the limiter does with the bytes, and that it divides its rate among
+/// all who share it, is tested where it is, with a clock of the test.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_and_a_file_take_their_bytes_from_the_same_limit() {
+    const FILE: usize = 700_000;
+    const TORRENT: usize = 900_000;
+    let dir = std::env::temp_dir().join(format!("amd-one-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("giver/Test")).unwrap();
+    let torrent = torrent(&[("a", TORRENT)]);
+    std::fs::write(dir.join("giver/Test/a"), vec![0; TORRENT]).unwrap();
+    let net = allmedia_net::Net::new(&allmedia_net::NetConfig::default()).unwrap();
+    let mut giver = SessionConfig::new(net);
+    giver.listen = (Ipv4Addr::LOCALHOST, 0).into();
+    giver.dht = None;
+    let giver = Session::start(giver).await.unwrap();
+    let files = DiskStorage::open(dir.join("giver"), torrent.info(), Selection::all()).unwrap();
+    let given = giver.add(TorrentRequest::new(torrent.clone(), files));
+    given.unwrap().downloaded().await.unwrap();
+    let server = allmedia_testkit::serve(allmedia_testkit::ServerConfig::new(FILE)).await;
+
+    let config = config(&dir);
+    let (sender, mut events) = broadcast::channel(4096);
+    let actor = Actor::load(config, sender).await.unwrap();
+    let limit = actor.engine.global_limit().clone();
+    let (commands, received) = mpsc::unbounded_channel();
+    let core = tokio::spawn(actor.run(received));
+    let rate = Limit {
+        on: true,
+        kbs: 4096,
+    };
+    let (reply, set) = oneshot::channel();
+    let _ = commands.send(Command::ChangeSetting(Change::LimitDownload(rate), reply));
+    set.await.unwrap().unwrap();
+    let peer = giver.local_addr().to_string();
+    let magnet = torrent.magnet().with_peer(&peer).to_string();
+    let (reply, added) = oneshot::channel();
+    let both = [magnet, server.url().to_string()].map(|link| AddRequest::new(link).into());
+    let _ = commands.send(Command::AddMany(both.into(), reply));
+    let mut left: Vec<JobId> = added.await.unwrap().jobs.into_iter().flatten().collect();
+    assert_eq!(left.len(), 2);
+    let all = async {
+        while !left.is_empty() {
+            if let CoreEvent::Changed(job) = events.recv().await.unwrap() {
+                assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+                left.retain(|id| *id != job.id || job.state != JobState::Completed);
+            }
+        }
+    };
+    let long = Duration::from_secs(60);
+    tokio::time::timeout(long, all).await.unwrap();
+    // Each byte once, and what the peer said beside the pieces.
+    let all = (FILE + TORRENT) as u64;
+    let accounted = limit.accounted();
+    assert!((all..all + 50_000).contains(&accounted), "{accounted}");
+    let (reply, closed) = oneshot::channel();
+    let _ = commands.send(Command::Shutdown(reply));
+    closed.await.unwrap().unwrap();
+    core.await.unwrap();
+    giver.stop().await;
 }

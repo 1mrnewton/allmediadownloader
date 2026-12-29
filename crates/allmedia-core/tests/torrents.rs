@@ -339,33 +339,6 @@ async fn a_torrent_has_its_place_in_the_queue_until_it_is_complete() {
     core.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn one_speed_limit_for_everything() {
-    const RATE: u64 = 512 * 1024;
-    const FILE: usize = 700 * KIB;
-    let dir = temp_dir("torrent-limit");
-    let torrent = Torrent::new("Limited", &[("a", FILE)], &[]);
-    let seeder = Seeder::new(&dir, &torrent).await;
-    let server = serve(ServerConfig::new(FILE)).await;
-    let mut config = torrent_config(&dir.join("other"));
-    config.speed_limit = Some(RATE);
-    let core = Core::spawn(config).await.unwrap();
-    let start = std::time::Instant::now();
-    let magnet = AddRequest::new(torrent.magnet(seeder.address));
-    let batch = core.add_many(vec![magnet, AddRequest::new(server.url())]);
-    for id in batch.await.unwrap().jobs {
-        completed(&core, id.unwrap()).await;
-    }
-    // A machine that is busy only takes longer. With a limit for each of them
-    // it would be done in half the time. Each may be a burst of a quarter
-    // second ahead, and has a block or a read on the way.
-    let took = start.elapsed().as_secs_f64();
-    let bytes = 2.0 * FILE as f64;
-    let ahead = 0.5 * RATE as f64 + 2.0 * 64.0 * 1024.0;
-    assert!(bytes <= RATE as f64 * took + ahead, "{bytes} in {took} s");
-    core.shutdown().await.unwrap();
-}
-
 fn limits(ratio: Option<u32>, minutes: Option<u32>) -> SeedLimit {
     SeedLimit {
         ratio: RatioLimit {
