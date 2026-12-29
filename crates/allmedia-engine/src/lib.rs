@@ -9,8 +9,9 @@
 //!   corrupt file.
 //! - **Nothing is claimed that the disk could still lose**: the partial file
 //!   is synced now and then ([`DownloadOptions::sync_every`]), and a resume
-//!   goes on from the last time. A disk that is pulled out or a power cut
-//!   costs a few seconds of the download, and never leaves holes in it.
+//!   goes on from the last time. A disk that is pulled out, a full one or a
+//!   power cut costs a few seconds of the download, and never leaves holes in
+//!   it. A slow one costs nothing.
 //! - **Link refresh**: downloads come from a [`Source`]. When a signed link
 //!   expires mid-download (401/403/410), the source is asked for a new one and
 //!   the same file continues.

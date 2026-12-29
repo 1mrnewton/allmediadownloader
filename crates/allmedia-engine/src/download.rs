@@ -68,8 +68,10 @@ pub struct DownloadOptions {
     /// How often the partial file is synced to the disk while the download
     /// runs. Only what was synced is in
     /// [`resume_state`](DownloadControl::resume_state), so this is about what
-    /// a crash, a power cut or a disk that is pulled out costs. On a disk
-    /// that takes long over it, it is done less often.
+    /// a crash, a power cut or a disk that is pulled out costs. A disk that
+    /// fills up costs as much: it can refuse in a sync what it took before,
+    /// and nothing tells what of it. On a disk that takes long over it, it
+    /// is done less often, about every ten seconds.
     pub sync_every: Duration,
 }
 

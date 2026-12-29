@@ -396,6 +396,8 @@ mod small_disk {
         }
     }
 
+    /// What was synced before it was full is kept. What came after that is
+    /// not: the disk may have refused some of it in the sync that failed.
     #[tokio::test]
     #[ignore = "makes and mounts disk images"]
     async fn a_disk_that_fills_up_meanwhile_ends_the_download_until_there_is_room() {
@@ -407,9 +409,17 @@ mod small_disk {
             })
             .await;
             let dest = disk.root().join("out.bin");
-            let handle = engine().start(request(server.url(), &dest));
+            let mut first = request(server.url(), &dest);
+            first.options.sync_every = Duration::from_millis(100);
+            let handle = engine().start(first);
             let control = handle.control();
-            wait_for_bytes(&handle, 2 * MIB).await;
+            let on_disk = || control.resume_state().map_or(0, |state| state.downloaded());
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while on_disk() < 2 * MIB as u64 {
+                assert!(Instant::now() < deadline, "{fs}: never synced");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let synced = on_disk();
             let filling = tokio::task::spawn_blocking(move || {
                 disk.fill(0);
                 disk
@@ -424,7 +434,7 @@ mod small_disk {
             }
             let (needed, _) = numbers(&result.unwrap_err());
             let state = control.resume_state().unwrap();
-            assert!(state.downloaded() >= 2 * MIB as u64, "{fs}");
+            assert!(state.downloaded() >= synced, "{fs}");
             assert!(needed > state.total - state.downloaded(), "{fs}");
 
             // Still full: it says so again and keeps what is there.
