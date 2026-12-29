@@ -676,6 +676,16 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     desk.screen.until("the banner", |view| view.folder_blocked);
     desk.screen.cx.run_until_parked();
 
+    // One that is no better, and the banner is about that one at once.
+    let other = desk.screen.folders.0.data.join("shut");
+    close_folder(&other, 0o555);
+    desk.picks.replace(Some(other.clone()));
+    desk.screen.press_banner();
+    desk.screen.until("the other folder", |view| {
+        view.folder == other && view.folder_blocked && view.folder_watch.is_some()
+    });
+    close_folder(&other, 0o755);
+
     desk.picks.replace(Some(good.clone()));
     desk.screen.press_banner();
     desk.until_set("the folder", |now| now.save_to.as_ref() == Some(&good));
@@ -709,6 +719,38 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
         view.list.get(second).is_some_and(|row| row.is_done())
     });
     assert_eq!(fs::read(good.join("second.bin")).unwrap(), *body);
+    close_folder(&shut, 0o755);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_folder_that_cannot_be_written_to_is_refused_at_once(cx: &mut TestAppContext) {
+    let ground = Ground::new("set-shut");
+    let config = config(&ground);
+    let shut = ground.folders.0.data.join("shut");
+    let good = ground.folders.0.data.join("good");
+    close_folder(&shut, 0o555);
+    let mut desk = start(ground, config, cx);
+    let before = desk.settings();
+    for picked in [shut.clone(), shut.join("inside")] {
+        desk.picks.replace(Some(picked));
+        desk.open_at(Row::SaveTo).keys("tab enter");
+        assert_eq!(
+            desk.until_error(Row::SaveTo),
+            "Files can’t be saved to this folder. Choose another one."
+        );
+        assert_eq!(desk.settings(), before);
+        assert!(desk.pane().unwrap().values().as_ref() == Some(&*before));
+        desk.pane().unwrap().close();
+    }
+    // Another one takes its place, and what was said goes.
+    desk.picks.replace(Some(shut.clone()));
+    desk.open_at(Row::SaveTo).keys("tab enter");
+    desk.until_error(Row::SaveTo);
+    desk.picks.replace(Some(good.clone()));
+    desk.pane().unwrap().keys("enter");
+    desk.until_set("the folder", |now| now.save_to.as_ref() == Some(&good));
+    assert_eq!(desk.pane().unwrap().error(Row::SaveTo), None);
     close_folder(&shut, 0o755);
 }
 

@@ -63,6 +63,7 @@ pub(crate) use keys::{
     CloseWindow, HideApp, HideOtherApps, MinimiseWindow, OpenSettings, ShowWindow,
     ToggleFullScreen, ZoomWindow,
 };
+pub(crate) use messages::can_write;
 use model::{Columns, Downloads, Filter, Selection, Toggle};
 pub(crate) use words::error_text;
 
@@ -591,7 +592,7 @@ impl MainView {
             let staying = Cell::new(0);
             let resume = async |id| {
                 if let Some(stuck) = stuck.get(&id).cloned() {
-                    let can = background.spawn(async move { messages::can_write(&stuck.own) });
+                    let can = background.spawn(async move { can_write(&stuck.own) });
                     match (can.await, stuck.is_kept) {
                         (true, _) => {}
                         (false, false) => core.set_folder(id, stuck.wanted).await?,

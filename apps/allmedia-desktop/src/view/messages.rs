@@ -302,7 +302,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// Whether a new file can be made in the folder. The way to know is to make
 /// one: rights, a full table of files and a disk that was pulled out all look
 /// different from outside.
-pub(super) fn can_write(folder: &Path) -> bool {
+pub(crate) fn can_write(folder: &Path) -> bool {
     let probe: PathBuf = folder.join(format!(".allmedia-write-test-{}", process::id()));
     let made = fs::create_dir_all(folder).and_then(|()| {
         fs::OpenOptions::new()

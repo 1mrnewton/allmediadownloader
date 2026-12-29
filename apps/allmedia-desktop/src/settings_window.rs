@@ -38,7 +38,7 @@ use crate::{
     theme::{ReduceMotion, Theme, ThemeChoice},
     view::{
         CloseWindow, HideApp, HideOtherApps, MainView, MinimiseWindow, OpenSettings, ShowWindow,
-        ToggleFullScreen, ZoomWindow, error_text,
+        ToggleFullScreen, ZoomWindow, can_write, error_text,
     },
 };
 
@@ -335,7 +335,7 @@ impl Keeper {
 
     fn on_event(&mut self, _: Entity<SettingsView>, event: &SettingsEvent, cx: &mut Context<Self>) {
         match event {
-            SettingsEvent::Changed { id, change } => self.make(*id, change.clone(), cx),
+            SettingsEvent::Changed { id, change } => self.check(*id, change.clone(), cx),
             SettingsEvent::LookForFfmpeg => self.look(true, cx),
             SettingsEvent::OpenDataFolder => (self.setup.open_path)(&self.setup.data, cx),
             SettingsEvent::OpenCrashReports => {
@@ -351,6 +351,33 @@ impl Keeper {
             | SettingsEvent::DownloadUpdate
             | SettingsEvent::Restart => {}
         }
+    }
+
+    /// Looks whether files can be saved in a folder before it is the one for
+    /// them. The core takes any whole path: only a try can tell.
+    fn check(&mut self, id: ChangeId, change: Change, cx: &mut Context<Self>) {
+        let folder = match &change {
+            Change::SaveTo(None) => &self.setup.downloads.system,
+            // Of one that is no whole path the core says what is wrong.
+            Change::SaveTo(Some(folder)) if folder.is_absolute() => folder,
+            _ => return self.make(id, change, cx),
+        };
+        let folder = folder.clone();
+        let look = cx
+            .background_executor()
+            .spawn(async move { can_write(&folder) });
+        cx.spawn(async move |this, cx| {
+            let can = look.await;
+            let _ = this.update(cx, |this, cx| {
+                if can {
+                    return this.make(id, change, cx);
+                }
+                this.on_window(cx, |view, window, cx| {
+                    view.refuse(id, NO_FOLDER, window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     /// Has the core make a change, and answers the window.
@@ -411,11 +438,13 @@ fn poll_once<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Polling::from_waker(Waker::noop()))
 }
 
+const NO_FOLDER: &str = "Files can’t be saved to this folder. Choose another one.";
+
 /// Why the core did not make a change, in one sentence for its row.
 fn refusal(error: &CoreError) -> String {
     match error {
         CoreError::InvalidSetting(wrong) => match wrong.field {
-            Field::SaveTo => "Files can’t be saved to this folder. Choose another one.",
+            Field::SaveTo => NO_FOLDER,
             Field::Ffmpeg => "The app can’t use this file. Choose another one.",
             _ => "The app can’t use this value.",
         }
