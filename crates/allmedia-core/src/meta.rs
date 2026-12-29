@@ -13,6 +13,7 @@ use crate::{
     FailureFacts, FailureKind,
     failure::DiskProblem,
     list::{Item, Member},
+    saved::{FileId, FileMark},
 };
 
 /// The format a download takes, or the two.
@@ -92,8 +93,8 @@ pub(crate) struct JobMeta {
     pub(crate) items: Option<Vec<usize>>,
     /// The job has given its name back: there was nothing in its partial
     /// file, which is gone. One that is there now is another download's.
-    /// Without this mark the partial file at the job's destination is its
-    /// own, unless its length says otherwise ([`crate::saved::Saved`]).
+    /// Without this mark it can be the job's own
+    /// ([`crate::saved::is_own_part`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) released: bool,
     /// The name its file would have if that had not been taken in its folder,
@@ -101,6 +102,14 @@ pub(crate) struct JobMeta {
     /// another folder ([`crate::CoreHandle::set_folder`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) wanted_name: Option<String>,
+    /// The partial file that was made for this job, by which it is known
+    /// again whatever its length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) part: Option<FileId>,
+    /// The file as it was when the download completed. Only one like it may
+    /// be deleted with the job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<FileMark>,
     /// The name its file would have got when its page or link was looked at
     /// before the time for downloads. When the file is made, the name is
     /// asked for again.
@@ -173,6 +182,8 @@ impl JobMeta {
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
             wanted_name: field(id, &mut map, "wanted_name"),
+            part: field(id, &mut map, "part"),
+            file: field(id, &mut map, "file"),
             found_name: field(id, &mut map, "found_name"),
             sort_in: field(id, &mut map, "sort_in"),
             start_now: field(id, &mut map, "start_now").unwrap_or_default(),
@@ -217,6 +228,8 @@ mod tests {
 
     #[test]
     fn what_is_written_is_read_back() {
+        // Any file does.
+        let here = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
         let meta = JobMeta {
             title: Some("Sunset: Part 1".into()),
             site: Some("generic".into()),
@@ -256,17 +269,21 @@ mod tests {
                 id: "x-2".into(),
                 index: 1,
                 unclear_among: Some(3),
+                counts_left_out: true,
             }),
             no_expand: true,
             list_len: Some(3),
             items: Some(vec![0, 2]),
             released: true,
             wanted_name: Some("clip.mp4".into()),
+            part: FileId::at(here),
+            file: FileMark::at(here),
             found_name: Some("clip (HD).mp4".into()),
             sort_in: Some("/home/ama/Downloads".into()),
             start_now: true,
             any_time: true,
         };
+        assert!(meta.part.is_some() && meta.file.is_some());
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);
     }

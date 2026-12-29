@@ -1,14 +1,18 @@
 //! One run of one job, in its own task, and the messages it sends back to the
 //! actor. The task never touches job state or the database itself.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, Progress, RangeProgress, Segment,
-    Source, SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, Progress, RangeProgress,
+    Segment, Source, SourceRequest, UrlSource,
 };
-use allmedia_extract::{Extractor, Generic, types::Playlist};
+use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use allmedia_net::Url;
 use allmedia_settings::AskQuality;
@@ -80,6 +84,9 @@ pub(crate) enum Internal {
         generation: u64,
         /// The size, if it is known already.
         total: Option<u64>,
+        /// The data goes into a work folder, and the partial file only keeps
+        /// the name.
+        has_parts: bool,
         /// Filenames for it, the best first.
         names: Vec<String>,
         reply: oneshot::Sender<Option<Place>>,
@@ -222,6 +229,15 @@ impl RunControl {
         matches!(self.download, Running::Parts(_))
     }
 
+    /// It was told to stop and only waits for a slow disk: what
+    /// [`saved`](Self::saved) says has everything already.
+    pub(crate) fn awaits_disk(&self) -> bool {
+        match &self.download {
+            Running::File(control) => control.awaits_disk(),
+            Running::Parts(control) => control.awaits_disk(),
+        }
+    }
+
     /// What the next run can go on from, if this one ended now.
     pub(crate) fn saved(&self) -> Option<Saved> {
         match &self.download {
@@ -270,6 +286,8 @@ pub(crate) struct JobTask {
     /// What a list behind the link is to the job.
     pub(crate) lists: Lists,
     pub(crate) connections: usize,
+    /// See [`crate::CoreConfig::save_interval`].
+    pub(crate) sync_every: Duration,
     pub(crate) resume: Option<Saved>,
 }
 
@@ -384,9 +402,13 @@ impl JobTask {
             Err(e) => return finish(Err(e.into())),
         };
         let ended = match download {
-            Download::File { request, name } => {
+            Download::File {
+                request,
+                name,
+                is_media,
+            } => {
                 let is_seen = was_asked && request.url == self.link.url;
-                self.run_file(request, name, again, is_seen).await
+                self.run_file(request, name, again, is_seen, is_media).await
             }
             Download::Parts {
                 parts,
@@ -446,12 +468,18 @@ impl JobTask {
     /// Asks the actor where the file goes. `None`: the actor has already
     /// dealt with this job (paused, removed, failed to create the folder,
     /// shutting down).
-    async fn destination(&self, names: Vec<String>, total: Option<u64>) -> Option<Place> {
+    async fn destination(
+        &self,
+        names: Vec<String>,
+        total: Option<u64>,
+        has_parts: bool,
+    ) -> Option<Place> {
         let (reply, answer) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
             id: self.id,
             generation: self.generation,
             total,
+            has_parts,
             names,
             reply,
         });
@@ -496,14 +524,16 @@ impl JobTask {
     }
 
     /// Downloads one file and leaves it as it is. `is_seen`: the look at the
-    /// job's link asked for this file, and got it. `Ok(None)`: the actor has
-    /// already dealt with the job.
+    /// job's link asked for this file, and got it. `is_media`: it is not kept
+    /// if it is protected. `Ok(None)`: the actor has already dealt with the
+    /// job.
     async fn run_file(
         &self,
         request: SourceRequest,
         name: Option<String>,
         again: Option<Plan>,
         is_seen: bool,
+        is_media: bool,
     ) -> Result<Option<Ended>, RunFailure> {
         let (stop, stopped) = watch::channel(false);
         let links = again.map(|plan| self.page_links(plan, vec![request.clone()], stopped));
@@ -517,14 +547,17 @@ impl JobTask {
             Err(e) => return Err(e.into()),
         };
         let names = name.into_iter().chain([probe.filename.clone()]).collect();
-        let Some(Place { dest, replace }) = self.destination(names, probe.total).await else {
+        let Some(Place { dest, replace }) = self.destination(names, probe.total, false).await
+        else {
             return Ok(None);
         };
 
         let mut request = DownloadRequest::new(source, dest.clone());
         request.options.connections = self.connections;
+        request.options.sync_every = self.sync_every;
         request.options.part_path = Some(part_path(&dest));
         request.options.replace = replace;
+        request.options.check = is_media.then(|| FileCheck::new(not_protected));
         request.resume = match &self.resume {
             Some(Saved::File(state)) => Some(state.clone()),
             Some(Saved::Parts(_)) | None => None,
@@ -538,6 +571,10 @@ impl JobTask {
             }
             Ok(allmedia_engine::Outcome::Paused(state)) => {
                 Ok(Some(Ended::Paused(state.map(Saved::File))))
+            }
+            Err(EngineError::Rejected(mark)) => {
+                info!(id = %self.id, mark, "the file is protected, so it is not kept");
+                Err(Failure::from(ExtractError::Drm).into())
             }
             Err(e) => {
                 // The engine only says that the link expired; the source
@@ -564,7 +601,7 @@ impl JobTask {
         name: String,
         again: Option<Plan>,
     ) -> Result<Option<Ended>, RunFailure> {
-        let Some(Place { dest, replace }) = self.destination(vec![name], None).await else {
+        let Some(Place { dest, replace }) = self.destination(vec![name], None, true).await else {
             return Ok(None);
         };
         let kit = self.media.tools().kit().await;
@@ -588,6 +625,7 @@ impl JobTask {
         let work = work_path(&dest, self.id);
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.files.connections = self.connections;
+        assembly.options.files.sync_every = self.sync_every;
         assembly.options.guessed = guessed;
         assembly.options.other_containers = containers_instead(&shapes);
         assembly.options.overwrite = replace;
@@ -647,6 +685,11 @@ impl JobTask {
         let mut failed = RunFailure::from(error);
         if let Some(why) = why {
             failed = failed.because(why);
+        }
+        if !dest_folder_is_there(&work) {
+            // On a disk that was pulled out, maybe, with all that is in it.
+            // The actor keeps the record for when it is back.
+            return Err(failed);
         }
         if failed.data == Data::Kept && !work.exists() {
             failed.data = Data::Gone;
@@ -720,6 +763,19 @@ impl JobTask {
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
+}
+
+/// Looks at a video or audio that is a file as it came, for a page need not
+/// say that it is protected. A media backend looks at everything it makes a
+/// file of, but this one goes past it. Nobody can play one that is protected.
+/// The error is the mark it is known by.
+fn not_protected(file: &Path) -> Result<(), String> {
+    allmedia_media_ffmpeg::protection(file).map_or(Ok(()), Err)
+}
+
+/// Whether the folder is there that `work` was made in.
+fn dest_folder_is_there(work: &Path) -> bool {
+    work.parent().is_some_and(Path::is_dir)
 }
 
 /// Whether a tool that knows more formats could do something with the part

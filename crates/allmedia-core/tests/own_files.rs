@@ -1,0 +1,491 @@
+//! The app deletes and writes to its own files only, and it knows them again
+//! whatever has happened to them.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::path::PathBuf;
+
+use allmedia_core::{
+    AddRequest, Core, CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView,
+};
+use allmedia_testkit::{Server, ServerConfig, serve};
+use support::{av::*, *};
+
+const SIZE: usize = 300 * KIB;
+
+struct Setup {
+    dir: TestDir,
+    cfg: CoreConfig,
+    server: Server,
+    core: CoreHandle,
+}
+
+impl Setup {
+    async fn new(name: &str, size: usize) -> Self {
+        let server = serve(ServerConfig::new(size)).await;
+        let dir = temp_dir(name);
+        let mut cfg = config(&dir);
+        cfg.connections = Some(1);
+        cfg.database = Some(dir.join("amd.sqlite3"));
+        cfg.resume_on_start = false;
+        let core = Core::spawn(cfg.clone()).await.unwrap();
+        Self {
+            dir,
+            cfg,
+            server,
+            core,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join("downloads").join(name)
+    }
+
+    fn files(&self) -> Vec<String> {
+        files_in(&self.dir.join("downloads"))
+    }
+
+    /// `between` is done to the database while no core has it open.
+    async fn restart(&mut self, between: &[&str]) {
+        self.core.shutdown().await.unwrap();
+        for sql in between {
+            let db = rusqlite::Connection::open(self.cfg.database.as_deref().unwrap()).unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+        }
+        self.core = Core::spawn(self.cfg.clone()).await.unwrap();
+    }
+
+    async fn add(&self, path: &str) -> JobId {
+        let link = self.server.url_for(path);
+        self.core.add(AddRequest::new(link)).await.unwrap()
+    }
+
+    async fn completes(&self, id: JobId) -> JobView {
+        wait_for(&self.core, id, "completion", is(JobState::Completed)).await
+    }
+}
+
+/// What makes of a job one that the version before has completed: it kept
+/// nothing about the files.
+const OF_BEFORE: &str = "UPDATE jobs SET meta = \
+     NULLIF(json_remove(COALESCE(meta, '{}'), '$.file', '$.part'), '{}')";
+/// The same without the size, which no version has left out.
+const WITHOUT_SIZE: &str = "UPDATE jobs SET meta = NULL, total = NULL";
+
+/// What becomes of a download between its end and its removal.
+const SINCE: [&[&str]; 4] = [&[], &["a restart"], &[OF_BEFORE], &[WITHOUT_SIZE]];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_file_goes_with_its_job_and_no_other_does() {
+    let mut s = Setup::new("own-removed", SIZE).await;
+    let own = s.server.body.to_vec();
+    let mut longer = own.clone();
+    longer.push(7);
+    let mut edited = own.clone();
+    edited[7] ^= 1;
+    // What the user does with the file, and what is there then.
+    let cases: [(&str, Option<&[u8]>); 5] = [
+        ("nothing", Some(&own)),
+        ("moves it and puts a longer one there", Some(&longer)),
+        ("moves it and puts a copy there", Some(&own)),
+        ("edits it in place", Some(&edited)),
+        ("deletes it", None),
+    ];
+    let place = s.path("file.bin");
+    for since in SINCE {
+        for (what, there) in cases {
+            let case = format!("{what}, {since:?}");
+            let id = s.add("/file.bin").await;
+            assert_eq!(s.completes(id).await.dest.as_ref(), Some(&place), "{case}");
+            match (what, there) {
+                ("nothing", _) => {}
+                ("edits it in place", Some(edited)) => std::fs::write(&place, edited).unwrap(),
+                (_, there) => {
+                    std::fs::rename(&place, s.dir.join("moved.bin")).unwrap();
+                    if let Some(there) = there {
+                        std::fs::write(&place, there).unwrap();
+                    }
+                }
+            }
+            match since {
+                [] => {}
+                ["a restart"] => s.restart(&[]).await,
+                sql => s.restart(sql).await,
+            }
+
+            let removed = s.core.remove(id, true).await.unwrap();
+
+            // The version before kept the size, and that is all there is to
+            // go by.
+            let goes = match since {
+                [OF_BEFORE] => there.is_some_and(|there| there.len() == own.len()),
+                [WITHOUT_SIZE] => false,
+                _ => what == "nothing",
+            };
+            let stays = there.filter(|_| !goes);
+            assert_eq!(std::fs::read(&place).ok().as_deref(), stays, "{case}");
+            assert_eq!(removed.left.as_ref(), stays.map(|_| &place), "{case}");
+            assert!(s.core.list().await.unwrap().is_empty(), "{case}");
+            let _ = std::fs::remove_file(&place);
+            assert_eq!(s.files(), [""; 0], "{case}");
+        }
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_files_every_file_stays_and_none_is_told_of() {
+    let s = Setup::new("own-kept", SIZE).await;
+    let id = s.add("/file.bin").await;
+    s.completes(id).await;
+    std::fs::write(s.path("file.bin"), "mine").unwrap();
+    let removed = s.core.remove(id, false).await.unwrap();
+    assert_eq!(removed.left, None);
+    assert_eq!(std::fs::read(s.path("file.bin")).unwrap(), b"mine");
+    s.core.shutdown().await.unwrap();
+}
+
+/// A folder in the place of the file, or a link to a file elsewhere.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_no_file_at_all_stays_too() {
+    let s = Setup::new("own-no-file", SIZE).await;
+    let place = s.path("file.bin");
+    let elsewhere = s.dir.join("elsewhere.bin");
+    for is_link in [false, true] {
+        let id = s.add("/file.bin").await;
+        s.completes(id).await;
+        std::fs::rename(&place, &elsewhere).unwrap();
+        if is_link {
+            std::os::unix::fs::symlink(&elsewhere, &place).unwrap();
+        } else {
+            std::fs::create_dir(&place).unwrap();
+        }
+        let removed = s.core.remove(id, true).await.unwrap();
+        assert_eq!(removed.left.as_ref(), Some(&place));
+        assert_eq!(s.files(), ["file.bin"]);
+        assert!(std::fs::read(&elsewhere).unwrap() == *s.server.body);
+        let _ = std::fs::remove_dir(&place);
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+const LONG: usize = 9_000_000;
+
+/// What can happen to the partial file of a download that is paused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_file_of_another_length_is_written_anew_under_its_name() {
+    for len in [0, 5_000_000, LONG as u64 + 1] {
+        for since in ["nothing", "a restart", "a failure", "a removal"] {
+            let case = format!("{len} bytes, {since}");
+            let mut s = Setup::new("own-cut", LONG).await;
+            let body = s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+            hold_back(&s.server);
+            let id = s.add("/sh1.bin").await;
+            wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            let_through(&s.server);
+            let part = std::fs::File::options()
+                .write(true)
+                .open(s.path("sh1.bin.amdpart"))
+                .unwrap();
+            part.set_len(len).unwrap();
+            drop(part);
+
+            match since {
+                "a restart" => s.restart(&[]).await,
+                // A try that gets nowhere near the file.
+                "a failure" => {
+                    s.server.expire("/sh1.bin");
+                    s.core.resume(id).await.unwrap();
+                    let (failed, _) = wait_for_failure(&s.core, id).await;
+                    assert_eq!(failed.downloaded, 0, "{case}");
+                    assert_eq!(s.files(), [""; 0], "{case}");
+                    s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+                }
+                "a removal" => {
+                    s.core.remove(id, false).await.unwrap();
+                    assert_eq!(s.files(), [""; 0], "{case}");
+                    s.core.shutdown().await.unwrap();
+                    continue;
+                }
+                _ => {}
+            }
+            s.core.resume(id).await.unwrap();
+            assert_eq!(s.completes(id).await.name, "sh1.bin", "{case}");
+            assert!(std::fs::read(s.path("sh1.bin")).unwrap() == *body, "{case}");
+            assert_eq!(s.files(), ["sh1.bin"], "{case}");
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// The app and the command line have a database each and can have one folder.
+/// Two partial files of one link are alike in name and length.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_leaves_the_partial_file_of_another_download_of_the_link() {
+    for delete_files in [false, true] {
+        let s = Setup::new("own-twice", LONG).await;
+        let body = s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+        hold_back(&s.server);
+        let first = s.add("/sh1.bin").await;
+        wait_for(&s.core, first, "some of it", |j| j.downloaded > 0).await;
+        s.core.pause(first).await.unwrap();
+        wait_for(&s.core, first, "pause", is(JobState::Paused)).await;
+        std::fs::remove_file(s.path("sh1.bin.amdpart")).unwrap();
+
+        let mut cfg = s.cfg.clone();
+        cfg.database = Some(s.dir.join("other.sqlite3"));
+        let other = Core::spawn(cfg).await.unwrap();
+        let link = s.server.url_for("/sh1.bin");
+        let second = other.add(AddRequest::new(link)).await.unwrap();
+        wait_for(&other, second, "some of it", |j| j.downloaded > 0).await;
+        assert_eq!(s.files(), ["sh1.bin.amdpart"]);
+
+        s.core.remove(first, delete_files).await.unwrap();
+        assert_eq!(s.files(), ["sh1.bin.amdpart"]);
+        let_through(&s.server);
+        wait_for(&other, second, "completion", is(JobState::Completed)).await;
+        assert!(std::fs::read(s.path("sh1.bin")).unwrap() == *body);
+        assert_eq!(s.files(), ["sh1.bin"]);
+        other.shutdown().await.unwrap();
+        s.core.shutdown().await.unwrap();
+    }
+}
+
+/// The app chooses the folder by what the file is, and only when it is about
+/// to be made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_in_the_folder_of_its_category_is_known_too() {
+    for len in [0, 5_000_000, LONG as u64] {
+        let mut s = Setup::new("own-category", LONG).await;
+        s.cfg.timetable = true;
+        s.restart(&[]).await;
+        let body = s.server.add_file("/clip.mp4", LONG, "\"clip\"");
+        let place = s.path("Video/clip.mp4");
+        let in_folder = || files_in(place.parent().unwrap());
+        for is_changed in [false, true] {
+            let case = format!("{len} bytes, changed: {is_changed}");
+            hold_back(&s.server);
+            let id = s.add("/clip.mp4").await;
+            wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            let_through(&s.server);
+            assert_eq!(in_folder(), ["clip.mp4.amdpart"], "{case}");
+            let part = s.path("Video/clip.mp4.amdpart");
+            let part = std::fs::File::options().write(true).open(part).unwrap();
+            part.set_len(len).unwrap();
+            drop(part);
+            s.restart(&[]).await;
+
+            s.core.resume(id).await.unwrap();
+            assert_eq!(s.completes(id).await.dest.as_ref(), Some(&place), "{case}");
+            assert!(std::fs::read(&place).unwrap() == *body, "{case}");
+            assert_eq!(in_folder(), ["clip.mp4"], "{case}");
+            s.restart(&[]).await;
+
+            if is_changed {
+                std::fs::rename(&place, s.dir.join("moved.mp4")).unwrap();
+                std::fs::write(&place, "mine").unwrap();
+            }
+            let removed = s.core.remove(id, true).await.unwrap();
+            assert_eq!(removed.left.is_some(), is_changed, "{case}");
+            let left = std::fs::read(&place).ok();
+            let mine = is_changed.then_some(&b"mine"[..]);
+            assert_eq!(left.as_deref(), mine, "{case}");
+        }
+        s.core.shutdown().await.unwrap();
+    }
+}
+
+/// The same format id is one file today and a stream tomorrow, or the other
+/// way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_that_changes_its_form_leaves_nothing_of_the_old_one() {
+    for is_file_first in [true, false] {
+        for end in [
+            "goes on",
+            "is removed half-way",
+            "fails first",
+            "is removed",
+        ] {
+            let case = format!("a file first: {is_file_first}, {end}");
+            let mut s = Setup::new("own-form", SIZE).await;
+            let site = Site::new(|_| unreachable!());
+            s.cfg.extractors = site.registry();
+            s.restart(&[]).await;
+            let video = padded(fixture("av.mp4"), LONG);
+            s.server.add_body("/v.mp4", video.clone(), "\"v\"");
+            let stream = serve_stream(&s.server, "/hls/", "");
+            let file = mp4("same", 720, s.server.url_for("/v.mp4"));
+            let stream = hls("same", 720, stream);
+            let offer = |is_file: bool| {
+                let format = if is_file { &file } else { &stream }.clone();
+                site.set(move |url| page(url, "Sunset", vec![format.clone()]));
+            };
+            let has_some = |j: &JobView| j.state == JobState::Downloading && j.downloaded > 0;
+
+            offer(is_file_first);
+            // Each of the two stops in the middle.
+            hold_back(&s.server);
+            let gate = s.server.hold("/hls/seg1.m4s", 0);
+            let id = s.add("/watch/1").await;
+            wait_for(&s.core, id, "some of it", has_some).await;
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            assert!(!s.files().is_empty());
+            offer(!is_file_first);
+
+            match end {
+                "is removed half-way" => {
+                    s.core.resume(id).await.unwrap();
+                    wait_for(&s.core, id, "some of it", has_some).await;
+                    s.core.remove(id, false).await.unwrap();
+                    wait_until("nothing is left", || s.files().is_empty()).await;
+                }
+                "is removed" => {
+                    s.core.remove(id, false).await.unwrap();
+                    assert_eq!(s.files(), [""; 0], "{case}");
+                }
+                _ => {
+                    if end == "fails first" {
+                        s.server.expire("/v.mp4");
+                        s.server.expire("/hls/index.m3u8");
+                        s.core.resume(id).await.unwrap();
+                        wait_for_failure(&s.core, id).await;
+                        s.server.add_body("/v.mp4", video.clone(), "\"v\"");
+                        serve_stream(&s.server, "/hls/", "");
+                    }
+                    let_through(&s.server);
+                    gate.open();
+                    s.core.resume(id).await.unwrap();
+                    let done = s.completes(id).await;
+                    assert_eq!(done.name, "Sunset.mp4", "{case}");
+                    assert_eq!(s.files(), ["Sunset.mp4"], "{case}");
+                    let made = std::fs::read(s.path("Sunset.mp4")).unwrap();
+                    if is_file_first {
+                        assert_eq!(movie(&made), streamed(), "{case}");
+                    } else {
+                        assert!(made == video, "{case}");
+                    }
+                }
+            }
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// The page offers a video as one plain file, and doesn't say that it is
+/// protected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protected_file_from_a_page_is_named_and_not_kept() {
+    let mut s = Setup::new("own-drm", SIZE).await;
+    let site = Site::new(|_| unreachable!());
+    s.cfg.extractors = site.registry();
+    s.restart(&[]).await;
+    let protected = fixture("protected.mp4");
+    let body = s.server.add_body("/v.mp4", protected, "\"v\"");
+    let file = mp4("720", 720, s.server.url_for("/v.mp4"));
+    let offer = file.clone();
+    site.set(move |url| page(url, "Sunset", vec![offer.clone()]));
+    let id = s.add("/watch/1").await;
+    // Once more, as when somebody tries again.
+    for _ in 0..2 {
+        expect_failure(&s.core, id, FailureKind::Drm).await;
+        assert_eq!(s.files(), [""; 0]);
+        s.restart(&[]).await;
+        let failed = job(&s.core, id).await;
+        assert_eq!((failed.downloaded, &*failed.name), (0, "Sunset.mp4"));
+        s.core.resume(id).await.unwrap();
+        wait_for(&s.core, id, "the end", |j| j.state.is_terminal()).await;
+    }
+    s.core.remove(id, true).await.unwrap();
+
+    // One that is not goes through as before.
+    let clear = s.server.add_body("/v.mp4", fixture("av.mp4"), "\"clear\"");
+    let id = s.add("/watch/2").await;
+    let saved = s.completes(id).await;
+    assert_eq!(std::fs::read(saved.dest.unwrap()).unwrap(), *clear);
+    s.core.remove(id, true).await.unwrap();
+
+    // The user's own link to the file, with and without an extractor that
+    // knows it.
+    s.server.add_body("/watch/v.mp4", body.to_vec(), "\"v\"");
+    s.server.add_body("/own.mp4", body.to_vec(), "\"v\"");
+    site.set(move |url| {
+        let mut file = file.clone();
+        file.url = url.clone();
+        page(url, "", vec![file])
+    });
+    for link in ["/watch/v.mp4", "/own.mp4"] {
+        let id = s.add(link).await;
+        let saved = s.completes(id).await;
+        assert_eq!(std::fs::read(saved.dest.unwrap()).unwrap(), *body, "{link}");
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+/// The file that a protected one was to replace is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protected_file_replaces_nothing() {
+    let mut s = Setup::new("own-drm-replace", SIZE).await;
+    let site = Site::new(|_| unreachable!());
+    s.cfg.extractors = site.registry();
+    s.restart(&[]).await;
+    let file = mp4("720", 720, s.server.url_for("/v.mp4"));
+    site.set(move |url| page(url, "Sunset", vec![file.clone()]));
+    let request = AddRequest {
+        filename: Some("mine.mp4".into()),
+        replace: true,
+        ..AddRequest::new(s.server.url_for("/watch/1"))
+    };
+    let mine = s.path("mine.mp4");
+    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    std::fs::write(&mine, "mine").unwrap();
+
+    s.server
+        .add_body("/v.mp4", fixture("protected.mp4"), "\"v\"");
+    let id = s.core.add(request.clone()).await.unwrap();
+    expect_failure(&s.core, id, FailureKind::Drm).await;
+    assert_eq!(s.files(), ["mine.mp4"]);
+    assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+    // Nor does it go with the job.
+    s.core.remove(id, true).await.unwrap();
+    assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+
+    // One that is not protected takes its place.
+    let clear = s.server.add_body("/v.mp4", fixture("av.mp4"), "\"clear\"");
+    let id = s.core.add(request).await.unwrap();
+    s.completes(id).await;
+    assert_eq!(s.files(), ["mine.mp4"]);
+    assert_eq!(std::fs::read(&mine).unwrap(), *clear);
+    s.core.shutdown().await.unwrap();
+}
+
+/// Its link says nothing, and the title is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_without_a_file_is_called_by_its_title() {
+    let mut s = Setup::new("own-title", SIZE).await;
+    let site = Site::new(|_| unreachable!());
+    s.cfg.extractors = site.registry();
+    s.restart(&[]).await;
+    let dead = mp4("720", 720, s.server.url_for("/gone.mp4"));
+    for (title, name) in [("Sun/set\u{1b}", None), ("  ", Some("7f3a"))] {
+        let dead = dead.clone();
+        site.set(move |url| page(url, title, vec![dead.clone()]));
+        let id = s.add("/watch/7f3a").await;
+        let (failed, _) = wait_for_failure(&s.core, id).await;
+        match name {
+            Some(name) => assert_eq!(failed.name, name),
+            None => {
+                assert!(failed.name.starts_with("Sun"), "{failed:?}");
+                assert!(!failed.name.contains(['/', '\u{1b}']), "{failed:?}");
+            }
+        }
+    }
+    s.core.shutdown().await.unwrap();
+}

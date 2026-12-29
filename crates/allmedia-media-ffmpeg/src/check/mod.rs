@@ -25,6 +25,7 @@ mod ogg;
 mod ts;
 
 use std::{
+    cell::Cell,
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -239,6 +240,28 @@ pub(crate) fn media(
     }
     .map_err(|fault| fault.of(path, kind))?;
     Ok(kind)
+}
+
+/// How often [`protection`] reads from a file: 32 MiB at most, and 4 KiB
+/// each time when it jumps from one part to the next.
+const READS: u32 = 128;
+
+/// Looks whether a file that no backend works on is protected media, and
+/// says by which mark it knows. It needs no ffmpeg.
+///
+/// It reads the file's description and little else, however long the file
+/// is. `None` is also the answer where it can't tell: for what is no media,
+/// is damaged or can't be read. It blocks while it reads.
+pub fn protection(path: &Path) -> Option<String> {
+    let reads = Cell::new(0);
+    let enough = || {
+        reads.set(reads.get() + 1);
+        reads.get() > READS
+    };
+    match media(path, None, &enough) {
+        Err(MediaError::Protected { mark, .. }) => Some(mark),
+        _ => None,
+    }
 }
 
 /// HLS sample encryption of raw audio says so in the tag before the audio.
@@ -1124,6 +1147,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn protection_is_told_from_everything_else() {
+        let folder = folder("check-protection");
+        let path = folder.join("file");
+        let mark = |bytes: &[u8]| {
+            fs::write(&path, bytes).expect("write");
+            protection(&path)
+        };
+        let mut file = mp4::tests::boxed(b"ftyp", b"isomiso2");
+        file.extend(mp4::tests::moov(&[b"avc1", b"enca"]));
+        file.extend(mp4::tests::boxed(b"mdat", &[7; 500]));
+        assert_eq!(mark(&file).as_deref(), Some("enca"));
+        // Cut short, it is no less protected.
+        assert_eq!(mark(&file[..file.len() - 100]).as_deref(), Some("enca"));
+        assert_eq!(
+            mark(&matroska::tests::encrypted()).as_deref(),
+            Some("ContentEncryption")
+        );
+        for other in [&whole_mp4()[..], b"", b"not media", &[0; 5000]] {
+            assert_eq!(mark(other), None);
+        }
+        fs::remove_file(&path).expect("remove");
+        assert_eq!(protection(&path), None);
+        assert_eq!(protection(&folder), None);
+    }
+
+    #[test]
+    fn a_look_for_protection_ends_soon_in_any_file() {
+        let folder = folder("check-protection-long");
+        // More boxes than it reads, each a jump away from the last.
+        let mut file = whole_mp4();
+        for _ in 0..2 * READS {
+            file.extend(mp4::tests::boxed(b"free", &[0; 8 * 1024]));
+        }
+        file.extend(mp4::tests::moov(&[b"encv"]));
+        let path = folder.join("file");
+        fs::write(&path, &file).expect("write");
+        assert_eq!(protection(&path), None);
+        assert_eq!(verdict(media(&path, None, &go_on)), "protected: encv");
     }
 
     #[test]
