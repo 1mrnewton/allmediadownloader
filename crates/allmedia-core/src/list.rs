@@ -145,6 +145,19 @@ fn not_had(item: &LeftOut) -> Failure {
     Failure::new(kind, &item.message)
 }
 
+/// Why none of the items of `list` could be had. `None` if one could, or if
+/// there are none. That one is protected says more than what became of the
+/// others.
+pub(crate) fn none_had(list: &Playlist) -> Option<Failure> {
+    if !list.entries.is_empty() {
+        return None;
+    }
+    let is_protected = |item: &&LeftOut| item.reason == LeftOutReason::Protected;
+    let mut items = list.left_out.iter();
+    let why = items.clone().find(is_protected).or_else(|| items.next())?;
+    Some(not_had(why))
+}
+
 /// The failure of a job whose [`Item`] is not behind its link any more.
 pub(crate) fn item_gone() -> Failure {
     Failure::new(

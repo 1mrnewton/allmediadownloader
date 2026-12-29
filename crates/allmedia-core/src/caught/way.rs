@@ -11,7 +11,7 @@ use tracing::info;
 use super::{Caught, Decided, Seen, Way};
 use crate::{
     Failure, FailureKind,
-    list::Item,
+    list::{Item, none_had},
     live::Sites,
     media::{Download, Looked},
     task::{Internal, JobTask},
@@ -59,6 +59,9 @@ impl JobTask {
         let mut looked = self.media.resolve(&page, &self.plan, read).await;
         if is_no_page(&looked) {
             looked = Failure::from(ExtractError::NoMedia(page.url.clone())).into();
+        }
+        if let Some(why) = looked.list.as_deref().and_then(none_had) {
+            looked = why.into();
         }
         if reading == Reading::First && has_nothing(&looked) {
             info!(id = %self.id, "nothing on the page; going for the link that was caught there");

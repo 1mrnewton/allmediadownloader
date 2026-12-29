@@ -14,7 +14,7 @@ use allmedia_core::{
 };
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
-    types::MediaInfo,
+    types::{LeftOut, LeftOutReason, MediaInfo},
 };
 use allmedia_testkit::{Page, Server, ServerConfig, body_salted, serve, serve_pages_logged};
 use support::{av::*, *};
@@ -276,7 +276,23 @@ async fn protected_media_is_not_fetched_by_its_caught_link() {
             ..media(url, "Sunset", formats)
         })))
     };
-    let answers: [SaysAlso; 2] = [Box::new(|_| Err(ExtractError::Drm)), Box::new(protected)];
+    // Or it is a post none of whose videos can be had, one of them for that.
+    let post = |url: &Url| -> Answer {
+        let left_out = |id: &str, index, reason| LeftOut::new(id, index, reason, "not to be had");
+        let Ok(Extraction::Playlist(mut post)) = list(url, Some("A post"), vec![]) else {
+            unreachable!()
+        };
+        post.left_out = vec![
+            left_out("a", 0, LeftOutReason::Gone),
+            left_out("b", 1, LeftOutReason::Protected),
+        ];
+        Ok(Extraction::Playlist(post))
+    };
+    let answers: [SaysAlso; 3] = [
+        Box::new(|_| Err(ExtractError::Drm)),
+        Box::new(protected),
+        Box::new(post),
+    ];
     for answer in answers {
         s.site.set(answer);
         let id = s.add(s.caught(CAUGHT, "/watch/film")).await;
