@@ -390,6 +390,10 @@ const UNKNOWN: u64 = u64::MAX;
 /// took: other writes to the file may have to wait for it.
 const SYNC_REST: u32 = 10;
 
+/// But for no longer than this, unless [`DownloadOptions::sync_every`] says
+/// so. What comes in meanwhile is lost if a slow disk is pulled out.
+const LONGEST_REST: Duration = Duration::from_secs(10);
+
 /// How long a disk has for the last sync of a download that was told to stop
 /// until it counts as slow ([`patience`]).
 const SLOW: Duration = Duration::from_secs(3);
@@ -1040,8 +1044,13 @@ async fn keep_synced(shared: &Arc<Shared>, file: &PartFile, every: Duration) -> 
         if let Err(e) = sync(shared, file).await {
             return e;
         }
-        wait = every.max(began.elapsed().saturating_mul(SYNC_REST));
+        wait = rest_after(began.elapsed(), every);
     }
+}
+
+/// How long to wait with the next sync when one `took` so long.
+fn rest_after(took: Duration, every: Duration) -> Duration {
+    every.max(took.saturating_mul(SYNC_REST).min(LONGEST_REST))
 }
 
 /// How long a download that was told to stop waits for the disk: this ends
@@ -2573,6 +2582,18 @@ mod tests {
             let checked = check_partial(&answer, 100, &mut meta, false);
             assert_eq!(checked.is_ok(), accepted, "{probed:?} {answer:?}");
         }
+    }
+
+    #[test]
+    fn a_slow_disk_rests_longer_but_not_for_ever() {
+        let every = Duration::from_secs(2);
+        let rest = |millis| rest_after(Duration::from_millis(millis), every).as_millis();
+        assert_eq!(rest(5), 2000);
+        assert_eq!(rest(500), 5000);
+        assert_eq!(rest(4000), 10_000);
+        assert_eq!(rest(60_000), 10_000);
+        let seldom = Duration::from_secs(60);
+        assert_eq!(rest_after(Duration::from_secs(4), seldom), seldom);
     }
 
     /// Pauses a download whose first sync is still not done, and does
