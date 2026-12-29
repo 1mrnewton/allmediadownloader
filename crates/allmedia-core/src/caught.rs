@@ -15,7 +15,7 @@
 mod names;
 mod way;
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use allmedia_engine::SourceRequest;
 use allmedia_extract::{Extraction, types::PlaylistEntry};
@@ -24,7 +24,7 @@ use allmedia_store::JobRecord;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Failure,
+    AddRequest, Failure,
     list::Item,
     media::{Media, link_request},
     meta::JobMeta,
@@ -32,8 +32,9 @@ use crate::{
 };
 pub(crate) use names::PageTitle;
 
-/// The page a link was caught on ([`crate::AddRequest::page`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The page a link was caught on ([`crate::AddRequest::page`]). Its `Debug`
+/// output has only the host of it.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CaughtPage {
     /// The page's link, as the browser shows it. One that is not `http` or
     /// `https` counts as not given.
@@ -48,6 +49,47 @@ pub struct CaughtPage {
     ///
     /// Not on YouTube: there the extractor's answer is the only one.
     pub wants_link: bool,
+}
+
+impl fmt::Debug for CaughtPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaughtPage")
+            .field("url", &host_only(&self.url))
+            .field("title", &self.title.as_ref().map(|_| HIDDEN))
+            .field("wants_link", &self.wants_link)
+            .finish()
+    }
+}
+
+/// Links can have logins and tokens in them, and headers have cookies.
+impl fmt::Debug for AddRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers = self.headers.iter().map(|(name, _)| name.as_str());
+        f.debug_struct("AddRequest")
+            .field("url", &host_only(&self.url))
+            .field("headers", &headers.collect::<Vec<_>>())
+            .field("page", &self.page)
+            .field("dir", &self.dir)
+            .field("filename", &self.filename)
+            .field("replace", &self.replace)
+            .field("paused", &self.paused)
+            .field("format", &self.format)
+            .field("ask", &self.ask)
+            .field("expand", &self.expand)
+            .finish()
+    }
+}
+
+/// What stands for a text that is not shown.
+const HIDDEN: &str = "…";
+
+/// `https://site.example/…`
+fn host_only(link: &str) -> String {
+    let shown = web_link(link).map(|url| {
+        let origin = url.origin().ascii_serialization();
+        format!("{origin}/{HIDDEN}")
+    });
+    shown.unwrap_or_else(|| HIDDEN.to_owned())
 }
 
 /// What a job keeps of its [`CaughtPage`].
@@ -256,5 +298,34 @@ pub(crate) fn example() -> Caught {
         title: Some("Sunset".into()),
         wants_link: true,
         way: Some(Way::Page),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_shows_no_secrets() {
+        let request = AddRequest {
+            headers: vec![("Cookie".into(), "sid=s3cr3t".into())],
+            page: Some(CaughtPage {
+                url: "https://s3cr3t:s3cr3t@site.example/s3cr3t?a=s3cr3t".into(),
+                title: Some("s3cr3t".into()),
+                wants_link: true,
+            }),
+            ..AddRequest::new("https://s3cr3t:s3cr3t@cdn.example:81/s3cr3t.mp4?sig=s3cr3t")
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        for part in [
+            "https://cdn.example:81/…",
+            "https://site.example/…",
+            "Cookie",
+        ] {
+            assert!(shown.contains(part), "{shown}");
+        }
+        let broken = AddRequest::new("s3cr3t\nhttps://a.example/");
+        assert!(!format!("{broken:?}").contains("s3cr3t"));
     }
 }

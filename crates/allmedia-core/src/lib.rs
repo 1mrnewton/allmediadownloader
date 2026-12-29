@@ -334,8 +334,9 @@ pub struct FfmpegProgram {
     pub version: String,
 }
 
-/// A new download.
-#[derive(Debug, Clone)]
+/// A new download. Its `Debug` output has the hosts of its links and the names
+/// of its headers, and nothing else of them.
+#[derive(Clone)]
 pub struct AddRequest {
     pub url: String,
     /// Request headers that came with the link, such as the `Cookie` and
