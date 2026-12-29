@@ -63,11 +63,10 @@ and nothing waits for the disk or a server to find one out.
   for it wait (`JobDetails::waits_for_network`). The server of one that waits,
   or that would start now, gets a `HEAD` request without the user's headers,
   after 5 seconds and then ever more rarely, down to once a minute. No other
-  host is asked for this. Any answer
-  sends all of them back to the queue, where the schedule counts: outside of its
-  times they start at the next one, except those the user has started by hand.
-  Until then `CoreEvent::AllFinished` is not sent.
-  `CoreConfig::wait_for_network` turns the waiting off, as the command line
+  host is asked for this. Any answer sends all of them back to the queue, where
+  the schedule counts: outside of its times they start at the next one, except
+  those the user has started by hand. `CoreEvent::AllFinished` is not sent while
+  one waits. `CoreConfig::wait_for_network` turns the waiting off, as the command line
   does: there each download just fails.
 
 What this can't tell: two sites that are both dead look like no network while
