@@ -66,8 +66,8 @@ and nothing waits for the disk or a server to find one out.
   is one that has not been tried yet. No other host is asked for this.
   Any answer sends all of them back to the queue, also one that a look at a
   link got (`CoreHandle::inspect`), but not what an extractor knows from the
-  link alone. In the queue the schedule counts: outside of its
-  times they start at the next one, except those the user has started by hand.
+  link alone. In the queue the schedule counts: outside of its times they start
+  at the next one, except those the user has started by hand.
   A server that takes the connection counts as an answer, even if it resets it,
   its certificate is no good or nothing follows: then the download fails and
   says so. Behind the login page of a Wi-Fi it does the same.
