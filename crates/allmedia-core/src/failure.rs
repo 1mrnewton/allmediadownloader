@@ -105,7 +105,6 @@ impl Failure {
         Self { facts, ..self }
     }
 
-    /// Something that went wrong on the way to a server.
     /// Whether a site has said this, so that there was somebody. Only what is
     /// sure: a connection that broke off can be the network's fault too.
     pub(crate) fn is_an_answer(&self) -> bool {
@@ -121,6 +120,7 @@ impl Failure {
         self.facts.status.is_some() || site_says.contains(&self.kind)
     }
 
+    /// Something that went wrong on the way to a server.
     pub(crate) fn of_net(e: &NetError) -> Self {
         Self::new(net_kind(e), e.to_string()).with(net_facts(e))
     }
