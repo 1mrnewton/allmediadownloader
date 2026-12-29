@@ -265,7 +265,7 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 ## M7 Polish & ship 🚧
 
 - [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
-- [ ] Settings window (the window and the settings as data are built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions
+- [ ] Settings window (the window and the settings as data are built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions. The core keeps the schedule, sorts downloads into their folders, runs the command after a download and tells when everything has finished; the window follows
 - [ ] Tray / menu bar and notifications. The libraries for all three and for keeping the computer awake are built; the app uses them next
 - [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. Scripts build the macOS bundle and `.dmg`, the `.deb` and the AppImage, and the sources of the `.msi` are written, all unsigned. The Linux and Windows ones have not been tried on those systems
 - [ ] Installers register the native host, `magnet:`, `.torrent` and `allmedia:` links
