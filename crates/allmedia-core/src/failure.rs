@@ -107,7 +107,11 @@ impl Failure {
 
     /// Whether a site has said this, so that there was somebody. Only what is
     /// sure: a connection that broke off can be the network's fault too.
-    pub(crate) fn is_an_answer(&self) -> bool {
+    ///
+    /// `was_answered`: a server has answered since this was tried. Without
+    /// that these words are the extractor's own: some links alone tell that
+    /// they need signing in.
+    pub(crate) fn is_an_answer(&self, was_answered: bool) -> bool {
         use FailureKind as K;
         let site_says = [
             K::SignInNeeded,
@@ -117,7 +121,7 @@ impl Failure {
             K::Refused,
             K::NoMedia,
         ];
-        self.facts.status.is_some() || site_says.contains(&self.kind)
+        self.facts.status.is_some() || was_answered && site_says.contains(&self.kind)
     }
 
     /// Something that went wrong on the way to a server.

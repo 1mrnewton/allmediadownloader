@@ -62,11 +62,26 @@ impl Actor {
         self.row_facts.network.answered();
     }
 
+    /// Whether any server has answered since the job's run began. What a page
+    /// told may have been read from its link alone.
+    pub(super) fn was_answered(&self, id: JobId) -> bool {
+        let now = self.row_facts.net.answers();
+        let entry = self.jobs.get(&id);
+        entry.is_some_and(|entry| now > entry.row.answers_before)
+    }
+
     /// What a failure says about the network, and whether the job is to wait
     /// for it. Asked before the job gets its next state. One that is
-    /// `to_stop` anyway does not wait.
-    pub(super) fn judge_failure(&mut self, id: JobId, failure: &Failure, to_stop: bool) {
-        if failure.is_an_answer() {
+    /// `to_stop` anyway does not wait. For `was_answered` see
+    /// [`Failure::is_an_answer`].
+    pub(super) fn judge_failure(
+        &mut self,
+        id: JobId,
+        failure: &Failure,
+        was_answered: bool,
+        to_stop: bool,
+    ) {
+        if failure.is_an_answer(was_answered) {
             self.has_answered(id);
         } else if let Some(server) = &failure.facts.unreached
             && let Some(entry) = self.jobs.get_mut(&id)
@@ -84,13 +99,14 @@ impl Actor {
 
     /// The same for the end of a run, which need not be a failure.
     pub(super) fn judge_end(&mut self, id: JobId, result: &Result<Ended, RunFailure>) {
+        let was_answered = self.was_answered(id);
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
         match result {
             Err(RunFailure { failure, .. }) => {
                 let to_stop = entry.removing.is_some() || entry.is_stopping();
-                self.judge_failure(id, failure, to_stop);
+                self.judge_failure(id, failure, was_answered, to_stop);
             }
             // A small file can come in between two ticks. What is made of
             // parts that are all there needs no network.

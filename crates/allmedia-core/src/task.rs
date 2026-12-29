@@ -114,6 +114,8 @@ pub(crate) enum Internal {
         /// for the same.
         offer: Offer,
         failure: Failure,
+        /// Whether a server has answered during that.
+        was_answered: bool,
         /// Dropped once the job has failed.
         done: oneshot::Sender<()>,
     },

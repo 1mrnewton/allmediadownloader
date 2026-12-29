@@ -713,6 +713,11 @@ fn has_failed_alone(j: &JobView) -> bool {
     matches!(j.state, JobState::Failed { .. }) && !j.details.waits_for_network
 }
 
+/// A site that says no to every link without having asked anybody.
+fn refusing_site() -> Site {
+    Site::new(|_| Err(ExtractError::LoginRequired))
+}
+
 /// What was told about the network so far, each change once.
 fn network_news(events: &mut Receiver<CoreEvent>) -> Vec<bool> {
     let mut news = vec![false];
@@ -894,6 +899,44 @@ async fn what_is_asked_without_a_job_is_answered_too() {
     wait_for(&core, last, "a failure", has_failed_alone).await;
     core.shutdown().await.unwrap();
     assert_eq!(network_news(&mut events), [false, true, false]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_the_link_alone_tells_is_no_answer() {
+    let dir = temp_dir("network-by-link");
+    let mut cfg = without_looks(&dir);
+    cfg.extractors = refusing_site().registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    let mut events = core.subscribe();
+    let dead: [Dead; 3] = Dead::several();
+    let story = format!("{}/watch/1", dead[0].base);
+    let mut ids = Vec::new();
+    for server in &dead {
+        ids.push(core.add(server.file()).await.unwrap());
+        // As a job it changes nothing about what the others count for.
+        let refused = core.add(AddRequest::new(&*story)).await.unwrap();
+        // The last one stays in the queue, because there is no network then.
+        if ids.len() < dead.len() {
+            let refused = wait_for(&core, refused, "a failure", has_failed_alone).await;
+            assert_eq!(refused.details.failure, Some(FailureKind::SignInNeeded));
+        }
+    }
+    for id in &ids {
+        wait_for(&core, *id, "the wait", waits).await;
+    }
+    // And as a look it ends nothing.
+    let Err(CoreError::Failed(failure)) = core.inspect(&story).await else {
+        panic!("no refusal");
+    };
+    assert_eq!(failure.kind, FailureKind::SignInNeeded);
+    // For several ticks.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(core.conditions().await.unwrap().no_network);
+    for id in ids {
+        assert!(waits(&job(&core, id).await));
+    }
+    core.shutdown().await.unwrap();
+    assert_eq!(network_news(&mut events), [false, true]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

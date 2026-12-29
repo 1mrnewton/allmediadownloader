@@ -130,6 +130,8 @@ pub(crate) struct OfJob {
     /// It was sent on because the network is back, and its server has not said
     /// anything yet. See [`Miss::is_doubtful`].
     pub(crate) was_sent_on: bool,
+    /// [`Net::answers`] when its run began.
+    pub(crate) answers_before: u64,
     /// The bytes that were there when its run began.
     begun_at: u64,
     /// The bytes that were there when somebody looked last.

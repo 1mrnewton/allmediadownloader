@@ -781,6 +781,8 @@ impl Actor {
     ) {
         let mut closing = self.closing.subscribe();
         let itx = self.itx.clone();
+        let net = self.row_facts.net.clone();
+        let answers_before = net.answers();
         tokio::spawn(async move {
             // A second task, so that an extractor's crash is an answer too.
             let look = tokio::spawn(look);
@@ -799,11 +801,14 @@ impl Actor {
                     "the app hit an internal error with this link; try again",
                 ))
             });
-            let was_answered = match &result {
-                Ok(found) => found.was_asked,
-                Err(failure) => failure.is_an_answer(),
+            // Some links alone tell what is behind them, or that nothing is to
+            // be had.
+            let was_answered = net.answers() > answers_before;
+            let is_an_answer = match &result {
+                Ok(found) => was_answered && found.was_asked,
+                Err(failure) => failure.is_an_answer(was_answered),
             };
-            if was_answered {
+            if is_an_answer {
                 let _ = itx.send(Internal::Answered);
             }
             if let (Err(failure), Some((id, offer))) = (&result, of) {
@@ -812,6 +817,7 @@ impl Actor {
                     id,
                     offer,
                     failure: failure.clone(),
+                    was_answered,
                     done,
                 });
                 let _ = has_failed.await;

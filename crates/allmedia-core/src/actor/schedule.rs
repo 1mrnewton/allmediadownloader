@@ -193,6 +193,7 @@ impl Actor {
         self.next_generation += 1;
 
         let generation = job.generation;
+        let answers_before = self.row_facts.net.answers();
         let task = job.spawn();
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.meter = SpeedMeter::new();
@@ -202,6 +203,7 @@ impl Actor {
                 phase: Phase::Probing,
                 pause_requested: false,
             });
+            entry.row.answers_before = answers_before;
             entry.asked = ask;
             entry.has_looked = false;
         }
@@ -230,7 +232,9 @@ impl Actor {
                 facts,
             } => {
                 if self.run_mut(id, generation).is_some() {
-                    self.has_answered(id);
+                    if self.was_answered(id) {
+                        self.has_answered(id);
+                    }
                     self.learned(id, facts).await;
                 }
             }
@@ -270,7 +274,8 @@ impl Actor {
                 names,
                 reply,
             } => {
-                if total.is_some() && self.run_mut(id, generation).is_some() {
+                let is_known = total.is_some() && self.run_mut(id, generation).is_some();
+                if is_known && self.was_answered(id) {
                     self.has_answered(id);
                 }
                 let dest = self.assign_dest(id, generation, total, names).await;
@@ -321,9 +326,10 @@ impl Actor {
                 id,
                 offer,
                 failure,
+                was_answered,
                 done,
             } => {
-                self.cannot_offer(id, &offer, failure).await;
+                self.cannot_offer(id, &offer, failure, was_answered).await;
                 self.settle();
                 drop(done);
             }
@@ -403,7 +409,13 @@ impl Actor {
     /// There is nothing to choose from any more, and the job fails like one
     /// whose page can't be read the first time: also in that it waits for the
     /// network if there is none. The next try asks again.
-    async fn cannot_offer(&mut self, id: JobId, offer: &Offer, failure: Failure) {
+    async fn cannot_offer(
+        &mut self,
+        id: JobId,
+        offer: &Offer,
+        failure: Failure,
+        was_answered: bool,
+    ) {
         let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
         // The user may have chosen in the meantime.
         let Some(entry) = entry.filter(|e| e.awaits_choice() && e.offer.is(offer)) else {
@@ -413,7 +425,7 @@ impl Actor {
         entry.offer = Offer::default();
         entry.meta.awaiting_choice = false;
         entry.meta.list_len = None;
-        self.judge_failure(id, &failure, false);
+        self.judge_failure(id, &failure, was_answered, false);
         self.fail(id, failure).await;
         self.note_no_network().await;
     }
