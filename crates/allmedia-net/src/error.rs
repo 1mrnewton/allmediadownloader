@@ -74,8 +74,16 @@ impl NetError {
     /// ([`NetError::proxy_failure`]) this is the proxy's address. Of the link
     /// only the server counts: the rest can be missing.
     ///
-    /// `None` when somebody was there: a connection that broke off later, one
-    /// that is not secure, a server that is silent, or an answer.
+    /// `None` when somebody was there: a connection that broke off, also while
+    /// it was being made secure, one that is not secure, a server that is
+    /// silent, or an answer.
+    ///
+    /// One case looks like a server that is not there and is none: it takes the
+    /// connection and then says nothing while that is to be made secure. The
+    /// time for connecting ([`NetConfig::connect_timeout`]) covers both steps,
+    /// and the error doesn't say in which of them it ran out.
+    ///
+    /// [`NetConfig::connect_timeout`]: crate::NetConfig::connect_timeout
     pub fn unreached(&self) -> Option<&Url> {
         match self {
             Self::Transport(e)
@@ -310,15 +318,7 @@ fn cause(e: &reqwest::Error) -> Option<String> {
     }
 
     let kind = innermost_io(e).map(io::Error::kind);
-    let cut = matches!(
-        kind,
-        Some(
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::BrokenPipe
-        )
-    );
+    let cut = kind.is_some_and(broke_off);
     let http = || chain(e).filter_map(|e| e.downcast_ref::<hyper::Error>());
     // A connection closed before the first byte of a reply has no `io::Error`
     // behind it, only hyper's own error.
@@ -376,8 +376,8 @@ fn no_connection(e: &reqwest::Error, peer: &str) -> Option<String> {
     let io = innermost_io(e)?;
     Some(match io.kind() {
         io::ErrorKind::ConnectionRefused => "connection refused".into(),
-        // TCP connects without reading, so this is the TLS handshake.
-        io::ErrorKind::UnexpectedEof => {
+        // There was a connection, so this is the TLS handshake.
+        kind if broke_off(kind) => {
             format!("the secure connection (TLS) failed: the {peer} closed the connection")
         }
         _ => format!("could not connect: {io}"),
@@ -387,9 +387,22 @@ fn no_connection(e: &reqwest::Error, peer: &str) -> Option<String> {
 /// Whether a connection was made and then no secure one. Both are the same
 /// step for `reqwest`.
 fn is_tls_failure(e: &reqwest::Error) -> bool {
-    // TCP connects without reading, so such an end is that of the handshake.
-    let is_cut = |io: &io::Error| io.kind() == io::ErrorKind::UnexpectedEof;
+    // Only what is connected can break off, so such an end is that of the
+    // handshake. A server that closes the connection without having read all
+    // of it resets it.
+    let is_cut = |io: &io::Error| broke_off(io.kind());
     tls_failure(e, "server").is_some() || innermost_io(e).is_some_and(is_cut)
+}
+
+/// Whether this is the end of a connection that there was.
+fn broke_off(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 fn is_refused_connection(e: &reqwest::Error) -> bool {

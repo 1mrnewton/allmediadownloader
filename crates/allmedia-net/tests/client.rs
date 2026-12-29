@@ -684,6 +684,46 @@ async fn message_names_a_refused_connection() {
     );
 }
 
+/// Takes every connection and resets it, after it has read what comes first or
+/// without that.
+async fn resetting_server(reads: bool) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if reads {
+                let _ = socket.read(&mut [0; 4096]).await;
+            }
+            socket.set_zero_linger().unwrap();
+        }
+    });
+    addr
+}
+
+/// Firewalls that block a site by its name end a connection like this.
+#[tokio::test]
+async fn a_server_that_resets_the_handshake_was_reached() {
+    let config = NetConfig {
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    };
+    let net = Net::new(&config).unwrap();
+    for reads in [true, false] {
+        let addr = resetting_server(reads).await;
+        let url = Url::parse(&format!("https://{addr}/f")).unwrap();
+        // When the reset comes differs, and with that the error.
+        for _ in 0..20 {
+            let sent = net.send_builder(net.get(url.clone())).await;
+            let err = sent.unwrap_err();
+            assert_eq!(err.unreached(), None, "{reads}: {err:?}");
+            assert!(!err.is_refused_connection(), "{err}");
+            let words = "the secure connection (TLS) failed: the server closed the connection";
+            assert!(err.to_string().contains(words), "{err}");
+        }
+    }
+}
+
 /// What an error says about whether the server was there: the link it was not
 /// reached at, and whether the connection was refused.
 #[tokio::test]

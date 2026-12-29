@@ -160,6 +160,24 @@ async fn a_proxy_without_a_secure_connection() {
 }
 
 #[tokio::test]
+async fn a_proxy_that_resets_the_secure_connection_was_reached() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_message(&mut socket).await;
+            socket.set_zero_linger().unwrap();
+        }
+    });
+    for link in LINKS {
+        let err = failure(&through(&format!("https://{addr}")), link).await;
+        assert_eq!(err.proxy_failure(), Some(ProxyFailure::Unreachable));
+        assert_eq!(err.unreached(), None, "somebody was there: {err:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_proxy_that_wants_a_login() {
     for link in LINKS {
         let (addr, heads) = proxy_saying(WANTS_LOGIN).await;
