@@ -558,6 +558,29 @@ async fn removal_leaves_every_file_that_was_complete_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_that_is_removed_and_added_again_has_its_files() {
+    let dir = temp_dir("torrent-again");
+    let torrent = three("Again");
+    let config = torrent_config(&dir);
+    torrent.save(&config.download_dir);
+    let downloads = config.download_dir.clone();
+    let core = Core::spawn(config).await.unwrap();
+    let mut id = None;
+    // It sends when it is removed, so the session has to say goodbye. Nobody
+    // else has the torrent: what is not found would never come.
+    for _ in 0..3 {
+        if let Some(id) = id {
+            core.remove(id, false).await.unwrap();
+        }
+        let added = core.add(AddRequest::torrent(torrent.bytes())).await;
+        let done = completed(&core, *id.insert(added.unwrap())).await;
+        assert_eq!(done.name, "Again");
+    }
+    assert_eq!(files_in(&downloads).len(), torrent.files.len());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn removal_takes_what_was_never_finished() {
     let dir = temp_dir("torrent-unfinished");
     let names = [("a", 90_000), ("b", 900_000), ("c", 1_100_000)];

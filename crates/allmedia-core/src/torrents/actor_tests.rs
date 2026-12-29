@@ -255,3 +255,20 @@ async fn a_torrent_is_removed_once() {
     }
     assert_eq!(removed, 1);
 }
+
+#[tokio::test]
+async fn one_that_is_added_again_waits_until_the_first_has_gone() {
+    let mut stage = Stage::new("again").await;
+    let first = stage.id;
+    stage.complete().await;
+    stage.actor.remove(first, false).await.unwrap();
+    let file = TorrentFile::Bytes(stage.torrent.to_bytes().into());
+    let second = stage.actor.add(AddRequest::torrent(file)).await.unwrap();
+    let is_running = |stage: &Stage| stage.actor.jobs[&second].run.is_some();
+    assert!(!is_running(&stage));
+    assert_eq!(stage.actor.jobs[&second].rec.state, JobState::Queued);
+    stage.end(End::Stopped).await;
+    assert!(!stage.actor.jobs.contains_key(&first));
+    assert!(is_running(&stage));
+    stage.actor.stop_torrents();
+}

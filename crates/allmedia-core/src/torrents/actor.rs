@@ -262,6 +262,15 @@ impl Actor {
         self.visible_where(has).first().copied()
     }
 
+    /// Whether another job with the same torrent is being removed, and still
+    /// has its files open.
+    fn is_leaving(&self, id: JobId) -> bool {
+        let hash_of = |entry: &Entry| Some(entry.meta.torrent.as_ref()?.info_hash.clone());
+        let own = self.jobs.get(&id).and_then(hash_of);
+        let mut others = self.jobs.values().filter(|e| e.removing.is_some());
+        own.is_some() && others.any(|other| other.rec.id != id && hash_of(other) == own)
+    }
+
     // ---- at the start ------------------------------------------------------
 
     /// Goes on sending what was sent when the app stopped, and forgets what
@@ -820,6 +829,11 @@ impl Actor {
         }
         if self.torrents.live.contains_key(&id) {
             // Its last run has not ended yet. It is started when it has.
+            return true;
+        }
+        if self.is_leaving(id) {
+            // It is started when the other has gone, and finds the files that
+            // it leaves.
             return true;
         }
         let known = self.metainfo(id).await;
