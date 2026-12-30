@@ -715,7 +715,8 @@ async fn a_copy_of_the_partial_file_is_gone_on_with_if_it_has_kept_the_time() {
         let next = s.server.hold("/file.bin", MIB);
         let before = s.server.state.range_log.lock().unwrap().len();
         s.core.resume(id).await.unwrap();
-        next.holds(1).await;
+        // Not by the gate: what is left of the first transfer can come to it.
+        wait_for(&s.core, id, "its beginning", is(JobState::Downloading)).await;
         if is_removed {
             // From here on it is the job's own.
             s.core.pause(id).await.unwrap();
