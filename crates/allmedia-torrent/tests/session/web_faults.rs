@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use allmedia_net::{Net, NetConfig};
+use allmedia_net::{HostPermit, Net, NetConfig};
 use allmedia_torrent::session::{
     PeerSource, Session, SessionConfig, TorrentHandle, TorrentRequest, WebSeedInfo, WebSeedState,
 };
@@ -209,6 +209,66 @@ async fn four_that_trickle_do_not_keep_a_good_one_out() {
     .await;
     slow.stop();
     good.stop();
+    stop([session]).await;
+}
+
+/// Takes the only connection that is allowed to a host, and starts to load
+/// from `links` there and at others.
+async fn start_at_a_busy_host(
+    torrent: &Torrent,
+    busy: &WebServer,
+    links: &[String],
+) -> (HostPermit, Session, TorrentHandle, Folder) {
+    let net = NetConfig {
+        max_connections_per_host: 1,
+        ..NetConfig::default()
+    };
+    let mut config = web_config();
+    config.net = Net::new(&net).unwrap();
+    let url = busy.link("/t").parse().unwrap();
+    let taken = config.net.limiter().acquire(&url).await.unwrap();
+    let folder = Folder::new();
+    let session = Session::start(config).await.unwrap();
+    let handle = session.add(web_request(torrent, &folder, links)).unwrap();
+    (taken, session, handle, folder)
+}
+
+#[tokio::test]
+async fn four_at_a_host_without_a_free_connection_do_not_keep_another_out() {
+    // With one piece, whoever has it has everything.
+    for pieces in [1, 128] {
+        let torrent = Torrent::single("t", 64 * KIB, pieces * 64 * KIB);
+        let busy = WebServer::good(&torrent).await;
+        let good = WebServer::good(&torrent).await;
+        let mut links: Vec<String> = (0..4).map(|at| busy.link(&format!("/t?{at}"))).collect();
+        links.push(good.link("/t"));
+        let (taken, session, handle, folder) = start_at_a_busy_host(&torrent, &busy, &links).await;
+        downloaded(&handle).await;
+        assert_same(&torrent, &folder);
+        // They were not to blame.
+        for web in &handle.web_seeds().await.unwrap()[..4] {
+            assert_eq!((web.state, web.downloaded), (WebSeedState::Waiting, 0));
+        }
+        assert_eq!(busy.asks(), []);
+        drop(taken);
+        busy.stop();
+        good.stop();
+        stop([session]).await;
+    }
+}
+
+#[tokio::test]
+async fn at_a_busy_host_they_go_on_when_there_is_a_connection() {
+    let torrent = Torrent::single("t", 64 * KIB, 8192 * KIB);
+    let busy = WebServer::good(&torrent).await;
+    let links: Vec<String> = (0..6).map(|at| busy.link(&format!("/t?{at}"))).collect();
+    let (taken, session, handle, folder) = start_at_a_busy_host(&torrent, &busy, &links).await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(busy.asks(), []);
+    drop(taken);
+    downloaded(&handle).await;
+    assert_same(&torrent, &folder);
+    busy.stop();
     stop([session]).await;
 }
 

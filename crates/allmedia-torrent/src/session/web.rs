@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +45,10 @@ const LEAST: u64 = 64 * 1024;
 /// gets twice as long each further time, so that also one that is always so
 /// slow gets a piece done, however many others there are.
 const SHORT_TURNS: u32 = 3;
+
+/// A load that has to wait for longer than this for a connection to its host
+/// makes room as well.
+const SOON: Duration = Duration::from_millis(250);
 
 /// After so many bad pieces a web seed is not asked again.
 const MOST_BAD: u32 = 3;
@@ -167,6 +172,11 @@ fn host(url: &Url) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
+/// The host and the port of a link. So many connections there may be to each.
+fn server(url: &Url) -> Option<String> {
+    Some(format!("{}:{}", host(url)?, url.port_or_known_default()?))
+}
+
 /// One request to a web seed.
 #[derive(Debug)]
 pub(super) struct Order {
@@ -190,6 +200,10 @@ pub(super) enum What {
     /// for them. Waiting for anything else does not count: for the speed
     /// limit, for a place among the connections to its host, or for the disk.
     Bytes(Vec<u8>, Duration),
+    /// It has to wait: there are as many connections to this host as may be.
+    Queued(String),
+    /// It has a connection now.
+    Connected,
     /// All of the part has come.
     Done,
     /// No more will come of it. If the server has said for how long it wants
@@ -206,6 +220,8 @@ struct Load {
     bytes: u64,
     /// A request is under way.
     is_asking: bool,
+    /// The host to which it waits for a connection.
+    queued: Option<String>,
     task: Option<AbortHandle>,
 }
 
@@ -274,6 +290,11 @@ enum State {
 #[derive(Debug)]
 struct Seed {
     address: WebSeed,
+    /// The host and the port of that.
+    server: String,
+    /// Another one, to which it leads, if it had to wait there and gave its
+    /// place back.
+    busy: Option<String>,
     name: String,
     state: State,
     /// Its name in the picker, while the torrent is open. After a bad piece it
@@ -309,10 +330,18 @@ impl Seed {
             && (self.is_proven || self.unchecked.is_empty())
     }
 
+    /// The host to which it waits for a connection.
+    fn queued(&self) -> Option<&str> {
+        match &self.state {
+            State::Loading(load) => load.queued.as_deref(),
+            _ => None,
+        }
+    }
+
     /// True if it is asked for something that would come sooner from others who
-    /// have nothing to do, because it sends next to nothing.
+    /// have nothing to do: it sends next to nothing, or cannot even be reached.
     fn is_in_the_way(&self) -> bool {
-        matches!(self.state, State::Loading(_)) && self.pace.is_over()
+        matches!(self.state, State::Loading(_)) && (self.queued().is_some() || self.pace.is_over())
     }
 }
 
@@ -339,7 +368,8 @@ impl WebSeeds {
                 continue;
             };
             let url = Url::parse(address.as_str()).ok();
-            let Some(url) = url.filter(|url| url.host_str().is_some()) else {
+            let Some((url, server)) = url.and_then(|url| server(&url).map(|server| (url, server)))
+            else {
                 continue;
             };
             if seeds.len() == MOST_SEEDS || seeds.iter().any(|seed| seed.address == address) {
@@ -348,6 +378,8 @@ impl WebSeeds {
             seeds.push(Seed {
                 name: shown(&url),
                 address,
+                server,
+                busy: None,
                 state: match rule.addresses(&url) {
                     Some(_) => State::Ready,
                     None => State::Dropped(Fault::NotAllowed),
@@ -439,6 +471,11 @@ impl WebSeeds {
                 seed.downloaded += length;
                 seed.down.add(length, now);
                 self.hand_on(at, swarm, now);
+            }
+            What::Queued(host) => load.queued = Some(host),
+            What::Connected => {
+                load.queued = None;
+                self.seeds[at].busy = None;
             }
             What::Done => load.is_asking = false,
             What::Failed(fault, wait) => self.failed(at, fault, wait, swarm, now),
@@ -564,8 +601,16 @@ impl WebSeeds {
         }
 
         // Everybody gets a turn.
+        let full: BTreeSet<&str> = self.seeds.iter().filter_map(Seed::queued).collect();
+        let is_full = |seed: &Seed| {
+            let hosts = [Some(&seed.server), seed.busy.as_ref()];
+            hosts
+                .into_iter()
+                .flatten()
+                .any(|host| full.contains(&**host))
+        };
         let mut ready: Vec<usize> = (0..self.seeds.len())
-            .filter(|at| self.seeds[*at].is_waiting(now))
+            .filter(|at| self.seeds[*at].is_waiting(now) && !is_full(&self.seeds[*at]))
             .collect();
         ready.sort_by_key(|at| self.seeds[*at].asked);
         // As many go as others wait for a place.
@@ -590,22 +635,33 @@ impl WebSeeds {
         orders
     }
 
-    /// Those that have to go if somebody else has nothing to do.
+    /// Those that have to go if somebody else has nothing to do, in this order:
+    /// first whoever does not even have a connection.
     fn in_the_way(&self) -> Vec<usize> {
-        (0..self.seeds.len())
+        let mut all: Vec<usize> = (0..self.seeds.len())
             .filter(|at| self.seeds[*at].is_in_the_way())
-            .collect()
+            .collect();
+        all.sort_by_key(|at| self.seeds[*at].queued().is_none());
+        all
     }
 
     /// Ends the load of one that is [in the way](Self::in_the_way). Others can
     /// begin what it has begun.
     fn send_away(&mut self, at: usize, swarm: &mut Swarm, now: Duration) {
         let seed = &mut self.seeds[at];
-        seed.pace.send_away();
-        if let Some(key) = seed.key {
+        let (Some(key), State::Loading(load)) = (seed.key, &mut seed.state) else {
+            return;
+        };
+        if let Some(host) = load.queued.take() {
+            // That is nobody's fault.
+            seed.busy = Some(host);
+            seed.state = State::Ready;
+            swarm.web_give_back(key);
+        } else {
+            seed.pace.send_away();
             swarm.web_too_slow(key, now);
+            self.failed(at, Fault::Slow, None, swarm, now);
         }
-        self.failed(at, Fault::Slow, None, swarm, now);
     }
 
     fn count_loading(&self) -> usize {
@@ -646,6 +702,7 @@ impl WebSeeds {
             since: now,
             bytes: 0,
             is_asking: false,
+            queued: None,
             task: None,
         });
         // Some pieces are nothing but padding.
@@ -834,7 +891,17 @@ async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
         let headers = request.headers().clone();
         // The downloads of the app can fill the host up. That is no fault of
         // the server, so its time does not run yet.
-        let slot = net.limiter().acquire(&url).await;
+        let mut slot = pin!(net.limiter().acquire(&url));
+        let slot = match timeout(SOON, &mut slot).await {
+            Ok(slot) => slot,
+            Err(_) => {
+                let host = server(&url).ok_or(Fault::BadRedirect)?;
+                tell(loader, order, What::Queued(host)).await?;
+                let slot = slot.await;
+                tell(loader, order, What::Connected).await?;
+                slot
+            }
+        };
         let slot = slot.map_err(|_| Fault::BadRedirect)?;
         let reply = slot.offer(net.send_once(request, allowed));
         let since = Instant::now();
@@ -1155,6 +1222,44 @@ mod tests {
         let mut stage = Stage::new(128, &FIVE[..4], public());
         assert!(wait_for_a_place(&mut stage, true).is_none());
         assert_eq!(stage.seeds.count_loading(), MOST_LOADING);
+    }
+
+    #[test]
+    fn whoever_waits_for_a_connection_makes_room_but_not_for_the_same_host() {
+        let links: Vec<String> = (0..6).map(|at| format!("http://a.example/{at}")).collect();
+        let links = links.iter().map(String::as_str);
+        let same: Vec<&str> = links.clone().collect();
+        // Another port is another server.
+        let more: Vec<&str> = links.chain(["http://a.example:81/t"]).collect();
+        for (links, goes) in [(same, 0), (more, 1)] {
+            let mut stage = Stage::new(128, &links, public());
+            // The other one is asked last, as if it had been asked before.
+            if let Some(last) = stage.seeds.seeds.get_mut(6) {
+                last.asked = Some(Duration::ZERO);
+            }
+            let open = stage.settle();
+            assert_eq!(open.len(), MOST_LOADING);
+            for order in &open {
+                let host = server(&order.url).expect("a host");
+                stage.say(order, What::Queued(host));
+            }
+            // The two that are left at the same host would only take the
+            // place in the queue from others.
+            for expected in [goes, 0, 0] {
+                stage.now += ms(1000);
+                assert_eq!(stage.settle().len(), expected);
+                assert_eq!(stage.seeds.count_loading(), MOST_LOADING);
+            }
+            let all = stage.seeds.infos(stage.now);
+            let is_waiting = |info: &&WebSeedInfo| info.state == WebSeedState::Waiting;
+            assert_eq!(all[..4].iter().filter(is_waiting).count(), goes);
+            // With a connection they are like any others.
+            for order in &open {
+                stage.say(order, What::Connected);
+            }
+            stage.now += ms(1000);
+            assert!(stage.settle().is_empty());
+        }
     }
 
     #[test]
