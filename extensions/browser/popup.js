@@ -63,15 +63,22 @@ export async function open(document, api) {
     button.disabled = busy.has(id);
     button.addEventListener("click", async () => {
       busy.add(id);
-      notes.delete(id);
       button.disabled = true;
+      // The last answer goes at once: the app may take its time for this one.
+      if (notes.delete(id)) fill();
       const result = await ask({ type: "download", id });
       busy.delete(id);
       button.disabled = false;
       // With several rows only the row itself says which one it is about.
-      if (result?.state === "not_added") note(id, outcome(result));
+      const inRow = result?.state === "not_added";
+      if (inRow) note(id, outcome(result));
       else say(outcome(result));
       await fill();
+      // The page may have gone on meanwhile, and the row with it.
+      if (inRow && !listed.has(id)) {
+        notes.delete(id);
+        say(outcome(result));
+      }
     });
     item.append(text, button);
     return item;
@@ -95,10 +102,13 @@ export async function open(document, api) {
     return line;
   }
 
+  /** The videos that have a row. */
+  let listed = new Set();
   let shown = "";
   async function fill() {
     const view = await ask({ type: "view" });
     if (!view) return;
+    listed = new Set(view.rows.map(({ id }) => id));
     const now = JSON.stringify([view, [...busy], [...notes]]);
     // Only what is new is drawn, so that the focus stays where it is.
     if (now === shown) return;
