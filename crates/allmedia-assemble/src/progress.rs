@@ -437,7 +437,12 @@ mod tests {
                     let both: Vec<PartProgress> = parts.iter().map(Part::progress).collect();
                     let mut now = sum(&both, Phase::Downloading, None);
                     steady.hold(&mut now);
-                    let total = now.total.expect("an estimate");
+                    let Some(total) = now.total else {
+                        // What the playlist states is no size yet.
+                        assert_eq!(now.downloaded, 0, "{name}, {stated}");
+                        parts.iter_mut().for_each(|part| part.step(16 * 1024));
+                        continue;
+                    };
                     let what = format!("{name}, {stated}: {} of {total}", now.downloaded);
                     assert!(total >= now.downloaded, "{what}");
                     if now.downloaded * 10 >= real {

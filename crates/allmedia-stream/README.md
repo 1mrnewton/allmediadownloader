@@ -250,9 +250,14 @@ the server sends parts of files (it answered with 206, or said
 the file by a strong `ETag` or a `Last-Modified`. `stream.parts` lists these
 beginnings. The next fetch asks for the rest alone, with `If-Range`. If the file
 is another one by now, or the server sends all of it after all, the piece
-starts over, and that costs no retry. Of an encrypted piece the encrypted bytes
-are kept, and all of it is decrypted at the end; one that is stopped while it
-is being decrypted starts over. While a fetch runs, what has come of a piece
+starts over, and that costs no retry. Some servers don't know `If-Range`, so
+the answer itself has to bear out that the file is the same: by its size, and by
+the same `ETag` or date. Only the date may be missing if the size is right. Of an encrypted piece the encrypted bytes
+are kept, and all of it is decrypted at the end, once its key is there. If the
+key does not come, or the fetch is stopped while it waits for it, the whole
+encrypted piece stays, whatever the server says about its files, and the next
+fetch asks for the key alone. A piece that is stopped while it is being
+decrypted starts over. While a fetch runs, what has come of a piece
 that takes long is synced and noted there too, every `FetchOptions::sync_every`
 (two seconds): a process that is killed loses no more than that.
 
@@ -261,8 +266,9 @@ instance.
 
 A fetch that ends with next to nothing, whether it was cancelled, dropped or
 failed, leaves nothing. That is one without a complete segment (an
-initialization section alone does not count) and with less than 512 KiB of
-beginnings. It removes its files again, and every folder it
+initialization section alone does not count), with less than 64 KiB of
+beginnings, and which did not go on from the beginnings of an earlier one: at a
+slow limit, many short runs still get to the end. It removes its files again, and every folder it
 created. A folder that was there before stays. There are two exceptions:
 
 - When several fetches start on a missing folder at the same moment and none
@@ -288,11 +294,12 @@ is missing.
 | What happens | What the fetch does |
 |---|---|
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
-| Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
-| A key does not come: no answer, a proxy that fails, 408, 429, 5xx | `aes::Aes128` asks three times, waiting 250 ms, then 500. Any other answer, and a proxy that wants a login, is final |
+| Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | What is missing of the piece is asked for again, `piece_retries` times in a row (6 by default), waiting 250 ms, then twice as long each time. A try that brought more of the piece than there was begins the count anew. With the client's own retries that bridges more than half a minute without a server |
+| The server is there and has no such piece: 404 or another final status, an answer without a byte | The same, three times at most |
+| A key does not come: no answer, a proxy that fails, 408, 429, 5xx | It is asked for again as often as a piece is, and the piece waits on the disk. Any other answer, and a proxy that wants a login, is final |
 | The index of a DASH file still missing after the same retries | The file is fetched whole, or `StreamError::Index`: see [DASH](#dash) |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
-| 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |
+| 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before. The error has the server's answer, with the link that was refused |
 | A server that breaks the rules (see the limits) | `StreamError::Piece` after one try |
 
 A failed or cancelled fetch keeps the complete pieces for the next one, and the
@@ -304,7 +311,8 @@ A failed or cancelled fetch keeps the complete pieces for the next one, and the
 worked out from the playing time: the bytes per second of the pieces whose size
 is known, times the seconds of the others. The size of a piece is known as soon
 as its answer begins. The stated bandwidth (`FetchOptions::bandwidth`, or the
-manifest's) is where that starts, and weighs as much as one piece.
+manifest's) weighs as much as one piece. By itself it is no size, because it is
+most often the peak: `total` is `None` until the size of a segment is known.
 `Progress::estimated` is set until the size of the last piece is known.
 `Sizes` is the same sum for other uses. `bytes` counts everything that has
 arrived, `kept` only what a crash would leave.
@@ -340,9 +348,10 @@ refused for it. A refusal is `StreamError::NoRoom`.
 `aes::Aes128` decrypts ordinary HLS encryption (`METHOD=AES-128`): it is a
 `Decryptor` to put into `FetchOptions::decryptor`.
 
-`Decryptor` is the one place where decryption plugs in. It is called once
+`Decryptor` is the one place where decryption plugs in. It is called
 for every encrypted piece, after the piece is complete under its temporary
-name and before the rename, with the key's link, the IV (the key tag's own,
+name and before the rename, first to get the key (`prepare`) and then to
+decrypt (`decrypt`), with the key's link, the IV (the key tag's own,
 or the segment's media sequence number when the tag has none) and the
 sequence number. It replaces the content of the file. The fetch itself never
 asks for a key.
@@ -367,7 +376,7 @@ numbers; these are the defaults.
 | One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
 | The whole stream | none by default (`max_total_bytes`) | `TooLarge` |
 | Requests at the same time | 6 (`FetchOptions::parallel`), those of `FetchOptions::connections`, and the client's limit per host | they wait |
-| Tries for one piece | 4 (`piece_retries` + 1), each with at most the client's redirects (10) | `Piece` |
+| Tries for one piece in a row that bring nothing new | 7 (`piece_retries` + 1), each with at most the client's redirects (10) | `Piece` |
 
 **Memory.** A playlist's links are kept as full addresses, so `seg-0.ts` at
 an address of 8000 bytes costs 8000 bytes, once for every segment.

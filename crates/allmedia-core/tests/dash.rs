@@ -729,6 +729,15 @@ async fn the_picture_alone_ends_with_its_periods_too() {
     assert_eq!((made.height, made.sound), (Some(720), None));
     let (start, end) = made.video.unwrap();
     is_about(end - start, 3500);
+    s.core.remove(id, true).await.unwrap();
+
+    // Nothing comes after the last period, and it ends all the same.
+    s.offer("/film/", &manifest().replace("PT2.0S", "PT1.5S"));
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    let made = self::made(done.dest.as_ref().unwrap());
+    let (start, end) = made.video.unwrap();
+    assert_eq!(end - start, 1500);
     s.core.shutdown().await.unwrap();
 }
 

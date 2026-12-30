@@ -267,6 +267,7 @@ mod tests {
             sound(StreamError::Expired {
                 piece: None,
                 status: 403,
+                answer: None,
             }),
         ] {
             assert!(expired.is_expired(), "{expired}");
