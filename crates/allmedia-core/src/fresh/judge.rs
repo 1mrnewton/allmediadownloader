@@ -298,3 +298,81 @@ impl Wanted {
         self.link.as_ref().is_some_and(is_path)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn wanted(link: &str) -> Wanted {
+        Wanted {
+            id: JobId::new(),
+            link: Url::parse(link).ok(),
+            saved: None,
+            total: None,
+            dest: None,
+            names: Vec::new(),
+            media: None,
+            format: None,
+            duration_ms: None,
+            near: None,
+        }
+    }
+
+    #[test]
+    fn only_two_known_lengths_say_something() {
+        let mut job = wanted("https://cdn.example/a.m3u8");
+        assert_eq!(job.is_long(Some(60_000)), None);
+        job.duration_ms = Some(60_000);
+        assert_eq!(job.is_long(None), None);
+        for (theirs, is_long) in [
+            (60_000, true),
+            (59_000, true),
+            (61_000, true),
+            (58_999, false),
+            (61_001, false),
+            (0, false),
+        ] {
+            assert_eq!(job.is_long(Some(theirs)), Some(is_long), "{theirs}");
+        }
+    }
+
+    #[test]
+    fn a_link_has_the_path_of_the_old_one_or_not() {
+        let job = wanted("https://cdn.example/ep1/index.m3u8?sig=1");
+        for (link, has_path) in [
+            ("https://cdn.example/ep1/index.m3u8?sig=2", true),
+            ("https://cdn.example/ep1/index.m3u8", true),
+            ("https://cdn.example/ep2/index.m3u8?sig=1", false),
+            ("https://cdn.example/ep1/", false),
+            ("https://cdn.example/EP1/index.m3u8?sig=1", false),
+            ("https://other.example/ep1/index.m3u8?sig=1", false),
+        ] {
+            assert_eq!(job.has_path(&Url::parse(link).unwrap()), has_path, "{link}");
+        }
+        let nowhere = Wanted { link: None, ..job };
+        let link = Url::parse("https://cdn.example/ep1/index.m3u8").unwrap();
+        assert!(!nowhere.has_path(&link));
+    }
+
+    #[test]
+    fn a_format_that_is_not_known_is_not_the_same() {
+        let pick = |ids: &[&str]| FormatPick {
+            ids: ids.iter().map(|id| (*id).into()).collect(),
+            label: "1080p mp4".into(),
+        };
+        let of = |format| Facts {
+            format,
+            ..Facts::default()
+        };
+        let mut job = wanted("https://cdn.example/a.mpd");
+        assert!(!job.is_format(&of(None)), "neither is known");
+        assert!(!job.is_format(&of(Some(pick(&["1"])))));
+        job.format = Some(pick(&["1", "a"]));
+        assert!(job.is_format(&of(Some(pick(&["1", "a"])))));
+        for other in [None, Some(pick(&["1"])), Some(pick(&["2", "a"]))] {
+            assert!(!job.is_format(&of(other.clone())), "{other:?}");
+        }
+    }
+}
