@@ -418,6 +418,42 @@ async fn a_newer_manifest_during_a_download_decides() {
     }
 }
 
+/// The newer manifest is being written just when the download ends. Its number
+/// is noted a moment before it is there itself, and this goes through that
+/// moment in small steps. If the two were looked at in between, some of these
+/// downloads would be thrown away, and some would not be found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_that_arrives_at_the_end_costs_no_download() {
+    const TRIES: u32 = 300;
+    let site = Site::new("sweep", 8 * 1024).await;
+    let mut lost = Vec::new();
+    for n in 0..TRIES {
+        let serial = 2 * u64::from(n) + 1;
+        site.publishes(serial, "0.2.0");
+        let release = site.release().await;
+        let gate = site.server.hold(FILE, 4 * 1024);
+        let (app, other) = (site.app(), site.app());
+        let download = tokio::spawn(async move { app.download(&release, |_| {}, pending()).await });
+        gate.holds(1).await;
+        site.publishes(serial + 1, "0.2.0");
+        let check = tokio::spawn(async move { other.check().await });
+        tokio::time::sleep(Duration::from_micros(40) * n).await;
+        gate.open();
+        match download.await.unwrap() {
+            Ok(got) => {
+                let found = site.app().ready().await.unwrap();
+                if found.as_ref() != Some(&got) {
+                    lost.push(format!("{n}: not found"));
+                }
+                fs::remove_file(got.path).unwrap();
+            }
+            Err(e) => lost.push(format!("{n}: {e}")),
+        }
+        available(check.await.unwrap());
+    }
+    assert!(lost.is_empty(), "{} of {TRIES}: {lost:?}", lost.len());
+}
+
 /// What a caller has from `ready` may be kept while the user is asked.
 #[tokio::test]
 async fn a_ready_file_holds_nothing_back() {

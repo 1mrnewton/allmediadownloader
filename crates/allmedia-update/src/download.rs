@@ -240,7 +240,7 @@ impl Inner {
     fn start(&self, release: &Release) -> Result<Start, Error> {
         self.folder.create()?;
         let hold = self.folder.hold_downloads()?.ok_or(Error::Busy)?;
-        if !self.still_offers(release) {
+        if !self.still_offers(release)? {
             // `ready` would not give it out.
             return Err(Error::Replaced);
         }
@@ -319,7 +319,7 @@ impl PartFile {
         } = self;
         let wrong = if hasher.finish() != release.package.sha256 {
             Some(Error::WrongHash)
-        } else if !inner.still_offers(release) {
+        } else if !inner.still_offers(release)? {
             Some(Error::Replaced)
         } else {
             None

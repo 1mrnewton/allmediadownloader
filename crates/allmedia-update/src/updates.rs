@@ -327,10 +327,16 @@ impl Inner {
 
     /// Whether the newest manifest still offers `release`. It can be a later
     /// one than the release is from.
-    pub(crate) fn still_offers(&self, release: &Release) -> bool {
+    ///
+    /// Another process may be writing that manifest: its number is noted
+    /// first, and in between the two files seem not to belong together. So
+    /// this waits until both are written. The caller holds the lock on the
+    /// downloads, or none.
+    pub(crate) fn still_offers(&self, release: &Release) -> Result<bool, Error> {
+        let _hold = self.folder.hold_manifest()?;
         let kept = self.kept();
         let newest = self.newest(&self.folder.read_note(), kept.as_ref());
-        match kept {
+        Ok(match kept {
             Some((serial, _)) if serial == newest => {
                 let same = |offered: Release| {
                     offered.version() == release.version() && offered.package == release.package
@@ -339,7 +345,7 @@ impl Inner {
             }
             // The newest one can't be read, or the folder was emptied.
             _ => release.serial == newest,
-        }
+        })
     }
 
     /// What the newest manifest offers, if it is the one in the folder.
