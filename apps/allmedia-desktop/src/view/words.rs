@@ -536,7 +536,7 @@ mod tests {
         check(&disk_low(Some(&"Films ".repeat(20)), 999 << 40));
         check(&removed(3));
         let file = PathBuf::from("/a").join("a long name ".repeat(9));
-        check(&files_left(&[file.clone()]));
+        check(&files_left(std::slice::from_ref(&file)));
         check(&files_left(&[file.clone(), file]));
         check(NO_COPIED_LINK);
     }
