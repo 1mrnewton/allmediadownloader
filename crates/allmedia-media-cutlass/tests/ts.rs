@@ -742,6 +742,7 @@ fn the_last_picture_of_a_clip_of_any_length_stays() {
         ("held and shorter", true, 0.0, -0.2, [(1, 46), (14, 46)]),
         ("later", false, -0.5, 0.0, [(1, 0), (14, 0)]),
         ("beside", false, 0.0, 0.0, [(1, 2), (14, 54)]),
+        ("just ahead", false, 0.1, 0.0, [(1, 53), (3, 50)]),
         ("ahead", false, 0.2, 0.0, [(1, 41), (14, 41)]),
     ] {
         for (frames, most) in all {

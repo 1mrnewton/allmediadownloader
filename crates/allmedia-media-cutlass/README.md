@@ -427,7 +427,19 @@ stream has no sound, and when pictures move and there is a gap in front of it:
 those that are shown there are decoded after it, and are missing.
 
 So a whole picture can still be lost there: it has to fill its last packet, no
-sound may come after it, and nothing says that the sound ran out with it.
+sound may come after it, and nothing says that the sound ran out with it. How
+often that is, among clips of 71 to 173 pictures that all fill their last packet:
+
+| How the sound is written | Lost |
+|---|---|
+| By ffmpeg, as long as the pictures | None of 96 |
+| By ffmpeg, 0.2 s shorter | 11 of 96, nearly all that end with a picture |
+| Ahead by 0.1 s or more, 25 or 30 pictures a second | 2 or 3 of 16 |
+| The same by 0.1 s, some pictures decoded early. The sound may be no less ahead of the last than of others | 4 to 10 of 16, and all with one frame in a PES packet at 30 a second |
+| Ahead by 0.05 s with one or two frames in a PES packet, 25 a second | 15 of 16 |
+| When it is due, three frames or more in a PES packet, 25 or 30 a second. The last one may be full | Up to 8 of 16 |
+| Either way, 60 pictures a second. A frame of sound is longer than one of them | Up to 13 of 16 |
+| Shorter than the pictures by 0.2 s, or longer and ahead by more than that | Nearly all |
 
 **A hole that can't be seen.** When the number of bytes that are missing is a
 multiple of 188 and they are not whole packets, everything after the hole is
