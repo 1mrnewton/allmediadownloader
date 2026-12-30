@@ -3710,6 +3710,96 @@ mod unplugged {
         assert!(sandbox.databases().is_empty());
     }
 
+    /// The server sends the file only as a whole. So none of it is of use when
+    /// the folder is back, and the partial file is in there all the same.
+    async fn a_file_of_no_use_makes_room(
+        sandbox: &Sandbox,
+        folder: &Path,
+        meanwhile: Meanwhile,
+        (is_list, is_stopped): (bool, bool),
+        pull_out: impl FnOnce(),
+        connect: impl FnOnce(),
+    ) {
+        const CLIP: &str = "/clip-2.mp4";
+
+        let (media, page, bodies) = five_clips(LEN).await;
+        media.state.ranges.store(false, Ordering::SeqCst);
+        let file = media.url_for(CLIP);
+        let shown = folder.to_str().unwrap();
+        let mut args = vec!["get", "-c", "1", "-d", shown];
+        match is_list {
+            true => args.extend([&*page, "--items", "2"]),
+            false => args.push(file.as_str()),
+        }
+        let gate = media.hold(CLIP, LEN as u64 / 3);
+        let child = sandbox.command(&args).spawn().unwrap();
+        gate.holds(1).await;
+        let partial = || {
+            let begun = files(folder).into_iter().find(|name| {
+                let file = folder.join(name).metadata();
+                name.ends_with(".amdpart") && file.is_ok_and(|file| file.len() > 0)
+            });
+            Some(begun?.strip_suffix(".amdpart")?.to_owned())
+        };
+        until("some of it", || partial().is_some()).await;
+        let name = partial().unwrap();
+        pull_out();
+        if is_stopped {
+            interrupt(&child);
+        } else {
+            gate.open();
+        }
+        let ran = finish(child);
+        gate.open();
+
+        let gone = meanwhile.gone(shown);
+        let starts_over = match meanwhile {
+            Meanwhile::Nothing => format!(
+                "The {gone}, and nothing could be kept, so the same command starts over. If the \
+                 folder was on a disk, connect that first; if it was deleted, make it again.\n"
+            ),
+            _ => format!(
+                "The {gone}. Nothing could be kept, so the same command starts over. If the \
+                 folder was on a disk, connect that first.\n"
+            ),
+        };
+        let of_item = format!("error: 1 of 1 item failed: 2\n{starts_over}");
+        let (code, end) = match (is_stopped, is_list) {
+            (true, _) => (130, format!("\nStopped. {starts_over}")),
+            (false, true) => (1, of_item.clone()),
+            (false, false) => (
+                1,
+                format!(
+                    "error: the {gone}\nWhat was downloaded went with it, so the same command \
+                     starts over. If the folder is on a disk that is not connected, connect that \
+                     first.\n"
+                ),
+            ),
+        };
+        assert_eq!(ran.code, Some(code), "{}", ran.err);
+        assert!(ran.err.ends_with(&end), "{}", ran.err);
+        assert_eq!(sandbox.databases().len(), 1);
+
+        // Tries in between, that don't get as far as the folder.
+        media.expire(CLIP);
+        for _ in 0..2 {
+            let ran = sandbox.run(&args).fails_with("403");
+            let end = if is_list { &of_item } else { &starts_over };
+            assert!(ran.err.ends_with(end), "{}", ran.err);
+            assert_eq!(sandbox.databases().len(), 1);
+        }
+        media.add_body(CLIP, bodies[1].to_vec(), "\"2\"");
+
+        connect();
+        sandbox.run(&args).ok();
+        assert_eq!(files(folder), [&*name]);
+        assert!(std::fs::read(folder.join(name)).unwrap() == *bodies[1]);
+        assert!(sandbox.databases().is_empty());
+    }
+
+    /// One file or an item of a list, and whether the user stops it.
+    const WAYS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
     /// A folder that is moved away and back, where the next item makes it
     /// again.
     #[tokio::test(flavor = "multi_thread")]
@@ -3730,8 +3820,16 @@ mod unplugged {
         }
     }
 
+    #[derive(Debug, Clone, Copy)]
+    enum What {
+        File,
+        Items,
+        /// See [`WAYS`].
+        OfNoUse((bool, bool)),
+    }
+
     /// A folder that is moved away and back, where it can't be made again.
-    async fn moved(name: &str, is_list: bool) {
+    async fn moved(name: &str, what: What) {
         let sandbox = Sandbox::new(name);
         if may_write_anywhere(&sandbox) {
             return;
@@ -3748,22 +3846,33 @@ mod unplugged {
             std::fs::rename(&away, &folder).unwrap();
         };
         let meanwhile = Meanwhile::Nothing;
-        match is_list {
-            true => items_go_on(&sandbox, &folder, meanwhile, pull_out, connect).await,
-            false => {
+        match what {
+            What::Items => items_go_on(&sandbox, &folder, meanwhile, pull_out, connect).await,
+            What::File => {
                 one_file_goes_on(&sandbox, &folder, meanwhile, pull_out, connect).await;
+            }
+            What::OfNoUse(way) => {
+                a_file_of_no_use_makes_room(&sandbox, &folder, meanwhile, way, pull_out, connect)
+                    .await;
             }
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_goes_on_when_its_folder_is_back() {
-        moved("moved-file", false).await;
+        moved("moved-file", What::File).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn items_go_on_when_their_folder_is_back() {
-        moved("moved-items", true).await;
+        moved("moved-items", What::Items).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_of_no_use_makes_room_when_its_folder_is_back() {
+        for way in WAYS {
+            moved(&format!("moved-no-use-{way:?}"), What::OfNoUse(way)).await;
+        }
     }
 
     /// The same with a disk. Run with
@@ -3875,6 +3984,24 @@ mod unplugged {
                     "items" => items_go_on(&sandbox, &at, open, pull_out, connect).await,
                     _ => stopped_items_go_on(&sandbox, &at, pull_out, connect).await,
                 }
+            }
+        }
+    }
+
+    /// The same before anything was saved.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "mounts disk images"]
+    async fn a_disk_that_leaves_its_folder_keeps_no_file_of_no_use() {
+        for system in ["APFS", "ExFAT"] {
+            for way in WAYS {
+                let sandbox = Sandbox::new(&format!("leaves-no-use-{system}-{way:?}"));
+                let at = sandbox.path("usb");
+                let disk = Disk::new(&sandbox, system, "48m", &at);
+                disk.connect();
+                let (pull_out, connect) = (|| disk.pull_out(), || disk.connect());
+                let open = Meanwhile::Open;
+                a_file_of_no_use_makes_room(&sandbox, &at, open, way, pull_out, connect).await;
             }
         }
     }
