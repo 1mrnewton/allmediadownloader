@@ -323,11 +323,8 @@ impl Run<'_, '_> {
         let unsaved = self.session.unsaved().map(str::to_owned);
         match unsaved.as_deref() {
             unsaved if left == Left::Away => {
-                let next = failure::away(&job, unsaved);
-                let folder = self.dest.folder().display();
-                self.session.say(format_args!(
-                    "Stopped. The folder {folder} isn't there now. {next}"
-                ));
+                let next = failure::away(&job, self.dest.folder(), unsaved);
+                self.session.say(format_args!("Stopped. {next}"));
             }
             // It went away in the middle of the download, and what was
             // downloaded with it.

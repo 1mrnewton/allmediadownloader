@@ -3533,12 +3533,33 @@ mod unplugged {
         .await;
     }
 
+    /// What there is at the place of the folder while its disk is out.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        /// Another folder, that nobody may write to.
+        Closed,
+        /// Another folder, and the next download is saved there.
+        Open,
+    }
+
+    impl Meanwhile {
+        /// What is said of `folder`.
+        fn gone(self, folder: &str) -> String {
+            match self {
+                Self::Nothing => format!("folder {folder} is gone"),
+                _ => format!("folder {folder} is gone, and another one is in its place"),
+            }
+        }
+    }
+
     /// `folder` is on the disk that `pull_out` and `connect` are about. Returns
     /// the first byte that is asked for in the end, if any is missing then: a
     /// file that is only moved is still written to.
     async fn one_file_goes_on(
         sandbox: &Sandbox,
         folder: &Path,
+        meanwhile: Meanwhile,
         pull_out: impl FnOnce(),
         connect: impl FnOnce(),
     ) -> Option<usize> {
@@ -3553,16 +3574,20 @@ mod unplugged {
         some_is_safe(sandbox, LEN).await;
         pull_out();
         gate.open();
-        let ran = finish(child).fails_with(&format!("error: the folder {shown} is gone\n"));
+        let gone = meanwhile.gone(shown);
+        let ran = finish(child).fails_with(&format!("error: the {gone}\n"));
         let end = " of 6.00 MB) was in it. Connect its disk again, or put the folder back, and \
                    the same command goes on from there.\n";
         assert!(ran.err.ends_with(end), "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);
 
         // Not yet back: the same words, and nothing is lost.
-        let ran = sandbox.run(&args).fails_with("");
-        assert!(ran.err.contains("Connect its disk again"), "{}", ran.err);
-        assert_eq!(sandbox.databases().len(), 1);
+        if meanwhile != Meanwhile::Open {
+            let ran = sandbox.run(&args).fails_with("");
+            assert!(ran.err.contains(&gone), "{}", ran.err);
+            assert!(ran.err.ends_with(end), "{}", ran.err);
+            assert_eq!(sandbox.databases().len(), 1);
+        }
 
         connect();
         let from = server.state.range_log.lock().unwrap().len();
@@ -3579,9 +3604,23 @@ mod unplugged {
         first
     }
 
+    /// The last words about items when the disk of some is out.
+    fn goes_on(gone: &str) -> String {
+        format!(
+            "\nThe {gone}. Connect its disk again, or put the folder back, and the same command \
+             goes on with what is in it.\n"
+        )
+    }
+
+    /// Whether a clip was asked for from its beginning.
+    fn is_from_start(request: &allmedia_testkit::RequestRecord) -> bool {
+        request.method == "GET" && matches!(request.header("range"), None | Some("bytes=0-"))
+    }
+
     async fn items_go_on(
         sandbox: &Sandbox,
         folder: &Path,
+        meanwhile: Meanwhile,
         pull_out: impl FnOnce(),
         connect: impl FnOnce(),
     ) {
@@ -3594,12 +3633,15 @@ mod unplugged {
         some_is_safe(sandbox, bodies[2].len()).await;
         pull_out();
         gate.open();
-        let ran = finish(child).fails_with("error: 3 of 3 items failed: 1,3,5\n");
-        let end = format!(
-            "\nThe folder {shown} is gone. Connect its disk again, or put the folder back, and \
-             the same command goes on with what is in it.\n"
-        );
-        assert!(ran.err.ends_with(&end), "{}", ran.err);
+        let failed = match meanwhile {
+            Meanwhile::Open => "error: 2 of 3 items failed: 1,3\n",
+            _ => "error: 3 of 3 items failed: 1,3,5\n",
+        };
+        let ran = finish(child).fails_with(failed);
+        let gone = meanwhile.gone(shown);
+        let of_item = format!("\nItem 3: failed: the {gone}\n");
+        assert!(ran.err.contains(&of_item), "{}", ran.err);
+        assert!(ran.err.ends_with(&goes_on(&gone)), "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);
 
         connect();
@@ -3610,9 +3652,6 @@ mod unplugged {
         assert!(ran.err.contains("has saved 1 of 3 items."), "{}", ran.err);
         assert_saved(&ran.err, &bodies, &[1, 3, 5]);
         assert_eq!(asked(1).len(), before[0], "it was complete");
-        let is_from_start = |request: &allmedia_testkit::RequestRecord| {
-            request.method == "GET" && matches!(request.header("range"), None | Some("bytes=0-"))
-        };
         let again = asked(3).split_off(before[1]);
         assert!(!again.iter().any(is_from_start), "{again:?}");
         let served = media.state.bytes_served_on("/clip-3.mp4") - served;
@@ -3620,6 +3659,69 @@ mod unplugged {
         assert!(asked(5).len() > before[2]);
         assert_eq!(files(folder).len(), 3, "{:?}", files(folder));
         assert!(sandbox.databases().is_empty());
+    }
+
+    /// The next item is under way in another folder at the same place, and then
+    /// the command is stopped.
+    async fn stopped_items_go_on(
+        sandbox: &Sandbox,
+        folder: &Path,
+        pull_out: impl FnOnce(),
+        connect: impl FnOnce(),
+    ) {
+        let (media, link, bodies) = five_clips(LEN).await;
+        let shown = folder.to_str().unwrap();
+        let args = ["get", &link, "--items", "1,2", "-c", "1", "-d", shown];
+        let first = media.hold("/clip-1.mp4", LEN as u64 / 3);
+        let next = media.hold("/clip-2.mp4", MIB as u64);
+        let child = sandbox.command(&args).spawn().unwrap();
+        first.holds(1).await;
+        some_is_safe(sandbox, bodies[0].len()).await;
+        pull_out();
+        first.open();
+        next.holds(1).await;
+        interrupt(&child);
+        let ran = finish(child).stopped();
+        next.open();
+        let gone = Meanwhile::Open.gone(shown);
+        let of_item = format!("\nItem 1: failed: the {gone}\n");
+        assert!(ran.err.contains(&of_item), "{}", ran.err);
+        assert!(ran.err.contains("\nItem 2: stopped at "), "{}", ran.err);
+        let end = goes_on(&gone).replacen("The", "Stopped. The", 1);
+        assert!(ran.err.ends_with(&end), "{}", ran.err);
+        assert_eq!(sandbox.databases().len(), 1);
+
+        connect();
+        let asked = || media.state.requests_to("/clip-1.mp4");
+        let before = asked().len();
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2]);
+        let again = asked().split_off(before);
+        assert!(!again.iter().any(is_from_start), "{again:?}");
+        let names = files(folder);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(!names.iter().any(|name| name.contains(") (")), "{names:?}");
+        assert!(sandbox.databases().is_empty());
+    }
+
+    /// A folder that is moved away and back, where the next item makes it
+    /// again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_go_on_when_another_folder_was_made_meanwhile() {
+        for is_stopped in [false, true] {
+            let sandbox = Sandbox::new(&format!("made-again-{is_stopped}"));
+            let (folder, away) = (sandbox.path("clips"), sandbox.path("away"));
+            let pull_out = || std::fs::rename(&folder, &away).unwrap();
+            let connect = || {
+                std::fs::remove_dir_all(&folder).unwrap();
+                std::fs::rename(&away, &folder).unwrap();
+            };
+            if is_stopped {
+                stopped_items_go_on(&sandbox, &folder, pull_out, connect).await;
+            } else {
+                items_go_on(&sandbox, &folder, Meanwhile::Open, pull_out, connect).await;
+            }
+        }
     }
 
     /// A folder that is moved away and back, where it can't be made again.
@@ -3639,10 +3741,11 @@ mod unplugged {
             set_rights(&disks, 0o755);
             std::fs::rename(&away, &folder).unwrap();
         };
+        let meanwhile = Meanwhile::Nothing;
         match is_list {
-            true => items_go_on(&sandbox, &folder, pull_out, connect).await,
+            true => items_go_on(&sandbox, &folder, meanwhile, pull_out, connect).await,
             false => {
-                one_file_goes_on(&sandbox, &folder, pull_out, connect).await;
+                one_file_goes_on(&sandbox, &folder, meanwhile, pull_out, connect).await;
             }
         }
     }
@@ -3685,7 +3788,8 @@ mod unplugged {
                     disk.pull_out();
                     set_rights(&at, 0o555);
                 };
-                items_go_on(&sandbox, &folder, pull_out, || disk.connect()).await;
+                let connect = || disk.connect();
+                items_go_on(&sandbox, &folder, Meanwhile::Nothing, pull_out, connect).await;
             } else {
                 // Its place goes with it, as in /Volumes.
                 let pull_out = || {
@@ -3698,8 +3802,73 @@ mod unplugged {
                     std::fs::create_dir(&at).unwrap();
                     disk.connect();
                 };
-                let first = one_file_goes_on(&sandbox, &at, pull_out, connect).await;
+                let meanwhile = Meanwhile::Nothing;
+                let first = one_file_goes_on(&sandbox, &at, meanwhile, pull_out, connect).await;
                 assert!(first.is_some_and(|first| first <= LEN / 3), "{first:?}");
+            }
+        }
+    }
+
+    /// A stream, of which each piece is a file.
+    #[cfg(target_os = "macos")]
+    async fn one_stream_goes_on(sandbox: &Sandbox, disk: &Disk) {
+        let shown = disk.at.to_str().unwrap();
+        let (server, link) = stream_of(6, MIB).await;
+        let args = ["get", &link, "-c", "1", "-d", shown];
+        let gate = server.hold("/v/3.m4s", MIB as u64 / 2);
+        let child = sandbox.command(&args).spawn().unwrap();
+        gate.holds(1).await;
+        disk.pull_out();
+        gate.open();
+        let gone = Meanwhile::Open.gone(shown);
+        let ran = finish(child).fails_with(&format!("error: the {gone}\n"));
+        let end = " was in it. Connect its disk again, or put the folder back, and the same \
+                   command goes on from there.\n";
+        assert!(ran.err.ends_with(end), "{}", ran.err);
+        assert_eq!(sandbox.databases().len(), 1);
+        assert_eq!(files(&disk.at), [""; 0], "on the wrong disk");
+
+        disk.connect();
+        sandbox.run(&args).ok();
+        for index in 0..3 {
+            let asked = server.state.requests_to(&format!("/v/{index}.m4s"));
+            assert_eq!(asked.len(), 1, "piece {index}");
+        }
+        assert_eq!(files(&disk.at).len(), 1, "{:?}", files(&disk.at));
+        assert!(sandbox.databases().is_empty());
+    }
+
+    /// The files go right to the place where the disk is connected, and that
+    /// is a folder also without it, as with a drive on the network.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "mounts disk images"]
+    async fn a_disk_that_leaves_its_folder_costs_no_progress() {
+        for system in ["APFS", "ExFAT"] {
+            for what in ["file", "locked", "stream", "items", "stopped"] {
+                let sandbox = Sandbox::new(&format!("leaves-{system}-{what}"));
+                let at = sandbox.path("usb");
+                let disk = Disk::new(&sandbox, system, "48m", &at);
+                disk.connect();
+                let (pull_out, connect) = (|| disk.pull_out(), || disk.connect());
+                let open = Meanwhile::Open;
+                match what {
+                    "file" => {
+                        one_file_goes_on(&sandbox, &at, open, pull_out, connect).await;
+                    }
+                    "locked" if may_write_anywhere(&sandbox) => {}
+                    "locked" => {
+                        let pull_out = || {
+                            disk.pull_out();
+                            set_rights(&at, 0o555);
+                        };
+                        let closed = Meanwhile::Closed;
+                        one_file_goes_on(&sandbox, &at, closed, pull_out, connect).await;
+                    }
+                    "stream" => one_stream_goes_on(&sandbox, &disk).await,
+                    "items" => items_go_on(&sandbox, &at, open, pull_out, connect).await,
+                    _ => stopped_items_go_on(&sandbox, &at, pull_out, connect).await,
+                }
             }
         }
     }

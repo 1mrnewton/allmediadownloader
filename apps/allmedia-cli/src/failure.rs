@@ -35,20 +35,24 @@ pub(crate) enum Left {
     Nothing,
     /// What was saved is there.
     There,
-    /// Something was saved, and its folder isn't there now. Nobody can tell
-    /// whether it was deleted or is on a disk that is not connected.
+    /// Something was saved, and its folder isn't there now, or is another one
+    /// ([`gone`]). Nobody can tell whether it was deleted or is on a disk
+    /// that is not connected.
     Away,
 }
 
 impl Left {
     /// `folder` is where the file of `job` goes.
     pub(crate) fn of(job: &JobView, folder: &Path) -> Self {
+        let is_dir = folder.is_dir();
         if saved(job) == 0 {
             Self::Nothing
-        } else if !folder.is_dir() {
-            Self::Away
-        } else if has_data(job) {
+        } else if is_dir && has_data(job) {
             Self::There
+        // The core has looked when the download ended. If it was away then,
+        // a folder that is there now says nothing about it.
+        } else if !is_dir || job.downloaded == 0 {
+            Self::Away
         } else {
             Self::Nothing
         }
@@ -66,9 +70,30 @@ pub(crate) fn saved(job: &JobView) -> u64 {
 /// What to do when a folder with something in it is gone.
 pub(crate) const COMES_BACK: &str = "Connect its disk again, or put the folder back";
 
+/// Names a folder that is gone with what was in it, to go behind an article.
+/// There can be another one by now: the download of another item has made it,
+/// or the disk that is gone was connected at one that stays.
+pub(crate) fn gone(folder: &Path) -> String {
+    let shown = folder.display();
+    match folder.is_dir() {
+        false => format!("folder {shown} is gone"),
+        true => format!("folder {shown} is gone, and another one is in its place"),
+    }
+}
+
+/// What to say of a `job` that is [`Left::Away`] and has ended for another
+/// reason than that.
+pub(crate) fn away(job: &JobView, folder: &Path, unsaved: Option<&str>) -> String {
+    let next = was_in_it(job, unsaved);
+    match folder.is_dir() {
+        false => format!("The folder {} isn't there now. {next}", folder.display()),
+        true => format!("The {}. {next}", gone(folder)),
+    }
+}
+
 /// What becomes of the saved part of `job` when it is [`Left::Away`]. Goes
 /// behind words that name the folder.
-pub(crate) fn away(job: &JobView, unsaved: Option<&str>) -> String {
+fn was_in_it(job: &JobView, unsaved: Option<&str>) -> String {
     let saved = ui::of_total(saved(job), Size::of(job));
     match unsaved {
         None => format!(
@@ -125,12 +150,16 @@ pub(crate) fn explain(
         return failed(format!("this link holds {holds}"), Some(next.into()), false);
     }
     let left = Left::of(job, folder);
-    let shown = folder.display();
     // The core gives a job its place when the folder is there, or was made.
     let was_there = job.dest.is_some();
-    if kind == Some(FailureKind::Disk) && was_there && !folder.is_dir() {
+    // One that is in its place can have a trouble of its own.
+    let is_gone = match job.details.facts.disk {
+        Some(DiskProblem::Full { .. } | DiskProblem::NoPermission) => !folder.is_dir(),
+        _ => !folder.is_dir() || left == Left::Away,
+    };
+    if kind == Some(FailureKind::Disk) && was_there && is_gone {
         let next = match left {
-            Left::Away => away(job, unsaved),
+            Left::Away => was_in_it(job, unsaved),
             // Nothing that was downloaded could be used again, wherever the
             // folder is: a server without ranges, say. The record stays all
             // the same. It names the partial file, which the next run takes
@@ -139,7 +168,7 @@ pub(crate) fn explain(
                   If the folder is on a disk that is not connected, connect that first."
                 .into(),
         };
-        return failed(format!("the folder {shown} is gone"), Some(next), true);
+        return failed(format!("the {}", gone(folder)), Some(next), true);
     }
     let why = match kind {
         Some(FailureKind::Disk) => disk(job, reason, folder),
@@ -152,11 +181,7 @@ pub(crate) fn explain(
     }
     match left {
         Left::There => {}
-        Left::Away => {
-            let next = away(job, unsaved);
-            let next = format!("The folder {shown} isn't there now. {next}");
-            return failed(why, Some(next), true);
-        }
+        Left::Away => return failed(why, Some(away(job, folder, unsaved)), true),
         Left::Nothing => {
             let next = had_data
                 .then(|| "Nothing could be kept, so the same command starts over.".to_owned());
@@ -429,6 +454,33 @@ mod tests {
         assert_eq!(Left::of(&job, &folder), Left::There);
         fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
         fs::remove_file(folder.join("a.bin.amdpart")).unwrap();
+        // The core has not found it either, and the folder can be another's.
+        assert_eq!(Left::of(&job, &folder), Left::Away);
+        let failed = explain(&job, "x", true, &folder, None);
+        assert!(failed.keep);
+        let words = failed.stop.words().unwrap();
+        let shown = folder.display();
+        assert_eq!(
+            words.why,
+            format!("the folder {shown} is gone, and another one is in its place")
+        );
+        let next = words.next.as_deref().unwrap();
+        assert!(
+            next.contains(" was in it. Connect its disk again"),
+            "{next}"
+        );
+        // That one may have a trouble of its own.
+        job.details.facts.disk = Some(DiskProblem::Full { room: None });
+        let failed = explain(&job, "x", true, &folder, None);
+        assert!(failed.keep);
+        let words = failed.stop.words().unwrap();
+        assert!(words.why.contains(" full"), "{}", words.why);
+        let next = words.next.as_deref().unwrap();
+        let start = format!("The folder {shown} is gone, and another one is in its place. ");
+        assert!(next.starts_with(&start), "{next}");
+        // The core has found it, and it was deleted since.
+        job.downloaded = KIB;
+        job.details.out_of_reach = None;
         assert_eq!(Left::of(&job, &folder), Left::Nothing);
         fs::remove_dir(&folder).unwrap();
         assert_eq!(Left::of(&job, &folder), Left::Away);

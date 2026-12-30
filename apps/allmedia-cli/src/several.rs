@@ -563,16 +563,15 @@ impl<'a, 'f> Several<'a, 'f> {
             self.session.say(format_args!("Not begun: {waiting}"));
         }
         let folder = self.command.dest.folder();
-        let is_folder_gone = has_begun && !folder.is_dir();
+        let is_folder_gone = is_folder_gone(&rows, folder);
         let has_some = rows.iter().any(|row| row.has_some(folder));
-        let shown = folder.display();
         let next = match self.session.unsaved() {
             _ if !keep && !has_begun => "Cancelled before anything was downloaded.".to_owned(),
             _ if is_folder_gone && !has_some => format!("Stopped. {}", folder_is_gone(folder)),
             _ if !keep => "Stopped. Nothing could be kept, so the next run starts over.".to_owned(),
             Some(why) => {
                 let gone = match is_folder_gone {
-                    true => format!("The folder {shown} is gone. "),
+                    true => format!("The {}. ", failure::gone(folder)),
                     false => String::new(),
                 };
                 format!("{gone}The progress couldn't be saved: {why}. The next run may start over.")
@@ -628,9 +627,8 @@ impl<'a, 'f> Several<'a, 'f> {
             ));
         } else if !is_useless {
             let folder = self.command.dest.folder();
-            let was_there = rows.iter().any(Row::has_begun);
             let has_some = rows.iter().any(|row| row.has_some(folder));
-            stop = stop.with_next(match was_there && !folder.is_dir() {
+            stop = stop.with_next(match is_folder_gone(&rows, folder) {
                 true if has_some => folder_may_come_back(folder),
                 true => folder_is_gone(folder),
                 false => "The same command tries again what failed, and only that.".to_owned(),
@@ -753,12 +751,21 @@ fn is_gone(file: &Path) -> bool {
     found.is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
+/// Whether what the `rows` have written is not where it was. The next of them
+/// can have made the `folder` again.
+fn is_folder_gone(rows: &[Row], folder: &Path) -> bool {
+    match folder.is_dir() {
+        false => rows.iter().any(Row::has_begun),
+        true => (rows.iter()).any(|row| Left::of(&row.job, folder) == Left::Away),
+    }
+}
+
 /// What to say when the folder went away, and files that are complete, or
 /// enough of one, with it. Without any see [`folder_is_gone`].
 fn folder_may_come_back(folder: &Path) -> String {
     format!(
-        "The folder {} is gone. {COMES_BACK}, and the same command goes on with what is in it.",
-        folder.display()
+        "The {}. {COMES_BACK}, and the same command goes on with what is in it.",
+        failure::gone(folder)
     )
 }
 
