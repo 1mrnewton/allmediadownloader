@@ -544,10 +544,10 @@ fn no_picture_comes_out_in_part_before_a_clip_with_its_own_count() {
             let whole: HashSet<_> = whole.video().samples.iter().map(|s| &s.payload).collect();
             let last = clip.0.last().expect("a piece");
             for cut in 3..last.len() / ts::PACKET {
-                // The count goes to 16, so it can't tell of so many.
-                let lost = ts::packets_of(last)[cut..].iter();
-                let lost = lost.filter(|packet| pid(packet.as_slice()) == ts::PICTURE);
-                if lost.count() % 16 == 0 {
+                // The new count is zero, which may be the next by chance.
+                let kept = ts::packets_of(last)[..cut].iter().rev();
+                let mut kept = kept.filter(|packet| pid(packet.as_slice()) == ts::PICTURE);
+                if kept.next().is_some_and(|packet| packet[3] & 0x0F == 15) {
                     continue;
                 }
                 let mut first = clip.clone();
