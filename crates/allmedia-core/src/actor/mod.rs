@@ -136,6 +136,8 @@ struct Entry {
     /// What `rec.resume` says is on disk. The list of jobs is told often, and
     /// the text is not read again for it.
     ranges: Option<Arc<[JobRange]>>,
+    /// See [`JobDetails::total_is_estimate`]: from there too.
+    is_estimated: bool,
     /// What there is to choose, while the job waits for that choice.
     offer: Offer,
     /// How its torrent was doing a moment ago, if it runs.
@@ -176,6 +178,7 @@ impl Entry {
             rec,
             meta,
             ranges: None,
+            is_estimated: false,
             offer: Offer::default(),
             torrent: None,
             run: None,
@@ -191,14 +194,17 @@ impl Entry {
             is_told: true,
             row: OfJob::default(),
         };
-        entry.read_ranges();
+        entry.read_saved();
         entry
     }
 
     /// After every change of `rec.resume`.
-    fn read_ranges(&mut self) {
-        let saved = || Saved::read(self.rec.resume.as_deref()?).ok()?.ranges();
-        share(&mut self.ranges, saved());
+    fn read_saved(&mut self) {
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
+        let saved = saved();
+        let saved = saved.as_ref();
+        share(&mut self.ranges, saved.and_then(Saved::ranges));
+        self.is_estimated = saved.is_some_and(Saved::is_estimated);
     }
 
     /// See [`JobDetails::ranges`]. What was saved can be away with its disk,
@@ -1107,6 +1113,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
             waits_for_network: entry.waits_for_network(),
             out_of_reach: entry.out_of_reach(),
             ranges: entry.ranges(),
+            total_is_estimate: entry.is_estimated,
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             folder: Some(entry.folder().to_owned()),

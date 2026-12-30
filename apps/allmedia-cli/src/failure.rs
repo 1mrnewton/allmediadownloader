@@ -298,7 +298,10 @@ fn disk(job: &JobView, reason: &str, folder: &Path) -> String {
             ),
             missing => {
                 // Nobody knows the size of a stream before it is there.
-                let about = if ui::may_be_stream(job) { "about " } else { "" };
+                let about = match job.details.total_is_estimate {
+                    true => "about ",
+                    false => "",
+                };
                 format!(
                     "not enough space on the disk with {shown}: {about}{} needed, {free} free; \
                      free up {about}{} and try again",
@@ -572,7 +575,7 @@ mod tests {
         let start = "not enough space on the disk with /no/such/folder: 4096 TB needed, ";
         assert!(words.starts_with(start), "{words}");
         // A stream needs it twice.
-        job.details.site = Some("generic".into());
+        job.details.total_is_estimate = true;
         let words = disk(&job, reason, folder);
         assert!(words.contains(": about 8192 TB needed, "), "{words}");
         assert!(words.contains("; free up about 8"), "{words}");

@@ -342,7 +342,7 @@ impl Actor {
             entry.meta.part = None;
         }
         let had_parts = old.is_some() && entry.rec.resume.take().is_some();
-        entry.read_ranges();
+        entry.read_saved();
         self.save_meta(id).await;
         if let Some(old) = old.filter(|_| had_parts) {
             self.save(id, Part::Progress).await;
@@ -539,7 +539,7 @@ impl Actor {
             entry.rec.total = entry.rec.total.or(total);
             entry.rec.downloaded = saved.downloaded();
             entry.rec.resume = json;
-            entry.read_ranges();
+            entry.read_saved();
             self.save(id, Part::Progress).await;
         }
     }

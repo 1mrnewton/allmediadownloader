@@ -566,7 +566,7 @@ impl Actor {
             entry.rec.downloaded = 0;
             entry.rec.resume = None;
             entry.rec.total = entry.rec.total.filter(|_| !has_parts);
-            entry.read_ranges();
+            entry.read_saved();
             self.save(id, Part::Progress).await;
         }
         if has_parts {
@@ -728,6 +728,12 @@ impl Actor {
                 Phase::Probing | Phase::Starting => None,
             }
             .or(entry.rec.total);
+            // Also of one that has ended with nothing, because the disk has no
+            // room for it.
+            let is_estimated = match &run.phase {
+                Phase::Downloading(control) => control.saved().is_some_and(|s| s.is_estimated()),
+                Phase::Probing | Phase::Starting => false,
+            };
             // `None`: what was saved before still counts.
             let (update, end) = match result {
                 Ok(Ended::Completed { bytes, .. }) => {
@@ -798,7 +804,8 @@ impl Actor {
             entry.rec.total = update.total;
             entry.rec.downloaded = update.downloaded;
             entry.rec.resume = update.resume;
-            entry.read_ranges();
+            entry.read_saved();
+            entry.is_estimated |= is_estimated;
             if end == Ok(JobState::Completed) {
                 entry.meta.part = None;
                 entry.meta.file = entry.rec.dest.as_deref().and_then(FileMark::at);

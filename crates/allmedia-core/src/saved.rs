@@ -325,6 +325,14 @@ impl Saved {
         }
     }
 
+    /// Whether the size of the download is worked out, and not known.
+    pub(crate) fn is_estimated(&self) -> bool {
+        match self {
+            Self::File(_) => false,
+            Self::Parts(record) => record.is_estimated(),
+        }
+    }
+
     /// The size of the whole download, if this says so for certain.
     pub(crate) fn total(&self) -> Option<u64> {
         match self {
@@ -348,6 +356,7 @@ mod tests {
         let saved = Saved::read(file).unwrap();
         assert!(matches!(saved, Saved::File(_)), "{saved:?}");
         assert_eq!((saved.downloaded(), saved.total()), (40, Some(100)));
+        assert!(!saved.is_estimated());
         assert_eq!(Saved::read(&saved.to_json().unwrap()).unwrap(), saved);
 
         let parts = r#"{"assembly":{"version":1,"parts":[

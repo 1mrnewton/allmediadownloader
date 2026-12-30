@@ -120,6 +120,21 @@ impl ResumeRecord {
         Some((total, all.iter().any(|part| part.estimated)))
     }
 
+    /// Whether the size of the whole is an estimate, also when nobody has made
+    /// one yet: that of a stream is until all of it is there.
+    pub fn is_estimated(&self) -> bool {
+        let parts = self
+            .parts
+            .iter()
+            .flatten()
+            .zip(self.resting().into_iter().flatten());
+        let is_estimate = |(part, now): (&PartRecord, PartProgress)| {
+            let is_new = part.saved == Saved::Nothing && part.shape.starts_with(STREAM);
+            now.estimated || is_new
+        };
+        parts.into_iter().any(is_estimate)
+    }
+
     fn resting(&self) -> Option<Vec<PartProgress>> {
         let progress = |part: &PartRecord| {
             let is_stream = part.shape.starts_with(STREAM);
@@ -290,6 +305,26 @@ mod tests {
         assert_eq!(read.clone().into_parts(&shapes[..2]), None);
         let other = ["file VP9", "stream AAC", "file AAC"].map(String::from);
         assert_eq!(read.into_parts(&other), None);
+    }
+
+    #[test]
+    fn the_size_is_an_estimate_while_a_stream_is_not_complete() {
+        assert!(record().is_estimated());
+        // Files have a size.
+        let mut files = record();
+        if let Some(parts) = &mut files.parts {
+            parts.remove(1);
+        }
+        assert!(!files.is_estimated());
+        // Nobody has asked for the last one yet.
+        for (shape, is_estimated) in [("file AAC", false), ("stream AAC", true)] {
+            if let Some(part) = files.parts.as_mut().and_then(|parts| parts.last_mut()) {
+                part.saved = Saved::Nothing;
+                part.shape = shape.into();
+            }
+            assert_eq!(files.is_estimated(), is_estimated);
+        }
+        assert!(!ResumeRecord { parts: None }.is_estimated());
     }
 
     #[test]

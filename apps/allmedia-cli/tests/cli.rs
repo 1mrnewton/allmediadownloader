@@ -2526,8 +2526,7 @@ mod interrupted {
                 .err
                 .split_once(&format!("Item {item}: stopped at "))
                 .unwrap();
-            // The record of a file that is away doesn't say that it is no stream.
-            let (_, end) = end.split_once(" of about 4.00 MB\n").unwrap();
+            let (_, end) = end.split_once(" of 4.00 MB\n").unwrap();
             let next = format!(
                 "Not begun: {not_begun}\nStopped. The folder {shown} is gone. \
                  Connect its disk again, "

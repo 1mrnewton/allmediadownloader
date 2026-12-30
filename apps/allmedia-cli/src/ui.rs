@@ -60,13 +60,13 @@ pub(crate) enum Size {
 impl Size {
     /// The size of `job`, which is not running, or at its start.
     pub(crate) fn of(job: &JobView) -> Self {
-        let has_begun = job.downloaded > 0 || job.details.out_of_reach.is_some();
-        let is_guess = has_begun && may_be_stream(job) && job.state != JobState::Completed;
+        let is_guess = job.details.total_is_estimate && job.state != JobState::Completed;
         Self::new(job.total, is_guess)
     }
 
+    /// There are ranges for what there is of a file, and none for a stream.
     fn of_running(p: &JobProgress) -> Self {
-        // Before the server has answered, a file has no ranges either.
+        // Before the server has answered, a file has none either.
         let has_begun = p.downloaded > 0 || p.connections > 0;
         let has_all = p.total == Some(p.downloaded);
         Self::new(p.total, has_begun && p.ranges.is_none() && !has_all)
@@ -79,12 +79,6 @@ impl Size {
             Some(size) => Self::Exact(size),
         }
     }
-}
-
-/// The core has ranges for what it has of a file, and none for a stream. A
-/// link straight to a file is never one.
-pub(crate) fn may_be_stream(job: &JobView) -> bool {
-    job.details.site.is_some() && job.details.ranges.is_none()
 }
 
 impl Display for Size {
@@ -416,13 +410,11 @@ mod tests {
             created_at: 0,
             details: allmedia_core::JobDetails::default(),
         };
-        assert_eq!(Size::of(&job), Size::Exact(4096), "a link to a file");
         job.details.site = Some("generic".into());
+        assert_eq!(Size::of(&job), Size::Exact(4096), "a file of a site");
+        job.details.total_is_estimate = true;
         assert_eq!(Size::of(&job), Size::About(4096));
         assert_eq!(of_total(1024, Size::of(&job)), "1.00 KB of about 4.00 KB");
-        job.details.ranges = Some([].into());
-        assert_eq!(Size::of(&job), Size::Exact(4096), "a file of a site");
-        job.details.ranges = None;
         job.state = JobState::Completed;
         assert_eq!(Size::of(&job), Size::Exact(4096));
         job.total = None;

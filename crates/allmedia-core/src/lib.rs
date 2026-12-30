@@ -725,6 +725,10 @@ pub struct JobDetails {
     /// [`JobProgress::ranges`]. `None` for a stream, whose size is not known
     /// before its end, for a job that has not begun, and for a complete one.
     pub ranges: Option<Arc<[JobRange]>>,
+    /// [`JobView::total`] is worked out, and not known: that of a stream is
+    /// until all of it is there. As the last try has found it, so `false` for
+    /// a job that has not begun.
+    pub total_is_estimate: bool,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
