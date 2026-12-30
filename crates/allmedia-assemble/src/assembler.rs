@@ -34,7 +34,7 @@ use crate::{
 /// and the media backends.
 #[derive(Clone)]
 pub struct Assembler {
-    engine: Engine,
+    pub(crate) engine: Engine,
     net: Net,
     router: Arc<MediaRouter>,
 }

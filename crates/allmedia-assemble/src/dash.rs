@@ -11,8 +11,8 @@ use std::{
 
 use allmedia_net::Net;
 use allmedia_stream::{
-    BoxFuture, FetchOptions, Fetched, StreamError, StreamRequest,
-    dash::{DashManifest, fetch_from},
+    BoxFuture, FetchOptions, Fetched, Held, StreamError, StreamRequest,
+    dash::{DashManifest, fetch_from, holds},
 };
 
 use crate::{
@@ -197,6 +197,18 @@ impl StreamFetch for DashTrack {
 
     fn refresh(&self) -> BoxFuture<'_, Result<(), StreamError>> {
         Box::pin(self.stream.look_up(self.turn.load(Ordering::Relaxed)))
+    }
+
+    fn holds<'a>(
+        &'a self,
+        folder: &'a Path,
+        options: FetchOptions,
+    ) -> BoxFuture<'a, Result<Held, StreamError>> {
+        Box::pin(async move {
+            let (request, manifest) = self.stream.read(&options, &self.turn).await?;
+            let net = &self.stream.net;
+            holds(net, &request, &manifest, &self.id, folder, &options).await
+        })
     }
 }
 
