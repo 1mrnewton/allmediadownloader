@@ -264,10 +264,9 @@ async fn a_linked_stream_of_only_pictures_or_only_sound_is_taken_as_it_is() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_pair_goes_on_after_a_restart() {
-    // With more, one that is done takes over a piece of what another has
-    // asked for already.
-    let one = |cfg: &mut CoreConfig| cfg.connections = Some(1);
-    let mut s = Setup::new("parts-resume", one).await;
+    // One for the picture, which is held, and one for the sound beside it.
+    let two = |cfg: &mut CoreConfig| cfg.connections = Some(2);
+    let mut s = Setup::new("parts-resume", two).await;
     let id = s.half_way().await;
     s.core.pause(id).await.unwrap();
     let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
@@ -288,17 +287,25 @@ async fn a_paused_pair_goes_on_after_a_restart() {
     s.core.resume(id).await.unwrap();
     s.is_all_there_is(id, &joined()).await;
 
-    // The sound was complete, and of the video only the rest came.
+    // The sound was complete, and nothing was asked for again of what was
+    // there of the video. How it came is not said: the picture has both
+    // connections if the sound was there before it began.
     assert_eq!(s.requests_to(SOUND), sound_before);
-    let had = paused.downloaded - sound as u64;
-    let rest = LONG as u64 - had;
-    assert_eq!(
-        ranges_since(&s.server, from),
-        [format!("bytes={had}-{}", LONG - 1)]
-    );
-    // One byte more: the probe.
+    let had = paused.details.ranges.expect("what is there");
+    let asked = ranges_since(&s.server, from);
+    let first = |range: &String| {
+        let (first, _) = range.strip_prefix("bytes=")?.split_once('-')?;
+        first.parse::<u64>().ok()
+    };
+    assert!(!asked.is_empty());
+    for range in &asked {
+        let first = first(range).unwrap();
+        let is_there = had.iter().any(|h| (h.start..h.end).contains(&first));
+        assert!(!is_there, "{range} of {had:?}");
+    }
+    let rest = LONG as u64 - (paused.downloaded - sound as u64);
     let served = s.server.state.bytes_served_on(VIDEO) - video_before;
-    assert!((rest..=rest + 1).contains(&served), "{served} of {rest}");
+    assert!(served >= rest, "{served} of {rest}");
     s.core.shutdown().await.unwrap();
 }
 
