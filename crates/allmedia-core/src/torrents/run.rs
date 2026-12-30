@@ -799,7 +799,18 @@ impl Saver {
 /// the disk does not take them, the state before this one stays.
 pub(crate) async fn keep_state(kept: &Kept, id: JobId, state: Vec<u8>, storage: &Arc<DiskStorage>) {
     let disk = storage.clone();
-    match blocking(move || disk.sync()).await {
+    #[cfg(test)]
+    let flushes = kept.file_flushes.clone();
+    let flush = move || {
+        #[cfg(test)]
+        let mut flushes = flushes.blocking_lock();
+        #[cfg(test)]
+        {
+            *flushes += 1;
+        }
+        disk.sync()
+    };
+    match blocking(flush).await {
         Ok(Ok(())) => kept.keep_resume(id, state).await,
         Ok(Err(e)) => warn!(%id, "the state of the torrent isn't saved: {e}"),
         // That has been told.

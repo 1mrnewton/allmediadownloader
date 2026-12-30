@@ -54,6 +54,10 @@ pub(crate) struct Kept {
     /// How often the disk was waited for.
     #[cfg(test)]
     pub(crate) flushes: Arc<std::sync::atomic::AtomicUsize>,
+    /// How often the files of a torrent were flushed to save its state. Who
+    /// holds the lock holds the next flush up.
+    #[cfg(test)]
+    pub(crate) file_flushes: Arc<tokio::sync::Mutex<usize>>,
 }
 
 #[derive(Debug)]
@@ -73,6 +77,8 @@ impl Kept {
             unsafe_notes: Arc::default(),
             #[cfg(test)]
             flushes: Arc::default(),
+            #[cfg(test)]
+            file_flushes: Arc::default(),
         }
     }
 

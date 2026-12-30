@@ -10,7 +10,7 @@ use allmedia_settings::Limit;
 use allmedia_torrent::{
     bencode::Item,
     peer::Block,
-    session::{Session, SessionConfig, TorrentRequest},
+    session::{Session, SessionConfig, TorrentRequest, storage_state},
     storage::{DiskStorage, Selection, Storage},
 };
 use tokio::sync::broadcast;
@@ -472,6 +472,8 @@ async fn the_disk_is_not_waited_for_once_for_each_file() {
     let (sender, mut events) = broadcast::channel(1024);
     let mut actor = Actor::load(wants_it, sender).await.unwrap();
     let kept = actor.torrents.hub.kept.clone();
+    // The disk takes as long to flush the files as the test wants it to.
+    let file_flushes = kept.file_flushes.clone().lock_owned().await;
     let magnet = torrent.magnet().with_peer(&address.to_string());
     let since = Instant::now();
     let id = actor
@@ -487,17 +489,43 @@ async fn the_disk_is_not_waited_for_once_for_each_file() {
         }
         _ => false,
     };
-    loop {
-        match events.recv().await {
-            Ok(event) if is_done(&event) => break,
-            Err(broadcast::error::RecvError::Closed) => panic!("it has ended"),
-            _ => {}
+    let done = async {
+        loop {
+            match events.recv().await {
+                Ok(event) if is_done(&event) => break,
+                Err(broadcast::error::RecvError::Closed) => panic!("it has ended"),
+                _ => {}
+            }
         }
-    }
-    let (reply, ended) = oneshot::channel();
+    };
+    let long = Duration::from_secs(60);
+    let done = tokio::time::timeout(long, done).await;
+    done.expect("it is complete before the files are flushed");
+    assert_eq!(*file_flushes, 0);
+    // Nor does one who wants other files wait for that.
+    let (reply, answer) = oneshot::channel();
+    let files = vec![(0, FilePriority::High)];
+    let choice = Command::Torrent(TorrentCommand::SetFiles(id, files, reply));
+    assert!(commands.send(choice).is_ok());
+    let answer = tokio::time::timeout(long, answer).await;
+    answer.expect("the files are chosen").unwrap().unwrap();
+    assert_eq!(*file_flushes, 0);
+
+    // The end does: the last state is not to be followed by an older one.
+    let (reply, mut ended) = oneshot::channel();
     assert!(commands.send(Command::Shutdown(reply)).is_ok());
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut ended).await;
+    assert!(early.is_err(), "it has ended while a state was being saved");
+    drop(file_flushes);
     ended.await.unwrap().unwrap();
     running.await.unwrap();
+    let file_flushes = *kept.file_flushes.lock().await;
+    assert!((1..=2).contains(&file_flushes), "{file_flushes}");
+    let saved = kept.resume(id).await;
+    let storage = DiskStorage::open(&downloads, torrent.info(), Selection::all()).unwrap();
+    let state = storage_state(&saved, torrent.info_hash()).unwrap();
+    let had = storage.had(&state).unwrap();
+    assert_eq!(had.count() as usize, torrent.info().piece_count());
 
     // Each second, at the end, and for the lists at the beginning.
     let flushes = kept.flushes.load(Ordering::Relaxed) as u64;
