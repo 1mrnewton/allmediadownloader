@@ -16,7 +16,7 @@
 # compiler: in its place an empty library is made, which is enough to check
 # what is written in Rust.
 #
-# It takes a few minutes and 6 GB in target/check-systems, which it deletes in
+# It takes a few minutes and 3 GB in target/check-systems, which it deletes in
 # the end. KEEP=1 keeps the folder, and the next run is quick. The words of
 # the compiler are in target/logs.
 set -eu
@@ -38,7 +38,9 @@ has() {
 
 quiet_cargo() {
     # As in CI, a warning is an error. The crates of others are not asked.
-    RUSTFLAGS='-D warnings' nice -n 10 cargo "$@" --locked --target-dir "$folder"
+    # Without what cargo keeps for the next build it takes less of the disk.
+    RUSTFLAGS='-D warnings' CARGO_INCREMENTAL=0 \
+        nice -n 10 cargo "$@" --locked --target-dir "$folder"
 }
 
 # Ends it if the disk gets full.
