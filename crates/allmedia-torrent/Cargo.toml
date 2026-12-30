@@ -36,7 +36,9 @@ tokio = { workspace = true, optional = true, features = ["io-util", "net"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "net"] }
+# `test-util` stops the runtime's clock, so that a test about how long a silent
+# tracker gets does not depend on how fast the machine is.
+tokio = { workspace = true, features = ["io-util", "net", "test-util"] }
 
 [[test]]
 name = "tracker_net"
