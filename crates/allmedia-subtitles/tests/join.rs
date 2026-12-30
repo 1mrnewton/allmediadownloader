@@ -643,6 +643,89 @@ fn an_error_says_which_piece_and_where() {
     assert_eq!((place.piece, place.at), (Some(0), At::Line(6)));
 }
 
+/// A piece of two fragments that ends too early is no complete piece, wherever
+/// it ends. Only between two boxes it cannot be seen.
+#[test]
+fn a_piece_that_is_cut_off() {
+    let init = Mp4Track::read(&mp4::init(b"wvtt", 1000)).unwrap();
+    let one = |start, words: &str| mp4::piece(start, &[(1000, mp4::wvtt(&[words.to_owned()]))]);
+    let read = |piece: &[u8]| {
+        let mut joiner = Joiner::new(Clock::Stream { first_picture: 0 });
+        joiner.push_mp4(&init, piece, 0)?;
+        let subtitles = joiner.finish();
+        Ok::<_, allmedia_subtitles::Error>((show(&subtitles.track), subtitles.left_out))
+    };
+    let (first, second) = (one(0, "a"), one(1000, "b"));
+    let whole = [first.clone(), second].concat();
+    // Where the boxes of the piece begin and end.
+    let mut borders = vec![0];
+    while let Some(size) = whole[borders[borders.len() - 1]..].first_chunk() {
+        borders.push(borders[borders.len() - 1] + u32::from_be_bytes(*size) as usize);
+    }
+    assert_eq!(borders.len(), 7);
+    let a = || vec!["0-1000 a".to_owned()];
+    for end in 0..=whole.len() {
+        let result = read(&whole[..end]);
+        match borders.iter().position(|border| *border == end) {
+            // Nothing, or the box in front of the first fragment.
+            Some(0 | 1) => assert!(result.is_err()),
+            // The samples of a fragment are missing, and that is counted.
+            Some(2) => assert_eq!(result.unwrap(), (vec![], 1)),
+            Some(3 | 4) => assert_eq!(result.unwrap(), (a(), 0)),
+            Some(5) => assert_eq!(result.unwrap(), (a(), 1)),
+            Some(_) => {
+                let both = vec!["0-1000 a".to_owned(), "1000-2000 b".to_owned()];
+                assert_eq!(result.unwrap(), (both, 0));
+            }
+            None => {
+                let error = result.unwrap_err();
+                assert!(matches!(error.kind, ErrorKind::InvalidMp4(_)), "{error}");
+                if end > first.len() {
+                    let begins = borders.iter().rfind(|border| **border < end).unwrap();
+                    assert_eq!(
+                        error.to_string(),
+                        format!("piece 0, byte {begins}: not readable as MP4: a box is cut off")
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A box that says it is longer than what it is in.
+#[test]
+fn a_box_that_does_not_fit() {
+    let init = mp4::init(b"wvtt", 1000);
+    let track = Mp4Track::read(&init).unwrap();
+    let piece = mp4::piece(0, &[(1000, mp4::wvtt(&["a".to_owned(), "b".to_owned()]))]);
+    let longer = |file: &[u8], kind: &[u8; 4]| {
+        let mut file = file.to_vec();
+        let at = file.windows(4).position(|name| name == kind).unwrap() - 4;
+        file[at + 3] += 4;
+        (file, at)
+    };
+    for kind in [b"traf", b"tfhd", b"tfdt", b"trun", b"mdat"] {
+        let (piece, _) = longer(&piece, kind);
+        let mut joiner = Joiner::new(Clock::Piece);
+        let error = joiner.push_mp4(&track, &piece, 0).unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::InvalidMp4(_)), "{error}");
+        if matches!(kind, b"trun" | b"mdat") {
+            assert!(error.to_string().ends_with("a box is cut off"), "{error}");
+        }
+    }
+    for kind in [b"trak", b"mvex"] {
+        assert!(Mp4Track::read(&longer(&init, kind).0).is_err());
+    }
+    // Inside a sample it is one cue that is damaged.
+    let (piece, at) = longer(&piece, b"payl");
+    let mut joiner = Joiner::new(Clock::Piece);
+    joiner.push_mp4(&track, &piece, 0).unwrap();
+    let subtitles = joiner.finish();
+    assert_eq!(show(&subtitles.track), ["0-1000 b"]);
+    assert_eq!(subtitles.left_out, 1);
+    assert_eq!(subtitles.first_left_out.unwrap().at, At::Byte(at));
+}
+
 #[test]
 fn initialization_sections() {
     for kind in [b"wvtt", b"stpp"] {

@@ -141,8 +141,10 @@ This is every refusal:
 
 - **Something else**: a text that does not begin with `WEBVTT`; one that has
   words but no line with two times, read as SRT; one whose first element is not
-  `tt`; MP4 without a `moov` or `moof` box, with boxes that are cut off, or
-  with samples that are larger than the piece.
+  `tt`; MP4 without a `moov` or `moof` box, with samples that are larger than
+  the piece, or with a box that does not fit into what it is in. So a piece
+  whose download broke off is refused, unless it ends exactly between two
+  boxes.
 - **`X-TIMESTAMP-MAP`** that cannot be read, when the clock is `Hls`.
 - **Other tracks**: an initialization section with another kind of track, or
   an encrypted one.
@@ -151,7 +153,8 @@ This is every refusal:
 A cue is left out and counted when its times cannot be read or are in the
 wrong order, when a tag with its times is broken, when it is cut off, and in a
 TTML file when nothing says when it ends. Words in a WebVTT file that belong
-to no cue count too.
+to no cue count too, and so does a sample that is not where the piece says it
+is.
 
 ## Limits
 

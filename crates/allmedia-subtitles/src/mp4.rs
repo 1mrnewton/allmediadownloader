@@ -18,6 +18,10 @@ pub struct Mp4Track {
     default_size: u32,
 }
 
+/// A box that is longer than what it is in: the file ends too early, or a size
+/// is wrong. How much is missing cannot be told, so it is no single cue.
+const CUT_OFF: ErrorKind = ErrorKind::InvalidMp4("a box is cut off");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
     WebVtt,
@@ -42,6 +46,10 @@ impl Mp4Track {
         let movie = whole
             .find(b"moov")
             .ok_or_else(|| refuse(0, ErrorKind::InvalidMp4("it has no moov box")))?;
+        // What the samples have in common may be in the part that is missing.
+        if let Some(at) = movie.cut_off() {
+            return Err(refuse(at, CUT_OFF));
+        }
         let mut other = None;
         for (kind, track) in movie.boxes() {
             if &kind != b"trak" {
@@ -97,7 +105,7 @@ impl Mp4Track {
     /// The samples of a piece, with their times on the clock of the track.
     ///
     /// A sample that lies outside the piece, or later than any time, is left
-    /// out.
+    /// out. A piece with a box that is cut off is refused.
     pub(crate) fn samples<'a>(
         &self,
         piece: &'a [u8],
@@ -137,10 +145,16 @@ impl Mp4Track {
                     samples.fragment(run, moof, data, &mut time, sink)?;
                 }
             }
+            if let Some(at) = fragment.cut_off() {
+                return Err(sink.error(At::Byte(at), CUT_OFF));
+            }
         }
         if !seen {
             let kind = ErrorKind::InvalidMp4("it has no moof box");
             return Err(sink.error(At::Byte(0), kind));
+        }
+        if let Some(at) = whole.cut_off() {
+            return Err(sink.error(At::Byte(at), CUT_OFF));
         }
         Ok(samples.list)
     }
@@ -243,6 +257,9 @@ impl Samples<'_, '_> {
             {
                 return damaged(run.start, sink, "a trun box is cut off");
             }
+        }
+        if let Some(at) = fragment.cut_off() {
+            return Err(sink.error(At::Byte(at), CUT_OFF));
         }
         Ok(())
     }
@@ -375,14 +392,18 @@ pub(crate) fn read_webvtt(sample: &Sample<'_>, sink: &mut Sink) -> Result<(), Er
         bytes: sample.data,
         start: sample.at,
     };
-    let mut boxes = whole.boxes();
-    for (kind, cue) in boxes.by_ref() {
+    for (kind, cue) in whole.boxes() {
         sink.step(8);
         // `vtte` says that there is nothing, `vtta` holds comments.
         if &kind != b"vttc" {
             continue;
         }
         let Some(words) = cue.find(b"payl") else {
+            // Without words there is nothing to show, unless they are what is
+            // cut off.
+            if let Some(at) = cue.cut_off() {
+                sink.leave_out(At::Byte(at));
+            }
             continue;
         };
         let at = At::Byte(words.start);
@@ -396,8 +417,8 @@ pub(crate) fn read_webvtt(sample: &Sample<'_>, sink: &mut Sink) -> Result<(), Er
         };
         sink.add(cue, at)?;
     }
-    if !boxes.rest.is_empty() {
-        sink.leave_out(At::Byte(sample.at));
+    if let Some(at) = whole.cut_off() {
+        sink.leave_out(At::Byte(at));
     }
     Ok(())
 }
@@ -421,6 +442,13 @@ impl<'a> Part<'a> {
         self.boxes()
             .find(|(kind, _)| kind == wanted)
             .map(|(_, content)| content)
+    }
+
+    /// Where the first box begins that does not fit, if there is one.
+    fn cut_off(self) -> Option<usize> {
+        let mut boxes = self.boxes();
+        boxes.by_ref().for_each(drop);
+        (!boxes.rest.is_empty()).then_some(boxes.start)
     }
 
     fn skip(&mut self, count: usize) -> Option<()> {
