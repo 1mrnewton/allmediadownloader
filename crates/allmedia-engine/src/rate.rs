@@ -25,10 +25,12 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use tokio::sync::Notify;
+// The clock of tokio is that of the system, but a test can stop it and set it
+// forward, and with it whoever waits here.
+use tokio::{sync::Notify, time::Instant};
 
 /// How often the parts are set again from what the shares used. Also the
 /// longest a waiting caller sleeps before it looks again, so a change is
