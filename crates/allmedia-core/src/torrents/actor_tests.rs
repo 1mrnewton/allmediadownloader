@@ -543,7 +543,8 @@ impl Unflushed {
         let state = storage_state(&saved, self.torrent.info_hash()).unwrap();
         let info = self.torrent.info();
         let storage = DiskStorage::open(&self.downloads, info, Selection::all()).unwrap();
-        storage.had(&state).unwrap().count() as usize
+        let since = storage.since(&state).unwrap().unwrap();
+        since.had().count() as usize
     }
 }
 

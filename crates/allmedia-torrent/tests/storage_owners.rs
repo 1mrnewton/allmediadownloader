@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use allmedia_torrent::peer::Block;
 use allmedia_torrent::storage::{DiskStorage, Error, Note, Owner, Owners, Selection, Storage};
-use support::{Folder, Torrent, check};
+use support::{Folder, Torrent, check, left_in_part};
 
 const KIB: usize = 1024;
 /// Whatever that is, it is not what the torrent has.
@@ -224,7 +224,7 @@ fn a_file_that_takes_the_place_of_the_torrents_is_not_written_to() {
     let state = storage.save_state().unwrap();
     let left = |saved: &[u8]| {
         let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([]));
-        storage.unwrap().left_in_part(saved).unwrap()
+        left_in_part(&storage.unwrap(), saved)
     };
     assert_eq!(left(&state), [0, 1, 2]);
 
@@ -276,6 +276,19 @@ fn what_somebody_has_put_into_an_empty_file_stays() {
     }
 }
 
+/// The files that are not as they were in this state. `None` if it is none.
+fn changed(storage: &DiskStorage, state: &[u8]) -> Option<Vec<usize>> {
+    let since = storage.since(state).unwrap()?;
+    let files = 0..storage.layout().file_count();
+    Some(files.filter(|file| since.is_changed(*file)).collect())
+}
+
+fn still_has(storage: &DiskStorage, state: &[u8], file: usize) -> bool {
+    let since = storage.since(state).unwrap().unwrap();
+    let still_has = since.still_has(file, |piece| storage.verify(piece));
+    still_has.unwrap()
+}
+
 #[test]
 fn a_file_that_has_changed_is_told_from_the_one_that_was_left() {
     let torrent = three();
@@ -288,8 +301,8 @@ fn a_file_that_has_changed_is_told_from_the_one_that_was_left() {
     let state = storage.save_state().unwrap();
     drop(storage);
     let plain = || DiskStorage::open(folder.root(), &torrent.info, Selection::only([])).unwrap();
-    assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![]));
-    assert_eq!(plain().changed_since(b"").unwrap(), None);
+    assert_eq!(changed(&plain(), &state), Some(vec![]));
+    assert_eq!(changed(&plain(), b""), None);
 
     // The same bytes, others in what was there, and one that is longer.
     let path = |name: &str| folder.root().join("t").join(name);
@@ -302,18 +315,17 @@ fn a_file_that_has_changed_is_told_from_the_one_that_was_left() {
         file.set_modified(later).unwrap();
     };
     change("a", &|_| ());
-    assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![0]));
-    let never = AtomicBool::new(false);
-    assert!(plain().still_has(&state, 0, &never).unwrap());
+    assert_eq!(changed(&plain(), &state), Some(vec![0]));
+    assert!(still_has(&plain(), &state, 0));
     change("b", &|content| content[0] ^= 1);
     change("c", &|content| content.push(0));
-    assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![0, 1, 2]));
+    assert_eq!(changed(&plain(), &state), Some(vec![0, 1, 2]));
     for file in [1, 2] {
-        assert!(!plain().still_has(&state, file, &never).unwrap());
+        assert!(!still_has(&plain(), &state, file));
     }
     // It has gone, which is no other file at its place.
     fs::remove_file(path("a")).unwrap();
-    assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![1, 2]));
+    assert_eq!(changed(&plain(), &state), Some(vec![1, 2]));
 }
 
 #[test]
@@ -337,28 +349,25 @@ fn a_file_that_was_written_over_is_told_from_the_one_that_was_left() {
     let mut spoilt = as_left.clone();
     spoilt[39 * KIB] ^= 1;
     let others = vec![7; right.len()];
-    for (content, still_has, has_some) in [
-        (&as_left, true, true),
-        (right, true, true),
-        (&edited, false, true),
-        (&spoilt, false, true),
-        (&others, false, false),
-        (&MINE.to_vec(), false, false),
+    for (content, is_the_same) in [
+        (&as_left, true),
+        (right, true),
+        (&edited, false),
+        (&spoilt, false),
+        (&others, false),
+        (&MINE.to_vec(), false),
     ] {
         // Into the same file: nothing but the bytes can tell.
         fs::write(&path, content).unwrap();
         let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([]));
         let storage = storage.unwrap();
-        let never = AtomicBool::new(false);
-        assert_eq!(storage.still_has(&state, 2, &never).unwrap(), still_has);
-        assert_eq!(storage.has_some_of(&state, 2, &never).unwrap(), has_some);
-        let ended = AtomicBool::new(true);
+        assert_eq!(still_has(&storage, &state, 2), is_the_same);
+        // What the caller can't say ends it.
         if content.len() == right.len() {
-            let result = storage.still_has(&state, 2, &ended);
+            let since = storage.since(&state).unwrap().unwrap();
+            let result = since.still_has(2, |_| Err(Error::Cancelled));
             assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         }
-        // Nothing was known of the file, or nothing at all.
-        assert!(storage.has_some_of(b"", 2, &never).unwrap());
     }
 }
 
@@ -415,7 +424,8 @@ fn a_piece_that_is_on_its_way_lacks_a_block() {
     assert!(before.verify(0).unwrap() && !before.verify(1).unwrap());
     let state = before.save_state().unwrap();
     fs::remove_file(path("a")).unwrap();
-    let had = storage().had(&state).unwrap();
-    assert!(had.get(0) && !had.get(1));
-    assert_eq!(storage().had(b""), None);
+    let storage = storage();
+    let since = storage.since(&state).unwrap().unwrap();
+    assert!(since.had().get(0) && !since.had().get(1));
+    assert!(storage.since(b"").unwrap().is_none());
 }
