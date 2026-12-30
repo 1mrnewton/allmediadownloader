@@ -11,6 +11,8 @@ use allmedia_stream::{PieceError, StreamError};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{error, warn};
 
+use crate::naming::as_user_sees;
+
 /// What the user reads when a download crashed. The details are in the log.
 pub(crate) const CRASHED: &str = "the app hit an internal error with this download; try again";
 
@@ -99,6 +101,22 @@ impl Failure {
             ..FailureFacts::default()
         };
         Self::new(FailureKind::Disk, message).with(facts)
+    }
+
+    /// The same for a file or a folder of a download that is made of parts.
+    /// A piece of a stream means nothing to the user, so its place is only in
+    /// the log.
+    fn disk_at(path: &Path, source: &io::Error) -> Self {
+        warn!("{}: {source}", path.display());
+        let place = as_user_sees(path).display();
+        let problem = DiskProblem::from(source);
+        let words = match problem {
+            DiskProblem::Full { .. } => format!(
+                "not enough space on the disk that {place} is on; free up some and try again"
+            ),
+            _ => format!("{place}: {source}"),
+        };
+        Self::disk(problem, words)
     }
 
     pub(crate) fn with(self, facts: FailureFacts) -> Self {
@@ -461,8 +479,13 @@ impl RunFailure {
         }
     }
 
-    /// The same with a better reason.
+    /// The same with a better reason. That the page has expired as well is
+    /// none: what is known about the answer to the link is worth more.
     pub(crate) fn because(self, why: Failure) -> Self {
+        let is_expired = |failure: &Failure| failure.kind == FailureKind::LinkExpired;
+        if is_expired(&self.failure) && is_expired(&why) && why.facts == FailureFacts::default() {
+            return self;
+        }
         Self::new(why, self.data)
     }
 }
@@ -710,7 +733,10 @@ impl From<StreamError> for Failure {
         let kind = match &e {
             // In the words the other ways to find these out have.
             StreamError::Drm { .. } => return ExtractError::Drm.into(),
-            StreamError::Expired { .. } => return EngineError::LinkExpired.into(),
+            StreamError::Expired { status, .. } => {
+                facts.status = (*status != 0).then_some(*status);
+                return Self::from(EngineError::LinkExpired).with(facts);
+            }
             // The words and the numbers a single file has for it.
             StreamError::NoRoom { needed, free } => {
                 let (needed, free) = (*needed, *free);
@@ -730,7 +756,7 @@ impl From<StreamError> for Failure {
                 facts = piece_facts(cause);
                 piece_kind(cause)
             }
-            StreamError::Io { source, .. } => return Self::disk(source.into(), e.to_string()),
+            StreamError::Io { path, source } => return Self::disk_at(path, source),
             StreamError::Busy { .. } => return Self::disk(DiskProblem::Other, e.to_string()),
             StreamError::NoSegments => FailureKind::NoMedia,
             // Well formed, and more than the app can do yet.
@@ -822,9 +848,10 @@ impl From<AssembleError> for Failure {
             | AssembleError::NotAWorkFolder { .. } => {
                 return Self::disk(DiskProblem::Other, e.to_string());
             }
-            AssembleError::Io { ref source, .. } => {
-                return Self::disk(source.into(), e.to_string());
-            }
+            AssembleError::Io {
+                ref path,
+                ref source,
+            } => return Self::disk_at(path, source),
             AssembleError::Unsupported(_) => FailureKind::Unsupported,
             AssembleError::OutOfStep { .. } => FailureKind::NeedsStreams,
             AssembleError::Invalid(_) => FailureKind::Internal,
@@ -844,9 +871,18 @@ fn crashed(e: &dyn Error) -> Failure {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use std::sync::Arc;
+
     use allmedia_extract::Elsewhere;
+    use allmedia_net::{Net, NetConfig};
+    use allmedia_store::JobId;
+    use allmedia_stream::{
+        BoxFuture, Decryptor, EncryptedPiece, FetchOptions, StreamRequest, aes::Aes128Error, fetch,
+    };
+    use allmedia_testkit::{Page, serve_pages};
 
     use super::*;
+    use crate::naming::work_path;
 
     fn url() -> Url {
         Url::parse("https://site.example/watch/1").unwrap()
@@ -905,6 +941,32 @@ mod tests {
             (failed.failure.kind, failed.data),
             (FailureKind::Drm, Data::Useless)
         );
+    }
+
+    #[test]
+    fn a_stream_that_was_refused_keeps_the_answer() {
+        let refused = |status| {
+            RunFailure::from(Failure::from(StreamError::Expired {
+                piece: None,
+                status,
+                answer: None,
+            }))
+        };
+        let other = Failure::from(EngineError::LinkExpired);
+        let failed = refused(403).failure;
+        assert_eq!(
+            (failed.kind, &failed.message),
+            (other.kind, &other.message),
+            "the words of any link that has expired"
+        );
+        assert_eq!(failed.facts.status, Some(403));
+        // The page has gone the same way, which says nothing new.
+        assert_eq!(refused(403).because(other.clone()).failure, failed);
+        // Why there was no fresh link says more.
+        let gone = Failure::from(ExtractError::NotFound);
+        assert_eq!(*refused(403).because(gone.clone()).failure, gone);
+        // Nobody has answered.
+        assert_eq!(*refused(0).failure, other);
     }
 
     #[test]
@@ -1169,6 +1231,99 @@ mod tests {
             };
             assert_eq!(disk(finish.into()), problem);
         }
+    }
+
+    #[test]
+    fn a_full_disk_is_named_by_the_folder_and_not_by_a_piece() {
+        let folder = Path::new("downloads");
+        let work = work_path(&folder.join("Film.mp4"), JobId::new());
+        let piece = work.join("part-0").join("seg-000003.ts.part");
+        let said = |path: &Path, kind| {
+            let io = || io::Error::from(kind);
+            let stream = Failure::from(StreamError::Io {
+                path: path.to_owned(),
+                source: io(),
+            });
+            let part = Failure::from(AssembleError::Io {
+                path: path.to_owned(),
+                source: io(),
+            });
+            assert_eq!(stream, part);
+            stream
+        };
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            for path in [&piece, &work] {
+                let failure = said(path, kind);
+                assert_eq!(
+                    failure.message,
+                    "not enough space on the disk that downloads is on; free up some and try again"
+                );
+                let full = DiskProblem::Full { room: None };
+                assert_eq!(failure.facts.disk, Some(full));
+            }
+        }
+        let denied = said(&piece, io::ErrorKind::PermissionDenied).message;
+        assert!(denied.starts_with("downloads: "), "{denied}");
+        // A file of the user's own is named, and so is a folder of theirs.
+        for own in ["Film.mp4", ".amd-old/Film.mp4"] {
+            let own = folder.join(own);
+            let failure = said(&own, io::ErrorKind::PermissionDenied);
+            assert!(failure.message.starts_with(own.to_str().unwrap()));
+        }
+    }
+
+    /// Has no room for the plain bytes of any piece.
+    #[derive(Debug)]
+    struct NoRoomToDecrypt;
+
+    impl Decryptor for NoRoomToDecrypt {
+        fn decrypt<'a>(
+            &'a self,
+            piece: EncryptedPiece<'a>,
+        ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+            let full = Aes128Error::Io {
+                piece: piece.piece,
+                source: Arc::new(io::ErrorKind::StorageFull.into()),
+            };
+            Box::pin(async move { Err(full.into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_fills_up_while_a_stream_is_decrypted_is_a_full_disk() {
+        let list = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+                    #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n\
+                    #EXTINF:4.0,\nseg.ts\n#EXT-X-ENDLIST\n";
+        let base = serve_pages(vec![
+            Page::new("/index.m3u8", "application/vnd.apple.mpegurl", list),
+            Page::new("/seg.ts", "video/mp2t", [7; 32]),
+        ])
+        .await;
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/allmedia-core-tests")
+            .join(format!("full-while-decrypting-{}", std::process::id()));
+        let work = work_path(&folder.join("Film.mp4"), JobId::new());
+        std::fs::create_dir_all(&work).unwrap();
+
+        let net = Net::new(&NetConfig::default()).unwrap();
+        let link = Url::parse(&format!("{base}/index.m3u8")).unwrap();
+        let options = FetchOptions {
+            decryptor: Some(Arc::new(NoRoomToDecrypt)),
+            ..FetchOptions::default()
+        };
+        let request = StreamRequest::new(link);
+        let error = fetch(&net, &request, &work.join("part-0"), &options).await;
+        let failure = Failure::from(error.unwrap_err());
+        assert_eq!(failure.kind, FailureKind::Disk);
+        assert_eq!(failure.facts.disk, Some(DiskProblem::Full { room: None }));
+        assert_eq!(
+            failure.message,
+            format!(
+                "not enough space on the disk that {} is on; free up some and try again",
+                folder.display()
+            )
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

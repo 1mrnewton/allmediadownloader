@@ -147,10 +147,7 @@ pub(crate) async fn read(
     let mut response = match sender.send(request).await {
         Ok(response) => response,
         Err(error) if error.is_link_expired() => {
-            return Err(StreamError::Expired {
-                piece: None,
-                status: error.status().map_or(0, |status| status.as_u16()),
-            });
+            return Err(StreamError::expired(None, error));
         }
         Err(error) => return Err(StreamError::Net(error)),
     };
