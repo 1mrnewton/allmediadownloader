@@ -10,7 +10,7 @@ use std::{
 
 use allmedia_net::{
     HopCookies, HostLimiter, HostPermit, Net, NetError, NetResponse, RequestBuilder, SendOptions,
-    StatusCode, Url, header,
+    StatusCode, Url, header, shown,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -186,7 +186,7 @@ impl ResumeState {
 
     /// Same file on the server as when this state was saved, and the same
     /// bytes of it?
-    fn matches(&self, info: &ProbeInfo) -> bool {
+    pub(crate) fn matches(&self, info: &ProbeInfo) -> bool {
         self.is_same_file(info) && (self.as_sent || info.encoding.is_none())
     }
 
@@ -272,7 +272,7 @@ impl DownloadRequest {
 /// engine-wide speed limit.
 #[derive(Debug, Clone)]
 pub struct Engine {
-    net: Net,
+    pub(crate) net: Net,
     global_limit: RateLimiter,
 }
 
@@ -829,7 +829,7 @@ async fn run(
         shared.total.store(total, Ordering::Relaxed);
     }
     info!(
-        url = %probe::without_login(&info.url),
+        url = %shown(&info.url),
         total = info.total,
         ranges = info.ranges,
         "download starting"
