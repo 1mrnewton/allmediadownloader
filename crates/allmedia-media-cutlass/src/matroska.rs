@@ -149,8 +149,9 @@ fn damaged_times(path: &Path) -> MediaError {
 /// Runs a job whose output is WebM or MKV on the calling thread.
 pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaError> {
     let watch = Watch::new(control);
-    // As for an MP4: where the settings of its pictures change part-way, all
-    // is done again with the settings among the pictures.
+    // As for an MP4: where the settings of its pictures change part-way, or
+    // more of them turn up than there is room for, all is done again with the
+    // settings among the pictures.
     let mut known = Known {
         place: Place::Description,
         late: false,
@@ -459,7 +460,8 @@ impl<'a> Writer<'a> {
         mut self,
         settings: Vec<(usize, Vec<u8>)>,
         input: &Path,
-    ) -> Result<Vec<StreamDesc>, MediaError> {
+    ) -> Result<Vec<StreamDesc>, Stop> {
+        let has_grown = !settings.is_empty();
         for lane in 0..self.lanes.len() {
             if let Some(held) = self.lanes[lane].held.take() {
                 self.write(held, TICK, input)?;
@@ -501,14 +503,15 @@ impl<'a> Writer<'a> {
             .map(|lane| (lane.entry, lane.wrote))
             .unzip();
         room::rewrite(&mut file, &entries).map_err(|trouble| match trouble {
-            room::Trouble::Io(error) => failed(error),
-            room::Trouble::Full => MediaError::unfit(
-                input,
+            room::Trouble::Io(error) => Stop::Failed(failed(error)),
+            room::Trouble::Full if has_grown => Stop::SetsChange,
+            room::Trouble::Full => MediaError::backend(
+                NAME,
                 "there is more to say about its tracks than there is room for",
-                Vec::new(),
-            ),
+            )
+            .into(),
             room::Trouble::Unexpected => {
-                MediaError::backend(NAME, "the description that was written can't be found")
+                MediaError::backend(NAME, "the description that was written can't be found").into()
             }
         })?;
         let streams = streams.into_iter();

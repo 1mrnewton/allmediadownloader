@@ -333,6 +333,47 @@ fn hevc_comes_out_under_the_name_that_plays_everywhere() {
     assert_eq!(got.video().extradata, origin.extradata);
 }
 
+/// Matroska keeps the sets in front of the media, where there is only so much
+/// room for those that turn up later.
+#[test]
+fn sets_that_turn_up_late_go_into_matroska_however_many_there_are() {
+    let dir = support::scratch("fidelity-late");
+    let origin = read(&fixture("hevc.mp4")).expect("read");
+    let origin = origin.video();
+    // One for pictures, under a number that is not taken: 1, with one bit in
+    // front of it.
+    let late = |size: usize| [&[34 << 1, 1, 0b0100_1000][..], &vec![0x55; size]].concat();
+    let open = opened(&origin.extradata);
+    for (size, in_front) in [(20, true), (5_000, false)] {
+        let late = measured(&late(size));
+        let samples: Vec<Vec<u8>> = origin
+            .samples
+            .iter()
+            .map(|sample| match sample.keyframe {
+                true => [&late[..], &sample.payload].concat(),
+                false => sample.payload.clone(),
+            })
+            .collect();
+        let input = dir.join(format!("{size}.mp4"));
+        written(&input, origin, false, &samples, open.clone());
+        let out = input.with_extension("mkv");
+        support::run(MediaOp::Remux {
+            input: Input::new(&input, vec![hevc()]),
+            out: Output::new(&out, Container::Mkv),
+        })
+        .unwrap_or_else(|error| panic!("{size}: {error}"));
+        let got = &support::webm::read(&out)[0];
+        let wanted = match in_front {
+            true => origin.samples.iter().map(|s| s.payload.clone()).collect(),
+            false => samples,
+        };
+        let blocks = got.blocks.iter().map(|block| &block.bytes);
+        assert!(blocks.eq(&wanted), "{size}: the samples");
+        let is_there = got.entry.codec_private.len() > origin.extradata.len();
+        assert_eq!(is_there, in_front, "{size}");
+    }
+}
+
 /// `hvc1` says that no sets are among the pictures. Where they have to be
 /// there, the name is the one that allows it.
 #[test]
