@@ -204,16 +204,22 @@ fn inside(text: &str, end: u8) -> Option<&str> {
 }
 
 /// The mark that a text beginning with `<` begins with, whether it is an end
-/// tag, and how long it is. Only those that SRT files use: `<3`, `<sighs>` and
-/// `a < b > c` are words.
+/// tag, and how long it is.
 fn tag(text: &str) -> Option<(Mark, bool, usize)> {
     let inner = inside(text.strip_prefix('<')?, b'>')?;
+    let (mark, is_end) = named(inner)?;
+    Some((mark, is_end, inner.len() + 2))
+}
+
+/// The mark that is named behind a `<`. Only those that SRT files use: `<3`,
+/// `<sighs>` and `a < b > c` are words.
+fn named(inner: &str) -> Option<(Mark, bool)> {
     let (name, is_end) = match inner.strip_prefix('/') {
         Some(name) => (name.trim_start(), true),
         None => (inner, false),
     };
     let name = name.split([' ', '\t', '/']).next().unwrap_or_default();
-    let mark = [
+    let (_, mark) = [
         ("i", Mark::Italic),
         ("em", Mark::Italic),
         ("b", Mark::Bold),
@@ -226,9 +232,8 @@ fn tag(text: &str) -> Option<(Mark, bool, usize)> {
         ("strike", Mark::Other),
     ]
     .into_iter()
-    .find(|(known, _)| known.eq_ignore_ascii_case(name))?
-    .1;
-    Some((mark, is_end, inner.len() + 2))
+    .find(|(known, _)| known.eq_ignore_ascii_case(name))?;
+    Some((mark, is_end))
 }
 
 /// What is inside `{\an8}` at the beginning of a text, and how long the block
@@ -315,15 +320,24 @@ fn cue_text(raw: &str, at: At, sink: &mut Sink) -> Result<Text, Error> {
 
 /// Writes words so that [`cue_text`] reads the same. SRT has no way to write
 /// a sign that is not a mark, but most players know `&lt;`. It is used only
-/// where the sign itself would be taken for a mark.
+/// where the sign itself could be taken for a mark.
 pub(crate) fn escape(words: &str, out: &mut String) {
+    // A second sign inside says that the first is none. But the second may be
+    // written differently itself, so here it does not count.
+    let could_be_tag = |text: &str| {
+        let near = text.bytes().take(LONGEST_MARK + 1);
+        let end = near.skip(1).position(|byte| matches!(byte, b'>' | b'\n'));
+        end.is_some_and(|end| {
+            text[1 + end..].starts_with('>') && named(&text[1..][..end]).is_some()
+        })
+    };
     let mut rest = words;
     while let Some(at) = rest.find(['<', '{', '&']) {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
         let instead = match rest.as_bytes()[0] {
-            b'<' if tag(rest).is_some() => "&lt;",
-            b'{' if block(rest).is_some() => "&#123;",
+            b'<' if could_be_tag(rest) => "&lt;",
+            b'{' if rest.starts_with("{\\") => "&#123;",
             b'&' if reference(rest, References::Whole).is_some() => "&amp;",
             _ => &rest[..1],
         };
@@ -387,6 +401,7 @@ mod tests {
             ("<3 a < b > c & d {x} &c;", "<3 a < b > c & d {x} &c;"),
             ("<i> </B > <sighs>", "&lt;i> &lt;/B > <sighs>"),
             (r"{\an8} {a\b}", r"&#123;\an8} {a\b}"),
+            (r"{\ {\an8} <b <i>", r"&#123;\ &#123;\an8} &lt;b &lt;i>"),
             ("&lt; &amp;amp;", "&amp;lt; &amp;amp;amp;"),
         ] {
             let mut out = String::new();
