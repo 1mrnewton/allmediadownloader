@@ -84,6 +84,20 @@ pub(crate) fn all() -> Vec<Job> {
             .picture("av.webm")
             .sound("av.webm"),
         remux(
+            "remux VP9 in HDR10 into MKV",
+            "hdr10.webm",
+            vec![vp9()],
+            Mkv,
+        )
+        .picture("hdr10.webm"),
+        remux(
+            "remux VP9 that is see-through into MKV",
+            "alpha.webm",
+            vec![vp9()],
+            Mkv,
+        )
+        .picture("alpha.webm"),
+        remux(
             "remux MKV into WebM",
             "vp9.mkv",
             vec![stream(Vp9, Mkv), stream(Opus, Mkv)],

@@ -58,6 +58,8 @@ merge H.264 + Opus into MKV                               pass     pass    same
 merge HEVC + Opus, in French, into MKV                    pass     known   known
 merge VP9 + AAC into MKV                                  pass     known   known
 remux WebM into MKV                                       pass     pass    same
+remux VP9 in HDR10 into MKV                               pass     pass    same
+remux VP9 that is see-through into MKV                    pass     pass    same
 remux MKV into WebM                                       pass     pass    same
 remux MKV with H.264 + AAC into MKV                       pass     pass    same
 remux MP4 into MKV                                        pass     known   known

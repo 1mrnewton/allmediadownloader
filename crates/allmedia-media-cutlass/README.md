@@ -413,11 +413,13 @@ tests here.
 | Subtitles, tags, chapters, attachments | skipped | a cover, nothing else |
 
 **What is added here.** Cutlass writes the media, the clusters and the index.
-It is told more about each track than there is, so its description of the
-tracks gets a few hundred bytes too long, and into that place goes the true
-one with free space behind it (`src/matroska/room.rs`). Out of WebM and MKV the
-elements that say how a track is decoded, shown and heard are taken over byte
-for byte. Out of an MP4 they are written from its boxes:
+It is given settings for each track that are as long as all that is to be said
+of it, and into that place goes the true description, with free space behind it
+(`src/matroska/room.rs`). So there is room for the light and the screen of HDR,
+or for a mesh that a picture lies on, and it is known before the first block.
+More than 4 MiB of it is refused there. Out of WebM and MKV the elements that
+say how a track is decoded, shown and heard are taken over byte for byte. Out of
+an MP4 they are written from its boxes:
 
 | MP4 | Matroska |
 |---|---|
@@ -444,6 +446,12 @@ decided once for a piece, for picture and sound together. A clock that goes
 back by more than five seconds inside a file, where nothing says why, is
 refused. So is a piece that describes its tracks otherwise than the first.
 
+**The silent end of a sound** is taken from the last block of each track, in a
+whole file and in every piece, with an index or without
+(`src/matroska/outline.rs`). It goes to the last packet of the output as a
+whole. The end of a piece in the middle can be silent in Opus alone, as only
+its packets say how long they are.
+
 **Protected media** is recognised by its `ContentEncryption`, before anything
 else is asked of the track, and the input refused as protected.
 
@@ -454,14 +462,22 @@ makes Cutlass's writer hold up to 64 MiB of the other before it goes on.
 
 **What is refused, in words:** a picture of which a part is cut off (`clap`)
 or that is skewed or stretched by its matrix; packed tracks (zlib and the
-like); media that comes before its description; two files in one; a file that
-ends early, also between two clusters; pieces of an MP4 stream, and VP9, Opus
-or Vorbis out of an MP4.
+like); media that comes before its description, or behind the end that the file
+states; two files in one; a file that ends early, also between two clusters; a
+piece of a stream that ends inside of one, whatever block that is behind;
+pieces of an MP4 stream, and VP9, Opus or Vorbis out of an MP4.
+
+**What can't be seen:** that a piece or a live file is cut short, where it
+states no size for what is missing. That is so between two clusters, and
+between two blocks of a cluster of unknown size. A piece of no bytes at all is
+passed over.
 
 **What is left out without saying:** names and marks of tracks, tags, chapters,
 attachments, subtitles, and the Dolby Vision settings of an MP4 whose picture
 plays without them. When the sound of an MP4 is cut off by more than its last
-packet, the packets behind it stay and are heard.
+packet, the packets behind it stay and are heard. What is silent in the middle
+of a file stays so in Opus whose blocks state their lengths, and is heard
+elsewhere.
 
 **What Cutlass would need** for this to be done without the step at the end,
 and for the rest:
@@ -575,17 +591,18 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
 
 - `tests/matroska.rs`: WebM and Matroska. Every merge, remux and extract, with
   the packets, times and descriptions compared; pieces joined, with a clock that
-  breaks, a hole, and pieces that are missing, empty or of another stream; live
-  files, laced blocks, encrypted and packed tracks, languages. The ignored part
-  has ffprobe read merges of what six encoders write, ffmpeg decode them, seek
-  in ten minutes of video, and say how a picture is shown.
+  breaks, a hole, and pieces that are missing, empty, of another stream or cut
+  short at any byte; live files, laced blocks, encrypted and packed tracks,
+  languages, HDR10, see-through pictures, and sound that is silent at the end.
+  The ignored part has ffprobe read merges of what six encoders write, ffmpeg
+  decode them, seek in ten minutes of video, and say how a picture is shown.
 - `tests/matroska_hostile.rs`: 10,000 files and pieces, cut, changed or made of
   noise from fixed seeds. Each is refused in words or gives a file that is whole.
 - `tests/matroska_memory.rs`: 176 MB through a process that stays at its size,
   and ignored by default, 527 MB.
 
 The fixtures in `tests/fixtures` are one second of a test pattern and a
-tone, under 100 kB together, in `webm` the same for WebM and MKV, under 40 kB, and in `ts` three seconds as an MP4 and as the
+tone, under 100 kB together, in `webm` the same for WebM and MKV, under 45 kB, and in `ts` three seconds as an MP4 and as the
 transport stream cut from it, under 180 kB. `tests/fixtures/make.sh` says how each was
 made. ffmpeg made them; neither the crate nor the tests that run by default
 use it.

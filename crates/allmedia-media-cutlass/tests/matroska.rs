@@ -1339,6 +1339,26 @@ mod ffmpeg {
 
     #[test]
     #[ignore = "needs ffmpeg and ffprobe"]
+    fn the_same_sound_comes_out_to_the_last_sample() {
+        let dir = support::scratch("webm-decoded");
+        let (path, out) = (dir.join("in.webm"), dir.join("out"));
+        for (segment, desc) in [
+            (opus_without_lengths(), opus()),
+            (uneven_vorbis(), vorbis()),
+        ] {
+            for bytes in [segment.whole(), segment.indexed()] {
+                fs::write(&path, bytes).expect("write");
+                let want = decoded(&path, "a");
+                for container in [Container::WebM, Container::Mkv] {
+                    run(remux(&path, vec![desc.clone()], &out, container)).expect("remuxed");
+                    assert_eq!(decoded(&out, "a"), want, "{desc:?} into {container}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
     fn how_a_picture_is_shown_goes_along() {
         let dir = support::scratch("webm-look");
         let shown = "stream=width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries:stream_side_data=side_data_type,rotation,max_content,max_average,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance";
