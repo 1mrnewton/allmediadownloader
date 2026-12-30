@@ -170,7 +170,7 @@ async fn a_body_that_always_stops_short_fails_the_piece() {
     match result {
         Err(StreamError::Piece {
             piece: PieceId::Segment(3),
-            tries: 4,
+            tries: 7,
             cause: PieceError::Transport(_) | PieceError::Short { .. },
         }) => {}
         other => panic!("expected segment 3 to fail short, got {other:?}"),
@@ -318,5 +318,56 @@ async fn a_playlist_that_is_refused_is_an_expired_link_too() {
         })
     ));
     assert_eq!(server.targets().len(), 1);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The server takes connections and closes them, for as long as it is away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_is_away_for_a_while_does_not_end_the_fetch() {
+    let vod = Arc::new(Vod::ts(3));
+    let server = server_with(&vod, |_, request, segment| {
+        // Six tries of each piece, which is all but the last.
+        (request.nth < 6).then(|| Reply::ok(segment).cut_at(0))
+    })
+    .await;
+    let folder = support::folder("away");
+    let options = FetchOptions {
+        retry_delay: Duration::from_millis(1),
+        ..FetchOptions::default()
+    };
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let fetched = fetch(&support::net(), &request, &folder, &options).await;
+    for (path, segment) in fetched.unwrap().segments.iter().zip(&vod.segments) {
+        assert_eq!(std::fs::read(path).unwrap(), *segment);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Far more broken connections than retries, and each brings a little.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_gets_a_little_further_each_time_is_never_given_up() {
+    let vod = Arc::new(Vod::ts(1));
+    let step = vod.segments[0].len() / 20;
+    let server = server_with(&vod, move |_, request, segment| {
+        let reply = Reply::file(request, segment).header("ETag", "\"same\"");
+        let reply = reply.header("Accept-Ranges", "bytes");
+        Some(if request.nth < 15 {
+            // Open for a moment, so that the client sees the bytes first.
+            reply.cut_at(step).linger(Duration::from_millis(20))
+        } else {
+            reply
+        })
+    })
+    .await;
+    let folder = support::folder("little-by-little");
+    let options = FetchOptions {
+        piece_retries: 5,
+        ..options()
+    };
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let fetched = fetch(&support::net(), &request, &folder, &options).await;
+    let made = std::fs::read(&fetched.unwrap().segments[0]).unwrap();
+    assert_eq!(made, vod.segments[0]);
+    assert_eq!(server.hits("/v/seg-0.ts"), 16);
     std::fs::remove_dir_all(&folder).unwrap();
 }

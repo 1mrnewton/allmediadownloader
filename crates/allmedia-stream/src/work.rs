@@ -255,7 +255,8 @@ pub(crate) async fn work(job: Arc<Job>, events: mpsc::UnboundedSender<Event>, di
 }
 
 /// Brings the piece at `index` to disk under its final name, trying again
-/// as often as the options allow. The piece is announced on `events` the
+/// as often as the options allow; a try that brought more of it than there was
+/// does not count. The piece is announced on `events` the
 /// moment it has its name.
 async fn fetch_piece(
     job: &Arc<Job>,
@@ -265,7 +266,8 @@ async fn fetch_piece(
 ) -> Result<(), StreamError> {
     let id = job.pieces[index].id;
     let (retries, delay) = (job.options.piece_retries, job.options.retry_delay);
-    let brought = with_retries(id, retries, delay, &job.halt, || {
+    let reached = || job.parts().get(&index).map_or(0, |part| part.bytes);
+    let brought = with_retries(id, retries, delay, &job.halt, reached, || {
         try_piece(job, index, events, disk)
     });
     match brought.await {

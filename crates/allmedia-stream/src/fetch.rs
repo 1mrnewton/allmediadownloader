@@ -46,9 +46,15 @@ pub struct FetchOptions {
     /// for one, that for the playlist included. Without it, only `parallel`
     /// counts.
     pub connections: Option<Connections>,
-    /// How many more times a piece is asked for after a try failed. The
-    /// default is 3, which makes four tries. This is on top of the client's
-    /// own retries of a request that never got an answer.
+    /// How many more times a piece is asked for after a try failed. Only
+    /// failures in a row count: a try that brought more of the piece than
+    /// there was begins anew. The default is 6, and with the waits of
+    /// [`retry_delay`](Self::retry_delay) a server may be away for a quarter of
+    /// a minute. This is on top of the client's own retries of a request that
+    /// never got an answer, and of the time those take.
+    ///
+    /// A server that is there and has no such piece (404, or an answer without
+    /// a byte) is asked again three times at most.
     pub piece_retries: u32,
     /// How often what has arrived of a piece that takes long is synced to the
     /// disk and noted, so that the next fetch goes on from there if the
@@ -87,7 +93,7 @@ impl Default for FetchOptions {
         Self {
             parallel: 6,
             connections: None,
-            piece_retries: 3,
+            piece_retries: 6,
             sync_every: Duration::from_secs(2),
             retry_delay: Duration::from_millis(250),
             folder_wait: Duration::from_secs(10),

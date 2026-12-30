@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use allmedia_hls::ByteRange;
 use allmedia_net::{
-    NetError, NetResponse, ProxyFailure,
+    NetError, NetResponse, ProxyFailure, RetryPolicy, StatusCode,
     header::{CONTENT_RANGE, CONTENT_TYPE},
 };
 
@@ -25,41 +25,76 @@ pub(crate) enum Failure {
     Stop(StreamError),
 }
 
+/// The most retries of a piece that the server says it does not have.
+const RETRIES_OF_MISSING: u32 = 3;
+
 /// Makes `attempt` until it succeeds, fails for good, or has been repeated
-/// `retries` times. The wait before a repeat starts at `delay` and doubles.
-/// `stop` ends that wait, and only that: an attempt watches it by itself.
+/// `retries` times in a row without getting any further. `reached` says how
+/// far it is: a failure after more than ever before counts as the first one.
+/// The wait before a repeat starts at `delay` and doubles. `stop` ends that
+/// wait, and only that: an attempt watches it by itself.
+///
+/// That is for a server that is away. One that is there and says that it has
+/// no such piece is asked only a few times.
 pub(crate) async fn with_retries<T, F>(
     piece: PieceId,
     retries: u32,
     delay: Duration,
     stop: &Cancel,
+    reached: impl Fn() -> u64,
     mut attempt: impl FnMut() -> F,
 ) -> Result<T, StreamError>
 where
     F: Future<Output = Result<T, Failure>>,
 {
     let mut tries = 0;
+    let mut furthest = reached();
+    // In a row, and how many of those said that there is no such piece.
+    let (mut failures, mut missing) = (0, 0);
     loop {
         tries += 1;
-        match attempt().await {
+        let (cause, may_pass) = match attempt().await {
             Ok(done) => return Ok(done),
             Err(Failure::Stop(error)) => return Err(error),
-            // Asked for again below, after a wait.
-            Err(Failure::Retry(_)) if tries <= retries => {}
-            Err(Failure::Retry(cause) | Failure::Final(cause)) => {
-                return Err(StreamError::Piece {
-                    piece,
-                    tries,
-                    cause,
-                });
-            }
+            Err(Failure::Retry(cause)) => (cause, true),
+            Err(Failure::Final(cause)) => (cause, false),
+        };
+        // Only more than ever before counts, or a piece that starts over could
+        // go on like that for ever.
+        let now = reached();
+        if now > furthest {
+            furthest = now;
+            (failures, missing) = (0, 0);
         }
-        let doubled = delay.saturating_mul(2u32.saturating_pow(tries - 1));
+        failures += 1;
+        missing += u32::from(says_missing(&cause));
+        if !may_pass || failures > retries || missing > retries.min(RETRIES_OF_MISSING) {
+            return Err(StreamError::Piece {
+                piece,
+                tries,
+                cause,
+            });
+        }
+        let doubled = delay.saturating_mul(2u32.saturating_pow(failures - 1));
         tokio::select! {
             biased;
             () = stop.cancelled() => return Err(StreamError::Cancelled),
             () = tokio::time::sleep(doubled.min(LONGEST_RETRY_DELAY)) => {}
         }
+    }
+}
+
+/// Whether the server answered, and had no piece to give.
+fn says_missing(cause: &PieceError) -> bool {
+    match cause {
+        PieceError::Status(status) => {
+            let status = StatusCode::from_u16(*status);
+            !status.is_ok_and(RetryPolicy::is_retryable_status)
+        }
+        PieceError::Empty => true,
+        // It sends the client round in circles.
+        PieceError::Transport(NetError::Transport(error)) => error.is_redirect(),
+        _ => false,
     }
 }
 
@@ -213,7 +248,54 @@ pub(crate) fn transport(error: NetError) -> PieceError {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    /// Tries a piece that fails with these causes, one after the other, and
+    /// has these many bytes after each. Returns the tries it took, and the
+    /// error if there was one.
+    async fn tried(steps: &[(fn() -> PieceError, u64)], retries: u32) -> (usize, bool) {
+        let (at, bytes) = (Cell::new(0), Cell::new(0));
+        let stop = Cancel::new();
+        let result = with_retries(
+            PieceId::Init,
+            retries,
+            Duration::ZERO,
+            &stop,
+            || bytes.get(),
+            || {
+                let step = steps.get(at.replace(at.get() + 1));
+                bytes.set(step.map_or(bytes.get(), |step| step.1));
+                async move { step.map_or(Ok(()), |step| Err(Failure::Retry(step.0()))) }
+            },
+        );
+        let result = result.await;
+        if let Err(StreamError::Piece { tries, .. }) = &result {
+            assert_eq!(*tries as usize, at.get());
+        }
+        (at.get(), result.is_ok())
+    }
+
+    #[tokio::test]
+    async fn only_failures_in_a_row_without_a_new_byte_count() {
+        let away: fn() -> PieceError = || PieceError::Status(503);
+        let gone: fn() -> PieceError = || PieceError::Status(404);
+        assert_eq!(tried(&[(away, 0); 5], 5).await, (6, true));
+        assert_eq!(tried(&[(away, 0); 6], 5).await, (6, false));
+        // Every try brings something.
+        let steps: Vec<_> = (1..=40).map(|bytes| (away, bytes)).collect();
+        assert_eq!(tried(&steps, 2).await, (41, true));
+        // The same bytes again and again are nothing new.
+        let steps: Vec<_> = (0..40).map(|step| (away, step % 2 * 100)).collect();
+        assert_eq!(tried(&steps, 2).await, (4, false));
+        // A piece that is not there is not waited for that long, but a server
+        // that was away before does not count for it.
+        assert_eq!(tried(&[(gone, 0); 9], 8).await, (4, false));
+        assert_eq!(tried(&[(gone, 0); 9], 1).await, (2, false));
+        let steps = [[(away, 0); 5].as_slice(), &[(gone, 0); 3]].concat();
+        assert_eq!(tried(&steps, 8).await, (9, true));
+    }
 
     #[test]
     fn content_range_is_read_in_the_forms_servers_write() {

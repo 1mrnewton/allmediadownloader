@@ -294,7 +294,8 @@ is missing.
 | What happens | What the fetch does |
 |---|---|
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
-| Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
+| Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | What is missing of the piece is asked for again, `piece_retries` times in a row (6 by default), waiting 250 ms, then twice as long each time. A try that brought more of the piece than there was begins the count anew. With the client's own retries that bridges more than half a minute without a server |
+| The server is there and has no such piece: 404 or another final status, an answer without a byte | The same, three times at most |
 | A key does not come: no answer, a proxy that fails, 408, 429, 5xx | It is asked for again as often as a piece is, and the piece waits on the disk. Any other answer, and a proxy that wants a login, is final |
 | The index of a DASH file still missing after the same retries | The file is fetched whole, or `StreamError::Index`: see [DASH](#dash) |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
@@ -373,7 +374,7 @@ numbers; these are the defaults.
 | One piece | 4 GiB (`max_piece_bytes`); for a byte-range piece also never more than its range says | `Piece` with `TooLarge`: the download stops before the extra bytes reach the disk |
 | The whole stream | none by default (`max_total_bytes`) | `TooLarge` |
 | Requests at the same time | 6 (`FetchOptions::parallel`), those of `FetchOptions::connections`, and the client's limit per host | they wait |
-| Tries for one piece | 4 (`piece_retries` + 1), each with at most the client's redirects (10) | `Piece` |
+| Tries for one piece in a row that bring nothing new | 7 (`piece_retries` + 1), each with at most the client's redirects (10) | `Piece` |
 
 **Memory.** A playlist's links are kept as full addresses, so `seg-0.ts` at
 an address of 8000 bytes costs 8000 bytes, once for every segment.
