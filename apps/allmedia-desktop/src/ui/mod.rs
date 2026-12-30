@@ -36,7 +36,7 @@ pub(crate) use {
     choice::{Check, Checkbox, Segmented, check_box, radio},
     dialog::{Dialog, DialogEvent, DialogText},
     field::{Field, FieldEvent, FieldLook, path_field},
-    fitted::{fitted_line, path_line},
+    fitted::{Fitted, fitted_line, path_line},
     focus::{
         DIALOG, FocusBack, MENU, cycle_focus, focus_keeper, focus_keeper_in, in_menu,
         is_keyboard_nav, is_press, keyboard_root, shows_ring, tab_direction,
