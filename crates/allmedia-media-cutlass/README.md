@@ -2,8 +2,9 @@
 
 A media backend for [`allmedia-media`](../allmedia-media) written on
 [Cutlass](https://github.com/1mrnewton/cutlass)'s container crates. It does
-the MP4 work of a download, and turns HLS streams in MPEG-TS pieces into an
-MP4, in pure Rust with no external program:
+the MP4 work of a download, turns HLS streams in MPEG-TS pieces into an
+MP4, and makes raw AAC and MP3 of their sound, in pure Rust with no external
+program:
 
 | Operation | What it takes | What it writes |
 |---|---|---|
@@ -11,9 +12,14 @@ MP4, in pure Rust with no external program:
 | `JoinSegments` | the init piece and the fragmented MP4 pieces of an HLS or DASH stream | one plain MP4 (M4A for audio alone) |
 | `JoinSegments` | the MPEG-TS pieces of an HLS stream: H.264 or HEVC video, AAC audio, or one of them | one plain MP4 (M4A for the sound alone) |
 | `Remux` | an MP4 or M4A file, fragmented or plain, or one MPEG-TS file as above | a plain MP4 or M4A |
-| `ExtractAudio` | an MP4 with an AAC track | that track alone, unconverted, as M4A |
+| `ExtractAudio` | an MP4 with an AAC track, or a raw AAC file (`.aac`) | that track alone, unconverted, as M4A |
+| `Remux` | a raw AAC file | an M4A |
+| `ExtractAudio` | an MP4, fragmented or plain, an MPEG-TS file or a raw AAC file, with AAC-LC | its frames as they are, as raw AAC |
+| `ExtractAudio` with a conversion to MP3 | the same, with one or two channels | an MP3 |
+| `ExtractAudio` to MP3, with a conversion or without | an MP3 file | the same file |
 
-Nothing is decoded or encoded. Every sample goes into the output byte for
+But for the MP3 made of AAC, nothing is decoded or encoded; see [Raw AAC and
+MP3](#raw-aac-and-mp3). Every sample goes into the output byte for
 byte, with two exceptions. The pictures of a transport stream get the form an
 MP4 stores them in, which changes the marks between their units and nothing in
 them. And parameter sets that HEVC has among its pictures go where
@@ -34,10 +40,12 @@ answered from the operation's shape alone, with no file opened:
 | Asked for | Reason given |
 |---|---|
 | VP9 + Opus into WebM | `Can't write WebM yet` |
-| Audio converted to MP3 | `Can't convert audio to MP3 yet` |
+| Audio converted to anything but MP3 | `Can't convert audio to Opus yet` |
+| Audio converted from anything but AAC | `Can't convert Opus audio yet` |
+| MP3 at another bitrate than 32 to 320 kbit/s | `MP3 is made at 32 to 320 kbit/s, not 24` |
 | AV1 in MPEG-TS | `Can't copy AV1 video out of MPEG-TS yet` |
 | A merge of MPEG-TS files, which are joined first instead | `Can't merge MPEG-TS files yet` |
-| The audio track taken out of an MPEG-TS file with a picture | `Can't take the audio out of MPEG-TS yet` |
+| The audio track taken out of an MPEG-TS file into an M4A (raw AAC and MP3 are fine) | `Can't take the audio out of MPEG-TS yet` |
 | Opus audio in an MP4 | `Can't copy Opus audio yet` |
 | Title, artist, cover art | `Can't write tags yet` |
 | Subtitles | `Can't put subtitles into a file yet` |
@@ -60,8 +68,8 @@ but whether it handles real files from sites is not known.
 | DASH fMP4 segments → progressive MP4 | `cutlass-isobmff` | **Ready, done here** | Run on an init piece and `moof`+`mdat` pieces laid end to end; the reader takes them as one fragmented file. The fixture's pieces come from an HLS packager; DASH pieces are the same boxes. Not run: pieces cut by byte range from one file whose `sidx` was not downloaded. |
 | HLS with fMP4 segments | `cutlass-isobmff` | **Ready, done here** | Run, including a missing piece and pieces from the middle of a stream. |
 | Extract audio → M4A (no re-encode) | `cutlass-isobmff` | **Ready, done here** | Run, from plain and fragmented MP4. Writes the `M4A ` brand. |
-| Extract audio → raw AAC | `cutlass-adts` (`AdtsMuxer`, `AdtsDemuxer`, also LATM) | **Partly: in Cutlass, not used here** | Read. The writer frames AAC-LC with channel layouts 1 to 7. It refuses what an ADTS header cannot carry (explicit sample rates, SBR signalling). Depends only on `cutlass-codec` and `cutlass-container`. |
-| Convert audio → MP3 | `cutlass-aac` (decoder), `cutlass-mp3` (`Mp3Encoder`), `cutlass-mp3-container` (`Mp3Mux`) | **Partly: in Cutlass, not used here** | Read. All three are in the `development` branch now. The AAC decoder is AAC-LC only: by its own notes it does not do HE-AAC (SBR, PS) or xHE-AAC. No ID3 tag writer was found; the MP3 container crate only measures tags to skip them. |
+| Extract audio → raw AAC | `cutlass-adts` (`AdtsMuxer`), `cutlass-aac` (to look at the first frames) | **Ready, done here** | Run, from plain and fragmented MP4, MPEG-TS and raw AAC. AAC-LC with channel layouts 1 to 7 at the thirteen rates of the header; the rest is refused. Frames compared by MD5, and the files read and decoded by ffmpeg. The writer keeps all it is given in memory, so there is a new one for every 32 KiB. |
+| Convert audio → MP3 | `cutlass-aac` (decoder), `cutlass-mp3` (`Mp3Encoder`), `cutlass-mp3-container` (`Mp3Mux`) | **Ready, done here** for AAC-LC with one or two channels | Run. Length, place and error against ffmpeg's decoder and encoder. The AAC decoder does not do HE-AAC (SBR, PS) or xHE-AAC, and there is no resampler or downmix among these crates. No ID3 tag writer was found; the MP3 container crate writes one note for Apple's players and measures other tags to skip them. |
 | Opus audio | `cutlass-opus` (decoder, encoder), `cutlass-ogg` (`OggMux`), `cutlass-isobmff` (`Opus` entry with `dOps`), `cutlass-matroska` (`A_OPUS`) | **Partly: in Cutlass, not used here** | Read. Merged into `development`. Copying Opus needs no codec, only a container: the MP4 reader and writer have the entry, and the writer adds the pre-skip edit. Not run. |
 | VP9/AV1 + Opus → WebM/MKV | `cutlass-matroska` (`MatroskaDemux`, `MatroskaMux`) | **Partly: in Cutlass, not used here** | Read. No longer a stub: about 7,000 lines, reads and writes Matroska and WebM, with `V_VP9`, `V_AV1`, `V_MPEG4/ISO/AVC`, `V_MPEGH/ISO/HEVC`, `A_OPUS`, `A_VORBIS`, `A_AAC`. Subtitle tracks are listed as not supported. Not run. |
 | HLS with MPEG-TS segments → MP4 | `cutlass-mpegts` (packets, tables, PES, access units), `cutlass-codec` (`avcC`, `hvcC`) | **Ready, done here** | Run. H.264 and HEVC with AAC, with and without B-frames, from ffmpeg's packager with libx264, libx265 and Apple's hardware encoders. Every sample compared with the MP4 the pieces were cut from, and an ffmpeg decode of both. `TsDemux` itself is not used, see [Transport streams](#transport-streams). |
@@ -81,10 +89,11 @@ By git, pinned to one commit, in this crate's own manifest:
 cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
 ```
 
-`cutlass-mpegts` and `cutlass-codec` come from the same commit in the same
-way. Together they bring in five Cutlass crates (`cutlass-isobmff`,
-`cutlass-mpegts`, `cutlass-adts`, `cutlass-codec`, `cutlass-container`) and
-nothing from crates.io. The repository can be
+The others come from the same commit in the same way, each with its reason
+beside it: `cutlass-mpegts` and `cutlass-codec` for the above, `cutlass-adts`
+for raw AAC, and `cutlass-aac`, `cutlass-mp3`, `cutlass-mp3-container`,
+`cutlass-decode` and `cutlass-encode` for MP3. With `cutlass-container`, which
+they bring along, that is ten Cutlass crates and nothing from crates.io. The repository can be
 fetched without signing in. The first build downloads the whole repository,
 about 100 MB, into cargo's own cache; later builds do not.
 
@@ -92,7 +101,7 @@ Because of the git dependency this crate cannot be published to crates.io
 (`publish = false`). That changes when the Cutlass crates it needs are
 published.
 
-Moving to a newer Cutlass is one commit id: change `rev` in all three, run the tests, run the
+Moving to a newer Cutlass is one commit id: change `rev` in all of them, run the tests, run the
 ignored ffprobe test.
 
 ## How a run goes
@@ -383,6 +392,70 @@ packet headers, tables, the PES assembler and the finder of picture borders.
 `write_hevc_config` always says 4:2:0 and goes by the profile for the depth;
 both are set right here.
 
+### Raw AAC and MP3
+
+`src/audio.rs` has these two. An operation says that a file holds AAC, and not
+which kind, how many channels or at what rate. So `supports()` can't promise
+more than that much, and the file is looked at **before there is an output**:
+its settings and its first 16 frames, because the part that doubles the rate in
+HE-AAC may be in the frames alone while the settings say AAC-LC. What can't be
+taken comes back as `MediaError::InputUnfit` with the reason, and nothing is
+written. The caller then goes on to the next backend, as `allmedia-assemble`
+does with every such answer.
+
+| Sound | Raw AAC | MP3 |
+|---|---|---|
+| AAC-LC, 1 or 2 channels | the frames as they are | decoded and encoded |
+| AAC-LC, 3 to 6 or 8 channels | the frames as they are | refused: there is no downmix |
+| Channels that the file lays out itself (layout 0) | refused: the header has no word for it | taken if they are one or two |
+| 96, 88.2, 64 and 7.35 kHz | as they are | refused: MP3 has no such rate, and there is no resampler |
+| A rate that is not in the list of thirteen | refused | refused |
+| HE-AAC that says so in its settings | refused | refused |
+| HE-AAC that shows in its frames alone | the frames as they are, with all that is in them; players find it as in the input | refused |
+| Main, SSR, LTP, xHE-AAC and other kinds | refused | refused |
+| Frames of 960 samples, as in digital radio | refused | taken; no file of the kind was tried |
+| Fewer than three frames | refused: ffmpeg does not open most such files | taken |
+
+HE-AAC that starts only after the first 16 frames is met in the middle of the
+work. The run ends with the same error then, and the temporary file is removed.
+
+**The bitrate** is the nearest that MP3 has to the one asked for, and constant.
+Below 32 kHz MP3 ends at 160 kbit/s. With none asked for it varies, with quality
+2 on the scale of LAME, as the ffmpeg backend has it. A file that is MP3 already
+is copied whatever bitrate was asked for, with its tags, once every frame of it
+was walked through; one that is cut short is refused.
+
+**How long it is.** An MP3 made here lasts as long as the input is played, to
+the sample: an MP4's edit list is applied before encoding. The encoder puts 528
+samples in front and fills up its last frame, and the header of the file says so
+in the two forms there are, Apple's and LAME's. ffmpeg reads the second only
+under the name of LAME, so the name in it is `LAME-Cutl` and not the `Cutlass`
+that Cutlass's writer puts there. An edit list with several cuts or a changed
+speed is refused. Raw AAC has no place for an edit list, so all frames are heard
+there, the one an encoder puts in front among them.
+
+A stretch without sound of 50 ms to ten seconds, where a piece of a stream was
+lost, is filled with silence in MP3. A longer one is closed up. Raw AAC has no
+times, so every one is closed up.
+
+**Damage.** In MP3 a frame that can't be decoded becomes silence of the same
+length, and what follows keeps its time. When more than half of all frames are
+like that, or all of the first 16, the input is refused. In raw AAC frames are
+copied unread, damaged or not, once one of the first 16 is good; players do with
+them what they do with the input. A raw file as an input may start in the middle
+of a frame, end in one, and have tags between them. Anything else between two
+frames is damage, and refused.
+
+**Memory** does not grow with the length, but for the index of an MP4 that is
+read. Two hours of sound took 12 MB in all in a debug build, two minutes 7 MB.
+**A cancel** is seen before every frame, of which there are 43 a second at
+44.1 kHz.
+
+**Speed**, on an Apple silicon Mac that was busy with other work, for ten
+minutes of stereo at 44.1 kHz in a release build: 11 to 13 s with the bitrate
+left open and 15 to 16 s with 192 kbit/s, 37 to 54 times faster than it plays.
+ffmpeg 8.1.1 took 4 to 7 s and 8 s. Raw AAC takes well under a second.
+
 ### What it does not carry over, and says so
 
 - **Protected media.** A track with an encrypted sample entry (`encv`,
@@ -404,6 +477,7 @@ both are set right here.
 ### What it leaves out without saying
 
 - Tracks that are neither video nor audio: chapters, timecode, metadata.
+- For raw AAC and MP3, the language of the sound: neither has a place for it.
 - Tags and cover art of the input, its title among them. Cutlass's writer has
   no place for text, and the operations other than `Tag`, which is not done
   here, have none for a title either.
@@ -413,16 +487,27 @@ both are set right here.
 ```sh
 cargo test -p allmedia-media-cutlass
 cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffprobe and ffmpeg
+cargo test -p allmedia-media-cutlass --test audio_damage -- --ignored  # needs ffprobe
 cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpeg with x264 and x265
 cargo test -p allmedia-media-cutlass --test fidelity -- --ignored  # the same, and a Mac for a part
 ```
 
 - `tests/conformance.rs` runs the shared harness of `allmedia-media` over
-  fifteen operations and reads every output back with Cutlass's reader: stream
+  seventeen operations and reads every output back with Cutlass's reader: stream
   count, codecs, sample count, every sample's bytes and times, and length
   within a frame.
 - `tests/routing.rs`: what is taken, what is refused and why, and a router
   with only this backend planning the MP4 merge on it.
+- `tests/audio.rs`: raw AAC and MP3. Frames out of every kind of input, every
+  rate and layout, the length of MP3 to the sample and its error against the
+  decoded input at eleven rates, holes, damage, what is refused and that no
+  file is left then, a cancel, progress. A full disk is ignored by default: it
+  attaches a small disk image, on a Mac.
+- `tests/audio_damage.rs`: 3000 inputs from fixed seeds, cut off, with other
+  bits, with parts missing, or noise. Each gives an error and no file, or a
+  file that can be read. The ignored test has ffprobe read them.
+- `tests/audio_memory.rs`: two hours of sound through every way there is, in a
+  process that grows by less than 16 MiB over what two minutes take.
 - `tests/ts.rs`: transport streams. Pieces cut at every packet, tables that
   change, several programs, a picture or sound that starts late, holes, damage,
   packets lost at every place, bytes missing from inside them, protection, changed parameter
@@ -483,4 +568,6 @@ The fixtures in `tests/fixtures` are one second of a test pattern and a
 tone, under 100 kB together, and in `ts` three seconds as an MP4 and as the
 transport stream cut from it, under 180 kB. `tests/fixtures/make.sh` says how each was
 made. ffmpeg made them; neither the crate nor the tests that run by default
-use it.
+use it. The sound of the audio tests is made while they run, with Cutlass's own
+encoder. How it compares with ffmpeg's is tested in
+[`allmedia-media-parity`](../allmedia-media-parity).
