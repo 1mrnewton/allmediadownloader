@@ -95,6 +95,12 @@ impl From<CoreError> for Stop {
         if e.is_in_use() {
             return Self::in_use();
         }
+        if let CoreError::TooManyItems { max } = e {
+            return Self::usage(format!(
+                "one command can take no more than {max} items of a list"
+            ))
+            .with_next(format!("Choose fewer with --items: 1-{max}, for example."));
+        }
         Self::failed(core_words(&e))
     }
 }
@@ -116,4 +122,22 @@ pub(crate) fn interrupts() -> Result<mpsc::UnboundedReceiver<()>> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move { while pressed.recv().await.is_some() && tx.send(()).is_ok() {} });
     Ok(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No site that is read today has a list as long as that, so this can't
+    /// be a test of the whole command.
+    #[test]
+    fn more_items_than_the_core_takes_are_a_wrong_command() {
+        let stop = Stop::from(CoreError::TooManyItems { max: 10_000 });
+        assert_eq!(stop.code(), 2);
+        let words = Words {
+            why: "one command can take no more than 10000 items of a list".into(),
+            next: Some("Choose fewer with --items: 1-10000, for example.".into()),
+        };
+        assert_eq!(stop, Stop::Usage(words));
+    }
 }

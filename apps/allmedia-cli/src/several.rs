@@ -281,6 +281,10 @@ impl<'a, 'f> Several<'a, 'f> {
         match self.session.core.choose(root, choice).await {
             Ok(()) => {}
             Err(CoreError::InvalidItems(why)) => return self.refuse(root, why).await,
+            Err(e @ CoreError::TooManyItems { .. }) => {
+                self.forget([root]).await?;
+                return Ok(Some(self.end(Err(e.into()))));
+            }
             Err(e) => return Err(e),
         }
         self.list = Some(root);
