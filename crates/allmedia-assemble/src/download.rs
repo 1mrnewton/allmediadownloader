@@ -233,6 +233,7 @@ impl Run {
             options.connections = Some(all.clone());
         }
         options.throttle = Some(throttle);
+        options.sync_every = self.options.files.sync_every;
         options.room = Some(Arc::new(self.space.of_part(index)));
         options.progress = Some(ProgressFn::new({
             let shared = Arc::clone(&self.shared);

@@ -163,7 +163,8 @@ pub struct AssemblyOptions {
     /// in the work folder.
     pub files: DownloadOptions,
     /// How each stream is fetched. `progress`, `cancel`, `throttle` and
-    /// `room` are not used: the assembly has its own.
+    /// `room` are not used: the assembly has its own. Nor is `sync_every`:
+    /// that of `files` holds for all.
     pub streams: FetchOptions,
     /// The most connections the whole assembly has open at a time. The parts
     /// share them: a file that is sound alone gets a quarter, another file
