@@ -11,7 +11,8 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   state knows the partial file by what is in it (`Marks`): if the bytes at its
   path are another download's, or were edited, that file is left alone and the
   download starts over in a new one beside it. A copy that is put back is gone
-  on with. An edit of a few bytes between the marked blocks is not noticed. It
+  on with. An edit of a few bytes between the marked blocks is not noticed. A
+  state without a byte takes only a file without data for its own. It
   also starts over when nothing but the size could tell (see
   [Servers that answer oddly](#servers-that-answer-oddly)).
 - **Link refresh**: implement `Source::refresh` and an expired signed URL
@@ -32,8 +33,12 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
 - **One partial file, one download**: `reserve(part_path)` creates the partial
   file while you choose a name, and exactly one of any number of callers, also
   in other processes, gets the path. It stays reserved through pauses, failures
-  and restarts. If the partial file is deleted during a download, the error says
-  so (`EngineError::is_partial_file_gone`).
+  and restarts.
+- **A partial file that goes away is noticed early**: every two seconds or so
+  (`DownloadOptions::sync_every`) a download looks whether its file is still
+  there. If it was deleted, or another file has its place, the download ends
+  there and then and the error says so (`EngineError::is_partial_file_gone`).
+  The other file stays as it is. On Windows it is known by its length only.
 - **Retries count failures in a row**: a connection that keeps breaking but
   keeps delivering is retried until the file is complete; `max_retries`
   failures without a new byte end the download.
@@ -91,6 +96,9 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   their number of connections; what one doesn't use goes to the others, and
   together they stay on the limit.
 - Pauses within milliseconds, even while connections are still connecting.
+- **Two ways to stop**: `pause()` writes what was received, has the disk take it
+  and returns the state to go on from. `cancel()` is for a download that is
+  removed (see [Stopping for good](#stopping-for-good)).
 - Falls back to one connection when the server doesn't support ranges.
 
 ```rust
@@ -112,6 +120,36 @@ match handle.wait().await? {
 
 No global state, no AMD-specific types. Needs a tokio runtime and
 [`allmedia-net`](../allmedia-net).
+
+## Stopping for good
+
+`pause()` ends only when the disk has everything, which on a slow one can take
+up to a minute, and the partial file is open for that long. When the download
+is removed, that is a wait for nothing, and it can keep the folder from being
+deleted. `cancel()`, on the handle or on a `DownloadControl`, stops the download
+without saving anything:
+
+```rust
+# use allmedia_engine::{DownloadHandle, Outcome};
+# async fn remove(handle: DownloadHandle, part_path: &std::path::Path) {
+handle.cancel();
+// `Paused(None)`, or `Completed` if the file was just getting its name.
+let ended = handle.wait().await;
+let _ = std::fs::remove_file(part_path);
+# }
+```
+
+- It starts no last sync, waits for none that runs, and drops what was received
+  and not yet written.
+- It can follow a `pause()` that is still saving, and ends that wait. A `pause()`
+  after it changes nothing.
+- The file at `part_path` is closed and stays, for the caller to delete, also if
+  it was reserved. A partial file that the download had to make beside that one
+  it deletes itself.
+- A write or a sync that the system is in the middle of can't be called back. The
+  system has the file open until it is done. On macOS and Linux that doesn't
+  keep a file or folder on a local disk from being deleted; on a network disk it
+  can.
 
 ## Servers that answer oddly
 
