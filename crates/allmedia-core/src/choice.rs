@@ -1,7 +1,7 @@
 //! What a job that waits for its user's choice has to offer.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -26,7 +26,15 @@ const FRESH: Duration = Duration::from_secs(5 * 60);
 /// What a waiting job's page offered, kept in memory. Clones share it,
 /// so a look in a task of its own fills in what the actor holds.
 #[derive(Clone, Default)]
-pub(crate) struct Offer(Arc<Mutex<Option<Seen>>>);
+pub(crate) struct Offer(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    /// Locked for as long as the page, or a playlist of it, is being read.
+    seen: Mutex<Option<Seen>>,
+    /// What was in there last. Nobody has to wait for this one.
+    last: std::sync::Mutex<Option<Offering>>,
+}
 
 struct Seen {
     what: Offering,
@@ -78,14 +86,30 @@ impl Offer {
     }
 
     fn new(what: Offering) -> Self {
-        Self(Arc::new(Mutex::new(Some(Seen::now(what)))))
+        Self(Arc::new(Shared {
+            last: std::sync::Mutex::new(Some(what.clone())),
+            seen: Mutex::new(Some(Seen::now(what))),
+        }))
     }
 
     /// What was last seen, however long ago. `None` if there is nothing, or
     /// if the page is being looked at right now.
     pub(crate) fn last_seen(&self) -> Option<Offering> {
-        let seen = self.0.try_lock().ok()?;
+        let seen = self.0.seen.try_lock().ok()?;
         Some(seen.as_ref()?.what.clone())
+    }
+
+    /// The same while the page is being looked at too: then it is what was
+    /// known before. Good enough to foretell something, and not to refuse a
+    /// choice with it.
+    pub(crate) fn glimpse(&self) -> Option<Offering> {
+        let last = self.0.last.lock();
+        last.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn note(&self, what: &Offering) {
+        let last = self.0.last.lock();
+        *last.unwrap_or_else(PoisonError::into_inner) = Some(what.clone());
     }
 
     /// What there is to choose, from memory or, when that is empty or too
@@ -98,8 +122,9 @@ impl Offer {
         link: SourceRequest,
         selector: &Selector,
     ) -> Result<Found<Inspection>, Failure> {
-        let mut seen = self.0.lock().await;
+        let mut seen = self.0.seen.lock().await;
         let seen = refreshed(&mut seen, media, engine, &link).await?;
+        self.note(seen.what);
         let was_asked = seen.was_asked;
         let what = match seen.what {
             Offering::Media { info, playlists } => {
@@ -122,17 +147,21 @@ impl Offer {
         link: SourceRequest,
         selectors: &[Selector],
     ) -> Result<Found<Offers>, Failure> {
-        let mut seen = self.0.lock().await;
+        let mut seen = self.0.seen.lock().await;
         let seen = refreshed(&mut seen, media, engine, &link).await?;
+        self.note(seen.what);
         let was_asked = seen.was_asked;
         let what = match seen.what {
             Offering::Media { info, playlists } => {
                 let (qualities, formats) = media.offers(info, playlists, &link, selectors).await;
-                Offers::Media {
+                let offers = Offers::Media {
                     info: Box::new(MediaInfo::clone(info)),
                     qualities,
                     formats,
-                }
+                };
+                // The playlists have told something since.
+                self.note(seen.what);
+                offers
             }
             Offering::List(list) => Offers::Playlist(Playlist::clone(list)),
             Offering::File(_) => Offers::File,
@@ -287,19 +316,25 @@ mod tests {
 
         let offer = Offer::media(info(&url, 0));
         assert_eq!(title(&offer).await, visit(0, false), "from memory");
-        offer.0.lock().await.as_mut().unwrap().fresh_until = Instant::now();
+        offer.0.seen.lock().await.as_mut().unwrap().fresh_until = Instant::now();
         // Two ask at once: the site is asked once.
         let both = tokio::join!(title(&offer), title(&offer));
         assert_eq!(both, (visit(1, true), visit(1, false)));
         assert_eq!(title(&offer).await, visit(1, false), "kept for the next");
-        let Some(Offering::Media { info: seen, .. }) = offer.last_seen() else {
-            panic!("nothing seen");
+        let seen = |what: Option<Offering>| match what {
+            Some(Offering::Media { info, .. }) => Some(info.title.clone()),
+            _ => None,
         };
-        assert_eq!(seen.title, "visit 1");
+        assert_eq!(seen(offer.last_seen()).as_deref(), Some("visit 1"));
+        // While somebody looks, only what was there before is known.
+        let looking = offer.0.seen.lock().await;
+        assert_eq!(seen(offer.last_seen()), None);
+        assert_eq!(seen(offer.glimpse()).as_deref(), Some("visit 1"));
+        drop(looking);
 
         // After a restart there is nothing in memory.
         let offer = Offer::default();
-        assert!(offer.last_seen().is_none());
+        assert!(offer.last_seen().is_none() && offer.glimpse().is_none());
         assert_eq!(title(&offer).await, visit(2, true));
     }
 }

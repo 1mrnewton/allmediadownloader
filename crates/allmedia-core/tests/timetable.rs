@@ -12,15 +12,15 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Ask, AskQuality, Change, Choice, Core, CoreConfig, CoreEvent, CoreHandle, JobId,
-    JobState, JobView,
+    AddRequest, Ask, AskQuality, Change, Choice, Core, CoreConfig, CoreError, CoreEvent,
+    CoreHandle, GoesTo, JobId, JobState, JobView,
     settings::{
         Category, Days, Slot, Time, WhenAllDone, WhenDone, read_sites, read_types, standard,
     },
 };
 use allmedia_extract::{Url, types::Format};
 use allmedia_testkit::{Server, ServerConfig, serve};
-use support::{clock::Fed, *};
+use support::{av::aac, clock::Fed, *};
 use tokio::sync::broadcast::Receiver;
 
 const MINUTE: i64 = 60;
@@ -971,6 +971,209 @@ async fn the_items_of_a_list_go_to_the_folders_of_their_categories() {
     for (job, place) in done.iter().zip(["Video/clip.mp4", "Audio/song.mp3"]) {
         assert_eq!(job.dest, Some(downloads.join(place)));
     }
+    core.shutdown().await.unwrap();
+}
+
+/// Adds a link of the site for a choice, and waits until that is due.
+async fn to_choose(core: &CoreHandle, link: impl Into<String>, dir: Option<PathBuf>) -> JobId {
+    let request = AddRequest {
+        ask: Ask::Always,
+        dir,
+        ..AddRequest::new(link)
+    };
+    let id = core.add(request).await.unwrap();
+    let asks = |job: &JobView| job.details.awaiting_choice;
+    wait_for(core, id, "the question", asks).await;
+    id
+}
+
+fn selected(text: &str) -> Choice {
+    Choice::Selector(text.into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_of_a_choice_is_known_before_it_is_made() {
+    let dir = temp_dir("goes-to");
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    for path in ["/v.mp4", "/a.m4a"] {
+        server.add_file(path, 20 * KIB, "\"f\"");
+    }
+    let [video, sound] = ["/v.mp4", "/a.m4a"].map(|path| server.url_for(path));
+    let site = Site::new(move |url| {
+        let formats = vec![
+            mp4("video", 720, video.clone()),
+            aac("sound", sound.clone()),
+        ];
+        page(url, "Clip", formats)
+    });
+    let mut cfg = at_any_time(&dir);
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    let [downloads, own] = ["downloads", "chosen"].map(|name| dir.join(name));
+    let of = |folder: PathBuf| GoesTo::Folder(folder);
+    let page = "https://site.example/watch/clip.html";
+    let mut answers = Vec::new();
+    for (choice, folder) in [
+        (selected("b"), "Video"),
+        (selected("ba"), "Audio"),
+        (Choice::Formats(vec!["sound".into()]), "Audio"),
+        (Choice::Formats(vec!["video".into()]), "Video"),
+    ] {
+        let id = to_choose(&core, page, None).await;
+        let folder = downloads.join(folder);
+        let goes_to = core.goes_to(vec![(id, choice.clone())]).await.unwrap();
+        assert_eq!(goes_to, of(folder.clone()), "{choice:?}");
+        answers.push((id, choice, folder));
+    }
+    let [(one, video, _), (other, sound, _), ..] = &answers[..] else {
+        panic!();
+    };
+    let (one, other) = (*one, *other);
+
+    // Several in one answer.
+    let both = vec![(one, video.clone()), (other, video.clone())];
+    let goes_to = core.goes_to(both).await.unwrap();
+    assert_eq!(goes_to, of(downloads.join("Video")));
+    let each = vec![(one, video.clone()), (other, sound.clone())];
+    let goes_to = core.goes_to(each).await.unwrap();
+    assert_eq!(goes_to, GoesTo::Sorted(downloads.clone()));
+
+    // One that the user has given a folder keeps it, and goes with others
+    // only if theirs is the same.
+    let chosen = to_choose(&core, page, Some(own.clone())).await;
+    let alone = core.goes_to(vec![(chosen, sound.clone())]).await.unwrap();
+    assert_eq!(alone, of(own));
+    let mixed = vec![(one, video.clone()), (chosen, video.clone())];
+    assert_eq!(core.goes_to(mixed.clone()).await.unwrap(), GoesTo::Several);
+    core.set_folder(chosen, downloads.join("Video"))
+        .await
+        .unwrap();
+    let goes_to = core.goes_to(mixed).await.unwrap();
+    assert_eq!(goes_to, of(downloads.join("Video")));
+
+    // What can't be had says nothing about the file.
+    let gone = Choice::Formats(vec!["gone".into()]);
+    let goes_to = core.goes_to(vec![(one, gone)]).await.unwrap();
+    assert_eq!(goes_to, GoesTo::Sorted(downloads.clone()));
+    let nonsense = core.goes_to(vec![(one, selected("[["))]).await;
+    assert!(matches!(nonsense, Err(CoreError::InvalidFormat(_))));
+    let nobody = core.goes_to(vec![(JobId::new(), video.clone())]).await;
+    assert!(matches!(nobody, Err(CoreError::NoSuchJob(_))));
+
+    // It is where the file is then.
+    for (id, choice, folder) in answers {
+        core.choose(id, choice.clone()).await.unwrap();
+        let done = wait_for(&core, id, "the file", is(JobState::Completed)).await;
+        assert_eq!(done.dest.unwrap().parent(), Some(&*folder), "{choice:?}");
+        // And that of a file that is there stays the answer.
+        let goes_to = core.goes_to(vec![(id, selected("ba"))]).await.unwrap();
+        assert_eq!(goes_to, of(folder));
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_of_a_choice_goes_by_the_rules_as_they_are() {
+    let dir = temp_dir("goes-to-rules");
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let file = server.url_for("/v.mp4");
+    let site = Site::new(move |url| page(url, "Clip", vec![mp4("a", 720, file.clone())]));
+    let mut cfg = at_any_time(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let id = to_choose(&core, "https://site.example/watch/clip", None).await;
+    let downloads = dir.join("downloads");
+    let ask = async |core: &CoreHandle| {
+        let answer = core.goes_to(vec![(id, selected("b"))]).await;
+        answer.unwrap()
+    };
+    let of = |folder: PathBuf| GoesTo::Folder(folder);
+    assert_eq!(ask(&core).await, of(downloads.join("Video")));
+
+    let apart = dir.join("apart");
+    let mut rules = vec![category("Site", "", "site.example", Some(apart.clone()))];
+    change(&core, [Change::Categories(rules.clone())]).await;
+    assert_eq!(ask(&core).await, of(apart.clone()));
+    change(&core, [Change::Categories(vec![])]).await;
+    assert_eq!(ask(&core).await, of(downloads.clone()));
+
+    // After a restart nobody knows what the page offers, until it is read
+    // again. Then only what holds for any file is said.
+    let restart = async |core: CoreHandle, cfg: &CoreConfig| {
+        core.shutdown().await.unwrap();
+        Core::spawn(cfg.clone()).await.unwrap()
+    };
+    let core = restart(core, &cfg).await;
+    assert_eq!(ask(&core).await, of(downloads.clone()));
+    rules.insert(0, category("Films", "mp4", "", Some("Films".into())));
+    change(&core, [Change::Categories(rules)]).await;
+    assert_eq!(ask(&core).await, GoesTo::Sorted(downloads.clone()));
+    core.choices(id).await.unwrap();
+    assert_eq!(ask(&core).await, of(downloads.join("Films")));
+
+    // With a folder for the run, the whole path counts for nothing.
+    let given = dir.join("given");
+    cfg.save_to = Some(given.clone());
+    let core = restart(core, &cfg).await;
+    let site_only = category("Site", "", "site.example", Some(apart));
+    change(&core, [Change::Categories(vec![site_only])]).await;
+    assert_eq!(ask(&core).await, of(given.join("Site")));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_of_a_choice_from_a_list_is_that_of_its_items() {
+    let dir = temp_dir("goes-to-list");
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    let [clip, song, page, video, sound] =
+        ["/clip.mp4", "/song.mp3", "/watch/c", "/v.mp4", "/a.m4a"].map(|path| server.url_for(path));
+    let site = Site::new(move |url| {
+        let formats = vec![
+            mp4("video", 720, video.clone()),
+            aac("sound", sound.clone()),
+        ];
+        let whole = whole(media(url, "Clip", formats));
+        list(
+            url,
+            Some("All"),
+            vec![link(&clip), link(&song), link(&page), whole],
+        )
+    });
+    let mut cfg = at_any_time(&dir);
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    let id = to_choose(&core, "https://site.example/watch/all", None).await;
+    let downloads = dir.join("downloads");
+    let [videos, sounds] = ["Video", "Audio"].map(|name| GoesTo::Folder(downloads.join(name)));
+    let sorted = GoesTo::Sorted(downloads.clone());
+    for (items, selector, expected) in [
+        (vec![0], None, &videos),
+        (vec![1], None, &sounds),
+        (vec![0, 1], None, &sorted),
+        // What an entry leads to is not known before it is read, but one that
+        // is whole has its formats here.
+        (vec![2], None, &sorted),
+        (vec![3, 0, 0], None, &videos),
+        (vec![3, 1], Some("ba"), &sounds),
+        (vec![3], Some("ba"), &sounds),
+        // Nothing that can be chosen.
+        (vec![], None, &sorted),
+        (vec![7], None, &sorted),
+    ] {
+        let selector = selector.map(str::to_owned);
+        let choice = Choice::Items { items, selector };
+        let goes_to = core.goes_to(vec![(id, choice.clone())]).await.unwrap();
+        assert_eq!(goes_to, *expected, "{choice:?}");
+    }
+    // Where no category has a folder of its own, all of it is certain.
+    change(&core, [Change::Categories(vec![])]).await;
+    let all = Choice::Items {
+        items: vec![0, 1, 2, 3],
+        selector: None,
+    };
+    let goes_to = core.goes_to(vec![(id, all)]).await.unwrap();
+    assert_eq!(goes_to, GoesTo::Folder(downloads));
     core.shutdown().await.unwrap();
 }
 

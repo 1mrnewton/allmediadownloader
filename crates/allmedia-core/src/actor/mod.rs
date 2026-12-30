@@ -69,6 +69,7 @@
 mod expand;
 #[path = "../fresh/actor.rs"]
 mod fresh;
+mod goes_to;
 mod jobs;
 mod progress;
 mod row_facts;
@@ -701,6 +702,7 @@ impl Actor {
                 self.schedule().await;
                 let _ = reply.send(r);
             }
+            Command::GoesTo(choices, reply) => self.goes_to(choices, reply),
             Command::SetFolder(id, folder, reply) => {
                 let _ = reply.send(self.set_folder(id, folder).await);
             }

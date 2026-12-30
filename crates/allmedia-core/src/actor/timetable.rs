@@ -63,7 +63,8 @@ impl Entry {
     /// Its category as the user's rules are now.
     pub(super) fn category<'a>(&self, timetable: &'a Timetable) -> Option<&'a Category> {
         let name = expected_name(&self.rec, &self.meta);
-        timetable.category(&name, &links_of(&self.rec, &self.meta))
+        let links = links_of(&self.rec, &self.meta);
+        timetable.sorting().category(&name, &links)
     }
 
     /// Whether it still has something to do. One that waits for the network
@@ -99,7 +100,7 @@ pub(super) fn expected_name(rec: &JobRecord, meta: &JobMeta) -> String {
 
 /// The links that tell what site the job is from: its own, and that of the
 /// page it was caught on.
-fn links_of<'a>(rec: &'a JobRecord, meta: &'a JobMeta) -> Vec<&'a str> {
+pub(super) fn links_of<'a>(rec: &'a JobRecord, meta: &'a JobMeta) -> Vec<&'a str> {
     let page = page_link(meta);
     page.into_iter().chain([rec.url.as_str()]).collect()
 }
@@ -111,7 +112,9 @@ pub(super) fn sort(timetable: &Timetable, meta: &JobMeta, rec: &mut JobRecord, n
     let Some(downloads) = meta.sort_in.as_deref().filter(|_| rec.dest.is_none()) else {
         return false;
     };
-    let folder = timetable.folder(name, &links_of(rec, meta), downloads);
+    let folder = timetable
+        .sorting()
+        .folder(name, &links_of(rec, meta), downloads);
     let is_new = folder != rec.dir;
     rec.dir = folder;
     is_new
@@ -267,7 +270,7 @@ impl Actor {
             let name = expected_name(&entry.rec, &entry.meta);
             let links = links_of(&entry.rec, &entry.meta);
             let was = category(&before.categories, &name, &links);
-            let is = self.timetable.category(&name, &links);
+            let is = self.timetable.sorting().category(&name, &links);
             let is_another = was.map(|one| &one.name) != is.map(|one| &one.name);
             let is_moved = sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             // The leave to replace a file was for the other folder.

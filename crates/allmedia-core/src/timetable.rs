@@ -13,16 +13,11 @@ mod clock;
 mod command;
 mod times;
 
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-    pin::Pin,
-    sync::Arc,
-};
+use std::{fmt, path::PathBuf, pin::Pin, sync::Arc};
 
-use allmedia_settings::{Category, Settings, slower};
-pub(crate) use categories::category;
+use allmedia_settings::{Settings, slower};
 pub use categories::category_folder;
+pub(crate) use categories::{Sorting, category};
 pub use clock::{Clock, SystemClock};
 pub(crate) use command::run;
 pub(crate) use times::Now;
@@ -40,8 +35,7 @@ pub(crate) struct Timetable {
     /// `None`: all of this is turned off.
     clock: Option<Arc<dyn Clock>>,
     settings: Arc<Settings>,
-    /// The download folder that the app was given for this run.
-    given: Option<PathBuf>,
+    sorting: Sorting,
     now: Now,
     /// Ends when the clock is to be asked again. Only a look replaces it, and
     /// whoever has seen it end takes one.
@@ -58,16 +52,17 @@ impl fmt::Debug for Timetable {
 }
 
 impl Timetable {
-    /// Has taken its first look at the clock, unless that is `None`.
+    /// Has taken its first look at the clock, unless that is `None`. `given`
+    /// is the download folder that the app was given for this run.
     pub(crate) fn new(
         clock: Option<Arc<dyn Clock>>,
         settings: Arc<Settings>,
         given: Option<PathBuf>,
     ) -> Self {
         let mut timetable = Self {
+            sorting: Sorting::new(clock.is_some().then(|| settings.clone()), given),
             clock,
             settings,
-            given,
             now: Now::Always,
             alarm: Box::pin(std::future::pending()),
             ends: Ends::default(),
@@ -87,6 +82,7 @@ impl Timetable {
 
     /// After a change. A new schedule counts from the next look on.
     pub(crate) fn set_settings(&mut self, settings: Arc<Settings>) {
+        self.sorting.set_settings(&settings);
         self.settings = settings;
     }
 
@@ -135,20 +131,8 @@ impl Timetable {
 
     // ---- categories ----------------------------------------------------------
 
-    /// The category of a file of this name from these links. `None` is
-    /// "Other".
-    pub(crate) fn category(&self, name: &str, links: &[&str]) -> Option<&Category> {
-        self.clock.as_ref()?;
-        category(&self.settings.categories, name, links)
-    }
-
-    /// The folder for a file of this name from these links, if it is sorted
-    /// in this download folder.
-    pub(crate) fn folder(&self, name: &str, links: &[&str], downloads: &Path) -> PathBuf {
-        match self.category(name, links) {
-            Some(category) => category_folder(category, downloads, self.given.as_deref()),
-            None => downloads.to_owned(),
-        }
+    pub(crate) fn sorting(&self) -> &Sorting {
+        &self.sorting
     }
 
     // ---- what follows ----------------------------------------------------------
