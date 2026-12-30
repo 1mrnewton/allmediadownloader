@@ -106,7 +106,8 @@ its input ends.
   `apps/allmedia-desktop/src/paths.rs`. Change both together.
 - Its program is `allmedia` (`allmedia.exe`) in the folder of this one, or
   `Contents/MacOS/allmedia` of the macOS bundle this one is in.
-  `ALLMEDIA_APP` names another, for tests.
+  `ALLMEDIA_APP` names another, for tests. In a debug build `ALLMEDIA_LIMIT_MS`
+  says how long the app has for anything, in milliseconds, for tests too.
 - The app is started without arguments, with its stdin, stdout and stderr
   connected to nothing, and in a process group of its own (on Windows outside
   of the browser's job, if the job allows it), because Firefox ends the group
