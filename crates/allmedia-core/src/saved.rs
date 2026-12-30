@@ -244,11 +244,16 @@ pub(crate) struct HomeId {
     /// Of the top folder of its disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk: Option<FileId>,
+    /// It was only in the place of the folder of another download, whose disk
+    /// was not connected. When that is, this one is out of sight for good, so
+    /// nobody is to wait for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stands_in: bool,
 }
 
 impl HomeId {
     /// Of a download whose file is to be `dest`.
-    pub(crate) fn of(dest: &Path) -> Option<Self> {
+    pub(crate) fn of(dest: &Path, stands_in: bool) -> Option<Self> {
         let folder = dest.parent()?;
         let found = std::fs::metadata(folder).ok().filter(Metadata::is_dir)?;
         // FAT and exFAT know no time for the top folder of a disk, and say
@@ -257,6 +262,7 @@ impl HomeId {
         Some(Self {
             folder: id,
             disk: top_of_disk(folder),
+            stands_in,
         })
     }
 
@@ -275,6 +281,11 @@ impl HomeId {
                 ErrorKind::NotFound | ErrorKind::NotADirectory
             )),
         }
+    }
+
+    /// See the field.
+    pub(crate) fn stands_in(self) -> bool {
+        self.stands_in
     }
 
     /// Whether its disk is connected where `dest` is, whatever became of the
@@ -481,9 +492,9 @@ mod tests {
         let folder = folder("home-id");
         let (home, away) = (folder.join("home"), folder.join("away"));
         let dest = home.join("a");
-        assert_eq!(HomeId::of(&dest), None);
+        assert_eq!(HomeId::of(&dest, false), None);
         std::fs::create_dir(&home).unwrap();
-        let id = HomeId::of(&dest);
+        let id = HomeId::of(&dest, false);
         let has_its_disk = || id.unwrap().has_its_disk(&dest);
         std::fs::write(&dest, "some").unwrap();
         assert_eq!(HomeId::is_gone(id, &dest), Some(false));

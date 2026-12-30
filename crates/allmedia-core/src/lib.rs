@@ -898,6 +898,7 @@ pub(crate) enum Command {
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
+    WaitsForFolder(JobId, oneshot::Sender<Result<bool, CoreError>>),
     Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
     Settings(oneshot::Sender<Arc<Settings>>),
     ChangeSetting(Change, oneshot::Sender<Result<(), CoreError>>),
@@ -1319,6 +1320,14 @@ impl CoreHandle {
     pub async fn set_folder(&self, id: JobId, folder: impl Into<PathBuf>) -> Result<(), CoreError> {
         let folder = folder.into();
         self.ask(|r| Command::SetFolder(id, folder, r)).await?
+    }
+
+    /// Whether a try of this job would fail with [`DiskProblem::Away`] now,
+    /// because what it has is in a folder that is gone, or has another one in
+    /// its place. This looks at the disk and asks no server. A complete job
+    /// waits for nothing.
+    pub async fn waits_for_folder(&self, id: JobId) -> Result<bool, CoreError> {
+        self.ask(|r| Command::WaitsForFolder(id, r)).await?
     }
 
     /// Everything about one torrent: its files, how far they are, who is

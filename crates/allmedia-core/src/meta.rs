@@ -328,7 +328,7 @@ mod tests {
             wanted_name: Some("clip.mp4".into()),
             caught: Some(crate::caught::example()),
             part: FileId::at(here),
-            home: HomeId::of(here),
+            home: HomeId::of(here, true),
             file: FileMark::at(here),
             found_name: Some("clip (HD).mp4".into()),
             sort_in: Some("/home/ama/Downloads".into()),

@@ -160,6 +160,7 @@ impl Setup {
     /// it `had`.
     async fn stays_away(&self, id: JobId, had: u64) {
         let was_there = self.downloads().exists();
+        assert!(self.core.waits_for_folder(id).await.unwrap());
         self.core.resume(id).await.unwrap();
         let reason = expect_failure(&self.core, id, FailureKind::Disk).await;
         let failed = job(&self.core, id).await;
@@ -188,6 +189,7 @@ impl Setup {
     }
 
     async fn completes(&self, id: JobId) -> Vec<u8> {
+        assert!(!self.core.waits_for_folder(id).await.unwrap());
         self.core.resume(id).await.unwrap();
         self.is_done(id).await
     }
@@ -448,12 +450,10 @@ async fn a_download_never_starts_over_beside_the_folder_it_is_in() {
                 s.stays_away(id, had).await;
             }
             // Other downloads are free to use it.
-            let link = AddRequest {
-                filename: Some("other.bin".into()),
-                ..AddRequest::new(s.server.url_for("/v.mp4"))
-            };
+            let link = AddRequest::new(s.server.url_for("/v.mp4"));
             let other = s.core.add(link).await.unwrap();
             s.is_done(other).await;
+            assert!(!s.core.waits_for_folder(other).await.unwrap());
 
             std::fs::remove_dir_all(s.downloads()).unwrap();
             std::fs::rename(&away, s.downloads()).unwrap();
@@ -465,6 +465,48 @@ async fn a_download_never_starts_over_beside_the_folder_it_is_in() {
             assert_eq!(s.files().len(), 1, "{case}: {:?}", s.files());
             s.core.shutdown().await.unwrap();
         }
+    }
+}
+
+/// Another download begins in the folder that is there while the disk is not.
+/// When the disk is back, what that one has is out of sight for good: so it
+/// starts over, and nobody is told to look for its folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_in_the_place_of_a_folder_that_is_away_starts_over() {
+    for ends_by_itself in [true, false] {
+        let mut s = Setup::new("lost-stand-in").await;
+        let id = s.half_way("/file.bin").await;
+        let had = s.pauses(id).await.downloaded;
+        let away = s.take_folder();
+
+        let sound = fixture("aac.m4a").len() as u64;
+        let link = AddRequest::new(s.server.url_for("/v.mp4"));
+        let other = s.core.add(link).await.unwrap();
+        wait_for(&s.core, other, "some of it", |j| j.downloaded > sound).await;
+        let its_own = s.dir.join("its-own");
+        let connect = || {
+            std::fs::rename(s.downloads(), &its_own).unwrap();
+            std::fs::rename(&away, s.downloads()).unwrap();
+        };
+        if ends_by_itself {
+            connect();
+            s.links_die();
+            wait_for_failure(&s.core, other).await;
+        } else {
+            s.pauses(other).await;
+            let_through(&s.server);
+            s.core.resume(id).await.unwrap();
+            expect_failure(&s.core, id, FailureKind::Disk).await;
+            assert_eq!(job(&s.core, id).await.details.out_of_reach, Some(had));
+            connect();
+        }
+        s.links_live();
+        let_through(&s.server);
+        s.restart().await;
+        s.completes(other).await;
+        assert!(s.completes(id).await == *s.server.body);
+        assert_eq!(s.files(), ["file.bin", "v.mp4"]);
+        s.core.shutdown().await.unwrap();
     }
 }
 

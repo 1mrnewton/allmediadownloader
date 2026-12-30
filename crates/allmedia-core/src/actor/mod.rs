@@ -289,7 +289,7 @@ impl Entry {
     /// its disk has lost it. Then there is nothing to wait for.
     fn is_elsewhere(&self, dest: &Path) -> bool {
         let was_away = self.out_of_reach().is_some();
-        if !was_away && self.rec.downloaded == 0 {
+        if self.was_in_stand_in() || (!was_away && self.rec.downloaded == 0) {
             return false;
         }
         let has_data = || {
@@ -300,6 +300,11 @@ impl Entry {
         HomeId::is_gone(self.meta.home, dest).unwrap_or(was_away)
             && !self.has_made(&part_path(dest))
             && !has_data().unwrap_or(false)
+    }
+
+    /// See [`HomeId::stands_in`].
+    fn was_in_stand_in(&self) -> bool {
+        self.meta.home.is_some_and(HomeId::stands_in)
     }
 
     /// Whether a run may not begin at `dest`, because it would start over: it
@@ -682,6 +687,14 @@ impl Actor {
             }
             Command::SetFolder(id, folder, reply) => {
                 let _ = reply.send(self.set_folder(id, folder).await);
+            }
+            Command::WaitsForFolder(id, reply) => {
+                let waits = |entry: &mut Entry| {
+                    let dest = entry.rec.dest.as_deref();
+                    entry.rec.state != JobState::Completed
+                        && dest.is_some_and(|dest| entry.waits_for_folder(dest))
+                };
+                let _ = reply.send(self.visible_mut(id).map(waits));
             }
             Command::Ffmpeg(look_again, reply) => {
                 if look_again && let Some(tools) = self.media.tools().anew() {
