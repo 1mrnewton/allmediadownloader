@@ -155,6 +155,8 @@ dependencies = [
  "allmedia-testkit",
  "gpui",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "serde_json",
  "tokio",
  "tracing",

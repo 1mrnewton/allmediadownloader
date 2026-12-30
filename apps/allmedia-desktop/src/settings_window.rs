@@ -36,6 +36,7 @@ use crate::{
         WAITING, window_options,
     },
     theme::{ReduceMotion, Theme, ThemeChoice},
+    title_bar,
     view::{
         CloseWindow, HideApp, HideOtherApps, MainView, MinimiseWindow, OpenSettings, ShowWindow,
         ToggleFullScreen, ZoomWindow, can_write, error_text,
@@ -90,6 +91,8 @@ const IN_WINDOW: &str = "SettingsWindow && !Menu && !Dialog";
 pub(crate) fn follow_look(now: &Settings, forced: ThemeChoice, cx: &mut App) {
     let choice = forced.or(now.theme);
     cx.set_global(choice);
+    // First, for it changes what the system says of the app's appearance.
+    title_bar::follow(choice, cx);
     cx.set_global::<Theme>(choice.theme(cx.window_appearance()));
     cx.set_global(ReduceMotion(now.reduce_motion));
 }
