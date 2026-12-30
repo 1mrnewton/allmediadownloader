@@ -48,6 +48,13 @@ ff $PICTURE $AV1 $PLAIN av1.mp4
 # Audio only, plain and fragmented.
 ff $TONE $AAC $PLAIN aac.m4a
 ff $TONE $AAC $PLAIN -movflags +empty_moov+default_base_moof -frag_duration 250000 aac.frag.m4a
+# By Apple's encoder, which says in a note and in no edit what is played. Only
+# a Mac has it; elsewhere the file stays as it is.
+if command -v afconvert >/dev/null; then
+    ff $TONE $PLAIN noted.wav
+    afconvert -f m4af -d aac -b 32000 noted.wav noted.m4a
+    rm noted.wav
+fi
 
 # Video and audio in one file, plain and fragmented.
 ff $PICTURE $TONE $H264 $AAC $PLAIN av.mp4

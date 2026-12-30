@@ -15,6 +15,7 @@ use crate::{
     audio::raw,
     entry::Look,
     files::{Pieces, Watch},
+    gapless,
     heads::Head,
     job::Control,
     mp4,
@@ -55,6 +56,17 @@ pub(crate) struct Found {
     pub(crate) look: Option<Look>,
     /// What the output is told about the track.
     pub(crate) wrote: StreamDesc,
+}
+
+impl Found {
+    /// Which part of the track is played, and the ticks per second that is
+    /// counted in: `movie`, those of its edit list, or for a note its own.
+    pub(crate) fn played(&self, movie: u32) -> (Vec<Cut>, u32) {
+        match self.gapless.and_then(gapless::cut) {
+            Some(cut) => (vec![cut], self.params.timescale.get()),
+            None => (self.edits.clone(), movie),
+        }
+    }
 }
 
 /// What an input gives next.

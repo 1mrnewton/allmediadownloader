@@ -395,6 +395,156 @@ impl Pieces {
         }
     }
 
+    /// Has every PES packet of sound say how long it is, as most writers do.
+    pub(crate) fn state_sound(&mut self) {
+        for piece in &mut self.0 {
+            let mut lens = pes_of(piece, SOUND).into_iter().map(|pes| pes.len() - 6);
+            for packet in piece.as_chunks_mut::<PACKET>().0 {
+                if pid(packet) == SOUND && starts(packet) {
+                    let len = lens.next().and_then(|len| u16::try_from(len).ok());
+                    let at = contents(packet) + 4;
+                    packet[at..at + 2].copy_from_slice(&len.unwrap_or(0).to_be_bytes());
+                }
+            }
+        }
+    }
+
+    /// Writes the sound in PES packets of `most` frames that say how long they
+    /// are, each as soon as a picture is decoded that comes less than `ahead`
+    /// seconds before it, and what is left behind the last. A new piece starts
+    /// with a picture, so the sound that is due then ends the one before.
+    pub(crate) fn write_sound(&mut self, most: usize, ahead: f64) {
+        let ahead = (ahead * SECOND as f64) as i64;
+        let old = pes_of(&self.whole(), SOUND);
+        let frames: Vec<AacFrame> = old.iter().flat_map(|pes| frames_of(pes)).collect();
+        let mut sound = frames.chunks(most).peekable();
+        let mut count = 0;
+        let mut written = |until: i64| {
+            let mut out = Vec::new();
+            while let Some(some) = sound.next_if(|some| some[0].time < until) {
+                let bytes: Vec<&[u8]> = some.iter().map(|frame| frame.bytes).collect();
+                out.extend(packets(
+                    SOUND,
+                    &pes(0xC0, some[0].time, &bytes.concat()),
+                    &mut count,
+                ));
+            }
+            out
+        };
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        for piece in &self.0 {
+            let mut out = Vec::new();
+            let mut is_first = true;
+            for packet in packets_of(piece)
+                .iter()
+                .filter(|p| pid(p.as_slice()) != SOUND)
+            {
+                if pid(packet) == PICTURE && starts(packet) {
+                    let header = &packet[contents(packet)..];
+                    let at = if header[7] >> 6 == 3 { 14 } else { 9 };
+                    let due = written(timestamp(&header[at..]) + ahead);
+                    match pieces.last_mut().filter(|_| is_first) {
+                        Some(last) => last.extend(due),
+                        None => out.extend(due),
+                    }
+                    is_first = false;
+                }
+                out.extend(packet);
+            }
+            pieces.push(out);
+        }
+        pieces
+            .last_mut()
+            .expect("a piece")
+            .extend(written(i64::MAX));
+        self.0 = pieces;
+        self.state_sound();
+    }
+
+    /// Writes each PES packet of sound where the next one starts, and the last
+    /// of a piece at its end, as a muxer does that collects sound until a
+    /// packet is full and puts what is left behind the pictures of the piece.
+    pub(crate) fn hold_sound(&mut self) {
+        for piece in &mut self.0 {
+            let (mut out, mut held) = (Vec::new(), Vec::new());
+            for packet in packets_of(piece) {
+                if pid(packet) != SOUND {
+                    out.extend(packet);
+                    continue;
+                }
+                if starts(packet) {
+                    out.append(&mut held);
+                }
+                held.extend(packet);
+            }
+            out.append(&mut held);
+            *piece = out;
+        }
+    }
+
+    /// Puts so many PES packets of sound into each piece, behind its pictures,
+    /// and what is left into the last. A muxer that gets the sound later than
+    /// the pictures cuts a stream like that.
+    pub(crate) fn share_sound(&mut self, shares: &[usize]) {
+        let mut sound: Vec<Vec<u8>> = Vec::new();
+        for packet in packets_of(&self.whole()) {
+            if pid(packet) != SOUND {
+                continue;
+            }
+            if starts(packet) {
+                sound.push(Vec::new());
+            }
+            sound.last_mut().expect("a start").extend(packet);
+        }
+        self.keep(|_, packet| pid(packet) != SOUND);
+        let mut sound = sound.into_iter();
+        let last = self.0.len() - 1;
+        for (number, piece) in self.0.iter_mut().enumerate() {
+            let share = match shares.get(number) {
+                Some(share) if number < last => *share,
+                _ => usize::MAX,
+            };
+            piece.extend(sound.by_ref().take(share).flatten());
+        }
+    }
+
+    /// Makes the last picture so long that its last packet has so many bytes
+    /// to spare, with zeros that belong to no unit.
+    pub(crate) fn spare_at_the_end(&mut self, spare: usize) {
+        let piece = self.0.last_mut().expect("a piece");
+        let all = packets_of(piece);
+        let is_picture = |packet: &[u8; PACKET]| pid(packet) == PICTURE;
+        let from = all
+            .iter()
+            .rposition(|packet| is_picture(packet) && starts(packet))
+            .expect("a picture");
+        let mut count = all[from][3] & 0x0F;
+        let mut last = pes_of(&piece[from * PACKET..], PICTURE).remove(0);
+        let room = PACKET - 4;
+        let over = (last.len() + spare) % room;
+        last.resize(last.len() + (room - over) % room, 0);
+        let rest = all[from..].iter().filter(|packet| !is_picture(packet));
+        let rest: Vec<u8> = rest.flatten().copied().collect();
+        piece.truncate(from * PACKET);
+        piece.extend(packets(PICTURE, &last, &mut count));
+        piece.extend(rest);
+    }
+
+    /// Repeats the tables of every piece after each so many packets.
+    pub(crate) fn repeat_tables(&mut self, every: usize) {
+        for piece in &mut self.0 {
+            let all = packets_of(piece);
+            let is_table = |packet: &&[u8; PACKET]| matches!(pid(packet.as_slice()), PAT | PMT);
+            let tables: Vec<u8> = all.iter().filter(is_table).flatten().copied().collect();
+            let mut out = Vec::new();
+            for some in piece.chunks(every * PACKET) {
+                out.extend(some);
+                out.extend(&tables);
+            }
+            *piece = out;
+        }
+    }
+
     /// Loses one packet of a stream: this one of the PES packet with this
     /// number. Returns whether there is one.
     pub(crate) fn lose(&mut self, stream: u16, number: usize, packet: usize) -> bool {
