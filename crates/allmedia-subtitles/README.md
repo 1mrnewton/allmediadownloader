@@ -1,1 +1,202 @@
 # allmedia-subtitles
+
+Subtitle text: WebVTT, SRT and TTML in, one kind of track out, and from there
+WebVTT and SRT. And the pieces of a segmented track, as HLS and DASH serve
+them, joined into one.
+
+- **No I/O, no async, no dependencies.** You fetch the files; this crate reads
+  what you hand it. Text comes in as `&str`, so other encodings are turned into
+  that before.
+- **WebVTT** by the parser that the [W3C text](https://www.w3.org/TR/webvtt1/)
+  defines step by step.
+- **SRT** as it is found: comma or dot, no numbers, empty lines in the wrong
+  places, `<i>`, `<font>` and `{\an8}`.
+- **TTML**, also called DFXP: clock times, frames and ticks, times inside
+  times, styles by name.
+- **In fragmented MP4**: samples of WebVTT (`wvtt`) and of TTML (`stpp`).
+- **Joining**: a cue that is on the screen where the track was cut is in both
+  pieces. It becomes one again. `X-TIMESTAMP-MAP` is followed, also when its
+  clock starts again.
+- **Built for files you do not trust**: it never panics, the work grows only
+  with the length of the file, and it stops at limits you can set.
+
+## A file
+
+```rust
+use allmedia_subtitles::read_webvtt;
+
+let text = "WEBVTT
+
+intro
+00:01.000 --> 00:02.500 line:0
+<v Ann>Who's <i>there?</i></v>
+
+00:0x.000 --> 00:04.000
+Nobody can tell when this is.
+
+00:05.000 --> 00:06.000
+R&amp;B
+";
+let subtitles = read_webvtt(text)?;
+
+let cue = &subtitles.track.cues[0];
+assert_eq!((cue.start, cue.end), (1000, 2500));
+assert_eq!(cue.text.words(), "Who's there?");
+let span = &cue.text.spans()[1];
+assert_eq!(span.text, "there?");
+assert!(span.style.italic);
+assert_eq!(span.speaker.as_deref(), Some("Ann"));
+
+// A damaged cue costs that cue, and you are told.
+assert_eq!(subtitles.track.cues.len(), 2);
+assert_eq!(subtitles.left_out, 1);
+assert_eq!(subtitles.first_left_out.unwrap().to_string(), "line 7");
+
+assert_eq!(
+    subtitles.track.to_srt(),
+    "1
+00:00:01,000 --> 00:00:02,500
+Who's <i>there?</i>
+
+2
+00:00:05,000 --> 00:00:06,000
+R&B
+"
+);
+# Ok::<(), allmedia_subtitles::Error>(())
+```
+
+`read_srt` and `read_ttml` do the same for the other two, and
+`Track::to_webvtt` writes the other format.
+
+## The pieces of a track
+
+A `Joiner` takes them in their order, each with the time it begins, in
+milliseconds from the first picture:
+
+```rust
+use allmedia_subtitles::{Clock, Joiner};
+
+// The pictures begin at 900 000 ticks of their own clock.
+let mut joiner = Joiner::new(Clock::Hls { first_picture: Some(900_000) });
+joiner.push_webvtt(
+    "WEBVTT
+X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000
+
+00:04.000 --> 00:06.000
+Until the end of the piece,
+",
+    0,
+)?;
+joiner.push_webvtt(
+    "WEBVTT
+X-TIMESTAMP-MAP=MPEGTS:1440000,LOCAL:00:00:00.000
+
+00:00.000 --> 00:01.500
+Until the end of the piece,
+
+00:02.000 --> 00:03.000
+and on.
+",
+    6000,
+)?;
+let track = joiner.finish().track;
+assert_eq!(track.cues.len(), 2);
+assert_eq!((track.cues[0].start, track.cues[0].end), (4000, 7500));
+assert_eq!((track.cues[1].start, track.cues[1].end), (8000, 9000));
+# Ok::<(), allmedia_subtitles::Error>(())
+```
+
+For MP4, `Mp4Track::read` takes the initialization section and
+`Joiner::push_mp4` the pieces. `Joiner::push_ttml` takes documents that are
+pieces on their own.
+
+`Clock` says what the times in the pieces mean:
+
+| Clock | The times |
+|---|---|
+| `Hls` | are tied to the clock of the pictures by `X-TIMESTAMP-MAP`. That clock starts again after 2^33 ticks, so of all the moments a time can mean it is the one closest to its piece |
+| `Stream` | go on from piece to piece |
+| `Piece` | start again in every piece |
+| `StreamOrPiece` | are one of the last two. A DASH manifest does not say which, so the cues decide: read the wrong way they are over before their piece begins, or are far behind it |
+
+Two cues are one when they have the same words with the same marks, are in
+different pieces, or different samples of one, and overlap or touch. Two
+milliseconds between them are taken for rounding. So a line that is said twice
+without a pause, exactly at a cut, becomes one longer cue: nothing in the
+pieces tells the two apart.
+
+## What is refused, and what is left out
+
+A file is refused when it is something else, and when it passes a limit. In a
+`Joiner` nothing is kept of a piece that is refused, and the next one can be
+added all the same. The error says which piece it was, and the line or the
+byte:
+
+```text
+piece 3, line 12: more than 200000 cues
+```
+
+This is every refusal:
+
+- **Something else**: a text that does not begin with `WEBVTT`; one that has
+  words but no line with two times, read as SRT; one whose first element is not
+  `tt`; MP4 without a `moov` or `moof` box, with boxes that are cut off, or
+  with samples that are larger than the piece.
+- **`X-TIMESTAMP-MAP`** that cannot be read, when the clock is `Hls`.
+- **Other tracks**: an initialization section with another kind of track, or
+  an encrypted one.
+- **The limits**, below.
+
+A cue is left out and counted when its times cannot be read or are in the
+wrong order, when a tag with its times is broken, when it is cut off, and in a
+TTML file when nothing says when it ends. Words in a WebVTT file that belong
+to no cue count too.
+
+## Limits
+
+| `Limits` | By default | Why |
+|---|---|---|
+| `max_cues` | 200 000 | A film has 1 500 cues, and a day with a new line in every second 86 400. Repeats count |
+| `max_cue_bytes` | 16 KiB | Two full lines are a hundred letters, and below 2 KiB with a mark around every one |
+| `max_depth` | 64 | Real cues have three or four tags inside each other, and a TTML document adds five elements |
+| `max_memory` | 128 MiB | A film takes one. Without it, a text full of short marks grows to twenty times its length |
+
+Two more are fixed. The name of a speaker is cut after 256 bytes
+(`Text::MAX_SPEAKER_BYTES`). A cue later than 10^14 milliseconds, three
+thousand years, is damaged. The text itself is yours, and so is how much of it
+you take from a server.
+
+## What is not kept
+
+- **Where a cue is on the screen**, its colours and its font: settings,
+  regions, style sheets, classes, `<font>`, `{\an8}`, and what a TTML document
+  says about any of these.
+- **The names or numbers of cues**, comments, languages, and TTML metadata,
+  who speaks included.
+- **Empty lines and spaces at the edges of a line.** They stand for a place on
+  the screen, and neither format can write an empty line inside a cue.
+- **Karaoke**: the times of single words. The cue stays whole. In a TTML
+  paragraph that has no end of its own, spans with times become cues.
+- **Ruby** in WebVTT becomes `漢(kan)`.
+- **Speakers in SRT**, which has no place for them.
+
+Entities are the ones that WebVTT and XML define, and numbers. Others, like
+`&eacute;`, stay as they are written. SRT has no way to write a `<` that is not
+a mark, so where one would be taken for a mark `to_srt` writes `&lt;`, and
+`read_srt` reads that.
+
+What is written is read back to the same track, for both formats, but for the
+speakers in SRT.
+
+Pictures as subtitles (PGS, VobSub), CEA-608 inside the pictures, and putting
+a track into an MP4 or MKV file are not here.
+
+## Try it
+
+```text
+cargo run -p allmedia-subtitles --example subtitles-convert -- srt episode.vtt
+```
+
+Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
+Licensed under MIT or Apache-2.0, at your option.
