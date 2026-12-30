@@ -415,3 +415,52 @@ fn rename_header(sink: &mut Sink) -> Result<(), Failed> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_is_one_stretch_at_its_own_speed() {
+        let cut = |media_time, duration, rate| Cut {
+            duration,
+            media_time,
+            rate,
+        };
+        let window = |start, lasts| Some(Window { start, lasts });
+        assert_eq!(Window::of(&[]), window(None, None));
+        let played = cut(Some(1024), 500, NORMAL_RATE);
+        assert_eq!(Window::of(&[played]), window(Some(1024), Some(500)));
+        // A length of zero is to the end, and what is empty before it is not
+        // sound.
+        let open = cut(Some(0), 0, NORMAL_RATE);
+        let empty = cut(None, 90, NORMAL_RATE);
+        assert_eq!(Window::of(&[empty, open]), window(Some(0), None));
+        assert_eq!(Window::of(&[played, open]), None);
+        assert_eq!(Window::of(&[cut(Some(0), 9, NORMAL_RATE * 2)]), None);
+    }
+
+    #[test]
+    fn a_time_is_rounded_to_the_nearest_sample() {
+        assert_eq!(samples(1000, 1000, 44_100), 44_100);
+        assert_eq!(samples(1, 90_000, 44_100), 0);
+        assert_eq!(samples(2, 90_000, 44_100), 1);
+        assert_eq!(samples(-2, 90_000, 44_100), -1);
+        assert_eq!(samples(5, 0, 8000), 40_000);
+    }
+
+    #[test]
+    fn a_bitrate_goes_to_the_nearest_and_the_higher_of_two() {
+        let (new, old) = (Version::Mpeg1, Version::Mpeg2);
+        for (version, asked, wanted) in [
+            (new, 128, 128),
+            (new, 144, 160),
+            (new, 143, 128),
+            (new, 320, 320),
+            (old, 320, 160),
+            (old, 33, 32),
+        ] {
+            assert_eq!(nearest(version, asked), wanted, "{version:?}, {asked}");
+        }
+    }
+}
