@@ -30,6 +30,7 @@ mod words;
 pub(crate) use waiting::NOT_BUILT;
 pub(crate) use {
     ffmpeg::Ffmpeg,
+    parts::note,
     values::{ChangeId, Row},
     view::{
         Facts, Options, PathKind, PickPath, SettingsEvent, SettingsView, save_to, system_picker,

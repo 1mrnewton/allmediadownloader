@@ -19,6 +19,7 @@ mod copied;
 mod crashed;
 mod details;
 mod facts;
+mod fresh;
 mod logins;
 mod offers;
 mod pictures;

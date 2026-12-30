@@ -401,6 +401,7 @@ impl Row {
                 is_kept: details.keeps_folder,
                 room: &room,
             },
+            details.fresh_link,
         ))
     }
 
@@ -554,6 +555,7 @@ impl Row {
             State::Done => Some(Action::Reveal),
             State::NeedsFfmpeg => Some(Action::Settings),
             State::Failed if self.needs_login() => Some(Action::ImportCookies),
+            State::Failed if self.needs_fresh_link() => Some(Action::FreshLink),
             State::NoNetwork | State::DiskFull | State::Failed => Some(Action::Retry),
         }
     }
@@ -564,13 +566,19 @@ impl Row {
     }
 
     /// Whether More is the button at the row's end. On a row that needs its
-    /// user that is Retry, "Settings…", "Import cookies…" or "Choose…", and
-    /// More stands before it.
+    /// user that is Retry, "Settings…", "Import cookies…", "Get a fresh link"
+    /// or "Choose…", and More stands before it.
     pub(super) fn is_more_last(&self) -> bool {
         let action = self.action();
         !matches!(
             action,
-            Some(Action::Retry | Action::Settings | Action::ImportCookies | Action::Choose)
+            Some(
+                Action::Retry
+                    | Action::Settings
+                    | Action::ImportCookies
+                    | Action::FreshLink
+                    | Action::Choose
+            )
         )
     }
 }
@@ -711,6 +719,8 @@ pub(super) enum Action {
     Settings,
     /// Take the user's login for the site from a file.
     ImportCookies,
+    /// Open its page, where the browser gets another link.
+    FreshLink,
     /// Pick the quality the download waits for.
     Choose,
     /// Stop reading the page and take the row away. Only while nothing is
@@ -730,6 +740,7 @@ impl Action {
             Self::Retry => "Retry",
             Self::Settings => "Settings…",
             Self::ImportCookies => "Import cookies…",
+            Self::FreshLink => "Get a fresh link",
             Self::Choose => "Choose quality…",
             Self::Cancel => "Cancel",
             Self::Reveal => words::SHOW_IN_FOLDER,
@@ -742,7 +753,7 @@ impl Action {
             Self::Resume | Self::StartNow => "play",
             Self::Retry => "retry",
             Self::Settings => "settings",
-            Self::ImportCookies => "link",
+            Self::ImportCookies | Self::FreshLink => "link",
             Self::Choose => "download",
             Self::Cancel => "close",
             Self::Reveal => "folder",

@@ -368,6 +368,7 @@ impl MainView {
                 || self.asking.is_some()
                 || self.crashed.is_some()
                 || self.asks_for_cookies(cx)
+                || self.linking.is_some()
                 || self.logins.importer.read(cx).is_working()
                 || self.row_menu.is_some(),
             field_is_empty: text.is_empty() || self.adding.as_deref() == Some(text),

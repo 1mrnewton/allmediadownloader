@@ -265,7 +265,8 @@ impl MainView {
     }
 
     /// Retry, "Settings…" while the download needs ffmpeg and there is none,
-    /// "Import cookies…" while it needs a login and there is no new one,
+    /// "Import cookies…" while it needs a login and there is no new one, "Get
+    /// a fresh link" while its page can be opened for one,
     /// "Choose…" while it waits for its quality or its files, or "Show it" if
     /// its torrent is in another row.
     fn last_button(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Div {
@@ -286,6 +287,7 @@ impl MainView {
             Some(Action::ImportCookies) if !row.has_new_login(&self.surroundings()) => {
                 ("cookies", Button::new("cookies", "Import cookies…"))
             }
+            Some(Action::FreshLink) => ("link", Button::new("link", "Get a fresh link")),
             _ => ("retry", Button::new("retry", "Retry")),
         };
         let button = button
@@ -302,6 +304,9 @@ impl MainView {
                 match name {
                     "choose" => return this.choose_quality(&[id], window, cx),
                     "cookies" => return this.import_cookies(&[id], window, cx),
+                    // One page for a double click.
+                    "link" if click.click_count() < 2 => return this.get_fresh_link(&[id], cx),
+                    "link" => return,
                     "settings" => {
                         return settings_window::open(Some(settings::Row::Ffmpeg), cx);
                     }
@@ -487,6 +492,7 @@ fn action_button(id: JobId, action: Action, cx: &mut Context<MainView>) -> IconB
         | Action::Retry
         | Action::Settings
         | Action::ImportCookies
+        | Action::FreshLink
         | Action::Choose
         | Action::Cancel => button,
     };
@@ -507,6 +513,7 @@ fn action_button(id: JobId, action: Action, cx: &mut Context<MainView>) -> IconB
                 Action::Reveal => this.reveal(id, cx),
                 Action::Choose => this.choose_quality(&[id], window, cx),
                 Action::ImportCookies => this.import_cookies(&[id], window, cx),
+                Action::FreshLink => this.get_fresh_link(&[id], cx),
                 Action::Cancel => this.press_remove(id, click, window, cx),
             }
         }),

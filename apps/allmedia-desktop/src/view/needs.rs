@@ -127,7 +127,7 @@ impl Row {
             State::NeedsFfmpeg => "Install ffmpeg, or pick another format".to_owned(),
             State::NoNetwork => "Resumes when the connection is back".to_owned(),
             State::DiskFull => Room::of(&self.job.details, around.conditions).hint(),
-            _ => return None,
+            _ => return self.link_hint().map(str::to_owned),
         })
     }
 
@@ -144,7 +144,7 @@ impl Row {
             State::Failed if self.has_new_login(around) => {
                 "There are cookies for this site now. Retry to use them.".to_owned()
             }
-            _ => return None,
+            _ => return self.link_to_do().map(str::to_owned),
         })
     }
 }

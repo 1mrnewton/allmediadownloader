@@ -51,11 +51,16 @@ fn caught(link: &str, page: &str) -> AddRequest {
 
 impl Bench {
     async fn new(name: &str) -> Self {
+        Self::with(name, |_| {}).await
+    }
+
+    async fn with(name: &str, set: impl FnOnce(&mut CoreConfig)) -> Self {
         let dir = temp_dir(&format!("fresh-{name}"));
         let clock = Fed::new(1_000_000, |_| 0);
         let mut cfg = config(&dir);
         cfg.clock = Arc::new(clock.clone());
         cfg.database = Some(dir.join("jobs.db"));
+        set(&mut cfg);
         let server = serve(ServerConfig::new(16)).await;
         // After a 403 the engine asks a few times again.
         server.state.expired_status.store(410, Ordering::SeqCst);
@@ -417,16 +422,20 @@ async fn a_link_that_never_worked_is_replaced_by_one_of_the_same_name() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_download_can_get_its_link_too_and_stays_paused_if_told_to() {
-    let b = Bench::new("paused").await;
+    let one_at_a_time = |cfg: &mut CoreConfig| cfg.max_active = Some(1);
+    let b = Bench::with("paused", one_at_a_time).await;
     b.server.add_file("/a.bin?1", LEN, TAG);
     let id = b.expired("/a.bin?1", Some(PAGE)).await;
-    // Tried again, and stopped before the server has answered.
+    // Tried again, and paused before its turn: the server was not asked.
+    b.server.add_file("/other.bin", LEN, TAG);
+    let gate = b.server.hold("/other.bin", 0);
+    let other = AddRequest::new(b.link("/other.bin"));
+    let other = b.core.add(other).await.unwrap();
+    gate.holds(1).await;
     b.core.resume(id).await.unwrap();
+    assert_eq!(b.fresh_link(id).await, None);
     b.core.pause(id).await.unwrap();
-    let paused = wait_for(&b.core, id, "an end", |j| {
-        matches!(j.state, JobState::Paused | JobState::Failed { .. })
-    });
-    paused.await;
+    wait_for(&b.core, id, "a pause", is(JobState::Paused)).await;
     b.core.wait_for_fresh_link(id).await.unwrap();
     b.server.add_file("/a.bin?2", LEN, TAG);
     let request = AddRequest {
@@ -437,6 +446,8 @@ async fn a_paused_download_can_get_its_link_too_and_stays_paused_if_told_to() {
     assert_eq!((added.id, added.goes_on), (id, true));
     wait_for(&b.core, id, "a pause", is(JobState::Paused)).await;
     b.core.resume(id).await.unwrap();
+    gate.open();
+    b.completes(other, &content(LEN)).await;
     b.completes(id, &content(LEN)).await;
     b.core.shutdown().await.unwrap();
 }

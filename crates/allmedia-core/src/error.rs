@@ -99,7 +99,11 @@ impl fmt::Display for CoreError {
                 found: Some(found),
                 wanted: Some(wanted),
             } if found != wanted => {
-                let [found, wanted] = [found, wanted].map(|bytes| size(*bytes, false));
+                let mut sizes = [found, wanted].map(|bytes| size(*bytes, false));
+                if sizes[0] == sizes[1] {
+                    sizes = [found, wanted].map(|bytes| format!("{bytes} bytes"));
+                }
+                let [found, wanted] = sizes;
                 write!(
                     f,
                     "this link leads to another file: {found} instead of {wanted}"

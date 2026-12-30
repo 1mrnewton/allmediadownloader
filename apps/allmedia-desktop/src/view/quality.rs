@@ -559,7 +559,7 @@ pub(super) fn refusal(error: &CoreError, choice: &Choice) -> Refusal {
                 let text = pick_another(&reason);
                 Refusal::PickAnother(reason, text)
             }
-            _ => Refusal::Stay(in_words(why)),
+            _ => Refusal::Stay(in_words(why, "")),
         },
         CoreError::InvalidFormat(_) | CoreError::InvalidItems(_) => Refusal::ReadAgain,
         CoreError::TooManyItems { max } => Refusal::Stay(format!(
@@ -597,18 +597,26 @@ fn not_made(why: &Failure) -> String {
         // with it yet.
         words::NOT_SAVED.to_owned()
     } else {
-        in_words(why)
+        in_words(why, "")
     }
 }
 
-/// What the row of a download that failed so would say.
-fn in_words(why: &Failure) -> String {
+/// What the row of a download with this link would say if it failed so.
+pub(super) fn in_words(why: &Failure, link: &str) -> String {
     let place = failures::Place {
         folder: "the download folder",
         is_kept: false,
         room: &Room::told(&why.facts),
     };
-    failures::sentence(Some(why.kind), &why.facts, "", None, place)
+    let host = format::host(link);
+    failures::sentence(
+        Some(why.kind),
+        &why.facts,
+        link,
+        host.as_deref(),
+        place,
+        None,
+    )
 }
 
 fn pick_another(why: &Reason) -> &'static str {

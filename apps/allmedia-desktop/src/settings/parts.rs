@@ -21,7 +21,7 @@ pub(super) fn divider(t: &Theme) -> Div {
 }
 
 /// A sentence under a control, 4 px below it.
-pub(super) fn note(text: impl IntoElement, ink: Hsla) -> Div {
+pub(crate) fn note(text: impl IntoElement, ink: Hsla) -> Div {
     div().mt(px(SP_4)).text(TEXT_SM).text_color(ink).child(text)
 }
 

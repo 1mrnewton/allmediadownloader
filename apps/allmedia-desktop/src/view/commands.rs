@@ -23,6 +23,10 @@ pub(super) enum Command {
     StartNow,
     ChooseQuality,
     ImportCookies,
+    /// Open the page of a download whose link has expired.
+    FreshLink,
+    /// Go on with a link that the user has.
+    UseLink,
     Open,
     Reveal,
     CopyLink,
@@ -45,7 +49,14 @@ pub(super) const CHOOSE_FILES: &str = "Choose files…";
 pub(super) fn groups(toggle: Command) -> [Vec<Command>; 4] {
     use Command as C;
     [
-        vec![toggle, C::StartNow, C::ChooseQuality, C::ImportCookies],
+        vec![
+            toggle,
+            C::StartNow,
+            C::ChooseQuality,
+            C::ImportCookies,
+            C::FreshLink,
+            C::UseLink,
+        ],
         vec![C::Open, C::Reveal, C::CopyLink, C::CopyDetails],
         vec![C::InOrder, C::StopSeeding, C::SeedAgain],
         vec![C::Remove, C::DeleteFiles],
@@ -61,6 +72,8 @@ impl Command {
             Self::StartNow => "Start now",
             Self::ChooseQuality => "Choose quality…",
             Self::ImportCookies => "Import cookies…",
+            Self::FreshLink => "Get a fresh link",
+            Self::UseLink => "Use another link…",
             Self::Open => "Open",
             Self::Reveal => words::SHOW_IN_FOLDER,
             Self::CopyLink => "Copy link",
@@ -88,6 +101,8 @@ impl Command {
             | Self::StartNow
             | Self::ChooseQuality
             | Self::ImportCookies
+            | Self::FreshLink
+            | Self::UseLink
             | Self::CopyDetails
             | Self::InOrder
             | Self::StopSeeding
@@ -111,6 +126,8 @@ impl Command {
             Self::StartNow => Box::new(keys::StartSelectedNow),
             Self::ChooseQuality => Box::new(keys::ChooseQuality),
             Self::ImportCookies => Box::new(keys::ImportCookies),
+            Self::FreshLink => Box::new(keys::GetFreshLink),
+            Self::UseLink => Box::new(keys::UseAnotherLink),
             Self::Open => Box::new(keys::OpenFromMenu),
             Self::Reveal => Box::new(keys::RevealSelected),
             Self::CopyLink | Self::InOrder | Self::StopSeeding | Self::SeedAgain => return None,
@@ -137,6 +154,8 @@ impl Downloads {
             }
             Command::ChooseQuality => !self.waiting_of(ids).is_empty(),
             Command::ImportCookies => !self.may_need_login(ids).is_empty(),
+            Command::FreshLink => self.needs_link(ids, true).is_some(),
+            Command::UseLink => self.needs_link(ids, false).is_some(),
             Command::StartNow => !self.queued(ids).is_empty(),
             Command::InOrder => !self.with_order(ids).is_empty(),
             Command::StopSeeding => !self.sending(ids).is_empty(),
@@ -288,6 +307,8 @@ impl MainView {
             Command::DeleteFiles => self.ask_to_delete(ids, window, cx),
             Command::ChooseQuality => self.choose_quality(ids, window, cx),
             Command::ImportCookies => self.import_cookies(ids, window, cx),
+            Command::FreshLink => self.get_fresh_link(ids, cx),
+            Command::UseLink => self.use_another_link(ids, window, cx),
             Command::StartNow => self.start_now(self.list.queued(ids), cx),
             Command::InOrder => {
                 let in_order = !self.list.are_in_order(ids);
