@@ -59,8 +59,9 @@
 //!    each progress tick.
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
 //!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait, or
-//!    `cannot_offer` when its page can't be read again; whatever resumes
-//!    jobs leaves it alone.
+//!    `fail_waiting` when its page can't be read again (`cannot_offer`) or has
+//!    nothing that can be chosen (`give_up`); whatever resumes jobs leaves it
+//!    alone.
 //! 10. Jobs that took the place of another, or came by the hundred, are
 //!     told to the UIs little by little (`announce_news`). Until its
 //!     `Added` was sent (`is_told`), a job sends no other event but
@@ -700,6 +701,9 @@ impl Actor {
                 let r = self.choose(id, choice).await;
                 self.schedule().await;
                 let _ = reply.send(r);
+            }
+            Command::GiveUp(id, why, reply) => {
+                let _ = reply.send(self.give_up(id, *why).await);
             }
             Command::SetFolder(id, folder, reply) => {
                 let _ = reply.send(self.set_folder(id, folder).await);

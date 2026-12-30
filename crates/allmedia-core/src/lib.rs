@@ -922,6 +922,7 @@ pub(crate) enum Command {
         oneshot::Sender<Result<Offers, CoreError>>,
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
+    GiveUp(JobId, Box<Failure>, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
     WaitsForFolder(JobId, oneshot::Sender<Result<bool, CoreError>>),
     Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
@@ -1376,6 +1377,20 @@ impl CoreHandle {
     /// A job that doesn't wait is [`CoreError::NotAllowed`].
     pub async fn choose(&self, id: JobId, choice: Choice) -> Result<(), CoreError> {
         self.ask(|r| Command::Choose(id, choice, r)).await?
+    }
+
+    /// Ends the wait of a job that waits for a choice nobody can make: the
+    /// page has nothing that could be downloaded, or the link leads to
+    /// something else by now. The job becomes [`JobState::Failed`] with the
+    /// words, the kind and the facts of `why`, which can be those that
+    /// [`CoreHandle::choose`] refused a choice with. It stays so after a
+    /// restart, and is like any other that has failed:
+    /// [`CoreHandle::resume`] has the page read again, and the job asks again.
+    ///
+    /// Not needed where [`CoreHandle::choices`] fails: the job has failed
+    /// then. [`CoreError::NotAllowed`] for a job that doesn't wait.
+    pub async fn give_up(&self, id: JobId, why: Failure) -> Result<(), CoreError> {
+        self.ask(|r| Command::GiveUp(id, Box::new(why), r)).await?
     }
 
     /// Has the file of a job go to another folder, which is made if it is not

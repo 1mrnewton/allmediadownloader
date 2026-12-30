@@ -21,7 +21,7 @@ use super::{
     timetable::{expected_name, sort},
 };
 use crate::{
-    DiskProblem, Failure, FailureKind,
+    CoreError, DiskProblem, Failure, FailureKind,
     caught::{self, Decided},
     choice::Offer,
     failure::{CRASHED, Data, RunFailure},
@@ -452,9 +452,27 @@ impl Actor {
         failure: Failure,
         was_answered: bool,
     ) {
-        let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
+        let entry = self.jobs.get(&id).filter(|e| e.removing.is_none());
         // The user may have chosen in the meantime.
-        let Some(entry) = entry.filter(|e| e.awaits_choice() && e.offer.is(offer)) else {
+        if entry.is_some_and(|e| e.awaits_choice() && e.offer.is(offer)) {
+            self.fail_waiting(id, failure, was_answered).await;
+        }
+    }
+
+    /// The same where whoever was to ask the user has found that out.
+    pub(super) async fn give_up(&mut self, id: JobId, why: Failure) -> Result<(), CoreError> {
+        if !self.visible_mut(id)?.awaits_choice() {
+            return Err(super::jobs::NOT_WAITING);
+        }
+        // The words come from outside, and are saved and shown like others.
+        let failure = Failure::new(why.kind, why.message).with(why.facts);
+        self.fail_waiting(id, failure, false).await;
+        Ok(())
+    }
+
+    /// Fails a job that waits for a choice.
+    async fn fail_waiting(&mut self, id: JobId, failure: Failure, was_answered: bool) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
         info!(%id, kind = ?failure.kind, "nothing to choose from any more: {failure}");
