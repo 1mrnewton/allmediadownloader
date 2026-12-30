@@ -65,12 +65,16 @@ impl Net {
         })
     }
 
-    /// A client for building requests.
+    /// The client below, for building a request that [`Net::get`] and
+    /// [`Net::request`] can't.
     ///
-    /// One that is also sent with it, and not with [`Net::send`], goes out
-    /// without a host slot, over connections that no other request uses, and is
-    /// not retried. A `Referer` it carries then
-    /// also goes to other sites it is redirected to.
+    /// Don't send with it. That goes around the rules here: no host slot, no
+    /// cookies on the way, the failure of a proxy looks like the site's, and a
+    /// redirect to another site takes along the `Referer` and the headers that
+    /// [`SendOptions::for_origin`] would leave behind. Who wants a request to go
+    /// out once has [`SendOptions::once`], who wants the body of a refusal
+    /// [`Net::send_any_with`], and who follows redirects by themselves
+    /// [`Net::send_once`].
     pub fn client(&self) -> &Client {
         &self.client
     }
