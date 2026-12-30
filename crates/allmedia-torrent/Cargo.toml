@@ -12,11 +12,14 @@ keywords = ["bittorrent", "torrent", "bencode", "magnet"]
 categories = ["parser-implementations", "encoding"]
 
 [features]
-default = ["net"]
+default = ["net", "webseed"]
 # The parts that talk to others: sessions, the tracker client and the DHT.
 # Without it the crate opens no socket and
 # needs no async runtime.
 net = ["dep:allmedia-net", "dep:tokio", "dep:tracing"]
+# Web seeds: servers that have the files of a torrent. With `net` the sessions
+# load from them. It brings no dependency.
+webseed = []
 
 [dependencies]
 ring.workspace = true
@@ -50,6 +53,10 @@ required-features = ["net"]
 [[test]]
 name = "session_hostile"
 required-features = ["net"]
+
+[[test]]
+name = "session_webseed"
+required-features = ["net", "webseed"]
 
 [[example]]
 name = "tracker-announce"

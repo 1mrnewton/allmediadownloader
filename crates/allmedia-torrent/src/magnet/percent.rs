@@ -8,6 +8,14 @@ use std::fmt::{self, Write};
 /// `plus_is_space`, a `+` is a space, as web forms write it. Bytes that do
 /// not make UTF-8 once decoded become U+FFFD.
 pub(crate) fn decode(text: &str, plus_is_space: bool) -> String {
+    match String::from_utf8(decode_bytes(text, plus_is_space)) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
+}
+
+/// [`decode`] for what need not be text.
+pub(crate) fn decode_bytes(text: &str, plus_is_space: bool) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -26,10 +34,7 @@ pub(crate) fn decode(text: &str, plus_is_space: bool) -> String {
             None => out.push(byte),
         }
     }
-    match String::from_utf8(out) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    }
+    out
 }
 
 /// The value of a hex digit in either case.

@@ -30,6 +30,9 @@
 //! - [`storage`]: pieces on disk. Which part of which file a block belongs
 //!   to, writing and reading blocks, checking pieces, and finding out what is
 //!   there already.
+//! - `webseed`, with the feature `webseed`: web servers that have the files of
+//!   a torrent (BEP 19). Where each file is there, what to ask for, and what
+//!   an answer is worth.
 //! - `session`, with the feature `net`: running torrents, which join the
 //!   parts above.
 //!
@@ -72,6 +75,8 @@ pub mod picker;
 pub mod session;
 pub mod storage;
 pub mod tracker;
+#[cfg(feature = "webseed")]
+pub mod webseed;
 
 pub use info_hash::{InfoHash, ParseInfoHashError};
 pub use magnet::Magnet;

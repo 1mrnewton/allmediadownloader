@@ -465,6 +465,10 @@ impl Torrent {
             Command::Trackers(answer) => {
                 let _ = answer.send(self.crowd.trackers());
             }
+            #[cfg(feature = "webseed")]
+            Command::WebSeeds(answer) => {
+                let _ = answer.send(self.crowd.web_seeds());
+            }
             Command::Pieces(answer) => {
                 let _ = answer.send(
                     self.crowd

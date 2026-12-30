@@ -37,6 +37,15 @@ pub(crate) async fn session() -> Session {
 
 /// The torrent as a file would have it, with these trackers.
 pub(crate) fn metainfo(torrent: &Torrent, trackers: &[String]) -> Metainfo {
+    metainfo_with(torrent, trackers, &[])
+}
+
+/// The same with these web seeds.
+pub(crate) fn metainfo_with(
+    torrent: &Torrent,
+    trackers: &[String],
+    web_seeds: &[String],
+) -> Metainfo {
     // The info dictionary has to stay as it is, byte for byte.
     let mut bytes = b"d".to_vec();
     if !trackers.is_empty() {
@@ -46,6 +55,11 @@ pub(crate) fn metainfo(torrent: &Torrent, trackers: &[String]) -> Metainfo {
     }
     bytes.extend(b"4:info");
     bytes.extend(torrent.info.as_bytes());
+    if !web_seeds.is_empty() {
+        let links = web_seeds.iter().map(|link| Item::from(link.as_str()));
+        bytes.extend(b"8:url-list");
+        bytes.extend(Item::list(links).encode());
+    }
     bytes.push(b'e');
     Metainfo::from_bytes(&bytes).unwrap()
 }

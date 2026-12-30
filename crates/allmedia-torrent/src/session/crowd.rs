@@ -28,6 +28,8 @@ use super::handle::{PeerInfo, TorrentStats};
 use super::listener::{Arrival, Place, offered};
 use super::swarm::{Counters, Gone, Link, Newcomer, Swarm, Why};
 use super::trackers::{self, PeerFinder, Report, TrackerInfo, TrackerList, Wish};
+#[cfg(feature = "webseed")]
+use super::web;
 use super::wire::{self, FromPeer, NoPeer};
 use crate::dht::Dht;
 use crate::peer::{Block, Handshake};
@@ -84,6 +86,8 @@ pub(super) struct Setup {
     pub(super) announcer: Option<Announcer>,
     /// The node of the session. A private torrent does not use it.
     pub(super) dht: Option<Dht>,
+    #[cfg(feature = "webseed")]
+    pub(super) web: Option<web::Setup>,
 }
 
 type Dialled = (
@@ -166,6 +170,10 @@ pub(super) struct Crowd {
     dht_reports: mpsc::Receiver<dht::Report>,
     dht_line: dht::Line,
 
+    /// The web seeds and what their requests need, unless there are none.
+    #[cfg(feature = "webseed")]
+    web: Option<(web::Loader, web::WebSeeds)>,
+
     /// Since the torrent was added.
     counters: Counters,
 }
@@ -200,6 +208,11 @@ impl Crowd {
             dht_tasks.spawn(looker);
         }
         place.show_dht(dht.is_some());
+        #[cfg(feature = "webseed")]
+        let web = setup.web.map(|web| {
+            let (limit, owner) = (setup.down.clone(), to_events.clone());
+            web::Loader::new(web, limit, shared.timing, owner)
+        });
         let mut crowd = Self {
             info_hash: setup.info_hash,
             is_private: setup.is_private,
@@ -233,6 +246,8 @@ impl Crowd {
             dht_tasks,
             dht_reports,
             dht_line: dht::Line::default(),
+            #[cfg(feature = "webseed")]
+            web,
             counters: Counters::default(),
             shared,
         };
@@ -280,6 +295,10 @@ impl Crowd {
             drop(arrival);
         }
         if let Some(swarm) = &mut self.swarm {
+            #[cfg(feature = "webseed")]
+            if let Some((_, seeds)) = &mut self.web {
+                seeds.close(swarm);
+            }
             swarm.close_all(Why::Leaving);
         }
         self.settle(false)
@@ -290,6 +309,11 @@ impl Crowd {
     pub(super) fn set_swarm(&mut self, swarm: Option<Swarm>) {
         if let Some(exchange) = self.exchange() {
             self.records = std::mem::take(&mut exchange.records);
+        }
+        // What they are known as means nothing to the next one.
+        #[cfg(feature = "webseed")]
+        if let (Some((_, seeds)), Some(last)) = (&mut self.web, &mut self.swarm) {
+            seeds.close(last);
         }
         self.swarm = swarm;
         let records = std::mem::take(&mut self.records);
@@ -380,6 +404,12 @@ impl Crowd {
                 debug!(%error, "a connection has ended");
                 swarm.close(key, Why::Ended);
             }
+            #[cfg(feature = "webseed")]
+            FromPeer::Web(news) => {
+                if let Some((_, seeds)) = &mut self.web {
+                    seeds.take(news, swarm, now);
+                }
+            }
         }
     }
 
@@ -405,6 +435,8 @@ impl Crowd {
     pub(super) fn settle(&mut self, is_disk_busy: bool) -> Work {
         let now = self.now();
         let mut work = Work::default();
+        #[cfg(feature = "webseed")]
+        self.settle_web(is_disk_busy, now);
         if let Some(swarm) = &mut self.swarm {
             swarm.set_disk_busy(is_disk_busy);
             swarm.settle(now);
@@ -438,6 +470,30 @@ impl Crowd {
             self.dial();
         }
         work
+    }
+
+    /// Asks web seeds. What that means for peers they hear right after.
+    #[cfg(feature = "webseed")]
+    fn settle_web(&mut self, is_disk_busy: bool, now: Duration) {
+        let (Some((loader, seeds)), Some(swarm)) = (&mut self.web, &mut self.swarm) else {
+            return;
+        };
+        let may_ask = self.is_open && !is_disk_busy && swarm.search().is_none();
+        let new_key = || {
+            self.peers_made += 1;
+            PeerKey(self.peers_made)
+        };
+        for order in seeds.settle(swarm, may_ask, new_key, now) {
+            let number = order.number;
+            let task = self.wires.spawn(web::load(loader.clone(), order));
+            seeds.started(number, task);
+        }
+    }
+
+    #[cfg(feature = "webseed")]
+    pub(super) fn web_seeds(&self) -> Vec<web::WebSeedInfo> {
+        let seeds = self.web.as_ref();
+        seeds.map_or_else(Vec::new, |(_, seeds)| seeds.infos(self.now()))
     }
 
     // Peers come.
@@ -528,9 +584,25 @@ impl Crowd {
                     })
             }
         };
-        if is_needed && now >= self.next_eviction {
-            self.next_eviction = now + EVICT_EVERY;
-            swarm.evict(None, now);
+        if now >= self.next_eviction {
+            // Somebody worth dialling can be kept out by the limit for one IP
+            // address alone. Then one that we dialled there makes room.
+            let mut crowded = None;
+            if !is_needed && !swarm.is_complete() {
+                self.addresses.has_ready(now, |address, id, is_seed| {
+                    let ip = address.ip();
+                    let others = dials.get(&ip).copied().unwrap_or(0);
+                    let is_kept_out = swarm.may_dial(address, id, is_seed, 0, usize::MAX)
+                        && !swarm.may_dial(address, id, is_seed, others, per_ip)
+                        && swarm.useless(Some((ip, false)), now).is_some();
+                    crowded = is_kept_out.then_some((ip, false));
+                    is_kept_out
+                });
+            }
+            if is_needed || crowded.is_some() {
+                self.next_eviction = now + EVICT_EVERY;
+                swarm.evict(crowded, now);
+            }
         }
         let room = max.saturating_sub(swarm.count() + self.dials.len());
         let room = room
@@ -633,14 +705,29 @@ impl Crowd {
         let (true, Some(swarm)) = (self.is_open, &mut self.swarm) else {
             return;
         };
-        if swarm.count_from(ip, true) >= self.shared.max_peers_per_ip && !swarm.evict(Some(ip), now)
-        {
+        // The second connection to a peer takes the place of the first one or
+        // none, so there is no need for more places. The other side thinks
+        // the same of the two, and closes the one that has lost.
+        let us = self.shared.peer_id;
+        let old = swarm.double(arrival.handshake.peer_id);
+        if old.is_some_and(|old| !swarm.wins_over(old, us, arrival.address, true, now)) {
+            return;
+        }
+        // Nor does it add to those at its IP address, for the one it replaces
+        // is there too. But that one was dialled, and we would dial somebody
+        // else instead: without a limit, an address could turn all those we
+        // dial into incoming ones, over and over.
+        let most = match old {
+            Some(_) => self.shared.max_peers_per_ip.saturating_mul(2),
+            None => self.shared.max_peers_per_ip,
+        };
+        if swarm.count_from(ip, true) >= most && !swarm.evict(Some((ip, true)), now) {
             return;
         }
         let max = self.shared.max_peers;
         let is_full = swarm.count() >= max
             || !swarm.is_complete() && swarm.incoming() >= max - max / KEPT_FREE;
-        if is_full && !swarm.evict(None, now) {
+        if old.is_none() && is_full && !swarm.evict(None, now) {
             return;
         }
         self.admit(arrival, PeerSource::Incoming, true);

@@ -33,6 +33,10 @@ pub struct SessionConfig {
     /// torrent opens to one IP address, with the attempts that are under
     /// way. Each of the two has its own count. Several people can share an
     /// address, but nobody needs many. The default is 8.
+    ///
+    /// There can be twice as many that others have opened, if those beyond
+    /// the limit took the place of one that the torrent had opened to the
+    /// same peer at the same moment.
     pub max_peers_per_ip: usize,
     /// How many threads may read, write and check pieces at the same time,
     /// for all torrents together. The default is 8.
@@ -51,6 +55,10 @@ pub struct SessionConfig {
     /// peers without a tracker. `None` switches it off. It uses UDP on the
     /// port of [`listen`](Self::listen), and IPv4 only.
     pub dht: Option<DhtSettings>,
+    /// Web servers that a torrent names as having its files. `None` switches
+    /// them off.
+    #[cfg(feature = "webseed")]
+    pub web_seeds: Option<WebSeedSettings>,
     /// How long things may take.
     pub timing: Timing,
 }
@@ -68,6 +76,8 @@ impl SessionConfig {
             disk_jobs: 8,
             disk_queue: 16 * 1024 * 1024,
             dht: Some(DhtSettings::default()),
+            #[cfg(feature = "webseed")]
+            web_seeds: Some(WebSeedSettings::default()),
             timing: Timing::default(),
         }
     }
@@ -92,6 +102,19 @@ pub struct DhtSettings {
     pub rules: AddressRules,
 }
 
+/// Which web seeds are used.
+#[cfg(feature = "webseed")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebSeedSettings {
+    /// Also those on this machine and in private networks, whoever made the
+    /// torrent. Only tests on one machine want that. Without it one is used
+    /// only at the host of a local tracker of the torrent: the links of both
+    /// name the same private address, or the same local name. A tracker whose
+    /// ordinary name leads to a private address does not count.
+    pub allow_local: bool,
+}
+
 /// How long a session waits for others. The defaults suit the internet;
 /// tests want less.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +125,13 @@ pub struct Timing {
     pub connect: Duration,
     /// For a block that was asked for, counted anew whenever the peer sends
     /// one. After that it is asked for elsewhere. 60 seconds.
+    ///
+    /// A web seed that says nothing for so long is given up for a while, or
+    /// already after the
+    /// [`read_timeout`](allmedia_net::NetConfig::read_timeout) of the
+    /// client. That is shorter by default, 30 seconds. One that sends less
+    /// than 64 KiB in this time makes room if another web seed or a peer has
+    /// nothing to do.
     pub request: Duration,
     /// A connection on which nothing arrives for so long is closed. Peers
     /// that have nothing to say send a keep-alive every two minutes. 3
@@ -109,8 +139,8 @@ pub struct Timing {
     pub idle: Duration,
     /// How long we say nothing before we send a keep-alive. 100 seconds.
     pub keep_alive: Duration,
-    /// The pause before an address is dialled again. It doubles with every
-    /// further failure, up to an hour. 15 seconds.
+    /// The pause before an address is dialled again, or a web seed asked. It
+    /// doubles with every further failure, up to an hour. 15 seconds.
     pub redial: Duration,
     /// A connection that has been of no use for so long makes room for a
     /// new one, if there is none left. 20 seconds.
@@ -171,7 +201,7 @@ pub struct TorrentRequest {
     pub paused: bool,
     /// Peers that are known already.
     pub peers: Vec<SocketAddr>,
-    /// A limit for what comes from peers.
+    /// A limit for what comes from peers and web seeds together.
     pub down: Option<Arc<dyn Throttle>>,
     /// A limit for what goes to peers.
     pub up: Option<Arc<dyn Throttle>>,

@@ -108,10 +108,21 @@
 //! has to make room when others wait. A connection that asks for a torrent
 //! the session does not have is closed without an answer.
 //!
+//! # Web seeds
+//!
+//! Web servers that have the files are asked for whole pieces beside the
+//! peers, a few at a time, unless `SessionConfig::web_seeds` switches that off
+//! or the feature `webseed` is missing. What they send is checked like
+//! everything else. A server that sends bad pieces, or does not have the files
+//! as they should be, is not asked again. One on this machine or in a private
+//! network is asked only if the torrent has a tracker at the same host, and both
+//! links write that host as the same private address or local name. The README
+//! has the rules.
+//!
 //! # Not here yet
 //!
-//! Web seeds are not joined to a session. The DHT is used over IPv4 only.
-//! Connections are not encrypted, and only TCP is spoken.
+//! The DHT is used over IPv4 only. Connections are not encrypted, and only TCP
+//! is spoken.
 
 mod addresses;
 mod bans;
@@ -130,6 +141,8 @@ mod swarm;
 mod throttle;
 mod torrent;
 mod trackers;
+#[cfg(feature = "webseed")]
+mod web;
 mod wire;
 
 use std::io;
@@ -144,6 +157,8 @@ use tokio::task::JoinSet;
 
 pub use self::addresses::PeerSource;
 use self::bans::Bans;
+#[cfg(feature = "webseed")]
+pub use self::config::WebSeedSettings;
 pub use self::config::{
     DhtSettings, SeedLimit, SessionConfig, Timing, TorrentRequest, TorrentSource,
 };
@@ -158,6 +173,8 @@ pub use self::saved::storage_state;
 pub use self::throttle::{Taken, Throttle};
 use self::torrent::{Channels, Options, Torrent, What};
 pub use self::trackers::{PeerFinder, TrackerInfo, TrackerState};
+#[cfg(feature = "webseed")]
+pub use self::web::{WebSeedInfo, WebSeedState};
 use crate::dht::{Dht, DhtConfig, Stats};
 use crate::tracker::{Announcer, Tiers};
 use crate::{InfoHash, PeerId};
@@ -178,6 +195,8 @@ const ARRIVALS: usize = 16;
 pub struct Session {
     shared: Shared,
     net: Net,
+    #[cfg(feature = "webseed")]
+    web_seeds: Option<WebSeedSettings>,
     local_addr: SocketAddr,
     torrents: Arc<Torrents>,
     runtime: Handle,
@@ -282,6 +301,8 @@ impl Session {
         Ok(Self {
             shared,
             net: config.net,
+            #[cfg(feature = "webseed")]
+            web_seeds: config.web_seeds,
             local_addr,
             torrents,
             runtime: Handle::current(),
@@ -358,6 +379,8 @@ impl Session {
             up: request.up,
             announcer: self.announcer(tiers, info_hash)?,
             dht: tasks.dht.clone(),
+            #[cfg(feature = "webseed")]
+            web: self.web(&request.source),
         };
         let options = Options {
             is_sequential: request.sequential,
@@ -394,6 +417,29 @@ impl Session {
             }
         }
         Ok(handle)
+    }
+
+    /// What the web seeds of a torrent need, if it has any.
+    #[cfg(feature = "webseed")]
+    fn web(&self, source: &TorrentSource) -> Option<web::Setup> {
+        let settings = self.web_seeds?;
+        let allow_local = settings.allow_local;
+        let (links, rule) = match source {
+            TorrentSource::Known { metainfo, .. } => {
+                let tiers = metainfo.tracker_tiers();
+                let trackers = tiers.iter().flatten();
+                (metainfo.web_seeds(), web::Rule::new(allow_local, trackers))
+            }
+            TorrentSource::Magnet { link, .. } => {
+                let trackers = link.trackers();
+                (link.web_seeds(), web::Rule::new(allow_local, trackers))
+            }
+        };
+        (!links.is_empty()).then(|| web::Setup {
+            net: self.net.clone(),
+            links: links.to_vec(),
+            rule,
+        })
     }
 
     /// The client for the trackers of a torrent, if it has any.

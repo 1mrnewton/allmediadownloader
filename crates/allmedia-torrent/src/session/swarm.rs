@@ -170,6 +170,12 @@ pub(super) struct Output {
     pub(super) nodes: Vec<SocketAddrV4>,
     /// The details of the torrent, if they were looked for. They come once.
     pub(super) details: Option<Result<Box<Info>, metainfo::Error>>,
+    /// Pieces that were checked, and whether they are good.
+    #[cfg(feature = "webseed")]
+    pub(super) checked: Vec<(u32, bool)>,
+    /// Who has sent a bad piece and is not a peer.
+    #[cfg(feature = "webseed")]
+    pub(super) accused: Vec<PeerKey>,
 }
 
 /// Bytes of blocks.
@@ -650,11 +656,6 @@ impl Swarm {
     /// Decides between a connection that has just come about and one we have
     /// to the same peer. True if there is a place for the new one, because
     /// there was none or the old one is closed.
-    ///
-    /// When two peers dial each other at the same moment, both have to close
-    /// the same one of the two connections. The one stays that was opened by
-    /// the side with the greater id. Later, or from elsewhere, somebody may
-    /// only pretend to be that peer, and the old connection stays.
     pub(super) fn settle_double(
         &mut self,
         us: PeerId,
@@ -663,36 +664,64 @@ impl Swarm {
         is_incoming: bool,
         now: Duration,
     ) -> bool {
-        let old = self.peers.iter().find(|(_, peer)| peer.id == them);
-        let Some((key, old)) = old else {
+        let Some(old) = self.double(them) else {
             return true;
         };
-        let opened_by_greater = is_incoming == (them.as_bytes() > us.as_bytes());
-        let is_same_moment = old.is_incoming != is_incoming
-            && old.address.ip() == address.ip()
-            && now.saturating_sub(old.joined) < self.rules.timing.connect;
-        if !is_same_moment || !opened_by_greater {
-            return false;
+        let has_won = self.wins_over(old, us, address, is_incoming, now);
+        if has_won {
+            self.close(old, Why::Double);
         }
-        let key = *key;
-        self.close(key, Why::Double);
-        true
+        has_won
+    }
+
+    /// The connection we have to this peer.
+    pub(super) fn double(&self, them: PeerId) -> Option<PeerKey> {
+        let is_same = |(_, peer): &(&PeerKey, &Peer)| peer.id == them;
+        self.peers.iter().find(is_same).map(|(key, _)| *key)
+    }
+
+    /// True if a new connection to the peer `old` takes the place of that one.
+    ///
+    /// When two peers dial each other at the same moment, both have to close
+    /// the same one of the two connections. The one stays that was opened by
+    /// the side with the greater id. Later, or from elsewhere, somebody may
+    /// only pretend to be that peer, and the old connection stays.
+    pub(super) fn wins_over(
+        &self,
+        old: PeerKey,
+        us: PeerId,
+        address: SocketAddr,
+        is_incoming: bool,
+        now: Duration,
+    ) -> bool {
+        self.peers.get(&old).is_some_and(|old| {
+            let opened_by_greater = is_incoming == (old.id.as_bytes() > us.as_bytes());
+            let is_same_moment = old.is_incoming != is_incoming
+                && old.address.ip() == address.ip()
+                && now.saturating_sub(old.joined) < self.rules.timing.connect;
+            is_same_moment && opened_by_greater
+        })
     }
 
     /// Closes the connection that was of no use for longest, if there is one
-    /// that had its chance: any, or one that was opened from `ip`. True if
-    /// that made room.
-    pub(super) fn evict(&mut self, ip: Option<IpAddr>, now: Duration) -> bool {
+    /// that had its chance: any, or one of `those`, which are at an IP address
+    /// and incoming or not. True if that made room.
+    pub(super) fn evict(&mut self, those: Option<(IpAddr, bool)>, now: Duration) -> bool {
+        let first = self.useless(those, now);
+        if let Some(key) = first {
+            self.close(key, Why::Useless);
+        }
+        first.is_some()
+    }
+
+    /// The connection that [`evict`](Self::evict) would close.
+    pub(super) fn useless(&self, those: Option<(IpAddr, bool)>, now: Duration) -> Option<PeerKey> {
         let useless = self.peers.iter().filter(|(_, peer)| {
-            ip.is_none_or(|ip| peer.is_incoming && peer.address.ip() == ip)
+            those.is_none_or(|those| those == (peer.address.ip(), peer.is_incoming))
                 && now.saturating_sub(peer.last_use) >= self.rules.timing.useless
         });
         let first = useless.min_by_key(|(_, peer)| peer.last_use);
-        let Some(key) = first.map(|(key, _)| *key) else {
-            return false;
-        };
-        self.close(key, Why::Useless);
-        true
+        first.map(|(key, _)| *key)
     }
 
     fn keys(&self) -> Vec<PeerKey> {
@@ -803,7 +832,9 @@ impl Swarm {
                 // Otherwise it is on its way already, which is an answer as
                 // well.
             }
-            Event::Block { block, data } => self.block(key, block, data, now),
+            Event::Block { block, data } => {
+                self.block(key, block, data, now);
+            }
             Event::ExtendedHandshake(hello) => {
                 if hello.client.is_some() {
                     peer.client = hello.client;
@@ -946,7 +977,8 @@ impl Swarm {
         }
     }
 
-    fn block(&mut self, key: PeerKey, block: Block, data: &[u8], now: Duration) {
+    /// True if this was the last block of a piece.
+    fn block(&mut self, key: PeerKey, block: Block, data: &[u8], now: Duration) -> bool {
         let bytes = u64::from(block.length);
         self.counters.downloaded += bytes;
         self.down.add(bytes, now);
@@ -963,12 +995,16 @@ impl Swarm {
         }
         self.choker.received(key, block.length, now);
         match self.picker.received(key, block, now) {
-            Received::Unwanted => self.counters.wasted += bytes,
+            Received::Unwanted => {
+                self.counters.wasted += bytes;
+                false
+            }
             Received::New { complete, cancel } => {
                 for other in cancel {
                     self.cancel(other, block, now);
                 }
                 self.output.writes.push((block, data.to_vec(), complete));
+                complete
             }
         }
     }
@@ -995,6 +1031,8 @@ impl Swarm {
         for (key, block) in self.picker.verified(piece) {
             self.cancel(key, block, now);
         }
+        #[cfg(feature = "webseed")]
+        self.output.checked.push((piece, true));
         for key in self.keys() {
             self.say(key, &Message::Have(piece));
         }
@@ -1006,6 +1044,8 @@ impl Swarm {
     pub(super) fn failed(&mut self, piece: u32) {
         self.counters.wasted += self.info.piece_size(piece as usize).unwrap_or(0);
         self.ask_all = true;
+        #[cfg(feature = "webseed")]
+        self.output.checked.push((piece, false));
         let failed = self.picker.failed(piece);
         debug!(piece, suspects = failed.suspects.len(), "a piece is bad");
         if let Some(bad) = failed.bad {
@@ -1025,6 +1065,9 @@ impl Swarm {
                 is_seed: false,
                 ..*gone
             });
+        } else {
+            #[cfg(feature = "webseed")]
+            self.output.accused.push(bad);
         }
     }
 
@@ -1446,6 +1489,82 @@ impl Swarm {
             }
         }
         !peer.details.is_empty()
+    }
+}
+
+/// What web seeds need. They are no peers, but the picker knows them.
+#[cfg(feature = "webseed")]
+impl Swarm {
+    pub(super) fn info(&self) -> &Info {
+        &self.info
+    }
+
+    /// Bytes of the wanted pieces that are not here, give or take one piece.
+    pub(super) fn missing_bytes(&self) -> u64 {
+        let pieces = u64::from(self.picker.missing());
+        pieces.saturating_mul(self.info.piece_length())
+    }
+
+    pub(super) fn web_join(&mut self, key: PeerKey) {
+        self.picker.join_source(key);
+    }
+
+    pub(super) fn web_leave(&mut self, key: PeerKey) {
+        self.picker.leave(key);
+        self.ask_all = true;
+    }
+
+    /// It gives nothing for now. What it was asked for can come from others.
+    pub(super) fn web_rest(&mut self, key: PeerKey) {
+        let open: Vec<Block> = self.picker.requested(key).collect();
+        self.picker.choked(key, &open);
+        self.ask_all = true;
+    }
+
+    pub(super) fn web_wake(&mut self, key: PeerKey) {
+        self.picker.unchoked(key);
+    }
+
+    /// What it was asked for can come from others, though it is there.
+    pub(super) fn web_give_back(&mut self, key: PeerKey) {
+        self.picker.give_back(key);
+        self.ask_all = true;
+    }
+
+    /// The same because next to nothing comes from it.
+    pub(super) fn web_too_slow(&mut self, key: PeerKey, now: Duration) {
+        self.picker.too_slow(key, now);
+        self.ask_all = true;
+    }
+
+    /// True if there is nothing to ask a peer for that could send what this
+    /// web seed is asked for.
+    pub(super) fn web_keeps_from_peer(&self, key: PeerKey) -> bool {
+        self.picker.keeps_from_peer(key)
+    }
+
+    /// What to ask it for now, `most` bytes or one piece.
+    pub(super) fn web_run(&mut self, key: PeerKey, most: u64, now: Duration) -> Vec<Block> {
+        let run = self.picker.next_run(key, most, now);
+        for (slow, block) in self.picker.to_cancel() {
+            self.cancel(slow, block, now);
+        }
+        run
+    }
+
+    pub(super) fn web_is_asked(&self, key: PeerKey, block: Block) -> bool {
+        self.picker.is_requested(key, block)
+    }
+
+    /// A block has come. True if it was the last one of its piece.
+    pub(super) fn web_block(
+        &mut self,
+        key: PeerKey,
+        block: Block,
+        data: &[u8],
+        now: Duration,
+    ) -> bool {
+        self.block(key, block, data, now)
     }
 }
 
