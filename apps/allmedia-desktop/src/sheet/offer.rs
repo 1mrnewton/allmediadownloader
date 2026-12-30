@@ -5,15 +5,15 @@
 //! which formats the app can download at all, is told by the caller
 //! ([`Answers`]); this module only puts it into rows.
 
-use std::{cmp::Reverse, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{cmp::Reverse, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use allmedia_core::{
     Format, FormatKind, Inspection, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Url,
 };
-use gpui::{Image, SharedString};
+use gpui::SharedString;
 
 use super::{
-    choice::{Choice, Row},
+    choice::Choice,
     links,
     names::{Names, has_file_name},
     words,
@@ -110,14 +110,6 @@ impl Reason {
     }
 }
 
-/// The picture of a video. Loading it from the network is the caller's part.
-#[allow(dead_code)] // For the thumbnails the core is to keep as files.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Picture {
-    File(PathBuf),
-    Bytes(Arc<Image>),
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Offer {
     /// `None` for videos that only came together by being added together.
@@ -127,7 +119,9 @@ pub(crate) struct Offer {
     pub(crate) host: Option<SharedString>,
     /// The browser the link was caught in, by its name.
     pub(crate) caught_in: Option<SharedString>,
-    pub(crate) picture: Option<Picture>,
+    /// The file with the picture of a video, which is the caller's to get. It
+    /// may come later ([`super::FormatSheet::set_picture`]).
+    pub(crate) picture: Option<Arc<Path>>,
     /// None for a list of files, which have no qualities.
     pub(crate) presets: Vec<PresetOffer>,
     pub(crate) contents: Contents,
@@ -511,26 +505,29 @@ impl Offer {
         }
     }
 
-    /// Notes why `choice` can't be had after all, in its row. Returns the
-    /// row.
-    pub(super) fn bar(&mut self, choice: &Choice, reason: Reason) -> Option<Row> {
-        let (at, row) = match choice {
-            Choice::Preset(preset) => {
-                let ix = self.presets.iter().position(|p| p.preset == *preset)?;
-                (&mut self.presets[ix].reason, Row::Preset(ix))
+    /// Notes why `choice` can't be had after all, in its row. Returns whether
+    /// it has one.
+    pub(super) fn bar(&mut self, choice: &Choice, reason: Reason) -> bool {
+        let row = match (choice, &mut self.contents) {
+            (Choice::Preset(preset), _) => {
+                let mut presets = self.presets.iter_mut();
+                let offered = presets.find(|offered| offered.preset == *preset);
+                offered.map(|offered| &mut offered.reason)
             }
-            Choice::Format(id) => {
-                let Contents::One { formats, .. } = &mut self.contents else {
-                    return None;
-                };
-                let ix = formats.iter().position(|format| format.id == *id)?;
-                (&mut formats[ix].reason, Row::Format(ix))
+            (Choice::Format(id), Contents::One { formats, .. }) => {
+                let format = formats.iter_mut().find(|format| format.id == *id);
+                format.map(|format| &mut format.reason)
             }
             // It is of several videos, and any of them can be the reason.
-            Choice::Items { .. } => return None,
+            (Choice::Format(_), Contents::Several(_)) | (Choice::Items { .. }, _) => None,
         };
-        *at = Some(reason);
-        Some(row)
+        match row {
+            Some(why) => {
+                *why = Some(reason);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(super) fn is_several(&self) -> bool {

@@ -23,8 +23,8 @@ mod words;
 pub(crate) use {
     choice::Choice,
     offer::{
-        Answers, Contents, Fit, FormatOffer, Offer, Picture, Preset, PresetOffer, Reason, Size,
-        SoundOffer, SubtitleOffer, Take, VideoOffer, one_line,
+        Answers, Contents, Fit, FormatOffer, Offer, Preset, PresetOffer, Reason, Size, SoundOffer,
+        SubtitleOffer, Take, VideoOffer, one_line,
     },
     view::{FormatSheet, Message, Options, SheetEvent},
     words::media_length,

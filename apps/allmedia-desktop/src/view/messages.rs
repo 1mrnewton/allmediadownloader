@@ -3,6 +3,7 @@
 //! lasts, and a dialog before something is lost.
 
 use std::{
+    cell::RefCell,
     fs, io,
     path::{Path, PathBuf},
     process,
@@ -10,22 +11,14 @@ use std::{
 };
 
 use allmedia_core::{CoreError, FailureKind, JobId};
-use gpui::{
-    Context, DismissEvent, Div, Entity, SharedString, Subscription, Task, Window, div, prelude::*,
-};
+use gpui::{App, Context, DismissEvent, Entity, SharedString, Subscription, Task, Window};
 use tracing::warn;
 
-use super::{
-    MainView, each, failures,
-    keys::{TabPlace, TabPlaceExt},
-    model::Question,
-    words,
-};
+use super::{MainView, each, failures, model::Question, words};
 use crate::{
     refused::Refused,
-    settings::{PathKind, Row, save_to},
-    settings_window,
-    ui::{Banner, BannerKind, Button, Dialog, DialogEvent, DialogText, Toast, ToastKind},
+    settings::{PathKind, save_to},
+    ui::{Dialog, DialogEvent, DialogText, Toast, ToastKind},
 };
 
 /// The dialog that is open, and what listens to it.
@@ -152,21 +145,42 @@ impl MainView {
         };
         let (core, count) = (self.core.clone(), ids.len());
         cx.spawn(async move |this, cx| {
+            let left = RefCell::new(Vec::new());
             let removed = each(ids, "removed", async |id| {
-                core.remove(id, with_file.contains(&id)).await.map(drop)
+                let removed = core.remove(id, with_file.contains(&id)).await?;
+                left.borrow_mut().extend(removed.left);
+                Ok(())
             })
             .await;
-            let _ = this.update(cx, |this, cx| match removed {
-                // One row that goes is seen to go.
-                Ok(()) if count > 1 => this.say(words::removed(count), cx),
-                Ok(()) => {}
-                Err(e) => this.show_error(&e, cx),
+            let _ = this.update(cx, |this, cx| {
+                match removed {
+                    // One row that goes is seen to go.
+                    Ok(()) if count > 1 => this.say(words::removed(count), cx),
+                    Ok(()) => {}
+                    Err(e) => this.show_error(&e, cx),
+                }
+                this.tell_of_left(left.take(), cx);
             });
         })
         .detach();
     }
 
-    // ---- the banner ---------------------------------------------------------
+    /// Says that these files were to be deleted and are still there: they are
+    /// not the ones that were downloaded.
+    fn tell_of_left(&mut self, left: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(first) = left.first().cloned() else {
+            return;
+        };
+        let main = cx.weak_entity();
+        let show = move |_: &mut Window, cx: &mut App| {
+            let _ = main.update(cx, |this, cx| this.show_in_folder(&first, cx));
+        };
+        let toast = Toast::new(ToastKind::Warning, words::files_left(&left));
+        self.toasts
+            .update(cx, |toasts, cx| toasts.show(toast.action("Show", show), cx));
+    }
+
+    // ---- what the banner is about -------------------------------------------
 
     /// Looks into a failure that has just happened: when the folder can't be
     /// written to, the next download will fail as well, and the window says
@@ -246,7 +260,7 @@ impl MainView {
 
     /// Has files saved in another folder from now on. While the picker is open
     /// there is no second one for this.
-    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picking.is_some() {
             return;
         }
@@ -258,41 +272,6 @@ impl MainView {
             }
         };
         self.picking = Some(self.pick_folder(set, window, cx));
-    }
-
-    /// The one lasting matter of the whole app, under the toolbar: a problem
-    /// before downloads that wait for their quality.
-    pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let banner = if self.folder_blocked {
-            let text = words::folder_blocked(&self.folder_name);
-            // Another folder would change nothing for as long as the
-            // environment names this one. The settings say so.
-            let choose = match &self.downloads.given {
-                Some(_) => Button::new("folder-settings", "Settings…")
-                    .on_press(|_, _, cx| settings_window::open(Some(Row::SaveTo), cx)),
-                None => Button::new("choose-folder", "Choose folder…")
-                    .on_press(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),
-            };
-            Banner::new("folder", BannerKind::Error, text).button(choose)
-        } else if let count @ 1.. = self.list.need_ffmpeg()
-            && !self.has_ffmpeg
-        {
-            let settings = Button::new("ffmpeg-settings", "Settings…")
-                .on_press(|_, _, cx| settings_window::open(Some(Row::Ffmpeg), cx));
-            Banner::new("ffmpeg", BannerKind::Warning, words::need_ffmpeg(count)).button(settings)
-        } else {
-            let waiting = self.waiting_banner()?;
-            let choose = Button::new("choose-waiting", "Choose…")
-                .focus_handle(&self.choosing.banner_button)
-                .busy(waiting.is_busy)
-                .on_press(cx.listener(|this, _, window, cx| this.choose_all(window, cx)));
-            Banner::new("waiting", BannerKind::Info, words::waiting(waiting.count)).button(choose)
-        };
-        let at = div()
-            .flex_none()
-            .debug_selector(|| "banner".to_owned())
-            .tab_place(TabPlace::Banner);
-        Some(at.child(banner))
     }
 }
 

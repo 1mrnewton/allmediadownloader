@@ -4,13 +4,13 @@
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use allmedia_core::{CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_core::{Conditions, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use allmedia_ipc::Link;
 use allmedia_log::crash::Report;
 use gpui::{
@@ -31,11 +31,12 @@ use crate::{
     settings::{PickPath, system_picker},
     theme::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
-        SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
+        SLOT, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
-    ui::{Motion, Sample, Scrollbar, Stage, Toasts, keyboard_root},
+    ui::{Motion, Pictures, Sample, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
+mod banners;
 mod choosing;
 mod commands;
 mod empty;
@@ -49,6 +50,7 @@ mod menus;
 mod messages;
 mod meter;
 mod model;
+mod needs;
 mod pane;
 mod quality;
 mod questions;
@@ -81,6 +83,8 @@ pub(crate) struct MainView {
     /// Where they are saved now, and how that is shown.
     folder: PathBuf,
     folder_name: String,
+    /// The network and the disks, as the core sees them.
+    conditions: Arc<Conditions>,
     /// Whether the last look for ffmpeg found one. It is only known once it
     /// has been asked for.
     has_ffmpeg: bool,
@@ -120,6 +124,10 @@ pub(crate) struct MainView {
     /// The format sheet, and the downloads that wait for one.
     choosing: choosing::Choosing,
     more_places: menu::MorePlaces,
+    /// Those of the rows in sight.
+    pictures: Entity<Pictures>,
+    #[cfg(test)]
+    rows_drawn: std::cell::Cell<usize>,
     /// Nothing can be saved to the folder: a banner says so. Whoever watches
     /// it takes the banner away.
     folder_blocked: bool,
@@ -146,7 +154,7 @@ pub(crate) struct MainView {
     /// Enter in the link field, the field's edits, the window coming to the
     /// front or leaving it, and the keyboard leaving the filters and arriving
     /// at the list; and any change of this view.
-    _subscriptions: [Subscription; 6],
+    _subscriptions: [Subscription; 7],
 }
 
 /// A text in the link field that the core did not take.
@@ -186,7 +194,10 @@ impl MainView {
         let input =
             cx.new(|cx| TextInput::new("Paste a link", cx).tab_index(TabPlace::LinkField.index()));
         let (nav_focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
+        let pictures = Pictures::new(SLOT, cx);
         let subscriptions = [
+            // One has come.
+            cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx)),
             // The Download button follows whether the field holds anything,
             // and a refused link is forgiven as soon as the text changes.
@@ -260,6 +271,7 @@ impl MainView {
             folder,
             pick_path: system_picker(),
             picking: None,
+            conditions: Arc::default(),
             has_ffmpeg: false,
             input,
             not_a_link: None,
@@ -280,6 +292,9 @@ impl MainView {
             crashed: None,
             choosing: choosing::Choosing::new(cx),
             more_places: menu::MorePlaces::default(),
+            pictures,
+            #[cfg(test)]
+            rows_drawn: std::cell::Cell::default(),
             folder_blocked: false,
             folder_watch: None,
             content: cx.new(|cx| Content::new(&main, cx)),
@@ -340,7 +355,8 @@ impl MainView {
     fn reset(&mut self, read: Result<ListRead, CoreError>, cx: &mut Context<Self>) {
         let before = self.order();
         match read {
-            Ok((jobs, settings)) => {
+            Ok((jobs, settings, conditions)) => {
+                self.conditions = conditions;
                 self.list.reset(jobs);
                 self.list.set_settings(&settings);
                 self.follow_settings(settings, cx);
@@ -371,6 +387,10 @@ impl MainView {
         if let CoreEvent::Settings(settings) = &event {
             self.follow_settings(settings.clone(), cx);
         }
+        if let CoreEvent::Conditions(now) = &event {
+            self.conditions = now.clone();
+            cx.notify();
+        }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
             _ => None,
@@ -381,7 +401,7 @@ impl MainView {
                 // What a list becomes was never a link of its own. It bears
                 // the time of the list, and there is nothing to ask about it.
                 if job.details.playlist.is_none() {
-                    self.note_added(job.id, job.created_at);
+                    self.note_added(job);
                 }
                 Some(job.id)
             }
@@ -423,6 +443,7 @@ impl MainView {
         }
         if let Some(id) = about {
             self.note_stage(id, cx);
+            self.renew_picture(id, cx);
         }
     }
 
@@ -669,8 +690,17 @@ impl MainView {
     }
 
     fn reveal(&mut self, id: JobId, cx: &mut Context<Self>) {
-        if let Some(file) = self.file_of(id, cx) {
-            cx.reveal_path(&file);
+        if let Some(row) = self.list.get(id)
+            && let Some(file) = row.job.dest.clone()
+        {
+            self.show_in_folder(&file, cx);
+        }
+    }
+
+    /// Shows a file in the system's file manager.
+    fn show_in_folder(&mut self, file: &Path, cx: &mut Context<Self>) {
+        if self.is_there(file, cx) {
+            cx.reveal_path(file);
         }
     }
 
@@ -678,11 +708,15 @@ impl MainView {
     /// the system would do nothing, so the window says so.
     fn file_of(&mut self, id: JobId, cx: &mut Context<Self>) -> Option<PathBuf> {
         let file = self.list.get(id)?.job.dest.clone()?;
-        if file.exists() {
-            return Some(file);
+        self.is_there(&file, cx).then_some(file)
+    }
+
+    fn is_there(&mut self, file: &Path, cx: &mut Context<Self>) -> bool {
+        let is_there = file.exists();
+        if !is_there {
+            self.complain("The file isn’t in its folder any more.", cx);
         }
-        self.complain("The file isn’t in its folder any more.", cx);
-        None
+        is_there
     }
 
     fn copy(&mut self, text: String, said: &'static str, cx: &mut Context<Self>) {
@@ -873,10 +907,14 @@ async fn each(
 const FIRST_LIST_WAIT: Duration = Duration::from_millis(100);
 
 /// What the window starts from: every download, and the settings it shows.
-type ListRead = (Vec<JobView>, Arc<Settings>);
+type ListRead = (Vec<JobView>, Arc<Settings>, Arc<Conditions>);
 
 async fn read_list(core: CoreHandle) -> Result<ListRead, CoreError> {
-    Ok((core.list().await?, core.settings().await?))
+    Ok((
+        core.list().await?,
+        core.settings().await?,
+        core.conditions().await?,
+    ))
 }
 
 /// Feeds core events into the view until the view or the core goes away, or

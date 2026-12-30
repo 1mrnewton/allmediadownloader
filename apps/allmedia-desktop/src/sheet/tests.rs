@@ -878,6 +878,49 @@ fn the_files_of_a_onedrive_folder_each_have_a_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_is_learned_later_takes_the_place_of_no_choice(cx: &mut TestAppContext) {
+    let offer = one(&["a", "b"]);
+    let without = |presets: &[usize]| {
+        let mut less = offer.clone();
+        for at in presets {
+            less.presets[*at].reason = Some(Reason::NeedsFfmpeg);
+        }
+        less
+    };
+    let mut sheet = open(offer.clone(), cx);
+    let refine = |sheet: &mut Harness, offer: Offer| {
+        sheet.update(|sheet, cx| sheet.refine(offer, cx));
+        let read = |sheet: &FormatSheet, _: &gpui::App| (sheet.chosen(), sheet.message_text());
+        sheet.sheet.read_with(sheet.cx, read)
+    };
+    let preset = |preset| Some(Choice::Preset(preset));
+    // The default gives way, and comes back.
+    let next = refine(&mut sheet, without(&[0]));
+    assert_eq!(next, (preset(Preset::UpTo(720)), None));
+    let best = refine(&mut sheet, offer.clone());
+    assert_eq!(best, (preset(Preset::Best), None));
+    // What the user has chosen stays, or nothing is chosen.
+    sheet.keys("down down");
+    let same = refine(&mut sheet, without(&[0, 1]));
+    assert_eq!(same, (preset(Preset::Compatible), None));
+    let nothing = refine(&mut sheet, without(&[2]));
+    assert_eq!(nothing, (None, None));
+    assert_eq!(refine(&mut sheet, offer.clone()), (None, None));
+
+    // With nothing left it says what is missing, for as long as it is.
+    let mut none = without(&[0, 1, 2, 3]);
+    if let Contents::One { formats, .. } = &mut none.contents {
+        for format in formats {
+            format.reason = Some(Reason::NeedsFfmpeg);
+        }
+    }
+    let (chosen, said) = refine(&mut sheet, none);
+    assert_eq!(chosen, None);
+    assert!(said.unwrap().contains("needs ffmpeg"));
+    assert_eq!(refine(&mut sheet, offer.clone()).1, None);
+}
+
+#[gpui::test]
 fn files_have_no_quality_to_ask_for(cx: &mut TestAppContext) {
     let mut offer = files(3);
     videos(&mut offer)[2].reason = Some(Reason::Other("Not there any more".into()));
