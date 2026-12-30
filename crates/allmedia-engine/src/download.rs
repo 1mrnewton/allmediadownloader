@@ -2042,6 +2042,7 @@ fn check_partial(
             // `If-Range` with what they hold.
             return Err(FetchError::Unconfirmed);
         }
+        EngineError::no_content(answer.status)?;
         return Err(EngineError::protocol(format!(
             "expected 206 Partial Content for a range request, got {}",
             answer.status
@@ -2217,6 +2218,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
             EngineError::from(e)
         }
     })?;
+    EngineError::no_content(res.status())?;
     if let Some(total) = res.content_length() {
         shared.total.store(total, Ordering::Relaxed);
     }

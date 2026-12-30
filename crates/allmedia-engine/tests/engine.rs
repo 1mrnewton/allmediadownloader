@@ -14,8 +14,8 @@ use std::{
 };
 
 use allmedia_engine::{
-    BoxFuture, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, RateLimiter,
-    ResumeState, Segment, Source, SourceRequest, UrlSource,
+    BoxFuture, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo,
+    RateLimiter, ResumeState, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
 use allmedia_testkit::{Gate, Page, Server, ServerConfig, serve, serve_pages};
@@ -1154,6 +1154,42 @@ async fn missing_file_is_an_error() {
         .unwrap_err();
     // The test server answers unknown paths with 403.
     assert!(matches!(err, EngineError::Net(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn an_answer_without_a_file_is_a_failure_and_an_empty_file_is_none() {
+    let page = |path: &str, status| Page::new(path, "text/plain", "").with_status(status);
+    let pages = vec![page("/204", 204), page("/205", 205), page("/200", 200)];
+    let base = serve_pages(pages).await;
+    let link = |path: &str| Url::parse(&format!("{base}{path}")).unwrap();
+    let dir = TempDir::new("no-content");
+    // What the link gave when it was looked at is no promise.
+    let empty = engine().probe(&UrlSource::new(link("/200"))).await.unwrap();
+    assert_eq!(empty.total, Some(0));
+    for (path, words) in [("/204", "204 No Content"), ("/205", "205 Reset Content")] {
+        for probe in [None, Some(&empty)] {
+            let mut request = request(link(path), &dir.path("out.bin"));
+            request.probe = probe.cloned().map(|mut info: ProbeInfo| {
+                info.url = link(path);
+                info
+            });
+            let error = engine().start(request).wait().await.unwrap_err();
+            assert!(matches!(error, EngineError::NoContent(_)), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                format!("the server has no file at this link (it answered {words})")
+            );
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        }
+    }
+
+    let dest = dir.path("empty.bin");
+    engine()
+        .start(request(link("/200"), &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_file(&dest, b"");
 }
 
 #[tokio::test]

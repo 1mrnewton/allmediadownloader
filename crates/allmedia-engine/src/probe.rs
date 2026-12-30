@@ -208,6 +208,7 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     };
     let res = match send(Some("bytes=0-0")).await {
         Ok(mut res) => {
+            EngineError::no_content(res.status())?;
             let info = info_from_response(&res);
             let is_the_range = match info.encoding {
                 _ if !info.ranges => true,
@@ -228,6 +229,7 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
         }
         Err(e) => return Err(e.into()),
     };
+    EngineError::no_content(res.status())?;
     // Dropping `res` closes the connection, so a server that ignored the range
     // and started sending the whole file costs us nothing more.
     Ok(info_from_response(&res))
@@ -298,10 +300,7 @@ pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
     let packing = encoding.as_ref().and_then(Encoding::packing);
     let packed = packing.filter(|p| p.is_the_servers(&filename, content_type.as_deref()));
     let filename = match packed {
-        Some(packed) => shorten(
-            &format!("{filename}{}", packed.extension()),
-            MAX_FILENAME_BYTES,
-        ),
+        Some(packed) => packed.added_to(&filename, MAX_FILENAME_BYTES, str::len),
         None => filename,
     };
 
@@ -431,17 +430,26 @@ fn sets_direction(c: char) -> bool {
 /// Cuts a name down to `max` bytes by shortening its stem. The extension
 /// stays, and the cut never lands inside a UTF-8 character.
 fn shorten(name: &str, max: usize) -> String {
-    if name.len() <= max {
+    shorten_to(name, max, str::len)
+}
+
+/// The same with another way to tell the length of a name.
+pub(crate) fn shorten_to(name: &str, max: usize, length: impl Fn(&str) -> usize) -> String {
+    if length(name) <= max {
         return name.to_owned();
     }
     let (stem, ext) = split_extension(name);
-    let mut end = max.saturating_sub(ext.len()).min(stem.len());
-    while !stem.is_char_boundary(end) {
-        end -= 1;
+    let room = max.saturating_sub(length(ext));
+    let mut left = stem;
+    while length(left) > room {
+        let Some((end, _)) = left.char_indices().next_back() else {
+            break;
+        };
+        left = &left[..end];
     }
     // The cut may land after a space or a dot; a name must not end in one,
     // and "title .mp4" reads badly.
-    let stem = stem[..end].trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let stem = left.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     format!("{stem}{ext}")
 }
 

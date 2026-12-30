@@ -670,6 +670,13 @@ impl From<EngineError> for Failure {
             }
             EngineError::Io(cause) => return Self::disk(cause.into(), e.to_string()),
             EngineError::Protocol(_) => FailureKind::Server,
+            EngineError::NoContent(status) => {
+                let facts = FailureFacts {
+                    status: Some(status.as_u16()),
+                    ..FailureFacts::default()
+                };
+                return Self::new(FailureKind::Server, e.to_string()).with(facts);
+            }
             EngineError::LinkExpired => FailureKind::LinkExpired,
             EngineError::FileChanged(_) => FailureKind::FileChanged,
             _ => FailureKind::Other,
@@ -1077,6 +1084,7 @@ mod tests {
                 EngineError::Protocol("wrong Content-Range".into()),
                 K::Server,
             ),
+            (EngineError::NoContent(StatusCode::NO_CONTENT), K::Server),
             (EngineError::LinkExpired, K::LinkExpired),
             (
                 EngineError::FileChanged("size was 1, is now 2".into()),
