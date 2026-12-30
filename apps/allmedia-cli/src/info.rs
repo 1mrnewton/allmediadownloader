@@ -82,7 +82,7 @@ async fn of_link(url: Url, args: InfoArgs) -> Result<String> {
     {
         let mut link = AddRequest::new(url);
         link.headers = args.headers;
-        let advice = ffmpeg::advice(link, None);
+        let advice = ffmpeg::advice(link, None, &[]);
         tokio::select! {
             advice = look.wait_for(&mut screen, advice) => text = format!("{text}{advice}\n"),
             Some(()) = interrupts.recv() => return Err(Stop::Interrupted),

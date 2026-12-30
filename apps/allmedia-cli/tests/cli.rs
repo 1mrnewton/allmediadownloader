@@ -761,6 +761,77 @@ async fn another_sound_is_named_for_one_that_needs_ffmpeg() {
     }
 }
 
+/// That only ffmpeg can put this sound, MP3, into a file shows in the pieces,
+/// where the playlist does not say what is in them. The format that has just
+/// failed is not advised, nor another one that may be no better.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_known_of_a_format_is_not_promised() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/allmedia-media-cutlass/tests/fixtures/ts");
+    for (name, fixture) in [("odd", "mp3"), ("odd-2", "mp3"), ("plain", "plain-0")] {
+        let piece = std::fs::read(fixtures.join(format!("{fixture}.ts"))).unwrap();
+        server.add_body(&format!("/v/{name}.ts"), piece, "\"piece\"");
+        let list = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{name}.ts\n\
+             #EXT-X-ENDLIST\n"
+        );
+        server.add_body(&format!("/v/{name}.m3u8"), list.into_bytes(), "\"list\"");
+    }
+    let said = ",CODECS=\"avc1.42c00a,mp4a.40.2\"";
+    let master = |name: &str, qualities: [(&str, &str); 2]| {
+        let [(better, by_better), (other, by_other)] = qualities;
+        let text = format!(
+            "#EXTM3U\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720{by_better}\n{better}.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x360{by_other}\n{other}.m3u8\n"
+        );
+        server.add_body(&format!("/v/{name}.m3u8"), text.into_bytes(), "\"master\"");
+    };
+    master("silent", [("odd", ""), ("odd-2", "")]);
+    master("half", [("odd", ""), ("plain", said)]);
+    master("wrong", [("odd", said), ("plain", said)]);
+    let pieces = || {
+        let asked = ["odd", "odd-2", "plain"].map(|name| format!("/v/{name}.ts"));
+        let asked = asked.map(|path| server.state.requests_to(&path).len());
+        asked.iter().sum::<usize>()
+    };
+    for (index, (name, asked, instead)) in [
+        ("odd", None, None),
+        ("odd", Some("direct"), None),
+        ("silent", None, None),
+        ("silent", Some("hls-360p-300"), None),
+        ("half", None, Some(("hls-360p-300", "(360p mp4) works."))),
+        // It says of the one that failed what can't be so.
+        ("wrong", None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sandbox = Sandbox::new(&format!("not-known-{index}"));
+        let link = server.url_for(&format!("/v/{name}.m3u8")).to_string();
+        let mut args = vec!["get", &link];
+        args.extend(asked.iter().flat_map(|format| ["-f", format]));
+        let before = pieces();
+        // The second time goes on with what the first has left.
+        for _ in 0..2 {
+            let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+            assert!(ran.err.contains("\nInstall it with "), "{}", ran.err);
+            assert!(ran.err.contains("\nProgress kept ("), "{}", ran.err);
+            assert_eq!(named(&ran.err), instead, "{name}: {}", ran.err);
+            let named = ran.err.matches("-f ").count();
+            assert_eq!(named, instead.iter().count(), "{name}: {}", ran.err);
+            assert_eq!(pieces(), before + 1);
+        }
+        let Some((format, _)) = instead else {
+            continue;
+        };
+        without_ffmpeg(&sandbox, &["get", &link, "-f", format]).ok();
+        assert_eq!(sandbox.files("out"), ["half.mp4"]);
+        assert!(tracks_in(&sandbox.path("out/half.mp4")).1);
+    }
+}
+
 /// Nobody makes a file of this sound alone, so nobody is sent to get ffmpeg
 /// for it.
 #[tokio::test(flavor = "multi_thread")]

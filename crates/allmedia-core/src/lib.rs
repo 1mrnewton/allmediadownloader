@@ -710,6 +710,9 @@ pub struct JobDetails {
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
     pub format: Option<String>,
+    /// The ids of the same, as in [`FormatPick::ids`]: what it is among the
+    /// formats that the page offers. Empty while none is chosen.
+    pub format_ids: Vec<String>,
     /// The other videos on the page that could not be had, and why: the job
     /// is the only one that is left. On the page of a protected film it can be
     /// the trailer, so this belongs beside the title. As the page was when it

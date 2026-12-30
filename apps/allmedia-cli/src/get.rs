@@ -489,7 +489,8 @@ impl Run<'_, '_> {
         let keep = failed.keep || !self.session.forget(job.id).await;
         let mut stop = failed.stop;
         if job.details.failure == Some(FailureKind::NeedsFfmpeg) {
-            let advice = ffmpeg::advice(self.link.clone(), self.asked);
+            let failed = &job.details.format_ids;
+            let advice = ffmpeg::advice(self.link.clone(), self.asked, failed);
             stop = tokio::select! {
                 advice = advice => stop.with_first(advice),
                 Some(()) = self.session.front.interrupts.recv() => stop.with_first(ffmpeg::HOW),

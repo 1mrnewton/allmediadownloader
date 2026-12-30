@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use allmedia_core::{
     AddRequest, Ask, Core, CoreHandle, Ffmpeg, Format, FormatKind, FormatOffer, FormatPick,
-    JobState, MediaInfo, Offers,
+    JobState, MediaInfo, Offers, Protocol,
 };
 use allmedia_extract::{Selection, Selector};
 use tokio::{sync::broadcast::error::RecvError, time::timeout};
@@ -35,13 +35,14 @@ pub(crate) const HOW: &str = if cfg!(target_os = "macos") {
 /// How long to look for another format. The advice is good without one.
 const WAIT: Duration = Duration::from_secs(15);
 
-/// What to do now. `asked` is the format that the user asked for, if any.
-pub(crate) async fn advice(link: AddRequest, asked: Option<&str>) -> String {
+/// What to do now. `asked` is the format that the user asked for, if any, and
+/// `failed` are the ids of the one that was begun with, if it came to that.
+pub(crate) async fn advice(link: AddRequest, asked: Option<&str>, failed: &[String]) -> String {
     let mut parts = Vec::new();
     if let Ok(core) = Core::spawn(info::config()).await {
         parts.extend(core.ffmpeg(false).await.ok().and_then(|it| of_no_use(&it)));
         parts.push(HOW.to_owned());
-        let way = timeout(WAIT, way_around(&core, link, asked)).await;
+        let way = timeout(WAIT, way_around(&core, link, asked, failed)).await;
         parts.extend(way.ok().flatten());
         // An error means it has stopped already.
         let _ = core.shutdown().await;
@@ -60,7 +61,12 @@ fn of_no_use(ffmpeg: &Ffmpeg) -> Option<String> {
 }
 
 /// Looks at the page for a format that can be had.
-async fn way_around(core: &CoreHandle, link: AddRequest, asked: Option<&str>) -> Option<String> {
+async fn way_around(
+    core: &CoreHandle,
+    link: AddRequest,
+    asked: Option<&str>,
+    failed: &[String],
+) -> Option<String> {
     let mut events = core.subscribe();
     let mut request = AddRequest::new(link.url);
     request.headers = link.headers;
@@ -85,23 +91,32 @@ async fn way_around(core: &CoreHandle, link: AddRequest, asked: Option<&str>) ->
         }
     }
     match core.offers(id, Vec::new()).await.ok()? {
-        Offers::Media { info, formats, .. } => instead(&info, &formats, asked),
+        Offers::Media { info, formats, .. } => instead(&info, &formats, asked, failed),
         _ => None,
     }
 }
 
 /// The best of what can be had of `info`, and the `-f` that picks it.
 /// `offers` says of each format whether it can.
-fn instead(info: &MediaInfo, offers: &[FormatOffer], asked: Option<&str>) -> Option<String> {
+fn instead(
+    info: &MediaInfo,
+    offers: &[FormatOffer],
+    asked: Option<&str>,
+    failed: &[String],
+) -> Option<String> {
     let formats = || info.formats.iter().zip(offers);
+    let is_sure = |(_, pick): &(&Format, &FormatPick)| is_sure_to_work(info, offers, pick, failed);
     // With its sound, if there is one.
     let whole = formats().filter_map(|(format, offer)| {
         let pick = offer.with_sound.as_ref().unwrap_or(&offer.alone);
         Some((format, pick.as_ref().ok()?)).filter(|(format, _)| format.kind.has_video())
     });
+    let whole = whole.filter(is_sure);
     let alone = |kind| {
         let of_kind = formats().filter(move |(format, _)| format.kind == kind);
-        of_kind.filter_map(|(format, offer)| Some((format, offer.alone.as_ref().ok()?)))
+        let of_kind =
+            of_kind.filter_map(|(format, offer)| Some((format, offer.alone.as_ref().ok()?)));
+        of_kind.filter(is_sure)
     };
     let whole = best(info, "bv*", whole.collect());
     let sound = best(info, "ba", alone(FormatKind::AudioOnly).collect());
@@ -116,6 +131,41 @@ fn instead(info: &MediaInfo, offers: &[FormatOffer], asked: Option<&str>) -> Opt
     }
     let part = || sound.map(gets("sound")).or(picture.map(gets("picture")));
     whole.map(works).or_else(part)
+}
+
+/// Whether `pick`, which `offers` says can be had, is worth a promise. An
+/// offer goes by what the page says is in a format, and by a guess if it
+/// doesn't say.
+fn is_sure_to_work(
+    info: &MediaInfo,
+    offers: &[FormatOffer],
+    pick: &FormatPick,
+    failed: &[String],
+) -> bool {
+    let formats = || info.formats.iter().zip(offers);
+    let has_failed = |format: &Format| failed.contains(&format.id);
+    // If nothing on the page explains the failure, the pieces have told of it,
+    // and it can be any of the parts.
+    let is_expected = formats().any(|(f, offer)| has_failed(f) && offer.alone.is_err());
+    if !failed.is_empty() && !is_expected {
+        let mut parts = info.formats.iter().filter(|f| has_failed(f));
+        // If the page did say what is in them, that is wrong, and what it says
+        // of the others is worth no more.
+        if parts.all(tells) || pick.ids.iter().any(|id| failed.contains(id)) {
+            return false;
+        }
+    }
+    let mut parts = info.formats.iter().filter(|f| pick.ids.contains(&f.id));
+    // One file is saved as it is, whatever is in it.
+    let is_file = |format: &Format| pick.ids.len() == 1 && format.protocol == Protocol::Http;
+    pick.ids != failed && parts.all(|format| is_file(format) || tells(format))
+}
+
+/// Whether the page says what the picture and the sound of this format are.
+fn tells(format: &Format) -> bool {
+    let is_said = |codec: &Option<String>| codec.as_deref().is_some_and(|c| !c.trim().is_empty());
+    (!format.kind.has_video() || is_said(&format.vcodec))
+        && (!format.kind.has_audio() || is_said(&format.acodec))
 }
 
 /// Whether `-f` with this text takes sound alone.
