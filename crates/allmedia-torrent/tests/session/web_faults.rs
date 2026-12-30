@@ -288,12 +288,22 @@ async fn four_at_a_host_without_a_free_connection_do_not_keep_another_out() {
 
 #[tokio::test]
 async fn two_at_two_busy_hosts_do_not_keep_each_other_from_a_connection() {
-    let torrent = Torrent::single("t", 64 * KIB, 64 * KIB);
+    // For each file of a piece they have to wait anew.
+    let two = [("a", 32 * KIB), ("b", 32 * KIB)];
+    for (torrent, path) in [
+        (Torrent::single("t", 64 * KIB, 64 * KIB), "/t"),
+        (Torrent::new("t", 64 * KIB, &two), "/"),
+    ] {
+        get_past_two_busy_hosts(&torrent, path).await;
+    }
+}
+
+async fn get_past_two_busy_hosts(torrent: &Torrent, path: &str) {
     let servers = [
-        WebServer::good(&torrent).await,
-        WebServer::good(&torrent).await,
+        WebServer::good(torrent).await,
+        WebServer::good(torrent).await,
     ];
-    let links = servers.each_ref().map(|server| server.link("/t"));
+    let links = servers.each_ref().map(|server| server.link(path));
     let net = NetConfig {
         max_connections_per_host: 1,
         ..NetConfig::default()
@@ -324,9 +334,9 @@ async fn two_at_two_busy_hosts_do_not_keep_each_other_from_a_connection() {
     }
     let folder = Folder::new();
     let session = Session::start(config).await.unwrap();
-    let handle = session.add(web_request(&torrent, &folder, &links)).unwrap();
+    let handle = session.add(web_request(torrent, &folder, &links)).unwrap();
     downloaded(&handle).await;
-    assert_same(&torrent, &folder);
+    assert_same(torrent, &folder);
     others.shutdown().await;
     for server in servers {
         server.stop();

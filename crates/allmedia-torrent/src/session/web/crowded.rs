@@ -232,6 +232,8 @@ impl Scene {
                 continue;
             }
             if std::mem::take(&mut answer.is_queued) {
+                // That was not the server's time.
+                answer.latest = self.now;
                 let what = What::Connected;
                 let news = News { number, what };
                 self.seeds.take(news, &mut self.swarm, self.now);
@@ -498,6 +500,48 @@ fn web_seeds_at_busy_hosts_do_not_take_the_connection_from_one_another() {
     }
 }
 
+/// So many files of the same length, all of them wanted.
+fn files(count: u64, length: u64) -> Vec<(u64, bool)> {
+    vec![(length, true); count as usize]
+}
+
+#[test]
+fn web_seeds_at_busy_hosts_get_a_piece_of_several_files_done() {
+    // Each file is a request of its own, and so it has to wait anew for each.
+    for wait in [1, 2, 60] {
+        let wait = Duration::from_secs(wait);
+        for (count, parts) in [(1, 2), (2, 2), (2, 8), (3, 2), (2, 32)] {
+            let servers = vec![Server::Queue(wait); count as usize];
+            let files = files(parts, 512 * KIB / parts);
+            let mut scene = Scene::new(512 * KIB, &files, &servers);
+            // Until each may wait for long enough, and then once for each
+            // file.
+            let limit = wait * 4 * count + wait * parts as u32;
+            scene.finish(limit + MOMENT);
+        }
+    }
+}
+
+#[test]
+fn a_torrent_of_many_files_gets_done_at_two_busy_hosts() {
+    let wait = Duration::from_secs(1);
+    let mut scene = Scene::new(256 * KIB, &files(40, 300 * KIB), &[Server::Queue(wait); 2]);
+    // As if all began anew with each piece.
+    scene.finish((wait * 8 + wait * 2) * 47 + MOMENT);
+}
+
+#[test]
+fn one_whose_host_is_never_free_does_not_stop_one_that_only_has_to_wait() {
+    let wait = Duration::from_secs(1);
+    let servers = [Server::Busy(HOUR * 1000), Server::Queue(wait)];
+    for parts in [1, 2, 8] {
+        let files = files(parts, 512 * KIB / parts);
+        let mut scene = Scene::new(512 * KIB, &files, &servers);
+        scene.finish(wait * 8 + wait * parts as u32 + MOMENT);
+        assert_eq!(scene.seeds.infos(scene.now)[0].downloaded, 0);
+    }
+}
+
 #[test]
 fn one_whose_host_is_free_again_does_not_wait_for_one_whose_host_is_not() {
     let forever = Server::Busy(HOUR * 1000);
@@ -509,6 +553,22 @@ fn one_whose_host_is_free_again_does_not_wait_for_one_whose_host_is_not() {
             let mut scene = Scene::new(64 * KIB, &[(64 * KIB, true)], &servers);
             // The others can all have their turn before it.
             let turn = busy.min(LONGEST_QUEUE);
+            scene.finish(busy + turn * others as u32 + MOMENT);
+        }
+    }
+}
+
+#[test]
+fn whoever_waits_for_long_but_not_for_ever_keeps_another_for_so_long_per_file() {
+    let long = Server::Queue(LONGEST_QUEUE - MOMENT);
+    for minutes in [1, 20, 40, 60, 90] {
+        let busy = Duration::from_secs(minutes * 60);
+        for (others, parts) in [(1, 1), (1, 4), (3, 4)] {
+            let mut servers = vec![long; others];
+            servers.push(Server::Busy(busy));
+            let files = files(parts, 64 * KIB);
+            let mut scene = Scene::new(64 * KIB * parts, &files, &servers);
+            let turn = LONGEST_QUEUE * parts as u32;
             scene.finish(busy + turn * others as u32 + MOMENT);
         }
     }

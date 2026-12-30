@@ -342,7 +342,7 @@ struct Seed {
     /// Another one, to which it leads, if it had to wait there and gave its
     /// place back.
     busy: Option<String>,
-    /// So often it had to do that since something has last come from it.
+    /// So often it had to do that since it has last completed a piece.
     gave_way: u32,
     name: String,
     state: State,
@@ -537,9 +537,6 @@ impl WebSeeds {
                 let seed = &mut self.seeds[at];
                 seed.pace.add(length, waited, stretch);
                 seed.downloaded += length;
-                if length > 0 {
-                    seed.gave_way = 0;
-                }
                 seed.down.add(length, now);
                 self.hand_on(at, swarm, now);
             }
@@ -562,6 +559,9 @@ impl WebSeeds {
         while let Some((block, data)) = load.run.take() {
             if swarm.web_block(key, block, &data, now) {
                 seed.unchecked.insert(block.index);
+                // Not with the first byte: a piece can lie in several files,
+                // and for each of them it has to wait anew.
+                seed.gave_way = 0;
             }
         }
     }

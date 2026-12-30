@@ -211,13 +211,16 @@ Other kinds of address are passed over.
   do. That is no fault of its own, so it does not rest. Meanwhile no other web
   seed at that host is asked. When it is asked again it is the last in the
   queue, and so web seeds at two busy hosts could take turns without either ever
-  getting a connection. So between those that had to give way without anything
-  having come from them since, each waits longer every time: half a second, then
-  twice that, up to ten minutes. A peer, or a web seed that has not had to give
-  way, does not wait for that. If one of them has a free connection again and
-  the others do not, each of the others can keep it waiting for ten minutes at
-  most. Only where it takes longer than that at each of the hosts, every time,
-  may nothing come from any of them.
+  getting a connection. So between those that had to give way without having
+  completed a piece since, each waits longer every time: half a second, then
+  twice that, up to ten minutes. That is for one file. If a piece has parts of
+  several, each of them is a request that has to wait anew, and for as long. A
+  peer, or a web seed that has not had to give way since its last piece, does
+  not wait for that. If one of them has a free connection again and the others
+  do not, each of the others can keep it waiting for ten minutes at most, or, if
+  they do get their connections in the end, for ten minutes for each file that
+  the piece has a part of. Only where it takes longer than ten minutes at each
+  of the hosts, every time, may nothing come from any of them.
 - **Files that are not wanted** are not asked for. Only where a wanted file
   shares a piece with its neighbour, those bytes of the neighbour are needed to
   check the piece, and no others.
