@@ -2,6 +2,7 @@
 
 mod error;
 mod model;
+mod mp4;
 mod scan;
 mod sink;
 mod srt;
@@ -12,6 +13,7 @@ mod xml;
 
 pub use error::{At, Error, ErrorKind, Place};
 pub use model::{Cue, Span, Style, Text, Track};
+pub use mp4::Mp4Track;
 pub use sink::Limits;
 
 use sink::Sink;
