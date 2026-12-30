@@ -325,6 +325,11 @@ pub(crate) fn escape(words: &str, out: &mut String) {
     // A second sign inside says that the first is none. But the second may be
     // written differently itself, so here it does not count.
     let could_be_tag = |text: &str| {
+        // Most signs are ruled out by what is next, without a look ahead.
+        let next = text.as_bytes().get(1);
+        if !next.is_some_and(|next| next.is_ascii_alphabetic() || *next == b'/') {
+            return false;
+        }
         let near = text.bytes().take(LONGEST_MARK + 1);
         let end = near.skip(1).position(|byte| matches!(byte, b'>' | b'\n'));
         end.is_some_and(|end| {
