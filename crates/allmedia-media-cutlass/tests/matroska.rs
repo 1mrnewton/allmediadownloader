@@ -472,6 +472,76 @@ fn the_pieces_of_a_stream_are_joined() {
     );
 }
 
+/// The pieces of a stream are clusters, and what is missing at the end of one
+/// can be whole blocks.
+#[test]
+fn a_piece_that_is_cut_short_is_refused_wherever_that_is() {
+    let dir = support::scratch("webm-cut-piece");
+    let segment = Segment::fixture("webm/av.webm");
+    let init = segment.init();
+    let pieces: Vec<_> = segment.clusters().iter().map(|c| piece(c, 0)).collect();
+    let led = |piece: &[u8]| [&init[..], piece].concat();
+    let refused = |init: Option<&[u8]>, pieces: &[Vec<u8>], bad: &str, what: &str| {
+        let error = join(&dir, init, pieces).err();
+        let error = error.unwrap_or_else(|| panic!("{what} was taken"));
+        assert!(
+            matches!(error, MediaError::InputUnreadable { .. }),
+            "{what}: {error}"
+        );
+        assert!(error.to_string().contains(bad), "{what}: {error}");
+        assert!(!dir.join("out.webm").exists(), "{what}: an output is left");
+    };
+    for number in 0..pieces.len() {
+        let bad = format!("{number}.piece");
+        for len in 1..pieces[number].len() {
+            let mut cut = pieces.clone();
+            cut[number].truncate(len);
+            refused(Some(&init), &cut, &bad, &format!("{len} bytes of {number}"));
+        }
+        // The same with a description in front of every piece.
+        let all: Vec<_> = pieces.iter().map(|piece| led(piece)).collect();
+        for len in (init.len() + 1..all[number].len()).step_by(7) {
+            let mut cut = all.clone();
+            cut[number].truncate(len);
+            refused(None, &cut, &bad, &format!("{len} bytes of {number}, led"));
+        }
+    }
+}
+
+/// The start of a file that is served in pieces says how long the whole is.
+#[test]
+fn the_size_a_stream_states_is_not_that_of_a_piece() {
+    let dir = support::scratch("webm-stated");
+    let whole = Segment::fixture("webm/av.webm").whole();
+    let segment = Segment::of(&whole);
+    let clusters: Vec<_> = segment.clusters().iter().map(|c| piece(c, 0)).collect();
+    let media: usize = clusters.iter().map(Vec::len).sum();
+    let start = &whole[..whole.len() - media];
+    let want = times(&read(&webm("av.webm")));
+    let joined = |init, pieces: &[Vec<u8>]| times(&join(&dir, init, pieces).expect("joined"));
+    assert_eq!(joined(Some(start), &clusters), want);
+    let all: Vec<_> = clusters.iter().map(|c| [start, c].concat()).collect();
+    assert_eq!(joined(None, &all), want);
+
+    // One that is a file of its own is held to its size.
+    let mut files: Vec<_> = (0..clusters.len())
+        .map(|number| {
+            let mut one = segment.clone();
+            let mut at = 0;
+            one.parts.retain(|(id, _)| {
+                at += usize::from(*id == ids::CLUSTER);
+                *id != ids::CLUSTER || at == number + 1
+            });
+            one.whole()
+        })
+        .collect();
+    assert_eq!(joined(None, &files), want);
+    let len = files[1].len() - clusters[1].len();
+    files[1].truncate(len);
+    let error = join(&dir, None, &files).expect_err("refused");
+    assert!(error.to_string().contains("cut short"), "{error}");
+}
+
 /// When the blocks of both tracks are shown, in milliseconds.
 fn times(tracks: &[Track]) -> [Vec<i64>; 2] {
     let of = |track: &Track| track.blocks.iter().map(|block| block.at / MS).collect();

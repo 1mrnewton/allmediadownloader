@@ -28,7 +28,7 @@ use super::{
     Block, Blocks, LATEST, NS, Opened, Track, damaged_times,
     disk::{Fault, Stitched, size},
     names,
-    outline::{MAGIC, Outline},
+    outline::{MAGIC, Outline, Trouble, walk},
     room::Elements,
     starts_again,
 };
@@ -98,6 +98,9 @@ pub(super) struct Webm<'a> {
     entries: Vec<u8>,
     /// Whether a piece has to be the start of a file or of a cluster.
     in_pieces: bool,
+    /// Where the first piece says that the stream ends, when that is not where
+    /// the piece does.
+    end: Option<u64>,
     /// The number of the piece that is read, and it.
     file: usize,
     piece: Option<Piece<'a>>,
@@ -168,17 +171,17 @@ pub(super) fn open<'a>(
     }
     let path = paths.first().cloned().unwrap_or_default();
 
-    let outline = {
+    let in_pieces = input.paths.len() > 1;
+    let (outline, first) = {
         let mut file = Stitched::open(Vec::new(), &path, watch.control)?;
         let len = file.len();
         let outline = Outline::read(&mut file, len);
         let outline = outline.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?;
-        // The size in the first piece of a stream is that of the whole.
-        if paths.len() == 1 {
-            let checked = outline.check(&mut file, len, watch.control);
+        if !in_pieces {
+            let checked = outline.check(&mut file, len, None, watch.control);
             checked.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?;
         }
-        outline
+        (outline, len)
     };
     let Some(described) = &outline.tracks else {
         return Err(if outline.has_media() {
@@ -198,7 +201,8 @@ pub(super) fn open<'a>(
         len,
         start: outline.start(),
         entries: described.entries.clone(),
-        in_pieces: input.paths.len() > 1,
+        in_pieces,
+        end: outline.beyond(first).filter(|_| in_pieces),
         file: 0,
         piece: None,
         ahead: VecDeque::new(),
@@ -350,13 +354,12 @@ impl<'a> Webm<'a> {
         let path = &self.paths[file];
         let mut front = Vec::new();
         if self.in_pieces {
-            let trouble = |error| stopped(control, error);
+            let trouble = |trouble: Trouble| stopped(control, trouble.of(path));
             let head = first_bytes(path)?;
+            let mut piece = Stitched::open(Vec::new(), path, control)?;
+            let len = piece.len();
             if head.starts_with(&MAGIC) {
-                let mut whole = Stitched::open(Vec::new(), path, control)?;
-                let len = whole.len();
-                let outline = Outline::read(&mut whole, len);
-                let outline = outline.map_err(|error| trouble(error.of(path)))?;
+                let outline = Outline::read(&mut piece, len).map_err(trouble)?;
                 let entries = outline.tracks.as_ref().map(|tracks| &tracks.entries);
                 if entries != Some(&self.entries) {
                     return Err(MediaError::unfit(
@@ -365,7 +368,10 @@ impl<'a> Webm<'a> {
                         Vec::new(),
                     ));
                 }
+                let checked = outline.check(&mut piece, len, self.end, control);
+                checked.map_err(trouble)?;
             } else if starts_an_element(&head) {
+                walk(&mut piece, 0, None, len, control).map_err(trouble)?;
                 front = self.start.clone();
             } else {
                 return Err(MediaError::unreadable(

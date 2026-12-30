@@ -9,7 +9,8 @@
 //! The reader also takes the end of the file for the end of the stream, when
 //! the file is cut between two elements, and stops without a word where a
 //! second file begins that was put behind the first. Both leave their mark in
-//! the sizes the elements state, and [`Outline::check`] looks for it.
+//! the sizes the elements state, and [`Outline::check`] looks for it, or
+//! [`walk`] in a piece that has no description.
 //!
 //! Only the headers of elements are read, and two of the elements themselves,
 //! which may have a few megabytes at most.
@@ -238,51 +239,76 @@ impl Outline {
         self.first_cluster.is_some()
     }
 
+    /// Where the file says that it ends, when that lies behind its end. In the
+    /// piece that starts a stream it is the end of the whole stream.
+    pub(super) fn beyond(&self, len: u64) -> Option<u64> {
+        self.end.filter(|end| *end > len)
+    }
+
     /// Looks for the end of the file: that it is where the file says, and that
-    /// no other file follows it.
-    ///
-    /// Every element of the segment is passed over by the size it states. One
-    /// that states none ends where the next begins, which can't be known
-    /// without reading it, so there the look ends.
+    /// no other file follows it. `stream` is where the stream ends of which
+    /// the file is a piece, if that is known: no piece has to go that far.
     pub(super) fn check(
         &self,
         file: &mut (impl Read + Seek),
         len: u64,
+        stream: Option<u64>,
         control: &Control,
     ) -> Result<(), Trouble> {
-        if let Some(end) = self.end
+        let end = self.end.filter(|end| stream != Some(*end));
+        if let Some(end) = end
             && end > len
         {
             return Err(cut_short(len, end));
         }
-        let mut at = self.first_cluster.unwrap_or(self.start);
-        loop {
-            if control.stopped() {
-                return Err(Trouble::Stopped);
-            }
-            let is_over = self.end.is_some_and(|end| at >= end);
-            let next = match element(file, at, len) {
-                Ok(Some(next)) => next,
-                // What follows the end is no part of the file.
-                Err(Trouble::Damaged(_)) if is_over => return Ok(()),
-                other => return other.map(drop),
-            };
-            if matches!(next.id, ids::EBML | ids::SEGMENT) {
-                return Err(Trouble::Unfit(
-                    "it is several files, one behind the other, which can't be read yet",
-                ));
-            }
-            if is_over {
-                return Ok(());
-            }
-            let Some(end) = next.end() else {
-                return Ok(());
-            };
-            if end > len {
-                return Err(cut_short(len, end));
-            }
-            at = end;
+        walk(
+            file,
+            self.first_cluster.unwrap_or(self.start),
+            end,
+            len,
+            control,
+        )
+    }
+}
+
+/// Passes over every element of a segment from `at` on by the size it states,
+/// up to the segment's `end` or that of the file, and wants all of them whole.
+///
+/// One that states no size ends where the next begins, which can't be known
+/// without reading it, so there the walk ends.
+pub(super) fn walk(
+    file: &mut (impl Read + Seek),
+    mut at: u64,
+    end: Option<u64>,
+    len: u64,
+    control: &Control,
+) -> Result<(), Trouble> {
+    loop {
+        if control.stopped() {
+            return Err(Trouble::Stopped);
         }
+        let is_over = end.is_some_and(|end| at >= end);
+        let next = match element(file, at, len) {
+            Ok(Some(next)) => next,
+            // What follows the end is no part of the file.
+            Err(Trouble::Damaged(_)) if is_over => return Ok(()),
+            other => return other.map(drop),
+        };
+        if matches!(next.id, ids::EBML | ids::SEGMENT) {
+            return Err(Trouble::Unfit(
+                "it is several files, one behind the other, which can't be read yet",
+            ));
+        }
+        if is_over {
+            return Ok(());
+        }
+        let Some(end) = next.end() else {
+            return Ok(());
+        };
+        if end > len {
+            return Err(cut_short(len, end));
+        }
+        at = end;
     }
 }
 
@@ -319,7 +345,7 @@ mod tests {
         let len = u64::try_from(bytes.len()).expect("small");
         let mut bytes = Cursor::new(bytes);
         let outline = Outline::read(&mut bytes, len)?;
-        outline.check(&mut bytes, len, &Control::idle())?;
+        outline.check(&mut bytes, len, None, &Control::idle())?;
         Ok(outline)
     }
 
