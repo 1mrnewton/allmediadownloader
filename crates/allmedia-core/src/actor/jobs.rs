@@ -447,7 +447,7 @@ impl Actor {
             // A job that is complete has none. Of a folder that was copied it
             // stays: there it can't be told from another download's.
             let part = part_path(dest);
-            if !is_complete && entry.may_delete(&part) {
+            if !is_complete && entry.may_delete(&part).await {
                 remove_file_quietly(&part);
             }
             remove_work_folder(work).await;

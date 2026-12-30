@@ -324,6 +324,210 @@ async fn a_removal_leaves_the_partial_file_of_another_download_of_the_link() {
     }
 }
 
+const MIB: u64 = 1024 * KIB as u64;
+
+/// Two programs with one folder: this one has begun with a link and lost its
+/// partial file, and the other downloads the same link by now, under the same
+/// name. The other one has more of it, and so all that this one had.
+struct Two {
+    s: Setup,
+    body: std::sync::Arc<Vec<u8>>,
+    first: JobId,
+    other: CoreHandle,
+    second: JobId,
+    gate: allmedia_testkit::Gate,
+}
+
+impl Two {
+    async fn new(name: &str) -> Self {
+        let s = Setup::new(name, LONG).await;
+        let body = s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+        let part = s.path("sh1.bin.amdpart");
+        let gate = s.server.hold("/sh1.bin", MIB);
+        let first = s.add("/sh1.bin").await;
+        gate.holds(1).await;
+        wait_for(&s.core, first, "some of it", |j| j.downloaded == MIB).await;
+        s.core.pause(first).await.unwrap();
+        wait_for(&s.core, first, "pause", is(JobState::Paused)).await;
+        std::fs::remove_file(&part).unwrap();
+
+        let next = s.server.hold("/sh1.bin", 3 * MIB);
+        gate.open();
+        let mut cfg = s.cfg.clone();
+        cfg.database = Some(s.dir.join("other.sqlite3"));
+        let other = Core::spawn(cfg).await.unwrap();
+        let link = s.server.url_for("/sh1.bin");
+        let second = other.add(AddRequest::new(link)).await.unwrap();
+        wait_for(&other, second, "more of it", |j| j.downloaded == 3 * MIB).await;
+        assert_eq!(s.files(), ["sh1.bin.amdpart"]);
+        Self {
+            s,
+            body,
+            first,
+            other,
+            second,
+            gate: next,
+        }
+    }
+
+    async fn pause_other(&self) {
+        self.other.pause(self.second).await.unwrap();
+        wait_for(&self.other, self.second, "pause", is(JobState::Paused)).await;
+    }
+
+    async fn pause_first(&self) {
+        self.s.core.pause(self.first).await.unwrap();
+        wait_for(&self.s.core, self.first, "pause", is(JobState::Paused)).await;
+    }
+
+    /// The other one ends with a file of its own that is right.
+    async fn other_ends_right(&self) -> PathBuf {
+        let done = wait_for(
+            &self.other,
+            self.second,
+            "completion",
+            is(JobState::Completed),
+        )
+        .await;
+        let dest = done.dest.unwrap();
+        assert!(std::fs::read(&dest).unwrap() == *self.body);
+        dest
+    }
+
+    async fn first_ends_right(&self) -> PathBuf {
+        let dest = self.s.completes(self.first).await.dest.unwrap();
+        assert!(std::fs::read(&dest).unwrap() == *self.body);
+        dest
+    }
+
+    async fn shutdown(self) {
+        self.other.shutdown().await.unwrap();
+        self.s.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_writes_to_the_partial_file_that_another_program_writes_to() {
+    for end in ["is removed", "completes first", "completes last"] {
+        let two = Two::new("two-running").await;
+        let (s, first) = (&two.s, two.first);
+        s.core.resume(first).await.unwrap();
+        let has_some = |j: &JobView| j.name == "sh1 (1).bin" && j.downloaded > 0;
+        wait_for(&s.core, first, "a name of its own", has_some).await;
+        assert_eq!(s.files(), ["sh1 (1).bin.amdpart", "sh1.bin.amdpart"]);
+        match end {
+            "is removed" => {
+                two.pause_first().await;
+                s.core.remove(first, true).await.unwrap();
+                assert_eq!(s.files(), ["sh1.bin.amdpart"]);
+                two.gate.open();
+                two.other_ends_right().await;
+                assert_eq!(s.files(), ["sh1.bin"]);
+            }
+            "completes first" => {
+                two.pause_other().await;
+                two.gate.open();
+                two.first_ends_right().await;
+                two.other.resume(two.second).await.unwrap();
+                two.other_ends_right().await;
+                assert_eq!(s.files(), ["sh1 (1).bin", "sh1.bin"]);
+            }
+            _ => {
+                two.pause_first().await;
+                two.gate.open();
+                two.other_ends_right().await;
+                s.core.resume(first).await.unwrap();
+                two.first_ends_right().await;
+                assert_eq!(s.files(), ["sh1 (1).bin", "sh1.bin"]);
+            }
+        }
+        two.shutdown().await;
+    }
+}
+
+/// It has all that the first one lost, so that one goes on with it. It stays
+/// the other's all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_partial_file_of_another_program_is_never_deleted_or_emptied() {
+    for end in ["is removed", "a restart", "completes", "has changed"] {
+        let mut two = Two::new("two-paused").await;
+        two.pause_other().await;
+        let part = two.s.path("sh1.bin.amdpart");
+        if end == "has changed" {
+            // The rest of what the first one has is of no use.
+            let was = std::fs::read(&part).unwrap();
+            two.body = two.s.server.add_file("/sh1.bin", LONG, "\"new\"");
+            two.gate.open();
+            two.s.core.resume(two.first).await.unwrap();
+            two.first_ends_right().await;
+            assert_eq!(two.s.files(), ["sh1 (1).bin", "sh1.bin.amdpart"]);
+            assert!(std::fs::read(&part).unwrap() == was);
+            two.shutdown().await;
+            continue;
+        }
+        two.s.core.resume(two.first).await.unwrap();
+        let goes_on = |j: &JobView| j.state == JobState::Downloading && j.downloaded > MIB;
+        wait_for(&two.s.core, two.first, "more of it", goes_on).await;
+        assert_eq!(two.s.files(), ["sh1.bin.amdpart"]);
+        if end == "completes" {
+            two.gate.open();
+            two.first_ends_right().await;
+            two.other.resume(two.second).await.unwrap();
+            let dest = two.other_ends_right().await;
+            assert_eq!(dest, two.s.path("sh1 (1).bin"));
+            assert_eq!(two.s.files(), ["sh1 (1).bin", "sh1.bin"]);
+            two.shutdown().await;
+            continue;
+        }
+        two.pause_first().await;
+        if end == "a restart" {
+            two.s.restart(&[]).await;
+        }
+        two.s.core.remove(two.first, true).await.unwrap();
+        assert_eq!(two.s.files(), ["sh1.bin.amdpart"]);
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), LONG as u64);
+        two.gate.open();
+        two.other.resume(two.second).await.unwrap();
+        two.other_ends_right().await;
+        assert_eq!(two.s.files(), ["sh1.bin"]);
+        two.shutdown().await;
+    }
+}
+
+/// A download of parts only wants its partial file to keep the name, and so it
+/// empties one of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_leave_the_partial_file_of_another_program_as_it_is() {
+    let mut s = Setup::new("two-forms", SIZE).await;
+    let site = Site::new(|_| unreachable!());
+    s.cfg.extractors = site.registry();
+    s.restart(&[]).await;
+    let video = padded(fixture("av.mp4"), LONG);
+    s.server.add_body("/v.mp4", video, "\"v\"");
+    let stream = serve_stream(&s.server, "/hls/", "");
+    let file = mp4("same", 720, s.server.url_for("/v.mp4"));
+    site.set(move |url| page(url, "Sunset", vec![file.clone()]));
+    hold_back(&s.server);
+    let id = s.add("/watch/1").await;
+    wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+    s.core.pause(id).await.unwrap();
+    wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+    let_through(&s.server);
+
+    // The same bytes in another file.
+    let part = s.path("Sunset.mp4.amdpart");
+    let theirs = std::fs::read(&part).unwrap();
+    std::fs::remove_file(&part).unwrap();
+    std::fs::write(&part, &theirs).unwrap();
+    let stream = hls("same", 720, stream);
+    site.set(move |url| page(url, "Sunset", vec![stream.clone()]));
+    s.core.resume(id).await.unwrap();
+    assert_eq!(s.completes(id).await.name, "Sunset (1).mp4");
+    assert!(std::fs::read(&part).unwrap() == theirs);
+    assert_eq!(s.files(), ["Sunset (1).mp4", "Sunset.mp4.amdpart"]);
+    s.core.shutdown().await.unwrap();
+}
+
 /// The app chooses the folder by what the file is, and only when it is about
 /// to be made.
 #[tokio::test(flavor = "multi_thread")]

@@ -30,8 +30,10 @@ use crate::{
         Place, first_good, is_empty_file, next_dest, part_path, reserve_again, reserve_dest,
         work_path,
     },
-    saved::{FileId, FileMark, Home, HomeId, OnDisk, Saved, is_other_part, is_own_part},
-    task::{Ended, Internal, JobTask, Lists},
+    saved::{
+        FileId, FileMark, Home, HomeId, Kept, Look, OnDisk, Saved, is_other_part, is_own_part,
+    },
+    task::{Ended, Given, Internal, JobTask, Lists},
 };
 
 /// What a run that did not complete has left on disk.
@@ -47,6 +49,9 @@ struct Left {
 impl Left {
     /// `resume` is what is to be saved about the job, and `home` its folder
     /// as it was. `None`: the run has ended before it got there.
+    ///
+    /// Nothing is read for this, since every other job waits meanwhile. The
+    /// next run looks into the file before it goes on with it ([`Kept`]).
     fn after(entry: &Entry, resume: Option<&str>, data: Data, home: Option<&Home>) -> Self {
         let saved = resume.and_then(|json| Saved::read(json).ok());
         let downloaded = saved.as_ref().map(Saved::downloaded);
@@ -75,18 +80,20 @@ impl Left {
             // It was there and then not. The folder may be back by now.
             Data::Gone => entry.has_made(&part),
             Data::Kept | Data::Useless => {
-                is_own_part(entry.meta.part, saved.as_ref(), &part) && !entry.meta.released
+                let saved = saved.as_ref();
+                is_own_part(entry.meta.part, saved, &part, Look::Size) && !entry.meta.released
             }
         };
         // The run has not got to the folder: that there is one says nothing
         // about the disk.
-        let is_elsewhere = home.is_none() && entry.is_elsewhere(dest);
+        let is_elsewhere = home.is_none() && entry.is_elsewhere(dest, None);
         let is_lost = match (&saved, data) {
             (_, Data::Useless) => true,
             // One that has no bytes has no use for its file.
             (Some(saved), _) if saved.downloaded() > 0 => {
                 let is_file = matches!(saved, Saved::File(_));
-                (is_file && !is_ours) || saved.on_disk(dest, entry.rec.id) != OnDisk::There
+                let on_disk = saved.on_disk(dest, entry.rec.id, Look::Size);
+                (is_file && !is_ours) || on_disk != OnDisk::There
             }
             // But it has to be known until it can be taken away.
             (_, data) => data == Data::Gone || is_elsewhere,
@@ -199,6 +206,7 @@ impl Actor {
                 && (entry.rec.dest.is_none() || entry.meta.torrent.is_some()),
             sync_every: self.config.save_interval,
             resume,
+            dest: entry.rec.dest.clone(),
         };
         self.next_generation += 1;
 
@@ -292,24 +300,26 @@ impl Actor {
                 total,
                 has_parts,
                 names,
+                kept,
                 reply,
             } => {
                 let is_known = total.is_some() && self.run_mut(id, generation).is_some();
                 if is_known && self.was_answered(id) {
                     self.has_answered(id);
                 }
-                let place = self.assign_dest(id, generation, total, names).await;
-                if place.is_some() {
+                let given = (self.assign_dest(id, generation, total, names, kept, has_parts)).await;
+                if given.is_some() {
                     self.drop_other_form(id, has_parts).await;
                 }
-                let _ = reply.send(place);
+                let _ = reply.send(given);
             }
             Internal::DestTaken {
                 id,
                 generation,
+                is_in_use,
                 reply,
             } => {
-                let dest = self.other_dest(id, generation).await;
+                let dest = self.other_dest(id, generation, is_in_use).await;
                 let _ = reply.send(dest);
             }
             Internal::Started {
@@ -508,7 +518,9 @@ impl Actor {
         generation: u64,
         total: Option<u64>,
         names: Vec<String>,
-    ) -> Option<Place> {
+        kept: Option<Kept>,
+        has_parts: bool,
+    ) -> Option<Given> {
         if self.shutdown.is_some() {
             return None;
         }
@@ -529,7 +541,7 @@ impl Actor {
             return None;
         }
         let entry = self.jobs.get(&id)?;
-        let (wanted, place) = match self.reserve_place(entry, names) {
+        let (wanted, given) = match self.reserve_place(entry, names, kept, has_parts) {
             Ok(found) => found,
             Err(failure) => {
                 self.finished(id, Err(failure.into())).await;
@@ -538,6 +550,7 @@ impl Actor {
         };
 
         let entry = self.jobs.get_mut(&id)?;
+        let place = &given.place;
         let name = place.dest.file_name();
         entry.rec.filename = Some(name.unwrap_or_default().to_string_lossy().into_owned());
         entry.note_wanted(&wanted, &place.dest);
@@ -546,7 +559,11 @@ impl Actor {
         entry.to_release = None;
         entry.meta.released = false;
         entry.meta.away = false;
-        entry.meta.part = FileId::at(&part_path(&place.dest));
+        // One that is another download's never passes for the job's, not even
+        // once the job has written to it: so it is never deleted.
+        if given.is_own {
+            entry.meta.part = FileId::at(&part_path(&place.dest));
+        }
         entry.meta.home = HomeId::of(&place.dest);
         entry.home = Home::of(&place.dest);
         entry.meta.found_name = None;
@@ -561,7 +578,7 @@ impl Actor {
         // takes the file for somebody else's and leaves it alone.
         self.save_meta(id).await;
         self.set_state(id, JobState::Downloading).await;
-        Some(place)
+        Some(given)
     }
 
     /// A page can have a file in one piece today and the same format as a
@@ -593,7 +610,8 @@ impl Actor {
             self.save(id, Part::Progress).await;
         }
         if has_parts {
-            // It is the job's own, and from here on it only keeps the name.
+            // It is the job's own (`Entry::may_use`), and from here on it only
+            // keeps the name.
             let part = part_path(&dest);
             if !is_empty_file(&part)
                 && let Err(e) = std::fs::File::create(&part)
@@ -615,11 +633,13 @@ impl Actor {
         &self,
         entry: &Entry,
         names: Vec<String>,
-    ) -> Result<(PathBuf, Place), Failure> {
+        kept: Option<Kept>,
+        has_parts: bool,
+    ) -> Result<(PathBuf, Given), Failure> {
         let rec = &entry.rec;
         // Before anything is made there.
         let own = rec.dest.as_deref();
-        if let Some(dest) = own.filter(|dest| entry.waits_for_folder(dest)) {
+        if let Some(dest) = own.filter(|dest| entry.waits_for_folder(dest, kept)) {
             let folder = dest.parent().unwrap_or(dest).display();
             let reason = format!(
                 "the folder {folder} is gone, or another one is in its place; connect its disk \
@@ -636,18 +656,25 @@ impl Actor {
             std::fs::create_dir_all(folder).map_err(|e| failed(folder, &e))?;
         }
         let others = self.dests_of_others(rec.id, entry.replace);
+        let mut is_anothers = false;
         let (wanted, place) = match &rec.dest {
             // Resuming: keep the file we started. It is there, or was
             // deleted, or was given back to be made again.
             Some(dest) => {
-                let is_others = !entry.owns(&part_path(dest));
+                let part = part_path(dest);
+                let may_use = entry.may_use(dest, kept, has_parts);
                 let place = match reserve_again(dest) {
                     // Another download has got the name in the meantime.
-                    Ok(false) if is_others => next_dest(dest, &others),
-                    Ok(_) => Ok(Place {
-                        dest: dest.clone(),
-                        replace: entry.replace,
-                    }),
+                    Ok(false) if !may_use => next_dest(dest, &others),
+                    Ok(is_new) => {
+                        is_anothers = !is_new
+                            && is_other_part(entry.meta.part, &part)
+                            && !is_empty_file(&part);
+                        Ok(Place {
+                            dest: dest.clone(),
+                            replace: entry.replace,
+                        })
+                    }
                     Err(e) => Err(e),
                 };
                 (dest.clone(), place)
@@ -659,14 +686,29 @@ impl Actor {
             }
         };
         match place {
-            Ok(place) => Ok((wanted, place)),
+            Ok(place) => {
+                let is_there = rec.dest.as_ref() == Some(&place.dest);
+                let part = part_path(&place.dest);
+                let given = Given {
+                    goes_on: is_there && kept.is_some_and(|kept| kept.is_at(&part)),
+                    is_own: !is_anothers,
+                    place,
+                };
+                Ok((wanted, given))
+            }
             Err(e) => Err(failed(&part_path(&wanted), &e)),
         }
     }
 
-    /// Another place for a file whose own was taken while it was downloaded.
+    /// Another place for a file whose own was taken while it was downloaded, or
+    /// as that began, by whoever writes to the partial file (`is_in_use`).
     /// `None` for a job that is to stop anyway.
-    async fn other_dest(&mut self, id: JobId, generation: u64) -> Result<Option<Place>, Failure> {
+    async fn other_dest(
+        &mut self,
+        id: JobId,
+        generation: u64,
+        is_in_use: bool,
+    ) -> Result<Option<Place>, Failure> {
         if self.shutdown.is_some() || self.run_mut(id, generation).is_none() {
             return Ok(None);
         }
@@ -678,14 +720,26 @@ impl Actor {
             let reason = format!("couldn't find another name for {}: {e}", old.display());
             Failure::disk((&e).into(), reason)
         })?;
+        let (wanted, old) = (old.clone(), part_path(&old));
+        let is_made = self.jobs.get(&id).is_some_and(|e| e.has_made(&old));
         self.moved(id, place.dest.clone()).await;
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.replace = place.replace;
-            entry.note_wanted(&old, &place.dest);
+            entry.note_wanted(&wanted, &place.dest);
             entry.meta.part = FileId::at(&part_path(&place.dest));
         }
         self.save_meta(id).await;
-        remove_if_empty(&part_path(&old));
+        if is_in_use {
+            // What there is of the download is in the other file.
+            if let Some(entry) = self.jobs.get_mut(&id) {
+                entry.rec.downloaded = 0;
+                entry.rec.resume = None;
+                entry.read_saved();
+            }
+            self.save(id, Part::Progress).await;
+        } else if is_made {
+            remove_if_empty(&old);
+        }
         Ok(Some(place))
     }
 

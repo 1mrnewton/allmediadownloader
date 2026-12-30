@@ -9,8 +9,8 @@ use std::{
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, Progress, RangeProgress,
-    ResumeState, Segment, Source, SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, ProbeInfo, Progress,
+    RangeProgress, SameFile, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
@@ -38,7 +38,7 @@ use crate::{
     naming::{Place, part_path, work_path},
     pick::choice_gone,
     ranges::{held, job_ranges, share},
-    saved::{Home, Saved},
+    saved::{Home, Kept, Saved},
     source::{NoFreshLink, PageLinks, PageSource},
     tools::{Kit, PartShape, containers_instead, finish as finish_as},
     torrents::{
@@ -50,6 +50,11 @@ use crate::{
 /// How many names one run tries for its file. Each one but the last was free
 /// when it was chosen, so more than one is rare.
 const MOST_NAMES: usize = 20;
+
+/// How often a run tries again to go on with the job's own partial file, if
+/// something else has it locked, and how long it waits before each try.
+const IN_USE_TRIES: u32 = 10;
+const IN_USE_PAUSE: Duration = Duration::from_millis(500);
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
@@ -104,13 +109,18 @@ pub(crate) enum Internal {
         has_parts: bool,
         /// Filenames for it, the best first.
         names: Vec<String>,
-        reply: oneshot::Sender<Option<Place>>,
+        /// What there is of it already.
+        kept: Option<Kept>,
+        reply: oneshot::Sender<Option<Given>>,
     },
     /// Something else has got the destination since it was given out. The
     /// actor finds another one beside it. `None`: this is not the time, stop.
     DestTaken {
         id: JobId,
         generation: u64,
+        /// Another program writes to the partial file there, and what the job
+        /// had of its own is lost with that.
+        is_in_use: bool,
         reply: oneshot::Sender<Result<Option<Place>, Failure>>,
     },
     /// The download runs. It comes again when a run starts its download
@@ -151,6 +161,17 @@ pub(crate) enum Internal {
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),
+}
+
+/// The place that a run gets for its file.
+#[derive(Debug)]
+pub(crate) struct Given {
+    pub(crate) place: Place,
+    /// What was saved is in the partial file there: the run goes on with it,
+    /// and has nothing if it doesn't.
+    pub(crate) goes_on: bool,
+    /// Nobody else is known to use that file.
+    pub(crate) is_own: bool,
 }
 
 /// How a run ended that didn't fail.
@@ -321,6 +342,8 @@ pub(crate) struct JobTask {
     /// See [`crate::CoreConfig::save_interval`].
     pub(crate) sync_every: Duration,
     pub(crate) resume: Option<Saved>,
+    /// Where its file was to go in an earlier run.
+    pub(crate) dest: Option<PathBuf>,
 }
 
 /// What a job does whose link turns out to lead to several items.
@@ -506,7 +529,8 @@ impl JobTask {
         names: Vec<String>,
         total: Option<u64>,
         has_parts: bool,
-    ) -> Option<Place> {
+        kept: Option<Kept>,
+    ) -> Option<Given> {
         let (reply, answer) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
             id: self.id,
@@ -514,20 +538,35 @@ impl JobTask {
             total,
             has_parts,
             names,
+            kept,
             reply,
         });
         asked.ok()?;
         answer.await.ok()?
     }
 
+    /// Looks at the partial file of an earlier run. `now` is what the server
+    /// says of the file; `None` if it is not to be gone on with anyway.
+    async fn kept(&self, now: Option<&ProbeInfo>) -> Option<Kept> {
+        let (saved, part) = (self.resume.clone()?, part_path(self.dest.as_deref()?));
+        let is_current = match (&saved, now) {
+            (Saved::File(state), Some(now)) => state.is_of(now) != SameFile::No,
+            _ => false,
+        };
+        let look = move || Kept::look(&saved, &part, is_current);
+        tokio::task::spawn_blocking(look).await.ok().flatten()
+    }
+
     /// Asks the actor for another place, because there is a file at the one
-    /// it gave out. `None`: the job is to stop.
-    async fn other_destination(&self) -> Result<Option<Place>, Failure> {
+    /// it gave out, or the partial file there is in use. `None`: the job is to
+    /// stop.
+    async fn other_destination(&self, is_in_use: bool) -> Result<Option<Place>, Failure> {
         let (reply, answer) = oneshot::channel();
         // An actor that is gone answers nothing.
         let _ = self.itx.send(Internal::DestTaken {
             id: self.id,
             generation: self.generation,
+            is_in_use,
             reply,
         });
         answer.await.unwrap_or(Ok(None))
@@ -569,6 +608,7 @@ impl JobTask {
         is_media: bool,
     ) -> Result<Option<Ended>, RunFailure> {
         let (stop, stopped) = watch::channel(false);
+        let mut ends = stopped.clone();
         let links = again.map(|plan| self.page_links(plan, vec![request.clone()], stopped));
         let source: Arc<dyn Source> = match &links {
             None => Arc::new(UrlSource(request)),
@@ -592,25 +632,63 @@ impl JobTask {
             return Ok(None);
         }
         let names = self.media.names(name, &probe.filename);
-        let Some(Place { dest, replace }) = self.destination(names, probe.total, false).await
-        else {
+        let kept = self.kept(Some(&probe)).await;
+        let given = self.destination(names, probe.total, false, kept).await;
+        let Some(mut given) = given else {
             return Ok(None);
         };
 
-        let mut request = DownloadRequest::new(source, dest.clone());
-        request.options.connections = self.connections;
-        request.options.sync_every = self.sync_every;
-        request.options.part_path = Some(part_path(&dest));
-        request.options.replace = replace;
-        request.options.check = is_media.then(|| FileCheck::new(not_protected));
-        request.resume = match &self.resume {
-            Some(Saved::File(state)) => kept_in(part_path(&dest), state.clone()).await,
-            Some(Saved::Parts(_)) | None => None,
+        let (mut names_left, mut tries_left) = (MOST_NAMES, IN_USE_TRIES);
+        let ended = loop {
+            let Place { dest, replace } = given.place.clone();
+            let part = part_path(&dest);
+            let mut request = DownloadRequest::new(source.clone(), dest);
+            request.options.connections = self.connections;
+            request.options.sync_every = self.sync_every;
+            request.options.part_path = Some(part);
+            request.options.replace = replace;
+            request.options.check = is_media.then(|| FileCheck::new(not_protected));
+            // Without this the engine begins anew in the file. With it, it
+            // would leave one that has something else by now, and make another
+            // that nobody here knows of.
+            request.resume = match &self.resume {
+                Some(Saved::File(state)) if given.goes_on => Some(state.clone()),
+                _ => None,
+            };
+            request.probe = Some(probe.clone());
+            let resume = request.resume.clone();
+            let handle = self.engine.start(request);
+            self.started(Running::File(handle.control()), stop.clone());
+            let ended = handle.wait().await;
+            let Err(EngineError::PartialInUse(path)) = &ended else {
+                break ended;
+            };
+            let stopped = || Ok(Some(Ended::Paused(resume.clone().map(Saved::File))));
+            // An earlier run of the job itself can still have it, while a slow
+            // disk is busy with it. That is worth a little patience.
+            if given.goes_on && given.is_own && tries_left > 0 {
+                tries_left -= 1;
+                let is_stopped = ends.wait_for(|is_stopped| *is_stopped);
+                if tokio::time::timeout(IN_USE_PAUSE, is_stopped).await.is_ok() {
+                    return stopped();
+                }
+                continue;
+            }
+            if names_left == 0 {
+                break ended;
+            }
+            names_left -= 1;
+            info!(id = %self.id, "another download writes to {}", path.display());
+            let Some(place) = self.other_destination(true).await? else {
+                return stopped();
+            };
+            given = Given {
+                place,
+                goes_on: false,
+                is_own: true,
+            };
         };
-        request.probe = Some(probe);
-        let handle = self.engine.start(request);
-        self.started(Running::File(handle.control()), stop);
-        match handle.wait().await {
+        match ended {
             Ok(allmedia_engine::Outcome::Completed { path, bytes }) => {
                 Ok(Some(Ended::Completed { path, bytes }))
             }
@@ -662,7 +740,9 @@ impl JobTask {
         name: String,
         again: Option<Plan>,
     ) -> Result<Option<Ended>, RunFailure> {
-        let Some(Place { dest, replace }) = self.destination(vec![name], None, true).await else {
+        let kept = self.kept(None).await;
+        let given = self.destination(vec![name], None, true, kept).await;
+        let Some(Place { dest, replace }) = given.map(|given| given.place) else {
             return Ok(None);
         };
         let home = Home::of(&dest);
@@ -711,7 +791,7 @@ impl JobTask {
                     names_left -= 1;
                     info!(id = %self.id, "there is a file at {} by now", path.display());
                     let record = control.resume_record();
-                    let Some(Place { dest, replace }) = self.other_destination().await? else {
+                    let Some(Place { dest, replace }) = self.other_destination(false).await? else {
                         return Ok(Some(Ended::Paused(Some(Saved::Parts(record)))));
                     };
                     assembly.dest = dest;
@@ -840,22 +920,6 @@ fn input(
         .with_bandwidth(part.bandwidth)
         .decrypt_with(Arc::new(aes));
     Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
-}
-
-/// The state to go on from, unless `part` doesn't hold what it says any more.
-/// The place is the job's by now, so a file somebody has written to is made
-/// anew where it is. The engine by itself would leave it and make another,
-/// which only its state would know of.
-async fn kept_in(part: PathBuf, state: ResumeState) -> Option<ResumeState> {
-    let look = move || {
-        // The engine says what is wrong with a file that can't be read.
-        let is_there = state.is_in(&part).unwrap_or(true);
-        if !is_there {
-            warn!(path = %part.display(), "the partial file is not as it was left; starting over");
-        }
-        is_there.then_some(state)
-    };
-    tokio::task::spawn_blocking(look).await.ok().flatten()
 }
 
 /// Looks at a video or audio that is a file as it came, for a page need not
