@@ -195,6 +195,7 @@ pub(crate) struct Past {
 
 /// Compares what is at the places of the files with what is known about them.
 struct Sight<'a> {
+    root: &'a Path,
     storage: &'a DiskStorage,
     info: &'a Info,
     past: &'a Past,
@@ -207,6 +208,7 @@ struct Sight<'a> {
 
 impl<'a> Sight<'a> {
     fn new(
+        root: &'a Path,
         storage: &'a DiskStorage,
         info: &'a Info,
         past: &'a Past,
@@ -214,6 +216,7 @@ impl<'a> Sight<'a> {
     ) -> Result<Self, Error> {
         let changed = storage.changed_since(&past.saved)?;
         Ok(Self {
+            root,
             storage,
             info,
             past,
@@ -264,24 +267,57 @@ impl<'a> Sight<'a> {
             return Ok(Rest::Theirs);
         }
         let had = self.storage.had(&self.past.saved);
-        let mut rest = Rest::Whole;
+        let (mut rest, mut has_any, mut has_spoilt) = (Rest::Whole, false, false);
         for piece in layout.pieces_of(file) {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
             if self.storage.verify(piece)? {
+                has_any = true;
                 continue;
             }
-            let was_there = had.as_ref().is_some_and(|had| had.get(piece));
-            if was_there
-                || ends_in_a_block(layout, piece, file, found.len())
-                || !self.storage.lacks_a_block(piece)?
-            {
+            if ends_in_a_block(layout, piece, file, found.len()) {
                 return Ok(Rest::Theirs);
             }
-            rest = Rest::Part;
+            let was_there = had.as_ref().is_some_and(|had| had.get(piece));
+            let is_on_its_way = self.storage.lacks_a_block(piece)?;
+            if is_on_its_way && !was_there {
+                rest = Rest::Part;
+            } else if self.is_spoilt_by_another(piece, file, is_on_its_way) {
+                has_spoilt = true;
+            } else {
+                return Ok(Rest::Theirs);
+            }
         }
-        Ok(rest)
+        Ok(match has_spoilt && !has_any {
+            true => Rest::Theirs,
+            false => rest,
+        })
+    }
+
+    /// Whether this piece, which is not right, can be so because of another
+    /// file that has a part of it: somebody has deleted that one, or changed
+    /// it after it was complete.
+    fn is_spoilt_by_another(&self, piece: u32, file: usize, lacks_a_block: bool) -> bool {
+        let mut spans = self.storage.layout().spans(piece, 0..u64::MAX);
+        spans.any(|span| {
+            if span.file == file || span.is_empty() {
+                return false;
+            }
+            let path = self.info.safe_path(span.file);
+            let found = path.and_then(|path| fs::symlink_metadata(self.root.join(path)).ok());
+            let Some(found) = found else {
+                // Unless its bytes are in the side file.
+                return lacks_a_block;
+            };
+            let proof = self.past.proofs.get(&span.file);
+            match self.past.origins.of(span.file) {
+                _ if self.is_as_saved(span.file) => false,
+                Origin::Whole => proof.is_none_or(|proof| !proof.is_whole(&found)),
+                Origin::Found => true,
+                Origin::Made | Origin::Unknown => false,
+            }
+        })
     }
 
     /// Whether `found` is a file that the torrent has made and that was never
@@ -330,11 +366,12 @@ impl<'a> Sight<'a> {
 /// they still lack a block. A block is written at once, so the file never ends
 /// in the middle of one. If a piece is anything else, somebody has written to
 /// the file. So it is if a piece is not right that was there when the state
-/// was saved.
+/// was saved. A piece that another file has spoilt says nothing, and then one
+/// of the others has to be right.
 ///
-/// That can be wrong in both directions. What somebody has written into a
-/// piece that lacks a block, or has a block of nothing but zeros, passes for
-/// the torrent's. And a piece that a peer has sent damaged passes for theirs,
+/// That can be wrong in both directions. What somebody has written into such a
+/// piece, or into one that lacks a block or has one of nothing but zeros,
+/// passes for the torrent's. And a piece that a peer has sent damaged passes for theirs,
 /// if the app was cut off before another peer had sent it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rest {
@@ -421,7 +458,7 @@ pub(crate) fn settle(
 ) -> Result<Settled, Refusal> {
     let of_storage = |e: Error| failures::of_storage(&e);
     let storage = DiskStorage::open(root, info, Selection::only([])).map_err(of_storage)?;
-    let sight = Sight::new(&storage, info, past, cancel).map_err(of_storage)?;
+    let sight = Sight::new(root, &storage, info, past, cancel).map_err(of_storage)?;
     let mut settled = Settled::default();
     let (mut damaged, mut told) = (Vec::new(), Told::new());
     for &file in files {
@@ -593,8 +630,9 @@ impl Removal {
     /// any other its bytes decide, and there is one case in which they can't:
     /// the app was cut off, the torrent has not run since, and somebody has
     /// written into the unfinished file itself, but only into pieces that
-    /// lack a block, or have one of nothing but zeros. That is taken for what
-    /// the torrent has left, and goes. An edited copy of a film has no such
+    /// lack a block, have one of nothing but zeros, or are shared with another
+    /// file that has changed too. That is taken for what the torrent has left,
+    /// and goes. An edited copy of a film has no such
     /// piece, and other content that is longer than two pieces has one that
     /// is full and not right: both stay.
     ///
@@ -648,7 +686,7 @@ impl Removal {
 
     /// The files to delete, but for the side file.
     fn own(&self, storage: &DiskStorage, cancel: &AtomicBool) -> Result<Vec<usize>, Error> {
-        let sight = Sight::new(storage, &self.info, &self.past, cancel)?;
+        let sight = Sight::new(&self.root, storage, &self.info, &self.past, cancel)?;
         let in_part = match self.all {
             true => Vec::new(),
             false => storage.left_in_part(&self.past.saved)?,

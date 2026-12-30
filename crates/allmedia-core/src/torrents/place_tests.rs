@@ -309,6 +309,47 @@ fn an_unfinished_file_is_gone_on_with_also_in_the_middle_of_a_piece() {
 }
 
 #[test]
+fn what_happens_to_a_file_does_not_make_its_neighbour_the_users() {
+    // They share piece 1.
+    let stage = Stage::of("place-neighbour", 4 * BLOCK, 6 * BLOCK, 11 * BLOCK);
+    let [first, second] = [0, 1].map(|file| stage.path(file));
+    let edit = || {
+        let mut content = stage.right(0).to_vec();
+        content[9] ^= 1;
+        content.extend(b"TAG");
+        fs::write(&first, content).unwrap();
+    };
+    let delete = || fs::remove_file(&first).unwrap();
+    for (change, now_first) in [
+        (&edit as &dyn Fn(), Origin::Whole),
+        (&delete, Origin::Unknown),
+    ] {
+        for stop in STOPS {
+            let past = stage.run_into(&[1, 0, 3], &[(2, 0)], stop);
+            assert_eq!(past.origins.of(0), Origin::Whole);
+            change();
+            let told = match now_first {
+                Origin::Whole => now_at(&first),
+                _ => Told::new(),
+            };
+            let now = stage.settle(&past, &told).unwrap();
+            assert_eq!(now, [now_first, Origin::Made], "{stop:?}");
+            assert_eq!(stage.remove(&past, true).is_some(), first.exists());
+            assert!(!second.exists(), "{stop:?}");
+            let _ = fs::remove_dir_all(stage.dir.join("t"));
+        }
+    }
+
+    // With no piece that is right there is nothing to say whose it is.
+    let past = stage.run_into(&[1, 0], &[], Stop::Killed);
+    edit();
+    fs::write(&second, vec![7; 2 * BLOCK]).unwrap();
+    refused(stage.settle(&past, &now_at(&first)));
+    stage.remove(&past, true);
+    assert!(first.exists() && second.exists());
+}
+
+#[test]
 fn a_file_that_has_come_to_its_end_before_a_crash_is_no_partial_one() {
     // The last piece was written, and nobody had looked at it yet.
     let stage = Stage::of("place-all-there", 4 * BLOCK, 7 * BLOCK, 0);

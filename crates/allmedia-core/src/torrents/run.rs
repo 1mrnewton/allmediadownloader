@@ -367,10 +367,8 @@ impl TorrentTask {
             Some(Go::Wait) => return Err(Before::Waits),
             Some(Go::Stop) | None => return Err(STOPPED),
         };
-        let (root, resume, mut past) = self.place(&metainfo, &plan).await?;
-        if !self.only_seeds {
-            past = self.settle(&metainfo, &plan, &root, past).await?;
-        }
+        let (root, resume, past) = self.place(&metainfo, &plan).await?;
+        let past = self.settle(&metainfo, &plan, &root, past).await?;
         let mut files = Files {
             root: root.clone(),
             metainfo: metainfo.clone(),
@@ -508,9 +506,10 @@ impl TorrentTask {
         }
     }
 
-    /// Looks at the places of all files before anything is written, and has
-    /// the actor save what is there: without that nobody would know after a
-    /// crash what is the user's.
+    /// Looks at the places of all files before anything is written or sent,
+    /// and has the actor save what is there: without that nobody would know
+    /// after a crash what is the user's. Also a job that is complete can have
+    /// lost a file to another one that has the same bytes.
     async fn settle(
         &self,
         metainfo: &Arc<Metainfo>,
@@ -520,13 +519,21 @@ impl TorrentTask {
     ) -> Result<Past, Before> {
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
         let (root, shared) = (root.to_owned(), self.shared.clone());
-        let mending = plan.mending.clone();
+        let only_seeds = self.only_seeds;
+        let mending = match only_seeds {
+            // Nothing of it is downloaded, so nothing is mended.
+            true => Mending::Asks(Told::new()),
+            false => plan.mending.clone(),
+        };
         let settled = blocking(move || {
             let info = metainfo.info();
+            if only_seeds && place::are_gone(&root, info, &marks) {
+                return Err(Before::Ends(End::Over(SeedingEnd::FilesGone)));
+            }
             let all: Vec<usize> = (0..info.files().len()).collect();
             let settled =
                 place::settle(&root, info, &marks, &all, &past, &mending, &shared.cancel)?;
-            Ok::<_, Refusal>(Past {
+            Ok(Past {
                 origins: settled.origins.into_iter().collect(),
                 proofs: settled.proofs,
                 ..past
@@ -580,8 +587,6 @@ impl TorrentTask {
                     let words = format!("couldn't create {}: {e}", root.display());
                     Failure::disk((&e).into(), words)
                 })?;
-            } else if place::are_gone(&root, info, &marks) {
-                return Err(Before::Ends(End::Over(SeedingEnd::FilesGone)));
             }
             let storage = DiskStorage::open_among(&root, info, marks.selection(), owners);
             let storage = storage.map_err(|e| failures::of_storage(&e))?;
@@ -589,9 +594,6 @@ impl TorrentTask {
                 let checked = storage.resume(&past.saved, &mut |_| (), &shared.cancel);
                 checked.map_err(|e| failures::of_storage(&e))?;
                 if !place::is_complete(&storage) {
-                    let wanted: Vec<usize> = marks.wanted().collect();
-                    let (asks, cancel) = (Mending::Asks(Told::new()), &shared.cancel);
-                    place::settle(&root, info, &marks, &wanted, &past, &asks, cancel)?;
                     return Err(failures::damaged().into());
                 }
             }
