@@ -288,6 +288,7 @@ name = "allmedia-native-host"
 version = "0.1.0"
 dependencies = [
  "allmedia-ipc",
+ "embed-resource",
  "serde",
  "serde_json",
  "tokio",
