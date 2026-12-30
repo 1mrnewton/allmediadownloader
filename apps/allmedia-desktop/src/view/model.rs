@@ -384,6 +384,16 @@ impl Row {
     /// this download, which can be another than that of the next one; only
     /// where the core has not said which it is, it names that one.
     pub(super) fn failure_message(&self, around: &Surroundings) -> Option<String> {
+        self.failure_in_words(around, false)
+    }
+
+    /// The same with all of the folder's path, which the message shortens:
+    /// for a tooltip.
+    pub(super) fn whole_failure(&self, around: &Surroundings) -> Option<String> {
+        self.failure_in_words(around, true)
+    }
+
+    fn failure_in_words(&self, around: &Surroundings, is_whole: bool) -> Option<String> {
         self.failure_detail()?;
         if let Some(sentence) = self.need_now(around) {
             return Some(sentence);
@@ -399,6 +409,7 @@ impl Row {
             failures::Place {
                 folder: own.as_deref().unwrap_or(around.folder),
                 is_kept: details.keeps_folder,
+                is_whole,
                 room: &room,
             },
             details.fresh_link,

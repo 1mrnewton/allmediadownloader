@@ -5,13 +5,16 @@
 use std::path::Path;
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString, Style, TextRun,
-    Window, div, prelude::*, px, size,
+    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, Font, FontFeatures,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString,
+    Style, TextRun, Window, div, prelude::*, px, size,
 };
 
 use super::tooltip::TooltipExt;
-use crate::{format, paths, theme::TEXT_FIT_SLACK};
+use crate::{
+    format, paths,
+    theme::{TEXT_FIT_SLACK, features_data, features_ui},
+};
 
 /// Says whether a line fits.
 pub(crate) type Fits<'a> = &'a dyn Fn(&str) -> bool;
@@ -22,6 +25,8 @@ pub(crate) struct Fitted {
     whole: SharedString,
     /// What it says with all the room it can use.
     longest: SharedString,
+    /// How much at its beginning and its end are the words around a path.
+    around: (usize, usize),
     best: Box<dyn Fn(Fits) -> String>,
     line: Option<ShapedLine>,
     tip: Option<AnyElement>,
@@ -39,6 +44,7 @@ pub(crate) fn fitted_line(
         id,
         whole: whole.into(),
         longest: longest.into(),
+        around: (0, 0),
         best: Box::new(best),
         line: None,
         tip: None,
@@ -52,6 +58,24 @@ pub(crate) fn path_line(id: &'static str, path: &Path) -> Fitted {
     fitted_line(id, whole.clone(), longest, move |fits| {
         short_path(&whole, fits)
     })
+}
+
+/// A sentence with a path in it. The path alone is shortened, as in
+/// [`path_line`], and set like one (§3.2).
+pub(crate) fn path_sentence(
+    id: &'static str,
+    before: &'static str,
+    path: &Path,
+    after: &'static str,
+) -> Fitted {
+    let whole = paths::shown(path);
+    let said = move |path: &str| format!("{before}{path}{after}");
+    let longest = said(&format::middle(&whole));
+    let mut line = fitted_line(id, said(&whole), longest, move |fits| {
+        said(&short_path(&whole, |path| fits(&said(path))))
+    });
+    line.around = (before.len(), after.len());
+    line
 }
 
 /// A path as everywhere in the app, and where that is too long only its last
@@ -95,25 +119,40 @@ fn on_one_line(text: SharedString) -> SharedString {
 }
 
 /// A line of text in the style that holds where this is called: only while
-/// elements are laid out or painted.
-fn shape(text: SharedString, window: &Window) -> ShapedLine {
+/// elements are laid out or painted. A path between the words `around` it is
+/// a machine string, and they are not.
+fn shape(text: SharedString, around: (usize, usize), window: &Window) -> ShapedLine {
     let text = on_one_line(text);
     let style = window.text_style();
-    let run = TextRun {
-        len: text.len(),
-        font: style.font(),
+    let run = |len: usize, features: FontFeatures| TextRun {
+        len,
+        font: Font {
+            features,
+            ..style.font()
+        },
         color: style.color,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
+    let (before, after) = around;
+    let runs = if around == (0, 0) {
+        vec![run(text.len(), style.font_features.clone())]
+    } else {
+        let path = text.len() - before - after;
+        vec![
+            run(before, features_ui()),
+            run(path, features_data()),
+            run(after, features_ui()),
+        ]
+    };
     let size = style.font_size.to_pixels(window.rem_size());
-    window.text_system().shape_line(text, size, &[run], None)
+    window.text_system().shape_line(text, size, &runs, None)
 }
 
 /// How wide a line of text is, in the same style.
 pub(super) fn text_width(text: &SharedString, window: &Window) -> Pixels {
-    shape(text.clone(), window).width
+    shape(text.clone(), (0, 0), window).width
 }
 
 impl IntoElement for Fitted {
@@ -144,7 +183,9 @@ impl Element for Fitted {
         _: &mut App,
     ) -> (LayoutId, ()) {
         let wanted = size(
-            text_width(&self.longest, window).ceil(),
+            shape(self.longest.clone(), self.around, window)
+                .width
+                .ceil(),
             window.line_height(),
         );
         let mut style = Style::default();
@@ -172,19 +213,20 @@ impl Element for Fitted {
         // Layout rounds sizes, and a text must not be cut for that.
         let room = bounds.size.width.ceil() * TEXT_FIT_SLACK;
         let text: SharedString =
-            (self.best)(&|line| text_width(&line.to_owned().into(), window) <= room).into();
+            (self.best)(&|line| shape(line.to_owned().into(), self.around, window).width <= room)
+                .into();
         let text = on_one_line(text);
         if text != self.whole {
             let mut tip = div()
                 .id(self.id)
-                .debug_selector(|| format!("short {text}"))
+                .debug_selector(|| format!("{}: {text}", self.id))
                 .size_full()
                 .tip_in(window.text_style().font_features, self.whole.clone())
                 .into_any_element();
             tip.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
             self.tip = Some(tip);
         }
-        self.line = Some(shape(text, window));
+        self.line = Some(shape(text, self.around, window));
     }
 
     fn paint(

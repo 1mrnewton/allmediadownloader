@@ -296,9 +296,14 @@ pub(super) fn stay_in_folder(count: usize) -> String {
     }
 }
 
-/// The banner over the list while the folder can't be written to.
+/// The banner over the list while a folder can't be written to: what stands
+/// before and after its path.
+pub(super) const FOLDER_BLOCKED: (&str, &str) = ("Can’t write to ", ".");
+
+/// The same as one text.
 pub(super) fn folder_blocked(folder: &str) -> String {
-    format!("Can’t write to {}.", format::middle(folder))
+    let (before, after) = FOLDER_BLOCKED;
+    format!("{before}{}{after}", format::middle(folder))
 }
 
 /// The name of the download of `link` as it may be shown. The core names a

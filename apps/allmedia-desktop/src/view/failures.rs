@@ -38,6 +38,8 @@ pub(super) struct Place<'a> {
     pub(super) folder: &'a str,
     /// The download has begun there, and can go to no other.
     pub(super) is_kept: bool,
+    /// All of its path is wanted, however long that is: for a tooltip.
+    pub(super) is_whole: bool,
     /// On its disk.
     pub(super) room: &'a Room,
 }
@@ -120,18 +122,18 @@ pub(super) fn sentence(
             // There can be another one in its place.
             Some(DiskProblem::Away) => about_folder(
                 "The folder ",
-                place.folder,
+                place,
                 " is gone. Connect its disk, or remove the download to start over.",
             ),
             // The settings would change nothing for this one.
             _ if place.is_kept => about_folder(
                 "The download stays in ",
-                place.folder,
+                place,
                 ". Make the folder writable, or add the link again.",
             ),
             _ => about_folder(
                 "Can’t write to ",
-                place.folder,
+                place,
                 ". Choose another folder in Settings.",
             ),
         },
@@ -141,7 +143,8 @@ pub(super) fn sentence(
         // Also the kinds that later versions of the core add.
         _ => UNKNOWN.to_owned(),
     };
-    debug_assert!(text.chars().count() <= LONGEST, "too long: {text}");
+    let fits = place.is_whole || text.chars().count() <= LONGEST;
+    debug_assert!(fits, "too long: {text}");
     text
 }
 
@@ -277,7 +280,11 @@ pub(super) fn is_about_folder(kind: Option<FailureKind>, facts: &FailureFacts) -
 
 /// A sentence with a folder in it, which is shortened as everywhere in the
 /// window (§3.5).
-fn about_folder(before: &str, folder: &str, after: &str) -> String {
+fn about_folder(before: &str, place: Place, after: &str) -> String {
+    let folder = place.folder;
+    if place.is_whole {
+        return format!("{before}{folder}{after}");
+    }
     let room = LONGEST - before.chars().count() - after.chars().count();
     let folder = short_path(folder, |text| text.chars().count() <= room);
     format!("{before}{folder}{after}")
@@ -298,6 +305,7 @@ mod tests {
         Place {
             folder,
             is_kept,
+            is_whole: false,
             room: &ROOM,
         }
     }

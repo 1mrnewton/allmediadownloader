@@ -476,7 +476,7 @@ impl MainView {
                             .child(state.word()),
                     )
                     .children(facts)
-                    .when_some(failure, |line, failure| line.tip(failure)),
+                    .when_some(row.whole_failure(&around), |line, whole| line.tip(whole)),
             )
     }
 }

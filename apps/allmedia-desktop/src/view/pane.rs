@@ -266,6 +266,7 @@ fn download_of(row: &Row, around: &Surroundings) -> Download {
         name: row.name().into_owned().into(),
         state: shown(row.state()),
         message: row.failure_message(around).map(Into::into),
+        whole_message: row.whole_failure(around).map(Into::into),
         connections: row.connections.into(),
         done: job.downloaded,
         total: job.total,

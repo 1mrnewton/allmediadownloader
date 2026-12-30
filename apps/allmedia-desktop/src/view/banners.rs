@@ -1,25 +1,33 @@
 //! The banner under the toolbar (§5.14): the one lasting matter of the whole
 //! app that comes first. It goes by itself when its matter is over.
 
+use std::path::PathBuf;
+
 use gpui::{Context, Div, Window, div, prelude::*};
 
 use super::{
-    MainView, choosing,
+    MainView,
+    blocked::Whose,
+    choosing,
     keys::{TabPlace, TabPlaceExt},
     needs, words,
 };
 use crate::{
     clipboard::{Offered, Watcher},
+    paths,
     settings::Row,
     settings_window,
-    ui::{Banner, BannerKind, Button},
+    ui::{Banner, BannerKind, Button, path_sentence},
 };
 
 /// What lasts, in the order in which the design lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Matter {
-    /// Nothing can be saved to the folder of new downloads.
-    Folder,
+    /// Nothing can be saved to a folder that new downloads go to.
+    Folder {
+        folder: PathBuf,
+        whose: Whose,
+    },
     NoNetwork,
     /// The downloads that run do not fit on this disk.
     DiskLow {
@@ -37,15 +45,15 @@ pub(super) enum Matter {
 impl Matter {
     fn kind(&self) -> BannerKind {
         match self {
-            Self::Folder => BannerKind::Error,
+            Self::Folder { .. } => BannerKind::Error,
             Self::NoNetwork | Self::DiskLow { .. } | Self::Ffmpeg { .. } => BannerKind::Warning,
             Self::Waiting(_) | Self::Copied(_) => BannerKind::Info,
         }
     }
 
-    fn text(&self, folder: &str) -> String {
+    fn text(&self) -> String {
         match self {
-            Self::Folder => words::folder_blocked(folder),
+            Self::Folder { folder, .. } => words::folder_blocked(&paths::shown(folder)),
             Self::NoNetwork => words::NO_NETWORK.to_owned(),
             Self::DiskLow { disk, missing } => words::disk_low(disk.as_deref(), *missing),
             Self::Ffmpeg { count } => words::need_ffmpeg(*count),
@@ -67,10 +75,14 @@ impl MainView {
             count @ 1.. if !self.has_ffmpeg => Some(Matter::Ffmpeg { count }),
             _ => None,
         };
+        let folder = self.blocked().map(|(folder, whose)| Matter::Folder {
+            folder: folder.to_owned(),
+            whose: whose.clone(),
+        });
         let conditions = &self.conditions;
         let low = needs::disk_told(conditions).filter(|disk| disk.is_low());
         let matters = [
-            self.folder_blocked.then_some(Matter::Folder),
+            folder,
             conditions.no_network.then_some(Matter::NoNetwork),
             low.map(|disk| Matter::DiskLow {
                 disk: needs::called(disk, conditions),
@@ -88,22 +100,33 @@ impl MainView {
         if matches!(matter, Matter::Copied(_)) && window.is_window_active() {
             self.copied.update(cx, |copied, _| copied.banner_shown());
         }
-        let text = matter.text(&self.folder_name);
+        let text = matter.text();
         let banner = |id: &'static str| Banner::new(id, matter.kind(), text.clone());
         let settings = |id: &'static str, row: Row| {
             Button::new(id, "Settings…")
                 .on_press(move |_, _, cx| settings_window::open(Some(row), cx))
         };
         let banner = match &matter {
-            // Another folder would change nothing for as long as the
-            // environment names this one. The settings say so.
-            Matter::Folder if self.downloads.given.is_some() => {
-                banner("folder").button(settings("folder-settings", Row::SaveTo))
+            Matter::Folder { folder, whose } => {
+                let (before, after) = words::FOLDER_BLOCKED;
+                let line = path_sentence("text", before, folder, after);
+                let banner = Banner::fitted("folder", matter.kind(), line);
+                banner.button(match whose {
+                    Whose::Category(_) => settings("folder-settings", Row::Categories),
+                    // Another folder would change nothing for as long as the
+                    // environment names this one. The settings say so.
+                    Whose::All if self.downloads.given.is_some() => {
+                        settings("folder-settings", Row::SaveTo)
+                    }
+                    Whose::All => {
+                        let choose =
+                            cx.listener(|this: &mut Self, _: &_, window: &mut _, cx: &mut _| {
+                                this.choose_folder(window, cx);
+                            });
+                        Button::new("choose-folder", "Choose folder…").on_press(choose)
+                    }
+                })
             }
-            Matter::Folder => banner("folder").button(
-                Button::new("choose-folder", "Choose folder…")
-                    .on_press(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),
-            ),
             Matter::NoNetwork => banner("no-network"),
             Matter::DiskLow { .. } => banner("disk-low"),
             Matter::Ffmpeg { .. } => {
@@ -143,7 +166,13 @@ mod tests {
     /// Each with its text, in the order of the design.
     fn every_matter() -> [(Matter, &'static str); 6] {
         [
-            (Matter::Folder, "Can’t write to ~/Downloads."),
+            (
+                Matter::Folder {
+                    folder: PathBuf::from("~/Downloads"),
+                    whose: Whose::All,
+                },
+                "Can’t write to ~/Downloads.",
+            ),
             (
                 Matter::NoNetwork,
                 "No internet connection. Downloads resume when it’s back.",
@@ -200,21 +229,21 @@ mod tests {
                 "Download the 2 links you copied?",
             ),
         ] {
-            assert_eq!(matter.text(""), text);
+            assert_eq!(matter.text(), text);
         }
     }
 
     #[test]
     fn each_matter_has_the_text_of_the_design() {
         for (matter, text) in every_matter() {
-            assert_eq!(matter.text("~/Downloads"), text);
+            assert_eq!(matter.text(), text);
         }
         let nameless = Matter::DiskLow {
             disk: None,
             missing: GB,
         };
         assert_eq!(
-            nameless.text(""),
+            nameless.text(),
             "The disk is almost full. The active downloads need 1.00 GB more."
         );
     }

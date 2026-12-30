@@ -1063,7 +1063,7 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     let own = "/downloads. Choose another folder in Settings.";
     assert!(sentence.starts_with("Can’t write to ") && sentence.ends_with(own));
     desk.screen
-        .until("the banner", |view| view.folder_blocked);
+        .until("the banner", |view| view.blocked_folder().is_some());
     desk.screen.cx.run_until_parked();
 
     // One that is no better, and the banner is about that one at once.
@@ -1072,7 +1072,7 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     desk.picks.replace(Some(other.clone()));
     desk.screen.press_banner();
     desk.screen.until("the other folder", |view| {
-        view.folder == other && view.folder_blocked && view.folder_watch.is_some()
+        view.folder == other && view.blocked_folder() == Some(&*other)
     });
     close_folder(&other, 0o755);
 
@@ -1080,7 +1080,7 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     desk.screen.press_banner();
     desk.until_set("the folder", |now| now.save_to.as_ref() == Some(&good));
     desk.screen.until("the end of the banner", |view| {
-        view.folder == good && !view.folder_blocked
+        view.folder == good && view.blocked_folder().is_none()
     });
     assert_eq!(says(&mut desk, first), sentence, "it names its own folder");
 
@@ -1171,7 +1171,7 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     let core = desk.screen.core();
     wait(core.change_setting(Change::SaveTo(Some(good.clone())))).unwrap();
     desk.screen.until("the folder", |view| {
-        view.folder == *good && !view.folder_blocked
+        view.folder == *good && view.blocked_folder().is_none()
     });
     desk.screen.click("retry song");
     assert!(desk.screen.file(id) == *song);
@@ -1181,8 +1181,9 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     close_folder(&shut, 0o755);
 }
 
-/// `ALLMEDIA_DOWNLOAD_DIR` keeps a run away from the user's folders, also from
-/// one that they have set.
+/// `ALLMEDIA_DOWNLOAD_DIR` stands in for the folder of new downloads, also for
+/// one that the user has set. What it does to the folders of the categories is
+/// tested in `folders`.
 #[gpui::test]
 fn a_folder_from_the_environment_counts_for_the_run_and_is_not_saved(cx: &mut TestAppContext) {
     let ground = Ground::new("set-given");
