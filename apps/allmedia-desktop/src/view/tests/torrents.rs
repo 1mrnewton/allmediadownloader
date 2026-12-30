@@ -660,6 +660,34 @@ fn a_torrent_that_is_there_already_is_shown(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn several_torrents_that_are_there_already_are_counted(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-same-several", cx);
+    let torrents = ["first", "second"].map(Torrent::three);
+    let files = [0, 1].map(|at| write(&screen, &format!("{at}.torrent"), &torrents[at].bytes()));
+    screen.write_link("https://exam");
+    screen.drop_files(&files);
+    screen.until("both to wait", |view| view.list.waiting().len() == 2);
+    screen.keys("secondary-l secondary-a backspace");
+    let all = "2 torrents are already in the list.";
+    screen.drop_files(&files);
+    assert_eq!(screen.until_messages(1), [all]);
+    screen.click("toast close");
+    assert_eq!(screen.told(), Vec::<String>::new());
+    // The same from the link field, which has nothing left to mend.
+    let nobody = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+    let magnets = torrents.each_ref().map(|torrent| torrent.magnet(nobody));
+    screen.paste_text(&magnets.join(" "));
+    assert_eq!(screen.until_messages(1), [all]);
+    assert_eq!(screen.typed(), "");
+    assert_eq!(screen.refusal(), None);
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    // One of them, given twice, is one.
+    screen.drop_files(&[files[1].clone(), files[1].clone()]);
+    let sheet = screen.until_files();
+    assert_eq!(screen.title_of(&sheet), "second");
+}
+
+#[gpui::test]
 fn a_torrent_that_is_there_already_keeps_its_folder(cx: &mut TestAppContext) {
     let (mut screen, _site) = open_torrents("torrent-same-folder", cx);
     let other = screen.folders.0.data.join("other");

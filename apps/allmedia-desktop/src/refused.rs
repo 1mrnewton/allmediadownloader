@@ -269,16 +269,22 @@ impl Refused {
         self.count() == self.of
     }
 
-    /// The download that has the torrent already, if that is all there is to
-    /// say.
-    pub(crate) fn same_torrent(&self) -> Option<JobId> {
+    /// The downloads that have the torrents already, if that is all there is
+    /// to say, and else none. Each is there once, however often its torrent
+    /// was given.
+    pub(crate) fn same_torrents(&self) -> Vec<JobId> {
+        let mut ids = Vec::new();
         if self.left_out > 0 || self.to_look_at().next().is_some() {
-            return None;
+            return ids;
         }
-        self.texts.iter().find_map(|(_, fault)| match fault {
-            Some(Fault::SameTorrent(id)) => Some(*id),
-            _ => None,
-        })
+        for (_, fault) in &self.texts {
+            if let Some(Fault::SameTorrent(id)) = fault
+                && !ids.contains(id)
+            {
+                ids.push(*id);
+            }
+        }
+        ids
     }
 
     /// The fault that most of them have, and how many have it. Of two that
@@ -325,11 +331,12 @@ impl Refused {
 
     /// In a toast, where they can't be seen.
     pub(crate) fn toast(&self) -> String {
-        if self.same_torrent().is_some() {
-            return match self.count() {
-                1 => SAME_TORRENT.to_owned(),
-                count => format!("{} torrents are already in the list.", format::count(count)),
-            };
+        match self.same_torrents().len() {
+            0 => {}
+            1 => return SAME_TORRENT.to_owned(),
+            count => {
+                return format!("{} torrents are already in the list.", format::count(count));
+            }
         }
         let what = self.given.not_added(self.count(), self.of);
         format!("{what}. {}", self.reason())
@@ -504,18 +511,22 @@ mod tests {
         let same = |id| (MAGNET.to_owned(), CoreError::SameTorrent(id));
         let one = Refused::new(vec![same(first)], 1).unwrap();
         assert_eq!(one.toast(), "This torrent is already in the list.");
-        assert_eq!(one.same_torrent(), Some(first));
+        assert_eq!(one.same_torrents(), [first]);
         assert_eq!(one.in_field(), None);
         assert!(one.texts().is_empty());
         let two = Refused::new(vec![same(first), same(second)], 5).unwrap();
         assert_eq!(two.toast(), "2 torrents are already in the list.");
-        assert_eq!(two.same_torrent(), Some(first));
+        assert_eq!(two.same_torrents(), [first, second]);
+        // The same one twice is still one.
+        let twice = Refused::new(vec![same(first), same(first)], 2).unwrap();
+        assert_eq!(twice.toast(), "This torrent is already in the list.");
+        assert_eq!(twice.same_torrents(), [first]);
         // Beside a link that is wrong the field keeps only that.
         let ftp = (FTP.to_owned(), CoreError::InvalidUrl(String::new()));
         let mixed = Refused::new(vec![same(first), ftp], 2).unwrap();
         assert_eq!(mixed.texts(), [FTP]);
         assert_eq!(mixed.in_field(), Some(NO_FTP.to_owned()));
-        assert_eq!(mixed.same_torrent(), None);
+        assert!(mixed.same_torrents().is_empty());
         assert_eq!(
             mixed.toast(),
             "2 links weren’t added. 1 of them is already in the list."

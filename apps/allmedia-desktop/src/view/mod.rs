@@ -601,10 +601,10 @@ impl MainView {
 
     /// Leaves in the link field what was not added of its links, and says why.
     fn keep_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
-        if let Some(same) = refused.same_torrent() {
+        if !refused.same_torrents().is_empty() {
             // Nothing is left to do about any of them.
             self.input.update(cx, |input, cx| input.reset("", cx));
-            self.tell_of_same_torrent(same, cx);
+            self.tell_of_refused(refused, cx);
             return;
         }
         let left = refused.texts();

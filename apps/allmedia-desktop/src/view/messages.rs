@@ -58,11 +58,13 @@ impl MainView {
     }
 
     /// Says why some of what was added is not in the list, where it can't be
-    /// seen any more. A torrent that is there already is shown.
+    /// seen any more. A torrent that is there already is shown, and several
+    /// are counted: that is no mistake either.
     pub(super) fn tell_of_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
-        match refused.same_torrent() {
-            Some(id) => self.tell_of_same_torrent(id, cx),
-            None => self.complain(refused.toast(), cx),
+        match refused.same_torrents()[..] {
+            [] => self.complain(refused.toast(), cx),
+            [id] => self.tell_of_same_torrent(id, cx),
+            _ => self.show(ToastKind::Warning, refused.toast().into(), cx),
         }
     }
 
