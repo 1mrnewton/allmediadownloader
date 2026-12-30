@@ -490,6 +490,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_limit_that_is_reached_is_switched_off() {
+        let limit = |ratio: bool, time: bool| SeedLimit {
+            ratio: RatioLimit {
+                on: ratio,
+                tenths: 15,
+            },
+            time: TimeLimit {
+                on: time,
+                minutes: 2,
+            },
+        };
+        let torrent = |uploaded, has, seeded| TorrentMeta {
+            uploaded,
+            has,
+            seeded,
+            ..TorrentMeta::default()
+        };
+        let both = limit(true, true);
+        assert_eq!(both.beyond(&torrent(149, 100, 119)), both);
+        assert_eq!(both.beyond(&torrent(150, 100, 119)), limit(false, true));
+        assert_eq!(both.beyond(&torrent(149, 100, 120)), limit(true, false));
+        assert_eq!(both.beyond(&torrent(150, 100, 120)), limit(false, false));
+        // Its files were not there when it was looked at last.
+        assert_eq!(both.beyond(&torrent(0, 0, 0)), both);
+        let none = limit(false, false);
+        assert_eq!(none.beyond(&torrent(150, 100, 120)), none);
+    }
+
+    #[test]
     fn what_the_torrent_has_made_is_known_until_it_is_gone() {
         use Origin::{Found, Made, Unknown, Whole};
         let mut origins = Origins(vec![Made, Made, Found, Whole]);

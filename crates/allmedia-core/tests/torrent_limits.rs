@@ -272,7 +272,6 @@ async fn the_bytes_keep_to_the_limit_by_a_clock_that_is_fed() {
     for id in [down, up, web] {
         completed(&core, id).await;
         let fed = start.elapsed();
-        println!("{fed:?}");
         // What a limiter saves up in a quarter of a second passes at once,
         // and so does the last step of every connection.
         let at_once = SPEED / 4 + 4 * 16 * 1024;
