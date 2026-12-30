@@ -170,6 +170,8 @@ impl PartFile {
 
     /// Has the system bring what was written to the disk. Blocks.
     pub(crate) fn sync(&self) -> io::Result<()> {
+        #[cfg(feature = "slow-disk")]
+        crate::slow_disk::wait(crate::slow_disk::Slow::Sync, &self.path);
         self.file.sync_all().map_err(|e| gone_or(e, &self.path))
     }
 
