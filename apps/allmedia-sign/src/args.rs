@@ -4,7 +4,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use allmedia_signed::{Kind, PublicKey};
-use allmedia_update::{System, Version};
+use allmedia_update::{OsVersion, System, Version};
 use url::Url;
 
 pub(crate) const USAGE: &str = "\
@@ -16,11 +16,13 @@ USAGE:
     allmedia-sign public <KEYFILE>
         Print the public half of a key and its id.
     allmedia-sign manifest --version <VERSION> --date <DAY> --notes <URL> --base <URL>
-                  [--direct-from <VERSION>] --<SYSTEM> <FILE>...
+                  [--direct-from <VERSION>] [--min-macos <VERSION>]
+                  --<SYSTEM> <FILE>...
         Print the update manifest for these files, with their sizes and
         hashes. A file is published at the base address plus its name. DAY is
         like 2026-12-25. SYSTEM is one or more of macos-aarch64, macos-x86_64,
-        windows-x86_64, linux-x86_64 and linux-aarch64.
+        windows-x86_64, linux-x86_64 and linux-aarch64. With --min-macos, the
+        files for macOS are not offered below that version of it.
     allmedia-sign sign --kind <KIND> --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
                   [--strict]
         Check the payload and sign it. KIND is patches, update or scripts. N
@@ -66,6 +68,8 @@ pub(crate) struct Manifest {
     /// Ends with a slash.
     pub(crate) base: Url,
     pub(crate) direct_from: Option<Version>,
+    /// For the files for macOS. There is one at least if this is set.
+    pub(crate) min_macos: Option<OsVersion>,
     pub(crate) files: Vec<(System, PathBuf)>,
 }
 
@@ -96,6 +100,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             "--notes",
             "--base",
             "--direct-from",
+            "--min-macos",
             FILES[0].0,
             FILES[1].0,
             FILES[2].0,
@@ -213,6 +218,16 @@ fn manifest(given: &mut Given) -> Result<Manifest, String> {
     if files.is_empty() {
         return Err("there is no file, such as `--macos-aarch64 <FILE>`".into());
     }
+    let min_macos = match given.optional("--min-macos") {
+        Some(text) => {
+            let version = text.to_str().unwrap_or_default().parse();
+            Some(version.map_err(|e| format!("`--min-macos` is {e}"))?)
+        }
+        None => None,
+    };
+    if min_macos.is_some() && !files.iter().any(|(system, _)| is_macos(*system)) {
+        return Err("`--min-macos` is there, and no file for macOS".into());
+    }
     Ok(Manifest {
         version: version("--version", &given.option("--version")?)?,
         date: given
@@ -225,8 +240,13 @@ fn manifest(given: &mut Given) -> Result<Manifest, String> {
             Some(from) => Some(version("--direct-from", &from)?),
             None => None,
         },
+        min_macos,
         files,
     })
+}
+
+pub(crate) fn is_macos(system: System) -> bool {
+    matches!(system, System::MacosAarch64 | System::MacosX86_64)
 }
 
 fn kind(text: &OsString) -> Result<Kind, String> {
@@ -307,7 +327,7 @@ mod tests {
             panic!("{line}");
         };
         assert_eq!(read.version.to_string(), "0.2.0");
-        assert_eq!(read.direct_from, None);
+        assert_eq!((read.direct_from, read.min_macos), (None, None));
         let files = [
             (System::MacosAarch64, "a.dmg".into()),
             (System::LinuxX86_64, "a.AppImage".into()),
@@ -332,6 +352,15 @@ mod tests {
             ),
             &format!("{manifest} --version 1.0.0 --base https://a.example/"),
             &format!("{manifest} --version 1.0.0 --macos-aarch64 f"),
+            &format!(
+                "{manifest} --version 1.0.0 --base https://a.example/ --macos-aarch64 f \
+                 --min-macos hunter2"
+            ),
+            // There would be nothing to say it of.
+            &format!(
+                "{manifest} --version 1.0.0 --base https://a.example/ --linux-x86_64 f \
+                 --min-macos 13.3"
+            ),
             &format!(
                 "{manifest} --version 1.0.0 --base https://a.example/ --macos-aarch64 f hunter2"
             ),

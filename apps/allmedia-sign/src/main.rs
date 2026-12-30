@@ -15,7 +15,7 @@ use std::{
 use allmedia_patches::Payload;
 use allmedia_scripts::Payload as Scripts;
 use allmedia_signed::{Kind, MAX_LEN, PublicKey, Refusal, SigningKey, Verified, verify};
-use allmedia_update::{Manifest, Sha256};
+use allmedia_update::{Manifest, Package, Sha256, System};
 use args::Command;
 use serde_json::json;
 
@@ -133,7 +133,11 @@ fn describe(kind: Kind, payload: &[u8]) -> Result<String, String> {
         },
         Kind::Update => match Manifest::parse_strict(payload) {
             Ok(manifest) => {
-                let systems: Vec<_> = manifest.files.keys().map(|system| system.name()).collect();
+                let name = |(system, file): (&System, &Package)| match file.min_os {
+                    Some(min) => format!("{system} from {min}"),
+                    None => system.to_string(),
+                };
+                let systems: Vec<_> = manifest.files.iter().map(name).collect();
                 let systems = match systems.is_empty() {
                     true => "no system".into(),
                     false => systems.join(", "),
@@ -196,7 +200,10 @@ fn manifest(about: &args::Manifest) -> Result<String, String> {
             .pop_if_empty()
             .push(name);
         let (size, sha256) = Sha256::of_file(path).map_err(failed(path))?;
-        let file = json!({"url": url, "size": size, "sha256": sha256.to_string()});
+        let mut file = json!({"url": url, "size": size, "sha256": sha256.to_string()});
+        if let Some(min) = about.min_macos.filter(|_| args::is_macos(*system)) {
+            file["min_os"] = min.to_string().into();
+        }
         files.insert(system.name().into(), file);
     }
     let mut manifest = json!({
