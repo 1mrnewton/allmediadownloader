@@ -106,7 +106,7 @@ use tracing::{debug, error, info, warn};
 use expand::News;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
-use timetable::{expected_name, known_name, sort};
+use timetable::{known_name, sort_at_start};
 use torrents::Torrents;
 
 use crate::{
@@ -575,8 +575,7 @@ impl Actor {
                     place += 1;
                     place
                 });
-                let name = expected_name(&entry.rec, &entry.meta);
-                sort(&actor.timetable, &entry.meta, &mut entry.rec, &name);
+                sort_at_start(&actor.timetable, entry);
                 entry.told_scheduled = entry.scheduled(&actor.timetable);
             }
         }

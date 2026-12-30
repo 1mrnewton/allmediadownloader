@@ -120,6 +120,29 @@ pub(super) fn sort(timetable: &Timetable, meta: &JobMeta, rec: &mut JobRecord, n
     is_new
 }
 
+/// Puts a job of an earlier run into its folder for this one.
+///
+/// One that was stopped before its first byte has a place still, with nothing
+/// there. A folder that was given for this run counts for it as for one that
+/// has never started. The place is only left in memory: it counts again in the
+/// next run, unless the job has got another one by then.
+pub(super) fn sort_at_start(timetable: &Timetable, entry: &mut Entry) {
+    let is_outside = |place: &PathBuf| timetable.sorting().is_outside(place);
+    if entry.meta.sort_in.is_some()
+        && entry.rec.dest.as_ref().is_some_and(is_outside)
+        && !entry.has_begun()
+    {
+        entry.rec.dest = None;
+        // The number it has there says nothing about another folder.
+        let wanted = entry.meta.wanted_name.clone();
+        entry.rec.filename = wanted.or(entry.rec.filename.take());
+        entry.rec.resume = None;
+        entry.read_saved();
+    }
+    let name = expected_name(&entry.rec, &entry.meta);
+    sort(timetable, &entry.meta, &mut entry.rec, &name);
+}
+
 /// What goes into a new job's `sort_in` when the user has named no folder.
 pub(super) fn sort_in(timetable: &Timetable, downloads: &Path) -> Option<PathBuf> {
     // It is saved as text. A path that is none is left out of this.

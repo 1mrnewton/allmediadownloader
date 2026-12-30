@@ -20,7 +20,11 @@ use allmedia_core::{
 };
 use allmedia_extract::{Url, types::Format};
 use allmedia_testkit::{Server, ServerConfig, serve};
-use support::{av::aac, clock::Fed, *};
+use support::{
+    av::{aac, files_in},
+    clock::Fed,
+    *,
+};
 use tokio::sync::broadcast::Receiver;
 
 const MINUTE: i64 = 60;
@@ -851,6 +855,57 @@ async fn a_folder_for_the_run_counts_for_the_categories_too() {
         let done = wait_for(&core, *id, name, is(JobState::Completed)).await;
         assert_eq!(done.dest, Some(own.join(name)));
     }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_for_the_run_is_for_what_was_stopped_before_its_first_byte() {
+    let dir = temp_dir("categories-given-stopped");
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    server.add_file("/clip.mp4", 20 * KIB, "\"f\"");
+    let gate = server.hold("/clip.mp4", 0);
+    let mut cfg = at_any_time(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    let own = dir.join("downloads").join("Video");
+    // The name that both want is taken there.
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("clip.mp4"), "mine").unwrap();
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let mut ids = Vec::new();
+    for name in ["clip (1).mp4", "clip (2).mp4"] {
+        let id = core.add(AddRequest::new(server.url_for("/clip.mp4")));
+        let id = id.await.unwrap();
+        wait_for(&core, id, "the start", is(JobState::Downloading)).await;
+        core.pause(id).await.unwrap();
+        let stopped = wait_for(&core, id, "the pause", is(JobState::Paused)).await;
+        assert_eq!((stopped.downloaded, &*stopped.name), (0, name));
+        ids.push(id);
+    }
+    core.shutdown().await.unwrap();
+
+    let given = dir.join("given").join("Video");
+    let of_run = CoreConfig {
+        save_to: Some(dir.join("given")),
+        ..cfg.clone()
+    };
+    let core = Core::spawn(of_run).await.unwrap();
+    gate.open();
+    for id in &ids {
+        let shown = job(&core, *id).await;
+        assert_eq!(shown.details.folder.as_ref(), Some(&given));
+        assert!(!shown.details.keeps_folder);
+    }
+    core.resume(ids[0]).await.unwrap();
+    let done = wait_for(&core, ids[0], "the end", is(JobState::Completed)).await;
+    assert_eq!(done.dest, Some(given.join("clip.mp4")));
+    core.shutdown().await.unwrap();
+    assert_eq!(files_in(&own), ["clip.mp4"]);
+
+    // The other one has its own place again.
+    let core = Core::spawn(cfg).await.unwrap();
+    core.resume(ids[1]).await.unwrap();
+    let done = wait_for(&core, ids[1], "the end", is(JobState::Completed)).await;
+    assert_eq!(done.dest, Some(own.join("clip (2).mp4")));
     core.shutdown().await.unwrap();
 }
 

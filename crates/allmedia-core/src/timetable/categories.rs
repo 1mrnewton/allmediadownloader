@@ -44,6 +44,13 @@ impl Sorting {
         self.given.as_deref().unwrap_or(saved)
     }
 
+    /// Whether this place is from an earlier run, and outside of the folder
+    /// that was given for this one.
+    pub(crate) fn is_outside(&self, place: &Path) -> bool {
+        let given = self.given.as_deref();
+        given.is_some_and(|given| !place.starts_with(given))
+    }
+
     /// The folder for a file of this name from these links that is sorted in
     /// this download folder.
     pub(crate) fn folder(&self, name: &str, links: &[&str], downloads: &Path) -> PathBuf {
