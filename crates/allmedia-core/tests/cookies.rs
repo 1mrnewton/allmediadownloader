@@ -447,6 +447,12 @@ async fn the_extension_can_hand_them_over() {
     );
     let sent = CookiesFrom::Extension(json.into_bytes());
     hides(&sent);
+    // A window looks into it first, and names the site as it is listed.
+    let read = core.read_cookies(sent.clone()).await.unwrap();
+    hides(&read);
+    let named: Vec<_> = read.sites.iter().map(|site| site.site.as_str()).collect();
+    assert_eq!((named, read.refused), (vec!["127.0.0.1"], 0));
+    assert_eq!(core.cookie_sites().await.unwrap(), []);
     let imported = core.import_cookies(sent, site.page()).await.unwrap();
     assert_eq!(imported.site, "127.0.0.1");
     assert_eq!(imported.source, Some(CookieSource::Extension));
