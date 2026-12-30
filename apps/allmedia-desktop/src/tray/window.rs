@@ -294,7 +294,7 @@ fn came_back(cx: &mut App) {
 
 /// The app ends, perhaps without its window having come back. What a
 /// notification has said is not said again after the next start.
-pub(crate) fn ends(cx: &mut App) {
+pub(super) fn ends(cx: &mut App) {
     if notices::told_it_runs(cx) {
         with(cx, |keeper| keeper.notice.take());
     }

@@ -1,5 +1,5 @@
-//! What the app does when downloads end, beside showing it in the list: the
-//! notifications of the system (§5.17).
+//! What the app does for downloads, beside showing them in the list: the
+//! notifications of the system (§5.17), and keeping the computer awake.
 //!
 //! The view of the main window tells what happens as [`News`], also while
 //! there is no window, and is asked for the words of its rows. Nothing of this
@@ -10,7 +10,7 @@
 
 mod system;
 
-use std::{collections::HashMap, rc::Rc, time::Duration};
+use std::{any::Any, collections::HashMap, rc::Rc, time::Duration};
 
 use allmedia_core::{CoreEvent, JobId};
 use allmedia_notify::{Batches, Event, Note, Unavailable};
@@ -80,6 +80,8 @@ struct Notices {
     click: Option<Task<()>>,
     /// The system was asked to show [`tell_it_runs`].
     told_it_runs: bool,
+    /// Keeps the computer awake.
+    awake: Option<Box<dyn Any>>,
     _heard: [Subscription; 2],
 }
 
@@ -97,6 +99,7 @@ pub(crate) fn begin(setup: Setup, view: &Entity<MainView>, cx: &mut App) {
         held: HashMap::new(),
         click: None,
         told_it_runs: false,
+        awake: None,
         _heard: [
             cx.subscribe(view, |_, news: &News, cx| hear(news, cx)),
             // The settings come through the view, too.
@@ -105,6 +108,15 @@ pub(crate) fn begin(setup: Setup, view: &Entity<MainView>, cx: &mut App) {
         view: view.clone(),
     };
     cx.set_global(notices);
+    // Nothing is told any more, and the computer may sleep again. The tray has
+    // asked before what was told ([`told_it_runs`]).
+    cx.on_app_quit(|cx| {
+        if cx.has_global::<Notices>() {
+            cx.remove_global::<Notices>();
+        }
+        async {}
+    })
+    .detach();
     follow(cx);
 }
 
@@ -133,7 +145,8 @@ fn hear(news: &News, cx: &mut App) {
 
 /// Goes along with whatever has changed in the view.
 fn follow(cx: &mut App) {
-    let Some(is_wanted) = ask(cx, |view| view.settings().notify) else {
+    let now = ask(cx, |view| (view.settings().notify, view.comes_in()));
+    let Some((is_wanted, comes_in)) = now else {
         return;
     };
     let now = cx.background_executor().now();
@@ -147,6 +160,11 @@ fn follow(cx: &mut App) {
         if in_front {
             notices.batch = None;
             notices.held.clear();
+        }
+        if !comes_in {
+            notices.awake = None;
+        } else if notices.awake.is_none() {
+            notices.awake = Some(notices.setup.system.stay_awake());
         }
     });
 }

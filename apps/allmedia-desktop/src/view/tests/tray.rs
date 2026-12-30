@@ -139,6 +139,11 @@ impl Screen<'_> {
         done
     }
 
+    /// The app ends, as it does after its last save.
+    pub(super) fn end(&mut self) {
+        self.app(App::shutdown);
+    }
+
     pub(super) fn close(&mut self) {
         // It never goes by itself: the app decides.
         assert!(!self.cx.simulate_close());
@@ -696,7 +701,7 @@ fn is_said_at_the_end(
     let screen = &mut app.desk.screen;
     screen.download("/a.bin", LEN, JobState::Downloading);
     screen.close();
-    screen.app(tray::ends);
+    screen.end();
     screen.folders.0.data.join("told-of-background").exists()
 }
 

@@ -22,10 +22,10 @@ use gpui::{App, BorrowAppContext, Entity, Global, Subscription, Task, Window, Wi
 use tracing::info;
 
 #[cfg(test)]
-pub(crate) use self::window::{close, ends};
+pub(crate) use self::window::close;
 use self::{notice::Notice, window::Place};
 pub(crate) use self::{
-    state::{Download, has_work, state},
+    state::{Download, comes_in, has_work, state},
     window::{close_soon, is_in_front, show, show_if_gone},
 };
 use crate::{

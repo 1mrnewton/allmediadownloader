@@ -2,6 +2,7 @@
 //! can show a real notification ([`crate::notices::OfSystem`]).
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     rc::Rc,
 };
@@ -27,6 +28,17 @@ pub(super) struct StandIn {
     notes: RefCell<Vec<[String; 2]>>,
     answer: RefCell<Option<Result<(), Unavailable>>>,
     is_active: Cell<Option<bool>>,
+    /// How many keep the computer awake now, and how many ever did.
+    awake: Rc<Cell<[usize; 2]>>,
+}
+
+struct Guard(Rc<Cell<[usize; 2]>>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let [now, ever] = self.0.get();
+        self.0.set([now - 1, ever]);
+    }
 }
 
 impl System for StandIn {
@@ -37,6 +49,12 @@ impl System for StandIn {
 
     fn answer(&self) -> Option<Result<(), Unavailable>> {
         self.answer.borrow().clone()
+    }
+
+    fn stay_awake(&self) -> Box<dyn Any> {
+        let [now, ever] = self.awake.get();
+        self.awake.set([now + 1, ever + 1]);
+        Box::new(Guard(self.awake.clone()))
     }
 
     fn is_active(&self) -> Option<bool> {
@@ -349,4 +367,48 @@ fn the_setting_says_why_nothing_is_shown(cx: &mut TestAppContext) {
         "{said:?}"
     );
     assert!(said[0] != said[1] && said[1] != said[2] && said[0] != said[2]);
+}
+
+// ---- awake -------------------------------------------------------------------
+
+#[gpui::test]
+fn the_computer_is_awake_while_something_comes_in(cx: &mut TestAppContext) {
+    let mut screen = open("notices-awake", cx);
+    screen.keep(|_| {});
+    let system = screen.notice();
+    let paused = screen.show("a.zip", JobState::Paused);
+    let queued = screen.show("b.zip", JobState::Queued);
+    assert_eq!(system.awake.get(), [0, 0]);
+
+    // One guard for all of them, and for as long as the last one needs.
+    screen.becomes(queued, JobState::Probing);
+    screen.becomes(queued, JobState::Downloading);
+    screen.becomes(paused, JobState::Downloading);
+    screen.becomes(queued, JobState::Paused);
+    assert_eq!(system.awake.get(), [1, 1]);
+    screen.becomes(paused, JobState::Finalizing);
+    assert_eq!(system.awake.get(), [1, 1]);
+    screen.becomes(paused, JobState::Completed);
+    assert_eq!(system.awake.get(), [0, 1]);
+
+    // Whatever the user wants to be told, and wherever the window is.
+    screen.leave();
+    screen.becomes(queued, JobState::Downloading);
+    assert_eq!(system.awake.get(), [1, 2]);
+    screen.change(CoreEvent::Removed(queued));
+    assert_eq!(system.awake.get(), [0, 2]);
+}
+
+#[gpui::test]
+fn the_computer_may_sleep_when_the_app_has_quit(cx: &mut TestAppContext) {
+    let mut screen = open("notices-asleep", cx);
+    screen.keep(|_| {});
+    let system = screen.notice();
+    let id = screen.show("a.zip", JobState::Downloading);
+    assert_eq!(system.awake.get(), [1, 1]);
+    screen.end();
+    assert_eq!(system.awake.get(), [0, 1]);
+    // What still comes from the core changes nothing.
+    screen.becomes(id, JobState::Finalizing);
+    assert_eq!(system.awake.get(), [0, 1]);
 }

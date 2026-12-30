@@ -5,13 +5,21 @@ use allmedia_core::{JobId, Settings};
 use gpui::EventEmitter;
 
 use super::MainView;
-use crate::notices::{Failure, News};
+use crate::{
+    notices::{Failure, News},
+    tray,
+};
 
 impl EventEmitter<News> for MainView {}
 
 impl MainView {
     pub(crate) fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Whether something comes in, or is put together.
+    pub(crate) fn comes_in(&self) -> bool {
+        tray::comes_in(self.list.rows())
     }
 
     /// The name of a download as the list shows it, and its size.

@@ -2,9 +2,12 @@
 //! else in its place, and can't do otherwise: [`OfSystem`] needs a [`Leave`],
 //! and there is none in a test build.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    any::Any,
+    sync::{Arc, Mutex, PoisonError},
+};
 
-use allmedia_notify::{Note, Notifier, Shows, Unavailable};
+use allmedia_notify::{Awake, Note, Notifier, Shows, Unavailable};
 use gpui::App;
 use tokio::sync::mpsc;
 
@@ -22,6 +25,10 @@ pub(crate) trait System {
 
     /// What came of the last notification that the system has answered to.
     fn answer(&self) -> Option<Result<(), Unavailable>>;
+
+    /// Keeps the computer from going to sleep by itself, until this is dropped.
+    /// The screen may turn off.
+    fn stay_awake(&self) -> Box<dyn Any>;
 
     /// Whether the app is the active one, on a system where that is all that
     /// a click on a notification does.
@@ -56,6 +63,7 @@ type Answer = Option<Result<(), Unavailable>>;
 pub(crate) struct OfSystem {
     notifier: Notifier,
     answer: Arc<Mutex<Answer>>,
+    awake: Awake,
     _leave: Leave,
 }
 
@@ -90,6 +98,7 @@ impl OfSystem {
         Some(Self {
             notifier,
             answer,
+            awake: Awake::new(APP),
             _leave: leave,
         })
     }
@@ -105,6 +114,11 @@ impl System for OfSystem {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn stay_awake(&self) -> Box<dyn Any> {
+        // The system shows this where it lists what keeps it awake.
+        Box::new(self.awake.hold("Downloading"))
     }
 
     #[cfg(target_os = "macos")]
