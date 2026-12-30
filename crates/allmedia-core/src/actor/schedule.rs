@@ -30,7 +30,7 @@ use crate::{
         Place, first_good, is_empty_file, next_dest, part_path, reserve_again, reserve_dest,
         work_path,
     },
-    saved::{FileId, FileMark, OnDisk, Saved, is_other_part, is_own_part},
+    saved::{FileId, FileMark, Home, OnDisk, Saved, is_other_part, is_own_part},
     task::{Ended, Internal, JobTask, Lists},
 };
 
@@ -45,8 +45,9 @@ struct Left {
 }
 
 impl Left {
-    /// `resume` is what is to be saved about the job.
-    fn after(entry: &Entry, resume: Option<&str>, data: Data) -> Self {
+    /// `resume` is what is to be saved about the job, and `home` its folder
+    /// as it was. `None`: the run has ended before it got there.
+    fn after(entry: &Entry, resume: Option<&str>, data: Data, home: Option<&Home>) -> Self {
         let saved = resume.and_then(|json| Saved::read(json).ok());
         let downloaded = saved.as_ref().map(Saved::downloaded);
         let left = |data, is_ours| Self {
@@ -63,6 +64,12 @@ impl Left {
             return left(OnDisk::Away, true);
         }
         let part = part_path(dest);
+        // Another disk is in its place, or none. If it is back already, under
+        // another number, the job's own file tells.
+        let has_moved = home.is_some_and(|home| !home.is_still(dest));
+        if has_moved && !entry.has_made(&part) {
+            return left(OnDisk::Away, true);
+        }
         let is_ours = match data {
             // It was there and then not. The folder may be back by now.
             Data::Gone => entry.has_made(&part),
@@ -511,6 +518,7 @@ impl Actor {
         entry.to_release = None;
         entry.meta.released = false;
         entry.meta.part = FileId::at(&part_path(&place.dest));
+        entry.home = Home::of(&place.dest);
         entry.meta.found_name = None;
         if total.is_some() {
             entry.rec.total = total;
@@ -691,6 +699,7 @@ impl Actor {
         let Some(run) = entry.run.take() else {
             return;
         };
+        let home = entry.home.take();
 
         let data = result.as_ref().err().map_or(Data::Kept, |e| e.data);
         if let Some(delete_files) = entry.removing {
@@ -765,7 +774,7 @@ impl Actor {
                 resume: entry.rec.resume.clone(),
             });
             let left = (end != Ok(JobState::Completed))
-                .then(|| Left::after(entry, update.resume.as_deref(), data));
+                .then(|| Left::after(entry, update.resume.as_deref(), data, home.as_ref()));
             // Nobody may be told that there is something to go on from when
             // there is not.
             if let Some(left) = &left {

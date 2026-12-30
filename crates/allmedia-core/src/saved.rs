@@ -4,7 +4,7 @@
 use std::{
     fs::Metadata,
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -191,9 +191,52 @@ pub(crate) enum OnDisk {
     /// The partial file was deleted or is another one, or the work folder of
     /// the job is gone.
     Gone,
-    /// The folder of the download is not there. It was deleted, or it is on
-    /// a disk that is, with everything in it, only not connected.
+    /// The folder of the download is not there, or is another one by now
+    /// ([`Home`]). It was deleted, or it is on a disk that is, with everything
+    /// in it, only not connected.
     Away,
+}
+
+/// The folder of a download as it is while that runs. Where a disk is
+/// connected there is often a folder also without it, and that one has nothing
+/// of what is on the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Home {
+    folder: PathBuf,
+    /// The number of the disk it is on, which std tells on Unix alone. It is
+    /// good for as long as the disk is connected ([`FileId::is`]).
+    disk: Option<u64>,
+}
+
+impl Home {
+    /// Of a download whose file is to be `dest`. `None` if there is no such
+    /// folder.
+    pub(crate) fn of(dest: &Path) -> Option<Self> {
+        let folder = dest.parent()?;
+        let found = std::fs::metadata(folder).ok().filter(Metadata::is_dir)?;
+        #[cfg(unix)]
+        let disk = Some(std::os::unix::fs::MetadataExt::dev(&found));
+        #[cfg(not(unix))]
+        let disk = None;
+        Some(Self {
+            folder: folder.to_owned(),
+            disk,
+        })
+    }
+
+    /// Whether the folder for `dest` is still this one: there, and on the
+    /// same disk. A disk that has been away for a moment doesn't pass for the
+    /// same.
+    pub(crate) fn is_still(&self, dest: &Path) -> bool {
+        Self::of(dest).is_some_and(|now| now == *self)
+    }
+
+    /// The same folder with its disk gone, for tests.
+    #[cfg(all(test, unix))]
+    pub(crate) fn elsewhere(mut self) -> Self {
+        self.disk = self.disk.map(|disk| !disk);
+        self
+    }
 }
 
 /// The stored form of [`Saved::Parts`].

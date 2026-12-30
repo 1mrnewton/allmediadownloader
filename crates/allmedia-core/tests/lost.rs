@@ -5,6 +5,11 @@
 
 mod support;
 
+#[cfg(target_os = "macos")]
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+};
 use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{
@@ -501,40 +506,100 @@ async fn a_failure_for_another_reason_tells_what_is_really_there() {
     }
 }
 
+/// Disk images are made with `hdiutil`, which needs no special rights.
+#[cfg(target_os = "macos")]
+fn hdiutil(args: &[&str], paths: &[&Path]) -> bool {
+    let mut command = Command::new("hdiutil");
+    let quiet = command.args(args).args(paths);
+    let quiet = quiet.stdout(Stdio::null()).stderr(Stdio::null());
+    quiet.status().unwrap().success()
+}
+
+#[cfg(target_os = "macos")]
+fn make_disk(image: &Path, fs: &str) {
+    let create = ["create", "-size", "40m", "-fs", fs, "-volname", "AMD-TEST"];
+    assert!(hdiutil(&create, &[image]), "{fs}");
+}
+
+/// The disk of an image, connected at a folder. It goes away again when this
+/// is dropped, also when the test fails; the folder stays.
+#[cfg(target_os = "macos")]
+struct Mounted(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Mounted {
+    fn new(image: &Path, at: &Path) -> Self {
+        std::fs::create_dir_all(at).unwrap();
+        let args = ["attach", "-nobrowse", "-mountpoint"];
+        assert!(hdiutil(&args, &[at, image]));
+        Self(at.to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        hdiutil(&["detach", "-force"], &[&self.0]);
+    }
+}
+
+/// A disk that is connected at the very folder of the downloads. When it is
+/// pulled out the folder is there still, and is that of another disk.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "makes and mounts disk images"]
+async fn a_disk_that_goes_away_under_its_folder_costs_nothing() {
+    for path in ["/file.bin", "/watch/1"] {
+        for by_pause in [true, false] {
+            let case = format!("{path}, by a pause: {by_pause}");
+            let mut s = Setup::new("lost-under-folder").await;
+            let image = s.dir.join("disk.dmg");
+            make_disk(&image, "APFS");
+            let mounted = Mounted::new(&image, &s.downloads());
+            let id = s.half_way(path).await;
+            drop(mounted);
+            if by_pause {
+                s.core.pause(id).await.unwrap();
+                wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+                let_through(&s.server);
+            } else {
+                let_through(&s.server);
+                expect_failure(&s.core, id, FailureKind::Disk).await;
+            }
+            s.is_out_of_reach(id).await;
+
+            let _mounted = Mounted::new(&image, &s.downloads());
+            let from = s.server.state.range_log.lock().unwrap().len();
+            let made = s.completes(id).await;
+            if path == "/file.bin" {
+                assert!(made == *s.server.body, "{case}");
+                let asked = ranges_since(&s.server, from);
+                let goes_on = asked.iter().all(|r| range_start(r) > 0);
+                assert!(goes_on, "{case}: {asked:?}");
+            } else {
+                assert_eq!(movie(&made), joined(), "{case}");
+            }
+            let files = s.files();
+            let own: Vec<_> = files
+                .iter()
+                .filter(|name| !name.starts_with(".f"))
+                .collect();
+            assert_eq!(own.len(), 1, "{case}: {files:?}");
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
+
 /// A disk that is pulled out loses what the system had not brought to it yet,
-/// and has the file in its full length all the same. The images are made with
-/// `hdiutil`, which needs no special rights.
+/// and has the file in its full length all the same.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "makes and mounts disk images"]
 async fn a_real_disk_that_is_pulled_out_leaves_no_holes() {
-    use std::{
-        path::Path,
-        process::{Command, Stdio},
-        time::Duration,
-    };
+    use std::time::Duration;
 
     const LEN: usize = 24 * 1024 * KIB;
     const HELD: u64 = 6 * 1024 * KIB as u64;
-
-    fn hdiutil(args: &[&str], paths: &[&Path]) -> bool {
-        let mut command = Command::new("hdiutil");
-        let quiet = command.args(args).args(paths);
-        let quiet = quiet.stdout(Stdio::null()).stderr(Stdio::null());
-        quiet.status().unwrap().success()
-    }
-    /// Takes the disk away again, also when the test fails.
-    struct Mounted(PathBuf);
-    impl Drop for Mounted {
-        fn drop(&mut self) {
-            hdiutil(&["detach", "-force"], &[&self.0]);
-        }
-    }
-    let attach = |image: &Path, to: &Path| {
-        let args = ["attach", "-nobrowse", "-mountpoint"];
-        assert!(hdiutil(&args, &[to, image]));
-        Mounted(to.to_owned())
-    };
 
     for fs in ["MS-DOS FAT32", "ExFAT", "APFS"] {
         // Synced all the time, or not once before the disk goes.
@@ -543,10 +608,8 @@ async fn a_real_disk_that_is_pulled_out_leaves_no_holes() {
             let mut s = Setup::new("lost-pulled-out").await;
             s.core.shutdown().await.unwrap();
             let [image, then, disk] = ["disk.dmg", "then.dmg", "disk"].map(|n| s.dir.join(n));
-            std::fs::create_dir(&disk).unwrap();
-            let create = ["create", "-size", "40m", "-fs", fs, "-volname", "AMD-TEST"];
-            assert!(hdiutil(&create, &[&image]), "{case}");
-            let mounted = attach(&image, &disk);
+            make_disk(&image, fs);
+            let mounted = Mounted::new(&image, &disk);
             s.cfg.download_dir = disk.join("downloads");
             s.cfg.connections = Some(2);
             s.cfg.save_interval = every;
@@ -572,7 +635,7 @@ async fn a_real_disk_that_is_pulled_out_leaves_no_holes() {
             wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
             s.restart().await;
 
-            let _mounted = attach(&then, &disk);
+            let _mounted = Mounted::new(&then, &disk);
             gate.open();
             assert!(s.completes(id).await == *body, "{case}");
             s.core.shutdown().await.unwrap();

@@ -711,7 +711,8 @@ pub struct JobDetails {
     /// [`CoreHandle::resume`] has its server looked at right away.
     pub waits_for_network: bool,
     /// What was saved of the download, in bytes, if the folder it is in was
-    /// not there when the last try ended. [`JobView::downloaded`] is 0 then.
+    /// not there when the last try ended, or its disk was not and has left an
+    /// empty one. [`JobView::downloaded`] is 0 then.
     ///
     /// Nobody can tell whether the folder was deleted, or is on a disk that
     /// is not connected. If it comes back with what was in it, the next try

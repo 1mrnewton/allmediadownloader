@@ -116,7 +116,7 @@ use crate::{
     preferences::{Preferences, selector_for},
     ranges::{held, share},
     row_facts::{OfJob, RowFacts},
-    saved::{Saved, is_other_part, is_own_part},
+    saved::{Home, Saved, is_other_part, is_own_part},
     source::raised,
     task::{Internal, RunControl},
     timetable::{Scheduled, Timetable},
@@ -141,6 +141,8 @@ struct Entry {
     /// How its torrent was doing a moment ago, if it runs.
     torrent: Option<TorrentFacts>,
     run: Option<Run>,
+    /// The folder of its file, from when the run took its place there.
+    home: Option<Home>,
     meter: SpeedMeter,
     /// A file at the place the user named is to be replaced
     /// ([`crate::AddRequest::replace`]).
@@ -177,6 +179,7 @@ impl Entry {
             offer: Offer::default(),
             torrent: None,
             run: None,
+            home: None,
             meter: SpeedMeter::new(),
             replace: false,
             to_release: None,
@@ -1318,6 +1321,62 @@ mod tests {
         // The choice is judged by the same as the answer.
         assert!(!actor.media.tools().kit_now().unwrap().lacks_ffmpeg);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Where a disk is connected there is often a folder without it too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_on_a_disk_that_went_away_under_its_folder_is_not_lost() {
+        use crate::{naming::part_path, saved::FileId, torrents::test_dir::TestDir};
+
+        let dir = TestDir::new("away-under-its-folder");
+        let dest = dir.join("a.bin");
+        let part = part_path(&dest);
+        let saved = r#"{"total":4,"etag":null,"last_modified":null,
+            "segments":[{"start":0,"end":3,"downloaded":2}]}"#;
+        let (mut actor, ids) = actor_with_paused_jobs(1).await;
+        actor.max_active = 0;
+        let id = ids[0];
+        let idle = tokio::spawn(std::future::pending::<()>());
+
+        for (is_same_disk, is_there, downloaded, out_of_reach) in [
+            (true, true, 2, None),
+            (true, false, 0, None),
+            (false, false, 0, Some(2)),
+            // It is back, and the system has given it another number.
+            (false, true, 2, None),
+        ] {
+            let case = format!("same disk: {is_same_disk}, file there: {is_there}");
+            std::fs::write(&part, "some").unwrap();
+            let entry = actor.jobs.get_mut(&id).unwrap();
+            entry.rec.dest = Some(dest.clone());
+            entry.rec.state = JobState::Downloading;
+            entry.rec.downloaded = 2;
+            entry.rec.resume = Some(saved.into());
+            entry.meta.part = FileId::at(&part);
+            entry.meta.released = false;
+            entry.home = Home::of(&dest).map(|home| match is_same_disk {
+                true => home,
+                false => home.elsewhere(),
+            });
+            entry.run = Some(Run {
+                generation: u64::MAX,
+                task: idle.abort_handle(),
+                phase: Phase::Starting,
+                pause_requested: false,
+            });
+            if !is_there {
+                std::fs::remove_file(&part).unwrap();
+            }
+            let failure = || Failure::new(FailureKind::Network, "nobody there");
+            actor.finished(id, Err(failure().into())).await;
+            let left = |actor: &Actor| {
+                let job = actor.views().remove(0);
+                (job.downloaded, job.details.out_of_reach)
+            };
+            assert_eq!(left(&actor), (downloaded, out_of_reach), "{case}");
+        }
+        idle.abort();
     }
 
     #[tokio::test]

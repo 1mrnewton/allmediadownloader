@@ -37,7 +37,7 @@ use crate::{
     naming::{Place, part_path, work_path},
     pick::choice_gone,
     ranges::{held, job_ranges, share},
-    saved::Saved,
+    saved::{Home, Saved},
     source::{NoFreshLink, PageLinks, PageSource},
     tools::{Kit, PartShape, containers_instead, finish as finish_as},
     torrents::{
@@ -661,6 +661,7 @@ impl JobTask {
         let Some(Place { dest, replace }) = self.destination(vec![name], None, true).await else {
             return Ok(None);
         };
+        let home = Home::of(&dest);
         let kit = self.media.tools().kit().await;
         let (stop, stopped) = watch::channel(false);
         let plan = again.unwrap_or_else(|| self.plan.clone());
@@ -745,7 +746,8 @@ impl JobTask {
         if let Some(why) = why {
             failed = failed.because(why);
         }
-        if !dest_folder_is_there(&work) {
+        // The work folder is beside the file.
+        if !home.is_some_and(|home| home.is_still(&work)) {
             // On a disk that was pulled out, maybe, with all that is in it.
             // The actor keeps the record for when it is back.
             return Err(failed);
@@ -831,11 +833,6 @@ impl JobTask {
 /// The error is the mark it is known by.
 fn not_protected(file: &Path) -> Result<(), String> {
     allmedia_media_ffmpeg::protection(file).map_or(Ok(()), Err)
-}
-
-/// Whether the folder is there that `work` was made in.
-fn dest_folder_is_there(work: &Path) -> bool {
-    work.parent().is_some_and(Path::is_dir)
 }
 
 /// Whether a tool that knows more formats could do something with the part
