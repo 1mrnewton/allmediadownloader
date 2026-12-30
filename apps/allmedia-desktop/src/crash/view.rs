@@ -85,7 +85,7 @@ impl CrashDialog {
     }
 
     fn open_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // While the panel fades out, a second click still gets here.
+        // While the panel fades out, Tab and Return still get here.
         if self.overlay.is_closing() {
             return;
         }
