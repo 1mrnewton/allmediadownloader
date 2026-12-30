@@ -4,7 +4,7 @@
 //! seen. When it stops sending is another matter: there the torrent's own
 //! word takes the place of the general one, whichever is higher.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use allmedia_engine::{RateLimiter, RateShare};
 use allmedia_settings::{Change, Field, Invalid, SPEED, Settings, Values, slower};
@@ -99,35 +99,64 @@ impl SeedLimit {
 /// be changed while the session has one.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OwnLimits {
-    down: RateLimiter,
-    up: RateLimiter,
+    down: Arc<Own>,
+    up: Arc<Own>,
 }
 
 impl OwnLimits {
     pub(crate) fn set(&self, limits: &TorrentLimits) {
-        self.down.set_rate(limits.download.unwrap_or(0));
-        self.up.set_rate(limits.upload.unwrap_or(0));
+        self.down.set(limits.download);
+        self.up.set(limits.upload);
     }
 
     /// What the session asks before it downloads. `all` is the torrent's share
     /// of the limit for everybody.
     pub(crate) fn down(&self, all: RateShare) -> Arc<dyn Throttle> {
-        let own = self.down.clone();
-        Arc::new(Both { own, all })
+        self.down.beside(all)
     }
 
     /// The same for what it sends.
     pub(crate) fn up(&self, all: RateShare) -> Arc<dyn Throttle> {
-        let own = self.up.clone();
-        Arc::new(Both { own, all })
+        self.up.beside(all)
+    }
+}
+
+/// One of the two.
+#[derive(Debug, Default)]
+struct Own {
+    limiter: RateLimiter,
+    /// What the session has of it, in this run. The share in there is to know
+    /// of every change.
+    both: Mutex<Weak<Both>>,
+}
+
+impl Own {
+    fn set(&self, speed: Option<u64>) {
+        let speed = speed.unwrap_or(0);
+        // Held to the end, so that no share is made between the two steps and
+        // hears of neither.
+        let both = self.both.lock().unwrap_or_else(PoisonError::into_inner);
+        self.limiter.set_rate(speed);
+        if let Some(both) = both.upgrade() {
+            both.all.set_cap(speed);
+        }
+    }
+
+    fn beside(&self, all: RateShare) -> Arc<dyn Throttle> {
+        let mut both = self.both.lock().unwrap_or_else(PoisonError::into_inner);
+        all.set_cap(self.limiter.rate());
+        let own = self.limiter.clone();
+        let throttle = Arc::new(Both { own, all });
+        *both = Arc::downgrade(&throttle);
+        throttle
     }
 }
 
 /// A torrent's own limit, and its share of the one for everybody.
 ///
 /// Every byte counts for both at once, and the longer wait is what is seen.
-/// The share is used no faster than the own limit lets through, and what a
-/// share does not use goes to the others.
+/// The share knows the own limit as its cap, so whatever this torrent may not
+/// use of the limit for everybody goes to the others.
 #[derive(Debug)]
 struct Both {
     own: RateLimiter,
@@ -152,7 +181,7 @@ mod tests {
     };
 
     use allmedia_settings::{RatioLimit, TimeLimit};
-    use tokio::time::sleep;
+    use tokio::{task::JoinSet, time::sleep};
 
     use super::*;
 
@@ -161,16 +190,20 @@ mod tests {
     /// What the session asks for at a time.
     const STEP: u64 = 16 * KIB;
 
-    /// Connections of a torrent that take as much as they get.
-    #[derive(Clone, Default)]
-    struct Taker(Arc<AtomicU64>);
+    /// Connections of a torrent that take as much as they get, until this is
+    /// dropped.
+    #[derive(Default)]
+    struct Taker {
+        taken: Arc<AtomicU64>,
+        connections: JoinSet<()>,
+    }
 
     impl Taker {
         fn new(throttle: &Arc<dyn Throttle>, connections: usize) -> Self {
-            let taker = Self::default();
+            let mut taker = Self::default();
             for _ in 0..connections {
-                let (throttle, taken) = (throttle.clone(), taker.0.clone());
-                tokio::spawn(async move {
+                let (throttle, taken) = (throttle.clone(), taker.taken.clone());
+                taker.connections.spawn(async move {
                     loop {
                         throttle.take(STEP).await;
                         taken.fetch_add(STEP, Ordering::Relaxed);
@@ -183,13 +216,13 @@ mod tests {
         }
 
         fn taken(&self) -> u64 {
-            self.0.load(Ordering::Relaxed)
+            self.taken.load(Ordering::Relaxed)
         }
     }
 
-    /// The bytes per second of each, over so many seconds. The clock is that of the test: it stands
-    /// while somebody has something to do, and then goes to the next moment
-    /// that somebody waits for.
+    /// The bytes per second of each, over so many seconds. The clock is that of
+    /// the test: it stands while somebody has something to do, and then goes to
+    /// the next moment that somebody waits for.
     async fn speeds<const N: usize>(seconds: u64, takers: [&Taker; N]) -> [u64; N] {
         // The parts settle.
         sleep(Duration::from_secs(10)).await;
@@ -262,16 +295,86 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn what_one_may_not_use_is_for_the_other() {
-        for (general, own, seconds) in [(1000, 100, 60), (100, 1, 800)] {
+        // Near an even part too, where room to grow would take most from the
+        // other, and beyond it, where the own limit makes no difference.
+        for (general, own, is_down, seconds) in [
+            (1000, 100, true, 40),
+            (1000, 300, true, 40),
+            (1000, 350, false, 40),
+            (1000, 400, true, 40),
+            (1000, 400, false, 40),
+            (1000, 480, true, 40),
+            (1000, 800, true, 40),
+            (10_240, 4096, true, 10),
+            (100, 1, true, 200),
+        ] {
             let all = RateLimiter::new(general * KIB);
-            let one = Taker::new(&limited(&all, Some(own * KIB), true), 5);
-            let other = Taker::new(&limited(&all, None, true), 5);
+            let one = Taker::new(&limited(&all, Some(own * KIB), is_down), 5);
+            let other = Taker::new(&limited(&all, None, is_down), 5);
             let [one, other] = speeds(seconds, [&one, &other]).await;
-            // Its own limit, and the last step of each connection.
-            assert!(one < own * KIB + STEP * 5 / seconds, "{one}");
-            // An even part would be half of it.
-            assert!(other > general * KIB * 8 / 10, "{other}");
-            assert!(one + other < general * KIB * 101 / 100, "{one} {other}");
+            let part = own.min(general / 2) * KIB;
+            // The last step of each connection.
+            let last = STEP * 5 / seconds;
+            assert!(one <= part + last, "{own}: {one}");
+            let rest = general * KIB - part;
+            assert!(other >= rest * 98 / 100, "{own}: {other}, not {rest}");
+            assert!(
+                one + other <= general * KIB + 2 * last,
+                "{own}: {one} {other}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_with_low_limits_leave_the_rest_too() {
+        let all = RateLimiter::new(1000 * KIB);
+        let limit = Some(10 * KIB);
+        let low = [(); 8].map(|()| Taker::new(&limited(&all, limit, true), 5));
+        let other = Taker::new(&limited(&all, None, true), 5);
+        let [other, one, ..] = speeds(40, [&other, &low[0], &low[7]]).await;
+        assert!(other >= 920 * KIB * 98 / 100, "{other}");
+        assert!(one <= 10 * KIB + STEP * 5 / 40, "{one}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_is_what_the_limit_of_now_leaves() {
+        let own = OwnLimits::default();
+        let download = |speed: Option<u64>| TorrentLimits {
+            download: speed,
+            ..TorrentLimits::default()
+        };
+        let all = RateLimiter::new(1000 * KIB);
+        // The session has it already when the limit comes.
+        let one = Taker::new(&own.down(all.share()), 5);
+        let other = Taker::new(&limited(&all, None, true), 5);
+        for (speed, rest) in [(400, 600), (300, 700), (1, 999)] {
+            own.set(&download(Some(speed * KIB)));
+            let [_, other] = speeds(40, [&one, &other]).await;
+            assert!(other >= rest * KIB * 98 / 100, "{speed}: {other}");
+        }
+        // Who waits for the slow one hears at once that it is over.
+        own.set(&download(None));
+        for speed in speeds(40, [&one, &other]).await {
+            assert_about(speed, 500 * KIB);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_run_of_a_torrent_knows_its_limit_too() {
+        let own = OwnLimits::default();
+        let limit = |speed: u64| TorrentLimits {
+            download: Some(speed * KIB),
+            ..TorrentLimits::default()
+        };
+        own.set(&limit(400));
+        let all = RateLimiter::new(1000 * KIB);
+        drop(own.down(all.share()));
+        let _one = Taker::new(&own.down(all.share()), 5);
+        let other = Taker::new(&limited(&all, None, true), 5);
+        for (speed, rest) in [(400, 600), (300, 700)] {
+            own.set(&limit(speed));
+            let [other] = speeds(40, [&other]).await;
+            assert!(other >= rest * KIB * 98 / 100, "{speed}: {other}");
         }
     }
 
