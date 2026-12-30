@@ -80,7 +80,7 @@ fn times() {
             "tags that are broken",
             "<p begin='1s end='2s'>x</p><p begin='2s' end='3s'>a</p>\
              <p begin='3s' end='4s'>b<p begin='4s' end='5s'><span>c</p></i><p begin=5s end='6s'>d</p>",
-            &["0-6000 d", "2000-3000 a", "3000-4000 b", "4000-5000 c"],
+            &["2000-3000 a", "3000-4000 b", "4000-5000 c", "5000-6000 d"],
             1,
         ),
     ];
