@@ -69,7 +69,8 @@ pub(crate) enum Step {
 /// start. Nearly always that is nothing.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Known {
-    /// Where the parameter sets of pictures go.
+    /// Where the parameter sets of pictures go. Those of H.264 stay where an
+    /// MP4 has them.
     pub(crate) place: Place,
     /// Whether the picture or the sound of an input may turn up late, so
     /// that all of it has to be looked through for them.
@@ -145,7 +146,7 @@ pub(crate) fn open<'a>(
         };
         ts::open(pieces, input, take, known, watch.control)?
     } else {
-        mp4::open(pieces, input, watch.control)?
+        mp4::open(pieces, input, known, watch.control)?
     };
     if let Err(reason) = check(input, &opened.tracks) {
         return Err(MediaError::unfit(path, reason, opened.holds).into());

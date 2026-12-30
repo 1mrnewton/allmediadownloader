@@ -50,12 +50,11 @@ use cutlass_mpegts::{
     psi::{Elementary, Kind, Pmt},
 };
 
-pub(crate) use self::sets::Place;
+pub(crate) use self::sets::{Codec, Place};
 use self::{
     lane::{Lane, Media},
     packets::{Event, Packets},
     picture::Picture,
-    sets::Codec,
     sound::Sound,
     stream::Stream,
     tables::Tables,
@@ -219,7 +218,7 @@ pub(crate) fn open<'a>(
                 };
                 let (width, height) = (description.width, description.height);
                 let mut params = StreamParams::video(id, Timescale(TIMESCALE), width, height);
-                params.sample_entry = codec.entry();
+                params.sample_entry = codec.entry(known.place);
                 params.extradata = description.record;
                 let media = Media::Picture(Box::new(Picture::new(codec, known.place)));
                 (params, Named::from(named), media)

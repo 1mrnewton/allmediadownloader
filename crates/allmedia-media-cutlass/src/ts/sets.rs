@@ -18,11 +18,11 @@
 //! when the change comes, and the copy starts over for it
 //! ([`Refused::Change`]).
 //!
-//! The track is `avc1` or `hvc1` in both cases. For the second one the
-//! standard has names of its own, `avc3` and `hev1`, but Apple's players don't
-//! open a file that has them. Under the usual names they play the same file
-//! and show every picture as ffmpeg does (tried with AVFoundation on macOS 27
-//! for both codecs).
+//! An HEVC track is `hvc1` in the first case and `hev1` in the second: the
+//! first name says that no sets are among the pictures. It is the same for HEVC
+//! that comes from an MP4 ([`crate::hevc`]). Apple's players don't open a file
+//! with the second name. An H.264 track is `avc1` in both cases, although the
+//! second has a name of its own there too, `avc3`.
 //!
 //! What neither way can hold is a picture that changes its size, its colour
 //! format or its bit depth: those belong to the track.
@@ -317,11 +317,20 @@ impl Codec {
     }
 
     /// The name of the kind of track.
-    pub(crate) fn entry(self) -> [u8; 4] {
-        match self {
-            Self::H264 => *b"avc1",
-            Self::Hevc => *b"hvc1",
+    pub(crate) fn entry(self, place: Place) -> [u8; 4] {
+        match (self, place) {
+            (Self::H264, _) => *b"avc1",
+            (Self::Hevc, Place::Description) => *b"hvc1",
+            (Self::Hevc, Place::Pictures) => *b"hev1",
         }
+    }
+
+    /// The number of a unit that is a parameter set. `None` for any other
+    /// unit, and for a set that can't be read.
+    pub(crate) fn number_of(self, unit: &[u8]) -> Option<u32> {
+        let role = self.role(unit);
+        let is_set = matches!(role, Role::Vps | Role::Sps | Role::Pps);
+        is_set.then(|| self.number(role, unit))?
     }
 
     fn role(self, unit: &[u8]) -> Role {
