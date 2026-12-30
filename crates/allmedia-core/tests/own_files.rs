@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
+use allmedia_engine::slow_disk::{self, Slow};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::{av::*, *};
 
@@ -525,6 +526,54 @@ async fn parts_leave_the_partial_file_of_another_program_as_it_is() {
     assert_eq!(s.completes(id).await.name, "Sunset (1).mp4");
     assert!(std::fs::read(&part).unwrap() == theirs);
     assert_eq!(s.files(), ["Sunset (1).mp4", "Sunset.mp4.amdpart"]);
+    s.core.shutdown().await.unwrap();
+}
+
+/// A disk that sleeps, or is far away, takes its time to say what is in a
+/// file. Only the download that has to know waits for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_reads_slowly_holds_up_no_other_download() {
+    let s = Setup::new("own-slow-reads", LONG).await;
+    hold_back(&s.server);
+    let mut begun = Vec::new();
+    for name in ["/fails.bin", "/waits.bin"] {
+        s.server.add_file(name, LONG, "\"it\"");
+        let id = s.add(name).await;
+        wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+        s.core.pause(id).await.unwrap();
+        begun.push(wait_for(&s.core, id, "pause", is(JobState::Paused)).await);
+    }
+    let_through(&s.server);
+    let [fails, waits] = begun.try_into().unwrap();
+
+    let disk = slow_disk::hold(Slow::Read, s.dir.join("downloads"));
+    s.server.expire("/fails.bin");
+    s.core.resume(fails.id).await.unwrap();
+    let (failed, _) = wait_for_failure(&s.core, fails.id).await;
+    assert_eq!(failed.downloaded, fails.downloaded);
+    s.core.resume(waits.id).await.unwrap();
+    disk.is_asked(1).await;
+
+    // Another one starts, stops and ends meanwhile, and the list is told.
+    let gate = s.server.hold("/file.bin", MIB);
+    let other = s.add("/file.bin").await;
+    wait_for(&s.core, other, "some of it", |j| j.downloaded > 0).await;
+    s.core.pause(other).await.unwrap();
+    wait_for(&s.core, other, "pause", is(JobState::Paused)).await;
+    assert_eq!(s.core.list().await.unwrap().len(), 3);
+    assert_eq!(job(&s.core, waits.id).await.state, JobState::Probing);
+    s.core.pause(waits.id).await.unwrap();
+    let paused = wait_for(&s.core, waits.id, "pause", is(JobState::Paused)).await;
+    assert_eq!(paused.downloaded, waits.downloaded);
+
+    drop(disk);
+    gate.open();
+    s.server.add_file("/fails.bin", LONG, "\"it\"");
+    for id in [fails.id, waits.id, other] {
+        s.core.resume(id).await.unwrap();
+        s.completes(id).await;
+    }
+    assert_eq!(s.files(), ["fails.bin", "file.bin", "waits.bin"]);
     s.core.shutdown().await.unwrap();
 }
 
