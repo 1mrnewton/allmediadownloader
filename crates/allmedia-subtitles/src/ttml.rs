@@ -1,0 +1,590 @@
+//! Reading TTML, which is also called DFXP: a file of its own, or the
+//! document in a sample of an MP4 file.
+
+use std::collections::HashMap;
+
+use crate::error::{At, Error, ErrorKind};
+use crate::model::{Look, Style, TextBuilder};
+use crate::scan::{References, decode, digits, take};
+use crate::sink::{Found, LATEST, Sink};
+use crate::xml::{Tag, Token, Tokens, local};
+
+/// What a document is part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Within {
+    /// Nothing: a cue without an end cannot be shown.
+    File,
+    /// The sample of an MP4 file that begins at this byte. The sample has a
+    /// time, which stands in for one that the document leaves out.
+    Sample(usize),
+}
+
+/// Times inside a document are kept in millionths of a second. Frames and
+/// ticks are not whole milliseconds, and they are added up.
+type Micros = i64;
+
+/// Reads a document. Times in the cues count from where the document does.
+pub(crate) fn read(text: &str, within: Within, sink: &mut Sink) -> Result<(), Error> {
+    let mut tokens = Tokens::new(text);
+    let mut reader = Reader {
+        within,
+        clock: Clock::default(),
+        styles: HashMap::new(),
+        open: Vec::new(),
+        cues: Vec::new(),
+        line: 1,
+        sink,
+    };
+    let mut seen_root = false;
+    while let Some(token) = tokens.next() {
+        reader.line = tokens.line();
+        match token {
+            Token::Start(tag) if !seen_root => {
+                if local(tag.name) != "tt" {
+                    break;
+                }
+                seen_root = true;
+                reader.clock = Clock::of(&tag);
+                reader.start(&tag)?;
+            }
+            Token::Start(tag) => reader.start(&tag)?,
+            Token::End(name) => reader.end(name)?,
+            Token::Text(words) => reader.words(words, true)?,
+            Token::Data(words) => reader.words(words, false)?,
+        }
+        if seen_root && reader.open.is_empty() {
+            break;
+        }
+    }
+    // What is still open was cut off, so it is not known what it said.
+    while let Some(cue) = reader.cues.pop() {
+        reader.sink.leave_out(cue.at);
+    }
+    let at = reader.at();
+    sink.step(tokens.looked_at);
+    if !seen_root {
+        return Err(sink.error(at, ErrorKind::NotTtml));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `p`: a cue.
+    Paragraph,
+    /// `span` and the elements around a cue.
+    Known,
+    /// Any other. The text in it is not for the screen.
+    Other,
+}
+
+/// An element that has not ended yet.
+#[derive(Debug)]
+struct Open<'a> {
+    name: &'a str,
+    kind: Kind,
+    /// When it begins, and none if neither it nor an element around it says.
+    begin: Option<Micros>,
+    end: Option<Micros>,
+    /// Whether a time on it or around it cannot be read.
+    is_damaged: bool,
+    /// Whether its children come one after the other and not all at once.
+    in_sequence: bool,
+    /// With `in_sequence`, when the last child ended.
+    reached: Micros,
+    keeps_space: bool,
+    look: Look,
+    /// Whether it has a cue of its own.
+    has_cue: bool,
+}
+
+/// A cue whose words are being read.
+#[derive(Debug)]
+struct Cue {
+    at: At,
+    begin: Option<Micros>,
+    end: Option<Micros>,
+    is_damaged: bool,
+    /// Whether its paragraph says when it ends. Times inside it are then
+    /// those of single words, for karaoke, and the cue stays whole.
+    is_timed: bool,
+    text: TextBuilder,
+    length: usize,
+    /// Whether the last character was a space that stands for many.
+    after_space: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct StyleChange {
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+}
+
+impl StyleChange {
+    fn or(self, other: Self) -> Self {
+        Self {
+            bold: self.bold.or(other.bold),
+            italic: self.italic.or(other.italic),
+            underline: self.underline.or(other.underline),
+        }
+    }
+
+    fn apply(self, style: Style) -> Style {
+        Style {
+            bold: self.bold.unwrap_or(style.bold),
+            italic: self.italic.unwrap_or(style.italic),
+            underline: self.underline.unwrap_or(style.underline),
+        }
+    }
+}
+
+/// The attributes that matter, of any element.
+#[derive(Debug, Default)]
+struct Wanted<'a> {
+    begin: Option<&'a str>,
+    end: Option<&'a str>,
+    duration: Option<&'a str>,
+    container: Option<&'a str>,
+    space: Option<&'a str>,
+    id: Option<&'a str>,
+    /// Those the element names, and over them those it writes itself.
+    style: StyleChange,
+}
+
+struct Reader<'a, 's> {
+    within: Within,
+    clock: Clock,
+    styles: HashMap<&'a str, StyleChange>,
+    open: Vec<Open<'a>>,
+    cues: Vec<Cue>,
+    line: usize,
+    sink: &'s mut Sink,
+}
+
+impl<'a> Reader<'a, '_> {
+    fn at(&self) -> At {
+        match self.within {
+            Within::File => At::Line(self.line),
+            Within::Sample(byte) => At::Byte(byte),
+        }
+    }
+
+    fn wanted(&self, tag: &Tag<'a>) -> Wanted<'a> {
+        let mut wanted = Wanted::default();
+        let mut written = StyleChange::default();
+        for (name, value) in tag.attributes() {
+            match local(name) {
+                "begin" => wanted.begin = Some(value),
+                "end" => wanted.end = Some(value),
+                "dur" => wanted.duration = Some(value),
+                "timeContainer" => wanted.container = Some(value),
+                "space" => wanted.space = Some(value),
+                "id" => wanted.id = Some(value),
+                "fontWeight" => written.bold = Some(value.trim() == "bold"),
+                "fontStyle" => {
+                    written.italic = Some(matches!(value.trim(), "italic" | "oblique"));
+                }
+                "textDecoration" => {
+                    let mut words = value.split_ascii_whitespace();
+                    written.underline = Some(words.any(|word| word == "underline"));
+                }
+                // The last one named counts most.
+                "style" => {
+                    for id in value.split_ascii_whitespace() {
+                        if let Some(style) = self.styles.get(id) {
+                            wanted.style = style.or(wanted.style);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        wanted.style = written.or(wanted.style);
+        wanted
+    }
+
+    fn start(&mut self, tag: &Tag<'a>) -> Result<(), Error> {
+        let at = self.at();
+        let name = local(tag.name);
+        let parent_kind = self.open.last().map_or(Kind::Known, |parent| parent.kind);
+        let kind = match name {
+            _ if parent_kind == Kind::Other => Kind::Other,
+            "p" => Kind::Paragraph,
+            "tt" | "head" | "styling" | "body" | "div" | "span" => Kind::Known,
+            _ => Kind::Other,
+        };
+        if name == "br" {
+            if let Some(cue) = self.cues.last_mut().filter(|_| parent_kind != Kind::Other) {
+                cue.text.push('\n', &Look::default());
+            }
+            // Nothing is ever in it, so a missing end tag does no harm.
+            return Ok(());
+        }
+        // A paragraph has none inside it, so the end of the last is missing.
+        if kind == Kind::Paragraph {
+            if let Some(last) = self.open.iter().position(|open| open.kind == kind) {
+                self.close_to(last)?;
+            }
+        }
+
+        let wanted = self.wanted(tag);
+        if name == "style" {
+            if let Some(id) = wanted.id {
+                /// An entry of the table, with the room it leaves free.
+                const STYLE: usize = 64;
+                self.sink.take(STYLE, at)?;
+                self.styles.insert(id, wanted.style);
+            }
+        }
+        let mut element = self.timed(tag, kind, &wanted);
+        let is_timed_inside = [wanted.begin, wanted.end, wanted.duration]
+            .iter()
+            .any(Option::is_some);
+        element.has_cue = kind == Kind::Paragraph
+            || (name == "span"
+                && kind == Kind::Known
+                && is_timed_inside
+                && self.cues.last().is_some_and(|cue| !cue.is_timed));
+
+        if tag.is_empty {
+            self.pass(&element);
+            return Ok(());
+        }
+        let limit = self.sink.limits.max_depth;
+        if self.open.len() >= limit {
+            return Err(self.sink.error(at, ErrorKind::TooDeep { limit }));
+        }
+        if element.has_cue {
+            self.cues.push(Cue {
+                at,
+                begin: element.begin,
+                end: element.end,
+                is_damaged: element.is_damaged,
+                is_timed: wanted.end.or(wanted.duration).is_some(),
+                text: TextBuilder::default(),
+                length: 0,
+                after_space: false,
+            });
+        }
+        self.open.push(element);
+        Ok(())
+    }
+
+    /// An element with its times worked out from those around it.
+    fn timed(&self, tag: &Tag<'a>, kind: Kind, wanted: &Wanted<'_>) -> Open<'a> {
+        let parent = self.open.last();
+        let in_sequence = parent.is_some_and(|parent| parent.in_sequence);
+        let base = match parent {
+            Some(parent) if parent.in_sequence => parent.reached,
+            Some(parent) => parent.begin.unwrap_or(0),
+            None => 0,
+        };
+        let mut is_damaged = tag.is_broken || parent.is_some_and(|parent| parent.is_damaged);
+        let mut time = |written: Option<&str>| {
+            let time = self.clock.time(written?);
+            is_damaged |= time.is_none();
+            time
+        };
+        let begin = match time(wanted.begin) {
+            Some(offset) => Some(base.saturating_add(offset)),
+            None if in_sequence => Some(base),
+            None => parent.and_then(|parent| parent.begin),
+        };
+        let ends = [
+            parent.and_then(|parent| parent.end),
+            time(wanted.end).map(|end| base.saturating_add(end)),
+            time(wanted.duration).map(|length| begin.unwrap_or(base).saturating_add(length)),
+        ];
+        let look = parent.map(|parent| parent.look.clone()).unwrap_or_default();
+        Open {
+            name: tag.name,
+            kind,
+            begin,
+            end: ends.into_iter().flatten().min(),
+            is_damaged,
+            in_sequence: wanted.container.map(str::trim) == Some("seq"),
+            reached: begin.unwrap_or(0),
+            keeps_space: match wanted.space.map(str::trim) {
+                Some("preserve") => true,
+                Some("default") => false,
+                _ => parent.is_some_and(|parent| parent.keeps_space),
+            },
+            look: Look {
+                style: wanted.style.apply(look.style),
+                ..look
+            },
+            has_cue: false,
+        }
+    }
+
+    /// Tells the element around it when this one has ended.
+    fn pass(&mut self, element: &Open<'_>) {
+        if let Some(parent) = self.open.last_mut() {
+            if parent.in_sequence {
+                parent.reached = element.end.or(element.begin).unwrap_or(parent.reached);
+            }
+        }
+    }
+
+    fn end(&mut self, name: &str) -> Result<(), Error> {
+        // An end tag without a start tag means nothing. One whose children
+        // have not ended ends them too.
+        match self.open.iter().rposition(|open| open.name == name) {
+            Some(index) => self.close_to(index),
+            None => Ok(()),
+        }
+    }
+
+    /// Ends all open elements down to this one.
+    fn close_to(&mut self, index: usize) -> Result<(), Error> {
+        while self.open.len() > index {
+            let Some(element) = self.open.pop() else {
+                break;
+            };
+            self.pass(&element);
+            if element.has_cue {
+                if let Some(cue) = self.cues.pop() {
+                    self.finish(cue)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, cue: Cue) -> Result<(), Error> {
+        let text = cue.text.finish();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let millis = |time: Micros| time.saturating_add(500) / 1000;
+        let (start, end) = (cue.begin.map(millis), cue.end.map(millis));
+        let (start, is_known) = match self.within {
+            Within::File => (Some(start.unwrap_or(0)), end.is_some()),
+            Within::Sample(_) => (start, true),
+        };
+        if cue.is_damaged || !is_known {
+            self.sink.leave_out(cue.at);
+            return Ok(());
+        }
+        self.sink.add(Found { start, end, text }, cue.at)
+    }
+
+    fn words(&mut self, words: &str, has_entities: bool) -> Result<(), Error> {
+        let (Some(element), Some(cue)) = (self.open.last(), self.cues.last_mut()) else {
+            return Ok(());
+        };
+        if element.kind == Kind::Other {
+            return Ok(());
+        }
+        cue.length += words.len();
+        self.sink.check_length(cue.length, cue.at)?;
+        self.sink.step(words.len());
+        let mut push = |part: &str| {
+            if element.keeps_space {
+                cue.after_space = false;
+                cue.text.push_str(part, &element.look);
+                return;
+            }
+            for character in part.chars() {
+                let is_space = matches!(character, ' ' | '\t' | '\n' | '\r');
+                if !is_space {
+                    cue.text.push(character, &element.look);
+                } else if !cue.after_space {
+                    cue.text.push(' ', &element.look);
+                }
+                cue.after_space = is_space;
+            }
+        };
+        if has_entities {
+            decode(words, References::Whole, push);
+        } else {
+            push(words);
+        }
+        Ok(())
+    }
+}
+
+/// What a second is made of, as the root element says.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    /// How long a frame is, in seconds, as a fraction.
+    frame: (u64, u64),
+    sub_frames: u64,
+    tick: (u64, u64),
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            frame: (1, 30),
+            sub_frames: 1,
+            tick: (1, 1),
+        }
+    }
+}
+
+impl Clock {
+    fn of(root: &Tag<'_>) -> Self {
+        let number = |text: &str| {
+            let number: u32 = text.trim().parse().ok()?;
+            (number > 0).then_some(u64::from(number))
+        };
+        let mut rate = None;
+        let mut multiplier = (1, 1);
+        let mut sub_frames = 1;
+        let mut ticks = None;
+        for (name, value) in root.attributes() {
+            match local(name) {
+                "frameRate" => rate = number(value),
+                // Written with a space, and with a colon in older documents.
+                "frameRateMultiplier" => {
+                    let mut parts = value.trim().splitn(2, [' ', ':']).map(number);
+                    if let (Some(Some(over)), Some(Some(under))) = (parts.next(), parts.next()) {
+                        multiplier = (over, under);
+                    }
+                }
+                "subFrameRate" => sub_frames = number(value).unwrap_or(1),
+                "tickRate" => ticks = number(value),
+                _ => {}
+            }
+        }
+        let (over, under) = multiplier;
+        let frame = (under, rate.unwrap_or(30) * over);
+        Self {
+            frame,
+            sub_frames,
+            tick: match (ticks, rate) {
+                (Some(ticks), _) => (1, ticks),
+                (None, Some(_)) => (frame.0, frame.1.saturating_mul(sub_frames)),
+                (None, None) => (1, 1),
+            },
+        }
+    }
+
+    /// Reads `00:00:01.5`, `00:00:01:12`, `1.5s`, `36f` and the like.
+    fn time(&self, written: &str) -> Option<Micros> {
+        let mut rest = written.trim();
+        let first: u64 = digits(&mut rest)?.parse().ok()?;
+        let time = if rest.starts_with(':') {
+            let two = |rest: &mut &str, most: u64| {
+                let number: u64 = digits(rest)?.parse().ok()?;
+                (number <= most).then_some(number)
+            };
+            take(&mut rest, ':');
+            let minutes = two(&mut rest, 59)?;
+            if !take(&mut rest, ':') {
+                return None;
+            }
+            // 60 is for a leap second.
+            let seconds = two(&mut rest, 60)?;
+            let whole = first
+                .checked_mul(3600)?
+                .checked_add(minutes * 60 + seconds)?;
+            let mut time = scale(whole, 0, (1, 1))?;
+            if take(&mut rest, ':') {
+                let frames = digits(&mut rest)?.parse().ok()?;
+                time = time.checked_add(scale(frames, 0, self.frame)?)?;
+                if take(&mut rest, '.') {
+                    let parts = digits(&mut rest)?.parse().ok()?;
+                    let (over, under) = self.frame;
+                    let part = (over, under.saturating_mul(self.sub_frames));
+                    time = time.checked_add(scale(parts, 0, part)?)?;
+                }
+            } else {
+                time = time.checked_add(scale(0, fraction(&mut rest)?, (1, 1))?)?;
+            }
+            time
+        } else {
+            let part = fraction(&mut rest)?;
+            let unit = match std::mem::take(&mut rest) {
+                "h" => (3600, 1),
+                "m" => (60, 1),
+                // Without a unit it is against the rules, and means seconds.
+                "s" | "" => (1, 1),
+                "ms" => (1, 1000),
+                "f" => self.frame,
+                "t" => self.tick,
+                _ => return None,
+            };
+            scale(first, part, unit)?
+        };
+        (rest.is_empty() && time <= LATEST * 1000).then_some(time)
+    }
+}
+
+/// The millionths behind a point, or 0 without one.
+fn fraction(rest: &mut &str) -> Option<u64> {
+    if !take(rest, '.') && !take(rest, ',') {
+        return Some(0);
+    }
+    let digits = digits(rest)?;
+    (0..6).try_fold(0, |part, place| {
+        let digit = digits.as_bytes().get(place).map_or(0, |digit| digit - b'0');
+        Some(part * 10 + u64::from(digit))
+    })
+}
+
+/// `whole` units and so many millionths of one, where a unit is this fraction
+/// of a second.
+fn scale(whole: u64, millionths: u64, (over, under): (u64, u64)) -> Option<Micros> {
+    let count = u128::from(whole) * 1_000_000 + u128::from(millionths);
+    let micros = count.checked_mul(u128::from(over))? / u128::from(under);
+    Micros::try_from(micros).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clock(attributes: &str) -> Clock {
+        let text = format!("<tt {attributes}>");
+        match Tokens::new(&text).next() {
+            Some(Token::Start(tag)) => Clock::of(&tag),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn times() {
+        let film = "ttp:frameRate='24' ttp:frameRateMultiplier='1000 1001' ttp:subFrameRate='2'";
+        for (root, written, wanted) in [
+            ("", "00:00:01", Some(1_000_000)),
+            ("", "00:00:01.5", Some(1_500_000)),
+            ("", "499617:45:26.900", Some(1_798_623_926_900_000)),
+            ("", "00:00:60", Some(60_000_000)),
+            ("", "1.5h", Some(5_400_000_000)),
+            ("", "2m", Some(120_000_000)),
+            ("", " 0.25s ", Some(250_000)),
+            ("", "1500ms", Some(1_500_000)),
+            ("", "12.5", Some(12_500_000)),
+            // Thirty frames and one tick, unless the document says otherwise.
+            ("", "15f", Some(500_000)),
+            ("", "00:00:01:15", Some(1_500_000)),
+            ("", "3t", Some(3_000_000)),
+            ("ttp:tickRate='10000000'", "123456789t", Some(12_345_678)),
+            ("ttp:frameRate='25'", "00:00:01:05", Some(1_200_000)),
+            ("ttp:frameRate='25'", "50t", Some(2_000_000)),
+            (film, "24f", Some(1_001_000)),
+            (film, "00:00:00:12.1", Some(521_354)),
+            (film, "48t", Some(1_001_000)),
+            (
+                "ttp:frameRate='30' ttp:frameRateMultiplier='1000:1001'",
+                "30f",
+                Some(1_001_000),
+            ),
+            ("ttp:frameRate='0' ttp:tickRate='x'", "30f", Some(1_000_000)),
+            ("", "", None),
+            ("", "abc", None),
+            ("", "00:00", None),
+            ("", "00:60:00", None),
+            ("", "00:00:61", None),
+            ("", "00:00:01x", None),
+            ("", "1x", None),
+            ("", "-1s", None),
+            ("", "999999999999999999h", None),
+        ] {
+            assert_eq!(clock(root).time(written), wanted, "{root} {written}");
+        }
+    }
+}

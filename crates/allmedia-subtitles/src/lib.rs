@@ -5,8 +5,10 @@ mod model;
 mod scan;
 mod sink;
 mod srt;
+mod ttml;
 mod webvtt;
 mod write;
+mod xml;
 
 pub use error::{At, Error, ErrorKind, Place};
 pub use model::{Cue, Span, Style, Text, Track};
@@ -67,6 +69,24 @@ pub fn read_srt(text: &str) -> Result<Subtitles, Error> {
 /// As [`read_srt`].
 pub fn read_srt_with(text: &str, limits: &Limits) -> Result<Subtitles, Error> {
     read(limits, |sink| srt::read(text, sink))
+}
+
+/// Reads a TTML file, also known as DFXP, with the default [`Limits`].
+///
+/// # Errors
+///
+/// When the text has no `tt` element, or a limit is passed.
+pub fn read_ttml(text: &str) -> Result<Subtitles, Error> {
+    read_ttml_with(text, &Limits::default())
+}
+
+/// [`read_ttml`] with limits of the caller's choosing.
+///
+/// # Errors
+///
+/// As [`read_ttml`].
+pub fn read_ttml_with(text: &str, limits: &Limits) -> Result<Subtitles, Error> {
+    read(limits, |sink| ttml::read(text, ttml::Within::File, sink))
 }
 
 fn read(
