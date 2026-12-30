@@ -448,7 +448,7 @@ refused. So is a piece that describes its tracks otherwise than the first.
 else is asked of the track, and the input refused as protected.
 
 **Memory.** One block is held at a time, and those that wait for the other
-track. A merge of 527 MB took 13 MB at most
+track. A merge of 527 MB took 16 MB at most
 (`tests/matroska_memory.rs`). A picture or sound that is missing for long
 makes Cutlass's writer hold up to 64 MiB of the other before it goes on.
 
