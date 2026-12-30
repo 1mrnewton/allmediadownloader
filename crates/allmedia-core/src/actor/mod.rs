@@ -49,8 +49,8 @@
 //!    deleted, also if it has all that the job is known by: it can lack some of
 //!    the rest. The job takes another name then. Nothing is read here to find
 //!    that out: a run looks into the file before it asks for its place
-//!    (`Kept`), and until then one of the right size passes for the
-//!    job's. A job that stops with nothing in it gives
+//!    (`Kept`), and until then one of the right size that is not known to be
+//!    another passes for the job's. A job that stops with nothing in it gives
 //!    the name back (`release`); its partial file is then not the job's to
 //!    touch until the name is reserved again.
 //!    With the name go the folders that were made for the job's category
@@ -350,7 +350,7 @@ impl Entry {
     /// its disk has lost it. Then there is nothing to wait for.
     ///
     /// `kept` is what a run has found there. Without one, a file of the right
-    /// size passes for the job's.
+    /// size passes for the job's, if it is not known to be another.
     fn is_elsewhere(&self, dest: &Path, kept: Option<Kept>) -> bool {
         let was_away = self.out_of_reach().is_some();
         if !was_away && (self.rec.downloaded == 0 || self.has_its_disk(dest) != Some(false)) {
@@ -361,7 +361,10 @@ impl Entry {
             let part = part_path(dest);
             let is_there = match kept {
                 Some(kept) => self.has_kept(&part, kept),
-                None => saved.on_disk(dest, self.rec.id, Look::Size) == OnDisk::There,
+                None => {
+                    (matches!(saved, Saved::Parts(_)) || self.may_have_kept(&part))
+                        && saved.on_disk(dest, self.rec.id, Look::Size) == OnDisk::There
+                }
             };
             Some(saved.downloaded() > 0 && is_there)
         };

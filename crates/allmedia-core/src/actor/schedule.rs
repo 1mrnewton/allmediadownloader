@@ -82,7 +82,9 @@ impl Left {
             Data::Gone => entry.has_made(&part),
             Data::Kept | Data::Useless => {
                 let saved = saved.as_ref();
-                is_own_part(entry.meta.part, saved, &part, Look::Size) && !entry.meta.released
+                (is_empty_file(&part) || entry.may_have_kept(&part))
+                    && is_own_part(entry.meta.part, saved, &part, Look::Size)
+                    && !entry.meta.released
             }
         };
         // The run has not got to the folder: that there is one says nothing

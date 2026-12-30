@@ -628,6 +628,64 @@ async fn one_of_two_that_know_the_same_partial_file_gives_it_up() {
     }
 }
 
+/// Its folder is out of reach, and another program loads the same link into the
+/// one that is there instead. That is no reason to give up what is in its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_away_is_waited_for_beside_the_file_of_another_program() {
+    let s = Setup::new("two-away", LONG).await;
+    let body = s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+    let gate = s.server.hold("/sh1.bin", MIB);
+    let first = s.add("/sh1.bin").await;
+    wait_for(&s.core, first, "some of it", |j| j.downloaded == MIB).await;
+    s.core.pause(first).await.unwrap();
+    wait_for(&s.core, first, "pause", is(JobState::Paused)).await;
+    let (downloads, away) = (s.dir.join("downloads"), s.dir.join("away"));
+    std::fs::rename(&downloads, &away).unwrap();
+    s.server.expire("/sh1.bin");
+    s.core.resume(first).await.unwrap();
+    wait_for_failure(&s.core, first).await;
+    assert_eq!(job(&s.core, first).await.details.out_of_reach, Some(MIB));
+    s.server.add_file("/sh1.bin", LONG, "\"sh1\"");
+
+    let next = s.server.hold("/sh1.bin", 3 * MIB);
+    gate.open();
+    let mut cfg = s.cfg.clone();
+    cfg.database = Some(s.dir.join("other.sqlite3"));
+    let other = Core::spawn(cfg).await.unwrap();
+    let link = s.server.url_for("/sh1.bin");
+    let second = other.add(AddRequest::new(link)).await.unwrap();
+    wait_for(&other, second, "more of it", |j| j.downloaded == 3 * MIB).await;
+    other.pause(second).await.unwrap();
+    wait_for(&other, second, "pause", is(JobState::Paused)).await;
+    for _ in 0..2 {
+        s.core.resume(first).await.unwrap();
+        expect_failure(&s.core, first, FailureKind::Disk).await;
+        let failed = job(&s.core, first).await;
+        assert_eq!(failed.downloaded, 0);
+        assert_eq!(failed.details.out_of_reach, Some(MIB));
+        assert_eq!(s.files(), ["sh1.bin.amdpart"]);
+    }
+    next.open();
+    other.resume(second).await.unwrap();
+    wait_for(&other, second, "completion", is(JobState::Completed)).await;
+    assert!(std::fs::read(s.path("sh1.bin")).unwrap() == *body);
+    other.shutdown().await.unwrap();
+
+    std::fs::remove_dir_all(&downloads).unwrap();
+    std::fs::rename(&away, &downloads).unwrap();
+    let before = s.server.state.range_log.lock().unwrap().len();
+    s.core.resume(first).await.unwrap();
+    s.completes(first).await;
+    assert!(std::fs::read(s.path("sh1.bin")).unwrap() == *body);
+    let asked = ranges_since(&s.server, before);
+    assert!(
+        asked.iter().all(|range| range_start(range) > 0),
+        "{asked:?}"
+    );
+    assert_eq!(s.files(), ["sh1.bin"]);
+    s.core.shutdown().await.unwrap();
+}
+
 /// A folder that comes from a backup, or was moved to another disk. A copy that
 /// has not kept the time can't be told from the file of another program.
 #[tokio::test(flavor = "multi_thread")]
