@@ -14,7 +14,7 @@
 use std::{
     borrow::Cow,
     ffi::OsString,
-    path::{self, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::Duration,
 };
@@ -34,6 +34,7 @@ use tracing::{info, warn};
 
 use crate::{
     browsers::Browsers,
+    open_links::{Wish, from_anywhere, read},
     quit::wait_for,
     refused::{Refused, why},
     startup::{Cause, Failure},
@@ -71,21 +72,6 @@ pub(crate) fn links(args: impl IntoIterator<Item = OsString>) -> Vec<Link> {
         .filter(|arg| !arg.is_empty())
         .map(|arg| Link::new(from_anywhere(arg)))
         .collect()
-}
-
-/// The path of a torrent file with its folder in front: the running app has
-/// another working folder than the terminal it was typed in.
-fn from_anywhere(arg: String) -> String {
-    let magnet = arg.get(..7);
-    let is_link =
-        arg.contains("://") || magnet.is_some_and(|start| start.eq_ignore_ascii_case("magnet:"));
-    if is_link || !is_torrent_file(Path::new(&arg)) {
-        return arg;
-    }
-    match path::absolute(&arg) {
-        Ok(path) => path.to_string_lossy().into_owned(),
-        Err(_) => arg,
-    }
 }
 
 /// Makes this process the app of the data folder, or gives `links` to the one
@@ -256,6 +242,8 @@ pub(crate) enum WindowTask {
     Show(Answer),
     /// Tell the user of these links that were not added.
     Tell(Refused),
+    /// Come forward and put one of these links into the link field.
+    Offer(Vec<String>),
     /// Ask the user about the cookies of the page of `site`, and answer once
     /// that is asked. `json` has them as the core reads them.
     TakeCookies {
@@ -353,7 +341,11 @@ async fn receive(
         match event {
             Some(Event::Request { request, answer }) => match request {
                 Request::Add { links } => {
-                    if let Some(refused) = add_for_another(&core, links, answer).await {
+                    let left = open_for_another(&core, links, answer).await;
+                    if !left.offered.is_empty() {
+                        let _ = window.send(WindowTask::Offer(left.offered));
+                    }
+                    if let Some(refused) = left.refused {
                         let _ = window.send(WindowTask::Tell(refused));
                     }
                 }
@@ -390,10 +382,19 @@ async fn receive(
     }
 }
 
-/// Adds the links that the core takes, and answers. The others are returned,
-/// for the window to tell the user of them. If there are only those, the
-/// answer says why, in the same words.
-async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) -> Option<Refused> {
+/// What the window has to do about links from outside, beside those that the
+/// core has taken.
+#[derive(Default)]
+pub(crate) struct Left {
+    /// For the link field.
+    pub(crate) offered: Vec<String>,
+    /// To tell the user of.
+    pub(crate) refused: Option<Refused>,
+}
+
+/// Does what the links ask for, and answers. If they are all refused, the
+/// answer says why, in the words that the user hears.
+async fn open_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) -> Left {
     // Those too broken for the core to see count as well.
     let left_out = answer.left_out().len();
     let of = links.len() + left_out;
@@ -403,7 +404,7 @@ async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) ->
         hosts = hosts(&links),
         "links from another process"
     );
-    let refused = try_each(core, links).await;
+    let (offered, refused) = open_each(core, links).await;
     let reasons = refused
         .iter()
         .map(|(index, text, e)| (*index, why(text, e)));
@@ -419,7 +420,46 @@ async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) ->
     if !waited {
         warn!("the other process left before it had its answer");
     }
-    refused
+    Left { offered, refused }
+}
+
+/// Does what these links ask for, which the system or the command line gave
+/// to this process.
+pub(crate) async fn open(core: &CoreHandle, links: Vec<Link>) -> Left {
+    let of = links.len();
+    info!(
+        links = of,
+        hosts = hosts(&links),
+        "links opened with the app"
+    );
+    let (offered, refused) = open_each(core, links).await;
+    let refused = tell_of(refused, 0, of);
+    Left { offered, refused }
+}
+
+/// Adds what is to be added. Returned are the links that are for the link
+/// field, and those that were refused.
+async fn open_each(core: &CoreHandle, links: Vec<Link>) -> (Vec<String>, Vec<NotAdded>) {
+    let (mut offered, mut refused) = (Vec::new(), Vec::new());
+    let (mut places, mut to_add) = (Vec::new(), Vec::new());
+    for (index, link) in links.into_iter().enumerate() {
+        match read(&link.url) {
+            Wish::Add(url) => {
+                places.push(index);
+                to_add.push(Link { url, ..link });
+            }
+            // From here on it is the user's, and nothing that came with it.
+            Wish::Offer(url) => offered.push(url),
+            Wish::Show => {}
+            Wish::Nothing(text) => {
+                refused.push((index, text, CoreError::InvalidUrl(String::new())));
+            }
+        }
+    }
+    let not_added = try_each(core, to_add).await.into_iter();
+    refused.extend(not_added.map(|(at, text, e)| (places[at], text, e)));
+    refused.sort_by_key(|(index, ..)| *index);
+    (offered, refused)
 }
 
 /// Adds the links that the core takes, and tells of the others.
@@ -500,7 +540,7 @@ fn tell_of(refused: Vec<NotAdded>, left_out: usize, of: usize) -> Option<Refused
 /// What the core is to do with a link of another process. Which of the link
 /// and its page is downloaded is for the core to decide.
 fn request_for(link: Link) -> AddRequest {
-    // From another process, or typed. See `from_anywhere`.
+    // From outside, or typed. See `from_anywhere`.
     let file = Path::new(&link.url);
     if file.is_absolute() && is_torrent_file(file) {
         return request_for_file(file.to_owned());
@@ -651,6 +691,7 @@ mod tests {
         match tasks.blocking_recv() {
             Some(WindowTask::Show(answer)) => assert!(answer.accept()),
             Some(WindowTask::Tell(_)) => panic!("links were refused"),
+            Some(WindowTask::Offer(_)) => panic!("links were offered"),
             Some(WindowTask::TakeCookies { .. }) => panic!("cookies came"),
             None => panic!("nobody has asked"),
         }
@@ -877,7 +918,7 @@ mod tests {
                             asked += 1;
                             drop(answer);
                         }
-                        Ok(WindowTask::Tell(_) | WindowTask::TakeCookies { .. }) => {}
+                        Ok(_) => {}
                         Err(_) => thread::sleep(Duration::from_millis(5)),
                     }
                 }
