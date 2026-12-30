@@ -42,6 +42,8 @@ impl CookieTable {
         cx: &mut Context<SettingsView>,
     ) -> Self {
         let importer = cx.new(|_| Importer::new(saved.clone(), Place::Settings));
+        // Some may have expired since the app started.
+        saved.update(cx, Cookies::read);
         let events = [
             cx.observe(&saved, |_, _, cx| cx.notify()),
             // Its dialog comes and goes.
@@ -260,6 +262,7 @@ fn row([site, from, added]: [String; 3], has_expired: bool, gap: f32, t: &Theme)
         // They are not sent any more, and the site has to be imported again.
         .children(has_expired.then(|| {
             div()
+                .debug_selector(|| "expired".into())
                 .flex_none()
                 .text(TEXT_SM)
                 .text_color(t.state_warning)

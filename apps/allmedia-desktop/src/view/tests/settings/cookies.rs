@@ -1,6 +1,8 @@
 //! The saved cookies in the settings: their table, how they get into it and
 //! how they leave it. The files are made here, and so is what is in them.
 
+use allmedia_core::CookiesFrom;
+
 use super::*;
 use crate::{
     cookies::tests::{PAST, write},
@@ -122,9 +124,19 @@ fn one_site_of_three_is_taken_and_is_there_after_a_restart(cx: &mut TestAppConte
 
     let ground = desk.quit();
     let mut desk = begin(ground, cx);
-    let pane = desk.open_at(Row::Cookies);
+    let mut pane = desk.open_at(Row::Cookies);
     desk.until_sites(&["two.example"]);
     assert_eq!(pane.cookies(), [row]);
+
+    // The list is as of when the settings are opened.
+    assert!(pane.cx.debug_bounds("expired").is_none());
+    pane.close();
+    let old = cookies_txt(&desk.data(), "old.txt", &[("old.example", PAST)]);
+    let old = CookiesFrom::File(old);
+    wait(desk.screen.core().import_cookies(old, "old.example")).unwrap();
+    let mut pane = desk.open_at(Row::Cookies);
+    desk.until_sites(&["old.example", "two.example"]);
+    assert!(pane.cx.debug_bounds("expired").is_some());
 }
 
 #[gpui::test]

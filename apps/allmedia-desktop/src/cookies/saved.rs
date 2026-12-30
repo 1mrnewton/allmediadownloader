@@ -49,8 +49,9 @@ impl Cookies {
         sites.any(|saved| saved.site == site)
     }
 
-    /// Asks the core. An answer to an earlier question counts no more.
-    fn read(&mut self, cx: &mut Context<Self>) {
+    /// Asks the core, which also knows what has expired since. An answer to an
+    /// earlier question counts no more.
+    pub(crate) fn read(&mut self, cx: &mut Context<Self>) {
         let core = self.core.clone();
         self.reading = Some(cx.spawn(async move |this, cx| {
             let read = core.cookie_sites().await;
