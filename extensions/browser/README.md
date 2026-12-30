@@ -89,8 +89,8 @@ Without a `kind`, as from the first builds of this extension, the app takes a
 link with a page and no page title for a `download` and every other one for
 `caught`.
 
-`from` is the browser (`chrome`, `edge`, `firefox`, or `other` for any other,
-such as Brave or Opera) and the version in this extension's manifest. The app
+`from` is the browser (`chrome`, `edge`, `chromium`, `firefox`, or `other` for
+any other, such as Brave or Opera) and the version in this extension's manifest. The app
 keeps when it last heard from each. So that it does, the extension sends a
 ping when the browser starts, when it was installed or updated, and when the
 popup opens, and never by a timer. A ping does not start the app, so an app
@@ -396,7 +396,8 @@ Read on 2026-12-25.
   The manifest does not name it yet.
 - The names of the browsers, read on 2026-12-30: Microsoft on
   [detecting Edge](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/user-agent-guidance),
-  MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands)
+  MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands),
+  the [made-up brand](https://wicg.github.io/ua-client-hints/#create-arbitrary-brand-section)
   and [user agents](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Browser_detection_using_the_user_agent).
   When an extension hears that the browser starts:
   [onStartup](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup).

@@ -8,21 +8,35 @@
  * https://learn.microsoft.com/en-us/microsoft-edge/web-platform/user-agent-guidance
  * "Google Chrome" is from
  * https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands
- * Others made from Chromium have a name of their own beside "Chromium".
+ * Others made from Chromium have a name of their own beside "Chromium", and
+ * Chromium itself has none.
  */
 const BRANDS = { "Microsoft Edge": "edge", "Google Chrome": "chrome" };
 
 /**
- * "chrome", "edge", "firefox" or "other". Firefox has no `userAgentData`, so
- * there the user agent has to tell, by the tokens in
+ * One brand is made up, so that no site goes by a list that never changes:
+ * "Not_A Brand" with two signs that change as well. The rule is in
+ * https://wicg.github.io/ua-client-hints/#create-arbitrary-brand-section
+ */
+const MADE_UP = /^\s*Not[^a-z]A[^a-z]Brand$/i;
+
+/**
+ * "chrome", "edge", "chromium", "firefox" or "other". Firefox has no
+ * `userAgentData`, so there the user agent has to tell, by the tokens in
  * https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Browser_detection_using_the_user_agent
  * and, for Edge, on Microsoft's page.
  */
 export function browserName({ userAgentData, userAgent = "" }) {
   const brands = userAgentData?.brands?.map(({ brand }) => brand) ?? [];
-  if (brands.length) return BRANDS[brands.find((brand) => Object.hasOwn(BRANDS, brand))] ?? "other";
+  if (brands.length) {
+    const known = brands.find((brand) => Object.hasOwn(BRANDS, brand));
+    if (known) return BRANDS[known];
+    const real = brands.filter((brand) => !MADE_UP.test(brand));
+    return real.length && real.every((brand) => brand === "Chromium") ? "chromium" : "other";
+  }
   if (/\bFirefox\//.test(userAgent) && !/\bSeamonkey\//i.test(userAgent)) return "firefox";
   if (/\bEdg\//.test(userAgent)) return "edge";
-  if (/\bChrome\//.test(userAgent) && !/\b(Chromium|Edg\w*|OPR)\//.test(userAgent)) return "chrome";
-  return "other";
+  if (/\b(Edg\w*|OPR)\//.test(userAgent)) return "other";
+  if (/\bChromium\//.test(userAgent)) return "chromium";
+  return /\bChrome\//.test(userAgent) ? "chrome" : "other";
 }

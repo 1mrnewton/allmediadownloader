@@ -130,9 +130,9 @@ app     {"reply":"accepted"}
   by it: `caught` while a player of the page loaded it, `chosen` by the user on
   the page, or a `download` that the browser had begun.
 - Every request can have a `from`: the browser extension that sent it, with the
-  browser it runs in (`chrome`, `edge`, `firefox` or `other`) and its own
-  version, at most 32 digits and dots. The app hears of it as `Event::Heard`,
-  after a ping too. The listener hands it on without waiting: an app that does
+  browser it runs in (`chrome`, `edge`, `chromium`, `firefox` or `other`) and
+  its own version, at most 32 digits and dots. The app hears of it as
+  `Event::Heard`, after a ping too. The listener hands it on without waiting: an app that does
   not keep up misses it, and the client gets its reply all the same. In Rust it
   goes out with `Client::send_from`.
 - A `kind` or `from` that is not understood counts as left out. It never costs

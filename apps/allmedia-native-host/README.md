@@ -64,10 +64,10 @@ To the extension:
   `download`. The extension's README has what each means. Any other word, and
   anything that is no word, counts as no kind: then the app goes by what else
   it knows of the link, as it did before there were kinds.
-- `from` says which browser the extension runs in (`chrome`, `edge`, `firefox`
-  or `other`) and the extension's own version: digits and dots, at most 32 of
-  them. The app keeps it with the time. One that is anything else is dropped
-  whole, and never costs the message. It goes on with a ping as well, if the
+- `from` says which browser the extension runs in (`chrome`, `edge`, `chromium`,
+  `firefox` or `other`) and the extension's own version: digits and dots, at
+  most 32 of them. The app keeps it with the time. One that is anything else is
+  dropped whole, and never costs the message. It goes on with a ping as well, if the
   app runs.
 - `left_out` has the links that the app did not take while it took the others,
   each by its place in the message, the first being 1, and why. Sending the
