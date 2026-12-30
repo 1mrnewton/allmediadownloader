@@ -59,8 +59,10 @@ the file with its frames.
   newer half where it cannot be renamed.
 - Two processes may write to one file. Neither cuts into the other's lines,
   and each follows when the other moves the file aside.
-- On Unix only the owner can read the file, whatever its rights were before.
-  On Windows it has the rights of its folder.
+- On Unix only the owner can read the file and the older one beside it,
+  whatever their rights were before. A folder that is made for them is open to
+  the owner only; one that is there keeps its rights. On Windows all of them
+  have the rights of the folder they are in.
 - Spans are accepted and not written.
 
 ## No secrets
@@ -210,7 +212,8 @@ that was marked keeps its file, so `path` still leads there.
   report as well, from where it started, and that one says that the app went on.
 - On a full disk there are no reports, and no empty files either. If there was
   room for its start, a report without its end is shown as it is.
-- A report is about 50 KiB at most. On Unix only the owner can read it.
+- A report is about 50 KiB at most. On Unix only the owner can read it, and
+  the folder, if it is made here, is open to nobody else.
 - `unseen` passes over what is damaged or not ours. `mark_seen` renames the
   file, from `crash-…-new.txt` to `crash-….txt`.
 - `issue_url` makes a link of at most 3500 characters (2000 on Windows),
