@@ -416,6 +416,130 @@ async fn one_that_has_ended_waits_for_the_user_with_a_higher_limit_too() {
     }
 }
 
+/// A torrent that has sent half of itself, as far as the general limit lets
+/// it, and is about to end: it has said goodbye to its tracker, and waits for
+/// the answer. That takes three seconds, for there is none. If the machine is
+/// too busy to do anything in that time, it has ended, and all that is tried
+/// here is to be the same.
+struct Ending {
+    dir: TestDir,
+    seeder: Seeder,
+    taker: CoreHandle,
+    _tracker: Tracker,
+}
+
+impl Ending {
+    async fn new(name: &str) -> Self {
+        let dir = temp_dir(name);
+        let tracker = Tracker::new().await;
+        tracker.is_silent_at_the_end();
+        let files = [("a", 600 * KIB), ("b", 400 * KIB)];
+        let torrent = Torrent::new("Ending", &files, &[&tracker.link]);
+        let seeder = Seeder::new(&dir, &torrent).await;
+        let change = Change::SeedRatio(ratio(5).ratio);
+        seeder.core.change_setting(change).await.unwrap();
+        let taker = taker(&dir).await;
+        get(&taker, &torrent, seeder.address, &[0]).await;
+        tracker.hears_goodbye_of(seeder.address).await;
+        let is_idle = |j: &JobView| facts(j).stage == TorrentStage::Idle;
+        wait_for(&seeder.core, seeder.id, "its goodbye", is_idle).await;
+        Self {
+            dir,
+            seeder,
+            taker,
+            _tracker: tracker,
+        }
+    }
+
+    /// It ends by the limit that it had reached, and stays so until somebody
+    /// resumes it.
+    async fn ends_by_its_ratio(self) {
+        let (core, id) = (&self.seeder.core, self.seeder.id);
+        let over = wait_for(core, id, "an end", has_ended).await;
+        assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
+        assert_eq!(facts(&over).stage, TorrentStage::Idle);
+        core.resume(id).await.unwrap();
+        let sends = |j: &JobView| facts(j).is_seeding();
+        wait_for(core, id, "it to send again", sends).await;
+        for core in [&self.taker, core] {
+            core.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// More than it has sent, or longer than it was there.
+fn far_higher() -> SeedLimit {
+    SeedLimit {
+        time: TimeLimit {
+            on: true,
+            minutes: 600,
+        },
+        ..ratio(20)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_limit_that_comes_during_the_end_is_too_late() {
+    let ending = Ending::new("torrent-limit-late-own").await;
+    let (core, id) = (&ending.seeder.core, ending.seeder.id);
+    let limits = seeding(ratio(20));
+    core.set_torrent_limits(id, limits).await.unwrap();
+    assert_eq!(details(core, id).await.limits, limits);
+    ending.ends_by_its_ratio().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_general_limit_that_comes_during_the_end_is_too_late() {
+    let ending = Ending::new("torrent-limit-late-general").await;
+    let higher = far_higher();
+    let core = &ending.seeder.core;
+    for change in [
+        Change::SeedRatio(higher.ratio),
+        Change::SeedTime(higher.time),
+    ] {
+        core.change_setting(change).await.unwrap();
+    }
+    ending.ends_by_its_ratio().await;
+}
+
+/// The next start of the app does not send again without being asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_that_ends_together_with_the_app_has_ended() {
+    let ending = Ending::new("torrent-limit-late-quit").await;
+    let (core, id) = (&ending.seeder.core, ending.seeder.id);
+    let limits = seeding(far_higher());
+    core.set_torrent_limits(id, limits).await.unwrap();
+    core.shutdown().await.unwrap();
+
+    let core = Core::spawn(torrent_config(&ending.dir.join("seeder")));
+    let core = core.await.unwrap();
+    let ended = job(&core, id).await;
+    assert_eq!(facts(&ended).seeding_end, Some(SeedingEnd::Ratio));
+    assert_eq!(details(&core, id).await.limits, limits);
+    for core in [&ending.taker, &core] {
+        core.shutdown().await.unwrap();
+    }
+}
+
+/// The user stops it at that moment, and wants it to go on after all.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_is_resumed_during_the_end_goes_on() {
+    let ending = Ending::new("torrent-limit-late-resume").await;
+    let (core, id) = (&ending.seeder.core, ending.seeder.id);
+    let limits = seeding(far_higher());
+    core.set_torrent_limits(id, limits).await.unwrap();
+    // Not if it has ended already.
+    let _ = core.pause(id).await;
+    core.resume(id).await.unwrap();
+    let sends = |j: &JobView| facts(j).is_seeding();
+    let sends = wait_for(core, id, "it to send again", sends).await;
+    assert_eq!(facts(&sends).seeding_end, None);
+    assert_eq!(details(core, id).await.limits, limits);
+    for core in [&ending.taker, core] {
+        core.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_limits_are_there_after_a_restart() {
     let dir = temp_dir("torrent-limit-restart");

@@ -1395,8 +1395,11 @@ impl Actor {
         } else if entry.rec.state == JobState::Completed {
             let torrent = entry.meta.torrent.as_mut();
             let is_on = torrent.as_ref().is_some_and(|t| t.seeding == Seeding::On);
+            // It was stopped, and is to go on after all. If it has given
+            // enough, the next run finds that out.
+            let is_again = live.is_some_and(|live| live.again);
             match end {
-                End::Over(end) if is_on => {
+                End::Over(end) if is_on && !is_again => {
                     info!(%id, ?end, "the torrent has stopped sending");
                     if let Some(torrent) = torrent {
                         torrent.seeding = Seeding::Over(end);
@@ -1415,7 +1418,7 @@ impl Actor {
                 }
                 _ => {
                     self.save_meta(id).await;
-                    if is_on && !is_ending && live.is_some_and(|live| live.again) {
+                    if is_on && is_again && !is_ending {
                         self.send(id).await;
                     }
                     self.announce(id);

@@ -24,7 +24,8 @@ use allmedia_torrent::{
     peer::Bitfield,
     picker::Priority,
     session::{
-        DetailsSearch, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState, storage_state,
+        DetailsSearch, Enough, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState,
+        storage_state,
     },
     storage::{DiskStorage, Note, Owners, Storage},
 };
@@ -249,7 +250,6 @@ pub(crate) struct Files {
 struct Joined {
     handle: TorrentHandle,
     storage: Arc<DiskStorage>,
-    limit: SeedLimit,
 }
 
 /// Why a run ends before the torrent has begun.
@@ -423,11 +423,7 @@ impl TorrentTask {
             }
         };
         self.tell(Step::Joined(handle.clone(), true));
-        Ok(Joined {
-            handle,
-            storage,
-            limit: plan.limit,
-        })
+        Ok(Joined { handle, storage })
     }
 
     /// Asks peers what is behind the magnet link.
@@ -625,11 +621,7 @@ impl TorrentTask {
 
     /// Goes with the torrent until it stops, or is stopped.
     async fn mind(&mut self, joined: Joined) -> (End, Numbers) {
-        let Joined {
-            handle,
-            storage,
-            mut limit,
-        } = joined;
+        let Joined { handle, storage } = joined;
         let mut watch = Watch::new(self.hub.config().no_peers_after);
         let mut saver = Saver {
             kept: self.hub.kept.clone(),
@@ -643,16 +635,15 @@ impl TorrentTask {
         let mut is_complete = false;
         let mut saved = Instant::now();
         let mut tick = ticks();
-        let end = loop {
+        let mut end = loop {
             tokio::select! {
                 () = raised(&mut self.stop) => break End::Stopped,
                 Some(order) = self.orders.recv() => match order {
                     Order::Sequential(is_sequential) => {
                         let _ = handle.set_sequential(is_sequential).await;
                     }
-                    Order::Limit(new) => {
-                        limit = new;
-                        let _ = handle.set_seed_limit(new).await;
+                    Order::Limit(limit) => {
+                        let _ = handle.set_seed_limit(limit).await;
                     }
                     Order::UploadSlots(slots) => {
                         let _ = handle.set_upload_slots(slots).await;
@@ -681,8 +672,8 @@ impl TorrentTask {
                     Err(e) => break End::Failed(failures::of_session(&e)),
                 },
                 ended = handle.wait(), if is_complete => break match ended {
-                    Ok(()) => reached(limit, &handle).map_or(End::Stopped, End::Over),
-                    Err(Error::Stopped) => End::Stopped,
+                    // Which limit it was is asked below.
+                    Ok(()) | Err(Error::Stopped) => End::Stopped,
                     Err(e) => {
                         warn!(id = %self.id, "the torrent stopped sending: {e}");
                         End::Over(match failures::is_files_gone(&e) {
@@ -717,6 +708,17 @@ impl TorrentTask {
             && let Err(failure) = self.complete(&handle, &storage).await
         {
             return (End::Failed(failure), Numbers::of(&handle.stats()));
+        }
+        // The session alone knows this. The limit may be another one by now,
+        // and somebody may have stopped the torrent while it ended: it says
+        // goodbye to its trackers for a few seconds.
+        if end == End::Stopped
+            && let Some(enough) = handle.stats().enough
+        {
+            end = End::Over(match enough {
+                Enough::Ratio => SeedingEnd::Ratio,
+                Enough::Time => SeedingEnd::Time,
+            });
         }
         (end, Numbers::of(&handle.stats()))
     }
@@ -837,17 +839,6 @@ fn past(plan: &Plan, info_hash: InfoHash, resume: &[u8], origins: Origins, proof
         proofs,
         saved: storage_state(resume, info_hash).unwrap_or(resume.to_vec()),
         is_last: !plan.was_cut_off,
-    }
-}
-
-/// Which limit has stopped a torrent, if it was one.
-fn reached(limit: SeedLimit, handle: &TorrentHandle) -> Option<SeedingEnd> {
-    let stats = handle.stats();
-    let enough = |ratio: f64| stats.total_uploaded as f64 >= ratio * stats.bytes_have as f64;
-    match limit {
-        limit if limit.ratio.is_some_and(enough) => Some(SeedingEnd::Ratio),
-        limit if limit.time.is_some() => Some(SeedingEnd::Time),
-        _ => None,
     }
 }
 

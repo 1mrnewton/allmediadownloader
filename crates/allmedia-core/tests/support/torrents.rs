@@ -4,7 +4,10 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,9 +19,10 @@ use allmedia_torrent::{Info, InfoHash, Metainfo, bencode::Item};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::watch,
 };
 
-use super::{KIB, config, is, wait_for};
+use super::{KIB, LONGEST_WAIT, config, is, wait_for};
 
 pub(crate) const PIECE: usize = 32 * KIB;
 
@@ -276,6 +280,10 @@ pub(crate) fn files_in(folder: &Path) -> Vec<String> {
 pub(crate) struct Tracker {
     pub(crate) link: String,
     answer: Arc<Mutex<Vec<u8>>>,
+    /// Whoever says goodbye is left waiting for the answer.
+    is_silent_at_the_end: Arc<AtomicBool>,
+    /// The ports of those that have said goodbye.
+    goodbyes: watch::Receiver<Vec<u16>>,
 }
 
 impl Tracker {
@@ -284,12 +292,28 @@ impl Tracker {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let link = format!("http://{}/announce", listener.local_addr().unwrap());
         let answer = Arc::new(Mutex::new(b"d8:intervali60e5:peers0:e".to_vec()));
-        let answers = answer.clone();
+        let is_silent_at_the_end = Arc::new(AtomicBool::new(false));
+        let (goodbye, goodbyes) = watch::channel(Vec::new());
+        let (answers, is_silent) = (answer.clone(), is_silent_at_the_end.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let answer = answers.lock().unwrap().clone();
+                let (goodbye, is_silent) = (goodbye.clone(), is_silent.clone());
                 tokio::spawn(async move {
-                    let _ = stream.read(&mut [0; 4096]).await;
+                    let mut request = [0; 4096];
+                    let length = stream.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..length]);
+                    if request.contains("event=stopped") {
+                        let port = request.split(['?', '&', ' ']);
+                        let port = port.filter_map(|part| part.strip_prefix("port="));
+                        let ports = port.map(|port| port.parse::<u16>().unwrap());
+                        goodbye.send_modify(|goodbyes| goodbyes.extend(ports));
+                        if is_silent.load(Ordering::Relaxed) {
+                            // Until the other side has had enough of it.
+                            let _ = stream.read(&mut [0; 1]).await;
+                            return;
+                        }
+                    }
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         answer.len()
@@ -299,7 +323,25 @@ impl Tracker {
                 });
             }
         });
-        Self { link, answer }
+        Self {
+            link,
+            answer,
+            is_silent_at_the_end,
+            goodbyes,
+        }
+    }
+
+    /// Who says goodbye gets no answer from now on.
+    pub(crate) fn is_silent_at_the_end(&self) {
+        self.is_silent_at_the_end.store(true, Ordering::Relaxed);
+    }
+
+    /// Waits until this one says goodbye.
+    pub(crate) async fn hears_goodbye_of(&self, peer: SocketAddr) {
+        let mut goodbyes = self.goodbyes.clone();
+        let heard = goodbyes.wait_for(|ports| ports.contains(&peer.port()));
+        let heard = tokio::time::timeout(LONGEST_WAIT, heard).await;
+        heard.expect("it says goodbye").unwrap();
     }
 
     pub(crate) fn names(&self, peer: SocketAddr) {

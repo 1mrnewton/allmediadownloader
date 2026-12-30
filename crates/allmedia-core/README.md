@@ -137,7 +137,8 @@ runs.
 - **The seeding limit takes the place of the general one**, ratio and time
   together, and may be higher or lower. A torrent that sends and has reached it
   ends. One that has ended stays so when it gets a higher one, until the user
-  resumes it; then it goes on as far as that. A limit that it has reached when it
+  resumes it; then it goes on as far as that. The same holds in the few seconds
+  in which it says goodbye to its trackers. A limit that it has reached when it
   is resumed is switched off for this torrent.
 - **`CoreHandle::torrent` tells both**: `TorrentDetails::limits` is what is set
   for this torrent alone, `None` where nothing is, and `TorrentDetails::in_force`
