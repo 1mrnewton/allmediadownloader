@@ -2,7 +2,7 @@
 
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
@@ -19,9 +19,12 @@ pub(crate) struct CappedFile {
 impl CappedFile {
     pub(crate) fn open(path: &Path, max_size: u64) -> io::Result<Self> {
         if let Some(folder) = path.parent() {
-            fs::create_dir_all(folder)?;
+            make_folder(folder)?;
         }
         let mut file = open_or_make(path)?;
+        // Moved aside by a version of the app that let others read the log.
+        #[cfg(unix)]
+        close_to_others(&older(path));
         // A full disk is what cuts a line short, and it may be full still.
         // That is no reason to go without a log: the next line tries again.
         let ready = end_last_line(&mut file).is_ok();
@@ -72,7 +75,7 @@ impl CappedFile {
         if let Some(folder) = self.path.parent() {
             // Only the log's own folder. If more is missing, the data folder
             // is gone, and making an empty one would hide that.
-            let _ = fs::create_dir(folder);
+            let _ = folder_for_owner_only().create(folder);
         }
         append_to(&self.path)
     }
@@ -103,7 +106,7 @@ fn open_or_make(path: &Path) -> io::Result<File> {
     options.create(true).append(true).read(true);
     let file = for_owner_only(&mut options).open(path)?;
     #[cfg(unix)]
-    close_to_others(&file);
+    close_to_others(path);
     Ok(file)
 }
 
@@ -136,17 +139,39 @@ pub(crate) fn for_owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
     options
 }
 
+/// Makes a folder that nobody but its owner can open. On Windows it has the
+/// rights of the one it is in.
+pub(crate) fn folder_for_owner_only() -> DirBuilder {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+}
+
+/// Makes `folder` for its owner only, if there is none. The folders above it
+/// are made as the system makes them. One that is there stays as it is: the
+/// user may have let somebody in.
+pub(crate) fn make_folder(folder: &Path) -> io::Result<()> {
+    if let Some(above) = folder.parent() {
+        fs::create_dir_all(above)?;
+    }
+    match folder_for_owner_only().create(folder) {
+        Err(_) if folder.is_dir() => Ok(()),
+        made => made,
+    }
+}
+
 /// For a file that was there before with other rights. If it cannot be done
 /// (the file is somebody else's), a log is still better than none.
 #[cfg(unix)]
-fn close_to_others(file: &File) {
+fn close_to_others(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
-    let open = file
-        .metadata()
-        .is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+    // Not a folder that is in the way of the file.
+    let open = fs::metadata(path)
+        .is_ok_and(|about| about.is_file() && about.permissions().mode() & 0o077 != 0);
     if open {
-        let _ = file.set_permissions(fs::Permissions::from_mode(OWNER_ONLY));
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(OWNER_ONLY));
     }
 }
 
@@ -266,8 +291,10 @@ mod tests {
         let folder = Folder::new("blocked");
         let path = folder.path().join("test.log");
         // A folder stands where the older file would go.
-        fs::create_dir_all(older(&path).join("in the way")).unwrap();
+        let in_the_way = older(&path).join("in the way");
+        fs::create_dir_all(&in_the_way).unwrap();
         let mut log = CappedFile::open(&path, 100).unwrap();
+        assert!(in_the_way.is_dir(), "it can still be opened");
         let line = |n: usize| format!("line {n:04}\n");
         // The last line is one that makes room first.
         for n in 0..51 {
@@ -329,9 +356,40 @@ mod tests {
         log.write("line two\n");
         assert_eq!((mode(&path), mode(&older(&path))), (0o600, 0o600));
 
-        // A file that others could read until now is closed to them.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        // Files that others could read until now are closed to them.
+        for path in [&path, &older(&path)] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         CappedFile::open(&path, 10).unwrap();
-        assert_eq!(mode(&path), 0o600);
+        assert_eq!((mode(&path), mode(&older(&path))), (0o600, 0o600));
+        assert_eq!(read(&older(&path)), "line one\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_made_for_the_file_is_for_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = Folder::new("owner-folder");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        // Made as the system makes a folder.
+        let control = folder.path().join("control");
+        fs::create_dir(&control).unwrap();
+
+        let above = folder.path().join("above");
+        let logs = above.join("logs");
+        let path = logs.join("test.log");
+        let mut log = CappedFile::open(&path, 1000).unwrap();
+        assert_eq!((mode(&logs), mode(&above)), (0o700, mode(&control)));
+
+        // One that is there stays as it is.
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o755)).unwrap();
+        CappedFile::open(&path, 1000).unwrap();
+        assert_eq!(mode(&logs), 0o755);
+
+        // Deleted while the app runs.
+        fs::remove_dir_all(&logs).unwrap();
+        log.write("line\n");
+        assert_eq!((mode(&logs), mode(&path)), (0o700, 0o600));
     }
 }

@@ -44,7 +44,7 @@ use std::{
 pub use report::{Report, unseen};
 
 use crate::{
-    file::{for_owner_only, newest_lines},
+    file::{folder_for_owner_only, for_owner_only, make_folder, newest_lines},
     line::{cut, one_line},
 };
 use marker::Marker;
@@ -198,7 +198,7 @@ impl Run {
             // Somebody cleaned up while the app was running. Only this folder
             // is ours to make: the one it is in may be on a disk that was
             // taken out. Another thread may have made it a moment ago.
-            let _ = fs::create_dir(&self.folder);
+            let _ = folder_for_owner_only().create(&self.folder);
             options.open(&path)
         })?;
         if let Err(e) = file.write_all(start.as_bytes()) {
@@ -263,7 +263,7 @@ pub fn install(folder: impl Into<PathBuf>, about: About) -> Installed {
     let folder = folder.into();
     // The app may change its current folder.
     let folder = path::absolute(&folder).unwrap_or(folder);
-    let _ = fs::create_dir_all(&folder);
+    let _ = make_folder(&folder);
     let crashed = marker::left_behind(&folder);
     let last_run = last_run(&folder, &crashed);
     report::remove_old(&folder, &crashed);
