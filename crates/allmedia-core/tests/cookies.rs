@@ -432,6 +432,78 @@ async fn of_two_parts_only_the_one_that_was_refused_counts() {
     log_hides();
 }
 
+/// The pieces of a stream are refused, first and after every fresh look at the
+/// page: that is no link that has run out, and the failure knows who said so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_a_streams_server_refuses_is_named() {
+    LazyLock::force(&LOG);
+    for (saved, status, page_goes_too, is_tried) in [
+        ("localhost", 403, false, true),
+        ("localhost", 401, false, true),
+        ("127.0.0.1", 403, false, false),
+        // The link of a playlist is its own page.
+        ("localhost", 403, true, true),
+        ("127.0.0.1", 403, true, false),
+    ] {
+        // Answers no piece, and no playlist either after the first piece was
+        // asked for.
+        let cookies = Arc::<Mutex<Vec<bool>>>::default();
+        let got = cookies.clone();
+        let own = answering(move |request| {
+            let path = request.split(' ').nth(1).unwrap();
+            let mut got = got.lock().unwrap();
+            let answer = match path {
+                "/watch/clip" => (200, "/list.m3u8".into()),
+                "/list.m3u8" if !page_goes_too || got.is_empty() => {
+                    let (_, host) = request.split_once("127.0.0.1:").unwrap();
+                    let port = host.split("\r\n").next().unwrap();
+                    let list = format!(
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n\
+                         http://localhost:{port}/piece\n#EXT-X-ENDLIST\n"
+                    );
+                    (200, list)
+                }
+                "/list.m3u8" => (status, "sign in".into()),
+                _ => {
+                    got.push(request.to_lowercase().contains("\r\ncookie:"));
+                    (status, "sign in".into())
+                }
+            };
+            std::future::ready(answer)
+        })
+        .await;
+
+        let what = format!("cookies for {saved}, {status}, page goes too: {page_goes_too}");
+        let dir = temp_dir(&format!("cookies-pieces-{saved}-{status}-{page_goes_too}"));
+        let mut cfg = config(&dir);
+        cfg.extractors = members();
+        let core = Core::spawn(cfg).await.unwrap();
+        let file = cookies_txt(&dir, "c.txt", &[(saved, "sid", "saved")]);
+        import(&core, &file, saved).await;
+        let path = if page_goes_too {
+            "list.m3u8"
+        } else {
+            "watch/clip"
+        };
+        let link = AddRequest::new(format!("{own}/{path}"));
+        let id = core.add(link).await.unwrap();
+        expect_failure(&core, id, FailureKind::LinkExpired).await;
+        let facts = job(&core, id).await.details.facts;
+        assert_eq!(
+            (facts.status, facts.cookies_sent),
+            (Some(status), is_tried),
+            "{what}"
+        );
+        let got = cookies.lock().unwrap().clone();
+        assert!(got.iter().all(|got| *got == is_tried), "{what}: {got:?}");
+        // A fresh link was asked for as ever, and each time there was one.
+        let tries = if page_goes_too { 1 } else { 4 };
+        assert_eq!(got.len(), tries, "{what}");
+        core.shutdown().await.unwrap();
+    }
+    log_hides();
+}
+
 /// What the extension sends goes the same way.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_extension_can_hand_them_over() {

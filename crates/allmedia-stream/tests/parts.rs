@@ -133,6 +133,7 @@ async fn stopped_at(server: &Server, folder: &Path, bytes: u64) -> Progress {
         progress: Some(ProgressFn::new({
             let last = Arc::clone(&last);
             move |progress| {
+                assert!(progress.kept <= progress.bytes, "{progress:?}");
                 *last.lock().unwrap() = progress;
                 if progress.bytes >= bytes {
                     cancel.cancel();
@@ -279,6 +280,67 @@ async fn a_piece_that_changed_in_the_meantime_starts_again() {
         assert!(read(&fetched) == sent, "{name}");
         std::fs::remove_dir_all(&folder).unwrap();
     }
+}
+
+/// A stream of one piece, from a server that sends the whole of it cut off at
+/// 700,000 bytes with these headers, and from then on parts of `later` without
+/// a word about what file that is. It takes no notice of `If-Range`. Returns
+/// what the second fetch made of it, and the ranges it asked for.
+async fn joined_with(
+    name: &str,
+    first: Vec<u8>,
+    says: &'static [(&'static str, &'static str)],
+    later: Vec<u8>,
+) -> (Vec<u8>, Vec<Option<(usize, usize)>>) {
+    const TEXT: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg-0.ts\n#EXT-X-ENDLIST\n";
+    let folder = support::folder(name);
+    let old = Server::start(move |request| {
+        if request.path().ends_with(".m3u8") {
+            return support::playlist(TEXT);
+        }
+        let reply = Reply::ok(first.clone()).header("Accept-Ranges", "bytes");
+        let says = says.iter();
+        let reply = says.fold(reply, |reply, (name, value)| reply.header(name, value));
+        reply.cut_at(700_000).linger(FOREVER)
+    })
+    .await;
+    let last = stopped_at(&old, &folder, 700_000).await;
+    assert_eq!(last.bytes, 700_000);
+    let new = Server::start(move |request| {
+        if request.path().ends_with(".m3u8") {
+            return support::playlist(TEXT);
+        }
+        Reply::file(request, &later)
+    })
+    .await;
+    let fetched = whole(&new, &folder).await;
+    let asked = pieces_asked(&new).iter().map(Request::range).collect();
+    let made = read(&fetched).remove(0);
+    std::fs::remove_dir_all(&folder).unwrap();
+    (made, asked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_files_are_never_joined_by_a_server_that_does_not_know_if_range() {
+    let (old, other) = (bytes(1, 1_000_000), bytes(2, 1_000_000));
+    let longer = bytes(3, 1_500_000);
+    let rest = Some((700_000, 999_999));
+    let tag: &[_] = &[("ETag", "\"old\"")];
+    let date: &[_] = &[("Last-Modified", DATE)];
+    // The size alone tells.
+    for (says, name) in [(tag, "longer-tag"), (date, "longer-date")] {
+        let (made, asked) = joined_with(name, old.clone(), says, longer.clone()).await;
+        assert!(made == longer, "{name}");
+        assert_eq!(asked, [rest, None], "{name}");
+    }
+    // An answer without the tag that the server has for the file.
+    let (made, asked) = joined_with("no-tag", old.clone(), tag, other.clone()).await;
+    assert!(made == other);
+    assert_eq!(asked, [rest, None]);
+    // The date may be left out: the size has to do.
+    let (made, asked) = joined_with("no-date", old.clone(), date, old.clone()).await;
+    assert!(made == old);
+    assert_eq!(asked, [rest]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -482,4 +544,47 @@ async fn a_fetch_that_has_next_to_nothing_leaves_nothing() {
     assert!(!folder.exists());
     assert_eq!(kept(&folder).unwrap(), Kept::default());
     std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// Each run brings 40 KiB of each of the three pieces, as at a slow limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_short_runs_lose_nothing() {
+    const STEP: usize = 40 * 1024;
+    let folder = support::folder("short-runs");
+    let share = Arc::new(AtomicUsize::new(STEP));
+    let server = server(Kind::Tagged, playlist(""), &share, 0).await;
+    for run in 1..=10 {
+        let want = (run * STEP * COUNT) as u64;
+        let last = stopped_at(&server, &folder, want).await;
+        assert_eq!((last.bytes, last.kept), (want, want), "run {run}");
+    }
+    let sent = pieces_asked(&server).len() * STEP;
+    server.forget();
+    share.store(0, Ordering::SeqCst);
+    let made = read(&whole(&server, &folder).await);
+    assert!(made == (0..COUNT).map(segment).collect::<Vec<_>>());
+    let rest = pieces_asked(&server);
+    let rest = rest.iter().map(|request| match request.range() {
+        Some((from, to)) => to + 1 - from,
+        None => SIZE,
+    });
+    // No byte came twice.
+    assert_eq!(sent + rest.sum::<usize>(), SIZE * COUNT);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A killed process notes less than a stopped one would keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_that_goes_on_keeps_the_smallest_step() {
+    let folder = support::folder("small-step");
+    let copy = support::folder("small-step-copy");
+    let share = Arc::new(AtomicUsize::new(6000));
+    let server = server(Kind::Tagged, playlist(""), &share, 0).await;
+    killed_after(&server, &folder, 1, &copy).await;
+    let noted = kept(&copy).unwrap().bytes;
+    assert!(noted > 0 && noted <= 18_000, "{noted}");
+    let last = stopped_at(&server, &copy, noted + 3 * 6000).await;
+    assert_eq!(last.kept, noted + 3 * 6000);
+    std::fs::remove_dir_all(&folder).ok();
+    std::fs::remove_dir_all(&copy).unwrap();
 }

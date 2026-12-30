@@ -2,7 +2,7 @@
 // browser has begun.
 
 import { isProtectedService, web } from "./hosts.js";
-import { link } from "./host.js";
+import { became, CAUGHT, CHOSEN, DOWNLOAD, link } from "./host.js";
 import { fileName, keyOf, MAX_URL } from "./media.js";
 import { pick } from "./headers.js";
 import { isProtected, isProtectedLink, markProtected, playerOf } from "./tab.js";
@@ -51,6 +51,7 @@ export class Sender {
       const page = await this.#page(tabId, tab);
       return link({
         url: kind === "page" && frame === 0 ? (page.pageUrl ?? url) : url,
+        kind: CAUGHT,
         ...page,
         fileName: kind === "file" ? fileName(url) : null,
         headers,
@@ -58,7 +59,10 @@ export class Sender {
     });
   }
 
-  /** Hands over what the context menu was opened on. */
+  /**
+   * Hands over what the context menu was opened on. On a player whose video was
+   * caught that is the same as its button.
+   */
   async menu({ linkUrl, srcUrl, mediaType, frameId = 0 }, tabId) {
     const tab = this.#store.open(tabId);
     const alone = (await this.#look(tabId, tab)).get(frameId)?.alone === true;
@@ -99,7 +103,7 @@ export class Sender {
   async #link(tabId, tab, url) {
     if (!web(url) || url.length > MAX_URL) return { state: "bad_request" };
     if (isProtectedLink(tab, url)) return { state: "protected" };
-    return this.#once([linkKey(url)], async () => link({ url, ...(await this.#page(tabId, tab)) }));
+    return this.#once([linkKey(url)], async () => link({ url, kind: CHOSEN, ...(await this.#page(tabId, tab)) }));
   }
 
   /**
@@ -114,7 +118,7 @@ export class Sender {
     const sending = (async () => {
       const answer = await this.#host.add([await make()]);
       if (answer.error === "unknown_outcome") await this.#store.addUnknown(keys);
-      return answer.ok === true ? { state: "sent" } : { state: answer.error, message: answer.message };
+      return became(answer);
     })().finally(() => {
       for (const key of keys) this.#open.delete(key);
     });
@@ -130,7 +134,7 @@ export class Sender {
 
   /**
    * A download of the browser. The app gets the link first, and the browser's
-   * own download is stopped only once the app has said yes. In every other
+   * own download is stopped only once the app has taken it. In every other
    * case it is not touched.
    */
   async download(item) {
@@ -145,6 +149,7 @@ export class Sender {
     const { state } = await this.#once(keys, async () =>
       link({
         url,
+        kind: DOWNLOAD,
         pageUrl: item.referrer,
         // The last part only: the user's folders are nobody's business.
         fileName: item.filename?.split(/[\\/]/).pop(),

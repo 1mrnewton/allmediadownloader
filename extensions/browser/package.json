@@ -5,6 +5,7 @@
   "scripts": {
     "test": "bun test",
     "theme": "bun tools/theme.js",
+    "messages": "bun tools/messages.js",
     "firefox": "bun tools/firefox.js"
   }
 }
