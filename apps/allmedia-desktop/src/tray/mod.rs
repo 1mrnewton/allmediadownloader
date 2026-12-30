@@ -22,7 +22,7 @@ use gpui::{App, BorrowAppContext, Entity, Global, Subscription, Task, Window, Wi
 use tracing::info;
 
 #[cfg(test)]
-pub(crate) use self::window::close;
+pub(crate) use self::window::{close, ends};
 use self::{notice::Notice, window::Place};
 pub(crate) use self::{
     state::{Download, has_work, state},
@@ -139,6 +139,13 @@ struct Keeper {
 
 impl Global for Keeper {}
 
+impl Keeper {
+    /// Whether the app can be reached by its icon.
+    fn has_icon(&self) -> bool {
+        self.icon.as_ref().is_some_and(|icon| icon.is_shown())
+    }
+}
+
 /// Keeps the main window from now on: it decides what closing it does. Called
 /// once, when the window is open. Without an icon until there is one.
 pub(crate) fn begin(main: WindowHandle<MainView>, setup: Setup, cx: &mut App) -> gpui::Result<()> {
@@ -158,6 +165,11 @@ pub(crate) fn begin(main: WindowHandle<MainView>, setup: Setup, cx: &mut App) ->
         view,
     };
     cx.set_global(keeper);
+    cx.on_app_quit(|cx| {
+        window::ends(cx);
+        async {}
+    })
+    .detach();
     Ok(())
 }
 

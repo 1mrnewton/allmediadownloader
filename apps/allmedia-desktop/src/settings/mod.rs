@@ -38,4 +38,5 @@ pub(crate) use {
         window_options,
     },
     waiting::{NO_UPDATES, WAITING},
+    words::place_of_icon,
 };

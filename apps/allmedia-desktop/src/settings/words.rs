@@ -14,6 +14,11 @@ pub(super) enum System {
     Linux,
 }
 
+/// Where the app stays while its window is closed, as this system calls it.
+pub(crate) fn place_of_icon() -> &'static str {
+    System::HERE.tray()
+}
+
 impl System {
     pub(super) const HERE: Self = if cfg!(target_os = "macos") {
         Self::Mac

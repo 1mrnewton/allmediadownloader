@@ -45,8 +45,13 @@ impl System for StandIn {
 }
 
 impl StandIn {
+    /// The system answers this to every notification.
+    pub(super) fn answers(&self, answer: Result<(), Unavailable>) {
+        *self.answer.borrow_mut() = Some(answer);
+    }
+
     /// The notifications since the last time.
-    fn notes(&self) -> Vec<[String; 2]> {
+    pub(super) fn notes(&self) -> Vec<[String; 2]> {
         self.notes.take()
     }
 

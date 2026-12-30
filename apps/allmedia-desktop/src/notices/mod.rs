@@ -78,6 +78,8 @@ struct Notices {
     held: HashMap<JobId, Task<()>>,
     /// Waits for a click on a notification.
     click: Option<Task<()>>,
+    /// The system was asked to show [`tell_it_runs`].
+    told_it_runs: bool,
     _heard: [Subscription; 2],
 }
 
@@ -94,6 +96,7 @@ pub(crate) fn begin(setup: Setup, view: &Entity<MainView>, cx: &mut App) {
         batch: None,
         held: HashMap::new(),
         click: None,
+        told_it_runs: false,
         _heard: [
             cx.subscribe(view, |_, news: &News, cx| hear(news, cx)),
             // The settings come through the view, too.
@@ -202,6 +205,27 @@ fn tell_failure(id: JobId, cx: &mut App) {
     if let Some(Failure { name, reason, .. }) = ask(cx, |view| view.failure_of(id)).flatten() {
         count(Event::Failed { name, reason }, cx);
     }
+}
+
+/// Tells that the app goes on without its window, and where it is (§5.22). Only
+/// if the user wants to be told of anything.
+pub(crate) fn tell_it_runs(place: &str, cx: &mut App) {
+    if with(cx, |notices| notices.tells) != Some(true) {
+        return;
+    }
+    let body = format!("Downloads continue. Open it from {place}.");
+    show(Note::new(IT_RUNS, &body), cx);
+    with(cx, |notices| notices.told_it_runs = true);
+}
+
+const IT_RUNS: &str = "All Media Downloader is still running";
+
+/// Whether that is on the screen, or was. Not if the system has not answered:
+/// macOS may still be asking the user about notifications.
+pub(crate) fn told_it_runs(cx: &App) -> bool {
+    cx.try_global::<Notices>().is_some_and(|notices| {
+        notices.told_it_runs && matches!(notices.setup.system.answer(), Some(Ok(())))
+    })
 }
 
 /// Counts this in the notifications.
