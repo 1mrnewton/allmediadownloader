@@ -12,7 +12,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::items;
+use crate::{items, names::instagram as name};
 
 const ID: &str = "instagram";
 
@@ -172,7 +172,7 @@ impl Extractor for Instagram {
             let (code, page) = match classify(url) {
                 Some(Link::Post(code)) => {
                     let path = patches
-                        .str(ID, "post_path", POST_PATH)
+                        .str(ID, name::post_path, POST_PATH)
                         .replace("{shortcode}", &code);
                     let page = fetch_page(cx, &api_url(patches, &path)?).await?;
                     (code, page)
@@ -207,12 +207,12 @@ struct Page {
 async fn fetch_page(cx: &ExtractCx, url: &Url) -> Result<Page, ExtractError> {
     let patches = cx.patches();
     let headers = [
-        ("User-Agent", patches.str(ID, "user_agent", USER_AGENT)),
+        ("User-Agent", patches.str(ID, name::user_agent, USER_AGENT)),
         ("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"),
         ("Accept-Language", "en-US,en;q=0.9"),
         (
-            patches.str(ID, "fetch_mode_header", FETCH_MODE_HEADER),
-            patches.str(ID, "fetch_mode", FETCH_MODE),
+            patches.str(ID, name::fetch_mode_header, FETCH_MODE_HEADER),
+            patches.str(ID, name::fetch_mode, FETCH_MODE),
         ),
     ];
     let response = cx.get(url, &headers).await.map_err(by_status)?;
@@ -240,7 +240,7 @@ fn from_page(page: &str, asked: &str, patches: &PatchSet) -> Result<Extraction, 
 /// The post as the post page carries it: the value under the media key, in
 /// whichever of the page's JSON blocks holds it.
 fn page_media(page: &str, patches: &PatchSet) -> Option<Value> {
-    let key = patches.str(ID, "media_key", MEDIA_KEY);
+    let key = patches.str(ID, name::media_key, MEDIA_KEY);
     html::scripts(page, "application/json")
         .iter()
         // The page has dozens of these blocks; one names the post.
@@ -266,14 +266,14 @@ fn find_key(json: Value, key: &str) -> Option<Value> {
 /// It comes with HTTP 200 for a post that does not exist, and names no
 /// post at all.
 fn is_missing_view(page: &str, patches: &PatchSet) -> bool {
-    let marker = patches.str(ID, "missing_marker", MISSING_MARKER);
+    let marker = patches.str(ID, name::missing_marker, MISSING_MARKER);
     !marker.is_empty() && page.contains(marker)
 }
 
 /// Reads the post the page carries (see [`page_media`]). No I/O. `asked` is
 /// the shortcode of the link.
 fn from_json(media: &Value, asked: &str, patches: &PatchSet) -> Result<Extraction, ExtractError> {
-    let node = match media.get(patches.str(ID, "shown_key", SHOWN_KEY)) {
+    let node = match media.get(patches.str(ID, name::shown_key, SHOWN_KEY)) {
         Some(node) if node.is_object() => node,
         // The site knows the post and holds it back from a visitor who is
         // not signed in: it names the post and leaves out what it shows.
@@ -335,7 +335,7 @@ impl<'a> Post<'a> {
 
     /// What a request for one of the post's files says it comes from.
     fn referer(&self) -> String {
-        self.patches.str(ID, "referer", REFERER).to_owned()
+        self.patches.str(ID, name::referer, REFERER).to_owned()
     }
 
     /// The video in `item` (the post itself or one slide), if it is one.
@@ -513,12 +513,12 @@ fn file_size(url: &Url, post: (u32, u32), patches: &PatchSet) -> (u32, u32) {
 
 /// The number in the encoding tag of a video link.
 fn encoded_short_side(url: &Url, patches: &PatchSet) -> Option<u32> {
-    let param = patches.str(ID, "encoding_param", ENCODING_PARAM);
+    let param = patches.str(ID, name::encoding_param, ENCODING_PARAM);
     let packed = query_value(url, param)?;
     // A plus sign in a query string reads back as a space.
     let packed = from_base64(&packed.replace(' ', "+"))?;
     let about: Value = serde_json::from_slice(&packed).ok()?;
-    about[patches.str(ID, "encoding_key", ENCODING_KEY)]
+    about[patches.str(ID, name::encoding_key, ENCODING_KEY)]
         .as_str()?
         .split('.')
         .find_map(|part| part.parse().ok())
@@ -727,7 +727,9 @@ fn is_video(item: &Value) -> bool {
 
 /// An address under the base the requests go to.
 fn api_url(patches: &PatchSet, path: &str) -> Result<Url, ExtractError> {
-    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    let base = patches
+        .str(ID, name::api_base, API_BASE)
+        .trim_end_matches('/');
     Url::parse(&format!("{base}{path}"))
         .map_err(|e| ExtractError::parse(ID, format!("address {base}{path}: {e}")))
 }

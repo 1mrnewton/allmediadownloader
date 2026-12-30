@@ -6,6 +6,7 @@
 //! `folder`, `streams` and `frame` are no sites: the first turns shared folders
 //! into playlists for those that have them, the second turns a stream into the
 //! qualities inside it, and the third tells how big the picture in a file is.
+//! Nor is `names`: it lists the values that a patch file can change.
 
 mod bluesky;
 mod dropbox;
@@ -17,6 +18,7 @@ mod gitlab;
 mod instagram;
 mod items;
 mod mediafire;
+mod names;
 mod onedrive;
 mod pinterest;
 mod reddit;
@@ -36,6 +38,7 @@ pub use github::GitHub;
 pub use gitlab::GitLab;
 pub use instagram::Instagram;
 pub use mediafire::MediaFire;
+pub use names::patch_names;
 pub use onedrive::OneDrive;
 pub use pinterest::Pinterest;
 pub use reddit::Reddit;
