@@ -1,6 +1,7 @@
 //! Nobody but the user can read what an app keeps in its data folder: links
-//! hold logins, saved headers hold cookies, and the log, the pictures and the
-//! crash reports say what was downloaded.
+//! hold logins, saved headers hold cookies, the torrent file of a private
+//! tracker holds the user's key, and the log, the pictures and the crash
+//! reports say what was downloaded.
 //!
 //! In a file of its own: the app of this test has a log and a panic hook,
 //! which are for a whole process, and the rights of new files depend on the
@@ -28,7 +29,10 @@ use allmedia_log::{
     crash::{self, About},
 };
 use allmedia_testkit::{ServerConfig, serve};
-use support::*;
+use support::{
+    torrents::{Seeder, completed, three},
+    *,
+};
 
 const PNG: &[u8] = include_bytes!("../../allmedia-thumbs/tests/pictures/plain.png");
 
@@ -79,6 +83,7 @@ fn assert_private(folder: &Path, own: u32) {
         "logs/allmedia.log",
         "crashes/crash-",
         "thumbnails/",
+        "torrents/",
     ] {
         let is_there = found
             .keys()
@@ -149,12 +154,22 @@ async fn the_app() {
     let mut cfg = config(&place);
     cfg.database = Some(data.join("downloads.sqlite3"));
     cfg.extractors = site.registry();
+    let torrent = three("Private");
+    let seeder = Seeder::new(&place, &torrent).await;
+    let torrents = data.join("torrents");
+    let mut kept = None;
 
     // Once with a folder that was made here, and once with one that the user
     // has opened to others since.
     for (page, own) in [("/watch/1", 0o700), ("/watch/2", 0o755)] {
         if page == "/watch/2" {
             fs::set_permissions(&data, fs::Permissions::from_mode(own)).unwrap();
+            // An older version of the app has left these so.
+            for entry in fs::read_dir(&torrents).unwrap() {
+                let path = entry.unwrap().path();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            fs::set_permissions(&torrents, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let core = Core::spawn(cfg.clone()).await.unwrap();
         let mut request = AddRequest::new(format!("{}{page}", server.base));
@@ -164,6 +179,18 @@ async fn the_app() {
             j.state == JobState::Completed && j.details.picture.is_some()
         })
         .await;
+        let id = match kept {
+            Some(id) => id,
+            None => {
+                let magnet = torrent.magnet(seeder.address);
+                let id = core.add(AddRequest::new(magnet)).await.unwrap();
+                *kept.insert(id)
+            }
+        };
+        completed(&core, id).await;
+        for kind in ["torrent", "resume", "made"] {
+            assert!(torrents.join(format!("{id}.{kind}")).exists(), "{kind}");
+        }
         assert!(thread::spawn(|| panic!("one download")).join().is_err());
 
         // While it runs, with the log of the database.
@@ -178,6 +205,7 @@ async fn the_app() {
     }
     assert_eq!(mode(&above), mode(&control));
     assert_eq!(mode(&downloads), mode(&control));
+    seeder.core.shutdown().await.unwrap();
     listener.close().await;
     crashes.ended();
     println!("the app has run");
