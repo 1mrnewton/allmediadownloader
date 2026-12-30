@@ -5,6 +5,7 @@
 import { siteOf, web } from "./hosts.js";
 import { HeaderBook } from "./headers.js";
 import { Host } from "./host.js";
+import { loginOf } from "./login.js";
 import { Sender } from "./send.js";
 import { Settings } from "./settings.js";
 import { Store } from "./store.js";
@@ -169,7 +170,8 @@ export function start(api, navigator) {
   });
 
   // Whenever the browser starts, and when the extension is new in it or was
-  // switched on again, the app hears that it is there. The popup does the same. A ping starts no app.
+  // switched on again, the app hears that it is there. The popup does the same.
+  // A ping starts no app.
   const greet = () => void host.ping();
   api.runtime.onStartup.addListener(greet);
   api.runtime.onInstalled.addListener(greet);
@@ -278,6 +280,16 @@ export function start(api, navigator) {
     async download({ tabId, id }) {
       await last;
       return sender.entry(tabId, id);
+    },
+    /** `site` is what the popup names. The tab may have gone on since. */
+    async login({ tabId, site }) {
+      const tab = await api.tabs.get(tabId).catch(() => null);
+      if (!site || siteOf(tab?.url) !== site) return { state: "moved" };
+      const login = await loginOf(api, tab);
+      if (login.state) return login;
+      const answer = await host.login(login);
+      if (answer.ok) return { state: "asked" };
+      return { state: answer.error === "bad_request" ? "broken" : answer.error, message: answer.message };
     },
     async set({ name, on, tabId }) {
       await inOrder(async () => {

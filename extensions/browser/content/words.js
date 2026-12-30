@@ -14,7 +14,21 @@ globalThis.AllMedia.words = {
   refused: "All Media Downloader didn’t take this.",
   notAdded: "Not added: ",
   gone: "This video is no longer on the page.",
+  sendLogin: "Send this site’s login to the app",
+  loginAsked: "All Media Downloader asks whether to keep this login. Answer it there.",
+  loginNotAllowed: "Not sent. The browser may not hand over cookies without your permission.",
+  loginMoved: "Not sent. The page has changed since you opened this.",
+  noLogin: "There are no cookies for this site. Sign in on the page first.",
+  loginTooMany: "Not sent. This site has more than 400 cookies.",
+  loginTooLarge: "Not sent. The cookies of this site are too large.",
+  loginBroken: "Not sent. A cookie of this site has something in it that no cookie may have.",
+  loginUnreadable: "Not sent. The browser didn’t give the cookies of this site.",
 };
+
+/** What goes where with the login, before anybody clicks. */
+globalThis.AllMedia.aboutLogin = (site, isPrivate) =>
+  `Hands the cookies of ${site} to All Media Downloader on this computer.` +
+  (isPrivate ? " If you keep them, they stay after this private window is closed." : "");
 
 /** How long a message stays, in milliseconds. */
 globalThis.AllMedia.times = { sent: 2000, failed: 4000 };
@@ -42,6 +56,23 @@ globalThis.AllMedia.outcome = (result) => {
     case "gone":
     case "off":
       return failed(words.gone);
+    case "asked":
+      return { text: words.loginAsked, kind: "sent", time: times.failed };
+    case "not_allowed":
+      // The user has just said so.
+      return { text: words.loginNotAllowed, kind: "sent", time: times.failed };
+    case "moved":
+      return failed(words.loginMoved);
+    case "no_login":
+      return failed(words.noLogin);
+    case "too_many":
+      return failed(words.loginTooMany);
+    case "too_large":
+      return failed(words.loginTooLarge);
+    case "broken":
+      return failed(words.loginBroken);
+    case "unreadable":
+      return failed(words.loginUnreadable);
     case "not_added":
       return failed(result.message ? words.notAdded + short(result.message) : words.refused);
     case "refused":

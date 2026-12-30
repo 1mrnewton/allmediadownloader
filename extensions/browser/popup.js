@@ -2,7 +2,7 @@ import { facts } from "./lib/facts.js";
 
 /** Fills the popup for the tab in front. Everything from a page is set as text. */
 export async function open(document, api) {
-  const { icon, outcome, words } = globalThis.AllMedia;
+  const { aboutLogin, icon, outcome, words } = globalThis.AllMedia;
   const window = document.defaultView;
   const part = (id) => document.getElementById(id);
   const ask = (message) => api.runtime.sendMessage({ ...message, tabId });
@@ -102,6 +102,27 @@ export async function open(document, api) {
     return line;
   }
 
+  /** The site whose login the button sends: the one that is named beside it. */
+  let loginSite = null;
+  part("send").textContent = words.sendLogin;
+  part("send").addEventListener("click", async () => {
+    const site = loginSite;
+    // At once: a browser hears this only from the click itself. It is kept, so
+    // from the second time on nobody is asked.
+    const asked = (async () => api.permissions.request({ permissions: ["cookies"] }))();
+    part("send").disabled = true;
+    const allowed = await asked.catch(() => false);
+    const result = allowed ? await ask({ type: "login", site }) : { state: "not_allowed" };
+    part("send").disabled = false;
+    say(outcome(result ?? { state: "unreadable" }));
+  });
+
+  function login(site) {
+    loginSite = site;
+    part("login").hidden = !site;
+    if (site) part("about").textContent = aboutLogin(site, tab.incognito === true);
+  }
+
   /** The videos that have a row. */
   let listed = new Set();
   let shown = "";
@@ -119,6 +140,7 @@ export async function open(document, api) {
 
     part("videos").replaceChildren(...view.rows.map(row));
     part("empty").hidden = view.rows.length > 0;
+    login(view.site);
     part("switches").replaceChildren(
       ...(view.site ? [check(`Catch videos on ${view.site}`, "site", view.siteOn && view.catchVideos, view.catchVideos)] : []),
       check("Catch videos on all sites", "catchVideos", view.catchVideos),

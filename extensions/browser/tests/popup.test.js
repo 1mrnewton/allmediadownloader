@@ -1,31 +1,7 @@
 import { expect, test } from "bun:test";
 import { Browser, failing, without } from "./browser.js";
-import { Page, load, settle } from "./dom.js";
-import { open } from "../popup.js";
+import { html, popup } from "./popup.js";
 import { size } from "../lib/facts.js";
-
-await load();
-const html = await Bun.file(new URL("../popup.html", import.meta.url)).text();
-
-/** The popup of a tab, with the real background script behind it. */
-async function popup(browser, tabId = 1) {
-  const page = new Page();
-  for (const [, id] of html.matchAll(/ id="(\w+)"/g)) {
-    const part = page.document.createElement("div");
-    part.setAttribute("id", id);
-    page.document.documentElement.append(part);
-  }
-  page.part = (id) => page.document.getElementById(id);
-  const api = {
-    runtime: { sendMessage: ({ tabId: tab, ...message }) => browser.popup(tab, message) },
-    tabs: { query: async () => [{ id: tabId }] },
-    storage: browser.api.storage,
-  };
-  await open(page.document, api);
-  await browser.settle();
-  page.switches = () => page.part("switches").querySelectorAll("label").map((line) => [line.textContent, line.querySelector("input").checked]);
-  return page;
-}
 
 async function caught() {
   const browser = new Browser();

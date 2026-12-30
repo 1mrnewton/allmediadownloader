@@ -27,10 +27,13 @@ for (const [name, manifest] of Object.entries(MANIFESTS)) {
 
   test(`${name}: every permission is explained in the README`, async () => {
     const readme = await read("README.md");
-    for (const permission of [...manifest.permissions, ...manifest.host_permissions]) {
+    for (const permission of [...manifest.permissions, ...manifest.optional_permissions, ...manifest.host_permissions]) {
       expect(readme).toMatch(new RegExp(`^\\|.*\`${RegExp.escape(permission)}\`.*\\| \\S`, "m"));
     }
-    expect(manifest.optional_permissions).toBeUndefined();
+    // Asked for at the click that needs it, and never had before.
+    expect(manifest.optional_permissions).toEqual(["cookies"]);
+    expect(manifest.permissions).not.toContain("cookies");
+    expect(manifest.optional_host_permissions).toBeUndefined();
     expect(manifest.web_accessible_resources).toBeUndefined();
   });
 }
