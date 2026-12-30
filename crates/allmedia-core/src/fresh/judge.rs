@@ -1,18 +1,22 @@
 //! Whether a link leads to the file of a job that waits for one.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
+use allmedia_assemble::InWork;
 use allmedia_engine::{Engine, EngineError, ProbeInfo, SameFile, SourceRequest, UrlSource};
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord};
+use tokio::sync::watch;
 
 use super::Near;
 use crate::{
-    Failure, caught,
-    media::{Download, Facts, Media, Plan},
+    DiskProblem, Failure, caught,
+    media::{Download, Facts, Media, Part, Plan},
     meta::{FormatPick, JobMeta},
-    naming::{name_from_path, part_path},
-    saved::Saved,
+    naming::{name_from_path, part_path, work_path},
+    saved::{OnDisk, Saved},
+    source::PageLinks,
+    task,
 };
 
 /// How far two statements about the length of one media may be apart. A page
@@ -44,8 +48,8 @@ pub(crate) struct Wanted {
     link: Option<Url>,
     saved: Option<Saved>,
     total: Option<u64>,
-    /// The partial file.
-    part: Option<PathBuf>,
+    /// Where the file goes. What there is of it is beside that.
+    dest: Option<PathBuf>,
     /// What the file is called, and was to be called.
     names: Vec<String>,
     /// How to look for the media that the job is, if it is one.
@@ -97,7 +101,9 @@ impl Look {
             self.probe = Some(info);
             return verdict;
         };
-        let looked = media.resolve(&self.link, plan, false).await;
+        // The playlists are read, as they are by a run: it takes what is on
+        // disk only for parts that are the same by what those say.
+        let looked = media.resolve(&self.link, plan, true).await;
         let other = Verdict::Another {
             found: None,
             wanted: None,
@@ -121,12 +127,12 @@ impl Look {
                     Err(e) => e.into(),
                 }
             }
-            Ok(Download::Parts { .. }) => {
-                let is_stream = !matches!(job.saved, Some(Saved::File(_)));
+            Ok(Download::Parts { parts, .. }) => {
                 let length = looked.facts.and_then(|facts| facts.duration_ms);
-                match is_stream && (job.is_long(length) || job.has_path(&self.link.url)) {
-                    true => Verdict::Same,
-                    false => other,
+                match job.are_parts(&self.link, parts, length).await {
+                    Ok(true) => Verdict::Same,
+                    Ok(false) => other,
+                    Err(failure) => Verdict::Failed(failure),
                 }
             }
         }
@@ -152,7 +158,7 @@ impl Wanted {
             id: rec.id,
             saved: (rec.resume.as_deref()).and_then(|text| Saved::read(text).ok()),
             total: rec.total,
-            part: rec.dest.as_deref().map(part_path),
+            dest: rec.dest.clone(),
             names: names.into_iter().flatten().collect(),
             media: is_media.then(|| (caught::for_choice(media.clone(), meta), plan)),
             format: meta.format.clone(),
@@ -205,12 +211,12 @@ impl Wanted {
                     near >= Near::Path && (is_name || is_path)
                 }
             },
-            SameFile::Unsure => match (has_name(), state.filter(|_| has_bytes), &self.part) {
+            SameFile::Unsure => match (has_name(), state.filter(|_| has_bytes), &self.dest) {
                 ((None, false), ..) => false,
                 (_, None, _) => true,
-                (_, Some(state), Some(part)) => {
-                    let source = UrlSource(link.clone());
-                    let has = engine.has_the_bytes(&source, info, state, part).await;
+                (_, Some(state), Some(dest)) => {
+                    let (source, part) = (UrlSource(link.clone()), part_path(dest));
+                    let has = engine.has_the_bytes(&source, info, state, &part).await;
                     has.unwrap_or(false)
                 }
                 (_, Some(_), None) => false,
@@ -219,17 +225,70 @@ impl Wanted {
         if is_same { Verdict::Same } else { other }
     }
 
+    /// Whether `parts`, which `link` leads to and which are of a media of this
+    /// length, are the job's. Two videos of a site can be equally long, have
+    /// links that differ only in their query, and have pieces of the same names.
+    /// So once there is something on disk, only its bytes tell.
+    async fn are_parts(
+        &self,
+        link: &SourceRequest,
+        parts: Vec<Part>,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, Failure> {
+        let is_long = self.is_long(duration_ms);
+        if matches!(self.saved, Some(Saved::File(_))) || is_long == Some(false) {
+            return Ok(false);
+        }
+        Ok(match (self.in_work(link, parts).await?, self.near) {
+            (InWork::Same, _) => true,
+            (InWork::Another, _) => false,
+            // Nothing speaks against it, and there is nothing to lose.
+            (InWork::Nothing, None) => true,
+            (InWork::Nothing, Some(near)) => {
+                near == Near::Page && (is_long == Some(true) || self.has_path(&link.url))
+            }
+        })
+    }
+
+    /// Whether what is on disk of the job is of `parts`.
+    async fn in_work(&self, link: &SourceRequest, parts: Vec<Part>) -> Result<InWork, Failure> {
+        let (Some((media, plan)), Some(dest)) = (&self.media, &self.dest) else {
+            return Ok(InWork::Nothing);
+        };
+        if let Some(saved) = self.saved.clone().filter(|saved| saved.downloaded() > 0) {
+            let (place, id) = (dest.clone(), self.id);
+            let on_disk = tokio::task::spawn_blocking(move || saved.on_disk(&place, id)).await;
+            // They can come back with their disk.
+            if matches!(on_disk, Ok(OnDisk::Away) | Err(_)) {
+                let folder = dest.parent().unwrap_or(dest).display();
+                let words = format!("the folder {folder} isn't there");
+                return Err(Failure::disk(DiskProblem::Other, words));
+            }
+        }
+        let first = parts.iter().map(|part| part.request.clone()).collect();
+        let (_go_on, stop) = watch::channel(false);
+        let links = PageLinks::new(media.clone(), link.clone(), plan.clone(), first, stop);
+        let kit = media.tools().kit().await;
+        let parts = task::inputs(self.id, kit, &Arc::new(links), parts)?;
+        let stored = match &self.saved {
+            Some(Saved::Parts(record)) => Some(record.clone()),
+            _ => None,
+        };
+        let work = work_path(dest, self.id);
+        Ok(kit.assembler.holds(&work, &parts, stored).await?)
+    }
+
     /// Whether `facts` are of a media with the format that the job has.
     fn is_format(&self, facts: &Facts) -> bool {
         self.format.is_some() && self.format == facts.format
     }
 
-    /// Whether a media of this length is the job's. Other videos of the site can
-    /// be as long, but hardly one on the job's own page.
-    fn is_long(&self, duration_ms: Option<u64>) -> bool {
-        let both = self.duration_ms.zip(duration_ms);
-        let both = both.filter(|_| self.near != Some(Near::Host));
-        both.is_some_and(|(ours, theirs)| ours.abs_diff(theirs) <= SAME_LENGTH_MS)
+    /// Whether a media of this length is as long as the job's. `None` if one of
+    /// them is not known. Another video can be as long, but none is that is
+    /// longer or shorter.
+    fn is_long(&self, duration_ms: Option<u64>) -> Option<bool> {
+        let (ours, theirs) = self.duration_ms.zip(duration_ms)?;
+        Some(ours.abs_diff(theirs) <= SAME_LENGTH_MS)
     }
 
     /// Whether `link` is the job's old one but for its query, where most
