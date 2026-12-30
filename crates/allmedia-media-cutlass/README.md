@@ -454,18 +454,25 @@ refused. So is a piece that describes its tracks otherwise than the first.
 
 **The silent end of a sound** is taken from the last block of each track, in a
 whole file and in every piece, with an index or without, however long the
-picture goes on after it (`src/matroska/marks.rs`). It goes to the last packet of the output as a
-whole. The end of a piece in the middle can be silent in Opus alone, as only
-its packets say how long they are. So where several packets of Opus share a block,
-only the last of them is cut, whatever length the block states.
+picture goes on after it (`src/matroska/marks.rs`). It goes to the last packet
+of the output as a whole. The end of a piece in the middle can be silent in
+Opus alone, as only its packets say how long they are. So where several packets
+of Opus share a block, only the last of them is cut, whatever length the block
+states.
 
 **Protected media** is recognised by its `ContentEncryption`, before anything
 else is asked of the track, and the input refused as protected.
 
-**Memory.** One block is held at a time, and those that wait for the other
-track. A merge of 527 MB took 16 MB at most
+**Memory.** A block or two of each track are held at a time, and those that wait
+for the other track. A merge of 527 MB took 16 MB at most
 (`tests/matroska_memory.rs`). A picture or sound that is missing for long
 makes Cutlass's writer hold up to 64 MiB of the other before it goes on.
+
+**Sound that is over before the picture** keeps its place. There is one
+exception: when the last packet of Vorbis or AAC ends with something that is not
+to be heard, it is written once it is known to be the last. If more than
+64 MiB of picture come after it, it lies behind them, with the right time, and a
+player that reads straight on may miss that one packet.
 
 **What is refused, in words:** a picture of which a part is cut off (`clap`)
 or that is skewed or stretched by its matrix; packed tracks (zlib and the
@@ -496,7 +503,8 @@ and for the rest:
 - in the reader: `DisplayUnit`, cropping and `Projection`; an error for a file
   that ends between two elements or has another behind it, which are found here
   by a walk over the outermost elements (`src/matroska/outline.rs`); the
-  padding at the end of a file that has no index
+  padding at the end of a file that has no index, and which packets share a
+  block (`src/matroska/marks.rs`)
 
 ### What it does not carry over, and says so
 

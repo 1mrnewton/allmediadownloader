@@ -54,6 +54,11 @@ const TICK: i64 = NS / CLOCK as i64;
 /// a clock that starts again.
 const LONGEST_REORDER: i64 = 5 * NS;
 
+/// How far the picture goes on before a block of sound is no longer kept back
+/// for the next. Cutlass's writer waits for it with 64 MB of the picture at
+/// most, and puts it behind them if it comes later.
+const LONGEST_WAIT: i64 = 3 * NS;
+
 /// Samples of Opus per second, whatever it was made from.
 const OPUS_RATE: u32 = 48_000;
 
@@ -94,6 +99,17 @@ struct Held {
     /// Which packet of its track in this piece it is. `None` when it is from a
     /// piece before, and has been cut.
     packet: Option<u64>,
+}
+
+impl Held {
+    /// The block, when it is not the last of all. Opus says by its length what
+    /// of it is not to be heard, and other sound can't.
+    fn ready(self) -> Block {
+        Block {
+            padding: None,
+            ..self.block
+        }
+    }
 }
 
 /// What a track's blocks have beside their media, each under a number: how
@@ -187,6 +203,8 @@ pub(super) struct Webm<'a> {
     marks: Option<Marks<'a>>,
     /// What was read of it to see when its tracks start.
     ahead: VecDeque<Timed>,
+    /// A picture whose turn is after the sound that is still kept back.
+    waiting: Option<Block>,
     tracks: Vec<Copied>,
     clock: Clock,
     out: Container,
@@ -293,6 +311,7 @@ pub(super) fn open<'a>(
         piece: None,
         marks: None,
         ahead: VecDeque::new(),
+        waiting: None,
         tracks: Vec::new(),
         clock: Clock::new([]),
         out,
@@ -409,6 +428,13 @@ impl Blocks for Webm<'_> {
             if control.stopped() {
                 return Err(MediaError::Cancelled.into());
             }
+            if let Some(picture) = self.waiting.take() {
+                let Some(sound) = self.left_behind(picture.order)? else {
+                    return Ok(Some(picture));
+                };
+                self.waiting = Some(picture);
+                return Ok(Some(sound));
+            }
             let next = match self.ahead.pop_front() {
                 Some(next) => Some(next),
                 None => self.read()?,
@@ -419,7 +445,8 @@ impl Blocks for Webm<'_> {
                 let block = self.placed(next)?;
                 let copied = &mut self.tracks[block.track];
                 if !copied.codec.is_sound() {
-                    return Ok(Some(block));
+                    self.waiting = Some(block);
+                    continue;
                 }
                 match copied.followed_by(Held { block, packet }) {
                     Some(ready) => return Ok(Some(ready)),
@@ -550,6 +577,37 @@ impl<'a> Webm<'a> {
             self.tracks[track].cut(padding);
         }
         Ok(())
+    }
+
+    /// A block of sound that is kept back though the picture is far beyond it,
+    /// at `now`: the sound is over, or away for long.
+    ///
+    /// What of it is not to be heard is taken off as at the end, which Opus
+    /// allows anywhere. Other sound has to stay for that until it is known to be
+    /// the last of all.
+    fn left_behind(&mut self, now: i64) -> Result<Option<Block>, MediaError> {
+        for track in 0..self.tracks.len() {
+            let Some(held) = &self.tracks[track].held else {
+                continue;
+            };
+            if now.saturating_sub(held.block.order) <= LONGEST_WAIT {
+                continue;
+            }
+            let padding = match held.packet {
+                Some(packet) => self.padding(track, packet)?,
+                None => held.block.padding.unwrap_or(0),
+            };
+            let copied = &mut self.tracks[track];
+            if copied.codec == Copyable::Opus {
+                copied.cut(padding);
+            } else if padding > 0 {
+                continue;
+            }
+            if let Some(held) = copied.held.take() {
+                return Ok(Some(held.ready()));
+            }
+        }
+        Ok(None)
     }
 
     /// What of the block with this packet is not to be heard, in samples.
@@ -765,12 +823,9 @@ impl Copied {
         block.padding = Some(padding);
     }
 
-    /// The block that is held, when another follows it. Opus says by its length
-    /// what of it is not to be heard, and other sound can't.
+    /// The block that is held, when another follows it.
     fn followed_by(&mut self, held: Held) -> Option<Block> {
-        let mut ready = self.held.replace(held)?.block;
-        ready.padding = None;
-        Some(ready)
+        self.held.replace(held).map(Held::ready)
     }
 
     /// The block that is held, when it is the last of all.

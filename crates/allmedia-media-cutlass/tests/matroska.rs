@@ -1193,6 +1193,37 @@ fn the_end_of_the_sound_is_found_before_the_last_cluster() {
     }
 }
 
+/// The last of the sound does not wait for the end of the picture: a player that
+/// reads straight on would miss it. The writer holds 64 MB for it at most.
+#[test]
+fn sound_that_is_over_stays_in_its_place() {
+    let dir = support::scratch("webm-long-after");
+    let (path, out) = (dir.join("in.webm"), dir.join("out.webm"));
+    fs::write(&path, sound_that_is_over(80, 1 << 20).whole()).expect("write");
+    run(remux(&path, vec![vp9(), opus()], &out, Container::WebM)).expect("remuxed");
+    let found: Vec<_> = discards(&out).into_iter().flatten().collect();
+    assert_eq!(found, [5 * MS]);
+    // The tracks of the blocks in the order they lie in.
+    let segment = Segment::of(&fs::read(&out).expect("read"));
+    let mut order = Vec::new();
+    for cluster in segment.clusters() {
+        for part in Children::new(cluster).flatten() {
+            let block = match part.id {
+                ids::BLOCK_GROUP => Children::new(part.data).flatten().next(),
+                ids::SIMPLE_BLOCK => Some(part),
+                _ => None,
+            };
+            order.extend(block.map(|block| block.data[0] & 0x7F));
+        }
+    }
+    let last = order.iter().rposition(|track| *track == 2).expect("sound");
+    // Behind it are the rest of the second it is in, and the 80.
+    assert!(order.len() - last > 81, "{last} of {}", order.len());
+    for path in [path, out] {
+        fs::remove_file(path).expect("remove");
+    }
+}
+
 /// What a recorder writes that does not know how long it will go on: a segment
 /// and clusters without a size.
 #[test]
