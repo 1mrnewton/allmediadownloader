@@ -559,11 +559,15 @@ impl JobTask {
     /// says of the file; `None` if it is not to be gone on with anyway.
     async fn kept(&self, now: Option<&ProbeInfo>) -> Option<Kept> {
         let (saved, part) = (self.resume.clone()?, part_path(self.dest.as_deref()?));
-        let is_current = match (&saved, now) {
-            (Saved::File(state), Some(now)) => state.is_of(now) != SameFile::No,
+        // As the engine decides it. From a server that sends no ranges, or not
+        // any more, it gets the whole file again.
+        let can_go_on = match (&saved, now) {
+            (Saved::File(state), Some(now)) => {
+                now.segmentable() && state.is_of(now) != SameFile::No
+            }
             _ => false,
         };
-        let look = move || Kept::look(&saved, &part, is_current);
+        let look = move || Kept::look(&saved, &part, can_go_on);
         tokio::task::spawn_blocking(look).await.ok().flatten()
     }
 

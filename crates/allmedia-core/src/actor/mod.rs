@@ -291,7 +291,8 @@ impl Entry {
     ///
     /// One that is known to be another download's may be used for one thing:
     /// to go on with, if it has all that the job has lost. It is not emptied
-    /// for anything, be it parts or a file that has changed on the server.
+    /// for anything, be it parts, a file that has changed on the server, or one
+    /// that the server only sends from its beginning.
     fn may_use(&self, dest: &Path, kept: Option<Kept>, has_parts: bool) -> bool {
         let part = part_path(dest);
         if self.meta.released {
@@ -311,7 +312,7 @@ impl Entry {
             // the job's own. In the same one it keeps the name for somebody.
             return HomeId::is_gone(self.meta.home, dest) != Some(false);
         }
-        !has_parts && has_it.is_some_and(Kept::is_current)
+        !has_parts && has_it.is_some_and(Kept::can_go_on)
     }
 
     /// Whether the file at `part` may go with this job. One that is only like

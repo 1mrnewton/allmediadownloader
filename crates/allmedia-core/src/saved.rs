@@ -180,14 +180,15 @@ pub(crate) struct Kept {
     file: FileId,
     /// It has the bytes that were saved.
     is_in: bool,
-    /// The server still has the file that those are of.
-    is_current: bool,
+    /// The server still has the file that those are of, and sends the rest of
+    /// it alone.
+    can_go_on: bool,
 }
 
 impl Kept {
     /// Looks at the file at `part`. Blocks. `None` if there is none, or
     /// nothing of one file was saved.
-    pub(crate) fn look(saved: &Saved, part: &Path, is_current: bool) -> Option<Self> {
+    pub(crate) fn look(saved: &Saved, part: &Path, can_go_on: bool) -> Option<Self> {
         if !matches!(saved, Saved::File(state) if state.downloaded() > 0) {
             return None;
         }
@@ -195,7 +196,7 @@ impl Kept {
         Some(Self {
             file,
             is_in: !saved.is_not_at(part, Look::Content),
-            is_current,
+            can_go_on,
         })
     }
 
@@ -206,8 +207,8 @@ impl Kept {
     }
 
     /// Whether a run would go on from it, and not start over.
-    pub(crate) fn is_current(self) -> bool {
-        self.is_current
+    pub(crate) fn can_go_on(self) -> bool {
+        self.can_go_on
     }
 }
 

@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreHandle, FailureKind, JobId, JobState, JobView,
@@ -455,6 +455,7 @@ async fn the_partial_file_of_another_program_is_never_deleted_or_emptied() {
         "a restart",
         "completes",
         "has changed",
+        "comes without ranges",
         "both run",
     ] {
         let mut two = Two::new("two-paused").await;
@@ -469,6 +470,27 @@ async fn the_partial_file_of_another_program_is_never_deleted_or_emptied() {
             two.first_ends_right().await;
             assert_eq!(two.s.files(), ["sh1 (1).bin", "sh1.bin.amdpart"]);
             assert!(std::fs::read(&part).unwrap() == was);
+            two.shutdown().await;
+            continue;
+        }
+        if end == "comes without ranges" {
+            // Nothing can go on now, and one that begins anew needs a file of
+            // its own.
+            let was = std::fs::read(&part).unwrap();
+            two.s.server.state.ranges.store(false, Ordering::SeqCst);
+            two.s.core.resume(two.first).await.unwrap();
+            let begins = |j: &JobView| j.name == "sh1 (1).bin" && j.downloaded > 0;
+            wait_for(&two.s.core, two.first, "another name", begins).await;
+            assert!(std::fs::read(&part).unwrap() == was);
+            two.pause_first().await;
+            assert!(std::fs::read(&part).unwrap() == was);
+            two.s.server.state.ranges.store(true, Ordering::SeqCst);
+            two.gate.open();
+            two.other.resume(two.second).await.unwrap();
+            assert_eq!(two.other_ends_right().await, two.s.path("sh1.bin"));
+            two.s.core.resume(two.first).await.unwrap();
+            two.first_ends_right().await;
+            assert_eq!(two.s.files(), ["sh1 (1).bin", "sh1.bin"]);
             two.shutdown().await;
             continue;
         }
