@@ -11,13 +11,14 @@ use std::{
 
 use allmedia_core::{
     CoreEvent, DiskProblem, FailureFacts, FailureKind, JobId, JobProgress, JobRange, JobState,
-    JobView, Settings,
+    JobView, Settings, TorrentFacts, TorrentStage, TorrentTrouble,
 };
 
 use super::{
     failures,
     history::{History, now},
     needs::{self, Surroundings},
+    pieces::Pieces,
     words,
 };
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
         COL_ACTIONS_W, COL_PROGRESS_NARROW_W, COL_PROGRESS_W, COL_RATE_W, FileKind,
         ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS, SP_16,
     },
+    torrents,
 };
 
 /// One line in the list.
@@ -45,6 +47,8 @@ pub(super) struct Row {
     unopened: bool,
     /// What the page has, if the window has looked: its title does not say.
     media: Option<FileKind>,
+    /// Which pieces of a torrent are on disk.
+    pub(super) pieces: Pieces,
     /// The download completed while the window was watching it: its bar
     /// shows the completion step until the view ends it.
     pub(super) completing: bool,
@@ -67,6 +71,7 @@ impl Row {
             connections: 0,
             unopened: false,
             media: None,
+            pieces: Pieces::default(),
             completing: false,
             changed: None,
             remove_moved: None,
@@ -77,7 +82,7 @@ impl Row {
     /// One the window hears of while it is there to look into it.
     fn told(job: JobView) -> Self {
         let mut row = Self {
-            unopened: State::of(&job) == State::ChooseQuality,
+            unopened: State::of(&job).is_choice(),
             ..Self::new(job)
         };
         row.log_added();
@@ -86,14 +91,14 @@ impl Row {
 
     /// Takes what the core says of this download now.
     fn set_job(&mut self, mut job: JobView) {
-        let waits = State::of(&job) == State::ChooseQuality;
+        let waits = State::of(&job).is_choice();
         if waits && self.is_stuck() {
             // To the core nothing has happened.
             job.state = self.job.state.clone();
             job.details.failure = self.job.details.failure;
             job.details.facts = self.job.details.facts.clone();
         }
-        let waited = State::of(&self.job) == State::ChooseQuality;
+        let waited = State::of(&self.job).is_choice();
         self.change(|row| {
             row.unopened = waits && (row.unopened || !waited);
             row.job = job;
@@ -107,6 +112,7 @@ impl Row {
         change(self);
         let now = Instant::now();
         if self.state() != state {
+            self.pieces.grow_old();
             self.changed = Some(now);
             self.log_state();
         }
@@ -134,6 +140,11 @@ impl Row {
     /// be a link with a login and a query, and so can a title.
     pub(super) fn name(&self) -> Cow<'_, str> {
         let link = &self.job.url;
+        if self.is_torrent() {
+            // A stranger has named it.
+            let name = words::shown_name(&self.job.name, link);
+            return Cow::Owned(torrents::title(&name).into());
+        }
         match self.page_title().and_then(one_line) {
             Some(title) => Cow::Owned(words::shown_name(&title, link).into_owned()),
             None => words::shown_name(&self.job.name, link),
@@ -161,14 +172,52 @@ impl Row {
     pub(super) fn state(&self) -> State {
         match State::of(&self.job) {
             State::ChooseQuality if self.unopened => State::FindingMedia,
+            State::ChooseFiles if self.unopened => State::GettingDetails,
             state => state,
         }
+    }
+
+    /// What there is to say of it as a torrent, if it is known to be one.
+    pub(super) fn torrent(&self) -> Option<&TorrentFacts> {
+        self.job.details.torrent.as_ref()
+    }
+
+    /// Also a magnet link of which nothing else is known.
+    pub(super) fn is_torrent(&self) -> bool {
+        self.torrent().is_some() || format::is_magnet(&self.job.url)
+    }
+
+    /// Whether its magnet link is all there is to find it by again.
+    pub(super) fn has_magnet(&self) -> bool {
+        format::is_magnet(&self.job.url)
+    }
+
+    /// A torrent that has arrived, and sends or is still to: what it is for
+    /// has not ended.
+    pub(super) fn is_sending(&self) -> bool {
+        self.is_done() && self.torrent().is_some_and(|t| t.seeding_end.is_none())
+    }
+
+    /// A torrent that has arrived and has stopped sending for good, until the
+    /// user wants it to go on.
+    pub(super) fn has_sent(&self) -> bool {
+        self.is_done() && self.torrent().is_some_and(|t| t.seeding_end.is_some())
+    }
+
+    /// A torrent with a folder of its own on disk, to which the user can have
+    /// added files.
+    pub(super) fn has_folder(&self) -> bool {
+        let several = |t: &TorrentFacts| t.files.is_some_and(|(_, count)| count > 1);
+        self.job.dest.is_some() && self.torrent().is_some_and(several)
     }
 
     /// Which bytes of the file are on disk, and its size: what a bar needs to
     /// give each range its place. The core knows no ranges of a stream, nor
     /// of what has not begun.
     pub(super) fn ranges(&self) -> Option<(&Arc<[JobRange]>, u64)> {
+        if self.torrent().is_some() {
+            return self.pieces.ranges();
+        }
         let total = self.job.total.filter(|&total| total > 0)?;
         let ranges = self.job.details.ranges.as_ref();
         Some((ranges.filter(|ranges| !ranges.is_empty())?, total))
@@ -186,13 +235,24 @@ impl Row {
             (None, Some(fraction)) => Some(Bar::Range {
                 fraction,
                 moving,
-                head: moving && self.connections > 0,
+                // Nobody writes at one place of a torrent.
+                head: moving && self.connections > 0 && self.torrent().is_none(),
             }),
             (None, None) => None,
         };
         match self.state() {
-            State::FindingMedia => Bar::Indeterminate,
+            // The moment a row turns from live to record is marked on the
+            // bar, once; after it a record has no bar.
+            State::Done | State::Seeding if self.completing => Bar::Completed,
+            State::FindingMedia | State::GettingDetails => Bar::Indeterminate,
+            // How far it is stands under the bar, which shows what there is.
+            State::Checking => match self.ranges() {
+                Some(_) => on_disk(false).unwrap_or(Bar::Empty),
+                None => Bar::Empty,
+            },
             State::Downloading => on_disk(true).unwrap_or(Bar::Indeterminate),
+            // One that has arrived and rests is a record too.
+            _ if self.is_done() => Bar::None,
             state if state.is_at_rest() && self.job.downloaded > 0 => {
                 on_disk(false).unwrap_or(Bar::Empty)
             }
@@ -202,9 +262,6 @@ impl Row {
                 moving: true,
                 head: false,
             },
-            // The moment a row turns from live to record is marked on
-            // the bar, once; after it a record has no bar.
-            State::Done if self.completing => Bar::Completed,
             _ => Bar::None,
         }
     }
@@ -215,6 +272,11 @@ impl Row {
         let details = &self.job.details;
         let host = || self.host();
         let format = || details.format.as_deref().map(format::chosen_format);
+        if let Some(torrent) = self.torrent()
+            && let Some(facts) = self.torrent_facts(torrent)
+        {
+            return facts;
+        }
         let facts = match self.state() {
             State::Queued => {
                 let place = details.queue_position;
@@ -224,7 +286,13 @@ impl Row {
                 let starts = details.starts_at.and_then(|at| format::starts(at, now()));
                 [starts.map(|at| format!("starts {at}")), host(), None]
             }
-            State::FindingMedia | State::Paused => [host(), None, None],
+            // Only a torrent is in one of these.
+            State::GettingDetails
+            | State::ChooseFiles
+            | State::Checking
+            | State::Seeding
+            | State::FindingMedia
+            | State::Paused => [host(), None, None],
             State::ChooseQuality => {
                 let length = details.duration_ms.filter(|ms| *ms > 0);
                 let length = length.map(|ms| media_length(Duration::from_millis(ms)));
@@ -248,6 +316,56 @@ impl Row {
             }
         };
         facts.into_iter().flatten().collect()
+    }
+
+    /// The facts of a torrent, where it has others than any download.
+    fn torrent_facts(&self, torrent: &TorrentFacts) -> Option<Vec<String>> {
+        let peers = |none: &str| match torrent.peers {
+            0 => none.to_owned(),
+            1 => "1 peer".to_owned(),
+            n => format!("{} peers", format::count(n)),
+        };
+        let ratio = || format!("ratio {:.2}", torrent.ratio());
+        Some(match self.state() {
+            // It has them, and the window looks what is in it.
+            State::GettingDetails if self.unopened => Vec::new(),
+            State::GettingDetails if torrent.peers == 0 => vec!["looking for peers".to_owned()],
+            State::GettingDetails => vec![format!("from {}", peers(""))],
+            State::ChooseFiles => {
+                let files = torrent.files.map(|(_, count)| match count {
+                    1 => "1 file".to_owned(),
+                    n => format!("{} files", format::count(n)),
+                });
+                files
+                    .into_iter()
+                    .chain(self.job.total.map(format::size))
+                    .collect()
+            }
+            State::Downloading => match torrent.trouble {
+                Some(TorrentTrouble::TrackersRefused) => {
+                    vec![failures::TRACKERS_REFUSED.to_owned()]
+                }
+                // It goes on looking: that is no failure.
+                _ => vec![peers("no peers yet")],
+            },
+            State::Checking => match torrent.stage {
+                TorrentStage::Checking {
+                    checked, pieces, ..
+                } if pieces > 0 => {
+                    // The one it is at, and never one more than there are.
+                    let at = checked.saturating_add(1).min(pieces);
+                    let count = |n: u32| format::count(n as usize);
+                    vec![format!("piece {} of {}", count(at), count(pieces))]
+                }
+                _ => Vec::new(),
+            },
+            State::Seeding => vec![ratio(), peers("no peers")],
+            State::Done | State::Paused if self.is_done() => {
+                let sent = torrent.uploaded > 0;
+                sent.then(ratio).into_iter().collect()
+            }
+            _ => return None,
+        })
     }
 
     /// The server the link names.
@@ -302,10 +420,26 @@ impl Row {
     /// Under the bar: the percentage at the left and the bytes at the right.
     pub(super) fn progress_text(&self) -> (Option<String>, Option<String>) {
         let (done, total) = (self.job.downloaded, self.job.total);
+        if self.state() == State::Checking {
+            let stage = self.torrent().map(|torrent| torrent.stage);
+            let percent = match stage {
+                Some(TorrentStage::Checking { percent, .. }) => percent,
+                _ => 0,
+            };
+            return (Some(format::percent(percent.into(), 100)), None);
+        }
+        if self.is_done() {
+            return (None, Some(format::size(total.unwrap_or(done))));
+        }
         match (self.state(), total) {
-            (State::FindingMedia | State::ChooseQuality | State::Failed, _) => (None, None),
-            (State::Done, Some(total)) => (None, Some(format::size(total))),
-            (State::Done, None) => (None, Some(format::size(done))),
+            (
+                State::FindingMedia
+                | State::GettingDetails
+                | State::ChooseQuality
+                | State::ChooseFiles
+                | State::Failed,
+                _,
+            ) => (None, None),
             // Every byte is in and checked: the one state that says 100%.
             (State::Finishing, Some(total)) => (
                 Some(format::PERCENT_COMPLETE.to_owned()),
@@ -334,6 +468,10 @@ impl Row {
                 Some(format::speed(self.speed)),
                 self.eta.map(format::time_left),
             ),
+            State::Seeding => {
+                let up = self.up_speed();
+                ((up > 0).then(|| words::up_speed(up)), None)
+            }
             State::Done => {
                 let finished = self.job.details.completed_at.zip(today);
                 (
@@ -345,21 +483,27 @@ impl Row {
         }
     }
 
-    /// Whether the download has arrived. Only then nothing is lost with its
-    /// row: any other takes at least its link with it, and leaves the list
-    /// only after a question.
-    pub(super) fn is_done(&self) -> bool {
-        self.state() == State::Done
+    /// Bytes per second that a torrent sends now.
+    pub(super) fn up_speed(&self) -> u64 {
+        self.torrent().map_or(0, |torrent| torrent.up_speed)
     }
 
-    /// Whether the download waits for the user to pick its quality.
+    /// Whether the download has arrived. Only then nothing is lost with its
+    /// row: any other takes at least its link with it. A torrent that has
+    /// arrived can be seeding, or wait to.
+    pub(super) fn is_done(&self) -> bool {
+        self.job.state == JobState::Completed
+    }
+
+    /// Whether the download waits for the user to pick its quality or its
+    /// files.
     pub(super) fn waits(&self) -> bool {
-        self.state() == State::ChooseQuality
+        self.state().is_choice()
     }
 
     /// Whether the window is to look into what the core waits for.
     pub(super) fn is_unopened(&self) -> bool {
-        self.unopened && State::of(&self.job) == State::ChooseQuality
+        self.unopened && State::of(&self.job).is_choice()
     }
 
     /// Whether the download has failed in this window alone. The core has it
@@ -373,7 +517,10 @@ impl Row {
     /// Whether the download has been asked for and nothing has come of it
     /// yet: it waits its turn, or for the server.
     pub(super) fn is_awaiting_answer(&self) -> bool {
-        matches!(self.state(), State::Queued | State::FindingMedia)
+        matches!(
+            self.state(),
+            State::Queued | State::FindingMedia | State::GettingDetails
+        )
     }
 
     /// The file with its small picture, if there is one.
@@ -384,20 +531,24 @@ impl Row {
 
     /// Whether pausing would keep it from going on.
     fn can_pause(&self) -> bool {
-        self.job.state.can_pause() || self.job.details.waits_for_network
+        self.job.state.can_pause()
+            || self.job.details.waits_for_network
+            || (self.is_sending() && self.state() != State::Paused)
     }
 
     /// The first thing to do with this row.
     pub(super) fn action(&self) -> Option<Action> {
         match self.state() {
             State::Queued | State::Scheduled => Some(Action::StartNow),
-            State::Downloading => Some(Action::Pause),
+            State::Downloading | State::Checking | State::Seeding => Some(Action::Pause),
             // Cancelling takes the row off the list. A download that is being
             // tried again has kept what it had on disk, and must not lose it
             // that way.
-            State::FindingMedia if self.job.downloaded > 0 => Some(Action::Pause),
-            State::FindingMedia => Some(Action::Cancel),
-            State::ChooseQuality => Some(Action::Choose),
+            State::FindingMedia | State::GettingDetails if self.job.downloaded > 0 => {
+                Some(Action::Pause)
+            }
+            State::FindingMedia | State::GettingDetails => Some(Action::Cancel),
+            State::ChooseQuality | State::ChooseFiles => Some(Action::Choose),
             State::Paused => Some(Action::Resume),
             State::Finishing => None,
             State::Done => Some(Action::Reveal),
@@ -666,9 +817,13 @@ impl Filter {
             // Nobody has paused a download that waits for its quality.
             State::Queued
             | State::FindingMedia
+            | State::GettingDetails
             | State::ChooseQuality
+            | State::ChooseFiles
+            | State::Checking
             | State::Downloading
-            | State::Finishing => Self::Active,
+            | State::Finishing
+            | State::Seeding => Self::Active,
             State::Paused | State::Scheduled => Self::Paused,
             State::Done => Self::Done,
             State::NeedsFfmpeg | State::NoNetwork | State::DiskFull | State::Failed => {
@@ -685,12 +840,20 @@ pub(super) enum State {
     /// It waits for its time.
     Scheduled,
     FindingMedia,
+    /// A magnet link whose peers are asked what is in it.
+    GettingDetails,
     /// Read, and waiting for the user to say what to download.
     ChooseQuality,
+    /// The same of a torrent.
+    ChooseFiles,
+    /// It is looked at what there is of a torrent on disk.
+    Checking,
     Downloading,
     Paused,
     Finishing,
     Done,
+    /// A torrent that has arrived, and sends to others.
+    Seeding,
     Failed,
     // It has failed too, and these three are named after what there has to be
     // for another try. They keep their bar.
@@ -715,6 +878,11 @@ impl State {
     fn of(job: &JobView) -> Self {
         let details = &job.details;
         let is_full = matches!(details.facts.disk, Some(DiskProblem::Full { .. }));
+        if let Some(torrent) = &details.torrent
+            && let Some(state) = Self::of_torrent(job, torrent)
+        {
+            return state;
+        }
         match &job.state {
             // To the core it is one more that is stopped.
             JobState::Paused if job.details.awaiting_choice => Self::ChooseQuality,
@@ -734,6 +902,29 @@ impl State {
         }
     }
 
+    /// The states only a torrent has, and what one that has arrived is doing.
+    fn of_torrent(job: &JobView, torrent: &TorrentFacts) -> Option<Self> {
+        let is_checking = matches!(torrent.stage, TorrentStage::Checking { .. });
+        Some(match &job.state {
+            JobState::Paused if job.details.awaiting_choice => Self::ChooseFiles,
+            JobState::Probing if torrent.files.is_none() => Self::GettingDetails,
+            // What it gets is known, and next it looks what there is of it.
+            JobState::Probing => Self::Checking,
+            JobState::Downloading if is_checking => Self::Checking,
+            JobState::Completed if torrent.seeding_end.is_some() => Self::Done,
+            JobState::Completed if torrent.is_seeding_paused => Self::Paused,
+            JobState::Completed if is_checking => Self::Checking,
+            JobState::Completed if job.details.scheduled => Self::Scheduled,
+            JobState::Completed => Self::Seeding,
+            _ => return None,
+        })
+    }
+
+    /// Waiting for the user to say what to download.
+    pub(super) fn is_choice(self) -> bool {
+        matches!(self, Self::ChooseQuality | Self::ChooseFiles)
+    }
+
     /// Stopped until something is there that the user can see to, or that
     /// comes back by itself.
     pub(super) fn needs_action(self) -> bool {
@@ -751,11 +942,15 @@ impl State {
             Self::Queued => "Queued",
             Self::Scheduled => "Scheduled",
             Self::FindingMedia => "Finding media",
+            Self::GettingDetails => "Getting details",
             Self::ChooseQuality => "Choose quality",
+            Self::ChooseFiles => "Choose files",
+            Self::Checking => "Checking",
             Self::Downloading => "Downloading",
             Self::Paused => "Paused",
             Self::Finishing => "Finishing",
             Self::Done => "Done",
+            Self::Seeding => "Seeding",
             Self::Failed => "Failed",
             Self::NeedsFfmpeg => "Needs ffmpeg",
             Self::NoNetwork => "No network",
@@ -764,13 +959,18 @@ impl State {
     }
 
     /// The 12 px mark before the word. Each has its own outline, so a state
-    /// reads without colour; the two working states share the spinner and
-    /// the word tells them apart.
+    /// reads without colour; the working states share the spinner and the
+    /// word tells them apart.
     pub(super) fn mark(self) -> &'static str {
         match self {
-            Self::Queued | Self::Scheduled | Self::ChooseQuality => "mark-queued",
-            Self::FindingMedia | Self::Finishing => "mark-spinner",
+            Self::Queued | Self::Scheduled | Self::ChooseQuality | Self::ChooseFiles => {
+                "mark-queued"
+            }
+            Self::FindingMedia | Self::GettingDetails | Self::Checking | Self::Finishing => {
+                "mark-spinner"
+            }
             Self::Downloading => "mark-down",
+            Self::Seeding => "mark-up",
             Self::Paused => "mark-paused",
             Self::Done => "mark-done",
             Self::Failed => "mark-failed",
@@ -780,14 +980,21 @@ impl State {
 
     /// Working, with no number to show for it: the mark turns.
     pub(super) fn is_busy(self) -> bool {
-        matches!(self, Self::FindingMedia | Self::Finishing)
+        matches!(
+            self,
+            Self::FindingMedia | Self::GettingDetails | Self::Checking | Self::Finishing
+        )
     }
 
     pub(super) fn tone(self) -> Tone {
         match self {
-            Self::FindingMedia | Self::Downloading | Self::Finishing => Tone::Downloading,
-            Self::Paused | Self::Scheduled => Tone::Paused,
-            Self::Queued | Self::ChooseQuality => Tone::Queued,
+            Self::FindingMedia
+            | Self::GettingDetails
+            | Self::Checking
+            | Self::Downloading
+            | Self::Finishing => Tone::Downloading,
+            Self::Paused | Self::Seeding | Self::Scheduled => Tone::Paused,
+            Self::Queued | Self::ChooseQuality | Self::ChooseFiles => Tone::Queued,
             Self::Done => Tone::Done,
             Self::Failed => Tone::Failed,
             Self::NeedsFfmpeg | Self::NoNetwork | Self::DiskFull => Tone::Warning,
@@ -959,6 +1166,8 @@ pub(super) struct Question {
     pub(super) action: &'static str,
     /// A checkbox that offers to delete finished files as well.
     pub(super) option: Option<&'static str>,
+    /// Something is lost by it.
+    pub(super) is_danger: bool,
 }
 
 /// How many downloads each filter holds, counted in one pass.
@@ -1090,7 +1299,8 @@ impl Downloads {
                 let state = was.state();
                 let mut row = Row {
                     history: was.history,
-                    unopened: State::of(&job) == State::ChooseQuality,
+                    unopened: State::of(&job).is_choice(),
+                    pieces: was.pieces,
                     ..Row::new(job)
                 };
                 if row.state() != state {
@@ -1138,7 +1348,8 @@ impl Downloads {
                     let row = &mut self.rows[i];
                     // Saved progress lags the live numbers; don't jump back.
                     // The ranges are those of the number.
-                    if job.state.is_active() {
+                    // What is told of a torrent is as new as its numbers.
+                    if job.state.is_active() && job.details.torrent.is_none() {
                         let live = &row.job;
                         if live.downloaded > job.downloaded || job.details.ranges.is_none() {
                             job.details.ranges = live.details.ranges.clone();
@@ -1271,12 +1482,17 @@ impl Downloads {
             .sum()
     }
 
+    /// Bytes per second that all torrents send together.
+    pub(super) fn total_up_speed(&self) -> u64 {
+        self.rows.iter().map(Row::up_speed).sum()
+    }
+
     /// Bytes still to come for the downloads that are under way or waiting
     /// for a slot. A download of unknown size adds nothing.
     pub(super) fn bytes_left(&self) -> u64 {
         self.rows
             .iter()
-            .filter(|r| Filter::Active.matches(r.state()) && r.state() != State::ChooseQuality)
+            .filter(|r| Filter::Active.matches(r.state()) && !r.waits())
             .filter_map(|r| Some(r.job.total?.saturating_sub(r.job.downloaded)))
             .sum()
     }
@@ -1321,7 +1537,8 @@ impl Downloads {
     /// again, as its button does.
     pub(super) fn pausable(&self, ids: &[JobId]) -> Vec<JobId> {
         let mut pause = self.those(ids, Row::can_pause);
-        if !pause.iter().any(|row| row.job.state.can_pause()) {
+        let waits = |row: &&Row| row.job.details.waits_for_network && !row.job.state.can_pause();
+        if pause.iter().all(waits) {
             pause.clear();
         }
         pause.sort_by_key(|row| row.job.state.is_active());
@@ -1380,6 +1597,11 @@ impl Downloads {
         }
     }
 
+    pub(super) fn row_mut(&mut self, id: JobId) -> Option<&mut Row> {
+        let at = self.position(id)?;
+        self.rows.get_mut(at)
+    }
+
     /// Notes what there is on the page the download is about.
     pub(super) fn note_media(&mut self, id: JobId, media: FileKind) {
         if let Some(i) = self.position(id) {
@@ -1422,30 +1644,32 @@ impl Downloads {
 
     /// The finished ones that have a file to delete.
     pub(super) fn with_file(&self, ids: &[JobId]) -> Vec<JobId> {
-        ids_of(&self.those(ids, |row| {
-            row.state() == State::Done && row.job.dest.is_some()
-        }))
+        ids_of(&self.those(ids, |row| row.is_done() && row.job.dest.is_some()))
     }
 
     /// What is asked before these downloads leave the list, or `None` when
-    /// all of them are done and nothing is asked.
+    /// all of them are done and nothing is asked. A torrent that still sends
+    /// is not done.
     pub(super) fn remove_question(&self, ids: &[JobId]) -> Option<Question> {
         let unfinished = self.those(ids, |row| !row.is_done());
-        if unfinished.is_empty() {
-            return None;
-        }
+        let sending = self.those(ids, Row::is_sending).len();
         let only = match self.those(ids, |_| true)[..] {
             [row] => Some(row.name()),
             _ => None,
         };
+        let (count, only) = (ids.len(), only.as_deref());
+        if unfinished.is_empty() {
+            let folders = !self.those(ids, Row::has_folder).is_empty();
+            return (sending > 0)
+                .then(|| words::stop_seeding_question(count, only, sending, folders));
+        }
+        let (losing, files) = (unfinished.len(), self.with_file(ids).len());
+        let is_begun = |row: &&Row| row.torrent().is_some() && row.job.downloaded > 0;
+        if unfinished.iter().any(is_begun) {
+            return Some(words::remove_torrents_question(count, only, losing, files));
+        }
         let on_disk = unfinished.iter().map(|row| row.job.downloaded).sum();
-        Some(words::remove_question(
-            ids.len(),
-            only.as_deref(),
-            unfinished.len(),
-            on_disk,
-            self.with_file(ids).len(),
-        ))
+        Some(words::remove_question(count, only, losing, on_disk, files))
     }
 
     /// What is asked before the files of these finished downloads are
@@ -1455,7 +1679,49 @@ impl Downloads {
             [row] => Some(row.name()),
             _ => None,
         };
-        words::delete_question(ids.len(), only.as_deref())
+        if self.those(ids, Row::has_folder).is_empty() {
+            words::delete_question(ids.len(), only.as_deref())
+        } else {
+            words::delete_folders_question(ids.len(), only.as_deref())
+        }
+    }
+
+    /// The torrents that send, or are to: seeding can be stopped for good.
+    pub(super) fn sending(&self, ids: &[JobId]) -> Vec<JobId> {
+        ids_of(&self.those(ids, Row::is_sending))
+    }
+
+    /// Those that have stopped sending for good, and can send again.
+    pub(super) fn sent(&self, ids: &[JobId]) -> Vec<JobId> {
+        ids_of(&self.those(ids, Row::has_sent))
+    }
+
+    /// The torrents that still get pieces, whose order can be chosen.
+    pub(super) fn with_order(&self, ids: &[JobId]) -> Vec<JobId> {
+        let has_order = |row: &Row| {
+            let is_known = row.torrent().is_some_and(|t| t.files.is_some());
+            is_known && !row.is_done() && !row.waits()
+        };
+        ids_of(&self.those(ids, has_order))
+    }
+
+    /// Whether all of these torrents that still get pieces get them in order.
+    pub(super) fn are_in_order(&self, ids: &[JobId]) -> bool {
+        let of_order = self.with_order(ids);
+        let in_order = |row: &Row| row.torrent().is_some_and(|t| t.is_sequential);
+        !of_order.is_empty() && self.those(&of_order, in_order).len() == of_order.len()
+    }
+
+    /// Whether the choice that these downloads wait for is one of files.
+    pub(super) fn choose_files(&self, ids: &[JobId]) -> bool {
+        let waiting = self.those(ids, Row::waits);
+        !waiting.is_empty() && waiting.iter().all(|row| row.is_torrent())
+    }
+
+    /// Whether what these downloads are found by again are magnet links.
+    pub(super) fn have_magnets(&self, ids: &[JobId]) -> bool {
+        let rows = self.those(ids, |_| true);
+        !rows.is_empty() && rows.iter().all(|row| row.has_magnet())
     }
 
     /// The links of these downloads, one on a line.
@@ -1500,9 +1766,8 @@ impl Downloads {
 
     /// Whether anything is transferring: the meter shows a speed, not "Idle".
     pub(super) fn is_transferring(&self) -> bool {
-        self.rows
-            .iter()
-            .any(|r| r.job.state == JobState::Downloading)
+        let moves = |r: &Row| r.job.state == JobState::Downloading || r.up_speed() > 0;
+        self.rows.iter().any(moves)
     }
 
     /// Whether "pause all" would do anything.

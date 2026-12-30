@@ -21,7 +21,7 @@ const LEFT_OUT: char = '…';
 
 /// A name as it is shown, on one line. One that is far too long loses its
 /// middle.
-pub(super) fn shown(name: &str) -> SharedString {
+pub(crate) fn shown(name: &str) -> SharedString {
     let mut chars = visible(name);
     if chars.len() > MOST {
         let half = MOST / 2;
@@ -32,7 +32,7 @@ pub(super) fn shown(name: &str) -> SharedString {
 
 /// A name for a place that cuts a long text at its end. One that is far too
 /// long loses its end here too, so that it is never cut in two places.
-pub(super) fn title(name: &str) -> SharedString {
+pub(crate) fn title(name: &str) -> SharedString {
     let mut chars = visible(name);
     if chars.len() > MOST {
         chars.truncate(MOST);
