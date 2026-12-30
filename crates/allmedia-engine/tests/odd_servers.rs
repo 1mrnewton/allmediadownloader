@@ -423,6 +423,7 @@ async fn a_pause_ends_the_wait_for_a_refused_probe_and_loses_nothing() {
             downloaded: 100,
             ..Segment::new(0, KIB as u64 - 1)
         }],
+        ..ResumeState::default()
     };
     assert_quick(async || {
         let server = Odd::serve(KIB, Manners::default()).await;

@@ -22,7 +22,8 @@ use tracing::{debug, info, warn};
 use crate::{
     EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
     SegmentTable, Source, SourceRequest,
-    file::PartFile,
+    file::{PartFile, remove_if_empty, reserve_beside},
+    marks::{Found, Marks},
     packed::Encoding,
     probe::{self, Target, content_range_len, content_range_start, content_range_total},
     room,
@@ -54,7 +55,10 @@ pub struct DownloadOptions {
     pub retry_delay: Duration,
     /// Where partial data goes. Defaults to `<dest>.part`. A file that is
     /// here already is taken for this download's own, from an earlier run or
-    /// from [`reserve`](crate::reserve), and written over.
+    /// from [`reserve`](crate::reserve), and written over. Unless there is a
+    /// [`DownloadRequest::resume`] and it says that the file is another one:
+    /// that one stays as it is, and the download starts over in a new one
+    /// beside it, which its next [`ResumeState`] names.
     pub part_path: Option<PathBuf>,
     /// What happens when something is at [`DownloadRequest::dest`] by the
     /// time the download is complete. Off (the default): it stays as it is,
@@ -121,9 +125,9 @@ impl Default for DownloadOptions {
 /// [`DownloadRequest::resume`].
 ///
 /// It describes bytes in the partial file, so it is only used if that file
-/// is still there at its full length and the server still has the same
-/// file. Otherwise the download starts over.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// is still there with those bytes in it ([`is_in`](Self::is_in)) and the
+/// server still has the same file. Otherwise the download starts over.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeState {
     pub total: u64,
     /// Validators from the original probe. If the server reports different
@@ -136,6 +140,20 @@ pub struct ResumeState {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub etag_varies: bool,
     pub segments: Vec<Segment>,
+    /// The bytes are as the server sent them. A state from a version that
+    /// asked for a file a server packs unasked in another way doesn't say
+    /// so, and then such a file starts over: some of its bytes may be
+    /// unpacked and others not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_sent: bool,
+    /// What the partial file is known by. Not in a state from a version that
+    /// went by its length alone.
+    #[serde(default, skip_serializing_if = "Marks::is_empty")]
+    pub marks: Marks,
+    /// The name of the partial file, if it isn't the one that was asked for
+    /// because another file is there. It is in the same folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<String>,
 }
 
 impl ResumeState {
@@ -143,8 +161,36 @@ impl ResumeState {
         self.segments.iter().map(|s| s.downloaded).sum()
     }
 
-    /// Same file on the server as when this state was saved?
+    /// Whether the file at `part` is the partial file that this state is
+    /// about: it has the full length, and what it holds is what was written
+    /// there. A copy that was put back is as good as the file itself. Another
+    /// file of the same length is not, and neither is this one if somebody
+    /// has written to it. That is checked in some places all over the file
+    /// and not everywhere.
+    ///
+    /// A state from an older version knows only the length. Reads a few
+    /// megabytes at most, and blocks for that long.
+    pub fn is_in(&self, part: &Path) -> io::Result<bool> {
+        Ok(self.marks.look(part, self.total)? == Found::Own)
+    }
+
+    /// The path of the partial file, if `asked` is where it should be.
+    fn part_path(&self, asked: &Path) -> PathBuf {
+        let name = self.partial.as_deref().map(Path::new);
+        // Never out of the folder, whatever somebody has put there.
+        match name.filter(|name| name.file_name() == Some(name.as_os_str())) {
+            Some(name) => asked.with_file_name(name),
+            None => asked.to_owned(),
+        }
+    }
+
+    /// Same file on the server as when this state was saved, and the same
+    /// bytes of it?
     fn matches(&self, info: &ProbeInfo) -> bool {
+        self.is_same_file(info) && (self.as_sent || info.encoding.is_none())
+    }
+
+    fn is_same_file(&self, info: &ProbeInfo) -> bool {
         if self.etag_varies {
             let dated = self.last_modified.is_some();
             return info.total == Some(self.total)
@@ -275,6 +321,7 @@ impl Engine {
             traffic: Traffic::default(),
             signal: stop_tx,
             claimable: watch::Sender::new(true),
+            marks: Mutex::default(),
             synced: Synced::default(),
         });
         let task = tokio::spawn(run(self.clone(), request, shared.clone()));
@@ -446,6 +493,8 @@ struct FileMeta {
     trust: EtagTrust,
     /// See [`ProbeInfo::encoding`].
     encoding: Option<Encoding>,
+    /// See [`ResumeState::partial`].
+    partial: Option<String>,
 }
 
 /// How far another ETag proves that the file is another one.
@@ -513,6 +562,7 @@ impl FileMeta {
             last_modified,
             trust,
             encoding: info.encoding.clone(),
+            partial: None,
         }
     }
 
@@ -603,6 +653,9 @@ struct Shared {
     /// A connection that waits for a host slot watches it: when the last
     /// such range is gone there is nothing left to wait for.
     claimable: watch::Sender<bool>,
+    /// The marks of what the table says is written. Only used while the
+    /// table is locked, so that the two agree.
+    marks: Mutex<Marks>,
     /// What of the table is on the disk.
     synced: Synced,
 }
@@ -625,6 +678,17 @@ impl Shared {
         result
     }
 
+    fn marks(&self) -> MutexGuard<'_, Marks> {
+        self.marks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What was written so far, whether the disk has it or not.
+    fn written(&self) -> Option<(Vec<Segment>, Marks)> {
+        let table = self.table();
+        let segments = table.as_ref()?.segments();
+        Some((segments, self.marks().clone()))
+    }
+
     fn resume_state(&self) -> Option<ResumeState> {
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let FileMeta {
@@ -633,12 +697,13 @@ impl Shared {
             last_modified,
             trust,
             encoding: _,
+            partial,
         } = meta?;
         // Set together with the table.
-        let written = self.table().as_ref()?.segments();
-        let segments = match self.synced.is_trusted() {
+        let written = self.written()?;
+        let (segments, marks) = match self.synced.is_trusted() {
             true => written,
-            false => self.synced.segments(),
+            false => self.synced.known(),
         };
         Some(ResumeState {
             total,
@@ -646,6 +711,9 @@ impl Shared {
             last_modified,
             etag_varies: trust == EtagTrust::Useless,
             segments,
+            as_sent: true,
+            marks,
+            partial,
         })
     }
 
@@ -767,10 +835,87 @@ async fn run(
         "download starting"
     );
 
-    if info.segmentable() {
-        run_segmented(&engine, &request, req, &info, &shared).await
+    let partial = Partial::find(&request, &info).await?;
+    let path = partial.path.clone();
+    let is_beside = partial.beside().is_some();
+    let ended = if info.segmentable() {
+        run_segmented(&engine, &request, req, &info, partial, &shared).await
     } else {
-        run_single(&engine, &request, req, &info, &shared).await
+        run_single(&engine, &request, req, &info, &path, &shared).await
+    };
+    if is_beside {
+        // Nobody but this download knows the path, so nobody else could
+        // delete the file. It is empty if there is nothing to go on with.
+        remove_if_empty(&path);
+    }
+    ended
+}
+
+/// Where a download writes to, and what is there of it already.
+struct Partial {
+    /// What [`DownloadRequest::part_path`] says.
+    asked: PathBuf,
+    path: PathBuf,
+    /// The state that `path` has the bytes of, if the download goes on with
+    /// them.
+    resumed: Option<ResumeState>,
+}
+
+impl Partial {
+    /// Looks whether the partial file is what the request's state says. If
+    /// it is another file, there is a new one beside it from here on.
+    async fn find(request: &DownloadRequest, info: &ProbeInfo) -> Result<Self, EngineError> {
+        let asked = request.part_path();
+        let Some(state) = request.resume.clone() else {
+            return Ok(Self {
+                path: asked.clone(),
+                asked,
+                resumed: None,
+            });
+        };
+        let info = info.clone();
+        let look = move || {
+            let mut path = state.part_path(&asked);
+            let found = state.marks.look(&path, state.total)?;
+            let resumed = match found {
+                Found::Own if state.matches(&info) => Some(state),
+                Found::Own => {
+                    info!("file changed on the server since the pause; starting over");
+                    None
+                }
+                Found::Nothing | Found::Spoilt => {
+                    warn!(
+                        path = %path.display(),
+                        "partial file is missing or was cut short; starting over"
+                    );
+                    None
+                }
+                Found::Anothers => {
+                    let new = reserve_beside(&asked)?;
+                    warn!(
+                        path = %path.display(),
+                        new = %new.display(),
+                        "partial file is another one or was changed; leaving it alone and starting over"
+                    );
+                    path = new;
+                    None
+                }
+            };
+            Ok::<_, io::Error>(Self {
+                asked,
+                path,
+                resumed,
+            })
+        };
+        let found = tokio::task::spawn_blocking(look).await;
+        Ok(found.map_err(io::Error::other)??)
+    }
+
+    /// See [`ResumeState::partial`].
+    fn beside(&self) -> Option<String> {
+        let is_beside = self.path != self.asked;
+        let name = self.path.file_name().filter(|_| is_beside)?;
+        Some(name.to_string_lossy().into_owned())
     }
 }
 
@@ -877,36 +1022,14 @@ async fn run_segmented(
     request: &DownloadRequest,
     req: SourceRequest,
     info: &ProbeInfo,
+    partial: Partial,
     shared: &Arc<Shared>,
 ) -> Result<Outcome, EngineError> {
     let total = info.total.expect("segmentable implies a known size");
     let opts = &request.options;
 
-    let part_path = request.part_path();
-    let resumed = request
-        .resume
-        .as_ref()
-        .filter(|r| {
-            let ok = r.matches(info);
-            if !ok {
-                info!("file changed on the server since the pause; starting over");
-            }
-            ok
-        })
-        .filter(|_| {
-            // The saved segments describe bytes in the part file. If that
-            // file is gone or isn't the full length any more, they describe
-            // nothing: opening it again would create zeros where data is
-            // claimed to be.
-            let ok = part_file_is_intact(&part_path, total);
-            if !ok {
-                warn!(
-                    path = %part_path.display(),
-                    "partial file is missing or was cut short; starting over"
-                );
-            }
-            ok
-        });
+    let part_path = &partial.path;
+    let resumed = partial.resumed.as_ref();
     let table = match resumed {
         Some(r) => SegmentTable::from_segments(&r.segments, opts.min_split),
         None => SegmentTable::plan(total, opts.connections, opts.min_split),
@@ -915,11 +1038,11 @@ async fn run_segmented(
     room::check(part_path.clone(), total, missing).await?;
     // One that is there already was reserved for this download, or is its
     // own from an earlier run.
-    let reserved = std::fs::symlink_metadata(&part_path).is_ok();
-    let file = PartFile::open(&part_path, resumed.is_none())?;
+    let reserved = std::fs::symlink_metadata(part_path).is_ok();
+    let file = PartFile::open(part_path, resumed.is_none())?;
     if let Err(e) = file.set_len(total) {
         // A disk without sparse files can turn out to be full here.
-        let e = room::write_error(e, &part_path, missing);
+        let e = room::write_error(e, part_path, missing);
         if resumed.is_none() {
             file.discard(reserved);
         }
@@ -929,9 +1052,14 @@ async fn run_segmented(
     shared
         .downloaded
         .store(table.downloaded(), Ordering::Relaxed);
-    shared.synced.begin(table.segments());
+    let marks = resumed.map(|r| r.marks.clone()).unwrap_or_default();
+    *shared.marks() = marks.clone();
+    shared.synced.begin(table.segments(), marks);
     *shared.table() = Some(table);
-    let meta = FileMeta::new(total, info, resumed);
+    let meta = FileMeta {
+        partial: partial.beside(),
+        ..FileMeta::new(total, info, resumed)
+    };
     let etag_varies = meta.trust == EtagTrust::Useless;
     *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
 
@@ -990,7 +1118,7 @@ async fn run_segmented(
 
     let disk_failed = |e| {
         let written = shared.downloaded.load(Ordering::Relaxed);
-        room::write_error(e, &part_path, total.saturating_sub(written))
+        room::write_error(e, part_path, total.saturating_sub(written))
     };
     if !matches!(fetched, Ok(true)) {
         shared.abort();
@@ -1024,13 +1152,7 @@ async fn run_segmented(
 /// resume state.
 async fn sync(shared: &Arc<Shared>, file: &PartFile) -> io::Result<()> {
     let (shared, file) = (shared.clone(), file.clone());
-    let written = |shared: &Shared| {
-        let table = shared.table();
-        table
-            .as_ref()
-            .map(SegmentTable::segments)
-            .unwrap_or_default()
-    };
+    let written = |shared: &Shared| shared.written().unwrap_or_default();
     let work = move || shared.synced.sync(|| written(&shared), || file.sync());
     tokio::task::spawn_blocking(work)
         .await
@@ -1190,12 +1312,6 @@ impl Workers {
             }
         }
     }
-}
-
-/// A resume may only trust its saved segments if the part file they were
-/// written to is still there at its full, preallocated length.
-fn part_file_is_intact(path: &Path, total: u64) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == total)
 }
 
 /// Hands over what a worker has to itself when it stops, however it does.
@@ -1821,14 +1937,17 @@ async fn flush(ctx: &Ctx, idx: SegmentIdx, buf: &mut Vec<u8>) -> Result<bool, En
     let want = buf.len() as u64;
     let (offset, len) = ctx.shared.with_table(|t| t.reserve(idx, want));
     if len > 0 {
-        let data = buf[..len as usize].to_vec();
-        if let Err(e) = ctx.file.write_at(offset, data).await {
+        let data = &buf[..len as usize];
+        if let Err(e) = ctx.file.write_at(offset, data.to_vec()).await {
             ctx.shared.with_table(|t| t.release(idx));
             let written = ctx.shared.downloaded.load(Ordering::Relaxed);
             let missing = ctx.total.saturating_sub(written);
             return Err(room::write_error(e, ctx.file.path(), missing));
         }
-        ctx.shared.with_table(|t| t.commit(idx, len));
+        ctx.shared.with_table(|t| {
+            t.commit(idx, len);
+            ctx.shared.marks().note(ctx.total, offset, data);
+        });
         ctx.shared.downloaded.fetch_add(len, Ordering::Relaxed);
     }
     buf.clear();
@@ -1956,13 +2075,13 @@ async fn run_single(
     request: &DownloadRequest,
     req: SourceRequest,
     info: &ProbeInfo,
+    part_path: &Path,
     shared: &Arc<Shared>,
 ) -> Result<Outcome, EngineError> {
     let opts = &request.options;
-    let part_path = request.part_path();
     // A partial file that is there before the first attempt was reserved
     // for this download, or is its own from an earlier run.
-    let reserved = std::fs::symlink_metadata(&part_path).is_ok();
+    let reserved = std::fs::symlink_metadata(part_path).is_ok();
     // One connection, and it is never given up for another download: with
     // no ranges that would throw away everything received so far.
     let seat = Seat::take(&engine.net, &info.url)?;
@@ -1983,7 +2102,7 @@ async fn run_single(
             req: &req,
             info,
             shared,
-            part_path: &part_path,
+            part_path,
             seat: &seat,
             global: &global,
             written: &mut written,
@@ -2201,6 +2320,7 @@ mod tests {
             last_modified: last_modified.map(str::to_owned),
             trust: EtagTrust::Proven,
             encoding: None,
+            partial: None,
         }
     }
 
@@ -2387,6 +2507,7 @@ mod tests {
             last_modified: last_modified.map(str::to_owned),
             etag_varies,
             segments: Vec::new(),
+            ..ResumeState::default()
         };
         let info = |last_modified: Option<&str>| ProbeInfo {
             url: Url::parse("http://site.example/f").unwrap(),

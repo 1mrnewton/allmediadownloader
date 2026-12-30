@@ -261,6 +261,7 @@ mod tests {
                         end: 999,
                         downloaded: 300,
                     }],
+                    ..ResumeState::default()
                 }),
             ),
             part(

@@ -246,6 +246,33 @@ fn gunzip(path: &Path) -> Vec<u8> {
     out
 }
 
+/// A version from before packed files were kept as they are sent has saved
+/// some of the file unpacked. Nothing in its state says so.
+#[tokio::test]
+async fn a_packed_file_from_an_older_version_starts_over() {
+    let original = table(900 * KIB);
+    let (server, link) = packing("/table.csv", "text/csv", &original, true).await;
+    let total = gzip(&original).len();
+    let folder = Folder::new();
+    let dest = folder.0.join("table.csv");
+    let mut part = original.clone();
+    part.resize(total, 0);
+    std::fs::write(folder.0.join("table.csv.part"), &part).unwrap();
+    let state = format!(
+        r#"{{"total":{total},"etag":"\"p\"","last_modified":null,
+            "segments":[{{"start":0,"end":{},"downloaded":200000}}]}}"#,
+        total - 1
+    );
+    let mut request = request(SourceRequest::new(link), dest);
+    request.resume = Some(serde_json::from_str(&state).unwrap());
+
+    let path = saved(engine().start(request).wait().await.unwrap());
+
+    assert_eq!(folder.names(), ["table.csv.gz"]);
+    assert!(gunzip(&path) == original);
+    assert!(server.state.bytes_served.load(Ordering::SeqCst) >= total as u64);
+}
+
 /// A server that has `original` packed and sends it so, whatever it is asked.
 async fn packing(path: &str, content_type: &str, original: &[u8], ranges: bool) -> (Server, Url) {
     let server = serve(ServerConfig {

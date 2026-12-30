@@ -11,7 +11,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use crate::Segment;
+use crate::{Segment, marks::Marks};
 
 #[derive(Debug, Default)]
 pub(crate) struct Synced {
@@ -32,6 +32,8 @@ pub(crate) struct Synced {
 struct Known {
     /// The ranges of the file, and how much of each is on the disk.
     segments: Vec<Segment>,
+    /// Of what is on the disk only: of these ranges.
+    marks: Marks,
     trust: Trust,
 }
 
@@ -52,12 +54,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Synced {
     /// These are on the disk from an earlier run, or hold nothing yet.
-    pub(crate) fn begin(&self, segments: Vec<Segment>) {
-        lock(&self.known).segments = segments;
+    pub(crate) fn begin(&self, segments: Vec<Segment>, marks: Marks) {
+        let known = &mut lock(&self.known);
+        (known.segments, known.marks) = (segments, marks);
     }
 
-    pub(crate) fn segments(&self) -> Vec<Segment> {
-        lock(&self.known).segments.clone()
+    /// The ranges, and the marks of what they hold.
+    pub(crate) fn known(&self) -> (Vec<Segment>, Marks) {
+        let known = lock(&self.known);
+        (known.segments.clone(), known.marks.clone())
     }
 
     /// Has what was written count without a sync, unless something went
@@ -81,7 +86,7 @@ impl Synced {
     /// anything new. Blocks for as long as that takes.
     pub(crate) fn sync(
         &self,
-        written: impl FnOnce() -> Vec<Segment>,
+        written: impl FnOnce() -> (Vec<Segment>, Marks),
         sync: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         #[cfg(test)]
@@ -91,7 +96,7 @@ impl Synced {
             return Err(io::Error::new(kind, "the disk lost some of the file"));
         }
         // Before the sync: what is written while it runs may miss it.
-        let written = written();
+        let (written, marks) = written();
         if written == lock(&self.known).segments {
             return Ok(());
         }
@@ -99,7 +104,7 @@ impl Synced {
             *failed = Some(e.kind());
             self.distrust();
         })?;
-        lock(&self.known).segments = written;
+        self.begin(written, marks);
         Ok(())
     }
 
@@ -123,51 +128,56 @@ mod tests {
         }]
     }
 
+    fn so_far(downloaded: u64) -> (Vec<Segment>, Marks) {
+        (written(downloaded), Marks::default())
+    }
+
     #[test]
     fn only_what_the_disk_has_taken_counts() {
         let synced = Synced::default();
-        synced.begin(written(10));
-        assert_eq!(synced.segments(), written(10));
+        synced.begin(written(10), Marks::default());
+        assert_eq!(synced.known().0, written(10));
 
         // What comes in while a sync runs is for the next one.
         let now = Mutex::new(20);
-        let look = || written(*now.lock().expect("a number"));
+        let look = || so_far(*now.lock().expect("a number"));
         let sync = || {
             *now.lock().expect("a number") = 30;
             Ok(())
         };
         synced.sync(look, sync).expect("synced");
-        assert_eq!(synced.segments(), written(20));
+        assert_eq!(synced.known().0, written(20));
 
         synced
-            .sync(|| written(20), || panic!("there is nothing new"))
+            .sync(|| so_far(20), || panic!("there is nothing new"))
             .expect("nothing to do");
     }
 
     #[test]
     fn after_a_sync_that_failed_none_is_believed() {
         let synced = Synced::default();
-        synced.begin(written(0));
-        synced.sync(|| written(20), || Ok(())).expect("synced");
+        synced.begin(written(0), Marks::default());
+        synced.sync(|| so_far(20), || Ok(())).expect("synced");
         let full = || Err(io::ErrorKind::StorageFull.into());
-        synced.sync(|| written(40), full).expect_err("lost");
-        let again = synced.sync(|| written(40), || panic!("not asked again"));
+        synced.sync(|| so_far(40), full).expect_err("lost");
+        let again = synced.sync(|| so_far(40), || panic!("not asked again"));
         let error = again.expect_err("still lost");
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-        assert_eq!(synced.segments(), written(20));
+        assert_eq!(synced.known().0, written(20));
     }
+
     #[test]
     fn a_disk_is_trusted_until_it_fails_and_never_again() {
         let synced = Synced::default();
-        synced.begin(written(0));
+        synced.begin(written(0), Marks::default());
         assert!(!synced.is_trusted());
         synced.trust();
         assert!(synced.is_trusted());
-        synced.sync(|| written(20), || Ok(())).expect("synced");
+        synced.sync(|| so_far(20), || Ok(())).expect("synced");
         assert!(synced.is_trusted());
 
         let broken = || Err(io::ErrorKind::NotConnected.into());
-        synced.sync(|| written(40), broken).expect_err("lost");
+        synced.sync(|| so_far(40), broken).expect_err("lost");
         assert!(!synced.is_trusted());
         synced.trust();
         assert!(!synced.is_trusted());

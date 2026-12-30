@@ -363,6 +363,7 @@ async fn a_crash_at_the_very_end_loses_nothing() {
             end: LEN as u64 - 1,
             downloaded: LEN as u64,
         }],
+        ..ResumeState::default()
     });
     let path = completed(engine().start(r).wait().await.unwrap());
     assert_eq!(path, dir.path("out (1).bin"));
