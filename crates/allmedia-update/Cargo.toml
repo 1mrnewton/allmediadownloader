@@ -33,5 +33,11 @@ rustix = { version = "1", default-features = false, features = ["std", "fs", "pr
 allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
 allmedia-testkit.workspace = true
 
+# Its program is run as the old and as the new version of an app, so it needs
+# a `main` of its own.
+[[test]]
+name = "start_again"
+harness = false
+
 [lints]
 workspace = true
