@@ -14,7 +14,10 @@ mod lock;
 mod migrations;
 pub mod private;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use rusqlite::{OptionalExtension, Row, params, types::ValueRef};
 
@@ -125,6 +128,17 @@ impl Store {
         Ok(Self {
             db: db::Db::open(None)?,
         })
+    }
+
+    /// How long a write waits, unless [`Store::set_lock_wait`] says
+    /// something else.
+    pub const LOCK_WAIT: Duration = db::LOCK_WAIT;
+
+    /// How long a write from now on waits while another program has the
+    /// database locked, before it fails ([`StoreError::is_locked`]). For
+    /// tests, which have no time.
+    pub async fn set_lock_wait(&self, wait: Duration) -> Result<(), StoreError> {
+        self.db.call(move |c| Ok(c.busy_timeout(wait)?)).await
     }
 
     /// Closes the database, also for every other clone: what they ask from

@@ -30,7 +30,7 @@ use crate::{
 
 /// How long to wait before a job's link that was turned away is looked at
 /// again. A link that is dead costs four requests and three and a half seconds.
-const LOOK_WAITS: [Duration; 3] = [
+pub(crate) const LOOK_WAITS: [Duration; 3] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -125,6 +125,8 @@ pub(crate) struct Media {
     /// What is known of the job this is for, if its link was caught on a
     /// page.
     caught: Option<caught::Seen>,
+    /// See [`crate::Waits::looks`].
+    waits: [Duration; 3],
 }
 
 /// How a job chooses its format.
@@ -258,7 +260,14 @@ impl Media {
             selector: Arc::new(selector),
             tools,
             caught: None,
+            waits: LOOK_WAITS,
         }
+    }
+
+    /// The same with other pauses between two looks at a link.
+    pub(crate) fn with_waits(mut self, waits: [Duration; 3]) -> Self {
+        self.waits = waits;
+        self
     }
 
     /// The same for a job whose link was caught on a page.
@@ -286,7 +295,7 @@ impl Media {
     /// other reasons.
     async fn extract_patiently(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
         let is_known = self.sites.site_of(&link.url).is_some();
-        for wait in LOOK_WAITS {
+        for wait in self.waits {
             let found = self.extract(link).await;
             let forbidden = match &found {
                 Err(e) => matches!(

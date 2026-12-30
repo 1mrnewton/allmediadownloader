@@ -103,8 +103,10 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use expand::News;
+pub(crate) use save::FIRST_PAUSE;
 use save::{Part, Unsaved};
-use shutdown::{Closing, SHUTDOWN_GRACE};
+use shutdown::Closing;
+pub(crate) use shutdown::SHUTDOWN_GRACE;
 use timetable::{expected_name, known_name, sort};
 use torrents::Torrents;
 
@@ -412,7 +414,7 @@ pub(crate) struct Actor {
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
     shutdown: Option<Closing>,
-    /// How long a shutdown waits: [`SHUTDOWN_GRACE`], less in tests.
+    /// How long a shutdown waits: see [`crate::Waits::shutdown`].
     grace: Duration,
     /// What the rows show beside the jobs.
     row_facts: RowFacts,
@@ -440,6 +442,7 @@ impl Actor {
             Some(path) => Store::open(path)?,
             None => Store::in_memory()?,
         };
+        store.set_lock_wait(config.waits.lock).await?;
         let preferences = Preferences::load(&store, &config).await?;
         let net = Net::new(&config.net)?;
         net.limiter()
@@ -466,7 +469,8 @@ impl Actor {
             config.live_fixes.as_ref(),
             &config.net,
         )?;
-        let media = Media::new(sites, preferences.selector()?, tools);
+        let media =
+            Media::new(sites, preferences.selector()?, tools).with_waits(config.waits.looks);
         let cookies = Cookies::load(&config);
         let max_active = preferences.max_active();
 
@@ -484,7 +488,7 @@ impl Actor {
                 (rec, meta)
             })
             .collect();
-        let mut unsaved = Unsaved::default();
+        let mut unsaved = Unsaved::new(config.waits.unsaved);
         Self::tidy(&store, &mut unsaved, &mut rows).await;
         for (mut rec, meta) in rows {
             // Anything that was in flight when the app stopped goes back in
@@ -519,6 +523,7 @@ impl Actor {
         let shared = (net, engine.global_limit().clone());
         let torrents = Torrents::new(&config, shared, preferences.saved(), itx.clone());
         let mut actor = Self {
+            grace: config.waits.shutdown,
             config,
             store,
             engine,
@@ -539,7 +544,6 @@ impl Actor {
             itx,
             irx,
             shutdown: None,
-            grace: SHUTDOWN_GRACE,
             row_facts,
             unsaved,
             closing: watch::Sender::new(false),
