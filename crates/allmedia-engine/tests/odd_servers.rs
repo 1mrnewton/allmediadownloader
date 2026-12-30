@@ -19,7 +19,7 @@ use allmedia_engine::{
     ResumeState, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use odd::{Asked, Etag, IfRange, Manners, Odd, TempDir};
+use odd::{Asked, Etag, HANGS_UP, IfRange, Manners, Odd, TempDir};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -664,4 +664,117 @@ async fn a_pause_ends_the_wait_of_the_one_that_asks_again_and_of_the_others() {
         took
     })
     .await;
+}
+
+/// The requests for a part of the file that were answered with a reset.
+fn turned_away(server: &Odd) -> usize {
+    let log = server.log();
+    log.iter().filter(|asked| asked.status == HANGS_UP).count()
+}
+
+#[tokio::test]
+async fn connections_that_are_hung_up_on_leave_the_one_that_works_alone() {
+    let manners = Manners {
+        cap: 1,
+        cap_status: HANGS_UP,
+        held_at: 64 * KIB,
+        ..Manners::default()
+    };
+    let server = Odd::serve(2 * MIB, manners).await;
+    let dir = TempDir::new("hangs-up");
+    let dest = dir.path("out.bin");
+    let mut request = request(server.url("/file.bin"), &dest);
+    // Far longer than the look below.
+    request.options.retry_delay = Duration::from_secs(4);
+    let handle = engine().start(request);
+    // The first may be turned away as well, while the probe is counted.
+    until("seven are turned away beside one", || {
+        turned_away(&server) >= 7 && server.running("/file.bin") == 1
+    })
+    .await;
+    let once = turned_away(&server);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(turned_away(&server), once, "they leave it alone");
+    assert!(once <= 9, "{once} requests for nothing");
+
+    // Their ranges are not kept for them: one does it all.
+    server.change(|m| m.held_at = usize::MAX);
+    assert_complete(handle.wait().await, &dest, &server.content());
+}
+
+#[tokio::test]
+async fn connections_that_break_by_chance_all_come_back() {
+    let manners = Manners {
+        resets_every: 5,
+        held_at: 64 * KIB,
+        ..Manners::default()
+    };
+    let server = Odd::serve(8 * MIB, manners).await;
+    let dir = TempDir::new("by-chance");
+    let dest = dir.path("out.bin");
+    let handle = engine().start(request(server.url("/file.bin"), &dest));
+    until("eight connections", || server.running("/file.bin") == 8).await;
+    assert!(turned_away(&server) > 0);
+
+    server.change(|m| m.held_at = usize::MAX);
+    assert_complete(handle.wait().await, &dest, &server.content());
+}
+
+#[tokio::test]
+async fn connections_come_back_when_the_server_lets_them() {
+    let manners = Manners {
+        cap: 2,
+        cap_status: HANGS_UP,
+        held_at: 64 * KIB,
+        ..Manners::default()
+    };
+    let server = Odd::serve(8 * MIB, manners).await;
+    let dir = TempDir::new("cap-lifted");
+    let dest = dir.path("out.bin");
+    let handle = engine().start(request(server.url("/file.bin"), &dest));
+    until("two connections and a few looks for more", || {
+        server.running("/file.bin") == 2 && turned_away(&server) >= 8
+    })
+    .await;
+    server.change(|m| m.cap = 0);
+    until("eight connections", || server.running("/file.bin") == 8).await;
+
+    server.change(|m| m.held_at = usize::MAX);
+    assert_complete(handle.wait().await, &dest, &server.content());
+}
+
+/// What a server that hangs up on every connection but one costs, with the
+/// options the apps use. No test: it prints times. Run it with
+/// `--ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn measure_a_server_that_hangs_up() {
+    let dir = TempDir::new("measure");
+    for connections in [1, 8] {
+        for round in 0..3 {
+            let manners = Manners {
+                cap: 1,
+                cap_status: HANGS_UP,
+                chunk_delay: Duration::from_millis(2),
+                ..Manners::default()
+            };
+            let server = Odd::serve(8 * MIB, manners).await;
+            let dest = dir.path("out.bin");
+            let source = Arc::new(UrlSource::new(server.url("/file.bin")));
+            let mut request = DownloadRequest::new(source, &dest);
+            request.options.connections = connections;
+            request.options.replace = true;
+            let engine = Engine::new(Net::new(&NetConfig::default()).unwrap());
+            let started = Instant::now();
+            let ended = engine.start(request).wait().await;
+            let took = started.elapsed();
+            let log = server.log();
+            let hung_up = log.iter().filter(|a| a.status == HANGS_UP).count();
+            println!(
+                "{connections} connections, round {round}: {took:.1?}, {} let in, {hung_up} turned away, {}",
+                log.len() - hung_up,
+                if ended.is_ok() { "saved" } else { "failed" },
+            );
+        }
+    }
 }

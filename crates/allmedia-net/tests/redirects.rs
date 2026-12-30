@@ -527,3 +527,47 @@ async fn a_cookie_set_on_a_redirect_goes_to_the_next_link() {
     assert_eq!(format!("{kept:?}"), "HopCookies(1)");
     assert_eq!(ask(options).await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn who_reconnects_by_themselves_hear_of_a_failure_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = Url::parse(&format!("http://{}/f", listener.local_addr().unwrap())).unwrap();
+    let asked = Arc::<Mutex<usize>>::default();
+    let count = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 16 * 1024];
+            let _ = socket.read(&mut buf).await;
+            let n = {
+                let mut count = count.lock().unwrap();
+                *count += 1;
+                *count
+            };
+            // Hangs up on the first one, and is busy for the second.
+            let status = match n {
+                1 => continue,
+                2 => "503 Busy",
+                _ => "200 OK",
+            };
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let net = Net::new(&NetConfig {
+        retry: RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(1),
+            ..RetryPolicy::default()
+        },
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let options = SendOptions::new().no_reconnect();
+    let ask = || net.send_with(net.get(link.clone()).build().unwrap(), &options);
+    assert!(matches!(ask().await, Err(NetError::Transport(_))));
+    assert_eq!(*asked.lock().unwrap(), 1);
+    assert!(ask().await.is_ok());
+    assert_eq!(*asked.lock().unwrap(), 3);
+}

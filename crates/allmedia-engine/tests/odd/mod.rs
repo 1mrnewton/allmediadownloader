@@ -18,6 +18,9 @@ use tokio::{
     sync::watch,
 };
 
+/// As [`Manners::cap_status`]: no answer at all, the connection is reset.
+pub(crate) const HANGS_UP: u16 = 0;
+
 /// What a server says about the version of its file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Etag {
@@ -58,6 +61,9 @@ pub(crate) struct Manners {
     /// Connections allowed at once, the probe included. 0: any number.
     pub(crate) cap: usize,
     pub(crate) cap_status: u16,
+    /// Resets every so many-th connection for a range, whatever the cap: what
+    /// a bad line does by chance. 0: none.
+    pub(crate) resets_every: usize,
     /// How long a connection is still counted after it was closed.
     pub(crate) linger: Duration,
     /// Delay after each 16 KiB.
@@ -88,6 +94,7 @@ impl Default for Manners {
             dead_status: 403,
             cap: 0,
             cap_status: 403,
+            resets_every: 0,
             linger: Duration::ZERO,
             chunk_delay: Duration::ZERO,
             slow_delay: Duration::ZERO,
@@ -126,6 +133,8 @@ struct State {
     replies: AtomicUsize,
     /// Bytes of bodies.
     sent: AtomicUsize,
+    /// Requests for a part of the file.
+    parts: AtomicUsize,
     /// Connections that count for the cap.
     counted: Arc<AtomicUsize>,
 }
@@ -149,6 +158,7 @@ impl Odd {
             transfers: Mutex::default(),
             replies: AtomicUsize::new(0),
             sent: AtomicUsize::new(0),
+            parts: AtomicUsize::new(0),
             counted: Arc::default(),
         });
         let serving = state.clone();
@@ -271,7 +281,14 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
         .filter(|_| manners.ranges && confirmed)
         .and_then(|range| range.strip_prefix("bytes=")?.split_once('-'))
         .map(|(start, end)| (start.parse().unwrap(), end.parse::<usize>().unwrap()));
+    let is_part = range.as_deref().is_some_and(|range| range != "bytes=0-0");
+    let part = 1 + state
+        .parts
+        .fetch_add(usize::from(is_part), Ordering::SeqCst);
+    let by_chance =
+        is_part && manners.resets_every > 0 && part.is_multiple_of(manners.resets_every);
     let status = match asked {
+        _ if by_chance => HANGS_UP,
         _ if path != manners.alive => manners.dead_status,
         _ if over => manners.cap_status,
         Some(_) => 206,
@@ -287,6 +304,10 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
     if number >= manners.answers {
         // Until the client hangs up.
         return socket.read_buf(&mut Vec::new()).await.map(|_| ());
+    }
+
+    if status == HANGS_UP {
+        return socket.set_zero_linger();
     }
 
     let mut head = format!("HTTP/1.1 {status} Whatever\r\nConnection: close\r\n");

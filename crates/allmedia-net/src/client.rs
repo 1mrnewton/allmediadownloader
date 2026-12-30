@@ -202,7 +202,10 @@ impl Net {
                     Some(reply.response.headers().clone())
                 }
                 Err(err) => {
-                    if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
+                    if next.is_none()
+                        || options.no_reconnect
+                        || !RetryPolicy::repeats_after_error(&method, &err)
+                    {
                         return Err(err);
                     }
                     warn!(url = %ShortUrl(&url), error = %err, attempt, "retryable transport error");

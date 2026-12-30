@@ -19,6 +19,7 @@ pub struct SendOptions {
     pub(crate) kind: Kind,
     pub(crate) each_hop: HopHeaders,
     pub(crate) once: bool,
+    pub(crate) no_reconnect: bool,
     pub(crate) cookies: Option<HopCookies>,
 }
 
@@ -85,6 +86,15 @@ impl SendOptions {
     /// [`RetryPolicy`]: crate::RetryPolicy
     pub fn once(mut self) -> Self {
         self.once = true;
+        self
+    }
+
+    /// A request that gets no answer, because the connection to the server or
+    /// the proxy failed, is not repeated: that failure is returned at once.
+    /// For who can do something better meanwhile than wait here. A status that
+    /// is worth another try is repeated as always.
+    pub fn no_reconnect(mut self) -> Self {
+        self.no_reconnect = true;
         self
     }
 

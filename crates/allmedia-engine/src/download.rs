@@ -29,7 +29,7 @@ use crate::{
     room,
     segments::SegmentIdx,
     synced::Synced,
-    traffic::{Doubt, MAX_REPEATS, Refusal, Refused, Traffic},
+    traffic::{Doubt, MAX_REPEATS, Refusal, Refused, Traffic, Unanswered},
 };
 
 /// Tuning for one download.
@@ -988,6 +988,9 @@ enum SegmentEnd {
         /// The link that was refused.
         generation: u64,
     },
+    /// No answer came, and other connections are at work or try the same. This
+    /// one leaves the range to them and rests ([`Traffic::rested`]).
+    Rest,
     /// The connection was given to another download on the same host, which
     /// was waiting for its share. The range stays claimable; this
     /// connection comes back when the host has a slot for it again.
@@ -997,9 +1000,7 @@ enum SegmentEnd {
 #[derive(Debug)]
 enum FetchError {
     /// The server says that the link is no good any more (401, 410).
-    Expired {
-        generation: u64,
-    },
+    Expired { generation: u64 },
     /// The server answered 403: an expired link, or one connection too many.
     Refused(Refused),
     /// The server answered `If-Range` with the whole file, but nothing it
@@ -1010,12 +1011,20 @@ enum FetchError {
     /// whether the file changed or the server sends another one every time.
     /// Asking again tells ([`Compared::Unsure`]).
     AnotherEtag(String),
-    Other(EngineError),
+    Other {
+        error: EngineError,
+        /// Nothing of a body arrived, and no status said why: the connection
+        /// was refused, broke off or stayed silent.
+        unanswered: bool,
+    },
 }
 
 impl From<EngineError> for FetchError {
     fn from(e: EngineError) -> Self {
-        Self::Other(e)
+        Self::Other {
+            error: e,
+            unanswered: false,
+        }
     }
 }
 
@@ -1335,6 +1344,7 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
     };
     let mut signal = ctx.shared.signal.subscribe();
     let mut claimable = ctx.shared.claimable.subscribe();
+    let mut resting = false;
     loop {
         if ctx.shared.signal() != Signal::Run {
             return left();
@@ -1344,6 +1354,15 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
         // give one up.
         if !ctx.shared.with_table(|t| t.claimable()) {
             return left(); // nothing left worth taking
+        }
+        if resting {
+            // Without a slot and without a range.
+            tokio::select! {
+                biased;
+                _ = stopped(&mut signal) => continue,
+                _ = nothing_to_claim(&mut claimable) => continue,
+                _ = ctx.shared.traffic.rested(id) => resting = false,
+            }
         }
         // The slot comes before the range: while this connection waits for
         // its turn on the host, the others can still take every range.
@@ -1373,6 +1392,10 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
         match result {
             Ok(SegmentEnd::Done) => {}
             Ok(SegmentEnd::Stopped) => return left(),
+            Ok(SegmentEnd::Rest) => {
+                debug!(worker = id, "no answer beside other connections; resting");
+                resting = true;
+            }
             Ok(SegmentEnd::Shared) => {
                 debug!(
                     worker = id,
@@ -1452,9 +1475,13 @@ async fn drive_segment(
     let mut cursor_at_failure = cursor();
     let mut signal = ctx.shared.signal.subscribe();
     let mut asked_about_etag = false;
+    // Whether the HTTP layer may repeat a request that gets no answer. It
+    // keeps its slot and its range for that time, which is right when there is
+    // nobody else. Before that is known, the first failure is wanted at once.
+    let mut patient = !ctx.side_by_side;
     loop {
         let generation = *ctx.generation.borrow();
-        let expired = match fetch_segment(ctx, worker, idx, slot.take()).await {
+        let expired = match fetch_segment(ctx, worker, idx, slot.take(), patient).await {
             Ok(end) => return Ok(end),
             Err(FetchError::Expired { generation }) => generation,
             Err(FetchError::Refused(refused)) => {
@@ -1505,7 +1532,33 @@ async fn drive_segment(
                 }
                 continue;
             }
-            Err(FetchError::Other(e)) if e.is_transient() => {
+            Err(FetchError::Other {
+                error: e,
+                unanswered,
+            }) if e.is_transient() => {
+                if unanswered {
+                    let wait = |times| retry_wait(ctx.options.retry_delay, times);
+                    let next = tokio::select! {
+                        biased;
+                        _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
+                        next = ctx.shared.traffic.unanswered(worker, wait) => next,
+                    };
+                    if next == Unanswered::Rest {
+                        return Ok(SegmentEnd::Rest);
+                    }
+                    if !patient {
+                        // Not one of the failures that are counted: each of
+                        // those is several for the HTTP layer. And a short
+                        // wait, because the server may only have to notice
+                        // that our last connection is closed.
+                        patient = true;
+                        debug!(segment = idx, error = %e, "no answer, and nobody else at work");
+                        if wait_or_stop(&ctx.shared, wait(1) / 8).await {
+                            return Ok(SegmentEnd::Stopped);
+                        }
+                        continue;
+                    }
+                }
                 // If the server caps connections per client, use fewer
                 // instead of failing. Only when another connection is making
                 // progress; otherwise this is the only way forward, so retry.
@@ -1522,6 +1575,7 @@ async fn drive_segment(
                 let now = cursor();
                 if now > cursor_at_failure {
                     failures = 0;
+                    patient = !ctx.side_by_side;
                 }
                 cursor_at_failure = now;
                 if failures >= ctx.options.max_retries {
@@ -1535,7 +1589,7 @@ async fn drive_segment(
                 }
                 continue;
             }
-            Err(FetchError::Other(e)) => return Err(e),
+            Err(FetchError::Other { error, .. }) => return Err(error),
         };
         // Asking the source can take a while. A pause ends it.
         tokio::select! {
@@ -1663,6 +1717,8 @@ async fn fetch_segment(
     worker: usize,
     idx: SegmentIdx,
     mut slot: Option<Slot>,
+    // Whether the HTTP layer repeats the request if no answer comes.
+    patient: bool,
 ) -> Result<SegmentEnd, FetchError> {
     if ctx.shared.with_table(|t| t.segment(idx).is_done()) {
         return Ok(SegmentEnd::Done);
@@ -1754,6 +1810,9 @@ async fn fetch_segment(
     if ctx.side_by_side {
         options = options.file_part();
     }
+    if !patient {
+        options = options.no_reconnect();
+    }
     if let Some(tag) = &if_range {
         builder = builder.header(header::IF_RANGE, tag);
     }
@@ -1770,7 +1829,12 @@ async fn fetch_segment(
             return Err(FetchError::Refused(connection.refused()));
         }
         Err(e) if e.is_link_expired() => return Err(FetchError::Expired { generation }),
-        Err(e) => return Err(EngineError::from(e).into()),
+        Err(e) => {
+            return Err(FetchError::Other {
+                unanswered: e.status().is_none(),
+                error: e.into(),
+            });
+        }
     };
     // Before a single byte of the body is read: is this still our file?
     let answer = Answer::of(&res);
@@ -1816,7 +1880,10 @@ async fn fetch_segment(
                 if flush(ctx, idx, &mut buf).await? {
                     return Ok(SegmentEnd::Done);
                 }
-                return Err(EngineError::from(e).into());
+                return Err(FetchError::Other {
+                    error: e.into(),
+                    unanswered: !delivered,
+                });
             }
         };
         let Some(mut chunk) = chunk else {
@@ -1824,9 +1891,10 @@ async fn fetch_segment(
             if reached_end || ctx.shared.with_table(|t| t.segment(idx).is_done()) {
                 return Ok(SegmentEnd::Done);
             }
-            return Err(
-                EngineError::protocol("connection closed before the range was complete").into(),
-            );
+            return Err(FetchError::Other {
+                error: EngineError::protocol("connection closed before the range was complete"),
+                unanswered: !delivered,
+            });
         };
 
         // The bytes are here. What is left is to wait until the speed
@@ -2598,7 +2666,10 @@ mod tests {
         let changed = |answer| {
             matches!(
                 check_partial(&answer, 0, &mut m.clone(), true),
-                Err(FetchError::Other(EngineError::FileChanged(_)))
+                Err(FetchError::Other {
+                    error: EngineError::FileChanged(_),
+                    ..
+                })
             )
         };
         assert!(changed(Answer {
@@ -2621,7 +2692,10 @@ mod tests {
         let refused = |answer, sent_if_range| {
             matches!(
                 check_partial(&answer, 0, &mut m.clone(), sent_if_range),
-                Err(FetchError::Other(EngineError::Protocol(_)))
+                Err(FetchError::Other {
+                    error: EngineError::Protocol(_),
+                    ..
+                })
             )
         };
         // No If-Range was sent, so a 200 is no answer to it: the server just
@@ -2653,11 +2727,14 @@ mod tests {
         assert!(check_partial(&bare, 100, &mut m.clone(), false).is_ok());
         assert!(matches!(
             check_partial(&range, 200, &mut m.clone(), true),
-            Err(FetchError::Other(EngineError::Protocol(_)))
+            Err(FetchError::Other {
+                error: EngineError::Protocol(_),
+                ..
+            })
         ));
         // The words are read by users.
         let words = |answer: Answer<'_>| match check_partial(&answer, 200, &mut m.clone(), true) {
-            Err(FetchError::Other(e)) => e.to_string(),
+            Err(FetchError::Other { error, .. }) => error.to_string(),
             other => panic!("expected an error, got {other:?}"),
         };
         assert_eq!(
@@ -2678,7 +2755,10 @@ mod tests {
         };
         assert!(matches!(
             check_partial(&other, 100, &mut m.clone(), true),
-            Err(FetchError::Other(EngineError::FileChanged(_)))
+            Err(FetchError::Other {
+                error: EngineError::FileChanged(_),
+                ..
+            })
         ));
     }
 
