@@ -3,7 +3,7 @@
 //! the samples are read.
 
 use crate::error::{At, Error, ErrorKind};
-use crate::sink::{LATEST, Sink};
+use crate::sink::{Found, LATEST, Sink};
 use crate::webvtt;
 
 /// What the initialization section says about the track: all that is needed to
@@ -377,9 +377,9 @@ pub(crate) fn read_webvtt(sample: &Sample<'_>, sink: &mut Sink) -> Result<(), Er
         sink.check_length(words.bytes.len(), at)?;
         let words = String::from_utf8_lossy(words.bytes);
         let text = webvtt::cue_text(&words, at, sink)?;
-        let cue = crate::sink::Found {
-            start: Some(sample.start),
-            end: Some(sample.end),
+        let cue = Found {
+            start: None,
+            end: None,
             text,
         };
         sink.add(cue, at)?;

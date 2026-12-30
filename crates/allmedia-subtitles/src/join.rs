@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use crate::Subtitles;
-use crate::error::{At, Error};
+use crate::error::{At, Error, Place};
 use crate::model::{Cue, Text, Track};
 use crate::mp4::{self, Format, Mp4Track};
 use crate::sink::{Found, Limits, Sink, Tally};
@@ -84,6 +84,7 @@ pub struct Joiner {
 /// A cue and the part it was found in.
 #[derive(Debug)]
 struct Parted {
+    place: Place,
     part: usize,
     /// When the piece begins.
     piece: i64,
@@ -103,6 +104,8 @@ struct Source {
     /// of the track, and how far into the piece it begins.
     sample: Option<(i64, i64, i64)>,
     map: Option<TimestampMap>,
+    /// Where the sample is, or the text begins.
+    at: At,
 }
 
 /// Ticks of MPEG-2 in a millisecond.
@@ -167,6 +170,7 @@ impl Joiner {
                 piece: whole(start),
                 sample: None,
                 map,
+                at: At::Line(1),
             });
             Ok(())
         })
@@ -186,6 +190,7 @@ impl Joiner {
                 piece: whole(start),
                 sample: None,
                 map: None,
+                at: At::Line(1),
             });
             Ok(())
         })
@@ -213,6 +218,7 @@ impl Joiner {
                     piece: whole(start),
                     sample: Some((sample.start, sample.end, sample.start - first)),
                     map: None,
+                    at: At::Byte(sample.at),
                 });
             }
             Ok(())
@@ -281,6 +287,10 @@ impl Joiner {
                 ),
             };
             self.parted.push(Parted {
+                place: Place {
+                    piece: self.sink.piece,
+                    at: source.at,
+                },
                 part: self.parts,
                 piece: source.piece,
                 times,
@@ -350,6 +360,13 @@ impl Joiner {
         for index in order {
             let cue = &cues[index];
             let (start, end) = cue.times;
+            // The document gave one of the two and the sample the other, or the
+            // sample has no length.
+            if end <= start {
+                sink.tally.left_out += 1;
+                sink.tally.first_left_out.get_or_insert(cue.place);
+                continue;
+            }
             sink.step(cue.text.memory());
             let entry = latest.entry(&cue.text);
             let before = match &entry {
@@ -371,7 +388,7 @@ impl Joiner {
                 if run.last_part == cue.part || start > run.end + ROUNDING {
                     continue;
                 }
-                let is_same = start - run.start <= ROUNDING && end.abs_diff(run.end) <= 2;
+                let is_same = start - run.start <= ROUNDING && (end - run.end).abs() <= ROUNDING;
                 if is_same {
                     goes_on = Some(candidate);
                     break;
@@ -381,9 +398,7 @@ impl Joiner {
             if let Some(run) = goes_on {
                 let run = &mut runs[run];
                 run.last_part = cue.part;
-                if end > run.end + ROUNDING {
-                    run.end = end;
-                }
+                run.end = run.end.max(end);
                 continue;
             }
             entry.insert_entry(runs.len());
