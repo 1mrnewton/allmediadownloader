@@ -4,7 +4,7 @@
 
 use std::{
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
 };
@@ -44,6 +44,8 @@ struct Worker {
     /// Never sent anything: its sender goes when the file is closed and
     /// unlocked.
     open: watch::Receiver<()>,
+    /// For errors that are about the file.
+    path: PathBuf,
 }
 
 impl Worker {
@@ -93,16 +95,8 @@ impl Db {
             }
             None => None,
         };
-        let mut conn = match path {
-            Some(path) => Connection::open(path)?,
-            None => Connection::open_in_memory()?,
-        };
-        // WAL: readers never block the writer, and a crash mid-write can't
-        // corrupt the file. NORMAL sync is safe with WAL and much faster.
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        crate::migrations::run(&mut conn)?;
+        let path = path.unwrap_or(Path::new(IN_MEMORY)).to_owned();
+        let conn = connect(&path).map_err(|e| e.of_opening(&path))?;
 
         let closing = lock.as_ref().map(DbLock::closing);
         let (open_tx, open) = watch::channel(());
@@ -127,6 +121,7 @@ impl Db {
                 thread: Some(thread),
                 closing,
                 open,
+                path,
             }),
         })
     }
@@ -159,6 +154,22 @@ impl Db {
                 let _ = reply_tx.send(f(conn));
             })))
             .map_err(|_| StoreError::Closed)?;
-        reply_rx.await.map_err(|_| StoreError::Closed)?
+        let result = reply_rx.await.map_err(|_| StoreError::Closed)?;
+        result.map_err(|e| e.of_file(&self.worker.path))
     }
+}
+
+/// SQLite's name for a database without a file.
+const IN_MEMORY: &str = ":memory:";
+
+/// Opens the database and brings its schema up to date.
+fn connect(path: &Path) -> Result<Connection, StoreError> {
+    let mut conn = Connection::open(path)?;
+    // WAL: readers never block the writer, and a crash mid-write can't
+    // corrupt the file. NORMAL sync is safe with WAL and much faster.
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    crate::migrations::run(&mut conn, path)?;
+    Ok(conn)
 }

@@ -2,6 +2,8 @@
 //! once, in order, inside a transaction. Never edit a released migration; add
 //! a new one.
 
+use std::path::Path;
+
 use rusqlite::Connection;
 
 use crate::StoreError;
@@ -39,11 +41,13 @@ const MIGRATIONS: &[&str] = &[
     ",
 ];
 
-pub(crate) fn run(conn: &mut Connection) -> Result<(), StoreError> {
+/// `path` is for the error.
+pub(crate) fn run(conn: &mut Connection, path: &Path) -> Result<(), StoreError> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let current = usize::try_from(current).unwrap_or(usize::MAX);
     if current > MIGRATIONS.len() {
         return Err(StoreError::TooNew {
+            path: path.into(),
             found: current,
             supported: MIGRATIONS.len(),
         });
@@ -64,8 +68,8 @@ mod tests {
     #[test]
     fn runs_once_and_is_idempotent() {
         let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn).unwrap();
-        run(&mut conn).unwrap();
+        run(&mut conn, Path::new("")).unwrap();
+        run(&mut conn, Path::new("")).unwrap();
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -76,6 +80,11 @@ mod tests {
     fn refuses_a_database_from_a_newer_app() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "user_version", 999).unwrap();
-        assert!(matches!(run(&mut conn), Err(StoreError::TooNew { .. })));
+        let refused = run(&mut conn, Path::new("/data/new"));
+        assert!(
+            matches!(&refused, Err(StoreError::TooNew { path, found: 999, .. })
+                if path == Path::new("/data/new")),
+            "{refused:?}"
+        );
     }
 }
