@@ -41,6 +41,7 @@ mod input;
 mod paths;
 #[path = "widgets/scrolling.rs"]
 mod scrolling;
+#[allow(dead_code)]
 #[path = "../src/theme.rs"]
 mod theme;
 // The gallery shows the controls, not everything the window draws with.

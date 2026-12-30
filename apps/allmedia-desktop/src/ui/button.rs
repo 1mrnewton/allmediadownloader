@@ -306,8 +306,10 @@ impl Button {
     /// Working on the last press: a spinner before the label, no clicks, and
     /// the same width as before. Quiet buttons and links look disabled.
     ///
-    /// A button that can be busy says so also while it is not: a small one is
-    /// a little wider from the beginning, with room for the spinner.
+    /// A button that can be busy says so also while it is not. Unless it has an
+    /// icon, which gives its place to the spinner, it is a little wider from
+    /// the beginning: a small one has 14 at each side instead of 8, and one of
+    /// the default size 15 instead of 12. A large one has the room as it is.
     pub(crate) fn busy(mut self, busy: bool) -> Self {
         self.busy = Some(busy);
         self

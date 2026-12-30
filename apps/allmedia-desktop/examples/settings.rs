@@ -43,6 +43,7 @@ mod samples;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/settings/mod.rs"]
 mod settings;
+#[allow(dead_code)]
 #[path = "../src/theme.rs"]
 mod theme;
 #[allow(dead_code, unused_imports)]

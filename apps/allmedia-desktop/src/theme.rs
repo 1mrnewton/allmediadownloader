@@ -6,11 +6,6 @@
 //! constructor. The theme in force is a gpui global, so swapping it re-themes
 //! every surface on the next frame. Everything else is a constant.
 
-// The list is complete on purpose: it also names the values of surfaces that
-// are not built yet (the compact list, the drop target, what the browser
-// extension shows), so they are added with tokens that already exist.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use allmedia_core::settings;
@@ -365,6 +360,7 @@ pub(crate) fn features_data() -> FontFeatures {
 }
 /// Hashes, and machine strings in a column of figures (peer addresses, piece
 /// numbers): the same with tabular figures.
+#[allow(dead_code)] // Until the peers and the pieces in the details use it. A test does.
 pub(crate) fn features_columns() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1), ("ss02".into(), 1)]))
 }
@@ -432,6 +428,7 @@ impl Global for KeyboardNav {}
 
 // ---- opacity ----------------------------------------------------------------
 pub(crate) const OPACITY_DRAGGED: f32 = 0.6; // a row being dragged
+#[expect(dead_code)] // Until files can be dropped on the window.
 pub(crate) const OPACITY_UNDER_DROP: f32 = 0.4; // rows under the drop target
 
 // ---- windows (§4.6, §5.19, §5.22) -------------------------------------------
@@ -440,6 +437,7 @@ pub(crate) const WINDOW_MIN: (f32, f32) = (720., 480.);
 pub(crate) const SETTINGS_DEFAULT: (f32, f32) = (760., 560.);
 pub(crate) const SETTINGS_MIN: (f32, f32) = (680., 480.);
 pub(crate) const TRAFFIC_LIGHTS: (f32, f32) = (18., 20.); // macOS
+#[expect(dead_code)] // Until the app draws a title bar there.
 pub(crate) const CLIENT_TITLEBAR_H: f32 = 32.; // Linux without system decorations
 
 // ---- regions ----------------------------------------------------------------
@@ -462,6 +460,7 @@ pub(crate) const FACT_VALUE_H: f32 = 24.;
 
 // ---- rows (§5.4) ------------------------------------------------------------
 pub(crate) const ROW_H: f32 = 52.;
+#[allow(dead_code)] // Until there is a compact list. The gallery has such rows.
 pub(crate) const ROW_H_COMPACT: f32 = 30.;
 pub(crate) const SLOT: (f32, f32) = (56., 32.); // picture slot
 pub(crate) const COL_PROGRESS_W: f32 = 200.;
@@ -472,18 +471,27 @@ pub(crate) const NAME_MIN_W: f32 = 160.;
 /// Main-column widths at which comfortable rows change layout (§5.4.4).
 pub(crate) const ROW_BREAK_ACTIONS: f32 = 728.;
 pub(crate) const ROW_BREAK_PROGRESS: f32 = 648.;
+#[expect(dead_code)] // Until there is a compact list.
 pub(crate) const COMPACT_STATE_W: f32 = 112.;
+#[expect(dead_code)] // As above.
 pub(crate) const COMPACT_PROGRESS_W: f32 = 120.;
 pub(crate) const COMPACT_BAR_W: f32 = 76.;
 pub(crate) const COMPACT_PERCENT_W: f32 = 36.;
+#[expect(dead_code)] // Until there is a compact list.
 pub(crate) const COMPACT_SIZE_W: f32 = 76.;
+#[expect(dead_code)] // As above.
 pub(crate) const COMPACT_SPEED_W: f32 = 84.;
+#[expect(dead_code)] // As above.
 pub(crate) const COMPACT_TIME_W: f32 = 76.;
 /// The same for compact rows: Time left, Size, State label.
+#[expect(dead_code)] // As above.
 pub(crate) const COMPACT_BREAK_TIME: f32 = 784.;
+#[expect(dead_code)] // As above.
 pub(crate) const COMPACT_BREAK_SIZE: f32 = 696.;
+#[expect(dead_code)] // As above.
 pub(crate) const COMPACT_BREAK_STATE: f32 = 608.;
 /// Longest hint in a Needs action row, in characters (§5.4.1).
+#[expect(dead_code)] // Until such a row has a hint.
 pub(crate) const ROW_HINT_MAX_CHARS: usize = 45;
 
 // ---- controls ---------------------------------------------------------------
@@ -534,7 +542,7 @@ pub(crate) const MARK_RANGES: [(f32, f32); 2] = [(0., 0.36), (0.60, 0.78)];
 
 // ---- sheets, dialogs, tables (§5.10 to §5.12, §5.20, §5.23) ------------------
 pub(crate) const SHEET_W: f32 = 560.;
-pub(crate) const SHEET_TOP: f32 = 48.; // below the window's top edge
+pub(crate) const SHEET_TOP: f32 = SP_48; // below the window's top edge
 /// A sheet is at most the window's height minus this.
 pub(crate) const SHEET_WINDOW_MARGIN: f32 = 96.;
 pub(crate) const DIALOG_W: f32 = 420.; // also the failed-start window
@@ -567,9 +575,12 @@ pub(crate) const EMPTY_TEXT_W: f32 = 360.;
 /// An empty state stands this share of the list area down (§5.15).
 pub(crate) const EMPTY_FROM_TOP: f32 = 0.4;
 
-// ---- browser extension (§5.24); exported to its CSS with the rest ------------
+// ---- browser extension (§5.24), whose CSS is made from other values here -----
+#[expect(dead_code)] // The extension has its own copy.
 pub(crate) const EXT_POPUP_W: f32 = 320.;
+#[expect(dead_code)] // As above.
 pub(crate) const EXT_ROW_H: f32 = 44.;
+#[expect(dead_code)] // As above.
 pub(crate) const EXT_PLAYER_MIN: (f32, f32) = (200., 120.);
 
 // ---- settings (§5.13) -------------------------------------------------------
@@ -595,6 +606,7 @@ pub(crate) const MS_PANEL_IN: u64 = 140;
 pub(crate) const MS_PANEL_OUT: u64 = 100;
 pub(crate) const MS_TOAST_IN: u64 = 160;
 pub(crate) const MS_TOAST_OUT: u64 = 120;
+#[expect(dead_code)] // gpui has the same, and it can't be set.
 pub(crate) const MS_TOOLTIP_DELAY: u64 = 500;
 pub(crate) const MS_SCROLLBAR_HIDE: u64 = 800;
 /// Letters typed in a menu within this time of one another are one word, and

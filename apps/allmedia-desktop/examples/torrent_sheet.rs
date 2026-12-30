@@ -31,6 +31,7 @@ mod input;
 mod paths;
 #[path = "torrent_sheet/samples.rs"]
 mod samples;
+#[allow(dead_code)]
 #[path = "../src/theme.rs"]
 mod theme;
 #[path = "../src/torrents/mod.rs"]
