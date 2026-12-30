@@ -22,7 +22,7 @@ use allmedia_media::{
 };
 use allmedia_media_cutlass::CutlassBackend;
 use cutlass_matroska::{
-    ebml::{put_bytes, put_master, put_uint},
+    ebml::{UNKNOWN_SIZE, put_bytes, put_id, put_master, put_uint},
     ids,
 };
 
@@ -676,6 +676,73 @@ fn a_length_nobody_states_is_not_made_up() {
     let (got, want) = (read(&out), read(&path));
     assert!(want[0].blocks.iter().any(|block| block.lasts.is_none()));
     same_blocks(&got[0], &want[0], 0);
+}
+
+/// What a recorder writes that does not know how long it will go on: a segment
+/// and clusters without a size.
+#[test]
+fn a_live_file_without_sizes_is_read_to_its_end() {
+    let dir = support::scratch("webm-live");
+    let segment = Segment::fixture("webm/av.webm");
+    let mut bytes = segment.init();
+    for cluster in segment.clusters() {
+        put_id(&mut bytes, ids::CLUSTER);
+        bytes.extend(UNKNOWN_SIZE);
+        bytes.extend(cluster);
+    }
+    let path = dir.join("live.webm");
+    fs::write(&path, bytes).expect("write");
+    let out = dir.join("out.webm");
+    run(remux(&path, vec![vp9(), opus()], &out, Container::WebM)).expect("remuxed");
+    let want = read(&webm("av.webm"));
+    for (got, want) in read(&out).iter().zip(&want) {
+        assert_eq!(got.blocks.len(), want.blocks.len());
+        for (got, want) in got.blocks.iter().zip(&want.blocks) {
+            assert!(got.bytes == want.bytes);
+            assert!((got.at - want.at).abs() <= MS / 2);
+        }
+    }
+    assert!(support::webm::cues(&out) >= 1);
+}
+
+/// Several packets in one block, of which the file gives a time to the first.
+#[test]
+fn packets_that_share_a_block_get_a_time_each() {
+    let dir = support::scratch("webm-laced");
+    let mut segment = Segment::fixture("webm/opus.webm");
+    let packets = read(&webm("opus.webm"))[0].blocks.clone();
+    let mut cluster = Vec::new();
+    put_uint(&mut cluster, ids::TIMESTAMP, 0);
+    for (number, pair) in packets.chunks_exact(2).enumerate() {
+        let mut block = vec![0x81];
+        let at = i16::try_from(number * 40).expect("small");
+        block.extend(at.to_be_bytes());
+        // Sizes in the way of Xiph: one more packet than the 1, and how long
+        // the first of them is.
+        block.extend([0x82, 1]);
+        let mut size = pair[0].bytes.len();
+        while size >= 255 {
+            block.push(255);
+            size -= 255;
+        }
+        block.push(u8::try_from(size).expect("small"));
+        block.extend(&pair[0].bytes);
+        block.extend(&pair[1].bytes);
+        put_bytes(&mut cluster, ids::SIMPLE_BLOCK, &block);
+    }
+    segment.parts.retain(|(id, _)| *id != ids::CLUSTER);
+    segment.parts.push((ids::CLUSTER, cluster));
+    let path = dir.join("laced.webm");
+    fs::write(&path, segment.whole()).expect("write");
+    let out = dir.join("out.webm");
+    run(remux(&path, vec![opus()], &out, Container::WebM)).expect("remuxed");
+    let got = &read(&out)[0].blocks;
+    assert_eq!(got.len(), packets.len() / 2 * 2);
+    for (number, (got, want)) in got.iter().zip(&packets).enumerate() {
+        assert!(got.bytes == want.bytes, "{number}");
+        let at = i64::try_from(number).expect("small") * 20 * MS;
+        assert_eq!(got.at, at, "{number}");
+    }
 }
 
 mod ffmpeg {
