@@ -87,6 +87,9 @@ pub enum Refresh<P> {
     Off,
     /// What is in use is what is published.
     NothingNew,
+    /// The server says that there is no such file (404 or 410). What is in use
+    /// stays in use: to take a file back, an empty one is published.
+    NotPublished,
     /// What is published is for other versions of the app. What is in use
     /// stays in use.
     NotForThisVersion { serial: u64 },
@@ -255,6 +258,7 @@ impl<P: Content> Fetcher<P> {
             (Reply::NotModified, None) => return Ok(Refresh::NothingNew),
         };
         self.on_disk(move |inner| inner.arrived(bytes, shown(&source), etag, before.newest))
+            (Reply::NotThere, _) => return Ok(Refresh::NotPublished),
             .await?
     }
 
@@ -440,6 +444,7 @@ enum Reply {
     NotModified,
 }
 
+    NotThere,
 async fn fetch(net: &Net, source: &Url, known: Option<&HeaderValue>) -> Result<Reply, Error> {
     let mut request = net.get(source.clone());
     if let Some(etag) = known {
@@ -463,6 +468,9 @@ async fn fetch(net: &Net, source: &Url, known: Option<&HeaderValue>) -> Result<R
     }
     if let Some(refused) = reply.status_error() {
         return Err(match reply.retry_after() {
+    if [StatusCode::NOT_FOUND, StatusCode::GONE].contains(&reply.status()) {
+        return Ok(Reply::NotThere);
+    }
             Some(after) => Error::NotNow { after, refused },
             None => refused.into(),
         });

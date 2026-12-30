@@ -15,7 +15,8 @@ let patches = Patches::new(config);
 patches.load_cached()?;                  // at the start, without network
 match patches.refresh().await? {         // whenever the caller likes
     Refresh::New(file) => { /* with_patches(file.payload().patches().clone()) from now on */ }
-    Refresh::NothingNew | Refresh::NotForThisVersion { .. } | Refresh::Off => {}
+    // Nothing new, nothing published, not for this version of the app, or off.
+    _ => {}
 }
 ```
 
@@ -84,8 +85,14 @@ If not, the values in use stay in use, the cached file stays as it is, and the
 caller is told why. Nothing here is fatal. A server that says no and when to
 ask again (`Retry-After`) gives `Error::NotNow`; it is the caller who waits.
 
-If another process brought a newer file while this one waited for its reply,
-that is no error: the newer file is taken from the cache.
+A server that says that there is no such file (404 or 410) gives
+`Refresh::NotPublished`, which is no error: of the kinds of files, there may be
+only one. An earlier file in the cache stays in use.
+
+If another process brought a newer file while this one waited for its reply, the
+newer one is taken from the cache, provided that this version of the app can use
+it. If it is for other versions, or can't be read, the reply is refused as an
+old one (`Refusal::OldSerial`), and what is in use stays in use.
 
 Limits of this:
 

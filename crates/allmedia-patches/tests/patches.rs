@@ -129,9 +129,9 @@ async fn whatever_goes_wrong_leaves_the_values_and_the_cache_alone() {
             matches!(e, Error::Refused(Refusal::NotSigned))
         }),
         (
-            "404",
-            Answer::Status("404 Not Found"),
-            |e| matches!(e, Error::Net(e) if e.status().is_some_and(|s| s == 404)),
+            "403",
+            Answer::Status("403 Forbidden"),
+            |e| matches!(e, Error::Net(e) if e.status().is_some_and(|s| s == 403)),
         ),
         (
             "503",
@@ -179,6 +179,29 @@ async fn whatever_goes_wrong_leaves_the_values_and_the_cache_alone() {
     site.publishes(&new);
     assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
     assert_eq!(doc_id(&patches), "six");
+}
+
+/// Of the two kinds of files, there may be only one.
+#[tokio::test]
+async fn a_file_that_is_not_there_is_no_error() {
+    let (key, folder) = (test_key(), Folder::new("not-there"));
+    let site = Site::new(Answer::Status("404 Not Found")).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    assert_eq!(patches.refresh().await.unwrap(), Refresh::NotPublished);
+    assert!(!folder.0.exists());
+
+    site.answers(Answer::File(signed(&key, 1, "one"), Some("\"v1\"")));
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    let before = folder.content();
+    for gone in ["404 Not Found", "410 Gone"] {
+        site.answers(Answer::Status(gone));
+        assert_eq!(patches.refresh().await.unwrap(), Refresh::NotPublished);
+        assert_eq!(doc_id(&patches), "one", "{gone}");
+        assert_eq!(folder.content(), before, "{gone}");
+    }
+    let restarted = start(&nowhere(), &folder, &[&key]);
+    restarted.load_cached().unwrap();
+    assert_eq!(doc_id(&restarted), "one");
 }
 
 #[tokio::test]
