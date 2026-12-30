@@ -182,6 +182,8 @@ pub(crate) enum SettingsEvent {
 pub(crate) enum PathKind {
     Folder,
     Program,
+    /// A `cookies.txt`.
+    Cookies,
 }
 
 /// The change to this download folder. The system's own is not written down, so

@@ -1,0 +1,158 @@
+//! The way from "Import cookies…" to cookies that are saved: the picker, a
+//! look into the file, the dialog. Each window has its own, draws the dialog
+//! over everything else, and shows what went wrong in its own place.
+
+use allmedia_core::CookiesFrom;
+use gpui::{
+    AppContext, Context, DismissEvent, Entity, EventEmitter, SharedString, Subscription, Task,
+    Window,
+};
+
+use super::{
+    dialog::{CookieDialog, Taken},
+    offer::Offer,
+    saved::Cookies,
+    wanted::Wanted,
+    words::Place,
+};
+use crate::settings::{PathKind, PickPath};
+
+/// Why nothing was imported, in a sentence for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotImported(pub(crate) SharedString);
+
+pub(crate) struct Importer {
+    cookies: Entity<Cookies>,
+    place: Place,
+    /// The picker is open, or the core reads what was picked.
+    working: Option<Task<()>>,
+    asking: Option<Asking>,
+}
+
+struct Asking {
+    dialog: Entity<CookieDialog>,
+    _events: [Subscription; 2],
+}
+
+impl EventEmitter<NotImported> for Importer {}
+
+impl Importer {
+    pub(crate) fn new(cookies: Entity<Cookies>, place: Place) -> Self {
+        Self {
+            cookies,
+            place,
+            working: None,
+            asking: None,
+        }
+    }
+
+    /// Whether the dialog is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.asking.is_some()
+    }
+
+    pub(crate) fn dialog(&self) -> Option<impl gpui::IntoElement + use<>> {
+        self.asking.as_ref().map(|asking| asking.dialog.clone())
+    }
+
+    /// Has the user pick a file, and asks about what is in it. `wanted` is
+    /// the site it is for, when it is for one.
+    pub(crate) fn pick_file(
+        &mut self,
+        wanted: Option<Wanted>,
+        pick_path: &PickPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working.is_some() || self.is_open() {
+            return;
+        }
+        let picked = pick_path(PathKind::Cookies, window, cx);
+        self.working = Some(cx.spawn_in(window, async move |this, cx| {
+            let from = picked.await.map(CookiesFrom::File);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.working = None;
+                if let Some(from) = from {
+                    let offer = move |from, read| Offer::of_file(from, read, wanted.as_ref());
+                    this.look_into(from, offer, window, cx);
+                }
+            });
+        }));
+    }
+
+    /// Asks about cookies that did not come out of a file: `json` is what the
+    /// browser extension sent for the site of `host`, because the user has
+    /// asked it to.
+    #[allow(dead_code)] // The extension can't send them yet.
+    pub(crate) fn hand_over(
+        &mut self,
+        json: Vec<u8>,
+        host: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_open() {
+            return;
+        }
+        let from = CookiesFrom::Extension(json);
+        let offer = move |from, read| Offer::handed_over(from, read, &host);
+        self.look_into(from, offer, window, cx);
+    }
+
+    fn look_into(
+        &mut self,
+        from: CookiesFrom,
+        offer: impl FnOnce(CookiesFrom, allmedia_core::CookiesFile) -> Result<Offer, SharedString>
+        + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let read = self.cookies.read(cx).look_into(from.clone(), cx);
+        self.working = Some(cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.working = None;
+                match read.and_then(|read| offer(from, read)) {
+                    Ok(offer) => this.ask(offer, window, cx),
+                    Err(why) => cx.emit(NotImported(why)),
+                }
+            });
+        }));
+    }
+
+    fn ask(&mut self, offer: Offer, window: &mut Window, cx: &mut Context<Self>) {
+        let (from, cookies) = (offer.from.clone(), self.cookies.clone());
+        let place = self.place;
+        let dialog = cx.new(|cx| CookieDialog::open(offer, place, cookies, window, cx));
+        let events = [
+            cx.subscribe(&dialog, move |this, _, Taken(site), cx| {
+                this.import(from.clone(), site.clone(), cx);
+            }),
+            cx.subscribe(&dialog, |this, _, _: &DismissEvent, cx| {
+                this.asking = None;
+                cx.notify();
+            }),
+        ];
+        self.asking = Some(Asking {
+            dialog,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn import(&mut self, from: CookiesFrom, site: String, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let failed = move |why, cx: &mut gpui::App| {
+            // Its window may have been closed since.
+            let _ = this.update(cx, |_, cx| cx.emit(NotImported(why)));
+        };
+        self.cookies
+            .update(cx, |cookies, cx| cookies.import(from, site, failed, cx));
+    }
+
+    /// The dialog, for a look inside.
+    #[cfg(test)]
+    pub(super) fn asking(&self) -> Option<&Entity<CookieDialog>> {
+        self.asking.as_ref().map(|asking| &asking.dialog)
+    }
+}

@@ -46,7 +46,7 @@ pub(crate) use {
     graph::{GraphScale, Sample, ago_at, place_of, speed_graph},
     highlight::{Typed, named_item, next_item, typed_letter},
     icon::{icon, mark},
-    menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
+    menu::{Menu, MenuEntry, MenuItem, close_open_menu, menu_at, menu_below},
     message::message,
     motion::{Motion, Stage},
     pictures::{Pictures, picture},
@@ -56,7 +56,7 @@ pub(crate) use {
     select::{Select, Selected},
     surface::{closing_cover, fade_out, floating, panel},
     toast::{Toast, ToastKind, Toasts},
-    tooltip::{TooltipExt, cut_text},
+    tooltip::{TooltipExt, cut_text, whole_text},
 };
 
 // Only the gallery (`examples/widgets.rs`) shows this so far.
