@@ -9,15 +9,20 @@ mod support;
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
 };
 
 use allmedia_media::{
-    AudioCodec, AudioTarget, Container, Input, MediaError, MediaOp, MediaOutput, Output, StreamDesc,
+    AudioCodec, AudioTarget, CancelToken, Container, Input, MediaBackend as _, MediaError, MediaOp,
+    MediaOutput, Output, Progress, StreamDesc,
 };
 
+use allmedia_media_cutlass::CutlassBackend;
+
 use support::{
-    aac, fixture, h264, listing, place, read, run, scratch,
-    sound::{Aac, FRAME, Mp3, below, tones, unframed},
+    aac, block_on, fixture, h264, listing, place, read, run, scratch,
+    sound::{Aac, FRAME, Mp3, below, mp3, tones, unframed},
 };
 
 /// The kind of AAC that nearly all of it is.
@@ -45,10 +50,6 @@ fn at_kbps(op: MediaOp, kbps: u32) -> MediaOp {
         },
         other => other,
     }
-}
-
-fn mp3() -> StreamDesc {
-    StreamDesc::audio(AudioCodec::Mp3).in_container(Container::Mp3)
 }
 
 /// What a run says it wrote.
@@ -272,6 +273,114 @@ fn an_mp3_stays_as_it_is() {
         "{error:?}"
     );
     assert_eq!(listing(&dir), ["given.mp3", "in.m4a"]);
+}
+
+/// Sound that takes a while, in a raw file.
+fn long(dir: &Path, rounds: usize) -> PathBuf {
+    let file = dir.join("in.aac");
+    fs::write(&file, Aac::tones(8000, 1, 4.0).raw().repeat(rounds)).expect("write");
+    file
+}
+
+#[test]
+fn a_cancel_in_the_middle_leaves_no_file() {
+    for (name, to) in [("raw", Container::Aac), ("mp3", Container::Mp3)] {
+        let dir = scratch(&format!("audio-cancel-{name}"));
+        // Were it through before it says how far it is, there was too little.
+        for rounds in [500, 5000, 20_000] {
+            let file = long(&dir, rounds);
+            let cancel = CancelToken::new();
+            let stopped_at = Mutex::new(None);
+            let sink = |progress: Progress| {
+                if let Progress::Fraction(done) = progress
+                    && (0.05..1.0).contains(&done)
+                {
+                    stopped_at.lock().expect("lock").get_or_insert(done);
+                    cancel.cancel();
+                }
+            };
+            let op = MediaOp::ExtractAudio {
+                input: Input::new(file, vec![aac(Container::Aac)]),
+                out: Output::new(dir.join("out"), to),
+                convert: (to == Container::Mp3).then(|| AudioTarget::new(AudioCodec::Mp3)),
+            };
+            let result = block_on(CutlassBackend::new().run(op, &sink, cancel.clone()));
+            if stopped_at.lock().expect("lock").is_none() {
+                assert!(result.is_ok(), "{result:?}");
+                fs::remove_file(dir.join("out")).expect("remove");
+                continue;
+            }
+            assert!(matches!(result, Err(MediaError::Cancelled)), "{result:?}");
+            assert_eq!(listing(&dir), ["in.aac"]);
+            break;
+        }
+        assert_eq!(listing(&dir), ["in.aac"], "nothing was stopped");
+        fs::remove_file(dir.join("in.aac")).expect("remove");
+    }
+}
+
+#[test]
+fn progress_goes_up_to_the_whole() {
+    let dir = scratch("audio-progress");
+    let file = long(&dir, 100);
+    for to in [Container::Aac, Container::Mp3] {
+        let seen = Mutex::new(Vec::new());
+        let sink = |progress: Progress| {
+            let Progress::Fraction(done) = progress else {
+                panic!("the size of the work is known");
+            };
+            seen.lock().expect("lock").push(done);
+        };
+        let op = MediaOp::ExtractAudio {
+            input: Input::new(&file, vec![aac(Container::Aac)]),
+            out: Output::new(dir.join("out"), to),
+            convert: (to == Container::Mp3).then(|| AudioTarget::new(AudioCodec::Mp3)),
+        };
+        block_on(CutlassBackend::new().run(op, &sink, CancelToken::new())).expect("done");
+        let seen = seen.into_inner().expect("lock");
+        assert!(seen.is_sorted(), "{seen:?}");
+        assert_eq!(seen.last(), Some(&1.0));
+    }
+}
+
+/// On a disk image of a megabyte or so.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "makes and attaches a disk image"]
+fn a_full_disk_is_said_and_leaves_no_file() {
+    let dir = scratch("audio-full");
+    let hdiutil = |args: &[&str], path: &Path| {
+        let done = Command::new("hdiutil").args(args).arg(path).output();
+        let done = done.expect("run hdiutil");
+        let words = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{args:?}: {words}");
+    };
+    let (image, disk) = (dir.join("small.dmg"), dir.join("disk"));
+    hdiutil(&["create", "-size", "1m", "-fs", "HFS+", "-quiet"], &image);
+    let mount = disk.to_str().expect("a plain path");
+    let attach = ["attach", "-nobrowse", "-quiet", "-mountpoint", mount];
+    hdiutil(&attach, &image);
+    let file = long(&dir, 200);
+    let results = [Container::Aac, Container::Mp3].map(|to| {
+        let result = run(MediaOp::ExtractAudio {
+            input: Input::new(&file, vec![aac(Container::Aac)]),
+            out: Output::new(disk.join("out"), to),
+            convert: (to == Container::Mp3).then(|| AudioTarget::new(AudioCodec::Mp3)),
+        });
+        let left = listing(&disk);
+        (result, left)
+    });
+    hdiutil(&["detach", "-quiet"], &disk);
+    for (result, left) in results {
+        let is_said = matches!(&result, Err(MediaError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::StorageFull);
+        assert!(is_said, "{result:?}");
+        assert!(
+            left.iter()
+                .all(|name| name.starts_with(".fsev") || name.starts_with(".Trash")),
+            "{left:?}"
+        );
+    }
 }
 
 /// A fill element as an encoder of HE-AAC puts it into a frame, in front of
