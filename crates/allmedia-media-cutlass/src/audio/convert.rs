@@ -12,7 +12,8 @@
 //!   is filled with silence, up to [`LONGEST_HOLE`]. What comes after it
 //!   keeps its time.
 //! - The MP3 encoder puts [`ENCODER_DELAY`] samples in front and fills up its
-//!   last frame. Both numbers go into the header of the file.
+//!   last frame. Both numbers go into the header of the file, under a name
+//!   that players know ([`KNOWN`]).
 //!
 //! # Damage
 //!
@@ -20,7 +21,10 @@
 //! which the frame before it fades. When more than half of them are like that
 //! it is refused.
 
-use std::ops::Range;
+use std::{
+    io::{Seek as _, SeekFrom, Write as _},
+    ops::Range,
+};
 
 use allmedia_media::MediaError;
 use cutlass_aac::{AacDecoder, AudioConfig};
@@ -28,9 +32,9 @@ use cutlass_decode::{ChannelLayout, CodecError, Pcm};
 use cutlass_encode::{AudioInput, Encoder as _, SideData};
 use cutlass_mp3::{
     ENCODER_DELAY, Mp3Encoder, Mp3EncoderConfig, Mp3Rate,
-    header::{Version, bitrates, classify_rate},
+    header::{FrameHeader, Version, bitrates, classify_rate},
 };
-use cutlass_mp3_container::{CodecId, CodecParams, Mp3Mux, Mux as _};
+use cutlass_mp3_container::{CodecId, CodecParams, Mp3Mux, Mux as _, id3v2_tag_bytes};
 
 use super::{
     Failed, Writer, adts,
@@ -54,6 +58,15 @@ const LONGEST_HOLE: u64 = 10;
 
 /// A step in the times up to this part of a second is rounding.
 const ROUNDING: u64 = 20;
+
+/// Where Cutlass puts its own name, in the words behind the frame count.
+const NAME_AT: usize = 120;
+
+/// The name that goes there instead. What a player leaves out at the ends is
+/// written the way LAME came up with, and ffmpeg, and all that is built on it,
+/// read it only under the name of LAME or their own. Without it a file begins
+/// with 24 ms of nothing. The rest of the name still says who made it.
+const KNOWN: &[u8; 9] = b"LAME-Cutl";
 
 /// Whether the track can be converted, and its settings.
 pub(super) fn look(sound: &Sound<'_>, first: &[Frame]) -> Result<AudioConfig, MediaError> {
@@ -371,10 +384,34 @@ impl Writer for Converter {
         }
         let last = self.encoder.drain();
         let padding = self.write(last)?;
-        self.file
+        let mut sink = self
+            .file
             .set_trim(ENCODER_DELAY, padding)
             .and_then(|()| self.file.finish())
             .and_then(|()| self.file.into_inner())
-            .map_err(|error| Failed::Output(error.to_string()))
+            .map_err(|error| Failed::Output(error.to_string()))?;
+        rename_header(&mut sink)?;
+        Ok(sink)
     }
+}
+
+/// Puts the name that players know into the header of a finished file. Where
+/// there is another one than Cutlass's it stays.
+fn rename_header(sink: &mut Sink) -> Result<(), Failed> {
+    let mut head = [0; 10];
+    sink.read_back(0, &mut head)?;
+    let start = id3v2_tag_bytes(&head).ok().flatten().unwrap_or(0);
+    let mut raw = [0; 4];
+    sink.read_back(start, &mut raw)?;
+    let Ok(header) = FrameHeader::parse(raw) else {
+        return Ok(());
+    };
+    let name = start + u64::try_from(raw.len() + header.side_info_bytes() + NAME_AT).unwrap_or(0);
+    let mut written = [0; KNOWN.len()];
+    sink.read_back(name, &mut written)?;
+    if written.starts_with(b"Cutlass") {
+        sink.seek(SeekFrom::Start(name))?;
+        sink.write_all(KNOWN)?;
+    }
+    Ok(())
 }

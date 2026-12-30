@@ -314,6 +314,13 @@ impl Sink {
             .map_err(io::IntoInnerError::into_error)
     }
 
+    /// Reads what was written, from `at` on. Writing goes on from there.
+    pub(crate) fn read_back(&mut self, at: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.seek(SeekFrom::Start(at))?;
+        let read = self.file.get_mut().read_exact(bytes);
+        self.keep(read)
+    }
+
     fn keep<T>(&self, result: io::Result<T>) -> io::Result<T> {
         result.map_err(|error| {
             let kind = error.kind();
