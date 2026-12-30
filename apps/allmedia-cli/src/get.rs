@@ -97,12 +97,23 @@ pub(crate) async fn get(source: Source, args: GetArgs) -> Result<()> {
         Err(e) => return Err(command.record.trouble(e)),
         Ok(result) => return result,
     }
+    // That a link leads to a torrent is not known yet, but was to the last run.
+    let is_torrent =
+        !matches!(command.source, Source::Link(_)) || command.record.torrents().is_dir();
     let aside = command.record.set_aside()?;
-    // Its partial file isn't touched: only the record knew which one it was.
+    // What it left isn't touched: only the record knew which files those are.
+    let left = match is_torrent {
+        // They have their names already, and the new ones go beside them.
+        true => format!(
+            "If that run left unfinished files of the torrent in {}, they are still there \
+             and can be deleted.",
+            command.dest.folder().display()
+        ),
+        false => "If that run left a partial file (.amdpart), it can be deleted.".to_owned(),
+    };
     front.screen.say(format_args!(
         "The record of the last run is damaged and can't be used; it is now {}. \
-         The download starts over. If that run left a partial file (.amdpart), \
-         it can be deleted.",
+         The download starts over. {left}",
         aside.display()
     ));
     front.look = Look::start(&mut front.screen, what);

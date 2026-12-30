@@ -361,6 +361,57 @@ async fn goes_on(sandbox: &Sandbox, source: impl Fn(&Torrent) -> String) {
     seeder.stop().await;
 }
 
+/// Its files have their names from the start, so the new ones go beside them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_record_of_a_torrent_leaves_its_files() {
+    let sandbox = Sandbox::new("torrent-damaged");
+    let tracker = Tracker::new().await;
+    let torrent = Torrent::new(&tracker.link);
+    let page = Page::new(
+        "/get/7",
+        "application/x-bittorrent",
+        torrent.metainfo.to_bytes(),
+    );
+    let link = format!("{}/get/7", serve_pages(vec![page]).await);
+    let file = torrent.save_as(&sandbox.path("a.torrent"));
+    let out = sandbox.path("out");
+    for source in [&link, &file] {
+        let seeder = Seeder::new(&sandbox, &torrent, &[0]).await;
+        tracker.names(&seeder);
+        let args = ["get", source];
+        let child = command(&sandbox, &args).spawn().unwrap();
+        until("the first file", || torrent.is_in(&out, 0)).await;
+        interrupt(&child);
+        finish(child).stopped();
+        seeder.stop().await;
+        let records = sandbox.databases();
+        let [record] = records.as_slice() else {
+            panic!("{records:?}");
+        };
+        let record = sandbox.path("data").join(record);
+        std::fs::write(&record, "no database").unwrap();
+
+        let seeder = Seeder::new(&sandbox, &torrent, &[0, 1, 2]).await;
+        tracker.names(&seeder);
+        let ran = run(&sandbox, &args).ok();
+        let said = format!(
+            " The download starts over. If that run left unfinished files of the torrent in {}, \
+             they are still there and can be deleted.\n",
+            out.display()
+        );
+        assert!(ran.err.contains(&said), "{}", ran.err);
+        assert!(!ran.err.contains(".amdpart"), "{}", ran.err);
+        assert!(torrent.is_in(&out, 0), "what the last run left");
+        let apart = out.join("Album (1)");
+        assert!((0..3).all(|at| torrent.is_in(&apart, at)), "{}", ran.err);
+        seeder.stop().await;
+        for folder in ["out", "data", "seeder-1", "seeder-3"] {
+            std::fs::remove_dir_all(sandbox.path(folder)).unwrap();
+        }
+    }
+}
+
 /// It has so many pieces that it takes a while to see that none is there.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
