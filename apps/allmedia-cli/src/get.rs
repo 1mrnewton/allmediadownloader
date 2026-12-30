@@ -214,7 +214,8 @@ struct Run<'a, 'f> {
 impl Run<'_, '_> {
     async fn drive(&mut self, request: AddRequest) -> Answer<End> {
         let old = self.session.core.list().await?;
-        if let Some(stop) = failure::finished_away(&old, self.dest.folder()) {
+        // Before anything is looked up or forgotten.
+        if let Some(stop) = still_away(self.session, &old, self.dest, self.record).await? {
             return Ok(End::Kept(Err(stop)));
         }
         let old = old.into_iter().next();
@@ -410,6 +411,21 @@ impl Run<'_, '_> {
         let words = downloading(job, self.dest, Some((saved, lost)));
         self.session.say(ui::sentence_start(&words));
     }
+}
+
+/// Why nothing can be done with what the last run left, if the folder that it
+/// is in is not there now.
+pub(crate) async fn still_away(
+    session: &Session<'_>,
+    jobs: &[JobView],
+    dest: &Dest,
+    record: &Record,
+) -> Answer<Option<Stop>> {
+    let folder = dest.folder();
+    Ok(match session.is_away(jobs).await? {
+        true => Some(failure::still_away(jobs, folder, record.database())),
+        false => failure::finished_away(jobs, folder),
+    })
 }
 
 /// What to say when a download begins. `saved`: what the last run left of it,

@@ -142,6 +142,35 @@ fn was_in_it(job: &JobView, unsaved: Option<&str>) -> String {
     }
 }
 
+/// Why nothing is done now: the last run left something of its `jobs` in
+/// `folder`, and that is still away. To start over in its place would cost what
+/// was saved, and leave the old file on the disk for good. Whoever wants that
+/// deletes the `record`.
+pub(crate) fn still_away(jobs: &[JobView], folder: &Path, record: &Path) -> Stop {
+    // The last run can have saved others in the folder that is there now.
+    let is_in_it = |job: &JobView| match job.state {
+        JobState::Completed => !job.dest.as_deref().is_some_and(Path::exists),
+        _ => saved(job) > 0 && Left::of(job, folder) != Left::There,
+    };
+    let has_some = jobs.iter().any(is_in_it);
+    let record = record.display();
+    let next = match jobs {
+        _ if !has_some => format!(
+            "The last run left a file in it that can't be used. Connect its disk first, and the \
+             same command starts over there. To start over without it, delete {record}."
+        ),
+        [job] => format!(
+            "{} To start over instead, delete {record}.",
+            was_in_it(job, None)
+        ),
+        _ => format!(
+            "What the last run saved was in it. {COMES_BACK}, and the same command goes on from \
+             there. To start over instead, delete {record}."
+        ),
+    };
+    Stop::failed(format!("the {}", gone(folder))).with_next(next)
+}
+
 /// Why nothing can be done now, if there are finished ones among the `jobs` of
 /// the last run and `folder`, where their files are, isn't there. Only when it
 /// is does it show whether a file is gone and has to be downloaded again.
@@ -456,6 +485,47 @@ mod tests {
                 let part = "The saved part (1.00 KB of 4.00 KB) was in it";
                 assert_eq!(next, format!("{start}{part}{end}"));
             }
+        }
+    }
+
+    /// Whatever the words say of the folder, they name the file to delete.
+    #[test]
+    fn a_folder_that_is_still_away_is_named_with_the_record() {
+        let folder = Path::new("/no/such/folder");
+        let record = Path::new("/data/a.sqlite3");
+        let begun = away_job(FailureKind::Disk);
+        let mut useless = begun.clone();
+        useless.details.out_of_reach = Some(0);
+        let mut finished = begun.clone();
+        finished.state = JobState::Completed;
+        finished.details.out_of_reach = None;
+        // One that was saved in another folder since is not in the one that
+        // is gone.
+        let mut elsewhere = finished.clone();
+        elsewhere.dest = Some(std::env::current_exe().unwrap());
+
+        let no_use = "The last run left a file in it that can't be used. Connect its disk first, \
+                      and the same command starts over there. To start over without it, delete \
+                      /data/a.sqlite3.";
+        let some = "What the last run saved was in it. Connect its disk again, or put the folder \
+                    back, and the same command goes on from there. To start over instead, delete \
+                    /data/a.sqlite3.";
+        for (jobs, next) in [
+            (
+                vec![begun.clone()],
+                "The saved part (1.00 KB of 4.00 KB) was in it. Connect its disk again, or put \
+                 the folder back, and the same command goes on from there. To start over instead, \
+                 delete /data/a.sqlite3.",
+            ),
+            (vec![useless.clone()], no_use),
+            (vec![useless.clone(), begun], some),
+            (vec![finished, useless.clone()], some),
+            (vec![useless, elsewhere], no_use),
+        ] {
+            let stop = still_away(&jobs, folder, record);
+            let words = stop.words().unwrap();
+            assert_eq!(words.why, "the folder /no/such/folder is gone");
+            assert_eq!(words.next.as_deref(), Some(next));
         }
     }
 

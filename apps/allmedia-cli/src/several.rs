@@ -24,7 +24,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::{
     dest::{Dest, options_key},
     failure::{self, COMES_BACK, Failed, Left},
-    get::{Command, End, downloading, no_sound, of_total, started_over},
+    get::{Command, End, downloading, no_sound, of_total, started_over, still_away},
     items::Items,
     log,
     session::{Answer, Next, Session},
@@ -78,6 +78,15 @@ impl Row {
         let has_saved = || failure::saved(&self.job) > 0;
         self.job.state == JobState::Completed
             || (has_saved() && Left::of(&self.job, folder) != Left::Nothing)
+    }
+
+    /// The same, and it is in the `folder` that was there and is gone, whether
+    /// or not there is another one by now.
+    fn is_in_gone(&self, folder: &Path) -> bool {
+        match self.job.state {
+            JobState::Completed => self.is_missing(folder),
+            _ => self.has_some(folder) && Left::of(&self.job, folder) == Left::Away,
+        }
     }
 
     /// What it left in `folder` was there at its end, and isn't any more.
@@ -151,16 +160,17 @@ impl<'a, 'f> Several<'a, 'f> {
     /// command ends if that is out of reach.
     async fn load(&mut self) -> Answer<Option<End>> {
         let jobs = self.session.core.list().await?;
-        let note = std::fs::read_to_string(self.command.record.note(NOTE));
+        let Command { dest, record, .. } = self.command;
+        // Before anything is forgotten.
+        if let Some(stop) = still_away(self.session, &jobs, dest, record).await? {
+            return Ok(Some(End::Kept(Err(stop))));
+        }
+        let note = std::fs::read_to_string(record.note(NOTE));
         let note = note.ok().and_then(|note| Note::read(&note));
         let Some(note) = note else {
             self.forget(jobs.iter().map(|job| job.id)).await?;
             return Ok(None);
         };
-        // Before anything is forgotten.
-        if let Some(stop) = failure::finished_away(&jobs, self.command.dest.folder()) {
-            return Ok(Some(End::Kept(Err(stop))));
-        }
         let options = Options::of(self.command);
         let had_progress = jobs.iter().any(|job| failure::saved(job) > 0);
         if note.options.format != options.format {
@@ -575,11 +585,11 @@ impl<'a, 'f> Several<'a, 'f> {
         }
         let folder = self.command.dest.folder();
         let is_folder_gone = is_folder_gone(&rows, folder);
-        let has_some = rows.iter().any(|row| row.has_some(folder));
+        let has_some = rows.iter().any(|row| row.is_in_gone(folder));
         let next = match self.session.unsaved() {
             _ if !keep && !has_begun => "Cancelled before anything was downloaded.".to_owned(),
             _ if is_folder_gone && !has_some => {
-                format!("Stopped. {}", failure::away_with_nothing(folder))
+                format!("Stopped. {}", folder_went_away(&rows, folder))
             }
             _ if !keep => "Stopped. Nothing could be kept, so the next run starts over.".to_owned(),
             Some(why) => {
@@ -589,7 +599,7 @@ impl<'a, 'f> Several<'a, 'f> {
                 };
                 format!("{gone}The progress couldn't be saved: {why}. The next run may start over.")
             }
-            None if is_folder_gone => format!("Stopped. {}", folder_may_come_back(folder)),
+            None if is_folder_gone => format!("Stopped. {}", folder_went_away(&rows, folder)),
             None => {
                 let next = "Paused. Run the same command again to go on from here.";
                 format!("{next}{}", if_missing(&rows, folder))
@@ -644,10 +654,8 @@ impl<'a, 'f> Several<'a, 'f> {
                 "The progress couldn't be saved: {why}. The next run may start over."
             ));
         } else if !is_useless {
-            let has_some = rows.iter().any(|row| row.has_some(folder));
             stop = stop.with_next(match is_folder_gone(&rows, folder) {
-                true if has_some => folder_may_come_back(folder),
-                true => failure::away_with_nothing(folder),
+                true => folder_went_away(&rows, folder),
                 false => {
                     let next = "The same command tries again what failed, and only that.";
                     format!("{next}{}", if_missing(&rows, folder))
@@ -793,13 +801,38 @@ fn if_missing(rows: &[Row], folder: &Path) -> String {
     }
 }
 
-/// What to say when the folder went away, and files that are complete, or
-/// enough of one, with it. Without any see [`failure::away_with_nothing`].
-fn folder_may_come_back(folder: &Path) -> String {
-    format!(
-        "The {}. {COMES_BACK}, and the same command goes on with what is in it.",
-        failure::gone(folder)
-    )
+/// The last words when the folder went away. Only for what is in that one can
+/// they promise anything.
+fn folder_went_away(rows: &[Row], folder: &Path) -> String {
+    let gone = failure::gone(folder);
+    let others = start_over_then(rows, folder);
+    match rows.iter().any(|row| row.is_in_gone(folder)) {
+        true => format!(
+            "The {gone}. {COMES_BACK}, and the same command goes on with what is in it.{others}"
+        ),
+        false if others.is_empty() => failure::away_with_nothing(folder),
+        false => format!(
+            "The {gone}. If it was on a disk, connect that first, and the same command starts \
+             over.{others}"
+        ),
+    }
+}
+
+/// What becomes of the items that were saved in the `folder` that is there now
+/// when the one they were to go to is back in its place: the next run finds
+/// nothing of them there. Goes behind words that say to bring that back.
+fn start_over_then(rows: &[Row], folder: &Path) -> String {
+    let is_here = |row: &&Row| row.has_some(folder) && !row.is_in_gone(folder);
+    let mut items: Vec<_> = rows.iter().filter(is_here).map(|row| row.item).collect();
+    items.dedup();
+    let n = items.len();
+    let items = Items::from_numbers(items);
+    let (start, them) = match n {
+        0 => return String::new(),
+        1 => (format!("Item {items} starts"), "it"),
+        _ => (format!("Items {items} start"), "them"),
+    };
+    format!(" {start} over then: what was saved of {them} is in the folder that is there now.")
 }
 
 fn items_in_words(n: usize) -> String {
