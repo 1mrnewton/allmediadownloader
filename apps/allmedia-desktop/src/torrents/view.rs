@@ -207,13 +207,17 @@ impl TorrentSheet {
         cx: &mut Context<Self>,
     ) {
         let is_new = self.folder != folder;
+        let told = self.message_text();
         self.folder = folder;
         self.space = space;
         if matches!(self.message, Some(Message::NoSpace(_))) {
             // That was about the disk before.
             self.message = None;
         }
-        if is_new && self.message_text().is_some() {
+        // What stood there before is no reason to take the rows away from
+        // under the eyes of the user.
+        let message = self.message_text();
+        if is_new && message.is_some() && message != told {
             self.show_message(cx);
         }
         cx.notify();

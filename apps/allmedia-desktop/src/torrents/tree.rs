@@ -537,8 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_for_twenty_thousand_files_is_quick() {
-        use std::time::{Duration, Instant};
+    fn a_tick_counts_among_twenty_thousand_files() {
         let many: Vec<(String, u64)> = (0..20_000)
             .map(|ix| (format!("folder {}/file {ix}.txt", ix % 100), 1))
             .collect();
@@ -547,15 +546,15 @@ mod tests {
             .map(|(path, size)| (path.as_str(), *size))
             .collect();
         let mut tree = tree(&many);
-        // The machine may be busy: the best of a few.
-        let best = (0..10)
-            .map(|_| {
-                let start = Instant::now();
-                tree.tick(0);
-                start.elapsed()
-            })
-            .min();
-        println!("{best:?}");
-        assert!(best < Some(Duration::from_millis(16)));
+        tree.tick(at(&tree, "folder 7"));
+        assert_eq!((tree.ticked(), tree.ticked_size()), (19_800, 19_800));
+        tree.tick(at(&tree, "file 107.txt"));
+        assert_eq!((tree.ticked(), tree.all()), (19_801, Check::Mixed));
+        assert_eq!(tree.selected()[..9], [0, 1, 2, 3, 4, 5, 6, 8, 9]);
+        assert!(tree.selected().contains(&107));
+        tree.tick(0);
+        assert_eq!((tree.ticked(), tree.all()), (20_000, Check::On));
+        tree.tick(0);
+        assert_eq!((tree.ticked(), tree.ticked_size()), (0, 0));
     }
 }

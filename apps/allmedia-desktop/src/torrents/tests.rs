@@ -733,13 +733,43 @@ fn what_is_wrong_with_another_folder_is_to_be_read(cx: &mut TestAppContext) {
         message.map(|message| sheet.is_in_sight(message))
     };
     assert_eq!(set("/downloads", 0), Some(false));
-    assert_eq!(set("/full", 0), Some(true));
+    assert_eq!(set("/full", MB), Some(true));
     // With enough space there, the rows stay where they are.
     sheet.scroll_down(500.);
     let row = sheet.row(21);
     let there = Some(disk(100 * MB));
     sheet.update(|sheet, cx| sheet.set_folder("/elsewhere".into(), there, cx));
     assert_eq!(sheet.message(), None);
+    assert_eq!(sheet.row(21), row);
+}
+
+#[gpui::test]
+fn what_was_said_before_another_folder_leaves_the_rows_where_they_are(cx: &mut TestAppContext) {
+    let mut sheet = open(many(50), cx);
+    sheet.make_window_smallest();
+    let mut set = |folder: &str, free: u64| {
+        // Far from the message, if there is one, and the same way each time.
+        sheet.scroll_down(-5000.);
+        sheet.scroll_down(500.);
+        let row = sheet.row(21);
+        let folder = PathBuf::from(folder);
+        sheet.update(|sheet, cx| sheet.set_folder(folder, Some(disk(free)), cx));
+        (sheet.message(), sheet.row(21) == row)
+    };
+    let (full, stays) = set("/full", 10 * MB);
+    assert!(full.is_some() && !stays);
+    // The same disk: there is nothing new to read.
+    assert_eq!(set("/full/elsewhere", 10 * MB), (full.clone(), true));
+    // Another disk, which has even less room.
+    let (fuller, stays) = set("/fuller", 5 * MB);
+    assert!(fuller.is_some() && fuller != full && !stays);
+
+    // That it is in the list has nothing to do with the folder.
+    sheet.update(|sheet, cx| sheet.set_message(Some(Message::AlreadyListed), cx));
+    sheet.scroll_down(500.);
+    let row = sheet.row(21);
+    sheet.update(|sheet, cx| sheet.set_folder("/another".into(), None, cx));
+    assert!(sheet.message().is_some());
     assert_eq!(sheet.row(21), row);
 }
 
