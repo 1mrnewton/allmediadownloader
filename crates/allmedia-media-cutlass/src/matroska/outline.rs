@@ -12,10 +12,14 @@
 //! the sizes the elements state, and [`Outline::check`] looks for it, or
 //! [`walk`] in a piece that has no description.
 //!
+//! And the reader finds what is silent at the end of a sound only in a file that
+//! has an index. Here it is taken from the last block ([`silence`]).
+//!
 //! Only the headers of elements are read, and two of the elements themselves,
 //! which may have a few megabytes at most.
 
 use std::{
+    collections::VecDeque,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
@@ -40,6 +44,15 @@ const HEADER: usize = 12;
 
 /// The most elements that are looked at before the first cluster.
 const MOST: u32 = 4096;
+
+/// The last clusters of a file: where the contents of each start and end.
+pub(super) type Clusters = VecDeque<(u64, u64)>;
+
+/// How many of them there are. A writer starts one every few seconds.
+const LAST: usize = 32;
+
+/// The most elements in them that are looked at.
+const MOST_IN_LAST: u32 = 100_000;
 
 /// The parts of a file before its media.
 pub(super) struct Outline {
@@ -254,7 +267,7 @@ impl Outline {
         len: u64,
         stream: Option<u64>,
         control: &Control,
-    ) -> Result<(), Trouble> {
+    ) -> Result<Clusters, Trouble> {
         let end = self.end.filter(|end| stream != Some(*end));
         if let Some(end) = end
             && end > len
@@ -274,15 +287,16 @@ impl Outline {
 /// Passes over every element of a segment from `at` on by the size it states,
 /// up to the segment's `end` or that of the file, and wants all of them whole.
 ///
-/// One that states no size ends where the next begins, which can't be known
-/// without reading it, so there the walk ends.
+/// A cluster that states no size, as in what was recorded live, is walked
+/// through block by block.
 pub(super) fn walk(
     file: &mut (impl Read + Seek),
     mut at: u64,
     end: Option<u64>,
     len: u64,
     control: &Control,
-) -> Result<(), Trouble> {
+) -> Result<Clusters, Trouble> {
+    let mut clusters = Clusters::new();
     loop {
         if control.stopped() {
             return Err(Trouble::Stopped);
@@ -290,9 +304,10 @@ pub(super) fn walk(
         let is_over = end.is_some_and(|end| at >= end);
         let next = match element(file, at, len) {
             Ok(Some(next)) => next,
+            Ok(None) => return Ok(clusters),
             // What follows the end is no part of the file.
-            Err(Trouble::Damaged(_)) if is_over => return Ok(()),
-            other => return other.map(drop),
+            Err(Trouble::Damaged(_)) if is_over => return Ok(clusters),
+            Err(trouble) => return Err(trouble),
         };
         if matches!(next.id, ids::EBML | ids::SEGMENT) {
             return Err(Trouble::Unfit(
@@ -305,16 +320,123 @@ pub(super) fn walk(
             ));
         }
         if is_over {
-            return Ok(());
+            return Ok(clusters);
         }
-        let Some(end) = next.end() else {
-            return Ok(());
+        let end = match next.end() {
+            Some(end) => end,
+            None if next.id == ids::CLUSTER => end_of_blocks(file, next.data, len, control)?,
+            // The reader says what it makes of that.
+            None => return Ok(clusters),
         };
+        if end > len {
+            return Err(cut_short(len, end));
+        }
+        if next.id == ids::CLUSTER {
+            clusters.truncate(LAST - 1);
+            clusters.push_front((next.data, end));
+        }
+        at = end;
+    }
+}
+
+/// Where a cluster ends that does not say so: before the first element that is
+/// no part of one. `at` is where its contents start.
+fn end_of_blocks(
+    file: &mut (impl Read + Seek),
+    mut at: u64,
+    len: u64,
+    control: &Control,
+) -> Result<u64, Trouble> {
+    while let Some(next) = element(file, at, len)? {
+        if control.stopped() {
+            return Err(Trouble::Stopped);
+        }
+        if ids::ends_cluster(next.id) {
+            break;
+        }
+        let end = next
+            .end()
+            .ok_or_else(|| Trouble::Damaged(format!("it is damaged near byte {at}")))?;
         if end > len {
             return Err(cut_short(len, end));
         }
         at = end;
     }
+    Ok(at)
+}
+
+/// How much of the last block of a track is not to be heard, in nanoseconds.
+/// Nothing is said of a file that is damaged there: the reader does that.
+pub(super) fn silence(
+    file: &mut (impl Read + Seek),
+    clusters: &Clusters,
+    track: u64,
+) -> Result<u64, Trouble> {
+    let mut left = MOST_IN_LAST;
+    // From the last to the first.
+    for (start, end) in clusters {
+        match last_block(file, *start, *end, track, &mut left) {
+            Ok(None) => {}
+            Ok(Some(silent)) => return Ok(silent),
+            Err(Trouble::Damaged(_) | Trouble::Unfit(_)) => return Ok(0),
+            Err(trouble) => return Err(trouble),
+        }
+    }
+    Ok(0)
+}
+
+/// What the last block of the track between these two places says of that, or
+/// `None` when there is none.
+fn last_block(
+    file: &mut (impl Read + Seek),
+    mut at: u64,
+    end: u64,
+    track: u64,
+    left: &mut u32,
+) -> Result<Option<u64>, Trouble> {
+    let mut found = None;
+    while let Some(part) = element(file, at, end)? {
+        *left = left.checked_sub(1).ok_or(Trouble::Unfit("too many"))?;
+        let part_end = part.end().filter(|part_end| *part_end <= end);
+        let part_end = part_end.ok_or_else(|| cut_short(end, end.saturating_add(1)))?;
+        match part.id {
+            ids::SIMPLE_BLOCK if track_of(file, &part)? == Some(track) => found = Some(0),
+            ids::BLOCK_GROUP => {
+                let (mut is_of_track, mut silent) = (false, 0);
+                let mut inside = part.data;
+                while let Some(child) = element(file, inside, part_end)? {
+                    *left = left.checked_sub(1).ok_or(Trouble::Unfit("too many"))?;
+                    match child.id {
+                        ids::BLOCK => is_of_track = track_of(file, &child)? == Some(track),
+                        ids::DISCARD_PADDING if child.size.is_some_and(|size| size <= 8) => {
+                            let number = contents(file, &child, part_end)?;
+                            let number = ebml::int(child.id, &number).unwrap_or(0);
+                            // Below zero it would be at the start.
+                            silent = u64::try_from(number).unwrap_or(0);
+                        }
+                        _ => {}
+                    }
+                    let next = child.end();
+                    inside = next.ok_or_else(|| cut_short(end, end.saturating_add(1)))?;
+                }
+                if is_of_track {
+                    found = Some(silent);
+                }
+            }
+            _ => {}
+        }
+        at = part_end;
+    }
+    Ok(found)
+}
+
+/// The number of the track a block belongs to.
+fn track_of(file: &mut (impl Read + Seek), block: &Element) -> Result<Option<u64>, Trouble> {
+    let mut start = Vec::new();
+    file.seek(SeekFrom::Start(block.data))?;
+    let most = block.size.unwrap_or(0).min(8);
+    file.take(most).read_to_end(&mut start)?;
+    Ok(ebml::read_vint(&start).ok().map(|(track, _)| track))
 }
 
 #[cfg(test)]

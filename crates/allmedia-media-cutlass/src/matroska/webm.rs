@@ -28,7 +28,7 @@ use super::{
     Block, Blocks, LATEST, NS, Opened, Track, damaged_times,
     disk::{Fault, Stitched, size},
     names,
-    outline::{MAGIC, Outline, Trouble, walk},
+    outline::{Clusters, MAGIC, Outline, Trouble, silence, walk},
     room::Elements,
     starts_again,
 };
@@ -69,7 +69,8 @@ struct Copied {
     codec: Copyable,
     /// Samples per second of sound.
     rate: u32,
-    /// What of its last packet of sound is not to be heard, in samples.
+    /// What of its last packet of sound in this piece is not to be heard, in
+    /// samples.
     padding: u64,
     /// How long a block lasts that does not say so itself, if that is stated.
     usual: Option<i64>,
@@ -91,9 +92,17 @@ enum Copyable {
     Sound,
 }
 
+impl Copyable {
+    fn is_sound(self) -> bool {
+        matches!(self, Copyable::Opus | Copyable::Sound)
+    }
+}
+
 struct Piece<'a> {
     demux: MatroskaDemux<Stitched<'a>>,
     fault: Fault,
+    /// The last clusters of the file.
+    clusters: Clusters,
 }
 
 pub(super) struct Webm<'a> {
@@ -179,16 +188,18 @@ pub(super) fn open<'a>(
     let path = paths.first().cloned().unwrap_or_default();
 
     let in_pieces = input.paths.len() > 1;
-    let (outline, first) = {
+    let (outline, first, clusters) = {
         let mut file = Stitched::open(Vec::new(), &path, watch.control)?;
         let len = file.len();
         let outline = Outline::read(&mut file, len);
         let outline = outline.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?;
-        if !in_pieces {
+        let clusters = if in_pieces {
+            Clusters::new()
+        } else {
             let checked = outline.check(&mut file, len, None, watch.control);
-            checked.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?;
-        }
-        (outline, len)
+            checked.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?
+        };
+        (outline, len, clusters)
     };
     let Some(described) = &outline.tracks else {
         return Err(if outline.has_media() {
@@ -217,7 +228,7 @@ pub(super) fn open<'a>(
         clock: Clock::new([]),
         watch,
     };
-    let piece = webm.open_piece(0)?;
+    let piece = webm.open_piece(0, clusters)?;
     let container = match piece.demux.ebml_header().doc_type {
         cutlass_matroska::meta::DocType::Webm => Container::WebM,
         cutlass_matroska::meta::DocType::Matroska => Container::Mkv,
@@ -286,12 +297,7 @@ pub(super) fn open<'a>(
                 Copyable::Opus => OPUS_RATE,
                 _ => stream.params().sample_rate().unwrap_or(0),
             },
-            // The padding is found by the index, and a piece has none of its
-            // own: what it may have is that of the file it was cut from.
-            padding: match webm.in_pieces {
-                true => 0,
-                false => stream.trim().trailing_padding().unwrap_or(0),
-            },
+            padding: 0,
             usual: entry.default_duration.and_then(|ns| i64::try_from(ns).ok()),
             latest: None,
             last: None,
@@ -309,8 +315,7 @@ pub(super) fn open<'a>(
     input::check(input, tracks.iter().map(|track| track.wrote.kind()))
         .map_err(|reason| unfit(reason.into()))?;
     webm.clock = Clock::new(tracks.iter().map(|_| CLOCK));
-    webm.piece = Some(piece);
-    webm.look_ahead()?;
+    webm.enter(piece)?;
     Ok(Opened {
         blocks: Box::new(webm),
         tracks,
@@ -339,10 +344,10 @@ impl Blocks for Webm<'_> {
                 self.watch.count(size(next.packet.bytes()));
                 let block = self.placed(next)?;
                 let copied = &mut self.tracks[block.track];
-                if !matches!(copied.codec, Copyable::Opus | Copyable::Sound) {
+                if !copied.codec.is_sound() {
                     return Ok(Some(block));
                 }
-                match copied.held.replace(block) {
+                match copied.followed_by(block) {
                     Some(ready) => return Ok(Some(ready)),
                     None => continue,
                 }
@@ -351,12 +356,11 @@ impl Blocks for Webm<'_> {
                 self.tracks.iter_mut().for_each(Copied::cut);
             }
             if self.file + 1 >= self.paths.len() {
-                let mut held = self.tracks.iter_mut().filter_map(|track| track.held.take());
-                return Ok(held.next());
+                return Ok(self.tracks.iter_mut().find_map(Copied::last_of_all));
             }
             self.file += 1;
-            self.piece = Some(self.open_piece(self.file)?);
-            self.look_ahead()?;
+            let piece = self.open_piece(self.file, Clusters::new())?;
+            self.enter(piece)?;
         }
     }
 
@@ -371,7 +375,9 @@ impl Blocks for Webm<'_> {
 }
 
 impl<'a> Webm<'a> {
-    fn open_piece(&self, file: usize) -> Result<Piece<'a>, MediaError> {
+    /// Opens a file of the input. The last clusters of one that is not a piece
+    /// are known.
+    fn open_piece(&self, file: usize, mut clusters: Clusters) -> Result<Piece<'a>, MediaError> {
         let control = self.watch.control;
         let path = &self.paths[file];
         let mut front = Vec::new();
@@ -391,9 +397,9 @@ impl<'a> Webm<'a> {
                     ));
                 }
                 let checked = outline.check(&mut piece, len, self.end, control);
-                checked.map_err(trouble)?;
+                clusters = checked.map_err(trouble)?;
             } else if starts_an_element(&head) {
-                walk(&mut piece, 0, None, len, control).map_err(trouble)?;
+                clusters = walk(&mut piece, 0, None, len, control).map_err(trouble)?;
                 front = self.start.clone();
             } else {
                 return Err(MediaError::unreadable(
@@ -405,7 +411,11 @@ impl<'a> Webm<'a> {
         let reader = Stitched::open(front, path, control)?;
         let (len, fault) = (reader.len(), reader.fault());
         match MatroskaDemux::open(reader, len) {
-            Ok(demux) => Ok(Piece { demux, fault }),
+            Ok(demux) => Ok(Piece {
+                demux,
+                fault,
+                clusters,
+            }),
             Err(error) => Err(misread(
                 path,
                 control,
@@ -414,6 +424,22 @@ impl<'a> Webm<'a> {
                 &Failure::of_open(&error),
             )),
         }
+    }
+
+    /// Goes on with the piece that was opened.
+    fn enter(&mut self, piece: Piece<'a>) -> Result<(), Stop> {
+        let control = self.watch.control;
+        let path = &self.paths[self.file];
+        let mut file = Stitched::open(Vec::new(), path, control)?;
+        for track in &mut self.tracks {
+            if track.codec.is_sound() {
+                let silent = silence(&mut file, &piece.clusters, track.number.into());
+                let silent = silent.map_err(|trouble| stopped(control, trouble.of(path)))?;
+                track.padding = samples(silent, track.rate);
+            }
+        }
+        self.piece = Some(piece);
+        self.look_ahead()
     }
 
     /// Reads on until it is known when each track starts in this piece, and
@@ -567,11 +593,7 @@ impl Copied {
     }
 
     /// Takes off the block that is held what of it is not to be heard, now that
-    /// it is known to be the last.
-    ///
-    /// Opus goes by how long its packets are. Of another codec Cutlass is told
-    /// the whole length. Where nobody knows it, that is how far the block lies
-    /// behind the one before it, and it is never less than what is taken off.
+    /// it is known to be the last of its piece.
     ///
     /// More than a block can have is damage, and players take no notice of it.
     fn cut(&mut self) {
@@ -580,23 +602,53 @@ impl Copied {
         let Some(block) = self.held.as_mut().filter(|_| is_cut) else {
             return;
         };
-        let time = |samples: u64| {
-            let time = u128::from(samples) * u128::from(NS.unsigned_abs());
-            i64::try_from(time / u128::from(self.rate.max(1))).unwrap_or(i64::MAX)
-        };
         if self.codec == Copyable::Opus {
             let whole = opus_packet_samples(&block.bytes).map(u64::from);
             let Some(whole) = whole.filter(|whole| *whole >= self.padding) else {
                 return;
             };
-            block.lasts = Some(time(whole) - time(self.padding));
-        } else {
-            let lasts = block.lasts.or(self.last.map(|(_, lasts)| lasts));
-            let least = time(self.padding).saturating_add(1);
-            block.lasts = Some(lasts.unwrap_or(0).max(least));
+            block.lasts = Some(time(whole, self.rate) - time(self.padding, self.rate));
         }
         block.padding = Some(self.padding);
     }
+
+    /// The block that is held, when another follows it. Opus says by its length
+    /// what of it is not to be heard, and other sound can't.
+    fn followed_by(&mut self, block: Block) -> Option<Block> {
+        let mut ready = self.held.replace(block)?;
+        ready.padding = None;
+        Some(ready)
+    }
+
+    /// The block that is held, when it is the last of all.
+    ///
+    /// Of other sound than Opus Cutlass is told the whole length. Where nobody
+    /// knows it, that is how far the block lies behind the one before it, and it
+    /// is never less than what is taken off.
+    fn last_of_all(&mut self) -> Option<Block> {
+        let mut block = self.held.take()?;
+        if let Some(padding) = block.padding
+            && self.codec != Copyable::Opus
+        {
+            let lasts = block.lasts.or(self.last.map(|(_, lasts)| lasts));
+            let least = time(padding, self.rate).saturating_add(1);
+            block.lasts = Some(lasts.unwrap_or(0).max(least));
+        }
+        Some(block)
+    }
+}
+
+/// How long so many samples last, in nanoseconds.
+fn time(samples: u64, rate: u32) -> i64 {
+    let time = u128::from(samples) * u128::from(NS.unsigned_abs());
+    i64::try_from(time / u128::from(rate.max(1))).unwrap_or(i64::MAX)
+}
+
+/// How many samples last so many nanoseconds.
+fn samples(time: u64, rate: u32) -> u64 {
+    let second = u128::from(NS.unsigned_abs());
+    let samples = (u128::from(time) * u128::from(rate) + second / 2) / second;
+    u64::try_from(samples).unwrap_or(u64::MAX)
 }
 
 fn first_bytes(path: &Path) -> Result<Vec<u8>, MediaError> {

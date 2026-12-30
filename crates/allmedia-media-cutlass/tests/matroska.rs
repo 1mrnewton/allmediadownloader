@@ -905,6 +905,133 @@ fn what_is_silent_at_the_end_of_vorbis_is_taken_off_its_last_packet() {
     }
 }
 
+/// The packets of the fixture with nothing said of their lengths but by
+/// themselves.
+fn opus_without_lengths() -> Segment {
+    let times: Vec<i16> = (0..).step_by(20).take(51).collect();
+    // 648 samples.
+    silent_at_the_end("opus.webm", &times, 13_500_000)
+}
+
+/// Whether the file has an index, or a size for its clusters.
+#[test]
+fn what_is_silent_at_the_end_of_opus_stays_so() {
+    let dir = support::scratch("webm-opus-end");
+    let (path, out) = (dir.join("in.webm"), dir.join("out"));
+    let segment = opus_without_lengths();
+    fs::write(&path, segment.whole()).expect("write");
+    let want = discards(&path);
+    assert_eq!(want.last(), Some(&Some(13_500_000)));
+    let mut live = segment.init();
+    put_id(&mut live, ids::CLUSTER);
+    live.extend(UNKNOWN_SIZE);
+    live.extend(segment.clusters()[0]);
+    for (name, bytes) in [
+        ("indexed", segment.indexed()),
+        ("plain", segment.whole()),
+        ("live", live),
+    ] {
+        fs::write(&path, bytes).expect("write");
+        for container in [Container::WebM, Container::Mkv] {
+            run(remux(&path, vec![opus()], &out, container)).expect("remuxed");
+            assert_eq!(discards(&out), want, "{name}");
+            let last = read(&out)[0].blocks.last().and_then(|block| block.lasts);
+            assert!(matches!(last, Some(6_000_000 | 7_000_000)), "{name}");
+        }
+    }
+}
+
+/// Every piece may end with something that is not to be heard: Opus says so of
+/// any packet, and of other sound only the end of the file counts.
+#[test]
+fn what_is_silent_at_the_end_of_a_piece_stays_so() {
+    let dir = support::scratch("webm-piece-end");
+    let out = dir.join("out");
+    for (segment, desc, step) in [
+        (opus_without_lengths(), opus(), 1020),
+        (uneven_vorbis(), vorbis(), 1000),
+    ] {
+        let init = dir.join("init");
+        fs::write(&init, segment.init()).expect("write");
+        let pieces: Vec<_> = (0..3)
+            .map(|number| {
+                let path = dir.join(number.to_string());
+                fs::write(&path, piece(segment.clusters()[0], number * step)).expect("write");
+                path
+            })
+            .collect();
+        run(MediaOp::JoinSegments {
+            init: Some(init),
+            segments: pieces,
+            streams: vec![desc.clone()],
+            out: Output::new(&out, Container::WebM),
+        })
+        .expect("joined");
+        let path = dir.join("one");
+        fs::write(&path, segment.whole()).expect("write");
+        let one = discards(&path);
+        let mut want = one.repeat(3);
+        if desc == vorbis() {
+            let last = want.len() - one.len();
+            want[..last].fill(None);
+        }
+        assert_eq!(discards(&out), want, "{desc:?}");
+    }
+}
+
+/// The sound may be over long before the picture is.
+#[test]
+fn the_end_of_the_sound_is_found_before_the_last_cluster() {
+    let dir = support::scratch("webm-early-end");
+    let mut segment = Segment::fixture("webm/av.webm");
+    let clusters = segment.clusters().into_iter().map(<[u8]>::to_vec);
+    let mut clusters: Vec<_> = clusters.collect();
+    let (last, rest) = clusters.split_last_mut().expect("clusters");
+    // The last block of sound in the first of them says so, and those behind
+    // it have none.
+    let is_sound = |part: &[u8]| part.first() == Some(&0x82);
+    for cluster in rest[1..].iter_mut().chain([last]) {
+        let mut inside = Vec::new();
+        for part in Children::new(cluster).flatten() {
+            let block = match part.id {
+                ids::BLOCK_GROUP => Children::new(part.data).flatten().next(),
+                _ => Some(part),
+            };
+            if !block.is_some_and(|block| is_sound(block.data)) {
+                put_bytes(&mut inside, part.id, part.data);
+            }
+        }
+        *cluster = inside;
+    }
+    let parts: Vec<_> = Children::new(&rest[0])
+        .flatten()
+        .map(|part| (part.id, part.data.to_vec()))
+        .collect();
+    let end = parts.iter().rposition(|(_, block)| is_sound(block));
+    let mut first = Vec::new();
+    for (number, (id, contents)) in parts.iter().enumerate() {
+        if Some(number) == end {
+            let mut group = Vec::new();
+            put_bytes(&mut group, ids::BLOCK, contents);
+            put_bytes(&mut group, ids::DISCARD_PADDING, &(5 * MS).to_be_bytes());
+            put_master(&mut first, ids::BLOCK_GROUP, &group);
+        } else {
+            put_bytes(&mut first, *id, contents);
+        }
+    }
+    rest[0] = first;
+    segment.parts.retain(|(id, _)| *id != ids::CLUSTER);
+    let clusters = clusters.into_iter().map(|cluster| (ids::CLUSTER, cluster));
+    segment.parts.extend(clusters);
+    segment.change_tracks(without_a_usual_length);
+    let (path, out) = (dir.join("in.webm"), dir.join("out.webm"));
+    fs::write(&path, segment.indexed()).expect("write");
+    assert_eq!(discards(&path).iter().flatten().count(), 1);
+    run(remux(&path, vec![vp9(), opus()], &out, Container::WebM)).expect("remuxed");
+    let found: Vec<_> = discards(&out).into_iter().flatten().collect();
+    assert_eq!(found, [5 * MS]);
+}
+
 /// What a recorder writes that does not know how long it will go on: a segment
 /// and clusters without a size.
 #[test]
