@@ -564,6 +564,37 @@ fn an_offer_goes_when_its_link_is_dealt_with(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn of_several_links_only_those_that_were_dealt_with_go(cx: &mut TestAppContext) {
+    let mut desk = Desk::new("clip-some", true, cx);
+    desk.set(true);
+    let link_to = |at: usize| format!("https://a.example/{at}.zip");
+    let offer = |count, at: usize| {
+        let first = Shown::Link(format!("a.example/{at}.zip"));
+        Some(Offered { count, first })
+    };
+    let four = [1, 2, 3, 4].map(link_to).join("\n");
+    assert_eq!(desk.copy(&four), offer(4, 1));
+    desk.update(|watcher, cx| watcher.added(&link_to(1), cx));
+    assert_eq!(desk.offered(), offer(3, 2));
+    let pasted = format!("{} {}", link_to(3), link_to(9));
+    desk.update(|watcher, cx| watcher.pasted_here(&pasted, cx));
+    assert_eq!(desk.offered(), offer(2, 2));
+    // The same text once more brings none of them back.
+    assert_eq!(desk.copy(&four), offer(2, 2));
+    // One of the others alone, before the banner was seen and after it.
+    assert_eq!(desk.copy(&link_to(4)), offer(1, 4));
+    assert_eq!(desk.copy(&four), offer(2, 2));
+    desk.see();
+    assert_eq!(desk.copy(&link_to(4)), offer(1, 4));
+    // The last one takes the offer with it.
+    desk.update(|watcher, cx| watcher.added(&link_to(4), cx));
+    assert_eq!(desk.offered(), None);
+    for at in 1..=4 {
+        assert_eq!(desk.copy(&link_to(at)), None, "{at}");
+    }
+}
+
+#[gpui::test]
 fn the_oldest_links_are_forgotten_when_there_are_too_many(_: &mut TestAppContext) {
     let mut known = Known::default();
     for key in 0..1500 {

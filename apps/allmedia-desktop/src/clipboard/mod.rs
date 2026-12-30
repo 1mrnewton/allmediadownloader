@@ -343,7 +343,7 @@ impl Watcher {
     pub(crate) fn pasted_here(&mut self, text: &str, cx: &mut Context<Self>) {
         let pasted = self.keys(text);
         self.note(&pasted);
-        self.withdraw_if_of(&pasted, cx);
+        self.take_out(&pasted, cx);
     }
 
     /// A download with this link is in the list now.
@@ -353,14 +353,29 @@ impl Watcher {
         if self.on.as_ref().is_some_and(|on| on.asking.is_some()) {
             self.note(&added);
         }
-        self.withdraw_if_of(&added, cx);
+        self.take_out(&added, cx);
     }
 
-    /// Takes the offer back if it has one of these.
-    fn withdraw_if_of(&mut self, keys: &[Key], cx: &mut Context<Self>) {
-        let is_of = |offer: &Offer| offer.links.iter().any(|link| keys.contains(&link.key));
-        if self.offer.as_ref().is_some_and(is_of) {
-            self.end_offer(cx);
+    /// These need no offer any more. The others of the offer still do.
+    fn take_out(&mut self, dealt_with: &[Key], cx: &mut Context<Self>) {
+        let Some(offer) = &mut self.offer else {
+            return;
+        };
+        let known = &mut self.known;
+        let before = offer.links.len();
+        offer.links.retain(|link| {
+            let is_out = dealt_with.contains(&link.key);
+            if is_out {
+                known.note(link.key);
+            }
+            !is_out
+        });
+        let left = offer.links.len();
+        if left == 0 {
+            self.offer = None;
+        }
+        if left < before {
+            cx.notify();
         }
     }
 
