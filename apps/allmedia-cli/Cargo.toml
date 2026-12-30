@@ -27,6 +27,8 @@ tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# No test looks for live fixes where the real ones are.
+allmedia-core = { workspace = true, features = ["stand-in"] }
 # What the folders of the sites look like, read from local pages.
 allmedia-extractors.workspace = true
 allmedia-testkit.workspace = true

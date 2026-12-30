@@ -44,6 +44,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "
 tracing.workspace = true
 
 [dev-dependencies]
+# No test looks for live fixes where the real ones are.
+allmedia-core = { workspace = true, features = ["stand-in"] }
 # A core that hangs, for the test of the way out: its extractor never answers.
 allmedia-extract.workspace = true
 # A server to download from while the app quits.

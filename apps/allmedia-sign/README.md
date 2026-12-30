@@ -17,8 +17,17 @@ allmedia-sign sign --kind <KIND> --serial <N> --key <KEYFILE> <PAYLOAD> --out <F
 allmedia-sign verify --public <KEY> <FILE>
 ```
 
-Build it with `cargo build --release -p allmedia-sign`. It makes no
-connections, so it also runs on a machine without network.
+Build it with `cargo build --release -p allmedia-sign`. That makes one file,
+`target/release/allmedia-sign`, which is what `allmedia-sign` stands for in the
+commands here. It makes no connections, so it also runs on a machine without
+network.
+
+It replaces no file, be it a key or a signed one. So before you sign the next
+patches, scripts or manifest, put the last signed file aside, and keep it:
+
+```
+mv patches.signed patches-2026122501.signed
+```
 
 ## Once: make the keys
 
@@ -49,16 +58,32 @@ occasions.
    key for updates is lost, installed apps can't be told of that release either:
    people have to find it and install it by hand.
 3. Never put a key into the repository, a chat, a cloud folder or CI.
-4. Put the public halves into the app, each with the address of its file. They
-   are no secret, and `allmedia-sign public <KEYFILE>` prints them again.
+4. Put the public half of `allmedia-patches.key` into the app, with the addresses
+   where you will publish. It is no secret, and `allmedia-sign public <KEYFILE>`
+   prints it again. All of it goes into one constant, `BUILT_IN` in
+   `crates/allmedia-core/src/live.rs`:
 
-   | Public half of | goes into | address of |
-   |---|---|---|
-   | `allmedia-patches.key` | `BUILT_IN`, in `crates/allmedia-core/src/live.rs` | `patches.signed` and `scripts.signed`, in the same place |
-   | `allmedia-updates.key` | `Config::keys` for `Updates`, in `allmedia-update` | `update.signed`, in `Config::sources` |
+   ```rust
+   const BUILT_IN: Option<BuiltIn> = Some(BuiltIn {
+       keys: &["<the 64 digits after `public key:`>"],
+       patches: Some("https://<address>/patches.signed"),
+       scripts: Some("https://<address>/scripts.signed"),
+   });
+   ```
 
-   Give no crate the key of another row. A key can sign every kind of file, so
-   what keeps the two apart is only which one the app trusts for what.
+   That is all: the window and the command line are switched on already, and from
+   their next release on they look there. `cargo test -p allmedia-core built_in`
+   fails if the key or an address can't be read, or an address is not `https`.
+
+   Nothing has to be published yet. An address where there is no file (404 or
+   410) is no failure, and the app looks again hours later. For a kind of file
+   that you never want to publish, write `None` for its address.
+5. Keep the public half of `allmedia-updates.key` until the app can update
+   itself. No app looks for updates yet, so there is no place for it. It will go
+   into `Config::keys` of `allmedia-update`, and the address of `update.signed`
+   into `Config::sources`. Never put it into `BUILT_IN`, nor the other one there:
+   a key can sign every kind of file, so what keeps the two apart is only which
+   one the app trusts for what.
 
 ## Each patch: sign and publish
 
@@ -67,10 +92,16 @@ occasions.
    ```json
    {
      "patches": {
-       "instagram": {"doc_id": "8845758582119845"}
+       "x": {"query_id": "2ICDjqPd81tulZcYrtpTuQ"}
      }
    }
    ```
+
+   First the id of the extractor, then the name of the value. Both are in the
+   extractor's source, in `crates/allmedia-extractors/src`: `x.rs` reads this one
+   with `patches.str(ID, "query_id", QUERY_ID)`. Take care with them. A name that
+   no extractor asks for changes nothing, and neither this tool nor the app says
+   so.
 
    The file replaces the one before it as a whole, so keep the values that are
    still needed.
@@ -93,8 +124,14 @@ occasions.
 4. Publish `patches.signed` at the address the app asks, over `https`. Its
    content is public.
 
-To take a patch back, publish a file without it, under a new, higher number.
-Putting the old file back does nothing: apps refuse it.
+Apps find it within 7 hours while they run, and sooner when they meet a page
+they don't understand. Then their log says `a signed file is in use`, with the
+number.
+
+To take a patch back, publish a file without it, under a new, higher number. If
+there was no other, that is `{"patches": {}}`. Putting the old file back does
+nothing: apps refuse it. Nor does it help to delete the file: apps go on with the
+one they have.
 
 ## Each script: sign and publish
 
@@ -138,6 +175,7 @@ the README of [`allmedia-scripts`](../../crates/allmedia-scripts/README.md).
    content is public.
 
 To take the scripts back, publish `{"scripts": []}` under a new, higher number.
+To delete the file is not enough here either.
 
 ## Each release: sign and publish the update manifest
 
@@ -185,11 +223,12 @@ not brought back by that.
 
 ## If the key is stolen
 
-Make a new one, and ship a release with only the new public key in its place. The
-serial numbers of the old key stop counting with it. Installations that are not
-updated go on trusting the old key. If it is the key for updates, sign the
-manifest of that release with the old key, at once and with a higher number than
-any seen, as installed apps know no other.
+Make a new one, and ship a release with only the new public key in its place, for
+patches and scripts in `keys` of `BUILT_IN`. The serial numbers of the old key
+stop counting with it. Installations that are not updated go on trusting the old
+key. If it is the key for updates, sign the manifest of that release with the old
+key, at once and with a higher number than any seen, as installed apps know no
+other.
 
 For a planned change, ship a release with both keys first, and sign with the
 new one once most people have it. Go on counting where the old key left off.
