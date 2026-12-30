@@ -40,12 +40,14 @@ use allmedia_net::Net;
 use url::Url;
 
 use crate::{
-    Container, FetchOptions, Fetched, Limits, PieceId, Resolution, StreamError, StreamRequest,
+    Container, FetchOptions, Fetched, Held, Limits, PieceId, Resolution, StreamError,
+    StreamRequest,
     aside::aside,
     fetch::{download, holds_others},
     pieces::Layout,
     playlist::{self, Answer},
     request::Sender,
+    same::compare,
 };
 
 mod index;
@@ -310,6 +312,27 @@ pub async fn fetch_from(
 ) -> Result<Fetched, StreamError> {
     let sender = Sender::new(net, request)?;
     fetch_with(sender, request, manifest, track, folder, options).await
+}
+
+/// Looks whether the pieces that an earlier fetch of a track left in `folder`
+/// are pieces of the track with the id `track` in `manifest`: what
+/// [`crate::holds`] does for a playlist. `request` is the one the manifest was
+/// read with, and has the [`identity`](StreamRequest::identity) of that fetch.
+///
+/// # Errors
+///
+/// Those of [`fetch_from`]. Of the pieces nothing is tried again.
+pub async fn holds(
+    net: &Net,
+    request: &StreamRequest,
+    manifest: &DashManifest,
+    track: &str,
+    folder: &Path,
+    options: &FetchOptions,
+) -> Result<Held, StreamError> {
+    let sender = Sender::new(net, request)?;
+    let layout = list_pieces(&sender, request, manifest, track, folder, options).await?;
+    compare(&sender, layout, folder, options).await
 }
 
 async fn fetch_with(

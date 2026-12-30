@@ -48,6 +48,8 @@ actions!(
         DeleteFiles,
         ChooseQuality,
         ImportCookies,
+        GetFreshLink,
+        UseAnotherLink,
         OpenRowMenu,
         TogglePauseAll,
         // The details pane.
@@ -260,6 +262,7 @@ impl MainView {
             || self.crashed.is_some()
             || self.choosing.is_open()
             || self.asks_for_cookies(cx)
+            || self.linking.is_some()
         {
             return root;
         }
@@ -328,6 +331,12 @@ impl MainView {
         })
         .when(allows(Command::ImportCookies), |root| {
             root.on_action(runs::<ImportCookies>(Command::ImportCookies, cx))
+        })
+        .when(allows(Command::FreshLink), |root| {
+            root.on_action(runs::<GetFreshLink>(Command::FreshLink, cx))
+        })
+        .when(allows(Command::UseLink), |root| {
+            root.on_action(runs::<UseAnotherLink>(Command::UseLink, cx))
         })
     }
 

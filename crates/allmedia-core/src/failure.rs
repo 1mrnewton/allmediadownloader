@@ -430,7 +430,7 @@ impl fmt::Display for DiskFull {
 /// A number of bytes for people, in units of 1024 like the rest of the app.
 /// What is to be there is rounded up, and what there is, down: whoever frees
 /// as much as it says has done enough.
-fn size(bytes: u64, up: bool) -> String {
+pub(crate) fn size(bytes: u64, up: bool) -> String {
     // In tenths of a unit.
     let tenths = |unit: u128| {
         let tenths = u128::from(bytes) * 10;
@@ -818,15 +818,21 @@ fn piece_facts(e: &PieceError) -> FailureFacts {
     }
 }
 
+impl From<PartError> for Failure {
+    fn from(e: PartError) -> Self {
+        match e {
+            PartError::File(e) => e.into(),
+            PartError::Stream(e) => e.into(),
+            e => crashed(&e),
+        }
+    }
+}
+
 impl From<AssembleError> for Failure {
     fn from(e: AssembleError) -> Self {
         let kind = match e {
             // What went wrong counts, not in which of the parts.
-            AssembleError::Part { cause, .. } => match *cause {
-                PartError::File(e) => return e.into(),
-                PartError::Stream(e) => return e.into(),
-                e => return crashed(&e),
-            },
+            AssembleError::Part { cause, .. } => return (*cause).into(),
             AssembleError::Finish { ref cause, .. } => {
                 // With the file it is about, which the message leaves out.
                 warn!("putting a download together failed: {cause}");

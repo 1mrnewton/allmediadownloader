@@ -358,6 +358,7 @@ impl Actor {
             }
             Internal::Torrent(event) => self.torrent_event(event).await,
             Internal::Answered => self.row_facts.network.answered(),
+            Internal::Fresh(judged) => self.judged(judged).await,
             Internal::Tried(tried) => self.tried(tried).await,
             Internal::Crashed { id, generation } => {
                 let Some(run) = self.run_mut(id, generation) else {

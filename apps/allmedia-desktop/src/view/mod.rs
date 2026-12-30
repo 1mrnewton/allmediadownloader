@@ -44,6 +44,7 @@ mod commands;
 mod empty;
 mod failures;
 mod files;
+mod fresh;
 mod header;
 mod history;
 mod keys;
@@ -143,6 +144,10 @@ pub(crate) struct MainView {
     choosing: choosing::Choosing,
     /// The user's cookies, and the dialog that asks before some are taken.
     logins: logins::Logins,
+    /// The dialog that takes another link for a download.
+    linking: Option<fresh::Linking>,
+    /// Opens a page in the browser.
+    open_page: OpenLink,
     more_places: menu::MorePlaces,
     /// Those of the rows in sight.
     pictures: Entity<Pictures>,
@@ -338,6 +343,8 @@ impl MainView {
             crashed: None,
             choosing: choosing::Choosing::new(cx),
             logins: logins::Logins::new(cookies, cx),
+            linking: None,
+            open_page: Rc::new(|page, cx| cx.open_url(page)),
             more_places: menu::MorePlaces::default(),
             pictures,
             #[cfg(test)]
@@ -913,6 +920,7 @@ impl Render for MainView {
             .children(self.choosing.sheet())
             .children(self.choosing.torrent_sheet())
             .children(self.logins.importer.read(cx).dialog())
+            .children(self.link_dialog())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
             // Over the scrims of these. A menu is over them wherever it is.
             .child(self.toasts.clone())

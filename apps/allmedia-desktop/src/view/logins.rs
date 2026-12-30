@@ -137,7 +137,11 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.asking.is_some() || self.crashed.is_some() || self.choosing.is_open() {
+        if self.asking.is_some()
+            || self.crashed.is_some()
+            || self.linking.is_some()
+            || self.choosing.is_open()
+        {
             answer.refuse_with(words::ASKING);
             return;
         }

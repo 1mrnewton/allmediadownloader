@@ -5,7 +5,7 @@
 //! That text is for the log and for "Copy details", and nothing here gets to
 //! see it.
 
-use allmedia_core::{DiskProblem, FailureFacts, FailureKind, TorrentProblem, Url};
+use allmedia_core::{DiskProblem, FailureFacts, FailureKind, FreshLink, TorrentProblem, Url};
 
 use super::needs::Room;
 use crate::{
@@ -16,6 +16,11 @@ use crate::{
 
 /// Said when there is nothing better to say.
 pub(super) const UNKNOWN: &str = "Couldn’t finish this download. Open the log for details.";
+
+const EXPIRED_WITH_PAGE: &str =
+    "This link has expired. Get a fresh link from its page, and the download goes on.";
+const EXPIRED: &str =
+    "This link has expired. The download can go on with another link to the file.";
 
 /// Not a failure: the torrent goes on without its trackers.
 pub(super) const TRACKERS_REFUSED: &str =
@@ -37,13 +42,15 @@ pub(super) struct Place<'a> {
     pub(super) room: &'a Room,
 }
 
-/// The sentence for a failure. `host` is the server the `link` names.
+/// The sentence for a failure. `host` is the server the `link` names, and
+/// `fresh` what can be done if it has expired.
 pub(super) fn sentence(
     kind: Option<FailureKind>,
     facts: &FailureFacts,
     link: &str,
     host: Option<&str>,
     place: Place<'_>,
+    fresh: Option<FreshLink>,
 ) -> String {
     use FailureKind as K;
     if let Some(sentence) = facts.torrent.and_then(of_torrent) {
@@ -67,9 +74,14 @@ pub(super) fn sentence(
         Some(K::Refused) => {
             format!("{who} refused the download. The link may have expired or need a login.")
         }
-        Some(K::LinkExpired) => {
-            "This link has expired. Get a fresh link from the page and add it again.".to_owned()
-        }
+        Some(K::LinkExpired) => match fresh {
+            Some(fresh) if fresh.has_page => EXPIRED_WITH_PAGE.to_owned(),
+            Some(_) => EXPIRED.to_owned(),
+            // Of a supported site, or one that has nothing to go on from.
+            None => {
+                "This link has expired. Get a fresh link from the page and add it again.".to_owned()
+            }
+        },
         Some(K::NoMedia) => "No video or audio was found on this page.".to_owned(),
         Some(K::NeedsStreams) => {
             "This video comes in a form the app can’t download yet.".to_owned()
@@ -291,7 +303,14 @@ mod tests {
     }
 
     fn said(kind: FailureKind, facts: &FailureFacts) -> String {
-        sentence(Some(kind), facts, LINK, HOST, at("~/Downloads", false))
+        sentence(
+            Some(kind),
+            facts,
+            LINK,
+            HOST,
+            at("~/Downloads", false),
+            None,
+        )
     }
 
     fn facts(learn: impl FnOnce(&mut FailureFacts)) -> FailureFacts {
@@ -501,9 +520,23 @@ mod tests {
         // Saved by a version that did not know kinds.
         let none = FailureFacts::default();
         assert_eq!(
-            sentence(None, &none, LINK, HOST, at("~/Downloads", false)),
+            sentence(None, &none, LINK, HOST, at("~/Downloads", false), None),
             UNKNOWN
         );
+    }
+
+    #[test]
+    fn an_expired_link_leads_to_what_helps() {
+        let mut fresh = FreshLink::default();
+        let of = |fresh| {
+            let (kind, none) = (Some(FailureKind::LinkExpired), FailureFacts::default());
+            sentence(kind, &none, LINK, HOST, at("~/Downloads", false), fresh)
+        };
+        assert_eq!(of(Some(fresh)), EXPIRED);
+        fresh.has_page = true;
+        assert_eq!(of(Some(fresh)), EXPIRED_WITH_PAGE);
+        assert!(of(None).ends_with("add it again."));
+        // The debug build would have said so if they were too long.
     }
 
     #[test]
@@ -518,7 +551,7 @@ mod tests {
             (None, "The server"),
         ] {
             let place = at("~/Downloads", false);
-            let text = sentence(Some(FailureKind::Server), &refused, LINK, host, place);
+            let text = sentence(Some(FailureKind::Server), &refused, LINK, host, place, None);
             assert!(
                 text.starts_with(&format!("{who} refused the download (403), ")),
                 "{text}"
@@ -584,7 +617,8 @@ mod tests {
                     &none,
                     link,
                     HOST,
-                    at("~/Downloads", false)
+                    at("~/Downloads", false),
+                    None,
                 ),
                 format!("{what} DRM-protected and can’t be downloaded."),
                 "{link}"
@@ -617,7 +651,7 @@ mod tests {
         let place = at("~/Downloads", true);
         let facts = disk(DiskProblem::NoPermission);
         assert_eq!(
-            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place),
+            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place, None),
             "The download stays in ~/Downloads. Make the folder writable, or add the link again."
         );
     }
@@ -627,7 +661,7 @@ mod tests {
         let facts = disk(DiskProblem::NoPermission);
         let said = |folder, is_kept| {
             let place = at(folder, is_kept);
-            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place)
+            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place, None)
         };
         let long = "a name of a folder that goes on and on";
         let [in_long, is_long] = [
@@ -704,6 +738,7 @@ mod tests {
                 link,
                 host.as_deref(),
                 at("~/Downloads", false),
+                None,
             );
             for secret in ["bob", "hunter2", "tok3n", "token", "frag", "?", "@", "://"] {
                 assert!(!text.contains(secret), "{text}");
@@ -719,7 +754,7 @@ mod tests {
             for (host, is_kept) in [(HOST, false), (Some(host.as_str()), true), (None, false)] {
                 let folder = &folder;
                 let place = at(folder, is_kept);
-                let text = sentence(Some(kind), &facts, LINK, host, place);
+                let text = sentence(Some(kind), &facts, LINK, host, place, None);
                 assert!(text.chars().count() <= LONGEST, "too long: {text}");
                 assert!(text.ends_with('.'), "{text}");
                 assert!(!text.contains('\'') && !text.contains('!'), "{text}");

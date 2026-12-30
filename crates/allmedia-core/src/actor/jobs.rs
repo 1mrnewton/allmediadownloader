@@ -21,6 +21,7 @@ use crate::{
     Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind, Removed,
     caught::{self, Caught},
     choice::{Offer, Offering},
+    fresh::Found,
     list::checked,
     media::parse_selector,
     meta::JobMeta,
@@ -51,12 +52,22 @@ impl Actor {
     }
 
     /// Links that belong together, in one batch.
-    pub(super) async fn add_many(&mut self, requests: Vec<Adding>) -> Batch {
+    ///
+    /// `found` are the jobs that wait for one of them, by its place.
+    pub(super) async fn add_many(&mut self, requests: Vec<Adding>, found: &Found) -> Batch {
         let number = self.next_batch;
         // So many events at once would push others out of the channel.
         let is_few = requests.len() <= EVENTS_PER_TICK;
         let mut jobs = Vec::with_capacity(requests.len());
-        for request in requests {
+        let mut go_on = Vec::new();
+        for (index, request) in requests.into_iter().enumerate() {
+            if let Some(waiting) = found.get(&index)
+                && let Some(id) = self.one_goes_on(waiting, &request.request).await
+            {
+                jobs.push(Ok(id));
+                go_on.push(id);
+                continue;
+            }
             jobs.push(self.add_one(request, Some(number), is_few).await);
         }
         if jobs.iter().any(Result::is_ok) {
@@ -64,7 +75,11 @@ impl Actor {
             self.note_more_to_do();
         }
         self.schedule().await;
-        Batch { number, jobs }
+        Batch {
+            number,
+            jobs,
+            go_on,
+        }
     }
 
     /// The caller calls `schedule()` when all are added. Unless they are to

@@ -171,7 +171,7 @@ fn is_host(title: &str, link: &Url) -> bool {
 
 /// Whether nobody would know a file by this name: it is made of words that
 /// any stream has, of numbers, or is a hash.
-fn says_nothing(name: &str) -> bool {
+pub(crate) fn says_nothing(name: &str) -> bool {
     let (stem, _) = split(name);
     if is_hash(stem) {
         return true;

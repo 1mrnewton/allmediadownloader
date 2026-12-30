@@ -72,6 +72,7 @@ use std::{
 };
 
 use allmedia_hls::{MediaPlaylist, Playlist};
+use allmedia_net::shown;
 use allmedia_types::{Format, FormatKind};
 use tracing::debug;
 use url::Url;
@@ -264,7 +265,7 @@ fn refused(
 ) -> ExtractError {
     match drm::system_in_broken(text, base) {
         Some(system) => {
-            debug!(url = %base, %system, "protected stream");
+            debug!(url = %shown(base), %system, "protected stream");
             ExtractError::Drm
         }
         None => ExtractError::parse(kind, error.to_string()),
@@ -301,7 +302,7 @@ async fn master_offer(
             let known = match servers.get_text(cx, first, headers, What::Variant).await {
                 Ok((base, text)) => variant(&base, &text),
                 Err(error) => {
-                    debug!(url = %first, %error, "first variant not read");
+                    debug!(url = %shown(first), %error, "first variant not read");
                     Known::Nothing
                 }
             };
@@ -330,7 +331,7 @@ fn variant(base: &Url, text: &str) -> Known {
         Ok(Playlist::Master(_)) => Known::Nothing,
         Err(_) if drm::system_in_broken(text, base).is_some() => Known::Protected,
         Err(error) => {
-            debug!(url = %base, %error, "first variant not read");
+            debug!(url = %shown(base), %error, "first variant not read");
             Known::Nothing
         }
     }

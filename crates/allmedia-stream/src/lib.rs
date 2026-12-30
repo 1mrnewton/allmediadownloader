@@ -13,6 +13,8 @@
 //!   only for what is missing.
 //! - [`dash`] does both for a DASH manifest: [`dash::plan`] lists its tracks
 //!   and [`dash::fetch`] downloads one.
+//! - [`holds`] and [`dash::holds`] tell whether a link from somewhere else
+//!   leads to the stream whose pieces are in a folder.
 //!
 //! [`FetchOptions`] holds what can be changed: how many pieces at a time,
 //! the retries, the [`Limits`], a [`ProgressFn`], a [`Cancel`], a
@@ -57,6 +59,7 @@ mod pieces;
 mod plan;
 mod playlist;
 mod request;
+mod same;
 mod sizes;
 mod state;
 mod work;
@@ -71,6 +74,7 @@ pub use fetch::{FetchOptions, Fetched, Kept, PeriodTimes, fetch, kept};
 pub use limits::Limits;
 pub use plan::{AudioTrack, MasterPlan, MediaPlan, Plan, Resolution, Variant, plan};
 pub use request::StreamRequest;
+pub use same::{Held, holds};
 pub use sizes::{Estimate, Sizes};
 
 /// The URL type of this crate's API, from the `url` crate.

@@ -123,6 +123,10 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
 - Give each stream a stable `StreamRequest::identity`, made of things that
   stay the same (the video, the format). Links are often signed anew, and
   without an identity a fresh link downloads the whole stream again.
+- The parts of a start with a record are taken for the ones of the earlier run.
+  Before you start with links that somebody else gave you, ask
+  `Assembler::holds`: it compares some of what is in the work folder with what
+  the links lead to.
 - Give every assembly a work folder of its own. A folder with other files in
   it is refused.
 - Dropping the handle stops the assembly.

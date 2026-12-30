@@ -10,7 +10,7 @@ use std::{
 
 use allmedia_net::{
     HopCookies, HostLimiter, HostPermit, Net, NetError, NetResponse, RequestBuilder, SendOptions,
-    StatusCode, Url, header,
+    StatusCode, Url, header, shown,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -174,8 +174,9 @@ impl ResumeState {
         Ok(self.marks.look(part, self.total)? == Found::Own)
     }
 
-    /// The path of the partial file, if `asked` is where it should be.
-    fn part_path(&self, asked: &Path) -> PathBuf {
+    /// The path of the partial file, if `asked` is where it should be:
+    /// [`DownloadRequest::part_path`].
+    pub fn part_path(&self, asked: &Path) -> PathBuf {
         let name = self.partial.as_deref().map(Path::new);
         // Never out of the folder, whatever somebody has put there.
         match name.filter(|name| name.file_name() == Some(name.as_os_str())) {
@@ -186,7 +187,7 @@ impl ResumeState {
 
     /// Same file on the server as when this state was saved, and the same
     /// bytes of it?
-    fn matches(&self, info: &ProbeInfo) -> bool {
+    pub(crate) fn matches(&self, info: &ProbeInfo) -> bool {
         self.is_same_file(info) && (self.as_sent || info.encoding.is_none())
     }
 
@@ -259,7 +260,9 @@ impl DownloadRequest {
         }
     }
 
-    fn part_path(&self) -> PathBuf {
+    /// Where the partial file is, unless something else is there: then
+    /// [`ResumeState::part_path`] has its name.
+    pub fn part_path(&self) -> PathBuf {
         self.options.part_path.clone().unwrap_or_else(|| {
             let mut p = self.dest.clone().into_os_string();
             p.push(".part");
@@ -272,7 +275,7 @@ impl DownloadRequest {
 /// engine-wide speed limit.
 #[derive(Debug, Clone)]
 pub struct Engine {
-    net: Net,
+    pub(crate) net: Net,
     global_limit: RateLimiter,
 }
 
@@ -829,7 +832,7 @@ async fn run(
         shared.total.store(total, Ordering::Relaxed);
     }
     info!(
-        url = %probe::without_login(&info.url),
+        url = %shown(&info.url),
         total = info.total,
         ranges = info.ranges,
         "download starting"

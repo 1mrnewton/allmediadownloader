@@ -129,6 +129,15 @@
 //! be resumed. If it fails like that again, [`FailureFacts::cookies_sent`] says
 //! that they were sent. The core never opens a browser's own cookies.
 //!
+//! ## Links that have expired
+//!
+//! When a server refuses the link of a job, a fresh one is looked for on the
+//! page of its site. A link that only the browser can get
+//! ([`JobDetails::fresh_link`]) is asked for with
+//! [`CoreHandle::wait_for_fresh_link`]: the next link that is added from the
+//! job's page and leads to the same file is the job's, which goes on with it.
+//! [`CoreHandle::use_link`] takes one that the user has already.
+//!
 //! ## Settings
 //!
 //! The core holds the user's [`Settings`] and keeps them in the database.
@@ -201,6 +210,7 @@ mod choice;
 mod cookies;
 mod error;
 mod failure;
+mod fresh;
 mod link_kind;
 mod list;
 mod live;
@@ -252,6 +262,8 @@ pub use error::CoreError;
 pub use failure::{
     DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, TorrentProblem, Unreached,
 };
+use fresh::Adds;
+pub use fresh::{Added, FreshLink};
 pub use link_kind::LinkKind;
 pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
 pub use media::{FormatOffer, Inspection, Offers};
@@ -544,6 +556,10 @@ pub struct Batch {
     /// One for each request, in their order: the job, or why this one was
     /// not added.
     pub jobs: Vec<Result<JobId, CoreError>>,
+    /// Those of them that were there already and waited for the link
+    /// ([`CoreHandle::wait_for_fresh_link`]). They go on with it, and keep
+    /// what [`JobDetails::batch`] says.
+    pub go_on: Vec<JobId>,
 }
 
 /// What [`CoreHandle::remove`] has done beside taking the job off the list.
@@ -727,6 +743,11 @@ pub struct JobDetails {
     /// starts over by itself. So this is no progress to promise, and no job
     /// to throw away as one that has nothing.
     pub out_of_reach: Option<u64>,
+    /// The job has failed because its link has expired or is refused, or is
+    /// paused since, and can go on with another one that somebody gets for it.
+    /// `None` for one that needs none, and where fresh links are found by
+    /// looking at the job's page again.
+    pub fresh_link: Option<FreshLink>,
     /// Which of the [`JobView::downloaded`] bytes are on disk, as they were
     /// last saved; they add up to that number. For a job that is not
     /// running: one that runs tells it anew with each
@@ -870,8 +891,9 @@ pub enum CoreEvent {
 }
 
 pub(crate) enum Command {
-    Add(Box<Adding>, oneshot::Sender<Result<JobId, CoreError>>),
-    AddMany(Vec<Adding>, oneshot::Sender<Batch>),
+    Add(Adds),
+    WaitForFreshLink(JobId, oneshot::Sender<Result<String, CoreError>>),
+    UseLink(JobId, String, oneshot::Sender<Result<(), CoreError>>),
     Pause(JobId, oneshot::Sender<Result<(), CoreError>>),
     Resume(JobId, oneshot::Sender<Result<(), CoreError>>),
     StartNow(JobId, oneshot::Sender<Result<(), CoreError>>),
@@ -1054,9 +1076,57 @@ impl CoreHandle {
     /// [`CoreError::SameTorrent`], and a torrent file that can't be read with
     /// [`CoreError::Failed`] ([`TorrentProblem::Unreadable`]).
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
+        Ok(self.add_or_go_on(request).await?.id)
+    }
+
+    /// Like [`CoreHandle::add`], and tells whether the link was for a download
+    /// that waited for it ([`CoreHandle::wait_for_fresh_link`]). That one goes
+    /// on with it then, and no other is added.
+    pub async fn add_or_go_on(&self, request: AddRequest) -> Result<Added, CoreError> {
         let read = self.read(vec![request]).await?.pop();
         let adding = Box::new(read.ok_or(CoreError::Shutdown)?);
-        self.ask(|r| Command::Add(adding, r)).await?
+        self.ask(|r| Command::Add(Adds::One(adding, r))).await?
+    }
+
+    /// Asks for a fresh link for a download whose own has expired or is
+    /// refused ([`JobDetails::fresh_link`]). The answer is the link of the page
+    /// that the old one was caught on. It is for the app to open it in the
+    /// browser, where the user gets the file again.
+    ///
+    /// Until [`FreshLink::is_awaited`] ends, a link that is added and comes
+    /// from that page, whoever adds it, is first compared with the file of this
+    /// job. If it leads to the same one, the job goes on from where it was with
+    /// the new link and its headers. Otherwise it is an ordinary download, and
+    /// the job goes on waiting. So the answer to an `add` can take some seconds
+    /// then.
+    ///
+    /// A file is the same if its server says the same size and the same ETag or
+    /// date. Where it says neither, the name has to be the same, and so have
+    /// some of the bytes that are on disk already. A media has to have the
+    /// job's format. A stream has no size: it is the same if it isn't known to
+    /// be longer or shorter, and has the pieces that are on disk already, some
+    /// of which are compared. If there are none, it has to come from the very
+    /// page that was opened.
+    ///
+    /// [`CoreError::NotAllowed`] for a job that needs none, that finds its
+    /// links by itself, or whose page nobody knows.
+    pub async fn wait_for_fresh_link(&self, id: JobId) -> Result<String, CoreError> {
+        self.ask(|r| Command::WaitForFreshLink(id, r)).await?
+    }
+
+    /// Goes on with a link that the user has for a download whose own has
+    /// expired or is refused. It has to lead to the same file, or to the same
+    /// stream, by what [`CoreHandle::wait_for_fresh_link`] says of both: else
+    /// this fails with [`CoreError::AnotherFile`], and with
+    /// [`CoreError::Failed`] if it leads to nothing. The download is as it was
+    /// then. If nothing of it is on disk that could be compared, a link is taken
+    /// that nothing speaks against.
+    ///
+    /// The headers of the old link go with the new one if it has the same
+    /// origin (scheme, host and port).
+    pub async fn use_link(&self, id: JobId, link: &str) -> Result<(), CoreError> {
+        let link = link.to_owned();
+        self.ask(|r| Command::UseLink(id, link, r)).await?
     }
 
     /// Reads the torrent files among them, without the core.
@@ -1077,7 +1147,7 @@ impl CoreHandle {
     /// from being added: [`Batch::jobs`] says what became of each.
     pub async fn add_many(&self, requests: Vec<AddRequest>) -> Result<Batch, CoreError> {
         let read = self.read(requests).await?;
-        self.ask(|r| Command::AddMany(read, r)).await
+        self.ask(|r| Command::Add(Adds::Many(read, r))).await
     }
 
     /// Pauses a job. A torrent that is complete stops sending, and stays

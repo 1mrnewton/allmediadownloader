@@ -8,7 +8,7 @@ use std::{
 
 use allmedia_net::Net;
 use allmedia_stream::{
-    BoxFuture, Decryptor, FetchOptions, Fetched, StreamError, StreamRequest, fetch,
+    BoxFuture, Decryptor, FetchOptions, Fetched, Held, StreamError, StreamRequest, fetch, holds,
 };
 
 /// Brings the pieces of one stream into a folder.
@@ -52,6 +52,19 @@ pub trait StreamFetch: Send + Sync + fmt::Debug {
     /// the same, and the assembly then reports the error of the fetch.
     fn refresh(&self) -> BoxFuture<'_, Result<(), StreamError>> {
         Box::pin(async { Err(no_fresh_link()) })
+    }
+
+    /// Whether the pieces in `folder` are this stream's, by what is in them:
+    /// what [`allmedia_stream::holds`] tells. Changes nothing.
+    ///
+    /// The default can't tell, and so says that they are of another stream.
+    fn holds<'a>(
+        &'a self,
+        folder: &'a Path,
+        options: FetchOptions,
+    ) -> BoxFuture<'a, Result<Held, StreamError>> {
+        let _ = (folder, options);
+        Box::pin(async { Ok(Held::Another) })
     }
 }
 
@@ -127,6 +140,15 @@ impl HlsStream {
         self
     }
 
+    /// The assembly's `options`, with what is this stream's own.
+    fn options(&self, mut options: FetchOptions) -> FetchOptions {
+        if self.decryptor.is_some() {
+            options.decryptor.clone_from(&self.decryptor);
+        }
+        options.bandwidth = self.bandwidth.or(options.bandwidth);
+        options
+    }
+
     fn request(&self) -> StreamRequest {
         self.request
             .lock()
@@ -139,15 +161,10 @@ impl StreamFetch for HlsStream {
     fn fetch<'a>(
         &'a self,
         folder: &'a Path,
-        mut options: FetchOptions,
+        options: FetchOptions,
     ) -> BoxFuture<'a, Result<Fetched, StreamError>> {
-        Box::pin(async move {
-            if self.decryptor.is_some() {
-                options.decryptor.clone_from(&self.decryptor);
-            }
-            options.bandwidth = self.bandwidth.or(options.bandwidth);
-            fetch(&self.net, &self.request(), folder, &options).await
-        })
+        let options = self.options(options);
+        Box::pin(async move { fetch(&self.net, &self.request(), folder, &options).await })
     }
 
     fn refresh(&self) -> BoxFuture<'_, Result<(), StreamError>> {
@@ -161,6 +178,15 @@ impl StreamFetch for HlsStream {
             *request = fresh;
             Ok(())
         })
+    }
+
+    fn holds<'a>(
+        &'a self,
+        folder: &'a Path,
+        options: FetchOptions,
+    ) -> BoxFuture<'a, Result<Held, StreamError>> {
+        let options = self.options(options);
+        Box::pin(async move { holds(&self.net, &self.request(), folder, &options).await })
     }
 }
 

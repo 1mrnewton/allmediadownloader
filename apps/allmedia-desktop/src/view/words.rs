@@ -4,11 +4,12 @@
 
 use std::{borrow::Cow, path::PathBuf};
 
-use allmedia_core::{CoreError, TorrentProblem};
+use allmedia_core::{CoreError, FailureKind, TorrentProblem};
 
 use super::{
     files,
     model::{Question, looks_like_link},
+    quality::in_words,
 };
 pub(super) use crate::paths::SHOW_IN_FOLDER;
 use crate::{
@@ -415,6 +416,42 @@ pub(crate) fn error_text(error: &CoreError) -> String {
     }
 }
 
+/// Why no page was opened to get another link on.
+pub(super) fn no_link_error(error: &CoreError) -> String {
+    match error {
+        // It has moved on since the button was drawn.
+        CoreError::NotAllowed(_) => "This download doesn’t need a fresh link any more.".to_owned(),
+        error => error_text(error),
+    }
+}
+
+/// Why a download can't go on with this `link`, which the user has for it.
+pub(super) fn link_error(error: &CoreError, link: &str) -> String {
+    match error {
+        CoreError::AnotherFile {
+            found: Some(found),
+            wanted: Some(wanted),
+        } if found != wanted => {
+            let [found, wanted] = [found, wanted].map(|bytes| format::size(*bytes));
+            if found == wanted {
+                return format!(
+                    "This link leads to another file of about the same size ({found})."
+                );
+            }
+            format!("This link leads to another file: {found} instead of {wanted}.")
+        }
+        CoreError::AnotherFile { .. } => {
+            "This link leads to another file, or its server doesn’t say enough to tell.".to_owned()
+        }
+        CoreError::NotAllowed(_) => "This download can’t go on with this link.".to_owned(),
+        CoreError::Failed(why) if why.kind == FailureKind::LinkExpired => {
+            "This link has expired as well.".to_owned()
+        }
+        CoreError::Failed(why) => in_words(why, link),
+        error => error_text(error),
+    }
+}
+
 /// The error does not say which host it was, so the sentence can't either.
 fn net_text(status: Option<u16>) -> String {
     match status {
@@ -475,6 +512,23 @@ mod tests {
         for word in ["invalid", "unexpected", "went wrong", "please", "error"] {
             assert!(!lower.contains(word), "{text}");
         }
+    }
+
+    #[test]
+    fn a_link_that_does_not_fit_is_refused_with_both_sizes() {
+        let another = |found, wanted| link_error(&CoreError::AnotherFile { found, wanted }, "");
+        let mb = |tenths: u64| Some(tenths * (1 << 20) / 10);
+        assert_eq!(
+            another(mb(124), mb(5840)),
+            "This link leads to another file: 12.4 MB instead of 584 MB."
+        );
+        assert_eq!(
+            another(Some(5 << 20), Some((5 << 20) + 1)),
+            "This link leads to another file of about the same size (5.00 MB)."
+        );
+        let unclear = "This link leads to another file, or its server doesn’t say enough to tell.";
+        assert_eq!(another(mb(1), mb(1)), unclear);
+        assert_eq!(another(None, mb(1)), unclear);
     }
 
     #[test]

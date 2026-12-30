@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
+use allmedia_net::shown;
 use allmedia_types::{Format, LeftOut, MediaInfo, Playlist, PlaylistEntry};
 use serde_json::{Map, Value};
 use tracing::debug;
@@ -147,7 +148,7 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
     found.retain(|video| !video.links.is_empty());
     page.unlinked = all - found.len();
     if found.len() > MAX_VIDEOS {
-        debug!(%url, videos = found.len(), "too many videos on one page");
+        debug!(url = %shown(url), videos = found.len(), "too many videos on one page");
         found.truncate(MAX_VIDEOS);
     }
     let ids = ids::of_files(url, &Vec::from_iter(found.iter().map(Found::own_file)));

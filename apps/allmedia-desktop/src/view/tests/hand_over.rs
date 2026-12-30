@@ -229,6 +229,14 @@ fn what_is_in_the_way_is_answered_and_changes_nothing(cx: &mut TestAppContext) {
     assert_eq!(said(&mut screen, FROM_EXTENSION, "refused"), ASKING);
     assert!(screen.asks().is_some());
     screen.keys("escape");
+    let expired = screen.show_expired("b.zip", FailureKind::LinkExpired, Some(false));
+    screen.view.update_in(screen.cx, |view, window, cx| {
+        view.use_another_link(&[expired], window, cx);
+    });
+    assert!(screen.has_link_dialog());
+    assert_eq!(said(&mut screen, FROM_EXTENSION, "refused"), ASKING);
+    assert!(screen.has_link_dialog());
+    screen.keys("escape");
 
     reception.close();
     said(&mut screen, FROM_EXTENSION, "not_running");

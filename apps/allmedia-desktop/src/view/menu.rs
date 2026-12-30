@@ -91,6 +91,7 @@ impl MainView {
             || self.crashed.is_some()
             || self.choosing.is_open()
             || self.asks_for_cookies(cx)
+            || self.linking.is_some()
         {
             return;
         }

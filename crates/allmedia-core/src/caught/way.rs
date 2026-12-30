@@ -48,16 +48,25 @@ impl Final {
     /// have links to everywhere else, too: a file that somebody downloads
     /// from there has nothing to do with its videos.
     fn has(&self, page: &Url, link: &Url) -> bool {
-        let is_page = |url: &Url| {
-            let host = url.host_str().unwrap_or_default();
-            self.pages.contains(&host.trim_start_matches("www."))
-        };
-        let is_media = || {
-            let sub = link.host_str().and_then(|h| h.strip_suffix(self.media));
-            sub.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
-        };
-        is_page(page) && (is_page(link) || is_media())
+        self.is_page(page) && self.is_own(link)
     }
+
+    fn is_page(&self, url: &Url) -> bool {
+        let host = url.host_str().unwrap_or_default();
+        self.pages.contains(&host.trim_start_matches("www."))
+    }
+
+    /// Whether the link is one of its pages, or of its media.
+    fn is_own(&self, link: &Url) -> bool {
+        let sub = link.host_str().and_then(|h| h.strip_suffix(self.media));
+        self.is_page(link) || sub.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+    }
+}
+
+/// Whether the link is a page or a media of a site whose extractor has the
+/// only answer. The browser is not asked for another.
+pub(crate) fn has_final_answer(link: &Url) -> bool {
+    FINAL.iter().any(|site| site.is_own(link))
 }
 
 /// How the page of a caught link is read.

@@ -15,7 +15,7 @@ mod players;
 mod stated;
 mod videos;
 
-use allmedia_net::{NetResponse, header, is_attachment};
+use allmedia_net::{NetResponse, header, is_attachment, shown};
 use allmedia_types::{Format, FormatKind, MediaInfo, Protocol};
 use tracing::debug;
 use url::Url;
@@ -158,19 +158,19 @@ async fn ask_for_file(cx: &ExtractCx, url: &Url) -> Result<Option<Box<MediaInfo>
     let response = match cx.get(url, &[("Accept", "*/*")]).await {
         Ok(response) => response,
         Err(error) => {
-            debug!(%url, %error, "no file behind the page");
+            debug!(url = %shown(url), %error, "no file behind the page");
             return Ok(None);
         }
     };
     if !is_to_save(&response) && !may_be_file(url, mime_of(&response)) {
-        debug!(%url, mime = mime_of(&response), "no file behind the page");
+        debug!(url = %shown(url), mime = mime_of(&response), "no file behind the page");
         return Ok(None);
     }
     if names_a_manifest(url) && !is_media_mime(mime_of(&response)) {
         return match cx.read_text(response).await {
             Ok((at, text)) => misnamed_manifest(cx, &at, &text).await,
             Err(error) => {
-                debug!(%url, %error, "no file behind the page");
+                debug!(url = %shown(url), %error, "no file behind the page");
                 Ok(None)
             }
         };
@@ -244,7 +244,7 @@ async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Vid
             }
             manifests += 1;
             if manifests > MAX_MANIFESTS {
-                debug!(url = %found.url, "not checked, so not offered");
+                debug!(url = %shown(&found.url), "not checked, so not offered");
                 continue;
             }
             // Each is asked for as if it were the only one: a request that is
@@ -361,15 +361,15 @@ impl Listing {
         let offer = match offer {
             Ok(offer) => offer,
             Err(error) if looks::is_dead(&error) => {
-                debug!(url = %found.url, %error, "no manifest there");
+                debug!(url = %shown(&found.url), %error, "no manifest there");
                 return self.dead.push(found);
             }
             Err(ExtractError::Net(error)) => {
-                debug!(url = %found.url, %error, "manifest not read");
+                debug!(url = %shown(&found.url), %error, "manifest not read");
                 return self.add_unread(found);
             }
             Err(error) => {
-                debug!(url = %found.url, %error, "stream not offered");
+                debug!(url = %shown(&found.url), %error, "stream not offered");
                 return page::keep_worse(&mut self.refusal, error);
             }
         };
