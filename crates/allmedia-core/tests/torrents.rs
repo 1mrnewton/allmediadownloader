@@ -6,6 +6,7 @@
 mod support;
 
 use std::{
+    io::Write,
     path::Path,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -1062,6 +1063,14 @@ async fn many_small_files_in_one_piece_that_were_cut_off_go_on_or_go() {
         config.resume_on_start = false;
         let core = started_again(&config).await;
         assert!(there() < FILES);
+        // And at the worst moment: a file was just made, and there was no time
+        // to note more than that it would be.
+        if !downloads.join("Many/200").exists() {
+            std::fs::write(downloads.join("Many/200"), b"").unwrap();
+            let made = dir.join(format!("other/torrents/{id}.made"));
+            let mut made = std::fs::File::options().append(true).open(made).unwrap();
+            made.write_all(b"\n[200,\"making\"]\n").unwrap();
+        }
         // Beside them, and at the place of one that is still to come or was
         // begun.
         let mine = [downloads.join("Many/mine"), downloads.join("Many/255")];
@@ -1080,6 +1089,8 @@ async fn many_small_files_in_one_piece_that_were_cut_off_go_on_or_go() {
         }
         assert_eq!(std::fs::read(&mine[0]).unwrap(), b"mine");
         core.shutdown().await.unwrap();
+        // With something in it the next one would get another folder.
+        std::fs::remove_dir_all(downloads.join("Many")).unwrap();
     }
     seeder.core.shutdown().await.unwrap();
 }

@@ -349,6 +349,13 @@ impl<'a> Sight<'a> {
         proof.is_some_and(|proof| !proof.is_of(found))
     }
 
+    /// Whether the app was cut off right after it had made this file, or right
+    /// before. Asked about one that is [no other](Self::is_other), so there is
+    /// nothing in it.
+    fn is_just_made(&self, file: usize) -> bool {
+        self.past.proofs.get(&file) == Some(&Proof::Making)
+    }
+
     /// The piece in which a file of this length ends in the middle of a block,
     /// and before its own end.
     fn cut_piece(&self, file: usize, length: u64) -> Option<u32> {
@@ -370,7 +377,7 @@ impl<'a> Sight<'a> {
         if self.is_other(file, found) {
             return Ok(false);
         }
-        if self.is_as_saved(file) {
+        if self.is_just_made(file) || self.is_as_saved(file) {
             return Ok(true);
         }
         if self.past.is_last && self.since.is_some() {
@@ -503,6 +510,10 @@ impl<'a> Sight<'a> {
         if self.is_other(file, found) {
             return Ok(false);
         }
+        if self.is_just_made(file) {
+            // One that is to be empty is complete.
+            return Ok(self.storage.layout().file_length(file) > 0);
+        }
         if self.past.is_last {
             return Ok(in_part.contains(&file));
         }
@@ -605,6 +616,10 @@ impl<'a> Sight<'a> {
 /// the file. So it is if a piece is not right that was there when the state
 /// was saved. A piece that another file has spoilt says nothing, and then one
 /// of the others has to be right.
+///
+/// Nobody asks this about a file that is empty and of which there is only the
+/// note that it was about to be made: the app was cut off between the two, and
+/// it is the torrent's. If there is anything in such a file, it is not.
 ///
 /// That can be wrong in both directions. What somebody has written into such a
 /// piece, or into one that lacks a block or has one of nothing but zeros,
@@ -731,6 +746,9 @@ pub(crate) fn settle(
                 was
             }
             Origin::Made if of_storage(sight.is_unfinished(file, found))? => {
+                // It is about to get its first bytes. From then on only this
+                // tells it from any other.
+                proof = proof.filter(|proof| *proof != Proof::Making);
                 proof = proof.or(Some(Proof::of(Note::Made(found))));
                 was
             }
@@ -829,6 +847,11 @@ impl Removal {
     /// its pieces lacks one: a file of 64 KiB, for one, goes if the pieces are
     /// longer than that.
     ///
+    /// The app can have been cut off right after it had made a file, before it
+    /// was noted which one that is. If the file is still empty, it goes too.
+    /// Somebody else can have put an empty one there instead, but then nothing
+    /// is lost with it. With a single byte in it, it stays.
+    ///
     /// The other way round, a file that nobody has touched can stay too: see
     /// [`Rest`].
     ///
@@ -872,6 +895,9 @@ impl Removal {
             let is_as_seen = |seen: &FileMark| FileMark::at(&path).is_some_and(|at| at.is(*seen));
             if own.get(&file).is_some_and(is_as_seen) {
                 remove_file(&path);
+                useless.push(path);
+            } else if self.past.proofs.get(&file) == Some(&Proof::Making) && !exists(&path) {
+                // It never came to that, but its folders may be there.
                 useless.push(path);
             } else if self.all
                 && left.is_none()

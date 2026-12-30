@@ -329,6 +329,135 @@ fn what_was_written_into_an_unfinished_file_is_the_users() {
     }
 }
 
+impl Stage {
+    /// The app is cut off when it has noted that it makes this file, and
+    /// before it has noted that it did.
+    fn cut_off_making(&self, past: &mut Past, file: usize) {
+        fs::create_dir_all(self.path(file).parent().unwrap()).unwrap();
+        past.proofs.insert(file, Proof::Making);
+        past.origins.note(&past.proofs);
+        past.is_last = false;
+    }
+}
+
+#[test]
+fn an_empty_file_that_was_about_to_be_made_is_the_torrents() {
+    // Two blocks of four files each, in one piece.
+    let stage = Stage::with("place-just-made", 2 * BLOCK, &[4096; 8]);
+    let next = stage.path(4);
+    let begun = |stop| {
+        let mut past = stage.run_into(&[], &[(0, 0)], stop);
+        assert!(!next.exists());
+        stage.cut_off_making(&mut past, 4);
+        past
+    };
+    let marks = Marks::all(&stage.info);
+    let files: Vec<usize> = marks.wanted().collect();
+    let asks = Mending::Asks(Told::new());
+    // With a state that was saved before that file, and with none.
+    for stop in [Stop::Clean, Stop::KilledEarly] {
+        let past = begun(stop);
+        fs::write(&next, b"").unwrap();
+        let settled = settle(
+            &stage.dir,
+            &stage.info,
+            &marks,
+            &files,
+            &past,
+            &asks,
+            &NEVER,
+        );
+        let settled = settled.unwrap();
+        let mut made = vec![Origin::Made; 5];
+        made.resize(8, Origin::Unknown);
+        let now: Vec<Origin> = settled.origins.iter().map(|(_, now)| *now).collect();
+        assert_eq!(now, made, "{stop:?}");
+
+        // It gets its bytes, and the app is cut off once more. From the first
+        // of them on it has to be known which file it is.
+        let past = Past {
+            origins: settled.origins.into_iter().collect(),
+            proofs: settled.proofs,
+            ..past
+        };
+        let owners = Owners::new(past.origins.owners(), |file, _| assert!(file > 4));
+        let storage = DiskStorage::open_among(&*stage.dir, &stage.info, Selection::all(), owners);
+        let block = Block {
+            index: 0,
+            begin: BLOCK as u32,
+            length: BLOCK as u32,
+        };
+        let storage = storage.unwrap();
+        storage.write_block(block, &stage.content[BLOCK..]).unwrap();
+        drop(storage);
+        (5..8).for_each(|file| fs::remove_file(stage.path(file)).unwrap());
+        assert_eq!(stage.settle(&past, &Told::new()).unwrap(), made);
+        assert_eq!(stage.remove(&past, true), None);
+        assert!(!stage.dir.join("t").exists());
+
+        for all in [true, false] {
+            let past = begun(stop);
+            fs::write(&next, b"").unwrap();
+            assert_eq!(stage.remove(&past, all), None);
+            assert!(!stage.dir.join("t").exists(), "{stop:?} {all}");
+        }
+    }
+}
+
+#[test]
+fn a_file_with_a_byte_in_it_is_not_the_one_that_was_about_to_be_made() {
+    let stage = Stage::with("place-not-made", 2 * BLOCK, &[4096; 8]);
+    let next = stage.path(4);
+    for stop in [Stop::Clean, Stop::KilledEarly] {
+        let mut past = stage.run_into(&[], &[(0, 0)], stop);
+        stage.cut_off_making(&mut past, 4);
+        fs::write(&next, b"m").unwrap();
+        let refused = refused(stage.settle(&past, &Told::new()));
+        assert!(refused.contains("there is a file"), "{refused}");
+        assert_eq!(stage.remove(&past, true).as_ref(), Some(&next));
+        assert_eq!(stage.remove(&past, false), None);
+        assert_eq!(fs::read(&next).unwrap(), b"m");
+        assert!(!stage.path(0).exists());
+        fs::remove_file(&next).unwrap();
+    }
+}
+
+#[test]
+fn a_file_that_was_never_made_leaves_no_folder() {
+    let stage = Stage::with("place-never-made", 2 * BLOCK, &[4096; 8]);
+    for all in [true, false] {
+        let mut past = Past {
+            origins: Origins::default(),
+            proofs: Proofs::new(),
+            saved: Vec::new(),
+            is_last: false,
+        };
+        stage.cut_off_making(&mut past, 0);
+        let now = stage.settle(&past, &Told::new()).unwrap();
+        assert_eq!(now, [Origin::Unknown; 8]);
+        assert!(stage.dir.join("t").exists());
+        assert_eq!(stage.remove(&past, all), None);
+        assert!(!stage.dir.join("t").exists());
+    }
+}
+
+#[test]
+fn a_file_that_is_to_be_empty_is_complete_once_it_is_there() {
+    let stage = Stage::with("place-empty", BLOCK, &[BLOCK, 0, BLOCK]);
+    let empty = stage.path(1);
+    for all in [true, false] {
+        let mut past = stage.run(&[0], Stop::KilledEarly);
+        stage.cut_off_making(&mut past, 1);
+        fs::write(&empty, b"").unwrap();
+        let now = stage.settle(&past, &Told::new()).unwrap();
+        assert_eq!(now, [Origin::Whole, Origin::Made, Origin::Unknown]);
+        assert_eq!(stage.remove(&past, all), None);
+        // As any other that is complete: it goes if the user wants that.
+        assert_eq!(empty.exists(), !all);
+        assert_eq!(stage.path(0).exists(), !all);
+    }
+}
+
 /// The other files take long to look at, or it does itself.
 #[test]
 fn what_changes_between_the_look_and_the_removal_stays() {
