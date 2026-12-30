@@ -24,8 +24,8 @@ use crate::{
 /// to load is no way around it.
 struct Final {
     extractor: &'static str,
-    /// Where it has players, without a leading `www.`. On its other pages,
-    /// which the extractor does not know, it holds as well.
+    /// Where it has players, without a leading `www.`. It holds on those of
+    /// its pages, too, which the extractor does not know.
     pages: &'static [&'static str],
     /// The domain that its players load from.
     media: &'static str,
@@ -44,11 +44,12 @@ const FINAL: &[Final] = &[Final {
 }];
 
 impl Final {
-    /// Whether `link` was caught on `page` and is the site's own. Its pages
-    /// have links to everywhere else, too: a file that somebody downloads
-    /// from there has nothing to do with its videos.
-    fn has(&self, page: &Url, link: &Url) -> bool {
-        self.is_page(page) && self.is_own(link)
+    /// Whether `link` was caught on `page`, which the extractor `by` claims,
+    /// and is the site's own. Its pages have links to everywhere else, too: a
+    /// file that somebody downloads from there has nothing to do with its
+    /// videos.
+    fn has(&self, page: &Url, by: Option<&str>, link: &Url) -> bool {
+        (by == Some(self.extractor) || self.is_page(page)) && self.is_own(link)
     }
 
     fn is_page(&self, url: &Url) -> bool {
@@ -185,13 +186,15 @@ impl Caught {
         if page == link || is_page {
             return None;
         }
-        let Some(site) = sites.site_of(page) else {
-            let is_final = FINAL.iter().any(|site| site.has(page, link));
-            return is_final.then_some(Reading::Neither);
-        };
-        match FINAL.iter().any(|one| one.extractor == site) {
-            true => Some(Reading::Only),
-            false => (!self.wants_link && !is_other_file(link)).then_some(Reading::First),
+        let site = sites.site_of(page);
+        let is_final = FINAL.iter().any(|one| one.has(page, site, link));
+        match (site, is_final) {
+            (None, true) => Some(Reading::Neither),
+            (None, false) => None,
+            (Some(_), true) => Some(Reading::Only),
+            (Some(_), false) => {
+                (!self.wants_link && !is_other_file(link)).then_some(Reading::First)
+            }
         }
     }
 }
