@@ -243,7 +243,7 @@ pub async fn fetch(
 }
 
 /// Fetches the playlist and lists its pieces.
-async fn read_playlist(
+pub(crate) async fn read_playlist(
     sender: &Sender,
     request: &StreamRequest,
     options: &FetchOptions,
