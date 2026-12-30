@@ -83,26 +83,60 @@ async fn an_answer_after_two_lost_packets_is_accepted() {
     assert_eq!(asked[1], asked[3]);
 }
 
-#[tokio::test]
+/// The clock of the runtime stands still, and the test moves it.
+#[tokio::test(start_paused = true)]
 async fn every_wait_is_twice_as_long_as_the_one_before() {
-    let tracker = UdpTracker::start(|_, _| Vec::new()).await;
+    // While something blocks, the clock does not go on by itself.
+    let (end, blocked) = std::sync::mpsc::channel::<()>();
+    let blocks = tokio::task::spawn_blocking(move || blocked.recv());
+
+    // It answers nobody but the test.
+    let ours = Request::Connect {
+        transaction_id: 0x7e57,
+    };
+    let tracker = UdpTracker::start({
+        let ours = ours.clone();
+        move |_, request| {
+            if *request == ours {
+                vec![vec![0]]
+            } else {
+                Vec::new()
+            }
+        }
+    })
+    .await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // By the time that the test has its answer, everything is noted that was
+    // sent before.
+    let sent = async || {
+        socket
+            .send_to(&ours.to_bytes(), tracker.address)
+            .await
+            .unwrap();
+        socket.recv(&mut [0]).await.unwrap();
+        tracker
+            .asked()
+            .iter()
+            .filter(|request| **request != ours)
+            .count()
+    };
+
     let mut announcer = quick(&[&[tracker.link("")]]);
-    let result = announcer
-        .announce(UNFINISHED, Duration::from_millis(600))
-        .await;
-    assert!(matches!(result, Err(Error::AllFailed(_))));
-    // Sent at 0, 50, 150 and 350 ms; the next would come at 750 ms.
-    let times = tracker.times();
-    assert!((2..=4).contains(&times.len()), "{times:?}");
-    // On a busy machine a packet can be noted late, which makes the time to
-    // the next one look shorter. Half of each wait is still more than there
-    // would be without the doubling.
-    for (pair, wait) in times.windows(2).zip([50, 100, 200]).skip(1) {
-        assert!(
-            pair[1] - pair[0] > Duration::from_millis(wait / 2),
-            "{times:?}"
-        );
+    let announcing = tokio::spawn(async move { announcer.announce(UNFINISHED, LIMIT).await });
+    let mut looks = 0;
+    while sent().await == 0 {
+        looks += 1;
+        assert!(looks < 10_000, "it asks nobody");
     }
+    for (number, wait) in [50, 100, 200, 400].into_iter().enumerate() {
+        tokio::time::advance(Duration::from_millis(wait - 2)).await;
+        assert_eq!(sent().await, number + 1, "before {wait} ms");
+        tokio::time::advance(Duration::from_millis(4)).await;
+        assert_eq!(sent().await, number + 2, "after {wait} ms");
+    }
+    announcing.abort();
+    drop(end);
+    blocks.await.unwrap().unwrap_err();
 }
 
 #[tokio::test]
