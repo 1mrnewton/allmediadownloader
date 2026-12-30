@@ -36,7 +36,9 @@ const BLOCK: u64 = 16;
 /// What a folder holds of the stream that a link leads to: see [`holds`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
-    /// There is no piece in it, of this stream or of another.
+    /// Nothing that tells one video from another: no piece, or only the
+    /// initialization section, which this stream has too. Many videos of a site
+    /// have the same one.
     Nothing,
     /// Its pieces are pieces of this stream, and a fetch goes on with all of
     /// them.
@@ -94,13 +96,18 @@ pub(crate) async fn compare(
         Found::Others => return Ok(Held::Another),
         Found::Pieces(samples) => samples,
     };
+    let is_init = |sample: &Sample| sample.piece.id == PieceId::Init;
+    let is_init_alone = samples.iter().all(is_init);
     let aes = Aes128::of(sender.clone());
     for sample in samples {
         if !sample.is_served(sender, &aes, options).await? {
             return Ok(Held::Another);
         }
     }
-    Ok(Held::Same { pieces })
+    Ok(match is_init_alone {
+        true => Held::Nothing,
+        false => Held::Same { pieces },
+    })
 }
 
 /// What is in a folder.

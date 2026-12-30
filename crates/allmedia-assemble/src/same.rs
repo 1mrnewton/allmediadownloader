@@ -18,7 +18,8 @@ use crate::{
 /// What a work folder has of some parts: see [`Assembler::holds`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InWork {
-    /// There is nothing of any part in it, of these or of others.
+    /// There is nothing of any part in it, of these or of others, or nothing
+    /// that tells: see [`Held::Nothing`].
     Nothing,
     /// What is in it is of these parts, and a start goes on with it.
     Same,

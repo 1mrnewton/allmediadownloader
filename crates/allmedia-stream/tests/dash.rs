@@ -605,7 +605,8 @@ async fn another_film_with_the_same_names_is_told_by_its_bytes() {
     };
     let options = options();
     let fetched = dash::fetch(&net(), &request("v"), "v", &folder, &options).await;
-    assert_eq!(fetched.unwrap().segments.len(), 5);
+    let segments_there = fetched.unwrap().segments;
+    assert_eq!(segments_there.len(), 5);
     for (place, held) in [
         ("moved", Held::Same { pieces: 6 }),
         ("other", Held::Another),
@@ -615,6 +616,15 @@ async fn another_film_with_the_same_names_is_told_by_its_bytes() {
         let found = dash::holds(&net, &request, &read.unwrap(), "v", &folder, &options).await;
         assert_eq!(found.unwrap(), held, "{place}");
     }
+
+    // What both films begin with is not a film.
+    for segment in &segments_there {
+        std::fs::remove_file(segment).unwrap();
+    }
+    let (net, other) = (net(), request("other"));
+    let read = dash::DashManifest::read(&net, &other, &options.limits).await;
+    let found = dash::holds(&net, &other, &read.unwrap(), "v", &folder, &options).await;
+    assert_eq!(found.unwrap(), Held::Nothing);
     std::fs::remove_dir_all(folder).unwrap();
 }
 
