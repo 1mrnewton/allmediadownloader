@@ -105,7 +105,7 @@ both SHA-256 sums matched the official ones.
 - [x] `amd` exits with an error whenever the file is not complete, says at once what it is doing, and its messages name the file, the folder and the next step
 
 **Found by the fifth to seventh end-to-end tests** (2026-12-26):
-- [ ] Removing a download with its files deletes only the file it made, never one the user put in its place later
+- [x] Removing a download with its files deletes only the file it made, never one the user put in its place later
 
 ## M3 Extractors I 🚧
 
@@ -143,7 +143,7 @@ projects are used only as a reference for how a site works.
 - [x] Add flow: a "Finding media" row appears at once, then a format sheet (presets first, full list on demand)
 - [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
-- [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
+- [ ] Titles and thumbnails in the list. The core keeps the titles and fetches the pictures (done); the list shows the pictures next
 - [x] Playlists / folders expand into one job per entry. Which entries are wanted is chosen in one sheet in the app, and with `amd get --items`
 - [x] A page with several videos offers each of them, not one video in several qualities, and downloads each
 - [x] Pages in other encodings than UTF-8 give readable titles
@@ -179,7 +179,7 @@ and the details pane, settings and tray (M7) are built to the same design.
 - [x] Rows can be selected and have a menu; removing asks first when it deletes data, in every case
 - [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar. The list, the sidebar, the toolbar, the dialogs and the menu bar work; the sheets follow
 - [x] Closing the window, quitting and a failed start behave as designed
-- [ ] The core supplies what the rows show. Source host, chosen format, queue position, times, error kinds and the ranges on disk are there (done); open are the free disk space and "no network" for the app as a whole
+- [x] The core supplies what the rows show: source host, chosen format, queue position, times, error kinds, the ranges on disk, the free disk space and "no network" for the app as a whole
 
 **Done when:** the reviewer's checklist at the end of the design system
 passes on the running app, in both themes.
@@ -191,15 +191,15 @@ passes on the running app, in both themes.
 - [x] `allmedia-dash`: DASH manifest parser, no I/O
 - [x] HLS and DASH fetchers (parallel segments, AES-128 HLS)
 - [x] HLS, DASH and separate picture and sound download as one file through the core
-- [ ] A stream behaves like a file: its percentage, size and time left can be trusted, it keeps to the speed limit from the start, and a pause keeps what is on disk
+- [x] A stream behaves like a file: its percentage, size and time left can be trusted, it keeps to the speed limit from the start, and a pause keeps what is on disk
 - [x] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A)
-- [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg (done); "Needs ffmpeg" when it's missing (§7.5.1): the failure says so, the help for installing it follows
+- [x] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg; without one the failure says so, and the settings say how to install it (§7.5.1)
 - [x] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
 - [ ] What the suite found in the Cutlass backend: HEVC named so that Apple's players open it, the shape of the pixels, a picture stored on its side, titles
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
 - [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens. A watch page is read and every refusal is told apart (done). Asking for the video's links is on hold: the site answers with a sign-in demand
 - [x] Sites from M3 that needed merging or streams switched on: X, Bluesky, Reddit, Pinterest and Instagram offer the qualities inside their HLS streams
-- [ ] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
+- [x] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
 
 **Done when:** YouTube up to 4K and the HLS/DASH sites download and play,
 with MP4 output produced by Cutlass and no ffmpeg installed.
@@ -211,15 +211,15 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 - [ ] MV3 extension: take over browser downloads, "Download with AMD" menu. Built (`extensions/browser`) and tested with a stand-in for the browser, like everything below that the extension does by itself; not yet tried in a real browser
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
 - [ ] Link refresh through the browser for expired, session-bound links
-- [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain
+- [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain. The core keeps them and sends each to its own site only (done); the window and the extension follow
 - [ ] Opt-in clipboard monitor
 
 **Catch videos playing on a page** (the "Download this video" button, as in IDM; §8)
 - [ ] Extension watches each tab's requests (`webRequest`, observe only) for media files and for HLS (`.m3u8`) / DASH (`.mpd`) manifests, by file extension and MIME type; also reads `<video>` / `<audio>` tags that have a direct `src`
 - [ ] One entry per video per tab: skip stream segments, ads and tiny clips; clear the list when the tab navigates
 - [ ] "Download this video" button next to the player, and a count on the toolbar icon that opens the list of what was caught
-- [ ] Hand-off to the app through the native host: media link, page link, page title and the headers the browser sent (Referer, Origin). The extension and the host send all of it; the app keeps the page and its title next
-- [ ] In the app: a page from a supported site goes to its extractor; anything else downloads from the caught link. A file goes to the accelerator, a manifest to the M4 fetchers, with its qualities shown in the format sheet from M3
+- [ ] Hand-off to the app through the native host: media link, page link, page title and the headers the browser sent (Referer, Origin). The extension and the host send all of it, and the app keeps the page and its title; not yet tried in a real browser
+- [x] In the app: a page from a supported site goes to its extractor; anything else downloads from the caught link. A file goes to the accelerator, a manifest to the M4 fetchers, with its qualities shown in the format sheet from M3
 - [ ] DRM-protected video (Netflix and other film and TV streaming): the button says so and nothing downloads
 - [ ] Switch it off per site or everywhere
 
@@ -266,7 +266,8 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 ## M7 Polish & ship 🚧
 
 - [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
-- [ ] Settings window (the window and the settings as data are built, not joined to the app yet); scheduler; categories (rules → folder); post-download actions. The core keeps the schedule, sorts downloads into their folders, runs the command after a download and tells when everything has finished; the window follows
+- [x] Settings window; scheduler; categories (rules → folder), each with its section in the window
+- [ ] Post-download actions. The command after a download runs (done); open are showing or opening the file, and sleep or shutdown when everything has finished
 - [ ] Tray / menu bar and notifications. The libraries for all three and for keeping the computer awake are built; the app uses them next
 - [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. Scripts build the macOS bundle and `.dmg`, the `.deb` and the AppImage, and the sources of the `.msi` are written, all unsigned. The Linux and Windows ones have not been tried on those systems
 - [ ] Installers register the native host, `magnet:`, `.torrent` and `allmedia:` links

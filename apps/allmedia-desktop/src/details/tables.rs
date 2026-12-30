@@ -10,7 +10,7 @@ use gpui::{
 
 use super::{
     DetailsEvent, DetailsPane, Download, File, Peer, Tracker, TrackerStatus,
-    parts::{features_name, nothing, shows_ring},
+    parts::nothing,
     words::{self, NO_VALUE},
 };
 use crate::{
@@ -19,9 +19,9 @@ use crate::{
         BORDER, CHECKBOX, COMPACT_BAR_W, COMPACT_PERCENT_W, FILE_COL_SIZE, FeaturesExt,
         PEER_COL_CLIENT, PEER_COL_PROGRESS, PEER_COL_SPEED, R_SM, Ring, SP_6, SP_8, SP_12, SP_16,
         TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_SM, TRACKER_COL_NEXT, TRACKER_COL_PEERS,
-        TRACKER_COL_STATUS, TextExt, Theme, features_data, focus_ring,
+        TRACKER_COL_STATUS, TextExt, Theme, features_data, features_name, focus_ring,
     },
-    ui::{BarFill, cut_text, mark, segment_bar},
+    ui::{BarFill, cut_text, mark, segment_bar, shows_ring},
 };
 
 /// Draws the row at this place, if the download has one there.
