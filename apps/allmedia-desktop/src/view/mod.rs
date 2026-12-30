@@ -22,6 +22,7 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
 
 use crate::{
+    cookies::Cookies,
     crash::{self, CrashDialog, CrashEvent, OpenLink},
     format::Day,
     input::{Submit, TextInput},
@@ -45,6 +46,7 @@ mod header;
 mod history;
 mod keys;
 mod list;
+mod logins;
 mod menu;
 mod menus;
 mod messages;
@@ -123,6 +125,8 @@ pub(crate) struct MainView {
     crashed: Option<Crashed>,
     /// The format sheet, and the downloads that wait for one.
     choosing: choosing::Choosing,
+    /// The user's cookies, and the dialog that asks before some are taken.
+    logins: logins::Logins,
     more_places: menu::MorePlaces,
     /// Those of the rows in sight.
     pictures: Entity<Pictures>,
@@ -186,6 +190,7 @@ impl MainView {
         core: CoreHandle,
         font: &'static str,
         downloads: SaveFolder,
+        cookies: Entity<Cookies>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -291,6 +296,7 @@ impl MainView {
             asking: None,
             crashed: None,
             choosing: choosing::Choosing::new(cx),
+            logins: logins::Logins::new(cookies, cx),
             more_places: menu::MorePlaces::default(),
             pictures,
             #[cfg(test)]
@@ -437,6 +443,7 @@ impl MainView {
         }
         if let Some(id) = removed {
             self.selection.forget(id);
+            self.logins.seen.forget(id);
         }
         if let Some(id) = done {
             self.end_completion_later(id, cx);
@@ -836,6 +843,7 @@ impl Render for MainView {
             .children(self.render_row_menu())
             .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
             .children(self.choosing.sheet())
+            .children(self.logins.importer.read(cx).dialog())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
             // Over the scrims of these. A menu is over them wherever it is.
             .child(self.toasts.clone())

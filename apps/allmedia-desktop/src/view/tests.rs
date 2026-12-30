@@ -93,7 +93,8 @@ fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Scree
         input::bind_keys(cx);
     });
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        MainView::new(core, ".SystemUIFont", downloads, window, cx)
+        let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
+        MainView::new(core, ".SystemUIFont", downloads, cookies, window, cx)
     });
     cx.simulate_resize(size(px(1120.), px(720.)));
     cx.update(|window, _| window.activate_window());

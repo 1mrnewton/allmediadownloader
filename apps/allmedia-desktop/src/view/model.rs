@@ -402,6 +402,7 @@ impl Row {
             State::Finishing => None,
             State::Done => Some(Action::Reveal),
             State::NeedsFfmpeg => Some(Action::Settings),
+            State::Failed if self.needs_login() => Some(Action::ImportCookies),
             State::NoNetwork | State::DiskFull | State::Failed => Some(Action::Retry),
         }
     }
@@ -412,13 +413,13 @@ impl Row {
     }
 
     /// Whether More is the button at the row's end. On a row that needs its
-    /// user that is Retry, "Settings…" or "Choose…", and More stands before
-    /// it.
+    /// user that is Retry, "Settings…", "Import cookies…" or "Choose…", and
+    /// More stands before it.
     pub(super) fn is_more_last(&self) -> bool {
         let action = self.action();
         !matches!(
             action,
-            Some(Action::Retry | Action::Settings | Action::Choose)
+            Some(Action::Retry | Action::Settings | Action::ImportCookies | Action::Choose)
         )
     }
 }
@@ -557,6 +558,8 @@ pub(super) enum Action {
     Retry,
     /// Go to where it is said how to get what the download needs.
     Settings,
+    /// Take the user's login for the site from a file.
+    ImportCookies,
     /// Pick the quality the download waits for.
     Choose,
     /// Stop reading the page and take the row away. Only while nothing is
@@ -575,6 +578,7 @@ impl Action {
             Self::StartNow => "Start now",
             Self::Retry => "Retry",
             Self::Settings => "Settings…",
+            Self::ImportCookies => "Import cookies…",
             Self::Choose => "Choose quality…",
             Self::Cancel => "Cancel",
             Self::Reveal => words::SHOW_IN_FOLDER,
@@ -587,6 +591,7 @@ impl Action {
             Self::Resume | Self::StartNow => "play",
             Self::Retry => "retry",
             Self::Settings => "settings",
+            Self::ImportCookies => "link",
             Self::Choose => "download",
             Self::Cancel => "close",
             Self::Reveal => "folder",

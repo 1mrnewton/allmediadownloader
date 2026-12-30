@@ -167,6 +167,22 @@ fn answered(status: Option<u16>, who: &str) -> String {
     }
 }
 
+/// Whether it has failed because nobody was signed in, or not any more. A
+/// server that only says no (403) may mean something else, unless it had got
+/// the login. A link that has expired stays so for everybody.
+pub(super) fn needs_login(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
+    kind == Some(FailureKind::SignInNeeded)
+        || (kind != Some(FailureKind::LinkExpired)
+            && (facts.cookies_sent || facts.status == Some(401)))
+}
+
+/// The same, or it may be so: a login could be what was missing.
+pub(super) fn may_need_login(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
+    let is_refused = kind == Some(FailureKind::Refused)
+        || (kind != Some(FailureKind::LinkExpired) && facts.status == Some(403));
+    is_refused || needs_login(kind, facts)
+}
+
 /// Whether the folder the files go to can't be written to. A full disk is
 /// another matter: it has room for one file and none for the next.
 pub(super) fn is_about_folder(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
@@ -371,6 +387,29 @@ mod tests {
             sentence(None, &none, LINK, HOST, at("~/Downloads", false)),
             UNKNOWN
         );
+    }
+
+    #[test]
+    fn cookies_are_offered_where_a_login_could_help() {
+        use FailureKind as K;
+        let sent = facts(|facts| facts.cookies_sent = true);
+        let none = FailureFacts::default();
+        for (kind, facts, needs, may) in [
+            (Some(K::SignInNeeded), &none, true, true),
+            (Some(K::SignInNeeded), &sent, true, true),
+            (Some(K::Server), &status(401), true, true),
+            (Some(K::Server), &status(403), false, true),
+            (Some(K::Server), &sent, true, true),
+            (Some(K::Refused), &none, false, true),
+            (Some(K::Server), &status(404), false, false),
+            (Some(K::LinkExpired), &status(403), false, false),
+            (Some(K::LinkExpired), &sent, false, false),
+            (Some(K::GeoBlocked), &none, false, false),
+            (None, &none, false, false),
+        ] {
+            assert_eq!(needs_login(kind, facts), needs, "{kind:?} {facts:?}");
+            assert_eq!(may_need_login(kind, facts), may, "{kind:?} {facts:?}");
+        }
     }
 
     #[test]

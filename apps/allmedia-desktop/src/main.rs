@@ -46,6 +46,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::{
+    cookies::Cookies,
     crash::Watch,
     instance::{Claimed, Place, WindowTask},
     paths::Paths,
@@ -267,6 +268,7 @@ fn open_main(
         app_id: Some(APP_ID.into()),
         ..Default::default()
     };
+    let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
     let opened = cx.open_window(options, {
         let core = core.clone();
         let downloads = paths.downloads.clone();
@@ -277,7 +279,7 @@ fn open_main(
                 quit(last_save.clone(), cx);
                 false
             });
-            cx.new(|cx| MainView::new(core, font, downloads, window, cx))
+            cx.new(|cx| MainView::new(core, font, downloads, cookies, window, cx))
         }
     });
     let window = match opened {

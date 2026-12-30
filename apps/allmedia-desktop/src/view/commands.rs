@@ -22,6 +22,7 @@ pub(super) enum Command {
     Retry,
     StartNow,
     ChooseQuality,
+    ImportCookies,
     Open,
     Reveal,
     CopyLink,
@@ -37,7 +38,7 @@ pub(super) enum Command {
 pub(super) fn groups(toggle: Command) -> [Vec<Command>; 3] {
     use Command as C;
     [
-        vec![toggle, C::StartNow, C::ChooseQuality],
+        vec![toggle, C::StartNow, C::ChooseQuality, C::ImportCookies],
         vec![C::Open, C::Reveal, C::CopyLink, C::CopyDetails],
         vec![C::Remove, C::DeleteFiles],
     ]
@@ -51,6 +52,7 @@ impl Command {
             Self::Retry => "Retry",
             Self::StartNow => "Start now",
             Self::ChooseQuality => "Choose quality…",
+            Self::ImportCookies => "Import cookies…",
             Self::Open => "Open",
             Self::Reveal => words::SHOW_IN_FOLDER,
             Self::CopyLink => "Copy link",
@@ -74,6 +76,7 @@ impl Command {
             | Self::Retry
             | Self::StartNow
             | Self::ChooseQuality
+            | Self::ImportCookies
             | Self::CopyDetails
             | Self::DeleteFiles => None,
         }
@@ -93,6 +96,7 @@ impl Command {
             Self::Retry => Box::new(keys::RetrySelected),
             Self::StartNow => Box::new(keys::StartSelectedNow),
             Self::ChooseQuality => Box::new(keys::ChooseQuality),
+            Self::ImportCookies => Box::new(keys::ImportCookies),
             Self::Open => Box::new(keys::OpenFromMenu),
             Self::Reveal => Box::new(keys::RevealSelected),
             Self::CopyLink => return None,
@@ -118,6 +122,7 @@ impl Downloads {
                 ids.iter().any(|&id| self.position(id).is_some())
             }
             Command::ChooseQuality => !self.waiting_of(ids).is_empty(),
+            Command::ImportCookies => !self.may_need_login(ids).is_empty(),
             Command::StartNow => !self.queued(ids).is_empty(),
         }
     }
@@ -248,6 +253,7 @@ impl MainView {
             Command::Remove => self.ask_to_remove(ids, window, cx),
             Command::DeleteFiles => self.ask_to_delete(ids, window, cx),
             Command::ChooseQuality => self.choose_quality(ids, window, cx),
+            Command::ImportCookies => self.import_cookies(ids, window, cx),
             Command::StartNow => self.start_now(self.list.queued(ids), cx),
         }
     }

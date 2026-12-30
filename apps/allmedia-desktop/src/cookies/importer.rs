@@ -51,6 +51,11 @@ impl Importer {
         self.asking.is_some()
     }
 
+    /// Whether the picker is open, or its file is being read.
+    pub(crate) fn is_working(&self) -> bool {
+        self.working.is_some()
+    }
+
     pub(crate) fn dialog(&self) -> Option<impl gpui::IntoElement + use<>> {
         self.asking.as_ref().map(|asking| asking.dialog.clone())
     }
@@ -64,7 +69,7 @@ impl Importer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.working.is_some() || self.is_open() {
+        if self.is_working() || self.is_open() {
             return;
         }
         let picked = pick_path(PathKind::Cookies, window, cx);
@@ -148,6 +153,12 @@ impl Importer {
         };
         self.cookies
             .update(cx, |cookies, cx| cookies.import(from, site, failed, cx));
+    }
+
+    /// All that can be read in the dialog, while there is one.
+    #[cfg(test)]
+    pub(crate) fn texts(&self, cx: &gpui::App) -> Option<Vec<String>> {
+        Some(self.asking()?.read(cx).texts(cx))
     }
 
     /// The dialog, for a look inside.

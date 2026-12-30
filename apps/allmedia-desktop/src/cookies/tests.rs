@@ -14,7 +14,6 @@ use gpui::{
     Context, Entity, FocusHandle, IntoElement, Modifiers, Render, Task, TestAppContext,
     VisualTestContext, Window, div, prelude::*, px, size,
 };
-use tokio::runtime::Runtime;
 
 use super::{words::Place, *};
 use crate::{
@@ -81,15 +80,11 @@ struct Stage<'a> {
     host: Entity<Host>,
     cookies: Entity<Cookies>,
     folders: Folders,
-    _runtime: Runtime,
 }
 
 fn open<'a>(name: &str, theme: Theme, cx: &'a mut TestAppContext) -> Stage<'a> {
-    let (runtime, folders) = (Runtime::new().unwrap(), Folders::new(name));
-    let core = {
-        let _guard = runtime.enter();
-        Core::start(CoreConfig::new(&folders.0.downloads)).unwrap()
-    };
+    let folders = Folders::new(name);
+    let core = Core::start(CoreConfig::new(&folders.0.downloads)).unwrap();
     cx.executor().allow_parking();
     cx.update(|cx| {
         cx.set_global(theme);
@@ -127,7 +122,6 @@ fn open<'a>(name: &str, theme: Theme, cx: &'a mut TestAppContext) -> Stage<'a> {
         host,
         cookies,
         folders,
-        _runtime: runtime,
     }
 }
 
@@ -174,10 +168,8 @@ impl Stage<'_> {
     }
 
     fn told(&mut self) -> Vec<String> {
-        let told = self
-            .host
-            .update(self.cx, |host, _| std::mem::take(&mut host.told));
-        told
+        self.host
+            .update(self.cx, |host, _| std::mem::take(&mut host.told))
     }
 
     fn imported(&mut self) -> Vec<String> {
