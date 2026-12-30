@@ -25,7 +25,7 @@ mod words;
 #[allow(unused_imports)]
 pub(crate) use {
     data::{
-        Details, DiskRange, Download, File, LogLine, Peer, Sample, Several, Speeds, State, Torrent,
+        Details, DiskRange, Download, File, LogLine, Peer, Several, Speeds, State, Torrent,
         Tracker, TrackerStatus,
     },
     view::{DetailsEvent, DetailsPane, Tab},

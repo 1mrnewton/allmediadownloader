@@ -4,11 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     details::{
-        Details, DiskRange, Download, File, LogLine, Peer, Sample as Speed, Several, State,
-        Torrent, Tracker, TrackerStatus,
+        Details, DiskRange, Download, File, LogLine, Peer, Several, State, Torrent, Tracker,
+        TrackerStatus,
     },
     theme::SPEED_SAMPLES_GRAPH,
-    ui::Work,
+    ui::{Sample as Speed, Work},
 };
 
 const KB: u64 = 1024;

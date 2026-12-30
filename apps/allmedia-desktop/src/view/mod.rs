@@ -33,7 +33,7 @@ use crate::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
         SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
-    ui::{Motion, Scrollbar, Stage, Toasts, keyboard_root},
+    ui::{Motion, Sample, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
 mod choosing;
@@ -103,8 +103,9 @@ pub(crate) struct MainView {
     visible: Vec<usize>,
     /// The columns the window has room for; set every render.
     columns: Columns,
-    /// Total speed, one sample per second, newest last.
-    speeds: VecDeque<u64>,
+    /// The speed of all downloads together, one sample a second, the newest
+    /// last. The core says nothing of uploads.
+    speeds: VecDeque<Sample>,
     /// The day the rows are read on, which tells how they write a date.
     today: Option<Day>,
     toasts: Entity<Toasts>,
@@ -263,7 +264,7 @@ impl MainView {
             presses: row::Presses::default(),
             visible: Vec::new(),
             columns: Columns::default(),
-            speeds: VecDeque::from(vec![0; SPEED_SAMPLES_METER]),
+            speeds: VecDeque::from(vec![Sample::default(); SPEED_SAMPLES_METER]),
             today: Day::today(),
             toasts: cx.new(|cx| Toasts::new(window, cx)),
             offers: None,
@@ -452,15 +453,19 @@ impl MainView {
     }
 
     fn sample_speed(&mut self, cx: &mut Context<Self>) {
-        let speed = self.list.total_speed();
+        let now = Sample {
+            down: self.list.total_speed(),
+            up: 0,
+        };
         // Skip redraws while everything is idle and the graph is flat.
-        if speed == 0 && self.speeds.iter().all(|&s| s == 0) {
+        let idle = Sample::default();
+        if now == idle && self.speeds.iter().all(|&sample| sample == idle) {
             return;
         }
         if self.speeds.len() == SPEED_SAMPLES_METER {
             self.speeds.pop_front();
         }
-        self.speeds.push_back(speed);
+        self.speeds.push_back(now);
         cx.notify();
     }
 

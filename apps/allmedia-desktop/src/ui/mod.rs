@@ -11,6 +11,7 @@ mod dialog;
 mod field;
 mod fitted;
 mod focus;
+mod graph;
 mod highlight;
 mod icon;
 mod menu;
@@ -41,6 +42,7 @@ pub(crate) use {
         DIALOG, FocusBack, MENU, cycle_focus, focus_keeper, focus_keeper_in, in_menu,
         is_keyboard_nav, is_press, keyboard_root, shows_ring, tab_direction,
     },
+    graph::{GraphScale, Sample, ago_at, place_of, speed_graph},
     highlight::{Typed, named_item, next_item, typed_letter},
     icon::{icon, mark},
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},

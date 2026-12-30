@@ -6,7 +6,10 @@ use std::{collections::VecDeque, path::PathBuf};
 use gpui::SharedString;
 
 use super::Tab;
-use crate::{theme::SPEED_SAMPLES_GRAPH, ui::Work};
+use crate::{
+    theme::SPEED_SAMPLES_GRAPH,
+    ui::{Sample, Work},
+};
 
 /// What is selected in the list.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -168,13 +171,6 @@ pub(crate) struct Speeds {
     pub(super) newest_at: i64,
     /// The limit in force, in bytes per second.
     pub(crate) limit: Option<u64>,
-}
-
-/// Bytes per second.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Sample {
-    pub(crate) down: u64,
-    pub(crate) up: u64,
 }
 
 impl Speeds {

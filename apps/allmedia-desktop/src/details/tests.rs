@@ -15,7 +15,7 @@ use crate::{
         DETAILS_BREAK_FACTS, DETAILS_H, DETAILS_MIN_H, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD,
         ReduceMotion, TABLE_ROW_H, Theme,
     },
-    ui::{Stage, Work, keyboard_root},
+    ui::{Sample, Stage, Work, keyboard_root},
 };
 
 /// The size of the main column in the window of the tests.
