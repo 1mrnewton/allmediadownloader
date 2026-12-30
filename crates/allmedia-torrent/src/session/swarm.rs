@@ -1010,13 +1010,15 @@ impl Swarm {
     }
 
     fn requested(&mut self, key: PeerKey, block: Block) {
+        // Without a slot everybody is choked. What still comes is for the
+        // pieces that a peer was allowed at its start, when there were some.
         let size = self.info.piece_size(block.index as usize).unwrap_or(0);
         let Some(peer) = self.peers.get_mut(&key) else {
             return;
         };
         if u64::from(block.begin) + u64::from(block.length) > size {
             self.close(key, Why::Broke);
-        } else if self.picker.pieces().get(block.index) {
+        } else if self.picker.pieces().get(block.index) && self.rules.upload_slots > 0 {
             peer.uploads.push_back(block);
             self.serve(key);
         } else if peer.connection.is_fast() {
@@ -1133,6 +1135,13 @@ impl Swarm {
 
     pub(super) fn set_sequential(&mut self, is_sequential: bool) {
         self.picker.set_sequential(is_sequential);
+    }
+
+    /// How many peers are served from now on. If they are fewer, the next
+    /// [`settle`](Self::settle) takes slots back.
+    pub(super) fn set_upload_slots(&mut self, slots: usize) {
+        self.rules.upload_slots = slots;
+        self.choker.set_slots(slots);
     }
 
     /// Says whether so much waits for the disk that nothing new may come.
@@ -1998,6 +2007,45 @@ mod tests {
         table.say(keys[last], &[Message::Request(bad)], seconds(1));
         assert_eq!(table.swarm.output.gone.len(), 1);
         assert_eq!(table.swarm.output.gone[0].why, Why::Broke);
+    }
+
+    #[tokio::test]
+    async fn another_number_of_slots_counts_at_once() {
+        let mut table = Table::new(&Bitfield::all(PIECES));
+        for number in 1..=9 {
+            let key = table.join(number, FAST, seconds(0)).await;
+            table.say(key, &[Message::HaveNone, Message::Interested], seconds(0));
+        }
+        let served = |table: &mut Table, now| {
+            table.swarm.settle(now);
+            let peers = table.swarm.infos(now);
+            peers.iter().filter(|peer| peer.is_served).count()
+        };
+        // One more is on trial each time.
+        assert_eq!(served(&mut table, seconds(0)), 3);
+        table.swarm.set_upload_slots(5);
+        assert_eq!(served(&mut table, seconds(1)), 6);
+        table.swarm.set_upload_slots(1);
+        assert_eq!(served(&mut table, seconds(2)), 2);
+        // Nobody else gets one of them between two rounds.
+        assert_eq!(served(&mut table, seconds(3)), 2);
+        table.swarm.set_upload_slots(0);
+        assert_eq!(served(&mut table, seconds(4)), 0);
+        // Not even one of the pieces that everybody may have at the start. Of
+        // so few that is any of them.
+        const { assert!(PIECES <= ALLOWED_FAST_COUNT) };
+        let key = PeerKey(1);
+        let block = Block {
+            index: 0,
+            begin: 0,
+            length: BLOCK_SIZE,
+        };
+        table.heard(key, seconds(4));
+        table.say(key, &[Message::Request(block)], seconds(4));
+        assert_eq!(table.heard(key, seconds(4)).0, ["Reject"]);
+        assert!(table.swarm.output.reads.is_empty());
+        table.swarm.set_upload_slots(20);
+        assert_eq!(served(&mut table, seconds(5)), 9);
     }
 
     #[tokio::test]

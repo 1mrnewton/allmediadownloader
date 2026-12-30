@@ -322,8 +322,9 @@ impl TorrentHandle {
     }
 
     /// Changes [`TorrentRequest::upload_slots`](super::TorrentRequest::upload_slots).
-    /// For a torrent that runs it counts from the next check of its files:
-    /// this is for one that waits for the [choice](Self::choose).
+    /// This counts at once, also for a torrent that runs: with more slots,
+    /// peers that wait get one, and with fewer, some lose theirs. What is on
+    /// its way to those still arrives.
     pub async fn set_upload_slots(&self, slots: usize) -> Result<(), Error> {
         self.send(Command::SetUploadSlots(slots)).await
     }
