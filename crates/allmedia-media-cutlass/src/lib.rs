@@ -14,10 +14,17 @@
 //!   an MP4.
 //! - **Extract audio**: the AAC track of an MP4 into an M4A, unconverted.
 //!
+//! And sound on its own, out of an MP4, an MPEG-TS file or a raw AAC file:
+//!
+//! - **Raw AAC**: the frames of AAC-LC as they are.
+//! - **MP3**: AAC-LC decoded and encoded again, or an MP3 file as it is.
+//!
 //! Everything else gets a reason in plain words from
-//! [`supports`](allmedia_media::MediaBackend::supports): WebM, Opus, MP3,
-//! tags, subtitles, any conversion. The answer comes from the
-//! operation's shape alone; no file is opened to give it.
+//! [`supports`](allmedia_media::MediaBackend::supports): WebM, Opus,
+//! tags, subtitles, any other conversion. The answer comes from the
+//! operation's shape alone; no file is opened to give it. Sound that turns out
+//! to be of a kind that can't be taken, HE-AAC for instance, is
+//! [`MediaError::InputUnfit`] before anything is written.
 //!
 //! ```
 //! use allmedia_media::{
@@ -70,6 +77,7 @@
 //! Protected media is recognised and refused by name. Nothing here
 //! decrypts.
 
+mod audio;
 mod clock;
 mod copy;
 mod entry;
@@ -135,9 +143,14 @@ impl MediaBackend for CutlassBackend {
             if let Support::No { reason } = support::supports(&spec) {
                 return Err(Unsupported::by(NAME, spec, reason).into());
             }
-            let job = job(op).ok_or_else(|| {
-                MediaError::backend(NAME, "an operation was taken that is not written")
-            })?;
+            let unknown =
+                || MediaError::backend(NAME, "an operation was taken that is not written");
+            if audio::is_one(&spec) {
+                let job = audio::job(op).ok_or_else(unknown)?;
+                return job::start(move |control| audio::run(&job, control), progress, cancel)?
+                    .await;
+            }
+            let job = job(op).ok_or_else(unknown)?;
             job::start(move |control| copy::run(&job, control), progress, cancel)?.await
         })
     }

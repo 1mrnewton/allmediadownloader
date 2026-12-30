@@ -38,8 +38,8 @@ remux MP4 with a title into MP4                           known    pass    known
 remux fragmented M4A into M4A                             pass     pass    same
 extract AAC from MP4 into M4A                             pass     pass    same
 extract AAC from fragmented MP4 into M4A                  pass     pass    same
-extract AAC from MP4 into raw AAC                         -        pass    -
-convert AAC from MP4 into MP3                             -        pass    -
+extract AAC from MP4 into raw AAC                         pass     pass    same
+convert AAC from MP4 into MP3                             pass     pass    same
 extract Opus from WebM into Ogg                           -        pass    -
 merge H.264 + Opus into MP4                               -        pass    -
 merge VP9 + Opus into WebM                                -        pass    -
@@ -83,7 +83,8 @@ date, and passes.
 
 Times may be 2 ms apart, because an edit list counts in thousandths of a second
 and each writer rounds in its own way. Sound that was encoded again is compared
-by codec and length alone.
+by codec and length alone, and by how it sounds in a test of its own, see
+[Sound](#sound).
 
 Samples that come out of MPEG-TS or raw AAC may be wrapped in two ways, and the
 decoder settings repeated in them may be left in or taken out. What is compared
@@ -91,6 +92,24 @@ there is the media inside.
 
 `ffprobe` comes from the same project as ffmpeg, so a mistake the two share
 does not show. One is known, and the job "merge CMAF H.264" goes around it.
+
+## Sound
+
+`src/audio.rs` and `tests/audio.rs` hold sound against sound, with ffmpeg as
+the decoder. A file on which it gives a warning fails.
+
+- **Raw AAC** has the frames of its input, by size and MD5, from an MP4, a
+  fragmented MP4, an MPEG-TS and a raw file.
+- **MP3** is decoded and held against the decoded AAC it was made of, mono and
+  stereo at 44.1 and 48 kHz, with the bitrate left open and with 192 kbit/s. It
+  is as long within one frame (1152 samples), and not one sample earlier or
+  later. The error lies at least 25 dB below the sound with tones and a little
+  noise, and 5 dB with noise alone; and nowhere is it more than 3 dB worse than
+  what ffmpeg's encoder does with the same. Seen with ffmpeg 8.1.1: 33 to 39 dB
+  (ffmpeg 29 to 34), and 6 to 12 dB with noise (ffmpeg 4 to 12).
+- **What Cutlass refuses on looking at the file** (5.1 for MP3, AAC Main,
+  HE-AAC) leaves no file and is then done by ffmpeg. HE-AAC is made with Apple's
+  encoder and left out where there is none.
 
 ## What may differ
 

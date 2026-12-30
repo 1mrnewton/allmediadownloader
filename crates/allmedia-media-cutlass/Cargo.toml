@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-media-cutlass"
-description = "A media backend for allmedia-media written on Cutlass's container crates: MP4 merge, remux, segment join (fragmented MP4 and MPEG-TS) and audio extraction in pure Rust, with no external program."
+description = "A media backend for allmedia-media written on Cutlass's container crates: MP4 merge, remux, segment join (fragmented MP4 and MPEG-TS), audio extraction, and AAC to MP3 in pure Rust, with no external program."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -35,6 +35,21 @@ cutlass-mpegts = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c52
 # HEVC in. It is in the tree already, under both crates above; it is named
 # here because their public types do not pass these functions on.
 cutlass-codec = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+
+# Sound on its own. A raw AAC file is AAC in ADTS frames, and this writes
+# them. It is in the tree already, under `cutlass-mpegts`.
+cutlass-adts = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+
+# MP3 out of AAC: the AAC-LC decoder, the MP3 encoder, and the writer of the
+# file with the header that tells players how long it is and what to leave out
+# at its ends. The two traits crates are what the codecs speak: packets in,
+# sound out, and the other way round. All pure Rust, and nothing from outside
+# Cutlass comes with them.
+cutlass-aac = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+cutlass-mp3 = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+cutlass-mp3-container = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+cutlass-decode = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+cutlass-encode = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
 
 [lints]
 workspace = true

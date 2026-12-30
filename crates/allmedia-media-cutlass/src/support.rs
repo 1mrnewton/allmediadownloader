@@ -9,6 +9,8 @@ use allmedia_media::{
     AudioCodec, Container, OpKind, OpSpec, StreamDesc, StreamKind, Support, VideoCodec,
 };
 
+use crate::audio;
+
 /// The answer to [`MediaBackend::supports`](allmedia_media::MediaBackend::supports).
 pub(crate) fn supports(spec: &OpSpec) -> Support {
     match refusal(spec) {
@@ -26,12 +28,11 @@ fn refusal(spec: &OpSpec) -> Option<String> {
     if spec.kind == OpKind::Tag {
         return Some("Can't write tags yet".into());
     }
-    if let Some(target) = spec.convert {
-        return Some(format!("Can't convert audio to {} yet", target.codec));
+    if audio::is_one(spec) {
+        return audio::refusal(spec);
     }
     match spec.out {
         Container::Mp4 | Container::M4a => {}
-        Container::Aac => return Some("Can't write raw AAC files yet".into()),
         other => return Some(format!("Can't write {other} yet")),
     }
     if spec
@@ -102,6 +103,8 @@ fn unreadable(kind: OpKind, stream: &StreamDesc) -> Option<String> {
             OpKind::ExtractAudio => Some("Can't take the audio out of MPEG-TS yet".into()),
             _ => Some("Can't merge MPEG-TS files yet".into()),
         },
+        // A raw AAC file holds one track of sound and is a whole file.
+        Some(Container::Aac) if matches!(kind, OpKind::ExtractAudio | OpKind::Remux) => None,
         Some(other) => Some(format!("Can't read {other} yet")),
         None => Some("The container of the input is not known".into()),
     }
@@ -231,25 +234,96 @@ mod tests {
     }
 
     #[test]
-    fn a_conversion_is_refused_in_words() {
-        let to_mp3 = spec(OpKind::ExtractAudio, vec![h264(), aac()], Container::Mp3)
-            .converting_to(AudioTarget::new(AudioCodec::Mp3).at_kbps(192));
-        assert_eq!(reason(&to_mp3), "Can't convert audio to MP3 yet");
-        // Even into a container that could be written.
-        let to_aac = spec(
-            OpKind::ExtractAudio,
-            vec![audio(AudioCodec::Opus, Container::Mp4)],
+    fn aac_becomes_mp3_and_raw_aac() {
+        let to_mp3 = |streams| {
+            spec(OpKind::ExtractAudio, streams, Container::Mp3)
+                .converting_to(AudioTarget::new(AudioCodec::Mp3))
+        };
+        for container in [
+            Container::Mp4,
             Container::M4a,
-        )
-        .converting_to(AudioTarget::new(AudioCodec::Aac));
-        assert_eq!(reason(&to_aac), "Can't convert audio to AAC yet");
-        // MP3 as it is, with no conversion, has nowhere to go either.
-        let copy_mp3 = spec(
-            OpKind::ExtractAudio,
-            vec![audio(AudioCodec::Mp3, Container::Mp4)],
-            Container::Mp3,
+            Container::Ts,
+            Container::Aac,
+        ] {
+            let streams = vec![h264(), audio(AudioCodec::Aac, container)];
+            assert_eq!(supports(&to_mp3(streams.clone())), Support::Yes);
+            let raw = spec(OpKind::ExtractAudio, streams, Container::Aac);
+            assert_eq!(supports(&raw), Support::Yes, "{container}");
+        }
+        // A file that is MP3 already.
+        let mp3 = vec![audio(AudioCodec::Mp3, Container::Mp3)];
+        assert_eq!(supports(&to_mp3(mp3.clone())), Support::Yes);
+        let copy = spec(OpKind::ExtractAudio, mp3, Container::Mp3);
+        assert_eq!(supports(&copy), Support::Yes);
+        // And a raw file goes into an M4A.
+        for kind in [OpKind::ExtractAudio, OpKind::Remux] {
+            let raw = vec![audio(AudioCodec::Aac, Container::Aac)];
+            assert_eq!(supports(&spec(kind, raw, Container::M4a)), Support::Yes);
+        }
+    }
+
+    #[test]
+    fn a_conversion_is_refused_in_words() {
+        let convert = |codec, container, out, target| {
+            let streams = vec![audio(codec, container)];
+            reason(&spec(OpKind::ExtractAudio, streams, out).converting_to(target))
+        };
+        let mp3 = AudioTarget::new(AudioCodec::Mp3);
+        let (mp4, to_mp3) = (Container::Mp4, Container::Mp3);
+        assert_eq!(
+            convert(
+                AudioCodec::Opus,
+                mp4,
+                Container::M4a,
+                AudioTarget::new(AudioCodec::Aac)
+            ),
+            "Can't convert audio to AAC yet"
         );
-        assert_eq!(reason(&copy_mp3), "Can't write MP3 yet");
+        assert_eq!(
+            convert(AudioCodec::Aac, mp4, mp4, mp3),
+            "Can't put MP3 audio into MP4 files yet"
+        );
+        assert_eq!(
+            convert(AudioCodec::Aac, mp4, to_mp3, mp3.at_kbps(24)),
+            "MP3 is made at 32 to 320 kbit/s, not 24"
+        );
+        assert_eq!(
+            convert(AudioCodec::Opus, mp4, to_mp3, mp3),
+            "Can't convert Opus audio yet"
+        );
+        assert_eq!(
+            convert(AudioCodec::Aac, Container::Mkv, to_mp3, mp3),
+            "Can't read AAC audio from MKV yet"
+        );
+        // MP3 as it is comes out of an MP3 file only.
+        let copy = |codec, container, out| {
+            reason(&spec(
+                OpKind::ExtractAudio,
+                vec![audio(codec, container)],
+                out,
+            ))
+        };
+        assert_eq!(
+            copy(AudioCodec::Mp3, mp4, to_mp3),
+            "Can't read MP3 audio from MP4 yet"
+        );
+        assert_eq!(
+            copy(AudioCodec::Aac, mp4, to_mp3),
+            "MP3 files can't hold AAC audio"
+        );
+        assert_eq!(
+            copy(AudioCodec::Mp3, to_mp3, Container::Aac),
+            "AAC files can't hold MP3 audio"
+        );
+        // What is not known is not promised.
+        let silent = spec(OpKind::ExtractAudio, vec![h264()], Container::Aac);
+        assert_eq!(reason(&silent), "The input has no audio");
+        let bare = spec(
+            OpKind::ExtractAudio,
+            vec![StreamDesc::audio(AudioCodec::Aac)],
+            Container::Aac,
+        );
+        assert_eq!(reason(&bare), "The container of the input is not known");
     }
 
     #[test]
@@ -379,8 +453,8 @@ mod tests {
         assert_eq!(reason(&video_as_m4a), "M4A holds audio only");
         let audio_as_mp4 = spec(OpKind::ExtractAudio, vec![h264(), aac()], Container::Mp4);
         assert_eq!(reason(&audio_as_mp4), "Audio alone is written as M4A");
-        let raw = spec(OpKind::ExtractAudio, vec![h264(), aac()], Container::Aac);
-        assert_eq!(reason(&raw), "Can't write raw AAC files yet");
+        let raw = spec(OpKind::Remux, vec![aac()], Container::Aac);
+        assert_eq!(reason(&raw), "Can't write AAC yet");
         let silent = spec(OpKind::ExtractAudio, vec![h264()], Container::M4a);
         assert_eq!(reason(&silent), "The input has no audio");
     }
