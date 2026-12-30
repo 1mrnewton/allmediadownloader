@@ -758,6 +758,10 @@ impl<'a, 'f> Several<'a, 'f> {
         let note = Note {
             options: Options::of(self.command),
             count: self.count,
+            asked: Some(Asked {
+                download: self.command.download(),
+                items: self.items.to_string(),
+            }),
             rows: self.rows.iter().map(|row| (row.item, row.job.id)).collect(),
         };
         self.command.record.save_note(NOTE, &note.to_string())
@@ -863,12 +867,39 @@ impl Options {
     }
 }
 
+/// What a run was asked for. One with other items has a record of its own, so
+/// this is all it can know of the others.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    /// [`Dest::key`] without items.
+    download: String,
+    items: String,
+}
+
+/// The items of the last run that is not finished, had the same `download`
+/// ([`Dest::key`] without items) and has left its record in `folder`.
+pub(crate) fn unfinished(folder: &Path, download: &str) -> Option<String> {
+    let found = std::fs::read_dir(folder).ok()?.flatten().filter_map(|e| {
+        let name = e.file_name();
+        let database = name.to_str()?.strip_suffix(&format!(".{NOTE}"))?;
+        // One that was set aside is not gone on with.
+        let is_kept = !database.strip_suffix(".sqlite3")?.contains('.');
+        let note = Note::read(&std::fs::read_to_string(e.path()).ok()?)?;
+        let asked = note.asked.filter(|asked| asked.download == download)?;
+        let is_kept = is_kept && folder.join(database).exists();
+        is_kept.then_some((e.metadata().ok()?.modified().ok()?, asked.items))
+    });
+    found.max().map(|(_, items)| items)
+}
+
 /// What the next run has to know that the core doesn't.
 #[derive(Debug, PartialEq, Eq)]
 struct Note {
     options: Options,
     /// How many items the list has.
     count: usize,
+    /// `None`: an older version wrote the note.
+    asked: Option<Asked>,
     /// The item of each job, in the order of the core.
     rows: Vec<(usize, JobId)>,
 }
@@ -879,7 +910,12 @@ const FIRST: &str = "items-1";
 impl fmt::Display for Note {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Options { format, headers } = &self.options;
-        writeln!(f, "{FIRST} {format} {headers} {}", self.count)?;
+        write!(f, "{FIRST} {format} {headers} {}", self.count)?;
+        // An older version doesn't look further than the number.
+        if let Some(Asked { download, items }) = &self.asked {
+            write!(f, " {download} {items}")?;
+        }
+        writeln!(f)?;
         for (item, job) in &self.rows {
             writeln!(f, "{item} {job}")?;
         }
@@ -900,6 +936,10 @@ impl Note {
             headers: first.next()?.to_owned(),
         };
         let count = first.next()?.parse().ok()?;
+        let asked = first.next().zip(first.next()).map(|(download, items)| Asked {
+            download: download.to_owned(),
+            items: items.to_owned(),
+        });
         let row = |line: &str| {
             let (item, job) = line.split_once(' ')?;
             Some((item.parse().ok()?, job.parse().ok()?))
@@ -907,6 +947,7 @@ impl Note {
         Some(Self {
             options,
             count,
+            asked,
             rows: lines.map(row).collect::<Option<_>>()?,
         })
     }
@@ -1001,16 +1042,24 @@ mod tests {
 
     #[test]
     fn a_note_says_what_was_written() {
-        let note = Note {
+        let mut note = Note {
             options: Options {
                 format: "f".into(),
                 headers: "h".into(),
             },
             count: 5,
+            asked: Some(Asked {
+                download: "d".into(),
+                items: "2,4".into(),
+            }),
             rows: vec![(2, JobId::new()), (4, JobId::new()), (4, JobId::new())],
         };
         let text = note.to_string();
-        assert_eq!(Note::read(&text), Some(note));
+        let old = text.replacen(" d 2,4\n", "\n", 1);
+        assert_eq!(Note::read(&text).as_ref(), Some(&note));
+        // As an older version writes it.
+        note.asked = None;
+        assert_eq!(Note::read(&old), Some(note));
         for broken in ["", "x", "items-2 f h 5", "items-1 f h", "items-1 f h five"] {
             assert_eq!(Note::read(broken), None, "{broken:?}");
         }

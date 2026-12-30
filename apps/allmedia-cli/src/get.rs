@@ -27,7 +27,7 @@ use crate::{
     paths,
     record::Record,
     session::{Answer, Front, Next, Session},
-    several::Several,
+    several::{Several, unfinished},
     stop::{Stop, interrupts},
     ui::{self, Screen, Size},
     wait::{Look, Meter},
@@ -45,11 +45,20 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     };
     let dest = Dest::new(&args, &default).map_err(Stop::failed)?;
     let record = Record::new(&dest.key(url.as_str(), args.items.as_ref()))?;
-    if !record.exists() {
+    let is_new = !record.exists();
+    if is_new {
         dest.check_free().map_err(Stop::failed)?;
     }
     let interrupts = interrupts()?;
     let mut screen = Screen::new(args.verbose);
+    let folder = record.database().parent().filter(|_| is_new);
+    let other = folder.and_then(|dir| unfinished(dir, &dest.key(url.as_str(), None)));
+    if let Some(items) = other {
+        screen.say(format_args!(
+            "An earlier run with --items {items} isn't finished. To go on with that one, give \
+             the same items."
+        ));
+    }
     let mut front = Front {
         look: Look::start(&mut screen),
         screen,
@@ -90,6 +99,11 @@ pub(crate) struct Command {
 }
 
 impl Command {
+    /// What it downloads and where to, whichever items it takes.
+    pub(crate) fn download(&self) -> String {
+        self.dest.key(self.url.as_str(), None)
+    }
+
     pub(crate) fn format(&self) -> &str {
         self.args.format.as_deref().unwrap_or(DEFAULT_FORMAT)
     }

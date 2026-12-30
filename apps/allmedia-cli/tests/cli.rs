@@ -2656,12 +2656,29 @@ mod interrupted {
         let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4")).len();
         let before = [asked(2), asked(4)];
         assert_eq!(asked(5), 0);
+        assert!(!ran.err.contains("earlier run"), "{}", ran.err);
+
+        // With other items it is another download, and this one stays.
+        let left = sandbox.files("data");
+        let earlier = "An earlier run with --items 2,4-5 isn't finished. To go on with that \
+                       one, give the same items.\n";
+        let ran = sandbox.run(&["get", &link, "--items", "1"]).ok();
+        assert!(ran.err.starts_with(earlier), "{}", ran.err);
+        assert_saved(&ran.err, &bodies, &[1]);
+        let ran = sandbox.run(&["get", &link]).fails_with("5 items");
+        assert!(ran.err.starts_with(earlier), "{}", ran.err);
+        let elsewhere = sandbox.path("elsewhere");
+        let elsewhere = elsewhere.to_str().unwrap();
+        let ran = sandbox.run(&["get", &link, "--items", "1", "-d", elsewhere]);
+        assert!(!ran.ok().err.contains("earlier run"));
+        assert_eq!(sandbox.files("data"), left);
 
         gate.open();
         // Time for a word about it.
         media.set_chunk_delay("/clip-4.mp4", Duration::from_millis(20));
         let served = media.state.bytes_served_on("/clip-4.mp4");
         let ran = sandbox.run(&args).ok();
+        assert!(!ran.err.contains("earlier run"), "{}", ran.err);
         assert_saved(&ran.err, &bodies, &[2, 4, 5]);
         assert!(ran.err.contains("has saved 1 of 3 items."), "{}", ran.err);
         assert!(ran.err.contains(" saved by the last run)"), "{}", ran.err);
@@ -2669,7 +2686,7 @@ mod interrupted {
         assert!(asked(4) > before[1]);
         let rest = media.state.bytes_served_on("/clip-4.mp4") - served;
         assert!(rest < 4 * MIB as u64, "{rest} is all of it again");
-        assert_eq!(sandbox.files("out").len(), 3, "{:?}", sandbox.files("out"));
+        assert_eq!(sandbox.files("out").len(), 4, "{:?}", sandbox.files("out"));
         assert!(sandbox.files("data").is_empty());
     }
 
