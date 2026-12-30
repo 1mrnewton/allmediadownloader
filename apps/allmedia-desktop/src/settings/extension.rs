@@ -183,7 +183,7 @@ impl SettingsView {
     }
 
     /// The browser whose button has the focus.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn browser_focus(&self, window: &Window) -> Option<Browser> {
         let row = self.extension.as_ref()?;
         let has_focus = |it: &Browser| row.button(*it).is_some_and(|it| it.is_focused(window));
@@ -191,7 +191,7 @@ impl SettingsView {
     }
 
     /// Why nothing was disconnected.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn extension_refusal(&self) -> Option<gpui::SharedString> {
         self.refusal(Row::Extension)
     }
