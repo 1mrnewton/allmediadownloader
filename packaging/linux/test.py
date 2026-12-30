@@ -9,6 +9,7 @@ of it stays in target/package-linux-tests.
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import struct
@@ -29,6 +30,8 @@ TESTS = os.path.join(ROOT, "target/package-linux-tests")
 MAIN = os.path.join(ROOT, "apps/allmedia-desktop/src/main.rs")
 ID = "io.github._1mrnewton.allmediadownloader"
 LIB = "usr/lib/allmediadownloader"
+# For what Debian calls each processor.
+DEBIAN = {"x86_64": "amd64", "aarch64": "arm64"}
 # The sh of Debian, where there is one. It knows less than others.
 SHELL = shutil.which("dash") or "/bin/sh"
 TOOLS = (
@@ -59,6 +62,24 @@ def output(*command, **more):
     return subprocess.run(command, check=True, stdout=subprocess.PIPE, **more).stdout
 
 
+def version():
+    """That of the workspace, which the app has."""
+    package = read(ROOT, "Cargo.toml").split("\n[workspace.package]\n")[1]
+    return re.search(r'(?m)^version = "(.+)"$', package).group(1)
+
+
+def processor():
+    """The kind of processor to test with. The licences name the parts of Rust's
+    standard library, so it has to be one that this system has that for: its
+    own on Linux, and what was added with rustup elsewhere."""
+    for arch in sorted(stand_in.MACHINES, key=lambda arch: arch != platform.machine()):
+        target = arch + "-unknown-linux-gnu"
+        place = output("rustc", "--print", "target-libdir", "--target", target, cwd=ROOT)
+        if os.path.isdir(place.decode().strip()):
+            return arch
+    return "x86_64"  # and package.sh says what to do
+
+
 def folder(name):
     path = os.path.join(TESTS, name)
     shutil.rmtree(path, ignore_errors=True)
@@ -86,13 +107,17 @@ def path_with(fakes):
     return place
 
 
+VERSION = version()
+ARCH = processor()
+(OTHER,) = set(stand_in.MACHINES) - {ARCH}
+
 # Licences without asking cargo, which takes a while.
 QUICK = {
     "python3": 'case $1 in *licences.py) echo "Licences: $*" ;; *) exec "$real" "$@" ;; esac'
 }
 
 
-def package(arch="x86_64", given=None, fakes=QUICK, args=None, **env):
+def package(arch=ARCH, given=None, fakes=QUICK, args=None, **env):
     """Runs package.sh. What it printed, and whether it worked."""
     given = given or os.path.join(TESTS, "programs-" + arch)
     clean = {
@@ -116,8 +141,31 @@ def package(arch="x86_64", given=None, fakes=QUICK, args=None, **env):
     return done.stdout, done.returncode == 0
 
 
-def result(name, version="0.1.0", arch="x86_64"):
+def result(name, version=VERSION, arch=ARCH):
     return os.path.join(TESTS, "package", "%s-linux-%s" % (version, arch), name)
+
+
+def deb(version=VERSION, arch=ARCH):
+    name = "allmediadownloader_%s_%s.deb" % (version.replace("-", "~"), DEBIAN[arch])
+    return result(name, version, arch)
+
+
+def image(kind):
+    """The AppImage, or with "AppDir" the folder it is made of."""
+    return result("AllMediaDownloader-%s-%s.%s" % (VERSION, ARCH, kind))
+
+
+def modes(appdir):
+    """The files and folders in it that not everybody can read, or that have
+    another mode than they should."""
+    wrong = {}
+    for path, folders, files in os.walk(appdir):
+        for name in folders + files:
+            mode = os.stat(os.path.join(path, name)).st_mode & 0o777
+            runs = name in folders or name in ("AppRun", *programs.PROGRAMS)
+            if mode != (0o755 if runs else 0o644):
+                wrong[name] = oct(mode)
+    return wrong
 
 
 def unpacked(deb):
@@ -154,8 +202,8 @@ class Package(unittest.TestCase):
         for arch in stand_in.MACHINES:
             stand_in.write(folder("programs-" + arch), arch)
         cls.said, _ = package(fakes={})
-        cls.deb = result("allmediadownloader_0.1.0_amd64.deb")
-        cls.appdir = result("AllMediaDownloader-0.1.0-x86_64.AppDir")
+        cls.deb, cls.appdir = deb(), image("AppDir")
+        assert os.path.exists(cls.deb), cls.said
 
     def test_the_members_of_the_deb(self):
         self.assertEqual(
@@ -215,7 +263,7 @@ class Package(unittest.TestCase):
         for name in programs.PROGRAMS:
             with open(os.path.join(place, LIB, name), "rb") as file:
                 made = file.read()
-            with open(os.path.join(TESTS, "programs-x86_64", name), "rb") as file:
+            with open(os.path.join(TESTS, "programs-" + ARCH, name), "rb") as file:
                 self.assertEqual(made, file.read())
 
     def test_the_control_part(self):
@@ -245,8 +293,8 @@ class Package(unittest.TestCase):
             control,
             {
                 "Package": "allmediadownloader",
-                "Version": "0.1.0",
-                "Architecture": "amd64",
+                "Version": VERSION.replace("-", "~"),
+                "Architecture": DEBIAN[ARCH],
                 "Maintainer": "1MrNewton <1mrnewton@users.noreply.github.com>",
                 "Installed-Size": str(size),
                 "Depends": "ca-certificates, libc6 (>= 2.34), libgcc-s1, libvulkan1,"
@@ -265,7 +313,7 @@ class Package(unittest.TestCase):
     def test_the_licences_are_in_both(self):
         path = "usr/share/doc/allmediadownloader/copyright"
         text = read(unpacked(self.deb), "data", path)
-        self.assertTrue(text.startswith("All Media Downloader 0.1.0\n"))
+        self.assertTrue(text.startswith("All Media Downloader %s\n" % VERSION))
         # Only a Linux program has it.
         self.assertIn("\nwayland-client ", text)
         self.assertEqual(text, read(self.appdir, path))
@@ -302,14 +350,11 @@ class Package(unittest.TestCase):
         self.assertEqual(png_size(self.appdir, entry["Icon"] + ".png"), (256, 256))
         self.assertEqual(png_size(self.appdir, ".DirIcon"), (256, 256))
         self.assertEqual(os.stat(os.path.join(self.appdir, "AppRun")).st_mode & 0o777, 0o755)
-        for path, folders, files in os.walk(self.appdir):
-            for name in folders + files:
-                mode = os.stat(os.path.join(path, name)).st_mode
-                runs = name in folders or name in ("AppRun", *programs.PROGRAMS)
-                self.assertEqual(mode & 0o777, 0o755 if runs else 0o644, name)
+        self.assertEqual(modes(self.appdir), {})
         # What the program is, for where it goes by the files.
         with open(os.path.join(self.appdir, LIB, "allmedia"), "rb") as file:
-            self.assertEqual(file.read()[18:20], b"\x3e\0")
+            machine = struct.unpack("<H", file.read()[18:20])
+        self.assertEqual(machine, (stand_in.MACHINES[ARCH],))
 
     def test_the_folder_has_the_files_of_the_deb(self):
         def inside(place):
@@ -356,9 +401,27 @@ class Package(unittest.TestCase):
         self.assertEqual(entry["Icon"], ID)
         self.assertEqual(entry["StartupWMClass"], ID)
         # https://specifications.freedesktop.org/menu/latest/: the first is a
-        # main category, and the other belongs to it.
-        self.assertEqual(entry["Categories"], "Network;FileTransfer;")
-        self.assertNotIn("MimeType", entry)
+        # main category, and the others belong to it.
+        self.assertEqual(entry["Categories"], "Network;FileTransfer;P2P;")
+        self.assertEqual(
+            entry["MimeType"],
+            "x-scheme-handler/magnet;application/x-bittorrent;x-scheme-handler/allmedia;",
+        )
+
+    def test_nothing_makes_it_the_one_that_opens_them(self):
+        # Only a list for all users or a script could do that, and there is
+        # neither: test_the_control_part has all that dpkg would run.
+        for path, _, files in os.walk(os.path.join(unpacked(self.deb), "data")):
+            for name in files:
+                self.assertNotRegex(name, r"mimeapps\.list|defaults\.list")
+
+    def test_the_app_and_the_native_host_look_for_these_names(self):
+        for path, name in (
+            ("apps/allmedia-desktop/src/browsers/host.rs", "allmedia-native-host"),
+            ("apps/allmedia-native-host/src/app.rs", "allmedia"),
+        ):
+            self.assertIn('\n    "%s"\n' % name, read(ROOT, path))
+            self.assertIn(name, programs.PROGRAMS)
 
 
 def desktop_entry(text):
@@ -393,7 +456,7 @@ class Runs(unittest.TestCase):
     def with_program(self, name="allmedia", data=b"", **how):
         """Stand-ins of which one is another file."""
         place = folder("other")
-        stand_in.write(place, "x86_64")
+        stand_in.write(place, ARCH)
         with open(os.path.join(place, name), "wb") as file:
             file.write(data)
         return {"given": place, **how}
@@ -404,20 +467,19 @@ class Runs(unittest.TestCase):
             before = os.umask(umask)
             try:
                 place = folder("programs-again")
-                stand_in.write(place, "x86_64")
+                stand_in.write(place, ARCH)
                 package(given=place)
             finally:
                 os.umask(before)
-            with open(result("allmediadownloader_0.1.0_amd64.deb"), "rb") as file:
+            with open(deb(), "rb") as file:
                 made.append(file.read())
         self.assertEqual(*made)
 
     def test_the_date_is_that_of_the_commit(self):
-        deb = result("allmediadownloader_0.1.0_amd64.deb")
         own = int(output("git", "log", "-1", "--format=%ct", cwd=ROOT))
         for env, date in (({}, own), ({"SOURCE_DATE_EPOCH": "1700000000"}, 1700000000)):
             package(**env)
-            found = os.stat(os.path.join(unpacked(deb), "data/usr/bin")).st_mtime
+            found = os.stat(os.path.join(unpacked(deb()), "data/usr/bin")).st_mtime
             self.assertEqual(found, date)
         self.stops(
             "this is no Git checkout to take a date from: set SOURCE_DATE_EPOCH",
@@ -426,52 +488,63 @@ class Runs(unittest.TestCase):
 
     def test_a_package_for_the_other_processor(self):
         rustc = "mkdir -p '%s'; echo '%s'" % ((os.path.join(TESTS, "libdir"),) * 2)
-        said, _ = package(arch="aarch64", fakes={**QUICK, "rustc": rustc})
-        deb = result("allmediadownloader_0.1.0_arm64.deb", arch="aarch64")
-        control = fields(read(unpacked(deb), "control/control"))
-        self.assertEqual(control["Architecture"], "arm64")
+        package(arch=OTHER, fakes={**QUICK, "rustc": rustc})
+        place = unpacked(deb(arch=OTHER))
+        control = fields(read(place, "control/control"))
+        self.assertEqual(control["Architecture"], DEBIAN[OTHER])
         self.assertIn(
-            "--target aarch64-unknown-linux-gnu",
-            read(unpacked(deb), "data/usr/share/doc/allmediadownloader/copyright"),
+            "--target %s-unknown-linux-gnu" % OTHER,
+            read(place, "data/usr/share/doc/allmediadownloader/copyright"),
         )
 
     def test_a_version_before_a_release_sorts_before_it(self):
         cargo = 'case $1 in pkgid) echo "path+file:///a#1.0.0-beta.2" ;; esac'
         package(fakes={**QUICK, "cargo": cargo}, MAINTAINER="Ama <ama@example.org>")
-        deb = result("allmediadownloader_1.0.0~beta.2_amd64.deb", "1.0.0-beta.2")
-        control = fields(read(unpacked(deb), "control/control"))
+        control = fields(read(unpacked(deb("1.0.0-beta.2")), "control/control"))
         self.assertEqual(control["Version"], "1.0.0~beta.2")
         self.assertEqual(control["Maintainer"], "Ama <ama@example.org>")
 
-    def test_links_and_files_only_when_they_are_asked_for(self):
-        package(OPENS="magnet torrent amd")
+    def test_links_and_files_are_those_asked_for(self):
         path = "usr/share/applications/%s.desktop" % ID
-        deb = result("allmediadownloader_0.1.0_amd64.deb")
-        appdir = result("AllMediaDownloader-0.1.0-x86_64.AppDir")
-        text = read(unpacked(deb), "data", path)
-        self.assertEqual(
-            desktop_entry(text)["MimeType"],
-            "x-scheme-handler/magnet;application/x-bittorrent;x-scheme-handler/amd;",
+        magnet, torrent, own = (
+            "x-scheme-handler/magnet;",
+            "application/x-bittorrent;",
+            "x-scheme-handler/allmedia;",
         )
-        self.assertEqual(text, read(appdir, path))
-        self.assertEqual(text, read(appdir, ID + ".desktop"))
+        for more, types in (
+            ({}, magnet + torrent + own),
+            ({"OPENS": "allmedia torrent"}, own + torrent),
+            ({"OPENS": ""}, None),
+        ):
+            with self.subTest(**more):
+                package(**more)
+                text = read(unpacked(deb()), "data", path)
+                self.assertEqual(desktop_entry(text).get("MimeType"), types)
+                self.assertEqual(text, read(image("AppDir"), path))
+                self.assertEqual(text, read(image("AppDir"), ID + ".desktop"))
         self.stops(
-            "unknown word 'mp3' in OPENS: magnet, torrent or amd", OPENS="magnet mp3"
+            "unknown word 'mp3' in OPENS: magnet, torrent or allmedia", OPENS="magnet mp3"
         )
 
     def test_the_appimage(self):
         tool = os.path.join(folder("a tool"), "appimagetool.AppImage")
         script(
             tool,
-            '[ "$1 $ARCH $#" = "--no-appstream x86_64 3" ] || exit 9\n'
+            '[ "$1 $ARCH $#" = "--no-appstream %s 3" ] || exit 9\n'
             '[ -n "$SOURCE_DATE_EPOCH" ] || exit 9\n'
-            '(cd "$2" && \'%s\' . ! -type d) >"$3"\n' % shutil.which("find"),
+            '(cd "$2" && \'%s\' . ! -type d) >"$3"\n' % (ARCH, shutil.which("find")),
         )
+        # What the libraries may be like where they come from.
+        given = folder("programs-closed")
+        stand_in.write(given, ARCH)
+        for name in os.listdir(os.path.join(given, "lib")):
+            os.chmod(os.path.join(given, "lib", name), 0o600)
         # Also by a path that is not a whole one.
         for name in (tool, os.path.relpath(tool, TESTS)):
-            said, worked = package(APPIMAGETOOL=name)
+            said, worked = package(given=given, APPIMAGETOOL=name)
             self.assertTrue(worked, said)
-        inside = read(result("AllMediaDownloader-0.1.0-x86_64.AppImage"))
+            self.assertEqual(modes(image("AppDir")), {})
+        inside = read(image("AppImage"))
         for library in ("libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxcb-xkb.so.1"):
             self.assertIn("./%s/lib/%s\n" % (LIB, library), inside)
             doc = "./usr/share/doc/allmediadownloader/%s.copyright\n" % library
@@ -483,10 +556,8 @@ class Runs(unittest.TestCase):
         script(tool, 'echo half >"$3"; exit 1')
         self.stops("appimagetool could not make the AppImage", APPIMAGETOOL=tool)
         # What it could make is kept, and what is no AppImage is not.
-        self.assertTrue(os.path.exists(result("allmediadownloader_0.1.0_amd64.deb")))
-        self.assertFalse(
-            os.path.exists(result("AllMediaDownloader-0.1.0-x86_64.AppImage"))
-        )
+        self.assertTrue(os.path.exists(deb()))
+        self.assertFalse(os.path.exists(image("AppImage")))
         os.chmod(tool, 0o644)
         for path in (tool, "/nowhere/appimagetool"):
             self.stops(
@@ -497,7 +568,7 @@ class Runs(unittest.TestCase):
         tool = os.path.join(folder("a tool"), "appimagetool")
         script(tool, "exit 0")
         given = folder("bare")
-        stand_in.write(given, "x86_64")
+        stand_in.write(given, ARCH)
         shutil.rmtree(os.path.join(given, "lib"))
         said, worked = package(given=given, APPIMAGETOOL=tool)
         self.assertFalse(worked)
@@ -509,18 +580,19 @@ class Runs(unittest.TestCase):
             " put them into %s/lib, as packaging/README.md says\n" % given,
             said,
         )
-        self.assertTrue(os.path.exists(result("allmediadownloader_0.1.0_amd64.deb")))
+        self.assertTrue(os.path.exists(deb()))
 
     def test_it_stops_where_it_can_not_work(self):
-        given = os.path.join(TESTS, "programs-x86_64")
+        given = os.path.join(TESTS, "programs-" + ARCH)
         two = "two words, please: the folder with the programs, and x86_64 or aarch64"
         self.stops(two, args=[given])
-        self.stops("there is no folder /nowhere", args=["/nowhere", "x86_64"])
+        self.stops("there is no folder /nowhere", args=["/nowhere", ARCH])
         self.stops("unknown processor 'arm64': x86_64 or aarch64", args=[given, "arm64"])
         self.stops("cargo can't read the workspace", fakes={**QUICK, "cargo": "exit 1"})
         self.stops(
-            "Rust's standard library for x86_64-unknown-linux-gnu is missing:"
-            " rustup target add x86_64-unknown-linux-gnu",
+            "Rust's standard library for {0} is missing: rustup target add {0}".format(
+                ARCH + "-unknown-linux-gnu"
+            ),
             fakes={**QUICK, "rustc": "echo /nowhere"},
         )
         said, worked = package(
@@ -535,11 +607,11 @@ class Runs(unittest.TestCase):
             **self.with_program(data=b"\xcf\xfa\xed\xfe a program for a Mac"),
         )
         self.stops(
-            "allmedia is built for x86_64, not aarch64",
-            args=[os.path.join(TESTS, "programs-x86_64"), "aarch64"],
+            "allmedia is built for %s, not %s" % (ARCH, OTHER),
+            args=[os.path.join(TESTS, "programs-" + ARCH), OTHER],
             fakes={**QUICK, "rustc": "echo /"},
         )
-        whole = stand_in.elf("x86_64", ["libc.so.6"])
+        whole = stand_in.elf(ARCH, ["libc.so.6"])
         for length in (20, 100, 200, len(whole) - 60):
             self.stops(
                 "allmedia is cut off or broken", **self.with_program(data=whole[:length])
@@ -548,14 +620,14 @@ class Runs(unittest.TestCase):
             "allmedia-native-host needs libssl.so.3: find the package that has it, and"
             " add both to PACKAGES in programs.py",
             **self.with_program(
-                "allmedia-native-host", stand_in.elf("x86_64", ["libssl.so.3"])
+                "allmedia-native-host", stand_in.elf(ARCH, ["libssl.so.3"])
             ),
         )
         source = os.path.expanduser("~/code/a.rs").encode()
         self.stops(
             "allmedia has a path of this machine in it: %s" % source.decode(),
             **self.with_program(
-                data=stand_in.elf("x86_64", ["libc.so.6"], more=b"at " + source + b"\0")
+                data=stand_in.elf(ARCH, ["libc.so.6"], more=b"at " + source + b"\0")
             ),
         )
         empty = folder("other")
