@@ -5,7 +5,9 @@ use std::{cell::RefCell, fs, path::Path, rc::Rc, sync::Arc};
 
 use allmedia_core::{
     Format, FormatKind, Settings,
-    settings::{AskQuality, Change, Field, Limit, Quality, Slot, ThemeChoice as Theming, Time},
+    settings::{
+        AskQuality, Change, Field, Limit, OnClose, Quality, Slot, ThemeChoice as Theming, Time,
+    },
 };
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
 use tokio::sync::oneshot;
@@ -25,8 +27,8 @@ use crate::{
 };
 
 /// The app: both windows, and what the system would do for them.
-struct Desk<'a> {
-    screen: Screen<'a>,
+pub(super) struct Desk<'a> {
+    pub(super) screen: Screen<'a>,
     /// What the next picker answers. Nothing is the user closing it.
     picks: Rc<RefCell<Option<PathBuf>>>,
     /// What was opened with the system.
@@ -34,13 +36,13 @@ struct Desk<'a> {
 }
 
 /// The settings window.
-struct Pane {
+pub(super) struct Pane {
     view: Entity<SettingsView>,
     cx: VisualTestContext,
 }
 
 /// The settings are kept, and no ffmpeg of this machine is found.
-fn config(ground: &Ground) -> CoreConfig {
+pub(super) fn config(ground: &Ground) -> CoreConfig {
     let paths = &ground.folders.0;
     let mut config = CoreConfig::new(&paths.downloads);
     config.database = Some(paths.data.join("amd.sqlite3"));
@@ -48,7 +50,11 @@ fn config(ground: &Ground) -> CoreConfig {
     config
 }
 
-fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> Desk<'a> {
+pub(super) fn start<'a>(
+    ground: Ground,
+    config: CoreConfig,
+    cx: &'a mut TestAppContext,
+) -> Desk<'a> {
     let mut screen = open_on(ground, config, cx);
     screen.until("the list", |view| {
         !matches!(view.list.area(Filter::All), Area::Blank)
@@ -72,8 +78,8 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
         }),
     };
     let now = wait(screen.core().settings()).unwrap();
-    screen.cx.update(|window, cx| {
-        let main = window.window_handle().downcast().unwrap();
+    let main = screen.view.clone();
+    screen.cx.update(|_, cx| {
         settings_window::follow_look(&now, setup.forced, cx);
         settings_window::begin(setup, now, main, cx);
     });
@@ -89,13 +95,13 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
 }
 
 impl Screen<'_> {
-    fn core(&self) -> CoreHandle {
+    pub(super) fn core(&self) -> CoreHandle {
         self.view.read_with(self.cx, |view, _| view.core.clone())
     }
 }
 
 impl Desk<'_> {
-    fn pane(&mut self) -> Option<Pane> {
+    pub(super) fn pane(&mut self) -> Option<Pane> {
         self.screen.cx.run_until_parked();
         let (window, view) = self.screen.cx.update(|_, cx| settings_window::shown(cx))?;
         let cx = VisualTestContext::from_window(window, self.screen.cx);
@@ -115,12 +121,12 @@ impl Desk<'_> {
         pane
     }
 
-    fn settings(&self) -> Arc<Settings> {
+    pub(super) fn settings(&self) -> Arc<Settings> {
         wait(self.screen.core().settings()).unwrap()
     }
 
     /// Lets the app work until the core has this, and the window shows it.
-    fn until_set(&mut self, what: &str, holds: impl Fn(&Settings) -> bool) {
+    pub(super) fn until_set(&mut self, what: &str, holds: impl Fn(&Settings) -> bool) {
         let end = Instant::now() + PATIENCE;
         loop {
             self.screen.cx.run_until_parked();
@@ -221,7 +227,7 @@ impl Pane {
     /// Puts the focus into the nav, from where the first Tab is the first row.
     fn click_nav(&mut self, row: Row) {
         let section = match row {
-            Row::Theme | Row::ReduceMotion => "nav General",
+            Row::Theme | Row::ReduceMotion | Row::OnClose => "nav General",
             Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
@@ -234,7 +240,7 @@ impl Pane {
         self.cx.run_until_parked();
     }
 
-    fn rows(&self) -> Vec<Row> {
+    pub(super) fn rows(&self) -> Vec<Row> {
         self.view
             .read_with(&self.cx, |view, _| view.shown_groups().concat())
     }
@@ -483,6 +489,16 @@ impl Desk<'_> {
                 assert!(theme == Theme::light());
                 assert_eq!(*looks.borrow(), [Some(WindowAppearance::Light)]);
             }
+            Row::OnClose => {
+                self.screen
+                    .download("/on.bin", 4 << 20, JobState::Downloading);
+                assert!(self.screen.read(MainView::goes_on));
+                pane.keys("tab tab tab enter down enter");
+                self.until_set("the way out", |now| now.on_close == OnClose::Quit);
+                self.screen
+                    .until("the change", |view| !MainView::goes_on(view));
+                self.remove_all();
+            }
             Row::ReduceMotion => {
                 assert!(!self.screen.cx.update(|_, cx| cx.global::<ReduceMotion>().0));
                 pane.keys("tab tab space");
@@ -651,7 +667,6 @@ impl Desk<'_> {
                 pane.keys("escape");
             }
             Row::Density
-            | Row::OnClose
             | Row::Notify
             | Row::WatchClipboard
             | Row::WhenDone
@@ -733,7 +748,7 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         desk.until_set("the theme", |now| now.theme == theme);
         // The nav itself is a stop. Without a limit there is no number.
         for (row, stops) in [
-            (Row::Theme, 3),
+            (Row::Theme, 4),
             (Row::SaveTo, 5),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),
