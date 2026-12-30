@@ -135,6 +135,17 @@ impl<'a> Tokens<'a> {
         &rest[..length]
     }
 
+    /// An end tag has nothing in it but its name. So the next tag ends it too,
+    /// when its own end is missing.
+    fn end_tag(&mut self) -> Token<'a> {
+        let rest = &self.text[self.position + 2..];
+        let length = rest.find(['<', '>']).unwrap_or(rest.len());
+        self.looked_at += length;
+        let is_closed = rest[length..].starts_with('>');
+        self.advance(2 + length + usize::from(is_closed));
+        Token::End(name(rest[..length].trim_ascii_start()))
+    }
+
     fn start_tag(&mut self) -> Token<'a> {
         let rest = &self.text[self.position + 1..];
         let name = name(rest);
@@ -210,7 +221,7 @@ impl<'a> Iterator for Tokens<'a> {
                     self.enclosed(0, ">");
                 }
             } else if tag.starts_with('/') {
-                return Some(Token::End(self.enclosed(2, ">").trim_ascii()));
+                return Some(self.end_tag());
             } else if tag.starts_with(|c: char| c.is_alphabetic() || c == '_') {
                 return Some(self.start_tag());
             } else {
@@ -276,6 +287,8 @@ mod tests {
             ("<p a=", vec!["<p BROKEN>"]),
             ("1 < 2 <", vec!["text 1 ", "text <", "text  2 ", "text <"]),
             ("</p", vec!["</p>"]),
+            ("</p<p>x", vec!["</p>", "<p>", "text x"]),
+            ("</ p\n </b x>", vec!["</p>", "</b>"]),
             ("<!-- x", vec![]),
         ] {
             assert_eq!(read(text), wanted, "{text}");

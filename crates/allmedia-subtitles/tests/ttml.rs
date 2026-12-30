@@ -83,6 +83,13 @@ fn times() {
             &["2000-3000 a", "3000-4000 b", "4000-5000 c", "5000-6000 d"],
             1,
         ),
+        (
+            "end tags that are broken",
+            "<p begin='1s' end='2s'>a</p<p begin='2s' end='3s'>b</p\n <p begin='3s' end='4s'>\
+             <span>c</span</p><p begin='4s' end='5s'>d</ p>",
+            &["1000-2000 a", "2000-3000 b", "3000-4000 c", "4000-5000 d"],
+            0,
+        ),
     ];
     for (name, text, cues, left_out) in cases {
         check(&[(name, &body(text), cues, *left_out)], read_ttml);
@@ -220,4 +227,23 @@ fn one_damaged_cue_of_a_hundred() {
     assert_eq!(subtitles.track.cues.len(), 99);
     assert_eq!(subtitles.left_out, 1);
     assert_eq!(subtitles.first_left_out.unwrap().at, At::Line(42));
+}
+
+/// The cue in front of a broken end tag can be read, and so can the next.
+#[test]
+fn one_broken_end_tag_of_a_hundred() {
+    for damage in ["</p", "</", "</p x", "</q>", ""] {
+        let mut text = "<tt><body>\n".to_owned();
+        for number in 0..100 {
+            let end = if number == 40 { damage } else { "</p>" };
+            let next = number + 1;
+            text += &format!("<p begin='{number}s' end='{next}s'>line {number}{end}\n");
+        }
+        let subtitles = read_ttml(&(text + "</body></tt>")).unwrap();
+        assert_eq!(subtitles.left_out, 0, "{damage}");
+        assert_eq!(subtitles.track.cues.len(), 100, "{damage}");
+        for (number, cue) in subtitles.track.cues.iter().enumerate() {
+            assert_eq!(cue.text.words(), format!("line {number}"), "{damage}");
+        }
+    }
 }
