@@ -125,8 +125,6 @@ fn same_blocks(got: &Track, want: &Track, later: i64) {
     assert_eq!(usual(got), usual(want));
 }
 
-/// All that the file of a real encoder says of a picture in HDR10. VP9 has no
-/// settings of its own that would make room for it.
 /// How see-through a picture is lies beside each block. Only Matroska wants to
 /// be told so in front.
 #[test]
@@ -181,6 +179,8 @@ fn a_picture_that_is_see_through_stays_so() {
     }
 }
 
+/// All that the file of a real encoder says of a picture in HDR10. VP9 has no
+/// settings of its own that would make room for it.
 #[test]
 fn a_picture_in_hdr10_keeps_what_is_said_of_it() {
     let dir = support::scratch("webm-hdr10");
