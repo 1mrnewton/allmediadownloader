@@ -11,12 +11,15 @@ use std::{
 
 use allmedia_core::{Change, DiskLook, LookAtDisk, TorrentFile, settings::RatioLimit};
 use allmedia_torrent::{InfoHash, Metainfo, bencode::Item};
+use gpui::{FileDropEvent, Point};
 
 use super::{super::model::State, choosing::Site, *};
 use crate::torrents::TorrentSheet;
 
 const KIB: usize = 1024;
 const PIECE: usize = 32 * KIB;
+/// With rows or without. A sheet covers it.
+const OVER_THE_LIST: Point<Pixels> = point(px(660.), px(360.));
 
 /// A torrent and what is in it.
 struct Torrent {
@@ -208,10 +211,43 @@ impl Screen<'_> {
         self.keys("secondary-l secondary-v");
     }
 
-    fn drop_files(&mut self, files: &[PathBuf]) {
+    /// Drags these files over the window, as the system tells of it.
+    fn drag_files(&mut self, files: &[PathBuf]) {
         let files = files.to_vec();
         self.view
-            .update(self.cx, |view, cx| view.files_dropped(files, cx));
+            .update(self.cx, |view, _| view.drags = Some(files));
+        let position = OVER_THE_LIST;
+        let paths = gpui::ExternalPaths::default();
+        self.drag(FileDropEvent::Entered { position, paths });
+    }
+
+    fn drag(&mut self, event: FileDropEvent) {
+        self.cx.simulate_event(event);
+        self.cx.run_until_parked();
+    }
+
+    fn let_go(&mut self) {
+        let position = OVER_THE_LIST;
+        self.drag(FileDropEvent::Submit { position });
+    }
+
+    fn drop_files(&mut self, files: &[PathBuf]) {
+        self.drag_files(files);
+        self.let_go();
+    }
+
+    fn is_drop_target(&mut self) -> bool {
+        self.read(MainView::is_drop_target)
+    }
+
+    /// The messages, once there are this many.
+    fn until_messages(&mut self, count: usize) -> Vec<String> {
+        let end = Instant::now() + PATIENCE;
+        while self.told().len() < count {
+            assert!(Instant::now() < end, "nothing is told");
+            self.a_while();
+        }
+        self.told()
     }
 
     /// The only row of the list.
@@ -379,14 +415,7 @@ fn a_file_that_is_no_torrent_is_refused(cx: &mut TestAppContext) {
     let picture = write(&screen, "a.png", b"x");
     let broken = write(&screen, "b.torrent", b"d4:infode");
     screen.drop_files(std::slice::from_ref(&picture));
-    let told = |screen: &mut Screen, count| {
-        let end = Instant::now() + PATIENCE;
-        while screen.told().len() < count {
-            assert!(Instant::now() < end, "nothing is told");
-            screen.a_while();
-        }
-        screen.told().pop().unwrap()
-    };
+    let told = |screen: &mut Screen, count| screen.until_messages(count).pop().unwrap();
     assert_eq!(
         told(&mut screen, 1),
         "The file wasn’t added. The app opens torrent files only."
@@ -411,11 +440,14 @@ fn a_file_that_is_no_torrent_is_refused(cx: &mut TestAppContext) {
 fn the_drop_target_shows_over_the_rows_and_goes(cx: &mut TestAppContext) {
     let (mut screen, _site) = open_torrents("torrent-target", cx);
     screen.show("a.zip", JobState::Paused);
+    // Nothing that is no torrent brings it up.
+    let torrent = PathBuf::from("/nowhere/a.torrent");
+    screen.drag_files(&["/nowhere/a.png".into()]);
+    assert!(!screen.is_drop_target());
+    screen.drag(FileDropEvent::Exited);
     assert!(!screen.has_drawn("drop target"));
-    screen
-        .view
-        .update(screen.cx, |view, cx| view.show_drop_target(true, cx));
-    screen.cx.run_until_parked();
+    screen.drag_files(&["/nowhere/a.png".into(), torrent.clone()]);
+    assert!(screen.is_drop_target());
     let (list, target) = (screen.place("the list"), screen.place("drop target"));
     assert_eq!(target.origin, list.origin + point(px(8.), px(8.)));
     assert_eq!(
@@ -423,24 +455,97 @@ fn the_drop_target_shows_over_the_rows_and_goes(cx: &mut TestAppContext) {
         list.bottom_right() - point(px(8.), px(8.))
     );
     // The system says that it has left.
-    screen.cx.simulate_event(gpui::FileDropEvent::Exited);
-    assert!(!screen.read(|view| view.is_drop_target));
+    screen.drag(FileDropEvent::Exited);
+    assert!(!screen.is_drop_target());
+    assert!(screen.read(|view| view.dragged.is_empty()));
 
-    // Nothing that is no torrent brings it up, and a drop ends it.
-    let paths = gpui::ExternalPaths::default();
-    let position = list.center();
+    // A drop ends it.
+    screen.drag_files(std::slice::from_ref(&torrent));
+    screen.drag(FileDropEvent::Pending {
+        position: list.center(),
+    });
+    assert!(screen.is_drop_target());
+    screen.let_go();
+    assert!(!screen.is_drop_target());
+
+    // So does a drag whose end nobody has told of.
+    screen.drag_files(&[torrent]);
     screen
         .cx
-        .simulate_event(gpui::FileDropEvent::Entered { position, paths });
-    assert!(!screen.read(|view| view.is_drop_target));
-    screen
-        .view
-        .update(screen.cx, |view, cx| view.show_drop_target(true, cx));
-    screen.cx.run_until_parked();
-    screen
-        .cx
-        .simulate_event(gpui::FileDropEvent::Submit { position });
-    assert!(!screen.read(|view| view.is_drop_target));
+        .update(|window, cx| assert!(cx.stop_active_drag(window)));
+    assert!(screen.is_drop_target());
+    screen.point_at("the list");
+    assert!(!screen.is_drop_target());
+}
+
+#[gpui::test]
+fn files_are_taken_when_a_sheet_opens_while_they_are_dragged(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-drag", cx);
+    let files = ["first", "second", "third"].map(|name| {
+        let torrent = Torrent::three(name);
+        write(&screen, &format!("{name}.torrent"), &torrent.bytes())
+    });
+    // The first one's sheet comes up while the second hangs over the window.
+    let core = screen.read_core();
+    screen.drag_files(&files[1..2]);
+    let first = vec![Link::new(files[0].to_str().unwrap())];
+    assert!(
+        wait_for(add_each(&core, first), PATIENCE)
+            .unwrap()
+            .is_none()
+    );
+    let sheet = screen.until_files();
+    assert_eq!(screen.title_of(&sheet), "first");
+    assert!(screen.is_drop_target());
+    let position = OVER_THE_LIST;
+    screen.drag(FileDropEvent::Pending { position });
+    screen.let_go();
+    assert!(!screen.is_drop_target());
+    screen.until("the second to wait", |view| view.list.waiting().len() == 2);
+
+    // The third is dropped while the sheet is open.
+    screen.drag_files(&files[2..]);
+    assert!(screen.is_drop_target());
+    screen.let_go();
+    assert!(!screen.is_drop_target());
+    screen.until("the third to wait", |view| view.list.waiting().len() == 3);
+    // What is wrong with a file is said over the sheet.
+    let picture = write(&screen, "a.png", b"x");
+    screen.drop_files(&[picture]);
+    assert_eq!(
+        screen.until_messages(1),
+        ["The file wasn’t added. The app opens torrent files only."]
+    );
+    assert!(screen.read(|view| view.choosing.torrent_sheet() == Some(sheet.clone())));
+
+    // They wait their turn, and are asked about by their age.
+    screen.keys("enter");
+    screen.until_closed();
+    screen.press_banner();
+    for name in ["second", "third"] {
+        let sheet = screen.until_files();
+        assert_eq!(screen.title_of(&sheet), name);
+        screen.keys("enter");
+        screen.until("the next", |view| {
+            view.choosing.torrent_sheet().as_ref() != Some(&sheet)
+        });
+    }
+    screen.until_closed();
+}
+
+#[gpui::test]
+fn files_are_taken_while_a_question_is_open(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-drop-question", cx);
+    screen.show("a.zip", JobState::Paused);
+    screen.press("row a.zip", MouseButton::Right);
+    screen.click("item Remove from list");
+    assert!(screen.asks().is_some());
+    let file = write(&screen, "x.torrent", &Torrent::three("dropped").bytes());
+    screen.drop_files(&[file]);
+    screen.until("the torrent to wait", |view| view.list.waiting().len() == 1);
+    // The question stays, and nothing opens over it.
+    assert!(screen.asks().is_some());
+    assert!(!screen.read(|view| view.choosing.is_open()));
 }
 
 #[gpui::test]
@@ -545,12 +650,10 @@ fn a_torrent_that_is_there_already_is_shown(cx: &mut TestAppContext) {
         .view
         .update(screen.cx, |view, cx| view.set_filter(Filter::Done, cx));
     screen.drop_files(&[file]);
-    let end = Instant::now() + PATIENCE;
-    while screen.told().is_empty() {
-        assert!(Instant::now() < end, "nothing is told");
-        screen.a_while();
-    }
-    assert_eq!(screen.told(), ["This torrent is already in the list."]);
+    assert_eq!(
+        screen.until_messages(1),
+        ["This torrent is already in the list."]
+    );
     assert!(!screen.read(|view| view.choosing.is_open()));
     screen.click("toast action");
     assert_eq!(screen.selected(), [id]);

@@ -36,7 +36,7 @@ impl MainView {
             .track_focus(&focus.tab_index(TabPlace::List.index()))
             .child(self.stage.begin());
         let place = self.list_actions(place, cx);
-        let under = if self.is_drop_target {
+        let under = if self.is_drop_target() {
             OPACITY_UNDER_DROP
         } else {
             1.

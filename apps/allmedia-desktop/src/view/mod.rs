@@ -97,8 +97,11 @@ pub(crate) struct MainView {
     /// Asks them for torrent files, and that while it is open.
     pick_files: files::PickFiles,
     picking_files: Option<Task<()>>,
-    /// Files are dragged over the window that it can take.
-    is_drop_target: bool,
+    /// The files that are dragged over the window, of any kind.
+    dragged: Vec<PathBuf>,
+    /// What a drag of a test has with it: only gpui can put files into one.
+    #[cfg(test)]
+    drags: Option<Vec<PathBuf>>,
     input: Entity<TextInput>,
     /// What the core refused of what was in the field, which is marked for as
     /// long as it holds exactly this.
@@ -283,7 +286,9 @@ impl MainView {
             picking: None,
             pick_files: files::system_picker(),
             picking_files: None,
-            is_drop_target: false,
+            dragged: Vec::new(),
+            #[cfg(test)]
+            drags: None,
             conditions: Arc::default(),
             has_ffmpeg: false,
             input,

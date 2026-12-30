@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    App, Context, DispatchPhase, Div, DragMoveEvent, ExternalPaths, FileDropEvent,
-    PathPromptOptions, Task, canvas, div, prelude::*, px,
+    App, Context, DispatchPhase, Div, DragMoveEvent, ExternalPaths, FileDropEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Task, canvas, div, prelude::*, px,
 };
 
 use super::MainView;
@@ -44,30 +44,26 @@ fn has_torrent<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> bool {
 }
 
 impl MainView {
-    /// Has the window take files from outside, wherever they are let go.
+    /// Has the window take files from outside, wherever they are let go and
+    /// whatever is open: a sheet can come up by itself while they are dragged.
     pub(super) fn takes_files(root: Div, cx: &mut Context<Self>) -> Div {
         root.on_drag_move(
             cx.listener(|this, drag: &DragMoveEvent<ExternalPaths>, _, cx| {
-                let shows = has_torrent(drag.drag(cx).paths());
-                this.show_drop_target(shows, cx);
+                let files = drag.drag(cx).paths();
+                #[cfg(test)]
+                let files = this.drags.as_deref().unwrap_or(files);
+                if this.dragged != files {
+                    this.dragged = files.to_vec();
+                    cx.notify();
+                }
             }),
         )
-        .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
-            this.files_dropped(files.paths().to_vec(), cx);
-        }))
-        .child(leaves(cx))
+        .child(ends_of_drags(cx))
     }
 
-    pub(super) fn show_drop_target(&mut self, shows: bool, cx: &mut Context<Self>) {
-        if self.is_drop_target != shows {
-            self.is_drop_target = shows;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn files_dropped(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.show_drop_target(false, cx);
-        self.add_files(files, cx);
+    /// Files that the window can take are dragged over it.
+    pub(super) fn is_drop_target(&self) -> bool {
+        has_torrent(&self.dragged)
     }
 
     /// Asks for torrent files. While the picker is open there is no second
@@ -126,20 +122,51 @@ impl MainView {
             .border_dashed()
             .border_color(t.accent)
             .child(words);
-        self.is_drop_target.then_some(target)
+        self.is_drop_target().then_some(target)
     }
 }
 
-/// Hears that what was dragged has left the window. Nothing moves in it then,
-/// and no element is told.
-fn leaves(cx: &mut Context<MainView>) -> impl IntoElement {
+/// Hears how a drag of files ends, before any element does. They are let go,
+/// which comes as the release of a mouse button and only to what is under the
+/// pointer, a scrim for one; or they leave the window, and nothing moves in it
+/// then. Should neither be told, the next move of the pointer has no drag.
+fn ends_of_drags(cx: &mut Context<MainView>) -> impl IntoElement {
     let main = cx.weak_entity();
+    let ends = move |are_dropped: bool, cx: &mut App| {
+        let _ = main.update(cx, |this, cx| {
+            if this.dragged.is_empty() {
+                return;
+            }
+            let files = std::mem::take(&mut this.dragged);
+            cx.notify();
+            if are_dropped {
+                this.add_files(files, cx);
+            }
+        });
+    };
     canvas(
         |_, _, _| (),
         move |_, (), window, _| {
-            window.on_mouse_event(move |event: &FileDropEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture && matches!(event, FileDropEvent::Exited) {
-                    let _ = main.update(cx, |this, cx| this.show_drop_target(false, cx));
+            let is_first = |phase| phase == DispatchPhase::Capture;
+            window.on_mouse_event({
+                let ends = ends.clone();
+                move |_: &MouseUpEvent, phase, _, cx| {
+                    if is_first(phase) {
+                        ends(cx.has_active_drag(), cx);
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let ends = ends.clone();
+                move |event: &FileDropEvent, phase, _, cx| {
+                    if is_first(phase) && matches!(event, FileDropEvent::Exited) {
+                        ends(false, cx);
+                    }
+                }
+            });
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, cx| {
+                if is_first(phase) && !cx.has_active_drag() {
+                    ends(false, cx);
                 }
             });
         },

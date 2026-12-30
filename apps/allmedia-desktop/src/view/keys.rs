@@ -241,7 +241,8 @@ impl<E: InteractiveElement> TabPlaceExt for E {}
 impl MainView {
     /// What works anywhere in the window. While a menu or a dialog has the
     /// keyboard, only what is about the window itself is left: the menu bar
-    /// of the system can still be reached with the mouse.
+    /// of the system can still be reached with the mouse. Files can be dropped
+    /// then too: they wait their turn, as links do that come from outside.
     pub(super) fn window_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
         // Closing the window quits, after saving, until there is a tray to
         // stay in.
@@ -252,6 +253,7 @@ impl MainView {
             .on_action(|_: &MinimiseWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen());
+        let root = Self::takes_files(root, cx);
         if self.row_menu.is_some()
             || self.asking.is_some()
             || self.crashed.is_some()
@@ -263,7 +265,6 @@ impl MainView {
         let allows = |command| offers.allow(command);
         let can_toggle = allows(offers.toggle);
         let can_pause_all = offers.can_pause_all || offers.can_resume_all;
-        let root = Self::takes_files(root, cx);
         root.on_action(cx.listener(|this, _: &FocusLink, window, cx| {
             this.focus_link(window, cx);
         }))
