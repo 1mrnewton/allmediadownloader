@@ -3,6 +3,7 @@
 
 use std::{f64::consts::TAU, fs, path::Path};
 
+use allmedia_media::{AudioCodec, Container, StreamDesc};
 use cutlass_aac::{AacDecoder, AacEncoder};
 use cutlass_decode::{ChannelLayout, CodecId, CodecParams, Decoder as _, Output, Pcm};
 use cutlass_encode::{AudioInput, Encoder as _, SideData};
@@ -245,6 +246,10 @@ pub(crate) fn unframed(bytes: &[u8]) -> Vec<((u8, u32, u8), Vec<u8>)> {
     frames
 }
 
+pub(crate) fn mp3() -> StreamDesc {
+    StreamDesc::audio(AudioCodec::Mp3).in_container(Container::Mp3)
+}
+
 /// What an MP3 file holds.
 #[derive(Debug, Clone)]
 pub(crate) struct Mp3 {
@@ -259,6 +264,26 @@ pub(crate) struct Mp3 {
 impl Mp3 {
     pub(crate) fn samples(&self) -> usize {
         self.sound.len() / self.channels
+    }
+
+    /// How many samples there are to be heard, by the header.
+    pub(crate) fn length(path: &Path) -> u64 {
+        let demux = Mp3Demux::open(fs::File::open(path).expect("open")).expect("an MP3");
+        assert!(demux.duration_exact());
+        let trim = demux.streams()[0]
+            .trim
+            .expect("a word on what to leave out");
+        let all = demux.duration().expect("a length");
+        let left_out = trim.encoder_delay + trim.trailing_padding;
+        u64::try_from(all).expect("a length") - u64::from(left_out)
+    }
+
+    /// Its frames as they are in the file.
+    pub(crate) fn frames(path: &Path) -> Vec<Vec<u8>> {
+        let file = fs::File::open(path).expect("open");
+        let mut demux = Mp3Demux::open(file).expect("an MP3");
+        let next = || demux.next_packet().ok().flatten().map(|packet| packet.data);
+        std::iter::from_fn(next).collect()
     }
 
     pub(crate) fn read(path: &Path) -> Self {
