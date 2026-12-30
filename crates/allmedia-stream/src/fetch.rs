@@ -1,43 +1,39 @@
 //! Fetching: every piece of a stream into a folder.
 
 use std::{
+    collections::HashMap,
     io::{self, BufRead},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
 use allmedia_hls::Playlist;
 use allmedia_net::Net;
-use tokio::{
-    fs::{self, File},
-    io::AsyncReadExt,
-    sync::mpsc,
-    task::JoinSet,
-    time::MissedTickBehavior,
-};
+use tokio::{fs::File, io::AsyncReadExt, sync::mpsc, task::JoinSet, time::MissedTickBehavior};
 
 use crate::{
-    Cancel, Decryptor, EncryptedPiece, Limits, PieceError, Progress, ProgressFn, StreamError,
-    StreamRequest, Throttle,
-    answer::{Failure, expect, is_web_page, refused, transport, with_retries},
+    Cancel, Connections, Decryptor, Limits, NoRoom, Progress, ProgressFn, Room, Sizes, StreamError,
+    StreamRequest, Taken, Throttle,
     aside::aside,
     container::{self, Container},
-    disk::{Disk, DiskIdle, PartFile},
+    disk::{Disk, DiskIdle},
     folder::FolderLock,
+    parts::{self, Partial, WORTH_KEEPING, part_name},
     pieces::{self, Layout, Piece},
     playlist,
     request::Sender,
     state::{self, Entry, StateFile},
+    work::{Event, Job, Start, file_size, work},
 };
 
 /// How often progress is reported while bytes arrive and no piece ends.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// How much of two files is compared at a time.
 const COMPARE_BUFFER: usize = 64 * 1024;
+/// The disk is asked about again when the stream turns out to be larger by a
+/// fiftieth and this.
+const ROOM_STEP: u64 = 1024 * 1024;
 
 /// How a fetch behaves. Start from [`FetchOptions::default`] and change
 /// what differs.
@@ -46,10 +42,20 @@ pub struct FetchOptions {
     /// The most pieces downloaded at the same time, and so the most
     /// requests in flight. The default is 6.
     pub parallel: usize,
+    /// Connections this fetch shares with others. Each of its requests waits
+    /// for one, that for the playlist included. Without it, only `parallel`
+    /// counts.
+    pub connections: Option<Connections>,
     /// How many more times a piece is asked for after a try failed. The
     /// default is 3, which makes four tries. This is on top of the client's
     /// own retries of a request that never got an answer.
     pub piece_retries: u32,
+    /// How often what has arrived of a piece that takes long is synced to the
+    /// disk and noted, so that the next fetch goes on from there if the
+    /// process is killed. The default is two seconds. It is done less often on
+    /// a disk that takes long over it, and only for pieces that can be gone on
+    /// with.
+    pub sync_every: Duration,
     /// The wait before the first of those retries. It doubles each time, up
     /// to ten seconds. The default is 250 ms.
     pub retry_delay: Duration,
@@ -65,6 +71,12 @@ pub struct FetchOptions {
     pub cancel: Cancel,
     /// A speed limit shared with other downloads.
     pub throttle: Option<Arc<dyn Throttle>>,
+    /// Asked whether the stream fits on the disk.
+    pub room: Option<Arc<dyn Room>>,
+    /// What the master playlist says about the stream, in bits per second.
+    /// The size is estimated from it until something is measured. A DASH
+    /// manifest says it by itself.
+    pub bandwidth: Option<u64>,
     /// Decrypts streams under ordinary AES-128 encryption. Without one,
     /// such a stream is refused.
     pub decryptor: Option<Arc<dyn Decryptor>>,
@@ -74,15 +86,51 @@ impl Default for FetchOptions {
     fn default() -> Self {
         Self {
             parallel: 6,
+            connections: None,
             piece_retries: 3,
+            sync_every: Duration::from_secs(2),
             retry_delay: Duration::from_millis(250),
             folder_wait: Duration::from_secs(10),
             limits: Limits::default(),
             progress: None,
             cancel: Cancel::new(),
             throttle: None,
+            room: None,
+            bandwidth: None,
             decryptor: None,
         }
+    }
+}
+
+impl FetchOptions {
+    /// Waits for a connection for one request, if they are shared.
+    pub(crate) async fn connection(&self) -> Option<Taken> {
+        match &self.connections {
+            Some(all) => Some(all.take(1).await),
+            None => None,
+        }
+    }
+
+    /// Accounts for bytes that arrived, and waits until they are let through.
+    pub(crate) async fn consume(&self, bytes: u64) {
+        if let Some(throttle) = &self.throttle {
+            throttle.consume(bytes).await;
+        }
+    }
+
+    /// Fetches a text with `read`, in its turn and under the speed limit.
+    /// `size` is how many bytes that brought.
+    pub(crate) async fn metered<T>(
+        &self,
+        read: impl Future<Output = Result<T, StreamError>>,
+        size: impl FnOnce(&T) -> u64,
+    ) -> Result<T, StreamError> {
+        let connection = self.connection().await;
+        self.consume(0).await;
+        let read = read.await?;
+        drop(connection);
+        self.consume(size(&read)).await;
+        Ok(read)
     }
 }
 
@@ -144,10 +192,13 @@ pub struct Fetched {
 /// [`StreamRequest::identity`].
 ///
 /// Nothing partial comes back as success: either every piece is on disk, or
-/// the result is an error and the complete pieces wait in the folder. A fetch
-/// that ends before its first piece is complete leaves nothing: it removes
-/// its own two files again, and the folder too if it was the one to create
-/// it. [`Cancel`] names the two exceptions.
+/// the result is an error and the complete pieces wait in the folder. So does
+/// what there is of the others, if the server sends parts of files and says
+/// by what a file can be known again (a strong `ETag` or a `Last-Modified`):
+/// the next fetch asks for the rest of those alone. A fetch that ends before
+/// its first segment is complete, and with less than half a mebibyte of others,
+/// leaves nothing: it removes its own files again, and the folder too if it was
+/// the one to create it. [`Cancel`] names the two exceptions.
 ///
 /// # Errors
 ///
@@ -161,6 +212,8 @@ pub struct Fetched {
 ///   retries, with the piece's number.
 /// - [`StreamError::Busy`] when another fetch is writing into the folder and
 ///   does not leave it within [`FetchOptions::folder_wait`].
+/// - [`StreamError::NoRoom`] when [`FetchOptions::room`] says that the disk
+///   has no room for the stream.
 /// - [`StreamError::Cancelled`] when [`FetchOptions::cancel`] was used. By
 ///   then all work in the folder has ended, and its lock is given back.
 /// - The errors of fetching and reading a playlist, and of the limits.
@@ -185,7 +238,8 @@ async fn read_playlist(
     request: &StreamRequest,
     options: &FetchOptions,
 ) -> Result<Layout, StreamError> {
-    let loaded = playlist::load(sender, &request.url, &options.limits).await?;
+    let load = playlist::load(sender, &request.url, &options.limits);
+    let loaded = options.metered(load, |loaded| loaded.bytes).await?;
     let Playlist::Media(media) = loaded.playlist else {
         return Err(StreamError::NotMediaPlaylist);
     };
@@ -196,39 +250,41 @@ async fn read_playlist(
     aside(move |_| pieces::layout(media, &limits, can_decrypt, stream.as_deref())).await
 }
 
-/// What a worker tells the task that runs the fetch.
-#[derive(Debug)]
-enum Event {
-    /// A piece is complete under its final name, with this size.
-    Done { index: usize, size: u64 },
-    /// The last piece does not exist, and that is no fault: see
-    /// [`Layout::last_may_be_missing`].
-    Missing,
-    /// The fetch cannot go on.
-    Failed(StreamError),
+/// What a folder holds of a stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// The bytes of the complete pieces, and of the beginnings of others that
+    /// a fetch can go on with.
+    pub bytes: u64,
+    /// How many pieces are complete.
+    pub pieces: usize,
 }
 
-/// What the workers share.
-#[derive(Debug)]
-struct Job {
-    sender: Sender,
-    folder: PathBuf,
-    pieces: Vec<Piece>,
-    /// Indexes into `pieces` that are not on disk yet, in playback order.
-    todo: Vec<usize>,
-    /// The next entry of `todo` nobody has taken.
-    next: AtomicUsize,
-    /// Set when the fetch has failed: no worker takes another piece.
-    stopped: AtomicBool,
-    /// See [`Progress::bytes`].
-    bytes: AtomicU64,
-    limits: Limits,
-    retries: u32,
-    retry_delay: Duration,
-    throttle: Option<Arc<dyn Throttle>>,
-    decryptor: Option<Arc<dyn Decryptor>>,
-    /// See [`Layout::last_may_be_missing`].
-    last_may_be_missing: bool,
+/// Looks up what a fetch into `folder` would find there: also after a crash,
+/// when no fetch was there to say it. It counts if the stream is still the
+/// same, which only a fetch can tell. Changes nothing.
+///
+/// Blocks.
+///
+/// # Errors
+///
+/// When the files that say it cannot be read. A folder without them has
+/// nothing.
+pub fn kept(folder: &Path) -> io::Result<Kept> {
+    let mut kept = Kept::default();
+    let complete = state::load(folder)?;
+    for (name, entry) in &complete {
+        if file_size(&folder.join(name)) == Some(entry.size) {
+            kept.bytes += entry.size;
+            kept.pieces += 1;
+        }
+    }
+    for (name, part) in parts::load(folder)? {
+        if !complete.contains_key(&name) {
+            kept.bytes += part.bytes;
+        }
+    }
+    Ok(kept)
 }
 
 /// Brings the pieces of `layout` into `folder`: what [`fetch`] promises,
@@ -263,6 +319,7 @@ async fn bring(
         discontinuities,
         periods,
         last_may_be_missing,
+        bandwidth,
     } = layout;
 
     // This function's own disk work. The workers get a handle of their own
@@ -279,7 +336,11 @@ async fn bring(
         .await
         .map_err(|error| StreamError::io(folder, error))?;
     let (pieces, prepared) = prepared;
-    let (mut sizes, file) = prepared?;
+    let Prepared {
+        mut sizes,
+        parts,
+        file,
+    } = prepared?;
     let state = StateFile::new(folder, file, own_disk.clone());
 
     let todo: Vec<usize> = (0..pieces.len())
@@ -290,21 +351,31 @@ async fn bring(
     if inits_left == 0 {
         same_inits(&own_disk, folder, &pieces[..inits], &sizes, &options.cancel).await?;
     }
-    let job = Arc::new(Job {
-        sender,
-        folder: folder.to_owned(),
+
+    let seconds = pieces.iter().map(|piece| piece.seconds);
+    let mut estimate = Sizes::new(seconds, bandwidth.or(options.bandwidth));
+    for (index, piece) in pieces.iter().enumerate() {
+        let part = parts.get(&index).map(|part| part.total);
+        let range = piece.range.map(|range| range.length);
+        if let Some(size) = sizes[index].or(part).or(range) {
+            estimate.settle(index, size);
+        }
+    }
+    let start = Start {
         pieces,
         todo,
-        next: AtomicUsize::new(0),
-        stopped: AtomicBool::new(false),
-        bytes: AtomicU64::new(sizes.iter().flatten().sum()),
-        limits: options.limits.clone(),
-        retries: options.piece_retries,
-        retry_delay: options.retry_delay,
-        throttle: options.throttle.clone(),
-        decryptor: options.decryptor.clone(),
+        complete: sizes.iter().flatten().sum(),
+        parts,
+        sizes: estimate,
         last_may_be_missing: last_may_be_missing.is_some(),
-    });
+    };
+    let job = Arc::new(Job::new(sender, folder.to_owned(), options, start));
+    // Asked before the first piece, and before anything in the folder changes.
+    let mut room = RoomCheck::new(options.room.as_deref());
+    if left > 0 {
+        room.look(&job).await?;
+        forget_parts(&own_disk, &job).await?;
+    }
 
     let (events, mut inbox) = mpsc::unbounded_channel();
     let (disk, disk_idle): (Disk, DiskIdle) = Disk::new(lock);
@@ -319,6 +390,8 @@ async fn bring(
         function: options.progress.as_ref(),
         total: job.pieces.len(),
         done: job.pieces.len() - left,
+        kept: sizes.iter().flatten().sum(),
+        is_over: false,
         last: None,
     };
     report.send(&job);
@@ -327,6 +400,10 @@ async fn bring(
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut outcome = Ok(());
     while left > 0 {
+        if let Err(error) = room.look(&job).await {
+            outcome = Err(error);
+            break;
+        }
         tokio::select! {
             biased;
             () = options.cancel.cancelled() => {
@@ -342,8 +419,11 @@ async fn bring(
                         break;
                     }
                     sizes[index] = Some(size);
+                    job.sizes().settle(index, size);
+                    job.unlist(index);
                     left -= 1;
                     report.done += 1;
+                    report.kept += size;
                     report.send(&job);
                     if index < inits {
                         inits_left -= 1;
@@ -357,7 +437,9 @@ async fn bring(
                         }
                     }
                 }
-                Some(Event::Missing) => {
+                Some(Event::Missing { index }) => {
+                    job.sizes().leave_out(index);
+                    job.unlist(index);
                     left -= 1;
                     report.total -= 1;
                     duration = duration.saturating_sub(last_may_be_missing.unwrap_or_default());
@@ -382,9 +464,9 @@ async fn bring(
 
     // Stop what is still running and wait until it has stopped, the work
     // on the blocking pool included, so nothing touches the folder after
-    // this function returns.
-    job.stopped.store(true, Ordering::SeqCst);
-    workers.abort_all();
+    // this function returns. The workers stop by themselves: each has its
+    // piece to put away.
+    job.halt.cancel();
     while let Some(ended) = workers.join_next().await {
         if let Err(error) = ended
             && error.is_panic()
@@ -406,29 +488,33 @@ async fn bring(
                 };
                 if state.record(&piece.name, entry).await.is_ok() {
                     sizes[index] = Some(size);
+                    job.sizes().settle(index, size);
                     report.done += 1;
+                    report.kept += size;
                 }
             }
         }
-        // A temporary file can outlive the worker that was stopped while
-        // creating it. Only pieces that were taken can have one.
-        let taken = job.next.load(Ordering::SeqCst).min(job.todo.len());
-        let left: Vec<PathBuf> = job.todo[..taken]
-            .iter()
-            .filter(|index| sizes[**index].is_none())
-            .map(|index| part_path(&job.folder, &job.pieces[*index]))
-            .collect();
-        let _ = own_disk
-            .run(move || {
-                for path in left {
-                    let _ = std::fs::remove_file(path);
-                }
-                Ok(())
-            })
-            .await;
+        // Not kept open: the file may go.
+        drop(state);
+        let has_segment = sizes[inits..].iter().any(Option::is_some);
+        match put_away(&own_disk, &job, &sizes, has_segment).await {
+            Some(bytes) => report.kept += bytes,
+            None => (report.kept, report.done) = (0, 0),
+        }
+        report.is_over = true;
+        // What is not kept is not there any more.
+        job.bytes.store(report.kept, Ordering::SeqCst);
         report.send(&job);
     }
     outcome?;
+    // Everything on it has its final name by now. If it stays, nothing bears it
+    // out.
+    let _ = own_disk
+        .run({
+            let folder = folder.to_owned();
+            move || parts::remove(&folder)
+        })
+        .await;
 
     // Without the last piece, if it turned out not to exist. Of several
     // initialization sections, all the same, the first stands for all.
@@ -461,6 +547,108 @@ async fn bring(
             .flatten()
             .sum(),
     })
+}
+
+/// Takes the beginnings that are of no use for this stream off the list, and
+/// removes their files.
+async fn forget_parts(disk: &Disk, job: &Arc<Job>) -> Result<(), StreamError> {
+    let job = Arc::clone(job);
+    let folder = job.folder.clone();
+    let failed = |error| StreamError::io(folder.join(parts::FILE_NAME), error);
+    let removed = disk.run(move || {
+        let listed = parts::load(&job.folder)?;
+        let used = job.parts();
+        let used: HashMap<&str, &Partial> = (used.iter())
+            .map(|(index, part)| (job.pieces[*index].name.as_str(), part))
+            .collect();
+        parts::save(&job.folder, used.iter().map(|(name, part)| (*name, *part)))?;
+        for name in listed
+            .keys()
+            .filter(|name| !used.contains_key(name.as_str()))
+        {
+            let _ = std::fs::remove_file(job.folder.join(part_name(name)));
+        }
+        Ok(())
+    });
+    removed.await.map_err(failed)
+}
+
+/// Lists what is there of pieces that are not complete, and removes what is of
+/// no use. Returns how many bytes are kept that way. `None` when there is next
+/// to nothing: then an initialization section goes too.
+async fn put_away(
+    disk: &Disk,
+    job: &Arc<Job>,
+    sizes: &[Option<u64>],
+    has_segment: bool,
+) -> Option<u64> {
+    // A temporary file can be left by a try that failed, or by the work of a
+    // decryptor. Only pieces that were taken can have one.
+    let taken = job.next.load(Ordering::SeqCst).min(job.todo.len());
+    let mut useless: Vec<usize> = (job.todo[..taken].iter().copied())
+        .filter(|index| sizes[*index].is_none())
+        .collect();
+    let parts = std::mem::take(&mut *job.parts());
+    let bytes: u64 = parts.values().map(|part| part.bytes).sum();
+    let job = Arc::clone(job);
+    let is_worth_it = bytes >= WORTH_KEEPING || has_segment;
+    let complete: Vec<usize> = (0..sizes.len()).filter(|i| sizes[*i].is_some()).collect();
+    let kept = disk.run(move || {
+        let list = (parts.iter())
+            .filter(|_| is_worth_it)
+            .map(|(index, part)| (job.pieces[*index].name.as_str(), part));
+        let saved = parts::save(&job.folder, list);
+        let is_kept = is_worth_it && saved.is_ok();
+        if is_kept {
+            useless.retain(|index| !parts.contains_key(index));
+        } else {
+            useless.extend(parts.keys());
+            let _ = parts::remove(&job.folder);
+        }
+        for index in useless {
+            let _ = std::fs::remove_file(job.part_path(index));
+        }
+        if !is_worth_it {
+            // First the file that lists them, so that it never says too much.
+            state::start(&job.folder, std::iter::empty())?;
+            for index in complete {
+                let _ = std::fs::remove_file(job.folder.join(&job.pieces[index].name));
+            }
+            return Ok(None);
+        }
+        Ok(Some(if is_kept { bytes } else { 0 }))
+    });
+    kept.await.unwrap_or(Some(0))
+}
+
+/// Asks whether the disk has room for the stream.
+struct RoomCheck<'a> {
+    room: Option<&'a dyn Room>,
+    /// The size that was asked about last.
+    asked: Option<u64>,
+}
+
+impl<'a> RoomCheck<'a> {
+    fn new(room: Option<&'a dyn Room>) -> Self {
+        Self { room, asked: None }
+    }
+
+    /// Asks the first time, and when the stream is larger than it seemed the
+    /// last time.
+    async fn look(&mut self, job: &Job) -> Result<(), StreamError> {
+        let Some(room) = self.room else {
+            return Ok(());
+        };
+        let there = job.bytes.load(Ordering::SeqCst);
+        let total = job.sizes().estimate().least.max(there);
+        let grown = |asked: u64| total > asked + asked / 50 + ROOM_STEP;
+        if !self.asked.is_none_or(grown) {
+            return Ok(());
+        }
+        self.asked = Some(total);
+        let checked = room.check(total, there).await;
+        checked.map_err(|NoRoom { needed, free }| StreamError::NoRoom { needed, free })
+    }
 }
 
 /// Checks that initialization sections that came from different places are
@@ -517,23 +705,32 @@ fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-/// Finds the pieces an earlier fetch left complete, and starts the state
-/// file with them. Returns the size of each piece that is there, and the
-/// file. Until the new state file is in its place nothing has changed.
+/// What an earlier fetch left.
+struct Prepared {
+    /// The size of each piece that is complete.
+    sizes: Vec<Option<u64>>,
+    /// The beginnings of others, by their index.
+    parts: HashMap<usize, Partial>,
+    /// The new state file.
+    file: std::fs::File,
+}
+
+/// Finds the pieces an earlier fetch left complete or began, and starts the
+/// state file with the complete ones. Until the new state file is in its
+/// place nothing has changed.
 ///
 /// Blocks: call it through [`Disk::run`].
-fn prepare(
-    folder: &Path,
-    pieces: &[Piece],
-    cancel: &Cancel,
-) -> Result<(Vec<Option<u64>>, std::fs::File), StreamError> {
+fn prepare(folder: &Path, pieces: &[Piece], cancel: &Cancel) -> Result<Prepared, StreamError> {
     let failed = |error| StreamError::io(folder.join(state::FILE_NAME), error);
     let saved = state::load(folder).map_err(failed)?;
+    // They cost no more than a few bytes that come twice.
+    let mut begun = parts::load(folder).unwrap_or_default();
+    let mut parts = HashMap::new();
 
     // A piece is taken as complete only if the state file says so for this
     // very piece and its file is there with exactly the recorded size.
     let mut sizes: Vec<Option<u64>> = Vec::with_capacity(pieces.len());
-    for piece in pieces {
+    for (index, piece) in pieces.iter().enumerate() {
         // A long stream on a slow disk takes a while here.
         if cancel.is_cancelled() {
             return Err(StreamError::Cancelled);
@@ -543,6 +740,15 @@ fn prepare(
             .filter(|entry| entry.identity == piece.identity)
             .filter(|entry| file_size(&folder.join(&piece.name)) == Some(entry.size));
         sizes.push(recorded.map(|entry| entry.size));
+        let fits = |part: &Partial| {
+            let length = piece.range.map(|range| range.length);
+            part.identity == piece.identity && length.is_none_or(|length| length == part.total)
+        };
+        if recorded.is_none()
+            && let Some(part) = begun.remove(&piece.name).filter(fits)
+        {
+            parts.insert(index, part);
+        }
     }
     let kept = pieces.iter().zip(&sizes).filter_map(|(piece, size)| {
         let entry = Entry {
@@ -552,7 +758,7 @@ fn prepare(
         Some((piece.name.as_str(), entry))
     });
     let file = state::start(folder, kept).map_err(failed)?;
-    Ok((sizes, file))
+    Ok(Prepared { sizes, parts, file })
 }
 
 /// Whether an earlier fetch left complete pieces in `folder` that are none of
@@ -579,6 +785,9 @@ struct Report<'a> {
     function: Option<&'a ProgressFn>,
     total: usize,
     done: usize,
+    /// The bytes of the complete pieces; at the end, all that is kept.
+    kept: u64,
+    is_over: bool,
     last: Option<Progress>,
 }
 
@@ -587,212 +796,23 @@ impl Report<'_> {
         let Some(function) = self.function else {
             return;
         };
+        let bytes = job.bytes.load(Ordering::SeqCst);
+        let estimate = job.sizes().estimate();
+        let listed = if self.is_over { 0 } else { job.listed_bytes() };
         let progress = Progress {
             pieces_done: self.done,
             pieces_total: self.total,
-            bytes: job.bytes.load(Ordering::SeqCst),
+            bytes,
+            kept: self.kept + listed,
+            total: estimate.total.map(|total| total.max(bytes)),
+            estimated: estimate.estimated,
+            active: job.active.load(Ordering::SeqCst),
         };
         if self.last != Some(progress) {
             self.last = Some(progress);
             function.call(progress);
         }
     }
-}
-
-/// One worker: takes the next piece nobody has taken until none is left.
-async fn work(job: Arc<Job>, events: mpsc::UnboundedSender<Event>, disk: Disk) {
-    while !job.stopped.load(Ordering::SeqCst) {
-        let taken = job.next.fetch_add(1, Ordering::SeqCst);
-        let Some(&index) = job.todo.get(taken) else {
-            return;
-        };
-        if let Err(error) = fetch_piece(&job, index, &events, &disk).await {
-            job.stopped.store(true, Ordering::SeqCst);
-            let _ = events.send(Event::Failed(error));
-            return;
-        }
-    }
-}
-
-/// Brings the piece at `index` to disk under its final name, trying again
-/// as often as the options allow. The piece is announced on `events` the
-/// moment it has its name.
-async fn fetch_piece(
-    job: &Arc<Job>,
-    index: usize,
-    events: &mpsc::UnboundedSender<Event>,
-    disk: &Disk,
-) -> Result<(), StreamError> {
-    let id = job.pieces[index].id;
-    let brought = with_retries(id, job.retries, job.retry_delay, || {
-        try_piece(job, index, events, disk)
-    });
-    match brought.await {
-        Err(StreamError::Piece {
-            cause: PieceError::Status(404),
-            ..
-        }) if job.last_may_be_missing && index + 1 == job.pieces.len() => {
-            let _ = events.send(Event::Missing);
-            Ok(())
-        }
-        result => result,
-    }
-}
-
-/// Where a piece is written until it is complete.
-fn part_path(folder: &Path, piece: &Piece) -> PathBuf {
-    folder.join(format!("{}.part", piece.name))
-}
-
-/// One try: the request, the body into the temporary file, the checks, the
-/// rename.
-async fn try_piece(
-    job: &Arc<Job>,
-    index: usize,
-    events: &mpsc::UnboundedSender<Event>,
-    disk: &Disk,
-) -> Result<(), Failure> {
-    let piece = &job.pieces[index];
-    let request = job.sender.piece(&piece.url, piece.range);
-    let mut response = match job.sender.send(request).await {
-        Ok(response) => response,
-        Err(error) => return Err(refused(piece.id, error)),
-    };
-    if piece.refuse_page && is_web_page(&response) {
-        return Err(Failure::Final(PieceError::WebPage));
-    }
-    let expected = expect(piece.range, &response, job.limits.max_piece_bytes)?;
-
-    let part = part_path(&job.folder, piece);
-    let failed = |error: io::Error| Failure::Stop(StreamError::io(&part, error));
-    let mut file = PartFile::create(part.clone(), disk).await.map_err(failed)?;
-    let mut counted = Counted::new(&job.bytes);
-
-    loop {
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => return Err(Failure::Retry(transport(error))),
-        };
-        let bytes = chunk.len() as u64;
-        // Checked before the chunk is written: the file never holds more
-        // than the piece may have.
-        if counted.bytes + bytes > expected.most {
-            return Err(Failure::Final(PieceError::TooLarge {
-                limit: expected.most,
-            }));
-        }
-        let total = counted.add(bytes);
-        if let Some(limit) = job.limits.max_total_bytes
-            && total > limit
-        {
-            return Err(Failure::Stop(StreamError::TooLarge { piece: None, limit }));
-        }
-        if let Some(throttle) = &job.throttle {
-            throttle.consume(bytes).await;
-        }
-        file.write(&chunk).await.map_err(failed)?;
-    }
-    // The answer is read to its end: the host slot is free for the next
-    // piece while this one is finished on disk.
-    drop(response);
-
-    // No piece of a stream is empty. An answer without a byte is a server
-    // that had nothing to give this time, whatever its headers said.
-    if counted.bytes == 0 {
-        return Err(Failure::Retry(PieceError::Empty));
-    }
-    if let Some(exact) = expected.exact
-        && counted.bytes != exact
-    {
-        return Err(Failure::Retry(PieceError::Short {
-            expected: exact,
-            received: counted.bytes,
-        }));
-    }
-    // On disk before the piece gets its final name: a name the state file
-    // lists never stands for bytes that were still on their way.
-    file.close().await.map_err(failed)?;
-
-    let mut size = counted.bytes;
-    if let (Some(key), Some(decryptor)) = (&piece.key, &job.decryptor) {
-        let encrypted = EncryptedPiece {
-            piece: piece.id,
-            path: file.path(),
-            key_uri: &key.uri,
-            iv: key.iv,
-            sequence: key.sequence,
-        };
-        decryptor
-            .decrypt(encrypted)
-            .await
-            .map_err(|error| Failure::Final(PieceError::Decrypt(error)))?;
-        size = fs::metadata(file.path()).await.map_err(failed)?.len();
-    }
-
-    // The rename, the count and the announcement are one step on the
-    // blocking pool: a fetch that is stopped right here still learns of
-    // the piece if it got its name, and never if it did not.
-    let received = counted.hand_over();
-    let settle = {
-        let job = Arc::clone(job);
-        let events = events.clone();
-        move |renamed: &io::Result<()>| {
-            if renamed.is_ok() {
-                job.bytes.fetch_add(size, Ordering::SeqCst);
-                let _ = events.send(Event::Done { index, size });
-            }
-            job.bytes.fetch_sub(received, Ordering::SeqCst);
-        }
-    };
-    file.rename(job.folder.join(&piece.name), settle)
-        .await
-        .map_err(failed)
-}
-
-/// The bytes of one try, counted into the fetch's total as they arrive and
-/// taken out again if the try does not end with a complete piece.
-struct Counted<'a> {
-    total: &'a AtomicU64,
-    bytes: u64,
-    kept: bool,
-}
-
-impl<'a> Counted<'a> {
-    fn new(total: &'a AtomicU64) -> Self {
-        Self {
-            total,
-            bytes: 0,
-            kept: false,
-        }
-    }
-
-    /// Counts `bytes` more and returns the fetch's new total.
-    fn add(&mut self, bytes: u64) -> u64 {
-        self.bytes += bytes;
-        self.total.fetch_add(bytes, Ordering::SeqCst) + bytes
-    }
-
-    /// Ends the counting here without taking the bytes out, and returns
-    /// how many there were. Whoever calls this settles the total.
-    fn hand_over(mut self) -> u64 {
-        self.kept = true;
-        self.bytes
-    }
-}
-
-impl Drop for Counted<'_> {
-    fn drop(&mut self) {
-        if !self.kept {
-            self.total.fetch_sub(self.bytes, Ordering::SeqCst);
-        }
-    }
-}
-
-/// The size of the file at `path`, if there is a file.
-fn file_size(path: &Path) -> Option<u64> {
-    let metadata = std::fs::metadata(path).ok()?;
-    metadata.is_file().then_some(metadata.len())
 }
 
 /// The first bytes of a piece, for telling what it is.
@@ -803,28 +823,4 @@ async fn read_head(path: &Path) -> io::Result<Vec<u8>> {
         .read_to_end(&mut head)
         .await?;
     Ok(head)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_try_gives_its_bytes_back_and_a_complete_one_is_handed_over() {
-        let total = AtomicU64::new(1000);
-        {
-            let mut failed = Counted::new(&total);
-            assert_eq!(failed.add(300), 1300);
-            assert_eq!(failed.add(50), 1350);
-        }
-        assert_eq!(total.load(Ordering::SeqCst), 1000);
-
-        let mut complete = Counted::new(&total);
-        complete.add(320);
-        assert_eq!(complete.hand_over(), 320);
-        // Decrypted on the way: 16 bytes of padding are gone.
-        total.fetch_add(304, Ordering::SeqCst);
-        total.fetch_sub(320, Ordering::SeqCst);
-        assert_eq!(total.load(Ordering::SeqCst), 1304);
-    }
 }

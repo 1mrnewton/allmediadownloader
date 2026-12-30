@@ -22,6 +22,8 @@ pub(crate) struct Loaded {
     /// The address after redirects. Every link in `playlist` is resolved
     /// against it.
     pub(crate) url: Url,
+    /// How long its text is.
+    pub(crate) bytes: u64,
 }
 
 /// The text of a playlist or a manifest, as it came.
@@ -34,6 +36,11 @@ pub(crate) struct Answer {
 }
 
 impl Answer {
+    /// How many bytes came.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.body.len() as u64
+    }
+
     /// A playlist as text. Those are in UTF-8, whatever the server says. The
     /// bytes and a text made from them are never both kept.
     fn into_playlist(self) -> String {
@@ -193,7 +200,7 @@ pub(crate) async fn load(
 }
 
 fn parse(answer: Answer, limits: &Limits, wanted: &Wanted) -> Result<Loaded, StreamError> {
-    let url = answer.url.clone();
+    let (url, bytes) = (answer.url.clone(), answer.bytes());
     let text = answer.into_playlist();
     estimate::resolved_bytes(&text, &url, limits, wanted)?;
     let parser_limits = allmedia_hls::Limits {
@@ -205,7 +212,11 @@ fn parse(answer: Answer, limits: &Limits, wanted: &Wanted) -> Result<Loaded, Str
             HlsError::TooManySegments { limit } => StreamError::TooManySegments { limit },
             other => StreamError::Playlist(other),
         })?;
-    Ok(Loaded { playlist, url })
+    Ok(Loaded {
+        playlist,
+        url,
+        bytes,
+    })
 }
 
 #[cfg(test)]

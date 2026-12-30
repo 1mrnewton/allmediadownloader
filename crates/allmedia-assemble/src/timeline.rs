@@ -24,6 +24,10 @@
 //! often the end of a sound, which has a few samples more than the picture
 //! needs. When a segment begins before the cut and runs on past it, the
 //! stream is refused.
+//!
+//! A track that is saved alone has nothing to be out of step with. Its pieces
+//! are left to a media backend, and it is never refused; but what lies past a
+//! cut is left out of it too, or it would play longer than the stream does.
 
 use std::{
     collections::HashMap,
@@ -78,7 +82,8 @@ pub(crate) fn lay_out(
     mut progress: impl FnMut(f32) -> bool,
 ) -> Result<Vec<Ready>, Refused> {
     let mut parts: Vec<Ready> = parts.into_iter().map(lone_file).collect();
-    if parts.len() < 2 {
+    if let [only] = parts.as_mut_slice() {
+        cut_to_length(only);
         return Ok(parts);
     }
     let all_periods: Vec<&[Period]> = parts
@@ -223,6 +228,31 @@ fn lone_file(part: Ready) -> Ready {
     }
 }
 
+/// Takes the segments that lie past the end of their period out of a track
+/// that is saved alone. One whose times can't be read stays as it is.
+fn cut_to_length(part: &mut Ready) {
+    let past = match Times::of(part) {
+        Ok(Some(times)) => times.past,
+        _ => return,
+    };
+    let Ready::Stream { pieces, .. } = part else {
+        return;
+    };
+    for period in &mut pieces.periods {
+        period.first -= past.partition_point(|index| *index < period.first);
+    }
+    let mut index = 0;
+    pieces.segments.retain(|segment| {
+        let stays = past.binary_search(&index).is_err();
+        index += 1;
+        if !stays {
+            let bytes = std::fs::metadata(segment).map_or(0, |file| file.len());
+            pieces.bytes = pieces.bytes.saturating_sub(bytes);
+        }
+        stays
+    });
+}
+
 fn are_cut_alike(one: &[Period], other: &[Period]) -> bool {
     let close = |(one, other): (&Period, &Period)| match (one.start, other.start) {
         (Some(one), Some(other)) => (one - other).abs() <= CLOSE,
@@ -237,6 +267,8 @@ struct Times<'a> {
     /// Each segment that plays, with what is to be added to its times, in
     /// seconds.
     segments: Vec<(&'a Path, f64)>,
+    /// The places of those that don't: they begin after their period.
+    past: Vec<usize>,
     tracks: HashMap<u32, Track>,
     /// The earliest time in the whole stream, in seconds. `None` when the
     /// pieces don't tell, when they start again where the manifest has no
@@ -263,6 +295,7 @@ impl<'a> Times<'a> {
         let mut times = Self {
             init: pieces.init.as_deref(),
             segments: Vec::with_capacity(pieces.segments.len()),
+            past: Vec::new(),
             tracks,
             earliest: None,
             room: f64::INFINITY,
@@ -273,6 +306,8 @@ impl<'a> Times<'a> {
         let mut is_known = true;
         let mut earliest = f64::INFINITY;
         let mut before = HashMap::new();
+        // Whether the period has begun before its end. One that has not is on
+        // another clock than the manifest says, and nothing can be told of it.
         let mut has_begun = false;
         for (number, segment) in pieces.segments.iter().enumerate() {
             while let Some(period) = periods.next_if(|period| period.first <= number) {
@@ -281,17 +316,19 @@ impl<'a> Times<'a> {
             }
             let found = fragments(segment, &mut times.tracks)?;
             is_known &= shift.is_some() && !found.is_empty();
-            let shift = shift.unwrap_or_default();
-            // If nothing of a period were left, its clock would be wrong.
-            let cut = periods.peek().and_then(|next| next.start);
+            let cut = (periods.peek().and_then(|next| next.start))
+                .zip(shift)
+                .map(|(cut, shift)| cut - shift - ROUNDED);
             let is_past = |fragment: &Fragment| {
-                (fragment.seconds().zip(cut))
-                    .is_some_and(|(time, cut)| time + shift >= cut - ROUNDED)
+                (fragment.seconds().zip(cut)).is_some_and(|(time, cut)| time >= cut)
             };
-            if has_begun && !found.is_empty() && found.iter().all(is_past) {
+            let shift = shift.unwrap_or_default();
+            if found.is_empty() || !found.iter().all(is_past) {
+                has_begun = true;
+            } else if has_begun {
+                times.past.push(number);
                 continue;
             }
-            has_begun = true;
             for fragment in found {
                 let Some((time, room)) = fragment.seconds().zip(fragment.room()) else {
                     is_known = false;
@@ -1015,6 +1052,44 @@ mod tests {
         let audio = track("a", sound(), &[5000, 6000, 7000, 0]);
         let refused = lay_out(vec![video, audio], |_| true);
         assert!(matches!(refused, Err(Refused::OutOfStep(1))), "{refused:?}");
+    }
+
+    #[test]
+    fn a_track_that_is_saved_alone_is_cut_to_its_periods_too() {
+        let home = Home::new("alone");
+        let track = |starts: &[u64], periods: &[_]| {
+            let segments: Vec<_> = (starts.iter())
+                .map(|start| segment(1, *start, true))
+                .collect();
+            home.track("v", picture(), (Some(init(1, 1000)), &segments), periods)
+        };
+        // Two periods of five seconds. The first lists three seconds more.
+        let starts = [0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 0, 1000, 2000];
+        let whole = track(&starts, &[(0, 0.0, 0.0), (8, 5.0, 5.0)]);
+        let laid = lay_out(vec![whole.clone()], |_| true).expect("nothing to refuse");
+        let (Some(before), Some(after)) = (whole.pieces(), laid[0].pieces()) else {
+            panic!("not left to a backend: {laid:?}");
+        };
+        let stay = [&before.segments[..5], &before.segments[8..]].concat();
+        assert_eq!(after.segments, stay);
+        assert_eq!(after.periods[1].first, 5);
+        let segment = segment(1, 0, true).len() as u64;
+        assert_eq!(after.bytes, before.bytes - 3 * segment);
+
+        // Nothing is left out where nothing can be told: on another clock than
+        // the manifest says, without a clock, and in a stream of one period.
+        let mut unsaid = whole.clone();
+        if let Ready::Stream { pieces, .. } = &mut unsaid {
+            pieces.periods[0].shift = None;
+        }
+        for (as_it_is, name) in [
+            (track(&starts, &[(0, 0.0, 50.0), (8, 5.0, 5.0)]), "far off"),
+            (unsaid, "unsaid"),
+            (track(&starts, &[(0, 0.0, 0.0)]), "one period"),
+        ] {
+            let laid = lay_out(vec![as_it_is.clone()], |_| true).expect("nothing to refuse");
+            assert_eq!(laid, [as_it_is], "{name}");
+        }
     }
 
     #[test]

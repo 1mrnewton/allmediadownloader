@@ -1,10 +1,15 @@
 //! What is kept between two starts.
 
+use std::path::Path;
+
 use allmedia_engine::{RangeProgress, ResumeState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::progress::{PartProgress, end_to_end};
+use crate::{
+    folder, pieces,
+    progress::{PartProgress, end_to_end},
+};
 
 /// The format of the record, and of the work folder it describes. Raised
 /// when either changes in a way older code can't read.
@@ -67,6 +72,10 @@ pub(crate) struct StreamProgress {
     pub(crate) bytes: u64,
     pub(crate) pieces: usize,
     pub(crate) pieces_total: usize,
+    /// The estimated size of the whole. Not in the records of older
+    /// versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) total: Option<u64>,
 }
 
 impl Saved {
@@ -103,16 +112,105 @@ impl ResumeRecord {
         parts.iter().map(|part| part.saved.downloaded()).sum()
     }
 
-    /// What was there of each range when the record was made, as
-    /// [`Progress::ranges`](crate::Progress::ranges) tells it of an assembly
-    /// that runs.
-    pub fn ranges(&self) -> Option<Vec<RangeProgress>> {
+    /// The size of all parts together when the record was made, and whether
+    /// that was an estimate: as [`Progress`](crate::Progress) has it.
+    pub fn total(&self) -> Option<(u64, bool)> {
+        let all = self.resting()?;
+        let total = all.iter().map(|part| part.total).sum::<Option<u64>>()?;
+        Some((total, all.iter().any(|part| part.estimated)))
+    }
+
+    fn resting(&self) -> Option<Vec<PartProgress>> {
         let progress = |part: &PartRecord| {
             let is_stream = part.shape.starts_with(STREAM);
             PartProgress::resting(&part.saved, is_stream)
         };
-        let parts: Vec<_> = self.parts.as_ref()?.iter().map(progress).collect();
-        end_to_end(&parts)
+        Some(self.parts.as_ref()?.iter().map(progress).collect())
+    }
+
+    /// What was there of each range when the record was made, as
+    /// [`Progress::ranges`](crate::Progress::ranges) tells it of an assembly
+    /// that runs.
+    pub fn ranges(&self) -> Option<Vec<RangeProgress>> {
+        end_to_end(&self.resting()?)
+    }
+}
+
+/// The record of an assembly that was cut off, brought up to what its work
+/// folder holds.
+///
+/// An app stores the record now and then, so what it has after it was killed
+/// is a little old, or nothing at all, and the stream's pieces are on disk all
+/// the same. This looks them up: for showing the right numbers, and for
+/// [`Assembler::start`](crate::Assembler::start). `stored` is the record there
+/// is. Of a file only that tells how far it is. `None` when there is neither a
+/// record nor anything in the folder. Changes nothing.
+///
+/// Blocks.
+pub fn recover(work: &Path, stored: Option<ResumeRecord>) -> Option<ResumeRecord> {
+    let noted = folder::shapes(work);
+    let parts = match (stored, noted) {
+        (Some(record), Some(shapes)) => match record.into_parts(&shapes) {
+            Some(parts) => parts,
+            None => untouched(shapes),
+        },
+        // A folder of a version that left no word on its parts.
+        (Some(record), None) => record.parts?,
+        (None, Some(shapes)) => untouched(shapes),
+        (None, None) => return None,
+    };
+    let look = |(index, part): (usize, PartRecord)| {
+        let is_stream = part.shape.starts_with(STREAM);
+        PartRecord {
+            saved: on_disk(work, index, is_stream, part.saved),
+            shape: part.shape,
+        }
+    };
+    Some(ResumeRecord::new(
+        parts.into_iter().enumerate().map(look).collect(),
+    ))
+}
+
+fn untouched(shapes: Vec<String>) -> Vec<PartRecord> {
+    let nothing = |shape| PartRecord {
+        shape,
+        saved: Saved::Nothing,
+    };
+    shapes.into_iter().map(nothing).collect()
+}
+
+/// What the record says about a part, checked against the work folder.
+/// Blocks.
+pub(crate) fn on_disk(work: &Path, index: usize, is_stream: bool, saved: Saved) -> Saved {
+    if is_stream {
+        // The folder knows better: the record can be older than the last
+        // piece.
+        let path = folder::stream(work, index);
+        if let Some(pieces) = pieces::load(&path) {
+            return Saved::Complete {
+                bytes: pieces.bytes,
+            };
+        }
+        let kept = allmedia_stream::kept(&path).unwrap_or_default();
+        let known = match saved {
+            Saved::Stream(now) => now,
+            _ if kept.bytes == 0 => return Saved::Nothing,
+            _ => StreamProgress::default(),
+        };
+        return Saved::Stream(StreamProgress {
+            bytes: kept.bytes,
+            pieces: kept.pieces,
+            ..known
+        });
+    }
+    let there = folder::size_of(&folder::file(work, index));
+    match saved {
+        Saved::Complete { bytes } if there != Some(bytes) => Saved::Nothing,
+        // The engine gives a file this name only when all of it is there.
+        // The record is older than that.
+        Saved::File(state) if there == Some(state.total) => Saved::Complete { bytes: state.total },
+        Saved::Stream(_) => Saved::Nothing,
+        saved => saved,
     }
 }
 
@@ -171,6 +269,7 @@ mod tests {
                     bytes: 50,
                     pieces: 2,
                     pieces_total: 9,
+                    total: None,
                 }),
             ),
             part("file AAC", Saved::Complete { bytes: 7 }),
@@ -183,6 +282,8 @@ mod tests {
         let read: ResumeRecord = serde_json::from_str(&text).expect("a record");
         assert_eq!(read, record());
         assert_eq!(read.downloaded(), 357);
+        // Without a word on it, the pieces that are there tell.
+        assert_eq!(read.total(), Some((1000 + 225 + 7, true)));
         let shapes = ["file H.264", "stream AAC", "file AAC"].map(String::from);
         assert!(read.clone().into_parts(&shapes).is_some());
         // Other parts: the record is not about them.

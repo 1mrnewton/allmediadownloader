@@ -458,6 +458,7 @@ impl Actor {
         // The app was cut off right after these were complete, with that
         // stored or not.
         actor.complete_placed().await;
+        actor.recover_parts().await;
         for id in actor.order.clone() {
             actor.drop_work(id).await;
         }

@@ -542,10 +542,124 @@ async fn a_dash_download_that_was_killed_is_gone_on_with() {
     let asked = |file: &str| server.state.requests_to(&format!("/film/{file}")).len();
     let pieces = ["init-0.m4s", "0-1.m4s", "0-3.m4s", "init-2.m4s", "2-5.m4s"];
     let before = pieces.map(asked);
-    sandbox.run(&["get", &link]).ok();
+    let ran = sandbox.run(&["get", &link]).ok();
+    assert!(!ran.err.contains("can't be used"), "{}", ran.err);
     assert_eq!(pieces.map(asked), before, "only what was missing");
     assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
     assert_eq!(sandbox.files(""), ["out/Bars.mp4"]);
+}
+
+/// Every path of the stream on [`dash_page`] that a run asks for, but for the
+/// manifest and the picture nobody takes.
+const FILM: [&str; 11] = [
+    "init-0.m4s",
+    "0-1.m4s",
+    "0-2.m4s",
+    "0-3.m4s",
+    "0-4.m4s",
+    "init-2.m4s",
+    "2-1.m4s",
+    "2-2.m4s",
+    "2-3.m4s",
+    "2-4.m4s",
+    "2-5.m4s",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_has_no_more_connections_than_asked_for() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-connections");
+    let gates = FILM.map(|name| server.hold(&format!("/film/{name}"), 0));
+    let child = sandbox.command(&["get", &link, "-c", "2"]).spawn().unwrap();
+    // What is asked for stands still at the server, so what it holds is what
+    // is open there.
+    for index in 0..gates.len() {
+        let open = || gates[index..].iter().map(|gate| gate.held()).sum::<usize>();
+        let last = gates.len() - index == 1;
+        until("requests", || {
+            assert!(open() <= 2, "{}", open());
+            open() == 2 || last && open() == 1
+        })
+        .await;
+        gates[index].open();
+    }
+    finish(child).ok();
+    assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playlist_has_no_more_connections_than_asked_for() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let [map, piece] = hls_pieces("h264.frag.mp4");
+    server.add_body("/v/map.mp4", map, "\"map\"");
+    let mut list = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:9\n\
+        #EXT-X-MAP:URI=\"map.mp4\"\n"
+        .to_owned();
+    let paths: Vec<String> = (0..8).map(|index| format!("/v/{index}.m4s")).collect();
+    for path in &paths {
+        server.add_body(path, piece.clone(), "\"piece\"");
+        list.push_str(&format!("#EXTINF:9,\n{path}\n"));
+    }
+    list.push_str("#EXT-X-ENDLIST\n");
+    server.add_body("/v/list.m3u8", list.into_bytes(), "\"list\"");
+    let link = server.url_for("/v/list.m3u8").to_string();
+
+    let sandbox = Sandbox::new("hls-connections");
+    let gates: Vec<_> = paths.iter().map(|path| server.hold(path, 0)).collect();
+    let child = sandbox.command(&["get", &link, "-c", "2"]).spawn().unwrap();
+    for index in 0..gates.len() {
+        let open = || gates[index..].iter().map(|gate| gate.held()).sum::<usize>();
+        let last = gates.len() - index == 1;
+        until("requests", || {
+            assert!(open() <= 2, "{}", open());
+            open() == 2 || last && open() == 1
+        })
+        .await;
+        gates[index].open();
+    }
+    finish(child).ok();
+}
+
+/// Stops `amd get` once `is_time`, and looks at what is left.
+#[cfg(unix)]
+async fn is_stopped_with_nothing(sandbox: &Sandbox, link: &str, is_time: impl Fn() -> bool) {
+    let child = sandbox.command(&["get", link]).spawn().unwrap();
+    until("requests", is_time).await;
+    assert_ne!(sandbox.files("out"), [""; 0]);
+    interrupt(&child);
+    let ran = finish(child);
+    assert_ne!(ran.code, Some(0));
+    assert!(ran.err.contains("Nothing could be kept"), "{}", ran.err);
+    let mut left = std::fs::read_dir(sandbox.path("out")).unwrap();
+    assert!(left.next().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_is_stopped_before_its_first_piece_leaves_nothing() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-nothing");
+    let gates = FILM.map(|name| server.hold(&format!("/film/{name}"), 0));
+    let asked = || gates.iter().any(|gate| gate.held() > 0);
+    is_stopped_with_nothing(&sandbox, &link, asked).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_has_no_more_than_its_first_boxes_leaves_nothing() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-boxes");
+    let segments = FILM.iter().filter(|name| !name.starts_with("init"));
+    let gates: Vec<_> = segments
+        .map(|name| server.hold(&format!("/film/{name}"), 0))
+        .collect();
+    // Each of the two parts is saved in a folder of its own.
+    let has_boxes = || {
+        let files = sandbox.files("out");
+        let boxes = files.iter().filter(|file| file.ends_with("/init.m4s"));
+        boxes.count() == 2 && gates.iter().any(|gate| gate.held() > 0)
+    };
+    is_stopped_with_nothing(&sandbox, &link, has_boxes).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

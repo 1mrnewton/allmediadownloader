@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use crate::{
     Phase, Progress, ResumeRecord,
-    progress::{self, PartProgress},
+    progress::{self, PartProgress, Steady},
     record::{PartRecord, Saved, StreamProgress},
 };
 
@@ -29,6 +29,7 @@ struct State {
     phase: Phase,
     finished: Option<f32>,
     parts: Vec<PartState>,
+    steady: Steady,
 }
 
 #[derive(Debug)]
@@ -45,10 +46,17 @@ struct PartState {
 #[derive(Debug)]
 pub(crate) enum Live {
     File(DownloadControl),
+    /// A file whose size is known and which waits for its connections.
+    Waiting {
+        total: Option<u64>,
+    },
     Stream {
         now: StreamProgress,
-        /// The most pieces that are fetched at the same time.
-        parallel: usize,
+        /// See [`allmedia_stream::Progress::kept`].
+        kept: u64,
+        estimated: bool,
+        /// Pieces that are on their way.
+        active: usize,
     },
 }
 
@@ -61,8 +69,12 @@ impl PartState {
                 // The engine is still asking the server what the file is.
                 // What was there before is there still.
                 .map_or_else(|| self.saved.clone(), Saved::File),
-            Some(Live::Stream { now, .. }) => Saved::Stream(*now),
-            None => self.saved.clone(),
+            // Only what a run after a crash would find.
+            Some(Live::Stream { now, kept, .. }) => Saved::Stream(StreamProgress {
+                bytes: *kept,
+                ..*now
+            }),
+            Some(Live::Waiting { .. }) | None => self.saved.clone(),
         }
     }
 
@@ -74,10 +86,22 @@ impl PartState {
                 return PartProgress::file(now.downloaded, now.total, ranges, now.connections);
             }
         }
-        if let Some(Live::Stream { now, parallel }) = &self.live {
-            return PartProgress::stream(*now, *parallel);
+        if let Some(Live::Stream {
+            now,
+            active,
+            estimated,
+            ..
+        }) = &self.live
+        {
+            return PartProgress::stream(*now, *active, *estimated);
         }
-        PartProgress::resting(&self.saved, self.is_stream)
+        let resting = PartProgress::resting(&self.saved, self.is_stream);
+        match &self.live {
+            Some(Live::Waiting { total }) if resting.total.is_none() => {
+                PartProgress::file(0, *total, None, 0)
+            }
+            _ => resting,
+        }
     }
 }
 
@@ -98,6 +122,7 @@ impl Shared {
                 phase: Phase::Downloading,
                 finished: None,
                 parts,
+                steady: Steady::default(),
             }),
             paused: watch::Sender::new(false),
             halted: watch::Sender::new(false),
@@ -183,9 +208,21 @@ impl Shared {
     }
 
     pub(crate) fn progress(&self) -> Progress {
-        let state = self.state();
+        let mut state = self.state();
         let parts: Vec<PartProgress> = state.parts.iter().map(PartState::progress).collect();
-        progress::sum(&parts, state.phase, state.finished)
+        let mut all = progress::sum(&parts, state.phase, state.finished);
+        state.steady.hold(&mut all);
+        all
+    }
+
+    /// The size of a part, the bytes of it that are there, and whether it is
+    /// a stream. A stream that is not complete tells its size itself.
+    pub(crate) fn size(&self, index: usize) -> (Option<u64>, u64, bool) {
+        let part = &self.state().parts[index];
+        let now = part.progress();
+        let is_known = !part.is_stream || part.saved.is_complete();
+        let total = now.total.filter(|_| is_known);
+        (total, now.downloaded, part.is_stream)
     }
 
     /// See [`DownloadControl::awaits_disk`]: every part that moves does.

@@ -278,7 +278,7 @@ impl Saved {
         }
     }
 
-    /// The size of the whole download, if this says so.
+    /// The size of the whole download, if this says so for certain.
     pub(crate) fn total(&self) -> Option<u64> {
         match self {
             Self::File(state) => Some(state.total),

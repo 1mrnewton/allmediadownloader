@@ -8,7 +8,7 @@ use url::{Position, Url};
 use crate::{Limits, PeriodTimes, PieceId, StreamError, request::is_http};
 
 /// One file to bring to disk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Piece {
     pub(crate) id: PieceId,
     pub(crate) url: Url,
@@ -22,6 +22,9 @@ pub(crate) struct Piece {
     pub(crate) identity: u64,
     /// What the piece is encrypted with, when it is.
     pub(crate) key: Option<PieceKey>,
+    /// How long it plays, in seconds, when the playlist says. Zero for an
+    /// initialization section.
+    pub(crate) seconds: Option<f64>,
     /// Whether an answer that calls itself a web page is refused. Some
     /// servers give their segments that type on purpose, so this is only for
     /// a link that may lead to a folder.
@@ -59,6 +62,8 @@ pub(crate) struct Layout {
     /// have been rounded up: then the last may not exist. This is how long it
     /// would play.
     pub(crate) last_may_be_missing: Option<Duration>,
+    /// Bits per second, when the manifest says.
+    pub(crate) bandwidth: Option<u64>,
 }
 
 /// Checks that a playlist can be fetched and lists its pieces.
@@ -121,6 +126,7 @@ pub(crate) fn layout(
             name: format!("init.{}", extension(&map.uri)),
             identity: identity(stream, &map.uri, map.byte_range),
             key,
+            seconds: Some(0.0),
             refuse_page: false,
         });
     }
@@ -154,6 +160,7 @@ pub(crate) fn layout(
             identity: identity(stream, &segment.uri, segment.byte_range),
             url: segment.uri,
             key,
+            seconds: Some(segment.duration),
             refuse_page: false,
         });
     }
@@ -166,6 +173,7 @@ pub(crate) fn layout(
         discontinuities,
         periods: Vec::new(),
         last_may_be_missing: None,
+        bandwidth: None,
     })
 }
 
