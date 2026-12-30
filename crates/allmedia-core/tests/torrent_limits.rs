@@ -244,40 +244,51 @@ async fn feed() {
     }
 }
 
+/// Three torrents with a limit, each of another kind, and one without, all at
+/// once.
 #[tokio::test(start_paused = true)]
 async fn the_bytes_keep_to_the_limit_by_a_clock_that_is_fed() {
     const SPEED: u64 = 100 * 1024;
     const LENGTH: usize = 800 * KIB;
     let feeding = tokio::spawn(feed());
     let dir = temp_dir("torrent-limit-fed");
-    let [down, up] = ["Down", "Up"].map(|name| Torrent::new(name, &[("a", LENGTH)], &[]));
+    let names = ["Down", "Up", "Free"];
+    let [down, up, free] = names.map(|name| Torrent::new(name, &[("a", LENGTH)], &[]));
     let seeder = Seeder::new(&dir, &down).await;
+    give(&seeder.core, &dir, &free).await;
     let sent = give(&seeder.core, &dir, &up).await;
     let limits = seeder.core.set_torrent_limits(sent, upload(SPEED));
     limits.await.unwrap();
     let (web, _server, _tracker) = on_the_web("Web", LENGTH).await;
 
     let core = taker(&dir).await;
-    let down = AddRequest::new(down.magnet(seeder.address));
-    let down = add(&core, down).await;
-    let up = add(&core, AddRequest::new(up.magnet(seeder.address))).await;
+    let from_seeder = |torrent: &Torrent| AddRequest::new(torrent.magnet(seeder.address));
+    let down = add(&core, from_seeder(&down)).await;
+    let up = add(&core, from_seeder(&up)).await;
+    let free = add(&core, from_seeder(&free)).await;
     let web = add(&core, AddRequest::torrent(web.bytes())).await;
     for id in [down, web] {
         core.set_torrent_limits(id, download(SPEED)).await.unwrap();
     }
     let start = tokio::time::Instant::now();
-    for id in [down, up, web] {
+    for id in [down, up, web, free] {
         core.resume(id).await.unwrap();
     }
-    for id in [down, up, web] {
+    // Side by side: after the first one that is slow the others would have had
+    // time enough without any limit.
+    let time = async |id| {
         completed(&core, id).await;
-        let fed = start.elapsed();
-        // What a limiter saves up in a quarter of a second passes at once,
-        // and so does the last step of every connection.
-        let at_once = SPEED / 4 + 4 * 16 * 1024;
-        let least = (LENGTH as u64 - at_once) as f64 / SPEED as f64;
-        assert!(fed.as_secs_f64() >= least, "{fed:?}, not {least} s");
+        start.elapsed().as_secs_f64()
+    };
+    let (down, up, web, free) = tokio::join!(time(down), time(up), time(web), time(free));
+    // What a limiter saves up in a quarter of a second passes at once, and so
+    // does the last step of every connection.
+    let at_once = SPEED / 4 + 4 * 16 * 1024;
+    let least = (LENGTH as u64 - at_once) as f64 / SPEED as f64;
+    for (what, fed) in [("down", down), ("up", up), ("web", web)] {
+        assert!(fed >= least, "{what}: {fed} s, not {least}");
     }
+    assert!(free < least, "without a limit: {free} s");
     core.shutdown().await.unwrap();
     seeder.core.shutdown().await.unwrap();
     feeding.abort();
