@@ -149,6 +149,11 @@ impl<'a> Desk<'a> {
         self.offered()
     }
 
+    /// The banner with the offer is on the screen.
+    fn see(&mut self) {
+        self.update(|watcher, _| watcher.banner_shown());
+    }
+
     fn update<T>(&mut self, what: impl FnOnce(&mut Watcher, &mut Context<Watcher>) -> T) -> T {
         let result = self.watcher.update(self.cx, what);
         self.cx.run_until_parked();
@@ -423,8 +428,9 @@ fn no_link_is_offered_twice(cx: &mut TestAppContext) {
         assert!(desk.copy("https://a.example/b.zip").is_some());
         assert!(desk.update(Watcher::take).is_some());
         assert_eq!(desk.copy("https://a.example/b.zip"), None);
-        // Offered, and then something else was copied.
+        // Offered where somebody saw it, and then something else was copied.
         assert!(desk.copy("https://a.example/c.zip").is_some());
+        desk.see();
         assert_eq!(desk.copy("word"), None);
         assert_eq!(desk.copy("https://a.example/c.zip"), None);
         // Copied out of the app, or pasted into its field.
@@ -440,6 +446,49 @@ fn no_link_is_offered_twice(cx: &mut TestAppContext) {
         let other = desk.copy("https://a.example/f.zip");
         assert_eq!(other, link("a.example/f.zip"));
     }
+}
+
+#[gpui::test]
+fn an_offer_that_nobody_saw_does_not_count(cx: &mut TestAppContext) {
+    for has_counter in [true, false] {
+        let mut desk = Desk::new("clip-unseen", has_counter, cx);
+        desk.set(true);
+        let one = "https://a.example/1.zip";
+        let two = "https://a.example/2.zip";
+        // Another link, some words, and the setting itself.
+        assert_eq!(desk.copy(one), link("a.example/1.zip"));
+        assert_eq!(desk.copy(two), link("a.example/2.zip"));
+        assert_eq!(desk.copy(one), link("a.example/1.zip"));
+        assert_eq!(desk.copy("word"), None);
+        assert_eq!(desk.copy(one), link("a.example/1.zip"));
+        desk.set(false);
+        desk.clipboard.copy("word");
+        desk.set(true);
+        assert_eq!(desk.copy(one), link("a.example/1.zip"));
+        // To have seen it once is enough, and it is about this one alone.
+        desk.see();
+        assert_eq!(desk.copy(two), link("a.example/2.zip"));
+        assert_eq!(desk.copy(one), None);
+        assert_eq!(desk.copy(two), link("a.example/2.zip"));
+    }
+}
+
+#[gpui::test]
+fn a_link_on_offer_stays_so_when_it_is_copied_again(cx: &mut TestAppContext) {
+    let mut desk = Desk::new("clip-again", true, cx);
+    desk.set(true);
+    let count = |offered: Option<Offered>| offered.map(|offered| offered.count);
+    let two = "https://a.example/1.zip https://a.example/2.zip";
+    assert_eq!(count(desk.copy(two)), Some(2));
+    desk.see();
+    // One of the two, which is not less wanted for that. The other is gone.
+    let one = "https://a.example/2.zip";
+    assert_eq!(desk.copy(one), link("a.example/2.zip"));
+    desk.see();
+    // The two again: the one that is still on offer.
+    assert_eq!(desk.copy(two), link("a.example/2.zip"));
+    let more = "https://a.example/2.zip https://a.example/3.zip";
+    assert_eq!(count(desk.copy(more)), Some(2));
 }
 
 #[gpui::test]

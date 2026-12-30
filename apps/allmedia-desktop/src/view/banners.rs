@@ -1,7 +1,7 @@
 //! The banner under the toolbar (§5.14): the one lasting matter of the whole
 //! app that comes first. It goes by itself when its matter is over.
 
-use gpui::{Context, Div, div, prelude::*};
+use gpui::{Context, Div, Window, div, prelude::*};
 
 use super::{
     MainView, choosing,
@@ -83,8 +83,11 @@ impl MainView {
         first(matters.into_iter().flatten())
     }
 
-    pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn render_banner(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let matter = self.matter()?;
+        if matches!(matter, Matter::Copied(_)) && window.is_window_active() {
+            self.copied.update(cx, |copied, _| copied.banner_shown());
+        }
         let text = matter.text(&self.folder_name);
         let banner = |id: &'static str| Banner::new(id, matter.kind(), text.clone());
         let settings = |id: &'static str, row: Row| {

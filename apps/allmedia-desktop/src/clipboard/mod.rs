@@ -121,6 +121,9 @@ struct Offer {
     copied: Vec<Key>,
     /// What is offered of it: at least one.
     links: Vec<Copied>,
+    /// The banner has said it in a window in front. Until then it may be
+    /// replaced without anybody knowing that there was one.
+    was_shown: bool,
 }
 
 /// What the banner says.
@@ -234,14 +237,15 @@ impl Watcher {
     }
 
     /// Offers these links, which were copied just now in the place of whatever
-    /// was there, unless there is nothing new in them.
+    /// was there, unless there is nothing new in them. One that is on offer at
+    /// this moment stays so if it is among them.
     fn consider(&mut self, mut links: Vec<Copied>, cx: &mut Context<Self>) {
         let copied: Vec<Key> = links.iter().map(|link| link.key).collect();
         if self.offer.as_ref().is_some_and(|it| it.copied == copied) {
             // The same once more.
             return;
         }
-        self.withdraw(cx);
+        self.replace_offer(&copied, cx);
         if links.iter().all(|link| self.known.has(link.key)) {
             return;
         }
@@ -264,8 +268,7 @@ impl Watcher {
         }
     }
 
-    /// Offers what is new of these. It has been offered then, whatever comes
-    /// of it.
+    /// Offers what is new of these.
     fn offer(&mut self, copied: Vec<Key>, mut links: Vec<Copied>, cx: &mut Context<Self>) {
         if let Some(on) = &mut self.on {
             on.asking = None;
@@ -274,17 +277,38 @@ impl Watcher {
         if links.is_empty() {
             return;
         }
-        for link in &links {
-            self.known.note(link.key);
-        }
-        self.offer = Some(Offer { copied, links });
+        self.offer = Some(Offer {
+            copied,
+            links,
+            was_shown: false,
+        });
         cx.notify();
     }
 
-    fn withdraw(&mut self, cx: &mut Context<Self>) {
-        if self.offer.take().is_some() {
-            cx.notify();
+    /// The banner shows the offer in a window in front.
+    pub(crate) fn banner_shown(&mut self) {
+        if let Some(offer) = &mut self.offer {
+            offer.was_shown = true;
         }
+    }
+
+    /// Takes the offer back. Its links have been offered if somebody has seen
+    /// it. If not, they are offered when they are copied again.
+    fn withdraw(&mut self, cx: &mut Context<Self>) {
+        self.replace_offer(&[], cx);
+    }
+
+    /// The same for the sake of another offer, which may have some of its
+    /// links.
+    fn replace_offer(&mut self, by: &[Key], cx: &mut Context<Self>) {
+        let Some(offer) = self.offer.take() else {
+            return;
+        };
+        if offer.was_shown {
+            let gone = offer.links.iter().filter(|link| !by.contains(&link.key));
+            gone.for_each(|link| self.known.note(link.key));
+        }
+        cx.notify();
     }
 
     /// What is in a text of the app's own. Nothing while the setting is off.
@@ -336,7 +360,7 @@ impl Watcher {
     fn withdraw_if_of(&mut self, keys: &[Key], cx: &mut Context<Self>) {
         let is_of = |offer: &Offer| offer.links.iter().any(|link| keys.contains(&link.key));
         if self.offer.as_ref().is_some_and(is_of) {
-            self.withdraw(cx);
+            self.end_offer(cx);
         }
     }
 
@@ -351,14 +375,23 @@ impl Watcher {
     /// The links that are offered, one on a line. The offer is over: they are
     /// wanted.
     pub(crate) fn take(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let offer = self.offer.take()?;
-        cx.notify();
+        let offer = self.end_offer(cx)?;
         let links: Vec<String> = offer.links.into_iter().map(|link| link.link).collect();
         Some(links.join("\n"))
     }
 
     /// They are not wanted.
     pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.withdraw(cx);
+        self.end_offer(cx);
+    }
+
+    /// The offer was answered. None of its links is offered again.
+    fn end_offer(&mut self, cx: &mut Context<Self>) -> Option<Offer> {
+        let offer = self.offer.take()?;
+        for link in &offer.links {
+            self.known.note(link.key);
+        }
+        cx.notify();
+        Some(offer)
     }
 }

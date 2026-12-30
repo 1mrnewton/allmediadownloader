@@ -861,7 +861,7 @@ impl MainView {
             .flex()
             .flex_col()
             .child(self.render_toolbar(window, cx))
-            .children(self.render_banner(cx))
+            .children(self.render_banner(window, cx))
             .child(self.render_list_header(&t))
             .child(self.render_list(window, cx))
             .children(self.render_details_room(cx))
