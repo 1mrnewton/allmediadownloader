@@ -36,8 +36,10 @@ impl SeedLimit {
     /// soon as it begins.
     pub(crate) fn beyond(mut self, torrent: &TorrentMeta) -> Self {
         let has_sent = |ratio: f64| torrent.uploaded as f64 >= ratio * torrent.has as f64;
-        // Nobody has looked at its files if it has nothing.
-        if torrent.has > 0 && self.ratio.ratio().is_some_and(has_sent) {
+        // If it has nothing, its files were gone when somebody looked. Or only
+        // empty ones are wanted: that is enough for any ratio, and has ended it.
+        let is_known = torrent.has > 0 || torrent.seeding == Seeding::Over(SeedingEnd::Ratio);
+        if is_known && self.ratio.ratio().is_some_and(has_sent) {
             self.ratio.on = false;
         }
         let seeded = Duration::from_secs(torrent.seeded);
@@ -513,7 +515,12 @@ mod tests {
         assert_eq!(both.beyond(&torrent(149, 100, 120)), limit(true, false));
         assert_eq!(both.beyond(&torrent(150, 100, 120)), limit(false, false));
         // Its files were not there when it was looked at last.
-        assert_eq!(both.beyond(&torrent(0, 0, 0)), both);
+        let mut nothing = torrent(0, 0, 0);
+        nothing.seeding = Seeding::Over(SeedingEnd::FilesGone);
+        assert_eq!(both.beyond(&nothing), both);
+        // All of its files are empty.
+        nothing.seeding = Seeding::Over(SeedingEnd::Ratio);
+        assert_eq!(both.beyond(&nothing), limit(false, true));
         let none = limit(false, false);
         assert_eq!(none.beyond(&torrent(150, 100, 120)), none);
     }

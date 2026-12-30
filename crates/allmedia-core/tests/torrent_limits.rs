@@ -594,6 +594,35 @@ async fn the_limits_are_there_after_a_restart() {
     seeder.core.shutdown().await.unwrap();
 }
 
+/// Of a torrent of which only an empty file is wanted there is nothing to send,
+/// so that any ratio is reached at once. "Seed again" is to work all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_has_nothing_to_send_goes_on_when_it_is_resumed() {
+    let dir = temp_dir("torrent-limit-empty");
+    let torrent = Torrent::new("Empty", &[("nothing", 0), ("a", 100 * KIB)], &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let core = taker(&dir).await;
+    let change = Change::SeedRatio(ratio(10).ratio);
+    core.change_setting(change).await.unwrap();
+    let id = get(&core, &torrent, seeder.address, &[0]).await;
+    let over = wait_for(&core, id, "enough", has_ended).await;
+    assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
+    assert_eq!(facts(&over).has, 0);
+
+    core.resume(id).await.unwrap();
+    let sends = |j: &JobView| facts(j).is_seeding();
+    wait_for(&core, id, "it to send again", sends).await;
+    // Longer than the session needs to notice that a limit is reached.
+    let goes_on = |j: &JobView| facts(j).seeded >= Duration::from_secs(2);
+    let sends = wait_for(&core, id, "it to go on", goes_on).await;
+    assert_eq!(facts(&sends).seeding_end, None);
+    let mut off = ratio(10);
+    off.ratio.on = false;
+    assert_eq!(details(&core, id).await.limits, seeding(off));
+    core.shutdown().await.unwrap();
+    seeder.core.shutdown().await.unwrap();
+}
+
 /// The files are chosen after the limit, and say nothing about it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_holds_for_one_that_waited_for_its_choice() {
