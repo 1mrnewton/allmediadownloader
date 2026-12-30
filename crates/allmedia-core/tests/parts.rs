@@ -8,6 +8,7 @@ mod support;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use allmedia_core::{
@@ -18,6 +19,7 @@ use allmedia_media::{AudioCodec, MediaError};
 use allmedia_store::{JobRecord, ProgressUpdate, Store};
 use allmedia_testkit::{Gate as Hold, Page, Server, ServerConfig, serve, serve_pages_logged};
 use support::{av::*, *};
+use tokio::time::timeout;
 
 const VIDEO: &str = "/v.mp4?sig=1";
 const SOUND: &str = "/a.m4a?sig=1";
@@ -389,7 +391,12 @@ async fn removing_with_files_leaves_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shutdown_during_the_finish_ends_in_time_and_the_job_completes_later() {
     let gate = Gate::shut();
-    let mut s = Setup::new("parts-shutdown", gated(&gate)).await;
+    let mut s = Setup::new("parts-shutdown", |cfg| {
+        gated(&gate)(cfg);
+        // Nobody gives up on a finish that does not stop.
+        cfg.waits.shutdown = Duration::from_secs(3600);
+    })
+    .await;
     s.offer_pair(200 * KIB);
     let id = s.add().await;
     let finishing = wait_for(&s.core, id, "the finish", is(JobState::Finalizing)).await;
@@ -402,9 +409,18 @@ async fn a_shutdown_during_the_finish_ends_in_time_and_the_job_completes_later()
     // It cannot be paused any more, only stopped.
     assert!(s.core.pause(id).await.is_err());
 
-    let from = std::time::Instant::now();
-    s.core.shutdown().await.unwrap();
-    assert!(from.elapsed() < std::time::Duration::from_secs(4));
+    // The shutdown ends because the finish was told to stop and has done so:
+    // what it had begun to write is gone.
+    let begun = || {
+        let mut files = s.files().into_iter();
+        files.any(|name| name.ends_with(".7-1.part"))
+    };
+    assert!(begun());
+    timeout(LONGEST_WAIT, s.core.shutdown())
+        .await
+        .expect("the shutdown is not over after 60 s: it hangs")
+        .unwrap();
+    assert!(!begun());
 
     gate.open();
     let requests = (s.requests_to(VIDEO), s.requests_to(SOUND));
