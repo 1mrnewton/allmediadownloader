@@ -37,7 +37,7 @@ use crate::{
         WAITING, window_options,
     },
     theme::{ReduceMotion, Theme, ThemeChoice},
-    title_bar,
+    title_bar, tray,
     view::{
         CloseWindow, HideApp, HideOtherApps, MainView, MinimiseWindow, OpenSettings, ShowWindow,
         ToggleFullScreen, ZoomWindow, can_write, error_text,
@@ -79,7 +79,7 @@ pub(crate) struct Setup {
 /// The settings as the app follows them, and their window while it is open.
 struct Keeper {
     setup: Setup,
-    main: WindowHandle<MainView>,
+    main: Entity<MainView>,
     now: Arc<Settings>,
     facts: Facts,
     open: Option<Open>,
@@ -121,8 +121,8 @@ pub(crate) fn follow_look(now: &Settings, forced: ThemeChoice, cx: &mut App) {
 }
 
 /// Follows the settings from now on, and opens their window when it is asked
-/// for. Called once, when there is the main window.
-pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: WindowHandle<MainView>, cx: &mut App) {
+/// for. Called once, when there is the main window. `main` is the view in it.
+pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: Entity<MainView>, cx: &mut App) {
     let window = Some(IN_WINDOW);
     cx.bind_keys([
         KeyBinding::new("secondary-w", CloseWindow, window),
@@ -200,7 +200,8 @@ async fn pump(
 }
 
 /// Opens the window, or brings the one that is open to the front. With a row
-/// it goes to the section that has it.
+/// it goes to the section that has it. The main window is behind it: it opens
+/// first if it is closed.
 ///
 /// It can be asked for from inside another window's update, so this waits for
 /// the end of that.
@@ -210,6 +211,7 @@ pub(crate) fn open(row: Option<Row>, cx: &mut App) {
             return;
         };
         let keeper = keeper.clone();
+        tray::show_if_gone(cx);
         if let Some((window, view)) = opened(&keeper, cx) {
             let shown = window.update(cx, |_, window, cx| {
                 window.activate_window();
@@ -300,10 +302,10 @@ fn settle(view: &Entity<SettingsView>, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// Closes the window, if it is open, because the app is closing. What was
-/// typed in it has been given to the core at the end of the effects that come
-/// of this, so the core is to be stopped in a [`App::defer`] after it. Not to
-/// be called from inside an update of a window.
+/// Closes the window, if it is open, because the app is closing or goes on
+/// without its windows. What was typed in it has been given to the core at the
+/// end of the effects that come of this, so the core is to be stopped in a
+/// [`App::defer`] after it. Not to be called from inside an update of a window.
 pub(crate) fn close(cx: &mut App) {
     let Some(TheKeeper(keeper)) = cx.try_global() else {
         return;
@@ -468,8 +470,8 @@ impl Keeper {
             let _ = this.update(cx, |this, cx| {
                 this.know(Ffmpeg::of(&found, this.now.ffmpeg.as_deref()), cx);
                 let is_there = this.facts.ffmpeg.is_found();
-                let _ = this.main.update(cx, |main, window, cx| {
-                    main.ffmpeg_was_looked_for(is_there, window, cx);
+                this.main.update(cx, |main, cx| {
+                    main.ffmpeg_was_looked_for(is_there, cx);
                 });
             });
         }));

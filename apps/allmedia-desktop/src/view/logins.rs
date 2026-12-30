@@ -4,16 +4,19 @@
 
 use allmedia_core::JobId;
 use allmedia_ipc::Answer;
-use gpui::{AppContext, Context, Entity, Subscription, Window};
+use gpui::{App, AppContext, Context, Entity, Subscription, Window};
 
 use super::{
     MainView, failures,
     model::{Downloads, Row, State},
     needs::Surroundings,
 };
-use crate::cookies::{
-    Cookies, Imported, Importer, NotImported, SignIns, Wanted,
-    words::{self, Place},
+use crate::{
+    cookies::{
+        Cookies, Imported, Importer, NotImported, SignIns, Wanted,
+        words::{self, Place},
+    },
+    tray,
 };
 
 /// What the window has of the user's cookies.
@@ -52,6 +55,18 @@ impl Logins {
         };
         logins.follow(&logins.saved.clone(), cx);
         logins
+    }
+
+    /// Lets go of what belongs to the window, because that goes.
+    pub(super) fn leave_window(&mut self, cx: &mut Context<MainView>) {
+        let Self {
+            importer,
+            // The app's, whatever window shows them.
+            saved: _,
+            seen: _,
+            _events: _,
+        } = self;
+        importer.update(cx, |importer, cx| importer.leave_window(cx));
     }
 
     fn follow(&mut self, saved: &Entity<Cookies>, cx: &Context<MainView>) {
@@ -126,42 +141,35 @@ impl MainView {
     }
 
     /// Asks the user about the cookies that the extension handed over for the
-    /// page of `site`. The window comes forward with the question, and stays
-    /// where it is without one: then the user reads why in the browser, whose
-    /// popup would close.
+    /// page of `site`. The window comes forward with the question, and opens
+    /// for it if it is closed. It stays where it is without one: then the user
+    /// reads why in the browser, whose popup would close.
     pub(crate) fn take_cookies(
         &mut self,
         site: String,
         json: Vec<u8>,
         answer: Answer,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.asking.is_some()
-            || self.crashed.is_some()
-            || self.linking.is_some()
-            || self.choosing.is_open()
-        {
+        // Its own dialog is for the importer to say.
+        if self.has_panel(cx) && !self.asks_for_cookies(cx) {
             answer.refuse_with(words::ASKING);
             return;
         }
-        let answer = move |opened, window: &mut Window, cx: &mut gpui::App| match opened {
-            Ok(()) => {
-                cx.activate(true);
-                window.activate_window();
-                answer.accept();
-            }
-            Err(why) => {
-                answer.refuse_with(why);
-            }
+        let answer = move |opened| {
+            match opened {
+                Ok(()) => answer.accept(),
+                Err(why) => answer.refuse_with(why),
+            };
         };
+        let bring = |cx: &mut App| tray::show(cx).map(Into::into);
         self.logins.importer.update(cx, |importer, cx| {
-            importer.hand_over(json, site, answer, window, cx);
+            importer.hand_over(json, site, bring, answer, cx);
         });
     }
 
     /// Whether the dialog about cookies is open.
-    pub(super) fn asks_for_cookies(&self, cx: &gpui::App) -> bool {
+    pub(super) fn asks_for_cookies(&self, cx: &App) -> bool {
         self.logins.importer.read(cx).is_open()
     }
 }

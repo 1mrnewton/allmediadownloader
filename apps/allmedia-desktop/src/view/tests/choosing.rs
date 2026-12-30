@@ -211,7 +211,7 @@ pub(super) fn media(page: &Url, formats: Vec<Format>) -> MediaInfo {
 }
 
 /// The playlist of a stream that is protected.
-const PROTECTED: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+pub(super) const PROTECTED: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
     #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",\
     KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"\n\
     #EXTINF:4,\n0.ts\n#EXT-X-ENDLIST\n";
@@ -307,9 +307,10 @@ impl Screen<'_> {
         };
         let links: Vec<Link> = videos.iter().map(link).collect();
         let core = self.read_core();
+        let before = self.read(|view| view.list.rows().len());
         let refused = wait_for(add_each(&core, links), PATIENCE).unwrap();
         assert!(refused.is_none());
-        let count = videos.len();
+        let count = before + videos.len();
         self.until("the rows", |view| view.list.rows().len() == count);
         site.silence(silent);
     }

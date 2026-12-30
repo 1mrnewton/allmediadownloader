@@ -7,7 +7,6 @@ use super::{values::Row, view::Update};
 /// takes the row off this list.
 pub(crate) const WAITING: &[(Row, &str)] = &[
     (Row::Density, "compact rows in the download list"),
-    (Row::OnClose, "the tray, for the app to stay in"),
     (Row::Notify, "the system's notifications"),
     (Row::WhenDone, "the app acting on a finished file"),
     (Row::WhenAllDone, "the question before the computer sleeps"),

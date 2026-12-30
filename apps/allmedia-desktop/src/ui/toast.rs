@@ -12,8 +12,8 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt, App, ClickEvent, Context, DispatchPhase, Div, HitboxBehavior, Hsla,
-    IntoElement, MouseExitEvent, MouseMoveEvent, Render, SharedString, Task, WeakEntity, Window,
-    canvas, div, ease_out_quint, prelude::*, px, quadratic,
+    IntoElement, MouseExitEvent, MouseMoveEvent, Render, SharedString, Subscription, Task,
+    WeakEntity, Window, canvas, div, ease_out_quint, prelude::*, px, quadratic,
 };
 
 use super::{
@@ -31,7 +31,6 @@ use crate::theme::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToastKind {
     Done,
-    #[allow(dead_code)] // Drawn as §5.14 has it. No toast of the app only informs yet.
     Info,
     Warning,
     /// Stays until it is closed.
@@ -271,23 +270,39 @@ pub(crate) struct Toasts {
     queue: ToastQueue,
     /// Wakes the queue at its next change.
     wake: Option<Task<()>>,
+    _active: Subscription,
 }
 
 impl Toasts {
     /// The toasts of a window.
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // A window that is not the active one may not hear where the pointer
-        // goes. A toast that was held then must not stay for good.
-        cx.observe_window_activation(window, |toasts, window, cx| {
-            if !window.is_window_active() && toasts.queue.pointer_gone(Instant::now()) {
-                toasts.changed(cx);
-            }
-        })
-        .detach();
         Self {
             queue: ToastQueue::default(),
             wake: None,
+            _active: Self::watch(window, cx),
         }
+    }
+
+    /// A window that is not the active one may not hear where the pointer
+    /// goes. A toast that was held then must not stay for good.
+    fn watch(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.observe_window_activation(window, |toasts, window, cx| {
+            if !window.is_window_active() {
+                toasts.let_go(cx);
+            }
+        })
+    }
+
+    /// The window goes, and the pointer with it.
+    pub(crate) fn let_go(&mut self, cx: &mut Context<Self>) {
+        if self.queue.pointer_gone(Instant::now()) {
+            self.changed(cx);
+        }
+    }
+
+    /// They are in this window from now on.
+    pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._active = Self::watch(window, cx);
     }
 
     #[cfg(test)]

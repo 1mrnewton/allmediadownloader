@@ -76,11 +76,12 @@ impl Downloads {
 
 impl MainView {
     /// Asks for the pieces of the torrents whose bars need them, unless the
-    /// core is still to answer the last time.
+    /// core is still to answer the last time, or there is no window to draw
+    /// them in.
     pub(super) fn ask_for_pieces(&mut self, cx: &mut Context<Self>) {
         let wanted = self.list.rows().iter().filter(|row| row.wants_pieces());
         let wanted: Vec<JobId> = wanted.map(|row| row.job.id).collect();
-        if wanted.is_empty() || self.asking_pieces.is_some() {
+        if wanted.is_empty() || self.asking_pieces.is_some() || self.window.is_none() {
             return;
         }
         let core = self.core.clone();

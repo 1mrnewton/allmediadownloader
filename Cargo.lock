@@ -160,6 +160,7 @@ dependencies = [
  "allmedia-log",
  "allmedia-testkit",
  "allmedia-torrent",
+ "allmedia-tray",
  "embed-resource",
  "gpui",
  "image",

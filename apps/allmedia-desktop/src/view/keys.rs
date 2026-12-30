@@ -17,7 +17,7 @@ use super::{
     menus,
     model::{Filter, Step},
 };
-use crate::{REPOSITORY, input, paths::Paths, theme::KeyboardNav};
+use crate::{REPOSITORY, input, paths::Paths, theme::KeyboardNav, tray};
 
 actions!(
     allmedia,
@@ -102,20 +102,21 @@ const ON_ROW: &str = "DownloadList && !RowButtons && !Menu && !Dialog";
 /// Binds the keys and the actions that work from anywhere, a minimised
 /// window included. Called once, when the main window is made and before
 /// the menu bar, which shows the keys.
-pub(super) fn init(main: AnyWindowHandle, cx: &mut App) {
+pub(super) fn init(cx: &mut App) {
     cx.bind_keys(bindings());
     if cfg!(target_os = "macos") {
         cx.bind_keys(mac_bindings());
     }
-    cx.on_action(move |_: &ShowWindow, cx| {
-        on_window(main, cx, |window, _| window.activate_window())
+    cx.on_action(|_: &ShowWindow, cx| {
+        cx.defer(|cx| {
+            tray::show(cx);
+        });
     });
     // The system would queue a second box behind the first.
     let is_about_open = Rc::new(Cell::new(false));
     cx.on_action(move |_: &ShowAbout, cx| {
         let is_open = is_about_open.clone();
-        on_window(main, cx, move |window, cx| {
-            window.activate_window();
+        in_main_window(cx, move |window, cx| {
             if is_open.replace(true) {
                 return;
             }
@@ -136,6 +137,15 @@ pub(super) fn init(main: AnyWindowHandle, cx: &mut App) {
     cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
     cx.on_action(|_: &OpenDataFolder, cx| cx.open_with_system(&Paths::detect().data));
+}
+
+/// Shows the main window, which may be closed, and does this in it.
+fn in_main_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(main) = tray::show(cx) {
+            on_window(main.into(), cx, f);
+        }
+    });
 }
 
 /// An action can arrive from inside the window's own update, where the
@@ -247,12 +257,8 @@ impl MainView {
     /// of the system can still be reached with the mouse. Files can be dropped
     /// then too: they wait their turn, as links do that come from outside.
     pub(super) fn window_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
-        // Closing the window quits, after saving, until there is a tray to
-        // stay in.
         let root = root
-            .on_action(|_: &CloseWindow, window, cx| {
-                window.dispatch_action(Box::new(crate::Quit), cx);
-            })
+            .on_action(|_: &CloseWindow, _, cx| tray::close_soon(cx))
             .on_action(|_: &MinimiseWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen());

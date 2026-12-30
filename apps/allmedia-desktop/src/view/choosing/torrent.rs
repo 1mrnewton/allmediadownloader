@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use allmedia_core::{Choice, CoreError, DiskProblem, JobId, TorrentInfo};
-use gpui::{Context, DismissEvent, Entity, Subscription, Task, Window, prelude::*};
+use gpui::{AsyncApp, Context, DismissEvent, Entity, Subscription, Task, Window, prelude::*};
 use tracing::warn;
 
 use super::{
@@ -152,16 +152,40 @@ impl MainView {
                     return;
                 }
                 let not_taken = self.choosing.questions.cancel();
-                // One that goes on waiting has the folder it had.
-                if not_taken == NotTaken::KeepWaiting && open.sheet.read(cx).folder() != open.before
-                {
-                    let (id, before) = (open.id, open.before.clone());
-                    self.run(cx, async move |core| core.set_folder(id, before).await);
+                if not_taken == NotTaken::KeepWaiting {
+                    self.put_folder_back(cx);
                 }
                 self.put_away(not_taken, cx);
             }
             TorrentEvent::ChangeFolder => self.pick_for_torrent(window, cx),
         }
+    }
+
+    /// The torrent of the open sheet goes on waiting, and has the folder it
+    /// had before.
+    fn put_folder_back(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.choosing.torrent else {
+            return;
+        };
+        if open.sheet.read(cx).folder() != open.before {
+            let (id, before) = (open.id, open.before.clone());
+            self.run(cx, async move |core| core.set_folder(id, before).await);
+        }
+    }
+
+    /// Lets go of the open sheet, because the window goes: what is pressed in
+    /// a sheet is heard only in the window it opened in. The torrent waits on,
+    /// unless its files are chosen: the core is still told of that.
+    pub(super) fn leave_torrent(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.choosing.torrent else {
+            return;
+        };
+        if let Some(answer) = open.answer.take() {
+            answer.detach();
+        } else if !open.sheet.read(cx).is_closing() {
+            self.put_folder_back(cx);
+        }
+        self.choosing.torrent = None;
     }
 
     fn send_files(
@@ -182,17 +206,56 @@ impl MainView {
             sequential,
             seed_limit: None,
         };
-        let (core, id) = (self.core.clone(), open.id);
+        let (core, id, sheet) = (self.core.clone(), open.id, open.sheet.clone());
         open.answer = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = core.choose(id, choice).await;
-            let _ = this.update_in(cx, |this, window, cx| match answer {
-                Ok(()) => {
-                    this.note_answered(id, cx);
-                    this.close_sheet(window, cx);
+            if let Err(e) = &answer {
+                warn!("a choice of files was refused: {e}");
+            }
+            let mut is_heard = false;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.choosing.torrent_sheet().as_ref() != Some(&sheet) {
+                    return;
                 }
-                Err(e) => this.files_refused(&e, &folder, window, cx),
+                is_heard = true;
+                match &answer {
+                    Ok(()) => {
+                        this.note_answered(id, cx);
+                        this.close_sheet(window, cx);
+                    }
+                    Err(e) => this.files_refused(e, &folder, window, cx),
+                }
+            });
+            if is_heard {
+                return;
+            }
+            // The sheet has gone with its window, and the choice counts all
+            // the same. What goes through `cx` itself needs the window.
+            let app: &mut AsyncApp = cx;
+            let _ = this.update(app, |this, cx| match &answer {
+                Ok(()) => this.note_answered(id, cx),
+                Err(e) => this.files_refused_unseen(e, &folder, &sheet, cx),
             });
         }));
+    }
+
+    /// As [`Self::files_refused`], in a toast: the sheet can't say it any
+    /// more. The torrent waits on.
+    fn files_refused_unseen(
+        &mut self,
+        error: &CoreError,
+        folder: &Path,
+        sheet: &Entity<TorrentSheet>,
+        cx: &mut Context<Self>,
+    ) {
+        let space = self.space_in(folder).filter(|_| is_full(error));
+        let no_space = space.and_then(|space| {
+            sheet.update(cx, |sheet, cx| {
+                sheet.set_message(Some(Message::NoSpace(space)), cx);
+                sheet.message_text()
+            })
+        });
+        self.complain(no_space.unwrap_or_else(|| refused(error)), cx);
     }
 
     fn files_refused(
@@ -202,34 +265,23 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        warn!("a choice of files was refused: {error}");
         let space = self.space_in(folder);
         let Some(open) = &mut self.choosing.torrent else {
             return;
         };
         open.answer = None;
         let sheet = open.sheet.clone();
-        let is_full = |e: &CoreError| {
-            let CoreError::Failed(why) = e else {
-                return false;
-            };
-            matches!(why.facts.disk, Some(DiskProblem::Full { .. }))
-        };
         match (error, space) {
             (e, Some(space)) if is_full(e) => sheet.update(cx, |sheet, cx| {
                 sheet.set_message(Some(Message::NoSpace(space)), cx);
             }),
             // Somebody was faster, or it is gone.
             (e @ (CoreError::NotAllowed(_) | CoreError::NoSuchJob(_)), _) => {
-                let text = match e {
-                    CoreError::NotAllowed(_) => NOT_WAITING.to_owned(),
-                    e => words::error_text(e),
-                };
-                self.complain(text, cx);
+                self.complain(refused(e), cx);
                 self.close_sheet(window, cx);
             }
             (e, _) => {
-                self.complain(words::error_text(e), cx);
+                self.complain(refused(e), cx);
                 sheet.update(cx, |sheet, cx| sheet.set_busy(false, cx));
             }
         }
@@ -310,8 +362,14 @@ impl MainView {
             let known = core.torrent(id).await.ok();
             let known = known.filter(|details| !details.info.files.is_empty());
             let _ = this.update(cx, |this, cx| {
+                // No sheet opens without a window. The toast is there when
+                // it comes back.
+                let Some(window) = this.window else {
+                    this.say_same_torrent(id, cx);
+                    return;
+                };
                 let main = cx.weak_entity();
-                keys::on_window(this.window, cx, move |window, cx| {
+                keys::on_window(window, cx, move |window, cx| {
                     let _ = main.update(cx, |this, cx| {
                         let may_open = this.choosing.reading.is_none()
                             && Opened::ByItself.may_open(this.around(None, window, cx));
@@ -336,5 +394,20 @@ impl MainView {
         };
         let toast = Toast::new(ToastKind::Warning, SAME_TORRENT).action("Show it", show);
         self.toasts.update(cx, |toasts, cx| toasts.show(toast, cx));
+    }
+}
+
+fn is_full(error: &CoreError) -> bool {
+    let CoreError::Failed(why) = error else {
+        return false;
+    };
+    matches!(why.facts.disk, Some(DiskProblem::Full { .. }))
+}
+
+/// Why a choice of files was not taken.
+fn refused(error: &CoreError) -> String {
+    match error {
+        CoreError::NotAllowed(_) => NOT_WAITING.to_owned(),
+        e => words::error_text(e),
     }
 }

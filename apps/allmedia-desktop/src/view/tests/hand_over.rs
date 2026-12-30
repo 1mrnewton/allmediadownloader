@@ -103,8 +103,8 @@ impl Screen<'_> {
             panic!("not the app");
         };
         let (reception, tasks) = claimed.serve(self.read(|view| view.core.clone()));
-        let window = self.cx.window_handle().downcast::<MainView>().unwrap();
-        self.cx.update(|_, cx| do_for_others(window, tasks, cx));
+        self.keep(|_| {});
+        self.app(|cx| do_for_others(tasks, cx));
         reception
     }
 
@@ -240,4 +240,35 @@ fn what_is_in_the_way_is_answered_and_changes_nothing(cx: &mut TestAppContext) {
 
     reception.close();
     said(&mut screen, FROM_EXTENSION, "not_running");
+}
+
+/// The window opens for a question, and only for that.
+#[gpui::test]
+fn a_login_is_asked_about_though_the_window_is_closed(cx: &mut TestAppContext) {
+    let mut screen = open("hand-over-closed", cx);
+    let reception = screen.serve_others();
+    screen.app(|cx| cx.set_global(ThemeChoice::Dark));
+    screen.download("/works.bin", 4 << 20, JobState::Downloading);
+    screen.close();
+    let mut others: Value = serde_json::from_str(FROM_EXTENSION).unwrap();
+    others["site"] = "other.org".into();
+    let (error, sentence) = screen.send_login(&others.to_string()).unwrap();
+    assert_eq!(error, "refused");
+    let none = "The browser has no login for this site that the app can use.";
+    assert_eq!(sentence, none);
+    assert!(screen.is_hidden() && !screen.is_asking());
+
+    assert_eq!(screen.send_login(FROM_EXTENSION), None);
+    assert!(!screen.is_hidden() && screen.is_asking());
+    screen.follow();
+    // It has the keys of the window that has just opened.
+    screen.keys("enter");
+    let one = ("example.com".to_owned(), Some(CookieSource::Extension));
+    let end = Instant::now() + PATIENCE;
+    while screen.saved() != [one.clone()] {
+        assert!(Instant::now() < end, "timed out: {:?}", screen.saved());
+        screen.a_while();
+    }
+    assert!(!screen.is_asking());
+    reception.close();
 }

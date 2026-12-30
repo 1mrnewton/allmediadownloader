@@ -21,8 +21,8 @@ use allmedia_core::{
     FailureKind, Inspection, JobId, JobState, JobView, TorrentInfo,
 };
 use gpui::{
-    App, BackgroundExecutor, Context, DismissEvent, Entity, FocusHandle, Focusable, FutureExt as _,
-    Subscription, Task, Window, prelude::*,
+    App, AsyncApp, BackgroundExecutor, Context, DismissEvent, Entity, FocusHandle, Focusable,
+    FutureExt as _, Subscription, Task, Window, prelude::*,
 };
 use tracing::warn;
 
@@ -378,8 +378,13 @@ impl MainView {
         if due.is_empty() && self.gone_from_sheet(cx).is_empty() {
             return;
         }
+        // Without a window there is no open sheet, and none opens. The banner
+        // tells of these when it is back.
+        let Some(window) = self.window else {
+            return;
+        };
         let main = cx.weak_entity();
-        keys::on_window(self.window, cx, move |window, cx| {
+        keys::on_window(window, cx, move |window, cx| {
             let _ = main.update(cx, |this, cx| {
                 let gone = this.gone_from_sheet(cx);
                 if !gone.is_empty() {
@@ -406,11 +411,7 @@ impl MainView {
         let text = self.input.read(cx).text();
         Around {
             in_front: window.is_window_active(),
-            is_occupied: self.choosing.is_open()
-                || self.asking.is_some()
-                || self.crashed.is_some()
-                || self.asks_for_cookies(cx)
-                || self.linking.is_some()
+            is_occupied: self.has_panel(cx)
                 || self.logins.importer.read(cx).is_working()
                 || self.row_menu.is_some(),
             field_is_empty: text.is_empty() || self.adding.as_deref() == Some(text),
@@ -885,6 +886,32 @@ impl MainView {
         }
     }
 
+    /// Lets go of the open sheet and of those that were to follow, because
+    /// the window goes. Their downloads wait on, but for those that are
+    /// answered for: the core is still told of that.
+    pub(super) fn leave_sheets(&mut self, cx: &mut Context<Self>) {
+        self.leave_torrent(cx);
+        let Choosing {
+            questions,
+            reading,
+            open,
+            back,
+            // Done above.
+            torrent: _,
+            // The core is asked before anybody is, with or without a window.
+            looks: _,
+            found: _,
+            // Drawn in each window that has the banner.
+            banner_button: _,
+        } = &mut self.choosing;
+        if let Some(answer) = open.take().and_then(|open| open.answer) {
+            answer.detach();
+        }
+        *reading = None;
+        *back = None;
+        questions.stop();
+    }
+
     /// The downloads of the open sheet that are no longer there to choose
     /// for. While they are told their quality they go one after another, and
     /// the sheet waits for the last. One that fades out shows what it did.
@@ -1057,22 +1084,31 @@ impl MainView {
                 choose(&core, id, folder, answer).await
             },
             move |this, sheet, result, window, cx| {
+                this.note_choice(id, &result, cx);
                 let Err(e) = result else {
-                    this.note_answered(id, cx);
-                    if remembers
-                        && !sheet.read(cx).is_closing()
-                        && let Some(preset) = preset_of(&choice)
-                    {
+                    if remembers && let Some(preset) = preset_of(&choice) {
                         this.remember_quality(preset, sheet, cx);
                     }
-                    this.close_sheet(window, cx);
+                    // There may be none any more.
+                    if let Some(window) = window {
+                        this.close_sheet(window, cx);
+                    }
+                    return;
+                };
+                let refusal = quality::refusal(&e, &choice);
+                let Some(window) = window else {
+                    let text = match refusal {
+                        Refusal::PickAnother(_, text) => text.to_owned(),
+                        Refusal::Stay(text) | Refusal::Over(text) => text,
+                        Refusal::ReadAgain => expired(sheet, cx),
+                    };
+                    this.complain(text, cx);
                     return;
                 };
                 if let Some(open) = &mut this.choosing.open {
                     open.is_sending = false;
                 }
-                warn!("a quality was refused: {e}");
-                match quality::refusal(&e, &choice) {
+                match refusal {
                     Refusal::PickAnother(reason, text) => {
                         sheet.update(cx, |sheet, cx| sheet.refuse(&choice, reason, text, cx));
                     }
@@ -1096,13 +1132,16 @@ impl MainView {
 
     /// Every single video has this quality from now on, and no sheet. Said
     /// once: what is asked in this sheet after it is about the rest of its
-    /// downloads.
+    /// downloads. Nothing comes of it if the user has left the sheet since.
     fn remember_quality(
         &mut self,
         preset: Preset,
         sheet: &Entity<FormatSheet>,
         cx: &mut Context<Self>,
     ) {
+        if sheet.read(cx).is_closing() {
+            return;
+        }
         sheet.update(cx, |sheet, cx| sheet.set_remembered(cx));
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
@@ -1130,12 +1169,7 @@ impl MainView {
     /// The core has looked for ffmpeg, and this is what came of it. Where there
     /// is one now, the banner goes, and a sheet that offers less for want
     /// of it looks again.
-    pub(crate) fn ffmpeg_was_looked_for(
-        &mut self,
-        is_there: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn ffmpeg_was_looked_for(&mut self, is_there: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.has_ffmpeg, is_there) == is_there {
             return;
         }
@@ -1148,11 +1182,21 @@ impl MainView {
             return;
         };
         let (ids, sheet) = (open.about.ids(), open.sheet.clone());
-        if sheet.read(cx).wants_ffmpeg() {
-            sheet.update(cx, |sheet, cx| sheet.set_busy(true, cx));
-            self.stop_asking();
-            self.read(ids, window, cx);
-        }
+        // An open sheet has a window around it.
+        let Some(window) = self.window.filter(|_| sheet.read(cx).wants_ffmpeg()) else {
+            return;
+        };
+        sheet.update(cx, |sheet, cx| sheet.set_busy(true, cx));
+        self.stop_asking();
+        let main = cx.weak_entity();
+        keys::on_window(window, cx, move |window, cx| {
+            let _ = main.update(cx, |this, cx| {
+                // It may have been closed, or be about others by now.
+                if this.choosing.sheet() == Some(sheet) {
+                    this.read(ids, window, cx);
+                }
+            });
+        });
     }
 
     /// The core has taken the answer for this download, and news of what it
@@ -1161,6 +1205,14 @@ impl MainView {
         self.choosing.questions.leave(id);
         self.list.leave_to_user(id, false);
         cx.notify();
+    }
+
+    /// The core has answered to the choice for this download.
+    fn note_choice(&mut self, id: JobId, answer: &Result<(), CoreError>, cx: &mut Context<Self>) {
+        match answer {
+            Ok(()) => self.note_answered(id, cx),
+            Err(e) => warn!("a quality was refused: {e}"),
+        }
     }
 
     /// Gives each of these downloads of the open sheet the same quality. The
@@ -1181,6 +1233,7 @@ impl MainView {
         let untold = self.stop_asking();
         let executor = cx.background_executor().clone();
         let held = untold.clone();
+        let ids: Vec<JobId> = told.iter().map(|(_, id)| *id).collect();
         self.await_answer(
             window,
             cx,
@@ -1198,11 +1251,30 @@ impl MainView {
             move |this, sheet, answers, window, cx| {
                 // It was good enough for one of them.
                 let is_used = answers.iter().any(|(_, answer)| answer.is_ok());
-                if remembers && is_used && !sheet.read(cx).is_closing() {
+                if remembers && is_used {
                     this.remember_quality(preset, sheet, cx);
                 }
-                this.each_answered(preset, &answers, window, cx);
-                this.go_on_asking(untold, cx);
+                for (id, (_, answer)) in ids.into_iter().zip(&answers) {
+                    this.note_choice(id, answer, cx);
+                }
+                let mut outcome = quality::outcome(preset, &answers);
+                for text in std::mem::take(&mut outcome.told) {
+                    this.complain(text, cx);
+                }
+                outcome.hold_back(sheet.read(cx).lacking(preset));
+                if let Some(window) = window {
+                    this.each_answered(preset, outcome, window, cx);
+                    this.go_on_asking(untold, cx);
+                    return;
+                }
+                // Those that were not ticked wait on too: without a window
+                // nothing is taken out of the list.
+                if outcome.is_stale {
+                    this.complain(expired(sheet, cx), cx);
+                }
+                if !outcome.refused.is_empty() {
+                    this.complain(outcome.text(), cx);
+                }
             },
         );
     }
@@ -1212,14 +1284,10 @@ impl MainView {
     fn each_answered(
         &mut self,
         preset: Preset,
-        answers: &[(usize, Result<(), CoreError>)],
+        mut outcome: quality::Outcome,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut outcome = quality::outcome(preset, answers);
-        for text in std::mem::take(&mut outcome.told) {
-            self.complain(text, cx);
-        }
         let Some(open) = &mut self.choosing.open else {
             return;
         };
@@ -1233,18 +1301,7 @@ impl MainView {
             let ids = items.iter().filter_map(|item| ids.get(item));
             ids.copied().collect()
         };
-        for (item, answer) in answers {
-            match answer {
-                Ok(()) => {
-                    for id in of(&[*item]) {
-                        self.note_answered(id, cx);
-                    }
-                }
-                Err(e) => warn!("a quality was refused: {e}"),
-            }
-        }
         let settled = of(&outcome.settled);
-        outcome.hold_back(sheet.read(cx).lacking(preset));
         let has_moved_on = sheet.read(cx).preset_chosen() != Some(preset);
         if outcome.refused.is_empty() && !outcome.is_stale {
             let not_ticked = of(&sheet.read(cx).unwanted());
@@ -1311,26 +1368,37 @@ impl MainView {
         }
     }
 
-    /// Asks the core something for the open sheet. The answer counts only
-    /// while that sheet is there.
+    /// Tells the core what was chosen in the open sheet. A sheet that is
+    /// closed takes its answer along. If it goes with its window, the choice
+    /// counts all the same: `then` hears the answer without a window, and with
+    /// a sheet that nobody sees.
     fn await_answer<T: 'static>(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         ask: impl AsyncFnOnce() -> T + 'static,
-        then: impl FnOnce(&mut Self, &Entity<FormatSheet>, T, &mut Window, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, &Entity<FormatSheet>, T, Option<&mut Window>, &mut Context<Self>)
+        + 'static,
     ) {
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let answer = ask().await;
+        let Some(open) = &mut self.choosing.open else {
+            return;
+        };
+        let sheet = open.sheet.clone();
+        open.answer = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut left = Some((ask().await, then));
             let _ = this.update_in(cx, |this, window, cx| {
-                if let Some(sheet) = this.choosing.sheet() {
-                    then(this, &sheet, answer, window, cx);
+                if this.choosing.sheet().as_ref() == Some(&sheet)
+                    && let Some((answer, then)) = left.take()
+                {
+                    then(this, &sheet, answer, Some(window), cx);
                 }
             });
-        });
-        if let Some(open) = &mut self.choosing.open {
-            open.answer = Some(task);
-        }
+            if let Some((answer, then)) = left {
+                // What goes through `cx` itself needs the window.
+                let app: &mut AsyncApp = cx;
+                let _ = this.update(app, |this, cx| then(this, &sheet, answer, None, cx));
+            }
+        }));
     }
 
     // ---- the banner ---------------------------------------------------------
@@ -1382,6 +1450,14 @@ async fn choose(
         core.set_folder(id, folder).await?;
     }
     core.choose(id, answer).await
+}
+
+/// What this sheet says when the pages have to be read again.
+fn expired(sheet: &Entity<FormatSheet>, cx: &mut App) -> String {
+    sheet.update(cx, |sheet, cx| {
+        sheet.set_message(Some(Message::Expired), cx);
+        sheet.message_text().unwrap_or_default()
+    })
 }
 
 /// The preset of a choice, which can become the default.
