@@ -1024,7 +1024,7 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     desk.screen.until("the folder", |view| {
         view.folder == *good && !view.folder_blocked
     });
-    desk.screen.click("retry song.mp3");
+    desk.screen.click("retry song");
     assert!(desk.screen.file(id) == *song);
     let dest = |view: &MainView| view.list.get(id).unwrap().job.dest.clone();
     let audio = good.join("Audio").join("song.mp3");

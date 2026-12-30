@@ -332,7 +332,7 @@ async fn a_pause_does_not_wait_for_the_source() {
     let (mute, unanswered) = Mute::new(world.server.url(), usize::MAX);
     let video = Part::file(Arc::new(mute), vec![h264()]);
     let handle = world.assembler.start(world.merge(vec![video]), None);
-    until_record(&handle.control(), |record| file_bytes(record, 0) > 0).await;
+    until(&handle.control(), |now| now.downloaded > 0).await;
     *world.server.state.valid_path.lock().expect("a path") = "/moved.bin".into();
     until(&handle.control(), |_| unanswered.load(Ordering::SeqCst) > 0).await;
     let record = pauses_promptly(handle).await;

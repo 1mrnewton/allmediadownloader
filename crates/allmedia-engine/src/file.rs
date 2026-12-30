@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    MAX_FILENAME_BYTES,
+    EngineError, FileCheck, MAX_FILENAME_BYTES,
     error::{PartFileGone, ReserveError},
     probe::split_extension,
 };
@@ -81,21 +81,40 @@ impl PartFile {
         };
     }
 
-    /// Flushes data to disk and moves the file to its final name, which it
-    /// returns: `dest`, or with `replace` off and something there already,
-    /// the next free name after it ([`numbered`]).
+    /// Has the system bring what was written to the disk. Blocks.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all().map_err(|e| gone_or(e, &self.path))
+    }
+
+    /// Whether the file is still where it was opened. Blocks: a disk on the
+    /// network that has gone may never say so.
+    pub(crate) fn is_in_place(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok() && !is_another_file(&self.file, &self.path)
+    }
+
+    /// Moves the file to its final name, which it returns: `dest`, or with
+    /// `replace` off and something there already, the next free name after it
+    /// ([`numbered`]). With a `check` only if that has nothing against it.
+    /// [`sync`](Self::sync) comes first: this does not do it.
     ///
     /// Fails with [`PartFileGone`] if the file is no longer where it was
     /// opened.
-    pub(crate) async fn finish(self, dest: PathBuf, replace: bool) -> io::Result<PathBuf> {
+    pub(crate) async fn finish(
+        self,
+        dest: PathBuf,
+        replace: bool,
+        check: Option<FileCheck>,
+    ) -> Result<PathBuf, EngineError> {
         tokio::task::spawn_blocking(move || {
             let Self { file, path } = self;
-            file.sync_all().map_err(|e| gone_or(e, &path))?;
             if is_another_file(&file, &path) {
-                return Err(PartFileGone::error(&path));
+                return Err(PartFileGone::error(&path).into());
+            }
+            if let Some(check) = check {
+                check.look(&path).map_err(EngineError::Rejected)?;
             }
             drop(file);
-            place(&path, dest, replace).map_err(|e| gone_or(e, &path))
+            Ok(place(&path, dest, replace).map_err(|e| gone_or(e, &path))?)
         })
         .await
         .map_err(io::Error::other)?
