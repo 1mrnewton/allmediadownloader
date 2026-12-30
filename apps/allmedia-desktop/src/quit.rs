@@ -148,7 +148,10 @@ mod tests {
     /// the test instead of holding it up.
     fn run(last_save: LastSave) -> (bool, LastSave) {
         let (answer, answered) = mpsc::channel();
-        thread::spawn(move || answer.send((last_save.run(), last_save)));
+        thread::spawn(move || {
+            // Nobody listens any more once the test has failed.
+            let _ = answer.send((last_save.run(), last_save));
+        });
         // Twice the most that a save is given here, but for the hour.
         answered
             .recv_timeout(2 * PATIENCE)
