@@ -3,6 +3,7 @@
 //! them with. Nothing is tried again by itself.
 
 use allmedia_core::JobId;
+use allmedia_ipc::Answer;
 use gpui::{AppContext, Context, Entity, Subscription, Window};
 
 use super::{
@@ -27,7 +28,7 @@ pub(super) struct Logins {
 
 impl Logins {
     pub(super) fn new(saved: Entity<Cookies>, cx: &mut Context<MainView>) -> Self {
-        let importer = cx.new(|_| Importer::new(saved.clone(), Place::Elsewhere));
+        let importer = cx.new(|cx| Importer::new(saved.clone(), Place::Elsewhere, cx));
         let events = [
             cx.observe(&saved, |this, saved, cx| {
                 this.logins.follow(&saved, cx);
@@ -65,6 +66,12 @@ impl Row {
         self.state() == State::Failed && failures::needs_login(details.failure, &details.facts)
     }
 
+    /// The same, or it was refused with the saved login.
+    pub(super) fn is_about_login(&self) -> bool {
+        let details = &self.job.details;
+        self.state() == State::Failed && failures::is_about_login(details.failure, &details.facts)
+    }
+
     /// The same, or it may be so: the server only said no.
     fn may_need_login(&self) -> bool {
         let details = &self.job.details;
@@ -80,10 +87,10 @@ impl Row {
         )
     }
 
-    /// Whether it needs a login and there is one that it was not tried with.
+    /// Whether a login could help and there is one that it was not tried with.
     pub(super) fn has_new_login(&self, around: &Surroundings) -> bool {
         let got_some = self.job.details.facts.cookies_sent;
-        self.needs_login()
+        self.is_about_login()
             && around
                 .logins
                 .has_new(self.job.id, &self.wants_cookies_of(), got_some)
@@ -115,6 +122,37 @@ impl MainView {
         let pick_path = self.pick_path.clone();
         self.logins.importer.update(cx, |importer, cx| {
             importer.pick_file(Some(wanted), &pick_path, window, cx);
+        });
+    }
+
+    /// Asks the user about the cookies that the extension handed over for the
+    /// page of `site`. The window comes forward with the question, and stays
+    /// where it is without one: then the user reads why in the browser, whose
+    /// popup would close.
+    pub(crate) fn take_cookies(
+        &mut self,
+        site: String,
+        json: Vec<u8>,
+        answer: Answer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asking.is_some() || self.crashed.is_some() || self.choosing.is_open() {
+            answer.refuse_with(words::ASKING);
+            return;
+        }
+        let answer = move |opened, window: &mut Window, cx: &mut gpui::App| match opened {
+            Ok(()) => {
+                cx.activate(true);
+                window.activate_window();
+                answer.accept();
+            }
+            Err(why) => {
+                answer.refuse_with(why);
+            }
+        };
+        self.logins.importer.update(cx, |importer, cx| {
+            importer.hand_over(json, site, answer, window, cx);
         });
     }
 

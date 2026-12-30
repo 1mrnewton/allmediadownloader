@@ -17,6 +17,24 @@ export const NAVIGATORS = {
   firefox: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0" },
 };
 
+/** What a browser calls a site, for the hosts of these tests. */
+const siteOf = (url) => `${new URL(url).protocol}//${new URL(url).hostname.split(".").slice(-2).join(".")}`;
+
+/** A cookie as browsers give it. With a dot in front the domain is no host only. */
+export const cookie = (domain, name, value = "s3cr3t", more = {}) => ({
+  name,
+  value,
+  domain,
+  hostOnly: !domain.startsWith("."),
+  path: "/",
+  secure: false,
+  httpOnly: true,
+  session: true,
+  sameSite: "lax",
+  storeId: "0",
+  ...more,
+});
+
 class Signal {
   listeners = [];
   addListener(listener) {
@@ -60,6 +78,15 @@ export class Browser {
   /** The scripts that run in pages: `{ tabId, frameId, hear }`. */
   scripts = [];
   incognitoAllowed = false;
+  /** Made up by the tests, as the browser gives them. */
+  cookies = [];
+  /** The tabs of each cookie store but the first, which has all others. */
+  stores = {};
+  /** What the user says when a permission is asked for, and what was granted. */
+  grants = true;
+  granted = new Set();
+  /** How often something reached for the cookies without the permission. */
+  touched = 0;
   /** Whether the browser is one that knows "extraHeaders". */
   chrome = true;
   navigator = NAVIGATORS.chrome;
@@ -90,7 +117,7 @@ export class Browser {
     return {
       runtime: {
         id: ID,
-        ...signals("onMessage", "onInstalled", "onStartup"),
+        ...signals("onMessage", "onInstalled", "onStartup", ...(this.chrome ? ["onEnabled"] : [])),
         getManifest: () => ({ manifest_version: 3, version: "0.1.0" }),
         getURL: (path) => OWN + path,
         lastError: undefined,
@@ -150,9 +177,52 @@ export class Browser {
         },
         setBadgeTextColor: () => {},
       },
+      permissions: {
+        request: async ({ permissions }) => {
+          if (browser.grants) for (const one of permissions) browser.granted.add(one);
+          return browser.grants;
+        },
+        contains: async ({ permissions }) => permissions.every((one) => browser.granted.has(one)),
+      },
+      get cookies() {
+        if (browser.granted.has("cookies")) return browser.#cookies();
+        browser.touched++;
+        return new Proxy({}, { get: () => { throw new Error("no permission for cookies"); } });
+      },
       extension: { isAllowedIncognitoAccess: async () => browser.incognitoAllowed },
     };
   }
+
+  /** The cookies as Chrome gives them, with its own rules for what is asked. */
+  #cookies() {
+    const below = (host, domain) => host === domain || host.endsWith(`.${domain}`);
+    const matches = (one, { url, domain, storeId = "0", partitionKey, ...unknown }) => {
+      if (Object.keys(unknown).length) throw new Error(`Unexpected property: ${Object.keys(unknown)}`);
+      const own = one.domain.replace(/^\./, "");
+      if (one.storeId !== storeId) return false;
+      // Without a key only those that are in no part.
+      if (one.partitionKey && one.partitionKey.topLevelSite !== partitionKey?.topLevelSite) return false;
+      if (domain !== undefined && !below(own, domain)) return false;
+      if (url === undefined) return true;
+      const to = new URL(url);
+      const isSent = one.hostOnly ? to.hostname === own : below(to.hostname, own);
+      return isSent && to.pathname.startsWith(one.path) && (!one.secure || to.protocol === "https:");
+    };
+    const storeOf = (tab) => Object.keys(this.stores).find((id) => this.stores[id].includes(tab)) ?? "0";
+    return {
+      getAll: async (asked) => {
+        this.asked.push(asked);
+        return this.cookies.filter((one) => matches(one, asked)).map((one) => ({ ...one }));
+      },
+      getAllCookieStores: async () =>
+        ["0", ...Object.keys(this.stores)].map((id) => ({ id, tabIds: [...this.tabs.keys()].filter((tab) => storeOf(tab) === id) })),
+      ...(this.chrome && {
+        getPartitionKey: async ({ tabId }) => ({ partitionKey: { topLevelSite: siteOf(this.tabs.get(tabId).url), hasCrossSiteAncestor: false } }),
+      }),
+    };
+  }
+  /** What was asked of the cookies. */
+  asked = [];
 
   #connect(runtime, name) {
     const port = { onMessage: new Signal(), onDisconnect: new Signal(), open: true };

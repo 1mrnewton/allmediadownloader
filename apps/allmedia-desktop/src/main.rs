@@ -357,6 +357,17 @@ fn do_for_others(
                         answer.accept();
                     }
                 }
+                WindowTask::TakeCookies { site, json, answer } => {
+                    let mut answer = Some(answer);
+                    let _ = window.update(cx, |view, window, cx| {
+                        if let Some(answer) = answer.take() {
+                            view.take_cookies(site, json, answer, window, cx);
+                        }
+                    });
+                    if let Some(answer) = answer {
+                        answer.refuse_with(cookies::words::NO_WINDOW);
+                    }
+                }
                 WindowTask::Tell(refused) => {
                     let _ = window.update(cx, |view, _, cx| {
                         view.opened_links_refused(&refused, cx);

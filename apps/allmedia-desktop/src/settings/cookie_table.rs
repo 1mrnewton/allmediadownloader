@@ -41,7 +41,7 @@ impl CookieTable {
         window: &mut Window,
         cx: &mut Context<SettingsView>,
     ) -> Self {
-        let importer = cx.new(|_| Importer::new(saved.clone(), Place::Settings));
+        let importer = cx.new(|cx| Importer::new(saved.clone(), Place::Settings, cx));
         // Some may have expired since the app started.
         saved.update(cx, Cookies::read);
         let events = [

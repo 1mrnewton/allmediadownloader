@@ -52,6 +52,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 pub enum Event {
     /// A request that keeps to the limits. Never a [`Request::Ping`]. Links
     /// that break a limit are not in it any more: see [`Answer::left_out`].
+    /// A [`Request::Cookies`] is one of the browser extension's.
     Request { request: Request, answer: Answer },
     /// The browser extension that sent a request, just before that request if
     /// it is one for the app. After a [`Request::Ping`] this is all the app
@@ -358,12 +359,18 @@ where
     let Some(body) = frame::read(stream).await? else {
         return Ok(None);
     };
+    let from = extension::sender(&body);
     let request = match frame::decode::<Request>(&body) {
+        // Nobody else has a user who has just asked for it.
+        Ok(Request::Cookies { .. }) if from.is_none() => Err(Refusal::new(
+            Reason::Invalid,
+            "cookies are taken from the browser extension only",
+        )),
         Ok(request) => request.sorted().map_err(Refusal::invalid),
         Err(DecodeError::Unexpected) => Err(message::not_understood(&body)),
         Err(DecodeError::NotJson) => return Err(ClientError::Protocol),
     };
-    Ok(Some((extension::sender(&body), request)))
+    Ok(Some((from, request)))
 }
 
 /// Hands `request` to the app. `None` if it does not answer in time.
@@ -403,7 +410,11 @@ async fn ask(
 fn log(request: &Request) {
     let links = match request {
         Request::Add { links } => links.as_slice(),
-        _ => &[],
+        Request::Cookies { cookies, .. } => {
+            tracing::info!(cookies = cookies.len(), "cookies of a site");
+            return;
+        }
+        Request::Show | Request::Ping => &[],
     };
     tracing::info!(request = request.name(), links = links.len(), "a request");
     for link in links {

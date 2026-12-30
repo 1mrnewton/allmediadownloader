@@ -1,31 +1,7 @@
 import { expect, test } from "bun:test";
 import { Browser, failing, without } from "./browser.js";
-import { Page, load, settle } from "./dom.js";
-import { open } from "../popup.js";
+import { html, popup } from "./popup.js";
 import { size } from "../lib/facts.js";
-
-await load();
-const html = await Bun.file(new URL("../popup.html", import.meta.url)).text();
-
-/** The popup of a tab, with the real background script behind it. */
-async function popup(browser, tabId = 1) {
-  const page = new Page();
-  for (const [, id] of html.matchAll(/ id="(\w+)"/g)) {
-    const part = page.document.createElement("div");
-    part.setAttribute("id", id);
-    page.document.documentElement.append(part);
-  }
-  page.part = (id) => page.document.getElementById(id);
-  const api = {
-    runtime: { sendMessage: ({ tabId: tab, ...message }) => browser.popup(tab, message) },
-    tabs: { query: async () => [{ id: tabId }] },
-    storage: browser.api.storage,
-  };
-  await open(page.document, api);
-  await browser.settle();
-  page.switches = () => page.part("switches").querySelectorAll("label").map((line) => [line.textContent, line.querySelector("input").checked]);
-  return page;
-}
 
 async function caught() {
   const browser = new Browser();
@@ -119,6 +95,53 @@ test("a video that the app refuses says so in its row, until the next click", as
   browser.app = without(() => null);
   await click();
   expect(why()).toEqual([]);
+});
+
+/** An app that answers when the test lets it. */
+function slow(browser) {
+  let give;
+  browser.app = ({ id }) => new Promise((answer) => (give = (what) => answer({ id, ...what })));
+  return async (what) => {
+    give(what);
+    await browser.settle();
+  };
+}
+
+const FULL = { ok: false, error: "refused", message: "The disk is full." };
+
+test("the next click takes the last reason away before the app has answered", async () => {
+  const browser = await caught();
+  browser.app = failing(FULL);
+  const page = await popup(browser);
+  const rows = () => page.part("videos").children;
+  rows()[1].querySelector("button").fire("click");
+  await browser.settle();
+  expect(rows()[1].querySelector(".why").textContent).toBe("Not added: The disk is full.");
+
+  const answer = slow(browser);
+  rows()[1].querySelector("button").fire("click");
+  await browser.settle();
+  expect(rows()[1].querySelector(".why")).toBeNull();
+  expect(rows()[1].querySelector(".facts").textContent).toBe("Stream");
+  expect(rows().map((row) => row.querySelector("button").disabled)).toEqual([false, true]);
+  await answer({ ok: true });
+  expect(rows().map((row) => row.querySelector("button").disabled)).toEqual([false, false]);
+});
+
+test("a refusal whose row is gone is said in the message line", async () => {
+  const browser = await caught();
+  const page = await popup(browser);
+  const answer = slow(browser);
+  page.part("videos").querySelectorAll("button")[1].fire("click");
+  await browser.settle();
+  await browser.visit(1, "https://www.example.com/next");
+  expect(page.part("videos").children).toHaveLength(0);
+  await answer(FULL);
+  expect(page.part("message").textContent).toBe("Not added: The disk is full.");
+  expect([page.part("message").hidden, page.part("message").className]).toEqual([false, "failed"]);
+  // The same video again is a new one, and nothing is said of it.
+  await browser.request(1, "https://cdn.test/v/master.m3u8", { mime: "application/x-mpegurl" });
+  expect(page.part("videos").querySelectorAll(".why")).toEqual([]);
 });
 
 test("a protected video has a tag in place of the button", async () => {

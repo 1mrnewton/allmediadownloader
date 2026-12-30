@@ -85,18 +85,13 @@ impl Offer {
     }
 
     /// Of what the extension sent for the site of `host`. Nothing else that
-    /// may be in it is offered: the user was on a page of that one.
-    pub(super) fn handed_over(
-        from: CookiesFrom,
-        read: CookiesFile,
-        host: &str,
-    ) -> Result<Self, SharedString> {
+    /// may be in it is offered: the user was on a page of that one. `None` if
+    /// there is nothing for it.
+    pub(super) fn handed_over(from: CookiesFrom, read: CookiesFile, host: &str) -> Option<Self> {
         let found = Found::from(read);
         let wanted = Wanted::new([host.to_owned()], None::<String>);
-        let Some(site) = wanted.find(found.live.iter().map(String::as_str)) else {
-            return Err(words::nothing_handed_over(host).into());
-        };
-        Ok(Self {
+        let site = wanted.find(found.live.iter().map(String::as_str))?;
+        Some(Self {
             from,
             sites: vec![site.to_owned()],
             chosen: 0,
