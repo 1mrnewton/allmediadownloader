@@ -14,6 +14,7 @@ use std::{fmt::Display, path::PathBuf};
 
 use allmedia_core::Url;
 use allmedia_log::{Config, Level, bare_link};
+use allmedia_store::private::make_folder;
 use tracing::{error, info};
 
 use crate::{failure::plain, paths, ui};
@@ -30,6 +31,9 @@ pub(crate) fn file() -> PathBuf {
 /// command works all the same, after a warning. A text that is no link is
 /// not written down: nobody knows what it is.
 pub(crate) fn start(command: &str, link: Option<&Url>, verbose: bool) {
+    // Before the log makes its own folder in it, for which it would make this
+    // one as any other. If there can be none, the log says so.
+    let _ = make_folder(&paths::data());
     let config = Config {
         level: if verbose { Level::DEBUG } else { Level::INFO },
         stderr: verbose,

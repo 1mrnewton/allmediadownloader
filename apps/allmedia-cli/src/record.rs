@@ -5,13 +5,16 @@
 use std::{
     ffi::OsStr,
     fs::{File, TryLockError},
-    io::ErrorKind,
+    io::{self, ErrorKind, Write as _},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use allmedia_core::CoreError;
-use allmedia_store::StoreError;
+use allmedia_store::{
+    StoreError,
+    private::{close_to_others, for_owner_only},
+};
 
 use crate::{Result, failure, paths, stop::Stop, ui};
 
@@ -48,11 +51,19 @@ impl Record {
         with_end(&self.database, &format!(".{name}"))
     }
 
-    /// Writes a note.
+    /// Writes a note, which only its owner can read, as the database.
     pub(crate) fn save_note(&self, name: &str, text: &str) -> Result<()> {
         let path = self.note(name);
-        std::fs::write(&path, text)
-            .map_err(|e| Stop::failed(format!("couldn't write {}: {e}", path.display())))
+        let write = || -> io::Result<()> {
+            let mut options = File::options();
+            options.write(true).create(true).truncate(true);
+            let mut file = for_owner_only(&mut options).open(&path)?;
+            // One of an older version is there with the rights it had. Not
+            // every disk knows any, and the download can do without.
+            let _ = close_to_others(&path);
+            file.write_all(text.as_bytes())
+        };
+        write().map_err(|e| Stop::failed(format!("couldn't write {}: {e}", path.display())))
     }
 
     /// Why the core couldn't start with this database.
@@ -131,7 +142,7 @@ impl Record {
     /// there is to find out what happened.
     pub(crate) fn set_aside(&self) -> Result<PathBuf> {
         let shown = self.database.display();
-        let failed = |e: std::io::Error| {
+        let failed = |e: io::Error| {
             Stop::failed(format!(
                 "the record of this download is damaged and couldn't be set aside ({shown}): {e}"
             ))
@@ -139,10 +150,9 @@ impl Record {
         // The core has let go of the lock it had on this file. In the
         // meantime another run may have found the same damage, have dealt
         // with it and be downloading, with a good record of this name.
-        let lock = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        let lock = for_owner_only(&mut options)
             .open(with_end(&self.database, ".lock"))
             .map_err(failed)?;
         match lock.try_lock() {
@@ -154,10 +164,13 @@ impl Record {
         // The database last: with its log still there, SQLite would take that
         // for the one of the next database.
         for end in ["-wal", "-shm", ".options", ".items", ""] {
-            let from = with_end(&self.database, end);
-            match std::fs::rename(&from, with_end(&aside, end)) {
+            let (from, to) = (with_end(&self.database, end), with_end(&aside, end));
+            match std::fs::rename(&from, &to) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed(e)),
-                _ => {}
+                // As for a note: an older version may have written it.
+                _ => {
+                    let _ = close_to_others(&to);
+                }
             }
         }
         Ok(aside)

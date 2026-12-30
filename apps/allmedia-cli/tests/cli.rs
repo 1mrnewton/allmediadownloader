@@ -2546,6 +2546,93 @@ mod interrupted {
         );
     }
 
+    /// Every file and folder at `path`, and who may do what with it.
+    fn rights(path: &Path, found: &mut Vec<(String, u32)>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // One of a run that is under way can be gone again.
+        let Ok(about) = std::fs::metadata(path) else {
+            return;
+        };
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        found.push((name, about.permissions().mode() & 0o777));
+        if about.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                rights(&entry.unwrap().path(), found);
+            }
+        }
+    }
+
+    /// Lets others read the only file whose name ends like this, as an older
+    /// version did.
+    fn open_to_others(sandbox: &Sandbox, end: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut files = sandbox.files("data");
+        files.retain(|file| file.ends_with(end));
+        let [file] = files.as_slice() else {
+            panic!("{files:?}");
+        };
+        let path = sandbox.path("data").join(file);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        path
+    }
+
+    /// Links can hold what gives access to somebody's account.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_its_owner_can_read_what_is_kept() {
+        #[track_caller]
+        fn assert_private(sandbox: &Sandbox, notes: &[&str]) {
+            let mut found = Vec::new();
+            rights(&sandbox.path("data"), &mut found);
+            for (name, mode) in &found {
+                let is_folder = ["data", "cli", "logs"].contains(&name.as_str());
+                let right = if is_folder { 0o700 } else { 0o600 };
+                assert_eq!(*mode, right, "{name} has {mode:o}");
+            }
+            for note in notes {
+                let is_there = found.iter().any(|(name, _)| name.ends_with(note));
+                assert!(is_there, "{note}: {found:?}");
+            }
+        }
+        let server = slow_server(8 * MIB).await;
+        let sandbox = Sandbox::new("private");
+        let link = server.url();
+        let args = ["get", link.as_str()];
+        stop_after(&sandbox, &server, &args, MIB).await.stopped();
+        assert_private(&sandbox, &[".sqlite3", ".sqlite3.options", "amd.log"]);
+
+        // What is set aside too.
+        open_to_others(&sandbox, ".options");
+        let database = open_to_others(&sandbox, ".sqlite3");
+        std::fs::write(&database, "no database").unwrap();
+        let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
+        let ran = stop_after(&sandbox, &server, &args, served + MIB).await;
+        let err = ran.stopped().err;
+        assert!(err.contains("is damaged"), "{err}");
+        let aside = ["damaged.sqlite3", "damaged.sqlite3.options"];
+        assert_private(&sandbox, &aside);
+
+        let (media, list, _) = five_clips(4 * MIB).await;
+        let _gate = media.hold("/clip-2.mp4", MIB as u64);
+        let sandbox = Sandbox::new("private-items");
+        for _ in 0..2 {
+            let args = ["get", &list, "--items", "2-3", "-c", "1"];
+            let child = sandbox.command(&args).spawn().unwrap();
+            until("a note that is private", || {
+                let mut found = Vec::new();
+                rights(&sandbox.path("data"), &mut found);
+                let mut notes = found.iter().filter(|(name, _)| name.ends_with(".items"));
+                notes.any(|(_, mode)| *mode == 0o600)
+            })
+            .await;
+            interrupt(&child);
+            finish(child).stopped();
+            assert_private(&sandbox, &[".sqlite3.items"]);
+            open_to_others(&sandbox, ".items");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn chosen_items_go_on_after_a_pause() {
         let (media, link, bodies) = five_clips(4 * MIB).await;
