@@ -828,6 +828,8 @@ fn the_batch_says_what_was_added_together_and_not_the_time(cx: &mut TestAppConte
         job.details.awaiting_choice = true;
         let id = job.id;
         screen.change(CoreEvent::Changed(job));
+        // The core does not know it, and there is nothing to find out.
+        screen.until("the row to wait", |view| view.list.waits(id));
         screen.read(|view| view.choosing.questions.is_held(id))
     };
     let [first, second] = together;
