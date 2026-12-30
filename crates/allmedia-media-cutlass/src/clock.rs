@@ -312,6 +312,10 @@ impl Clock {
         let Some(reached) = places.map(|place| place.furthest).max() else {
             return;
         };
+        // Until when something is shown. A picture that is there already may be
+        // shown long after the last one that was decoded.
+        let shown = self.tracks.iter().filter_map(|track| track.shown);
+        let seen = shown.fold(reached, |seen, (_, end)| seen.max(end));
         let here: Vec<Arrival> = heads
             .iter()
             .enumerate()
@@ -329,25 +333,28 @@ impl Clock {
         let unheard = witnesses.peek().is_none();
         let going: Vec<&Arrival> = witnesses.filter(|arrival| arrival.goes_on).collect();
 
-        // Until something is there again. A picture alone that is decoded in
-        // its turn says that the clock went on, however late it is shown. So
-        // does one that is decoded right when the last ends, unless the sound
-        // starts when it is shown: that is how a clip begins.
-        let starts = here.iter().map(|arrival| {
+        // How long nothing is there. A picture alone that is decoded in its turn
+        // says that the clock went on, however late it is shown. So does one that
+        // is decoded right when the last ends, unless the sound starts when it is
+        // shown: that is how a clip begins. But not when the sound had stopped
+        // long before the pictures. Then it only comes back.
+        let holes = here.iter().map(|arrival| {
             let is_next = arrival.step.is_some_and(|step| step.abs() <= ROUNDING);
             let opens = |other: &Arrival| {
-                other.track != arrival.track && (other.show - arrival.show).abs() <= SECOND
+                let place = self.tracks[other.track].place;
+                let was_away = place.is_some_and(|place| seen - place.end > LONGEST_HOLE);
+                other.track != arrival.track
+                    && (other.show - arrival.show).abs() <= SECOND
+                    && !was_away
             };
-            let at = if here.len() == 1 || (is_next && !here.iter().any(opens)) {
-                arrival.at
+            let (at, after) = if here.len() == 1 || (is_next && !here.iter().any(opens)) {
+                (arrival.at, reached)
             } else {
-                arrival.show
+                (arrival.show, seen)
             };
-            at - self.tracks[arrival.track].correction
+            at - self.tracks[arrival.track].correction - after
         });
-        let too_long = starts
-            .min()
-            .is_some_and(|starts| starts - reached > LONGEST_HOLE);
+        let too_long = holes.min().is_some_and(|hole| hole > LONGEST_HOLE);
         // Tracks that had clocks of their own and are near each other again.
         let near = |a: &Arrival, b: &Arrival| {
             (a.at - b.at).abs().min((a.show - b.show).abs()) <= LONGEST_HOLE
@@ -654,11 +661,35 @@ mod tests {
         assert_eq!(placed, [(28_000, 56_000), (35_000, 42_000)]);
         assert_eq!(sound, 50_000);
 
+        // Nor does it when the sound comes back just when that one is shown.
+        let mut clock = self::clock();
+        early(&mut clock, &before, (14_000, 16_000));
+        let (placed, sound) = early(&mut clock, &after, (55_500, 57_500));
+        assert_eq!(placed, [(28_000, 56_000), (35_000, 42_000)]);
+        assert_eq!(sound, 55_500);
+
         // A clip that begins there, its sound with its first picture, does.
         let mut clock = self::clock();
         early(&mut clock, &[(0, 0, 7000), (7000, 7000, 7000)], (0, 14_000));
         let (placed, sound) = early(&mut clock, &[(14_000, 28_000, 7000)], (28_000, 30_000));
         assert_eq!((placed[0].1, sound), (14_000, 14_000));
+    }
+
+    #[test]
+    fn a_hole_starts_when_the_last_picture_has_been_shown() {
+        // The second picture is shown until 42 s, after two that are decoded
+        // later. The sound is back 6 s after that, and 20 s after the last of
+        // those was decoded.
+        let before = [
+            (0, 14_000, 7000),
+            (7000, 35_000, 7000),
+            (14_000, 21_000, 7000),
+            (21_000, 28_000, 7000),
+        ];
+        let mut clock = clock();
+        early(&mut clock, &before, (14_000, 16_000));
+        let (placed, sound) = early(&mut clock, &[(35_000, 49_000, 7000)], (48_000, 50_000));
+        assert_eq!((placed[0], sound), ((35_000, 49_000), 48_000));
     }
 
     #[test]

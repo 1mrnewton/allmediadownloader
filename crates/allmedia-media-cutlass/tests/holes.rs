@@ -471,3 +471,29 @@ fn long_packets_of_sound_stay_on_their_side_of_a_long_hole() {
         Some(format!("{name}: {}", wrong(&name, &[clip])?))
     });
 }
+
+#[test]
+fn slides_go_on_while_their_sound_is_away() {
+    let mut cases = Vec::new();
+    for fixture in FIXTURES {
+        for every in [5.0, 7.0, 9.0] {
+            for early in [false, true] {
+                for from in 0..14 {
+                    for lasts in [11.0, 18.0, 29.5, 41.0] {
+                        cases.push((fixture, every, early, f64::from(from) * 3.3, lasts));
+                    }
+                }
+            }
+        }
+    }
+    none_wrong(&cases, |&(fixture, every, early, from, lasts)| {
+        let pictures: Vec<f64> = (0..12).map(|at| f64::from(at) * every).collect();
+        let mut whole = Pieces::led(fixture, &pictures, 12.0 * every, 0.0, 14.0, early);
+        starts_at(&mut whole, CLOCK);
+        whole.pack_sound(8, |_| true);
+        let from = CLOCK + 2.0 + from;
+        let clip = without(whole, 8, &[(from, from + lasts)]);
+        let name = format!("away-{fixture}-{every}-{early}-{from:.1}-{lasts}");
+        Some(format!("{name}: {}", wrong(&name, &[clip])?))
+    });
+}
