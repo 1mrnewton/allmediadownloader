@@ -496,6 +496,9 @@ async fn dash_page() -> (Server, String) {
 /// has sound. Both are read from the descriptions of its tracks.
 fn tracks_in(file: &Path) -> (Option<u16>, bool) {
     let bytes = std::fs::read(file).unwrap();
+    // The first box names kinds of files, and one of those is called `avc1`.
+    let first = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    let bytes = &bytes[first as usize..];
     let find = |name: &[u8]| bytes.windows(4).position(|four| four == name);
     let height = find(b"avc1").map(|at| u16::from_be_bytes([bytes[at + 30], bytes[at + 31]]));
     (height, find(b"mp4a").is_some())
@@ -760,9 +763,44 @@ async fn ffmpeg_is_not_advised_where_it_would_not_help() {
     };
     add_sound(&server, DOLBY);
     refused("dash-3");
-    // It is the only one.
+    // It is the only one, beside pictures that can be had and that can't.
     change_manifest(&server, |manifest| manifest.replace(CODECS[2], DOLBY));
     refused("ba");
+    change_manifest(&server, |manifest| {
+        let odd = [(CODECS[0], ODD[0]), (CODECS[1], ODD[1]), (CODECS[2], DOLBY)];
+        let say = |text: String, (from, to)| text.replace(from, to);
+        odd.into_iter().fold(manifest.to_owned(), say)
+    });
+    refused("ba");
+}
+
+/// The same command does work when ffmpeg is there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ffmpeg"]
+async fn what_needs_ffmpeg_can_be_had_with_it() {
+    let (server, link) = dash_page().await;
+    change_manifest(&server, |manifest| {
+        let odd = CODECS.iter().zip(ODD);
+        odd.fold(manifest.to_owned(), |text, (from, to)| {
+            text.replace(from, to)
+        })
+    });
+    let sandbox = Sandbox::new("with-ffmpeg");
+    for (format, made) in [
+        ("dash-0+dash-2", (Some(720), true)),
+        ("dash-1", (Some(180), false)),
+        ("dash-2", (None, true)),
+    ] {
+        let args = ["get", &link, "-f", format];
+        without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+        sandbox.run(&args).ok();
+        let files = sandbox.files("");
+        let [file] = files.as_slice() else {
+            panic!("{files:?}");
+        };
+        assert_eq!(tracks_in(&sandbox.path(file)), made, "{format}: {file}");
+        std::fs::remove_file(sandbox.path(file)).unwrap();
+    }
 }
 
 #[cfg(unix)]

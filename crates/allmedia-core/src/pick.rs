@@ -464,11 +464,15 @@ impl<'a, 'k> Offered<'a, 'k> {
     ///   cannot be had. A selector that asks for the picture alone (`bv`)
     ///   still gets it.
     /// - When nothing is left, the failure is why the first choice could not
-    ///   be had: [`FailureKind::NeedsFfmpeg`] where ffmpeg would do it.
+    ///   be had, or [`FailureKind::NeedsFfmpeg`] where that would get one.
     /// - What can't be had only for now, a live stream or one whose server
     ///   doesn't answer, is a failure. Another format would be for good.
     pub(crate) fn pick(&self, selector: &Selector) -> Result<Pick<'a>, Failure> {
-        self.can_choose()?;
+        match self.can_choose() {
+            // Of those that the selector asks for, that is told below.
+            Err(e) if e.kind != FailureKind::NeedsFfmpeg => return Err(e),
+            _ => {}
+        }
         let offered = &self.info.formats;
         let duration = self.info.duration_ms;
         let has_sound = offered.iter().any(|f| f.kind.has_audio());
@@ -485,7 +489,7 @@ impl<'a, 'k> Offered<'a, 'k> {
             .filter(|f| !is_whole_manifest(f))
             .cloned()
             .collect();
-        let mut why = None;
+        let mut why: Option<Failure> = None;
         let pick = loop {
             let mut ids = selected(selector, &left, duration);
             if ids.is_none() && !(has_sound && has_video) {
@@ -497,6 +501,9 @@ impl<'a, 'k> Offered<'a, 'k> {
             match self.join(formats.clone()) {
                 Ok(pick) => break Some(pick),
                 Err(no) => {
+                    // The first, or one that can be helped.
+                    let can_be_helped = |e: &Failure| e.kind == FailureKind::NeedsFfmpeg;
+                    why = why.filter(|why| can_be_helped(why) || !can_be_helped(&no));
                     why.get_or_insert(no);
                     self.leave_out(&mut left, &formats);
                 }
@@ -1169,6 +1176,10 @@ mod tests {
         let failure = why(&page, DEFAULT_FORMAT);
         assert_eq!(failure.kind, FailureKind::NeedsFfmpeg);
         assert!(failure.message.contains("ffmpeg"), "{}", failure.message);
+        // This sound alone is for nobody, and ffmpeg is not to blame for it.
+        let failure = why(&page, "ba");
+        assert_eq!(failure.kind, FailureKind::Unsupported);
+        assert!(!failure.message.contains("ffmpeg"), "{}", failure.message);
         // WebM needs nobody.
         let vp9 = codec(track("vp9", picture, Some(2160)), "webm", "vp09.00.50.08");
         let opus = codec(track("opus", voice, None), "webm", "opus");
