@@ -1659,7 +1659,9 @@ impl Downloads {
         };
         let (count, only) = (ids.len(), only.as_deref());
         if unfinished.is_empty() {
-            return (sending > 0).then(|| words::stop_seeding_question(count, only, sending));
+            let folders = !self.those(ids, Row::has_folder).is_empty();
+            return (sending > 0)
+                .then(|| words::stop_seeding_question(count, only, sending, folders));
         }
         let (losing, files) = (unfinished.len(), self.with_file(ids).len());
         let is_begun = |row: &&Row| row.torrent().is_some() && row.job.downloaded > 0;

@@ -122,18 +122,35 @@ pub(super) fn remove_torrents_question(
 }
 
 /// What is asked before `count` downloads leave the list that have all
-/// arrived, and of which `sending` still send to others. Nothing is lost.
-pub(super) fn stop_seeding_question(count: usize, only: Option<&str>, sending: usize) -> Question {
+/// arrived, and of which `sending` still send to others. Nothing is lost
+/// unless the checkbox says so, and the text holds with it and without.
+/// `folders`: there is a torrent with a folder of its own among them.
+pub(super) fn stop_seeding_question(
+    count: usize,
+    only: Option<&str>,
+    sending: usize,
+    folders: bool,
+) -> Question {
     let question = remove_question(count, only, 0, 0, count);
-    let body = match (only, sending) {
-        (Some(_), _) => "This torrent stops seeding. Its files stay on disk.".to_owned(),
-        (None, 1) => "One of them stops seeding. The files stay on disk.".to_owned(),
-        (None, n) if n == count => "They stop seeding. The files stay on disk.".to_owned(),
-        (None, n) => format!(
-            "{} of them stop seeding. The files stay on disk.",
-            format::count(n)
-        ),
+    let who = match (only, sending) {
+        (Some(_), _) => "This torrent stops seeding".to_owned(),
+        (None, 1) => "One of them stops seeding".to_owned(),
+        (None, n) if n == count => "They stop seeding".to_owned(),
+        (None, n) => format!("{} of them stop seeding", format::count(n)),
     };
+    let what = match (only, folders) {
+        (Some(_), true) => {
+            "Its files stay on disk unless you also delete them. Files you added to its folder \
+             always stay."
+        }
+        (Some(_), false) => "Its file stays on disk unless you also delete it.",
+        (None, true) => {
+            "The files stay on disk unless you also delete them. Files you added to their \
+             folders always stay."
+        }
+        (None, false) => "The files stay on disk unless you also delete them.",
+    };
+    let body = format!("{who}. {what}");
     Question {
         body,
         is_danger: false,
@@ -558,14 +575,23 @@ mod tests {
         assert!(one.body.ends_with("files you added to the folder, stay."));
         let several = remove_torrents_question(3, None, 2, 1);
         assert!(several.body.contains(" Incomplete files will be deleted"));
-        for (count, sending, body) in [
-            (3, 1, "One of them stops seeding. The files stay on disk."),
-            (3, 2, "2 of them stop seeding. The files stay on disk."),
-            (3, 3, "They stop seeding. The files stay on disk."),
+        for (only, count, sending, who) in [
+            (Some("a"), 1, 1, "This torrent stops seeding. Its file"),
+            (None, 3, 1, "One of them stops seeding. The files"),
+            (None, 3, 2, "2 of them stop seeding. The files"),
+            (None, 3, 3, "They stop seeding. The files"),
         ] {
-            let question = stop_seeding_question(count, None, sending);
-            assert_eq!(question.body, body);
-            assert!(!question.is_danger);
+            for folders in [true, false] {
+                let question = stop_seeding_question(count, only, sending, folders);
+                assert!(!question.is_danger);
+                let body = question.body;
+                assert!(body.starts_with(who), "{body}");
+                // Under it is a box that deletes them.
+                assert_eq!(question.option, Some(ALSO_FILES));
+                assert!(body.contains(" on disk unless you also delete "), "{body}");
+                assert_eq!(body.contains(" Files you added to "), folders, "{body}");
+                assert_eq!(body.ends_with(" always stay."), folders, "{body}");
+            }
         }
         for only in [Some("a"), None] {
             let question = delete_folders_question(only.map_or(2, |_| 1), only);

@@ -304,12 +304,22 @@ fn removing_a_torrent_says_what_stays(cx: &mut TestAppContext) {
         "{}",
         running.body
     );
+    // It has arrived, in a folder of its own.
+    let mut job = screen.read(|view| {
+        let mut rows = view.list.rows().iter();
+        let row = rows.find(|row| row.job.name == "seeding").unwrap();
+        row.job.clone()
+    });
+    job.dest = Some("/nowhere/seeding".into());
+    screen.change(CoreEvent::Changed(job));
     let seeding = ask(&mut screen, "seeding").unwrap();
     assert!(!seeding.is_danger);
     assert_eq!(
         seeding.body,
-        "This torrent stops seeding. Its files stay on disk."
+        "This torrent stops seeding. Its files stay on disk unless you also delete them. Files \
+         you added to its folder always stay."
     );
+    assert!(seeding.option.is_some());
     assert_eq!(ask(&mut screen, "over"), None);
 }
 
