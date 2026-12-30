@@ -10,6 +10,15 @@ use allmedia_core::Settings;
 
 const APP_DIR: &str = "AllMediaDownloader";
 
+/// The file manager has a name of its own on each system.
+pub(crate) const SHOW_IN_FOLDER: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(windows) {
+    "Show in Explorer"
+} else {
+    "Show in folder"
+};
+
 /// The browser's helper program, which looks for the app where this says that
 /// it is.
 #[cfg(test)]
@@ -83,7 +92,7 @@ fn var(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     let found = if cfg!(windows) {
         var("USERPROFILE")
     } else {

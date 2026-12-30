@@ -305,7 +305,6 @@ pub(crate) struct Reception {
 impl Reception {
     /// The browsers whose extension has spoken to the app, now or in an
     /// earlier run. It keeps up with those that are heard from here on.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the settings window"))]
     pub(crate) fn browsers(&self) -> Browsers {
         self.browsers.clone()
     }

@@ -10,18 +10,10 @@ use super::{
     files,
     model::{Question, looks_like_link},
 };
+pub(super) use crate::paths::SHOW_IN_FOLDER;
 use crate::{
     clipboard::{Offered, Shown},
     format, refused,
-};
-
-/// The file manager has a name of its own on each system.
-pub(super) const SHOW_IN_FOLDER: &str = if cfg!(target_os = "macos") {
-    "Show in Finder"
-} else if cfg!(windows) {
-    "Show in Explorer"
-} else {
-    "Show in folder"
 };
 
 /// The keys as tooltips and menus write them, in the system's own symbols.
