@@ -77,6 +77,14 @@ impl Row {
     fn has_some(&self, folder: &Path) -> bool {
         self.job.state == JobState::Completed || Left::of(&self.job, folder) != Left::Nothing
     }
+
+    /// What it left in `folder` was there at its end, and isn't any more.
+    fn is_missing(&self, folder: &Path) -> bool {
+        match self.job.state {
+            JobState::Completed => self.job.dest.as_deref().is_some_and(is_gone),
+            _ => self.job.downloaded > 0 && Left::of(&self.job, folder) == Left::Nothing,
+        }
+    }
 }
 
 pub(crate) struct Several<'a, 'f> {
@@ -577,7 +585,10 @@ impl<'a, 'f> Several<'a, 'f> {
                 format!("{gone}The progress couldn't be saved: {why}. The next run may start over.")
             }
             None if is_folder_gone => format!("Stopped. {}", folder_may_come_back(folder)),
-            None => "Paused. Run the same command again to go on from here.".to_owned(),
+            None => {
+                let next = "Paused. Run the same command again to go on from here.";
+                format!("{next}{}", if_missing(&rows, folder))
+            }
         };
         self.session.say(next);
         Ok(End::new(keep, Err(Stop::Interrupted)))
@@ -589,10 +600,12 @@ impl<'a, 'f> Several<'a, 'f> {
         self.sort();
         let all = self.items_where(|_| true).len();
         let rows = std::mem::take(&mut self.rows);
+        let folder = self.command.dest.folder();
         // Failures that leave nothing behind, and nothing else.
         let mut is_useless = true;
         for row in &rows {
-            is_useless &= self.explain(row).is_some_and(|failed| !failed.keep);
+            let is_kept = self.explain(row).is_none_or(|failed| failed.keep);
+            is_useless &= !is_kept && !row.is_missing(folder);
         }
         if is_useless {
             // After Ctrl-C the core has stopped and can't take the partial
@@ -626,12 +639,14 @@ impl<'a, 'f> Several<'a, 'f> {
                 "The progress couldn't be saved: {why}. The next run may start over."
             ));
         } else if !is_useless {
-            let folder = self.command.dest.folder();
             let has_some = rows.iter().any(|row| row.has_some(folder));
             stop = stop.with_next(match is_folder_gone(&rows, folder) {
                 true if has_some => folder_may_come_back(folder),
                 true => folder_is_gone(folder),
-                false => "The same command tries again what failed, and only that.".to_owned(),
+                false => {
+                    let next = "The same command tries again what failed, and only that.";
+                    format!("{next}{}", if_missing(&rows, folder))
+                }
             });
         }
         End::new(!is_useless, Err(stop))
@@ -757,6 +772,19 @@ fn is_folder_gone(rows: &[Row], folder: &Path) -> bool {
     match folder.is_dir() {
         false => rows.iter().any(Row::has_begun),
         true => (rows.iter()).any(|row| Left::of(&row.job, folder) == Left::Away),
+    }
+}
+
+/// What to say behind the last words when there is a `folder`, and something
+/// of the `rows` is not in it any more. It can have been taken away, or be on
+/// a disk that went away between two downloads and has left the folder.
+fn if_missing(rows: &[Row], folder: &Path) -> String {
+    match rows.iter().any(|row| row.is_missing(folder)) {
+        false => String::new(),
+        true => format!(
+            " If the folder {} was on a disk that is not connected now, connect that first.",
+            folder.display()
+        ),
     }
 }
 

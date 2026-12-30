@@ -1772,6 +1772,13 @@ async fn a_finished_item_that_is_gone_is_not_called_saved() {
         first.display()
     );
     assert!(ran.err.contains(&gone), "{}", ran.err);
+    // It may have been on a disk that went away before the other began.
+    let next = format!(
+        "\nThe same command tries again what failed, and only that. If the folder {} was on a \
+         disk that is not connected now, connect that first.\n",
+        sandbox.path("out").display()
+    );
+    assert!(ran.err.ends_with(&next), "{}", ran.err);
     assert_saved(&ran.err, &bodies, &[4]);
     let ran = sandbox.run(&args).ok();
     assert_saved(&ran.err, &bodies, &[2, 4]);
