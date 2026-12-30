@@ -12,7 +12,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::{self, DirBuilder, File},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -155,7 +155,7 @@ impl Folder {
         most_files: usize,
         now: SystemTime,
     ) -> io::Result<Self> {
-        fs::create_dir_all(&path)?;
+        make_folder(&path)?;
         let folder = Self {
             path,
             most_bytes,
@@ -228,11 +228,16 @@ impl Folder {
     }
 
     fn write(&self, path: &Path, picture: &[u8]) -> io::Result<()> {
-        let create = || File::options().write(true).create_new(true).open(path);
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        // The picture says what somebody downloads.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let create = || options.open(path);
         let mut file = match create() {
             // The user has emptied the caches of the app while it runs.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(&self.path)?;
+                make_folder(&self.path)?;
                 create()?
             }
             other => other?,
@@ -395,6 +400,22 @@ impl Folder {
     fn files(&self) -> MutexGuard<'_, Files> {
         // Nothing in here is left half done by a panic that matters.
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Makes the folder of the pictures for its owner only, if there is none. The
+/// folders above it are made as the system makes them. One that is there stays
+/// as it is: the user may have let somebody in.
+fn make_folder(folder: &Path) -> io::Result<()> {
+    if let Some(above) = folder.parent() {
+        fs::create_dir_all(above)?;
+    }
+    let builder = &mut DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    match builder.create(folder) {
+        Err(_) if folder.is_dir() => Ok(()),
+        made => made,
     }
 }
 
@@ -634,6 +655,28 @@ mod tests {
         assert_eq!(noted(), at(0));
         folder.find(&key(1), at(61)).unwrap();
         assert_eq!(noted(), at(61));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_see_the_pictures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let temp = TempFolder::new("owner");
+        let folder = open(&temp, PLENTY, at(0));
+        let path = put(&folder, 1, at(1)).path;
+        assert_eq!((mode(temp.path()), mode(&path)), (0o700, 0o600));
+
+        // Emptied while the app runs.
+        fs::remove_dir_all(temp.path()).unwrap();
+        put(&folder, 1, at(2));
+        assert_eq!((mode(temp.path()), mode(&path)), (0o700, 0o600));
+
+        // One that is there stays as it is.
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        put(&open(&temp, PLENTY, at(3)), 2, at(4));
+        assert_eq!(mode(temp.path()), 0o755);
     }
 
     #[cfg(unix)]

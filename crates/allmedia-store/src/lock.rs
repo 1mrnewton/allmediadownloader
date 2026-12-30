@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::StoreError;
+use crate::{StoreError, private::for_owner_only};
 
 /// How long an open waits for a store of this same process that is in use
 /// and has not begun to close.
@@ -84,18 +84,14 @@ impl DbLock {
         let in_use = || StoreError::InUse { path: db.into() };
         let path = lock_path(db);
         let claim = Claim::take(&path, grace).ok_or_else(in_use)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| {
-                StoreError::Io(format!(
-                    "couldn't create the lock file {}: {e}",
-                    path.display()
-                ))
-            })?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let file = for_owner_only(&mut options).open(&path).map_err(|e| {
+            StoreError::Io(format!(
+                "couldn't create the lock file {}: {e}",
+                path.display()
+            ))
+        })?;
         match file.try_lock() {
             Ok(()) => Ok(Self { file, claim }),
             Err(TryLockError::WouldBlock) => Err(in_use()),

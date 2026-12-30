@@ -88,6 +88,8 @@ Any program that runs as the same user may connect. Others may not:
 - On Windows the lock, the note and with them the token are as private as the
   data folder: they inherit its rights. A data folder that other users can
   read, such as one directly on a data disk, gives this protection away.
+- `Endpoint::new` makes the data folder if there is none, on Unix with mode
+  0700. One that is there keeps its rights: it can be a folder of the user's.
 - There is no TCP port.
 
 Headers can hold cookies, and links can hold logins and tokens. `Debug`
