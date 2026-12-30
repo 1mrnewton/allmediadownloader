@@ -174,6 +174,9 @@ fn media(m: &MediaInfo, pick: std::result::Result<&[String], &Failure>) -> Strin
     if m.drm {
         out.push_str("drm:         yes (can't be downloaded)\n");
     }
+    if let Some(missing) = ui::left_out(&m.left_out) {
+        let _ = writeln!(out, "left out:    {missing}");
+    }
     let mut rows = vec![["id", "ext", "resolution", "proto", "size", "note"].map(str::to_owned)];
     rows.extend(m.formats.iter().map(|f| row(f, m.duration_ms)));
     // By id: the tracks of one manifest all have its link.

@@ -91,7 +91,8 @@ impl Display for Size {
     }
 }
 
-/// Says that something is missing from a list, and why. `None`: nothing is.
+/// Says that something is missing from a list or a page, and why. `None`:
+/// nothing is.
 pub(crate) fn left_out(items: &[LeftOut]) -> Option<String> {
     let is_protected = |item: &&LeftOut| item.reason == LeftOutReason::Protected;
     let (protected, closed): (Vec<_>, Vec<_>) = items.iter().partition(is_protected);
