@@ -309,11 +309,34 @@ fn formats(item: &Value) -> Vec<Format> {
     if let Some(url) = link(&item["music"]["playUrl"]) {
         out.push(Format {
             kind: FormatKind::AudioOnly,
-            note: text(&item["music"]["title"]),
+            note: sound_note(item),
             ..new_format(SOUND, url.clone(), ext_in_link(&url).unwrap_or("m4a"))
         });
     }
     out
+}
+
+/// The name of the post's sound, and that it is not the video's own.
+///
+/// The site keeps the sound as a clip that other videos can use, and a player
+/// repeats it when the video goes on for longer. A song is always such a clip.
+/// An original sound was mostly made with the video and is as long as it.
+fn sound_note(item: &Value) -> Option<String> {
+    let music = &item["music"];
+    let title = text(&music["title"]);
+    let seconds = number(&music["duration"]).filter(|s| *s > 0);
+    let is_song = music["original"] != Value::Bool(true);
+    let is_as_long = || seconds >= number(&item["video"]["duration"]);
+    if !is_song && is_as_long() {
+        return title;
+    }
+    let words = [
+        title,
+        seconds.map(|seconds| format!("{seconds} s")),
+        is_song.then(|| "the song".to_owned()),
+        Some("may be shorter than the video".to_owned()),
+    ];
+    Some(Vec::from_iter(words.into_iter().flatten()).join(", "))
 }
 
 /// What kind of file the link of a sound says it is. That of an original sound
@@ -336,10 +359,11 @@ fn audio_ext(ext: &str) -> Option<&'static str> {
     })
 }
 
-/// Asks the server what kind of file the sound is, where its link doesn't say.
+/// Asks the server what kind of file the sound is. What its link says of that
+/// counts only when the server doesn't tell: the site has sent songs as M4A
+/// behind links that call them MP3.
 async fn name_the_sound(cx: &ExtractCx, info: &mut MediaInfo) {
-    let sound = info.formats.iter_mut().find(|f| f.id == SOUND);
-    let Some(sound) = sound.filter(|f| ext_in_link(&f.url).is_none()) else {
+    let Some(sound) = info.formats.iter_mut().find(|f| f.id == SOUND) else {
         return;
     };
     let headers: Vec<_> = info.http_headers.clone().into_iter().collect();
@@ -373,7 +397,8 @@ fn codec_name(codec: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use allmedia_extract::{Selection, Selector};
+    use allmedia_extract::{Preset, Selection, Selector};
+    use serde_json::json;
 
     const PAGE: &str = include_str!("../tests/fixtures/tiktok-video.html");
 
@@ -593,6 +618,10 @@ mod tests {
             other => panic!("{s}: {other:?}"),
         };
         assert_eq!(pick("b"), "bytevc1_1080_1");
+        // The sound of the post never takes the place of the video's own.
+        for preset in [Preset::Best, Preset::MaxHeight(720), Preset::Compatible] {
+            assert_ne!(pick(&preset.selector()), "sound", "{preset:?}");
+        }
         assert_eq!(pick("b[height<=1280]"), "normal_720_0");
         assert_eq!(pick("ba"), "sound");
     }
@@ -645,7 +674,10 @@ mod tests {
             let sound = info.formats.last().expect("sound");
             assert_eq!(sound.id, "sound");
             assert_eq!(sound.ext, want, "{stated} {status}");
-            assert_eq!(sound.note.as_deref(), Some("Sample Song"));
+            assert_eq!(
+                sound.note.as_deref(),
+                Some("Sample Song, 12 s, the song, may be shorter than the video")
+            );
             // One small question, as the file itself has to be asked for.
             let asked = server.requests_to(PATH);
             assert_eq!(asked.len(), 1);
@@ -654,15 +686,57 @@ mod tests {
             assert_eq!(asked[0].header("referer"), Some("https://www.tiktok.com/"));
         }
 
-        // That of an original sound says it, so nobody is asked.
-        let server = serve_pages_logged(Vec::new()).await;
-        let original = PAGE.replace("https://v77.tiktokcdn.example", &server.base);
-        let mut info = from_page(&page, &original, None, &PatchSet::new()).expect("info");
-        name_the_sound(&cx, &mut info).await;
-        let sound = info.formats.last().expect("sound");
-        assert!(sound.url.as_str().starts_with(&server.base));
-        assert_eq!(sound.ext, "mp3");
-        assert!(server.request_log.lock().expect("log").is_empty());
+        // The link of an original sound says it is MP3. The server knows better,
+        // unless it doesn't say.
+        const ORIGINAL: &str = "/28b5efbb/6b309204/video/tos/useast2a/fdec9588/\
+                                ?a=1233&bt=125&mime_type=audio_mpeg&rc=c2FtcGxl";
+        for (stated, want) in [
+            ("audio/mp4", "m4a"),
+            ("audio/mpeg", "mp3"),
+            ("application/octet-stream", "mp3"),
+        ] {
+            let sound = Page::new(ORIGINAL, stated, "sound");
+            let server = serve_pages_logged(vec![sound]).await;
+            let original = PAGE.replace("https://v77.tiktokcdn.example", &server.base);
+            let mut info = from_page(&page, &original, None, &PatchSet::new()).expect("info");
+            name_the_sound(&cx, &mut info).await;
+            let sound = info.formats.last().expect("sound");
+            assert!(sound.url.as_str().starts_with(&server.base));
+            assert_eq!(sound.ext, want, "{stated}");
+            assert_eq!(server.requests_to(ORIGINAL).len(), 1);
+        }
+    }
+
+    #[test]
+    fn what_the_note_of_a_sound_says() {
+        for (music, want) in [
+            // As long as the video, and made with it.
+            (
+                json!({"title": "original sound", "original": true, "duration": 27}),
+                Some("original sound"),
+            ),
+            (
+                json!({"title": "original sound", "original": true, "duration": 12}),
+                Some("original sound, 12 s, may be shorter than the video"),
+            ),
+            (
+                json!({"title": "Big Fun", "original": false, "duration": 12}),
+                Some("Big Fun, 12 s, the song, may be shorter than the video"),
+            ),
+            // The length that the site gives a song need not be the clip's.
+            (
+                json!({"title": "Big Fun", "original": false, "duration": 60}),
+                Some("Big Fun, 60 s, the song, may be shorter than the video"),
+            ),
+            (
+                json!({"title": "Big Fun"}),
+                Some("Big Fun, the song, may be shorter than the video"),
+            ),
+            (json!({}), Some("the song, may be shorter than the video")),
+        ] {
+            let item = json!({"music": music, "video": {"duration": 27}});
+            assert_eq!(sound_note(&item).as_deref(), want, "{music}");
+        }
     }
 
     #[test]
