@@ -13,6 +13,7 @@ mod look;
 use std::{
     fmt,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -21,7 +22,7 @@ use allmedia_engine::SourceRequest;
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, Registry};
 use allmedia_net::{NetConfig, NetError, Url, shown};
 pub use allmedia_scripts::PublicKey;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::sleep};
 use tracing::info;
 
 use look::Fixes;
@@ -30,11 +31,12 @@ use look::Fixes;
 /// ([`crate::CoreConfig::live_fixes`]).
 ///
 /// What an earlier run left in the folder is used from the start, without the
-/// network. Then the published files are fetched, at once and again every few
-/// hours, and sooner when a site has changed. Nothing waits for that: not the
-/// start, not a download, not the shutdown. Whatever goes wrong with a file,
-/// the extractors go on with what they have, at worst with what is built in,
-/// and the log says why.
+/// network. The published files are fetched every few hours, and sooner when a
+/// site has changed. When that was last done is kept in the folder, for the
+/// next start and for the other programs that share it. Nothing waits for a
+/// look: not the start, not a download, not the shutdown. Whatever goes wrong
+/// with a file, the extractors go on with what they have, at worst with what
+/// is built in, and the log says why.
 #[derive(Clone)]
 pub struct LiveFixes {
     /// Whose files are accepted. One key as a rule, and two for as long as one
@@ -45,12 +47,15 @@ pub struct LiveFixes {
     /// The folder of the cache. Made when there is something to put in it.
     /// Several programs can share one, also at the same moment.
     pub folder: PathBuf,
-    /// How long after a look at the sources comes the next one. Up to a sixth
-    /// is added to that, so that not everybody asks at the same moment.
+    /// How long after a look at a source comes the next one, whichever program
+    /// makes it. Up to a sixth is added to that, so that not everybody asks at
+    /// the same moment. After a look that failed the pause is shorter, unless
+    /// the server says how long it wants to be left alone.
     pub look_every: Duration,
     /// A page that an extractor doesn't understand is a reason to look at
     /// once, and to try that link once more if there is something new. This is
-    /// how old the last look has to be for that.
+    /// how old the last look has to be for that. A server that wants to be left
+    /// alone is not asked for it.
     pub look_again_after: Duration,
 }
 
@@ -66,11 +71,13 @@ pub struct LiveSources {
 }
 
 /// The key and the addresses that are built into the app.
+#[cfg_attr(feature = "stand-in", allow(dead_code, reason = "not for a test"))]
 struct BuiltIn {
     /// Public halves, as `allmedia-sign public` prints them.
     keys: &'static [&'static str],
-    patches: &'static str,
-    scripts: &'static str,
+    /// `None` for a file that is never published.
+    patches: Option<&'static str>,
+    scripts: Option<&'static str>,
 }
 
 /// **The one place for the key and the addresses of the published files.**
@@ -81,14 +88,49 @@ struct BuiltIn {
 /// ```text
 /// Some(BuiltIn {
 ///     keys: &["<the 64 digits of the public half of allmedia-patches.key>"],
-///     patches: "https://<address>/patches.signed",
-///     scripts: "https://<address>/scripts.signed",
+///     patches: Some("https://<address>/patches.signed"),
+///     scripts: Some("https://<address>/scripts.signed"),
 /// })
 /// ```
 ///
-/// and each app hands it on, with its data folder, so that they share a cache:
-/// `config.live_fixes = LiveFixes::built_in(&data_folder)`.
+/// Nothing else is to be done. The apps have it switched on already, and an
+/// address where there is no file yet does no harm.
+#[cfg_attr(feature = "stand-in", allow(dead_code, reason = "not for a test"))]
 const BUILT_IN: Option<BuiltIn> = None;
+
+/// What takes the place of [`BUILT_IN`] in the tests of the apps. They start
+/// the real programs hundreds of times, and must not ask the real address.
+#[cfg(feature = "stand-in")]
+mod stand_in {
+    use std::cell::RefCell;
+
+    use super::{LiveFixes, LiveSources, PublicKey};
+
+    thread_local! {
+        static STAND_IN: RefCell<Option<(Vec<PublicKey>, LiveSources)>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<(Vec<PublicKey>, LiveSources)> {
+        STAND_IN.with_borrow(Clone::clone)
+    }
+
+    impl LiveFixes {
+        /// For tests: as long as `run` runs, and on this thread only,
+        /// [`LiveFixes::built_in`] finds this key and these addresses. Without
+        /// them it finds nothing, whatever is built in.
+        pub fn with_stand_in<T>(
+            keys: Vec<PublicKey>,
+            sources: LiveSources,
+            run: impl FnOnce() -> T,
+        ) -> T {
+            STAND_IN.set(Some((keys, sources)));
+            let result = run();
+            STAND_IN.set(None);
+            result
+        }
+    }
+}
 
 impl LiveFixes {
     /// Looks every six hours, and at a page that isn't understood if the last
@@ -106,18 +148,26 @@ impl LiveFixes {
     /// What is built into the app, with the cache in `data`, its data folder.
     /// `None` until the project has a key and an address.
     pub fn built_in(data: &Path) -> Option<Self> {
-        Self::of(&BUILT_IN?, data)
+        #[cfg(not(feature = "stand-in"))]
+        let built_in = BUILT_IN.and_then(|built_in| built_in.read());
+        #[cfg(feature = "stand-in")]
+        let built_in = stand_in::get();
+        let (keys, sources) = built_in?;
+        Some(Self::new(keys, sources, data.join("live-fixes")))
     }
+}
 
+#[cfg_attr(feature = "stand-in", allow(dead_code, reason = "not for a test"))]
+impl BuiltIn {
     /// `None` if one of the texts can't be read. A test sees to that.
-    fn of(built_in: &BuiltIn, data: &Path) -> Option<Self> {
-        let keys = built_in.keys.iter().map(|key| key.parse().ok());
+    fn read(&self) -> Option<(Vec<PublicKey>, LiveSources)> {
+        let keys = self.keys.iter().map(|key| key.parse().ok());
+        let source = |link: Option<&str>| link.map(str::parse).transpose().ok();
         let sources = LiveSources {
-            patches: Some(built_in.patches.parse().ok()?),
-            scripts: Some(built_in.scripts.parse().ok()?),
+            patches: source(self.patches)?,
+            scripts: source(self.scripts)?,
         };
-        let folder = data.join("live-fixes");
-        Some(Self::new(keys.collect::<Option<_>>()?, sources, folder))
+        Some((keys.collect::<Option<_>>()?, sources))
     }
 }
 
@@ -164,11 +214,13 @@ pub struct LiveStatus {
     /// built in do all the work.
     pub scripts: Option<u64>,
     /// When the sources were last asked for newer files, in Unix
-    /// milliseconds, whatever came of it. `None` if they were not since the
-    /// core has started.
+    /// milliseconds, whatever came of it. This core or an earlier one did, or
+    /// another program with the same folder. If there are two sources, the time
+    /// of the one that was asked longer ago; `None` until both were.
     pub looked_at: Option<i64>,
     /// That look failed, for at least one of the files: the source could not
-    /// be reached, or what it has was refused. The log says why.
+    /// be reached, or what it has was refused. The log says why. That a file
+    /// is not published is no failure.
     pub look_failed: bool,
 }
 
@@ -177,16 +229,9 @@ pub struct LiveStatus {
 pub(crate) struct Sites(Arc<Shared>);
 
 struct Shared {
-    /// What counts from now on.
-    current: Mutex<Arc<Reader>>,
+    /// What counts from now on. Whoever waits for something new watches it.
+    current: watch::Sender<Arc<Reader>>,
     fixes: Option<Fixes>,
-    last_look: Mutex<LastLook>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct LastLook {
-    at: Option<SystemTime>,
-    failed: bool,
 }
 
 /// The extractors and their values. Never changed, only replaced as a whole.
@@ -244,9 +289,8 @@ impl Sites {
             scripts: None,
         };
         Self(Arc::new(Shared {
-            current: Mutex::new(Arc::new(reader)),
+            current: watch::Sender::new(Arc::new(reader)),
             fixes,
-            last_look: Mutex::default(),
         }))
     }
 
@@ -258,24 +302,35 @@ impl Sites {
 
     /// What is behind `link`, asked with the headers that came with it. If the
     /// site seems to have changed, newer files are looked for, and with
-    /// something new the link is tried once more.
+    /// something new the link is tried once more: with each of the two files,
+    /// as one can come long before the other.
     pub(crate) async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
-        let first = self.0.current();
-        let result = first.extract(link).await;
+        let mut current = self.0.current.subscribe();
+        let mut used = current.borrow_and_update().clone();
+        let mut result = used.extract(link).await;
         let Some(fixes) = &self.0.fixes else {
             return result;
         };
-        if !result.as_ref().is_err_and(has_changed) {
-            return result;
+        let mut patience = pin!(sleep(fixes.patience));
+        let mut look = None;
+        while result.as_ref().is_err_and(has_changed) {
+            let now = current.borrow_and_update().clone();
+            if !Arc::ptr_eq(&used, &now) {
+                info!(url = shown(&link.url), "trying the page again, repaired");
+                result = now.extract(link).await;
+                used = now;
+                continue;
+            }
+            let look = look.get_or_insert_with(|| fixes.look_now());
+            tokio::select! {
+                // What a look has brought is in use before it is over.
+                biased;
+                _ = current.changed() => {}
+                _ = look.recv() => return result,
+                () = &mut patience => return result,
+            }
         }
-        fixes.look_now().await;
-        // They may also have come while the page was read.
-        let now = self.0.current();
-        if Arc::ptr_eq(&first, &now) {
-            return result;
-        }
-        info!(url = shown(&link.url), "trying the page again, repaired");
-        now.extract(link).await
+        result
     }
 
     /// For another request to `link`, with the headers that came with it.
@@ -290,25 +345,25 @@ impl Sites {
 
     pub(crate) fn status(&self) -> LiveStatus {
         let current = self.0.current();
-        let last = *lock(&self.0.last_look);
+        let last = self.0.fixes.as_ref().and_then(Fixes::last_look);
         LiveStatus {
             patches: current.patches,
             scripts: current.scripts,
-            looked_at: last.at.map(unix_ms),
-            look_failed: last.failed,
+            looked_at: last.map(|last| unix_ms(last.at)),
+            look_failed: last.is_some_and(|last| last.failed),
         }
     }
 }
 
 impl Shared {
     fn current(&self) -> Arc<Reader> {
-        lock(&self.current).clone()
+        self.current.borrow().clone()
     }
 
     /// What `fixes` has by now is used by everybody who begins from here on.
+    /// Never called twice at the same time.
     fn take_over(&self, fixes: &Fixes) {
-        let reader = Arc::new(fixes.reader());
-        *lock(&self.current) = reader;
+        self.current.send_replace(Arc::new(fixes.reader()));
     }
 }
 
@@ -376,26 +431,49 @@ mod tests {
         assert_eq!(changed, 2);
     }
 
-    #[test]
-    fn what_is_built_in_can_be_read() {
-        let data = Path::new("/data");
-        assert_eq!(LiveFixes::built_in(data).is_some(), BUILT_IN.is_some());
+    /// The public key of the first test in RFC 8032: nobody's.
+    const EXAMPLE: BuiltIn = BuiltIn {
+        keys: &["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"],
+        patches: Some("https://files.example/patches.signed"),
+        scripts: Some("https://files.example/scripts.signed"),
+    };
 
-        // The public key of the first test in RFC 8032: nobody's.
-        let example = BuiltIn {
-            keys: &["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"],
-            patches: "https://files.example/patches.signed",
-            scripts: "https://files.example/scripts.signed",
+    /// Fails for a slip in the texts, with which the apps would quietly fetch
+    /// nothing.
+    #[test]
+    fn what_is_built_in_can_be_used() {
+        let Some(built_in) = &BUILT_IN else {
+            return;
         };
-        let live = LiveFixes::of(&example, data).unwrap();
-        assert_eq!(live.keys.len(), 1);
-        assert_eq!(live.keys[0].to_string(), example.keys[0]);
-        assert_eq!(live.sources.patches.unwrap().as_str(), example.patches);
-        assert_eq!(live.sources.scripts.unwrap().as_str(), example.scripts);
-        assert_eq!(live.folder, data.join("live-fixes"));
+        let (keys, sources) = built_in.read().expect("every text can be read");
+        assert!(!keys.is_empty(), "nothing is fetched without a key");
+        let sources = [sources.patches, sources.scripts];
+        let sources: Vec<Url> = sources.into_iter().flatten().collect();
+        assert!(!sources.is_empty(), "there is nowhere to look");
+        assert!(sources.iter().all(|source| source.scheme() == "https"));
+        let example: PublicKey = EXAMPLE.keys[0].parse().unwrap();
+        assert!(!keys.contains(&example), "its secret half is public");
+    }
+
+    #[test]
+    fn a_built_in_key_and_its_addresses_arrive() {
+        let (keys, sources) = EXAMPLE.read().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].to_string(), EXAMPLE.keys[0]);
+        let link = |source: &Option<Url>| source.as_ref().map(Url::to_string);
+        assert_eq!(link(&sources.patches).as_deref(), EXAMPLE.patches);
+        assert_eq!(link(&sources.scripts).as_deref(), EXAMPLE.scripts);
+
+        // Only one kind of file is published.
+        let scripts = None;
+        let (_, sources) = BuiltIn { scripts, ..EXAMPLE }.read().unwrap();
+        assert!(sources.patches.is_some() && sources.scripts.is_none());
+
         for keys in [&["d75a"], &["not hexadecimal"]] {
-            assert!(LiveFixes::of(&BuiltIn { keys, ..example }, data).is_none());
+            assert!(BuiltIn { keys, ..EXAMPLE }.read().is_none());
         }
+        let patches = Some("no address");
+        assert!(BuiltIn { patches, ..EXAMPLE }.read().is_none());
     }
 
     #[test]

@@ -72,9 +72,10 @@ impl fmt::Debug for ProgressFn {
 /// also in the middle of a piece. Every complete piece stays in the folder
 /// and in the state file, so the next fetch into that folder carries on. So
 /// does the beginning of a piece, if the server can send the rest of it alone.
-/// If no segment is complete and there is less than half a mebibyte of such
-/// beginnings, the fetch removes what it made, and the folder is free for another one. With two
-/// exceptions it is then as it was before:
+/// If no segment is complete, there is less than 64 KiB of such beginnings and
+/// the fetch did not go on from an earlier one, it removes what it made, and
+/// the folder is free for another one. With two exceptions it is then as it was
+/// before:
 ///
 /// - Of several fetches that start on a missing folder at the same moment and
 ///   are all cancelled, the empty folder may stay.
@@ -204,6 +205,27 @@ pub struct EncryptedPiece<'a> {
 ///
 /// [`StreamError::Drm`]: crate::StreamError::Drm
 pub trait Decryptor: Send + Sync + fmt::Debug {
+    /// Gets what [`decrypt`](Self::decrypt) needs beside the piece: its key.
+    /// Called right before that, and the file at `piece.path` is not to be
+    /// touched yet.
+    ///
+    /// The piece is still what the server sent then. If this fails, or the
+    /// fetch is stopped while it waits, the piece stays in the folder, and is
+    /// not downloaded again for want of a key.
+    ///
+    /// The default gets nothing, and leaves it all to `decrypt`.
+    ///
+    /// # Errors
+    ///
+    /// As those of [`decrypt`](Self::decrypt).
+    fn prepare<'a>(
+        &'a self,
+        piece: EncryptedPiece<'a>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        let _ = piece;
+        Box::pin(async { Ok(()) })
+    }
+
     /// Replaces the content of `piece.path` with the decrypted bytes.
     ///
     /// The future is dropped when the fetch is stopped. Work it has handed
@@ -212,7 +234,9 @@ pub trait Decryptor: Send + Sync + fmt::Debug {
     ///
     /// # Errors
     ///
-    /// Any error fails the fetch, naming the piece.
+    /// Any error fails the fetch, naming the piece. One that
+    /// [`Aes128`](crate::aes::Aes128) calls a passing fault of the key's
+    /// server is first tried again like that of a piece.
     fn decrypt<'a>(
         &'a self,
         piece: EncryptedPiece<'a>,

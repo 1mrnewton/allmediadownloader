@@ -789,6 +789,7 @@ impl JobTask {
                 fresh.map_err(|NoFreshLink| StreamError::Expired {
                     piece: None,
                     status: 403,
+                    answer: None,
                 })
             })
         };
