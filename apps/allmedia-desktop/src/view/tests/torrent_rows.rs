@@ -300,7 +300,7 @@ fn removing_a_torrent_says_what_stays(cx: &mut TestAppContext) {
     assert!(
         running
             .body
-            .contains("files you added to the folder, stay."),
+            .contains("files you added to its folder, stay."),
         "{}",
         running.body
     );

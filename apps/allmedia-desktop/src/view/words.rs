@@ -100,7 +100,8 @@ const ALSO_FILES: &str = "Also delete the finished files from disk";
 
 /// The same where the `losing` that have not finished are torrents, or some of
 /// them are, and have something on disk. A file of a torrent that is complete
-/// is the user's, and so is what they have put into its folder.
+/// is the user's, and so is what they have put into its folder. The checkbox
+/// is about the others, which are finished, so the text is about these alone.
 pub(super) fn remove_torrents_question(
     count: usize,
     only: Option<&str>,
@@ -109,14 +110,14 @@ pub(super) fn remove_torrents_question(
 ) -> Question {
     let question = remove_question(count, only, losing, 0, files);
     let who = question.body.split_once('.').map_or("", |(who, _)| who);
-    let what = if only.is_some() {
-        "Its incomplete files"
+    let (their, folder) = if losing == 1 {
+        ("Its", "its folder")
     } else {
-        "Incomplete files"
+        ("Their", "their folders")
     };
     let body = format!(
-        "{who}. {what} will be deleted from disk. Complete files, and files you added to the \
-         folder, stay."
+        "{who}. {their} incomplete files will be deleted from disk. {their} complete files, and \
+         files you added to {folder}, stay."
     );
     Question { body, ..question }
 }
@@ -572,9 +573,17 @@ mod tests {
         let one = remove_torrents_question(1, Some("a"), 1, 0);
         assert!(one.is_danger);
         assert!(one.body.contains("Its incomplete files will be deleted"));
-        assert!(one.body.ends_with("files you added to the folder, stay."));
+        assert!(one.body.ends_with("files you added to its folder, stay."));
+        // The third is finished, and the box is about its files.
         let several = remove_torrents_question(3, None, 2, 1);
-        assert!(several.body.contains(" Incomplete files will be deleted"));
+        assert!(several.option.is_some());
+        assert_eq!(
+            several.body,
+            "2 of them aren’t finished. Their incomplete files will be deleted from disk. Their \
+             complete files, and files you added to their folders, stay."
+        );
+        let one = remove_torrents_question(3, None, 1, 2);
+        assert!(one.body.starts_with("One of them isn’t finished. Its "));
         for (only, count, sending, who) in [
             (Some("a"), 1, 1, "This torrent stops seeding. Its file"),
             (None, 3, 1, "One of them stops seeding. The files"),
