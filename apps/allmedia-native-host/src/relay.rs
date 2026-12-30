@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_ipc::{Client, Endpoint, Error, Extension, LeftOut, Reply, Request};
+use allmedia_ipc::{Client, Endpoint, Error, Extension, LeftOut, Reason, Reply, Request};
 use tokio::time::sleep;
 
 use crate::{
@@ -37,6 +37,8 @@ enum Failure {
     Ipc(Error),
     /// The app said no. The text is its own, for people.
     Refused(String),
+    /// The app is of a build that does not know the request.
+    TooOld,
     NoApp,
     Start(io::Error),
     /// It was started and does not listen yet.
@@ -62,6 +64,10 @@ impl Relay {
         };
         let done = match request {
             Request::Ping => self.ping(from).await.map(|up| Answer::running(id, up)),
+            request @ Request::Cookies { .. } => {
+                let done = self.hand_over(from, &request).await;
+                done.map(|()| Answer::taken(id))
+            }
             request => self.deliver(from, &request).await.map(|left_out| {
                 if !left_out.is_empty() {
                     report(&format!("the app left out {} of the links", left_out.len()));
@@ -88,6 +94,13 @@ impl Relay {
             Err(Error::NotRunning) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Gives cookies to the app if it runs. They are for the user who looks at
+    /// it now, so they neither start it nor wait for it.
+    async fn hand_over(&self, from: Option<&Extension>, request: &Request) -> Result<(), Failure> {
+        let client = self.client()?;
+        taken(client.send_from(from, request, ANSWER_LIMIT).await).map(drop)
     }
 
     /// The links that the app did not take, when it has taken the others.
@@ -127,6 +140,7 @@ fn taken(sent: Result<Reply, Error>) -> Result<Vec<LeftOut>, Failure> {
     match sent? {
         Reply::Accepted => Ok(Vec::new()),
         Reply::AcceptedWithout(left_out) => Ok(left_out),
+        Reply::Refused(refusal) if refusal.reason == Reason::Unknown => Err(Failure::TooOld),
         Reply::Refused(refusal) => Err(Failure::Refused(refusal.message)),
     }
 }
@@ -138,6 +152,7 @@ impl Failure {
         match self {
             Self::Ipc(e) => e.to_string(),
             Self::Refused(_) => "the app refused the request".to_owned(),
+            Self::TooOld => "the app does not know this kind of request".to_owned(),
             Self::NoApp => "the app is not beside this program".to_owned(),
             Self::Start(e) => format!("couldn't start the app: {e}"),
             Self::NotReady => "the app was started and does not listen".to_owned(),
@@ -173,9 +188,13 @@ impl Failure {
                 "The running All Media Downloader is newer than its connection to the browser. \
                  Install it again.",
             ),
-            Self::Ipc(Error::Version { .. }) => (
+            Self::Ipc(Error::Version { .. }) | Self::TooOld => (
                 Code::Version,
                 "The running All Media Downloader is an older version. Quit it and open it again.",
+            ),
+            Self::Ipc(Error::NotRunning) => (
+                Code::NotRunning,
+                "All Media Downloader is not running. Open it and try again.",
             ),
             Self::Ipc(Error::Unresponsive) => (
                 Code::NotRunning,

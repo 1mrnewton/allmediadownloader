@@ -20,6 +20,7 @@ mod crashed;
 mod details;
 mod facts;
 mod fresh;
+mod hand_over;
 mod logins;
 mod offers;
 mod pictures;

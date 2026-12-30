@@ -1,6 +1,7 @@
 # allmedia-ipc
 
-One running instance of the app, and links handed to it. A second launch, and
+One running instance of the app, and what others hand to it: links, and the
+cookies of one site from the browser extension. A second launch, and
 the browser's native host, reach the app that is already running over a local
 socket: a Unix socket, or a named pipe on Windows. Not published.
 
@@ -96,8 +97,10 @@ Headers can hold cookies, and links can hold logins and tokens. `Debug`
 output, errors and log lines show the names of headers without their values,
 and of a link its scheme and host. Titles and file names are not shown.
 
-The message of a refusal gets the same care: the links and header values of
-the request are found in it, whatever is in them, and replaced, also where
+Of the cookies of a site only their number is shown, not even their names.
+
+The message of a refusal gets the same care: the links, header values and
+cookie values of the request are found in it, whatever is in them, and replaced, also where
 `{:?}` wrote them. At any other link the message is cut off, because nobody
 can tell where a link with spaces in it ends.
 
@@ -105,6 +108,14 @@ can tell where a link with spaces in it ends.
 the message `the cookie session=s3cr3t has expired` goes out as it is, so the
 app must not put parts of a header or link in a message. An address without a
 scheme that was not in the request is not recognised either.
+
+Cookies are taken only from a message that says it is the browser extension's
+(`from`). That keeps out a second start and every tool that does not claim to be
+a browser. **It is no protection against a program of the same user that means
+to deceive:** it can write the same words. What it could reach by that is a
+question on the user's screen, which the app never answers itself. And such a
+program needs no detour to read cookies, because the browser's own files are
+open to it.
 
 What comes in is checked against the limits below and otherwise left as it
 is. **A suggested file name is only a suggestion**: it may contain `../`.
@@ -129,6 +140,14 @@ app     {"reply":"accepted"}
 - Of a link only `url` is required. `kind` says how the browser extension came
   by it: `caught` while a player of the page loaded it, `chosen` by the user on
   the page, or a `download` that the browser had begun.
+- `{"request":"cookies","site":"example.com","cookies":[{"name":"…","value":"…",
+  "domain":".example.com","hostOnly":false,"path":"/","secure":true,
+  "httpOnly":true,"session":false,"expirationDate":1999999999.5}],"from":{…}}`
+  hands over the cookies of the site that the user was on, with the fields of
+  the browsers' `cookies` interface; `partitionKey` can be there as well. It
+  needs a `from` that is understood, and all its cookies have to keep to the
+  limits, or none is taken. The app says yes when it asks the user, and does not
+  wait for what the user says.
 - Every request can have a `from`: the browser extension that sent it, with the
   browser it runs in (`chrome`, `edge`, `firefox` or `other`) and its own
   version, at most 32 digits and dots. The app hears of it as `Event::Heard`,
@@ -136,7 +155,7 @@ app     {"reply":"accepted"}
   not keep up misses it, and the client gets its reply all the same. In Rust it
   goes out with `Client::send_from`.
 - A `kind` or `from` that is not understood counts as left out. It never costs
-  the request.
+  the request, but for that of cookies.
 - A link that breaks a limit does not spoil the others. The app never sees
   it, and the reply names it by its place in the request, the first being 1,
   without repeating it:
@@ -167,6 +186,10 @@ not known what became of it. With every other error the app did not get it.
 | A file name | 1 KiB |
 | Headers of a link | 64 |
 | A header's name, value | 256 bytes, 32 KiB |
+| Cookies in a request | 400 |
+| A cookie's name and value together | 4 KiB |
+| A cookie's path | 1 KiB |
+| A cookie's host, the site | 254 bytes |
 | The version of the extension | 32 digits and dots |
 | Clients at once | 64; more wait in the system's queue |
 | Time for a greeting and a request | 3 s together, 250 ms when all places are taken |
@@ -179,10 +202,11 @@ makes room. Measured on macOS with 400 silent connections: a second launch
 handed its link over after 1.4 s.
 
 Links, file names and header names may not contain control characters, nor
-header values line breaks.
+header values line breaks. In a cookie no ASCII control character is taken but
+a tab, which browsers allow.
 
 The size of the message and the number of links are limits of the request.
-All others are limits of a link: one that breaks them is left out, and the
+So are all of cookies. The others are limits of a link: one that breaks them is left out, and the
 request is only refused if no link is left.
 
 ## Known limits

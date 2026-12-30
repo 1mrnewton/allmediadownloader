@@ -8,7 +8,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use allmedia_ipc::{Client, Event, Header, Link, Reply, Request};
+use allmedia_ipc::{Browser, Client, Cookie, Event, Extension, Header, Link, Reply, Request};
 use support::{Folder, LIMIT, primary, secondary};
 use tracing::{
     Metadata, Subscriber,
@@ -62,6 +62,24 @@ fn with(change: impl FnOnce(&mut Link)) -> Request {
     let mut link = link();
     change(&mut link);
     Request::Add { links: vec![link] }
+}
+
+fn cookies(value: &str) -> Request {
+    Request::Cookies {
+        site: "files.example".into(),
+        cookies: vec![Cookie {
+            name: "session".into(),
+            value: value.into(),
+            domain: "files.example".into(),
+            host_only: true,
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            session: true,
+            expiration_date: None,
+            partition_key: None,
+        }],
+    }
 }
 
 #[tokio::test]
@@ -146,12 +164,37 @@ async fn no_header_value_login_or_query_is_ever_shown() {
     };
     assert_eq!(refusal.message, "can't take \"…\": bad header \"…\"");
 
+    // The cookies of a site: taken, refused in words that repeat one, and
+    // refused because nobody says that they are the extension's.
+    let chrome = Extension::new(Browser::Chrome, "1").unwrap();
+    let request = cookies("s3cr3t-value");
+    show(&request);
+    for turn in 0..2 {
+        let app = async {
+            loop {
+                match listener.next().await.unwrap() {
+                    Event::Request { answer, .. } if turn == 0 => break answer.accept(),
+                    Event::Request { answer, .. } => break answer.refuse("bad: s3cr3t-value"),
+                    _ => {}
+                }
+            }
+        };
+        let (heard, reply) = tokio::join!(app, client.send_from(Some(&chrome), &request, LIMIT));
+        assert!(heard);
+        show(&reply);
+    }
+    let reply = client.send(&request, LIMIT).await;
+    assert!(matches!(reply, Ok(Reply::Refused(_))), "{reply:?}");
+    show(&reply);
+
     // Refused before it is sent.
     for request in [
         with(|l| l.url.push('\n')),
         with(|l| l.headers[0].value.push('\n')),
         with(|l| l.headers[0].name = "Cookie: s3cr3t".into()),
         with(|l| l.url = format!("https://a.example/{}?s3cr3t", "a".repeat(20_000))),
+        cookies("s3cr3t\r\nb: c"),
+        cookies(&"s3cr3t".repeat(1000)),
     ] {
         show(&request);
         let error = client.send(&request, LIMIT).await.unwrap_err();
@@ -173,6 +216,7 @@ async fn no_header_value_login_or_query_is_ever_shown() {
 
     let log = LOG.lock().unwrap_or_else(PoisonError::into_inner).clone();
     // The log and the output are there at all.
+    assert!(log.contains("cookies=1"), "{log}");
     assert!(log.contains("https://files.example/…"), "{log}");
     assert!(log.contains("dropped a client") || cfg!(not(unix)), "{log}");
     assert!(shown.contains("Cookie: …"), "{shown}");
@@ -198,6 +242,7 @@ async fn by_hand(folder: &Folder) {
         r#"{"request":"add","links":[{"url":"https://anna:hunter2@a.example/\n?sig=s3cr3t"}]}"#,
         r#"{"request":"add","links":[{"url":"a","headers":[{"name":"Cookie: s3cr3t","value":""}]}]}"#,
         r#"{"request":"add","links":[{"url":"s3cr3t"#,
+        r#"{"request":"cookies","site":"a.example","cookies":[{"name":"s3cr3t","value":7}]}"#,
     ] {
         let mut stream = UnixStream::connect(folder.socket()).await.unwrap();
         for json in [r#"{"protocol":"allmedia-ipc","version":1}"#, request] {

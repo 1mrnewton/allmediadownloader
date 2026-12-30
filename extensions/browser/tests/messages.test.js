@@ -61,6 +61,14 @@ test("the app hears of the extension when the browser starts, when it is new, an
   expect(browser.messages("ping")).toEqual([ping(1)]);
   await browser.popup(1, { type: "ping" });
   expect(browser.messages("ping")).toEqual([ping(1), ping(2)]);
+
+  // Switched on again. Older browsers and Firefox don't tell.
+  browser.api.runtime.onEnabled.fire();
+  await browser.settle();
+  expect(browser.messages("ping")).toEqual([ping(1), ping(2), ping(3)]);
+  browser.chrome = false;
+  browser.start();
+  expect(browser.api.runtime.onEnabled).toBeUndefined();
 });
 
 test("the browsers are told apart by what they call themselves", () => {

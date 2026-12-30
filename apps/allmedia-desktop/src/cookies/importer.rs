@@ -4,7 +4,7 @@
 
 use allmedia_core::CookiesFrom;
 use gpui::{
-    AppContext, Context, DismissEvent, Entity, EventEmitter, SharedString, Subscription, Task,
+    App, AppContext, Context, DismissEvent, Entity, EventEmitter, SharedString, Subscription, Task,
     Window,
 };
 
@@ -13,7 +13,7 @@ use super::{
     offer::Offer,
     saved::Cookies,
     wanted::Wanted,
-    words::Place,
+    words::{self, Place},
 };
 use crate::settings::{PathKind, PickPath};
 
@@ -37,7 +37,9 @@ struct Asking {
 impl EventEmitter<NotImported> for Importer {}
 
 impl Importer {
-    pub(crate) fn new(cookies: Entity<Cookies>, place: Place) -> Self {
+    pub(crate) fn new(cookies: Entity<Cookies>, place: Place, cx: &mut Context<Self>) -> Self {
+        let this = cx.weak_entity();
+        cookies.update(cx, |cookies, _| cookies.add_importer(this));
         Self {
             cookies,
             place,
@@ -56,6 +58,10 @@ impl Importer {
         self.working.is_some()
     }
 
+    pub(super) fn is_busy(&self) -> bool {
+        self.is_open() || self.is_working()
+    }
+
     pub(crate) fn dialog(&self) -> Option<impl gpui::IntoElement + use<>> {
         self.asking.as_ref().map(|asking| asking.dialog.clone())
     }
@@ -69,7 +75,7 @@ impl Importer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_working() || self.is_open() {
+        if self.is_busy() {
             return;
         }
         let picked = pick_path(PathKind::Cookies, window, cx);
@@ -78,8 +84,7 @@ impl Importer {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.working = None;
                 if let Some(from) = from {
-                    let offer = move |from, read| Offer::of_file(from, read, wanted.as_ref());
-                    this.look_into(from, offer, window, cx);
+                    this.look_into_file(from, wanted, window, cx);
                 }
             });
         }));
@@ -87,28 +92,46 @@ impl Importer {
 
     /// Asks about cookies that did not come out of a file: `json` is what the
     /// browser extension sent for the site of `host`, because the user has
-    /// asked it to.
-    #[allow(dead_code)] // The extension can't send them yet.
+    /// asked it to. `answer` hears once that the dialog is open, or why there
+    /// is none. That is not said here as well: the user looks at the browser.
     pub(crate) fn hand_over(
         &mut self,
         json: Vec<u8>,
         host: String,
+        answer: impl FnOnce(Result<(), &'static str>, &mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_open() {
+        let this = cx.weak_entity();
+        if self.is_busy() || self.cookies.read(cx).is_busy_elsewhere(&this, cx) {
+            answer(Err(words::ONE_AT_A_TIME), window, cx);
             return;
         }
         let from = CookiesFrom::Extension(json);
-        let offer = move |from, read| Offer::handed_over(from, read, &host);
-        self.look_into(from, offer, window, cx);
+        let read = self.cookies.read(cx).look_into(from.clone(), cx);
+        self.working = Some(cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.working = None;
+                // An error has been logged, and its words are about a file.
+                let offer = read.ok();
+                let offer = offer.and_then(|read| Offer::handed_over(from, read, &host));
+                let opened = match offer {
+                    Some(offer) => {
+                        this.ask(offer, window, cx);
+                        Ok(())
+                    }
+                    None => Err(words::NOTHING_HANDED_OVER),
+                };
+                answer(opened, window, cx);
+            });
+        }));
     }
 
-    fn look_into(
+    fn look_into_file(
         &mut self,
         from: CookiesFrom,
-        offer: impl FnOnce(CookiesFrom, allmedia_core::CookiesFile) -> Result<Offer, SharedString>
-        + 'static,
+        wanted: Option<Wanted>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -117,7 +140,7 @@ impl Importer {
             let read = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.working = None;
-                match read.and_then(|read| offer(from, read)) {
+                match read.and_then(|read| Offer::of_file(from, read, wanted.as_ref())) {
                     Ok(offer) => this.ask(offer, window, cx),
                     Err(why) => cx.emit(NotImported(why)),
                 }

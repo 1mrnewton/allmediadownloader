@@ -24,7 +24,12 @@ impl Screen<'_> {
 
     /// Puts a download in the list that has failed so. `has_page` is `None`
     /// if another link is of no use.
-    fn show_expired(&mut self, name: &str, kind: FailureKind, has_page: Option<bool>) -> JobId {
+    pub(super) fn show_expired(
+        &mut self,
+        name: &str,
+        kind: FailureKind,
+        has_page: Option<bool>,
+    ) -> JobId {
         let reason = "expired".to_owned();
         let id = self.show(name, JobState::Failed { reason });
         let mut job = self.read(|view| view.list.get(id).unwrap().job.clone());
@@ -105,7 +110,7 @@ impl Screen<'_> {
         }
     }
 
-    fn has_link_dialog(&mut self) -> bool {
+    pub(super) fn has_link_dialog(&mut self) -> bool {
         self.read(|view| view.link_dialog().is_some())
     }
 
