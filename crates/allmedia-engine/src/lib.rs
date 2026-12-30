@@ -95,6 +95,6 @@ pub use packed::Packing;
 pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};
 pub use progress::{Progress, SpeedMeter};
 pub use rate::{RateLimiter, RateShare};
-pub use room::free_space;
+pub use room::{allocated, free_space};
 pub use segments::{RangeProgress, Segment, SegmentIdx, SegmentTable};
 pub use source::{BoxFuture, Source, SourceRequest, UrlSource};
