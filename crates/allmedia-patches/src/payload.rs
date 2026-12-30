@@ -29,11 +29,11 @@ const MAX_DEPTH: usize = 4;
 ///
 /// let payload = Payload::parse(br#"{
 ///     "app": {"from": "0.2.0", "before": "0.4.0"},
-///     "patches": {"instagram": {"doc_id": "8845758582119845"}}
+///     "patches": {"x": {"query_id": "2ICDjqPd81tulZcYrtpTuQ"}}
 /// }"#).unwrap();
 /// assert!(payload.is_for("0.3.1".parse().unwrap()));
 /// assert!(!payload.is_for("0.4.0".parse().unwrap()));
-/// assert_eq!(payload.patches().str("instagram", "doc_id", "0"), "8845758582119845");
+/// assert_eq!(payload.patches().str("x", "query_id", "0"), "2ICDjqPd81tulZcYrtpTuQ");
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Payload {

@@ -10,7 +10,7 @@ use super::{
     model::Area,
 };
 use crate::{
-    theme::{ROW_H, Theme},
+    theme::{OPACITY_UNDER_DROP, ROW_H, Theme},
     ui::Scrollbar,
 };
 
@@ -31,14 +31,25 @@ impl MainView {
             .w_full()
             .flex()
             .flex_col()
+            .relative()
             .tab_place(TabPlace::List)
             .track_focus(&focus.tab_index(TabPlace::List.index()))
             .child(self.stage.begin());
         let place = self.list_actions(place, cx);
+        let under = if self.is_drop_target() {
+            OPACITY_UNDER_DROP
+        } else {
+            1.
+        };
+        let target = self.render_drop_target(&Theme::of(cx));
         let area = self.list.area(self.filter);
         if area != Area::Rows {
             self.want_pictures(0..0, window, cx);
-            return place.children(self.render_no_rows(area, window, &Theme::of(cx)));
+            let t = Theme::of(cx);
+            let nothing = self.render_no_rows(area, window, &t);
+            return place
+                .children(nothing.map(|nothing| nothing.opacity(under)))
+                .children(target);
         }
         let bar = self.scrollbar.clone();
         let rows = uniform_list(
@@ -59,16 +70,18 @@ impl MainView {
         .track_scroll(self.scroll.clone())
         .on_scroll_wheel(move |_, _, cx| bar.update(cx, Scrollbar::show))
         .size_full();
-        place.child(
+        let list = place.child(
             div()
                 .debug_selector(|| "the list".into())
+                .opacity(under)
                 .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .child(rows)
                 .child(self.scrollbar.clone()),
-        )
+        );
+        list.children(target)
     }
 
     /// Has the pictures of these rows of the list, which are in sight, and of

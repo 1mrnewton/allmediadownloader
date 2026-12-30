@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use allmedia_core::{
     Choice as CoreChoice, CoreError, DEFAULT_FORMAT, DiskProblem, Failure, FailureFacts,
     FailureKind, Format, FormatKind, FormatPick, Inspection, LeftOutReason, MediaInfo, Offers,
-    Playlist, PlaylistEntry, Protocol, Quality, Selection, Selector, selector_for,
+    Playlist, PlaylistEntry, Protocol, Quality, Selection, Selector, TorrentInfo, selector_for,
 };
 
 use super::{failures, needs::Room, words};
@@ -60,6 +60,8 @@ pub(super) enum Found {
     /// It is a video or a sound, or a list of them, and a sheet asks for the
     /// quality.
     Sheet(Box<Offer>),
+    /// It is a torrent, and a sheet asks for the files.
+    Torrent(Box<TorrentInfo>),
     /// There is nothing to ask, and this is the answer.
     Take(CoreChoice),
 }
@@ -77,6 +79,7 @@ pub(super) fn found(
             ..
         } if is_out_of_reach(&info, why.kind) => return Err(CoreError::Failed(why)),
         Inspection::Playlist(list) => Found::Sheet(Box::new(offer_of_list(&list, default)?)),
+        Inspection::Torrent(info) => Found::Torrent(info),
         // A file is what it is. It only gets here if the link led to
         // something else before.
         found => match offer(&found, default) {

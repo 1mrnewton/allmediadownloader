@@ -3,7 +3,7 @@
 
 use gpui::{Div, div, prelude::*, px};
 
-use super::MainView;
+use super::{MainView, words};
 use crate::{
     format,
     theme::{
@@ -26,6 +26,7 @@ impl MainView {
         // The two sizes of the reading share a baseline. The reading stands
         // 4 px under the first line.
         let reading = div()
+            .debug_selector(|| "meter reading".to_owned())
             .flex()
             .flex_none()
             .items_baseline()
@@ -52,6 +53,20 @@ impl MainView {
                 )
             })
         };
+        // What torrents send stands at the end of the same baseline, while
+        // something is sent.
+        let up = self.list.total_up_speed();
+        let reading = reading.when(up > 0, |reading| {
+            reading.child(
+                div()
+                    .debug_selector(|| "meter-up".to_owned())
+                    .flex_none()
+                    .ml_auto()
+                    .text(TEXT_SM)
+                    .text_color(t.text_tertiary)
+                    .child(words::up_speed(up)),
+            )
+        });
         let samples = self.speeds.iter().copied().collect();
         div()
             .flex_none()

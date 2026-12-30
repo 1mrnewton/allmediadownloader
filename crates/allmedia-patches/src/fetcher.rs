@@ -87,6 +87,9 @@ pub enum Refresh<P> {
     Off,
     /// What is in use is what is published.
     NothingNew,
+    /// The server says that there is no such file (404 or 410). What is in use
+    /// stays in use: to take a file back, an empty one is published.
+    NotPublished,
     /// What is published is for other versions of the app. What is in use
     /// stays in use.
     NotForThisVersion { serial: u64 },
@@ -123,9 +126,9 @@ pub struct Fetcher<P>(Arc<Inner<P>>);
 /// Newer values for the constants of the site extractors.
 pub type Patches = Fetcher<Payload>;
 
-struct Inner<P> {
-    config: Config,
-    cache: Cache,
+pub(crate) struct Inner<P> {
+    pub(crate) config: Config,
+    pub(crate) cache: Cache,
     current: Mutex<Option<Arc<Published<P>>>>,
     /// The highest serial number this process has seen, should the note on
     /// the disk get lost.
@@ -231,7 +234,9 @@ impl<P: Content> Fetcher<P> {
     /// stays as it is. Without a source or a key this does nothing.
     ///
     /// If another process got a newer file while this one was waiting for its
-    /// reply, the newer one is taken from the cache.
+    /// reply, that one is taken from the cache, provided that this version of
+    /// the app can use it. If it can't, the reply is refused as older than one
+    /// that was seen ([`Refusal::OldSerial`]), as it is from then on.
     pub async fn refresh(&self) -> Result<Refresh<P>, Error> {
         let config = &self.0.config;
         let Some(source) = config.source.clone().filter(|_| !config.keys.is_empty()) else {
@@ -253,6 +258,7 @@ impl<P: Content> Fetcher<P> {
             (Reply::NotModified, Some((bytes, etag))) => (bytes, Some(etag)),
             // `fetch` tells this only if it was given an ETag.
             (Reply::NotModified, None) => return Ok(Refresh::NothingNew),
+            (Reply::NotThere, _) => return Ok(Refresh::NotPublished),
         };
         self.on_disk(move |inner| inner.arrived(bytes, shown(&source), etag, before.newest))
             .await?
@@ -260,7 +266,7 @@ impl<P: Content> Fetcher<P> {
 
     /// Runs `work`, which reads and writes files, where that holds up nothing
     /// else.
-    async fn on_disk<T: Send + 'static>(
+    pub(crate) async fn on_disk<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Inner<P>) -> T + Send + 'static,
     ) -> Result<T, Error> {
@@ -438,6 +444,7 @@ enum Reply {
     },
     /// Only for a request with an ETag.
     NotModified,
+    NotThere,
 }
 
 async fn fetch(net: &Net, source: &Url, known: Option<&HeaderValue>) -> Result<Reply, Error> {
@@ -460,6 +467,9 @@ async fn fetch(net: &Net, source: &Url, known: Option<&HeaderValue>) -> Result<R
     }
     if known.is_some() && reply.status() == StatusCode::NOT_MODIFIED {
         return Ok(Reply::NotModified);
+    }
+    if [StatusCode::NOT_FOUND, StatusCode::GONE].contains(&reply.status()) {
+        return Ok(Reply::NotThere);
     }
     if let Some(refused) = reply.status_error() {
         return Err(match reply.retry_after() {

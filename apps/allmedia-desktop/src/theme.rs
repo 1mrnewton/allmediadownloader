@@ -428,7 +428,6 @@ impl Global for KeyboardNav {}
 
 // ---- opacity ----------------------------------------------------------------
 pub(crate) const OPACITY_DRAGGED: f32 = 0.6; // a row being dragged
-#[expect(dead_code)] // Until files can be dropped on the window.
 pub(crate) const OPACITY_UNDER_DROP: f32 = 0.4; // rows under the drop target
 
 // ---- windows (§4.6, §5.19, §5.22) -------------------------------------------

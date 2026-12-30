@@ -143,6 +143,15 @@ impl Tree {
         tree
     }
 
+    /// Every name, as it is shown.
+    #[cfg(test)]
+    pub(super) fn names(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .map(|node| node.name.to_string())
+            .collect()
+    }
+
     // ---- what there is ------------------------------------------------------------
 
     /// How many files there are.

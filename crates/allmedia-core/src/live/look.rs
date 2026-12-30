@@ -1,10 +1,18 @@
 //! Looking for newer signed files: at the start, every few hours after that,
 //! and when a page isn't understood.
 //!
-//! One task does all of it ([`keep_fresh`]), so there is one look at a time,
-//! and nobody who stops waiting for a look stops the look.
+//! Each of the two files has looks of its own, with their own pauses: they may
+//! be on different servers, and one that is slow or missing is no reason to
+//! keep the other from being used. One task does all of it ([`keep_fresh`]).
+//! So there is one look at a time for each file, and nobody who stops waiting
+//! for a look stops the look.
+//!
+//! When the last look was, and what the server said to it, is kept beside the
+//! cached file. A command that runs for a second goes by what the one before
+//! it was told, and so does every other program with that folder.
 
 use std::{
+    convert::Infallible,
     hash::{BuildHasher, RandomState},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -12,15 +20,18 @@ use std::{
 
 use allmedia_extract::{ExtractCx, Registry};
 use allmedia_net::{Net, NetConfig, NetError, RetryPolicy};
-use allmedia_patches::{Config, Content, Error, Patches, Payload, Published, Refresh, Version};
-use allmedia_scripts::{Limits, Payload as ScriptsPayload, ScriptFetcher, Scripts, with_scripts};
+use allmedia_patches::{
+    Config, Content, Error, Fetcher, Look, Patches, Payload, Published, Refresh, Version,
+};
+use allmedia_scripts::{Limits, Payload as ScriptsPayload, Scripts, with_scripts};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
-    time::{sleep, timeout},
+    sync::{mpsc, watch},
+    task::spawn_blocking,
+    time::sleep,
 };
 use tracing::{debug, info, warn};
 
-use super::{LastLook, LiveFixes, Reader, Shared, lock};
+use super::{LiveFixes, Reader, Shared, lock};
 use crate::source::raised;
 
 /// The pause after the first look that fails. It doubles with each one after
@@ -30,34 +41,69 @@ const FIRST_PAUSE: Duration = Duration::from_secs(5 * 60);
 /// No pause is longer, whatever a server or the app's own setting says.
 const LONGEST_PAUSE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// How long a page that isn't understood waits for a look. It has failed
-/// already; a server that says nothing should not keep that from the user.
+/// How long a page that isn't understood waits for something new. It has
+/// failed already; a server that says nothing should not keep that from the
+/// user.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The longest single sleep. The clock on the wall goes on while the computer
 /// sleeps, but timers don't, so it is looked at now and then.
 const GLANCE: Duration = Duration::from_secs(10 * 60);
 
-/// Somebody waits for a look. Its end is the answer.
-type Ask = oneshot::Sender<()>;
+/// Somebody waits for a look. Nothing is ever sent: the end of the look drops
+/// it, and that is the answer.
+type Ask = mpsc::Sender<Infallible>;
 
 /// The signed files, and what they repair.
 pub(super) struct Fixes {
-    patches: Patches,
-    scripts: ScriptFetcher,
+    patches: File<Payload>,
+    scripts: File<ScriptsPayload>,
     app: Version,
     /// The built-in extractors. A file of scripts replaces the one before it,
     /// so it is always put in front of these.
     base: Registry,
     /// Without any values.
     cx: ExtractCx,
-    look_every: Duration,
-    look_again_after: Duration,
-    patience: Duration,
+    pace: Pace,
+    pub(super) patience: Duration,
+}
+
+/// How often to look.
+struct Pace {
+    /// [`LiveFixes::look_every`]
+    every: Duration,
+    /// [`LiveFixes::look_again_after`]
+    again_after: Duration,
+    /// [`GLANCE`], but in a test.
+    glance: Duration,
+    /// The clock on the wall, but in a test.
+    now: Box<dyn Fn() -> SystemTime + Send + Sync>,
+}
+
+/// The last look at a source, by this program or by another one, and how long
+/// to wait after it.
+struct Last {
+    look: Look,
+    pause: Duration,
+}
+
+/// One of the signed files, and the looks for a newer one.
+struct File<P> {
+    fetcher: Fetcher<P>,
+    /// Whether there is a source and a key.
+    can_look: bool,
     ask: mpsc::UnboundedSender<Ask>,
     /// Until [`keep_fresh`] takes it. Gone from the start if there is nowhere
     /// to look.
     asked: Mutex<Option<mpsc::UnboundedReceiver<Ask>>>,
+    /// `None` until the first look is over.
+    last_look: Mutex<Option<LastLook>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LastLook {
+    pub(super) at: SystemTime,
+    pub(super) failed: bool,
 }
 
 /// How a look went.
@@ -66,7 +112,7 @@ struct Outcome {
     is_new: bool,
     failed: bool,
     /// What the server wants to be left alone for.
-    leave_alone: Option<Duration>,
+    leave_alone: Duration,
 }
 
 impl Fixes {
@@ -92,33 +138,32 @@ impl Fixes {
             config.keys.clone_from(&live.keys);
             config
         };
-        let sources = &live.sources;
-        let can_look =
-            !live.keys.is_empty() && (sources.patches.is_some() || sources.scripts.is_some());
-        let (ask, asked) = mpsc::unbounded_channel();
         Ok(Self {
-            patches: Patches::new(config(&sources.patches)),
-            scripts: ScriptFetcher::new(config(&sources.scripts)),
+            patches: File::new(config(&live.sources.patches)),
+            scripts: File::new(config(&live.sources.scripts)),
             app,
             base: base.clone(),
             cx: cx.clone(),
-            look_every: live.look_every,
-            look_again_after: live.look_again_after,
+            pace: Pace {
+                every: live.look_every,
+                again_after: live.look_again_after,
+                glance: GLANCE,
+                now: Box::new(SystemTime::now),
+            },
             patience: PATIENCE,
-            ask,
-            asked: Mutex::new(can_look.then_some(asked)),
         })
     }
 
     /// Takes into use what an earlier run left. Makes no request.
     pub(super) fn load_cached(&self) {
-        cached(self.patches.load_cached());
-        cached(self.scripts.load_cached());
+        self.patches.load_cached();
+        self.scripts.load_cached();
     }
 
     /// What to read pages with, by the files in use.
     pub(super) fn reader(&self) -> Reader {
-        let (patches, scripts) = (self.patches.current(), self.scripts.current());
+        let patches: &Patches = &self.patches.fetcher;
+        let scripts = self.scripts.fetcher.current();
         let registry = match &scripts {
             Some(file) => {
                 let scripts = Scripts::from(&**file);
@@ -127,111 +172,249 @@ impl Fixes {
             None => self.base.clone(),
         };
         Reader {
-            cx: self.cx.clone().with_patches(self.patches.values()),
+            cx: self.cx.clone().with_patches(patches.values()),
             registry,
-            patches: patches.map(|file| file.serial()),
+            patches: patches.serial(),
             scripts: scripts.map(|file| file.serial()),
         }
     }
 
-    /// Waits for a look, but not for long. If the last one was a moment ago,
-    /// or the server wants to be left alone, that is over at once.
-    pub(super) async fn look_now(&self) {
-        let (ask, answer) = oneshot::channel();
-        if self.ask.send(ask).is_ok() {
-            let _ = timeout(self.patience, answer).await;
-        }
+    /// Asks for a look at each of the files. What is returned ends when both
+    /// are over. If the last look was a moment ago, or the server wants to be
+    /// left alone, that is at once.
+    pub(super) fn look_now(&self) -> mpsc::Receiver<Infallible> {
+        let (ask, answer) = mpsc::channel(1);
+        // An error means that nobody looks there, and drops it.
+        let _ = self.patches.ask.send(ask.clone());
+        let _ = self.scripts.ask.send(ask);
+        answer
     }
 
-    async fn look(&self) -> Outcome {
-        let (patches, scripts) = tokio::join!(self.patches.refresh(), self.scripts.refresh());
-        judge(patches).and(judge(scripts))
-    }
-}
-
-impl Outcome {
-    fn and(self, other: Self) -> Self {
-        Self {
-            is_new: self.is_new || other.is_new,
-            failed: self.failed || other.failed,
-            leave_alone: self.leave_alone.max(other.leave_alone),
-        }
+    /// `None` until each of the files there is a source for was looked for.
+    /// The time is that of the look that is longer ago.
+    pub(super) fn last_look(&self) -> Option<LastLook> {
+        let (patches, scripts) = (&self.patches, &self.scripts);
+        let looks = [
+            patches.can_look.then(|| *lock(&patches.last_look)),
+            scripts.can_look.then(|| *lock(&scripts.last_look)),
+        ];
+        let looks: Option<Vec<LastLook>> = looks.into_iter().flatten().collect();
+        let looks = looks?;
+        Some(LastLook {
+            at: looks.iter().map(|look| look.at).min()?,
+            failed: looks.iter().any(|look| look.failed),
+        })
     }
 }
 
 /// Looks for newer files until `closing` is raised, in a task of its own.
 pub(super) fn keep_fresh(shared: &Arc<Shared>, mut closing: watch::Receiver<bool>) {
-    let Some(fixes) = &shared.fixes else {
+    if shared.fixes.is_none() {
         return;
-    };
-    let Some(asked) = lock(&fixes.asked).take() else {
-        return;
-    };
+    }
     let shared = shared.clone();
     tokio::spawn(async move {
-        // What is left half done by the end of a look is as if it had not
-        // begun.
+        let Some(fixes) = &shared.fixes else {
+            return;
+        };
+        // What a look has left half done is as if it had not begun, but for
+        // the note that it has.
         tokio::select! {
             () = raised(&mut closing) => {}
-            () = look_again_and_again(&shared, asked) => {}
+            // In one task, so that each takes over with what the other has.
+            _ = async {
+                tokio::join!(
+                    fixes.patches.look_again_and_again(&shared, fixes),
+                    fixes.scripts.look_again_and_again(&shared, fixes),
+                )
+            } => {}
         }
     });
 }
 
-async fn look_again_and_again(shared: &Shared, mut asked: mpsc::UnboundedReceiver<Ask>) {
-    let Some(fixes) = &shared.fixes else {
-        return;
-    };
-    let mut failures = 0;
-    let mut ask = None;
-    loop {
-        let look = fixes.look().await;
-        if look.is_new {
+impl<P: Counted> File<P> {
+    fn new(config: Config) -> Self {
+        let can_look = config.source.is_some() && !config.keys.is_empty();
+        let (ask, asked) = mpsc::unbounded_channel();
+        Self {
+            fetcher: Fetcher::new(config),
+            can_look,
+            ask,
+            asked: Mutex::new(can_look.then_some(asked)),
+            last_look: Mutex::default(),
+        }
+    }
+
+    /// Blocks for as long as it takes to read two small files.
+    fn load_cached(&self) {
+        let loaded = self.fetcher.load_cached();
+        if loaded.is_err() {
+            // Like a page that isn't understood, this is a reason to look
+            // sooner: it puts the cache right. Nobody waits for the answer.
+            let _ = self.ask.send(mpsc::channel(1).0);
+        }
+        cached(loaded);
+    }
+
+    async fn look_again_and_again(&self, shared: &Shared, fixes: &Fixes) {
+        let Some(mut asked) = lock(&self.asked).take() else {
+            return;
+        };
+        let pace = &fixes.pace;
+        let mut ask = None;
+        // By an earlier run, or by another program.
+        let look = self.fetcher.last_look().await;
+        let mut last = look.map(|look| self.has_looked(look, pace));
+        loop {
+            if let Some(last) = &mut last {
+                ask = self.rest(last, ask, &mut asked, pace).await;
+                if let Some(look) = self.look_of_another(last, pace).await {
+                    self.take_from_cache(shared, fixes).await;
+                    *last = self.has_looked(look, pace);
+                    continue;
+                }
+            }
+            let failures = last.map_or(0, |last| last.look.failures);
+            let look = self.look(failures, shared, fixes).await;
+            last = Some(self.has_looked(look, pace));
+            // This look is for everybody who has asked by now.
+            ask = None;
+            while asked.try_recv().is_ok() {}
+        }
+    }
+
+    /// Fetches the file if there is a newer one, which is in use from then on.
+    /// `failures` are those in a row before this look.
+    async fn look(&self, failures: u32, shared: &Shared, fixes: &Fixes) -> Look {
+        // Kept as one that has failed until it is over. A command may end
+        // before the server has answered, and if nothing told the next one,
+        // it would ask again.
+        let begun = Look {
+            at: (fixes.pace.now)(),
+            is_over: false,
+            failures: failures.saturating_add(1),
+            leave_alone: Duration::ZERO,
+        };
+        self.keep(begun).await;
+        let outcome = judge(self.fetcher.refresh().await);
+        if outcome.is_new {
+            // Whatever becomes of the other file.
             shared.take_over(fixes);
         }
-        failures = if look.failed { failures + 1 } else { 0 };
-        let now = SystemTime::now();
-        *lock(&shared.last_look) = LastLook {
-            at: Some(now),
-            failed: look.failed,
+        let over = Look {
+            at: (fixes.pace.now)(),
+            is_over: true,
+            failures: if outcome.failed { begun.failures } else { 0 },
+            leave_alone: outcome.leave_alone,
         };
-        // This look is for everybody who has asked by now.
-        drop(ask);
-        while asked.try_recv().is_ok() {}
-
-        let pause = pause(failures, look.leave_alone, fixes.look_every, luck());
-        debug!(failures, ?pause, "the next look for newer signed files");
-        let leave_alone = look.leave_alone.unwrap_or_default();
-        let not_before = now + fixes.look_again_after.max(leave_alone).min(LONGEST_PAUSE);
-        ask = until(now + pause, not_before, &mut asked).await;
+        self.keep(over).await
     }
-}
 
-/// Waits for the time `due`, or for somebody who asks at `not_before` or
-/// later. Who asks sooner has an answer at once.
-async fn until(
-    due: SystemTime,
-    not_before: SystemTime,
-    asked: &mut mpsc::UnboundedReceiver<Ask>,
-) -> Option<Ask> {
-    while let Ok(left) = due.duration_since(SystemTime::now())
-        && !left.is_zero()
-    {
-        tokio::select! {
-            () = sleep(left.min(GLANCE)) => {}
-            ask = asked.recv() => {
-                if SystemTime::now() >= not_before {
-                    return ask;
-                }
+    /// For the other programs and the next start. Returns what counts: another
+    /// program may have been told to leave the server alone.
+    async fn keep(&self, look: Look) -> Look {
+        self.fetcher.keep_look(look).await.unwrap_or_else(|e| {
+            info!(kind = %P::KIND, "couldn't keep when a signed file was looked for: {e}");
+            look
+        })
+    }
+
+    /// For whoever wants to show it. One that is not over is not told.
+    fn tell(&self, look: Look) {
+        if look.is_over {
+            *lock(&self.last_look) = Some(LastLook {
+                at: look.at,
+                failed: look.failures > 0,
+            });
+        }
+    }
+
+    /// Whatever the look was, it is the last one from now on.
+    fn has_looked(&self, look: Look, pace: &Pace) -> Last {
+        self.tell(look);
+        let pause = pause(look.failures, look.leave_alone, pace.every, luck());
+        debug!(kind = %P::KIND, ?look, ?pause, "the next look for a newer signed file");
+        Last { look, pause }
+    }
+
+    /// Waits until the next look is due, or until somebody asks for one and it
+    /// may be sooner. Who asks too soon has an answer at once.
+    async fn rest(
+        &self,
+        last: &mut Last,
+        mut ask: Option<Ask>,
+        asked: &mut mpsc::UnboundedReceiver<Ask>,
+        pace: &Pace,
+    ) -> Option<Ask> {
+        loop {
+            let now = (pace.now)();
+            if last.look.at > now {
+                // The clock was set back since. How long ago the look was,
+                // nobody can tell any more, so all of the pause counts from
+                // now. For the others too: each call of the command line would
+                // begin anew otherwise.
+                last.look.at = now;
+                last.look = self.keep(last.look).await;
+                self.tell(last.look);
+            }
+            let since = now.duration_since(last.look.at).unwrap_or_default();
+            let left = last.pause.saturating_sub(since);
+            if left.is_zero() || (ask.is_some() && since >= last.may_be_sooner(pace)) {
+                return ask;
+            }
+            ask = None;
+            tokio::select! {
+                () = sleep(left.min(pace.glance)) => {}
+                Some(next) = asked.recv() => ask = Some(next),
             }
         }
     }
-    None
+
+    /// If there was one after `last`. One that seems to be still to come is
+    /// from before the clock was set back, and there is nothing to wait for.
+    async fn look_of_another(&self, last: &Last, pace: &Pace) -> Option<Look> {
+        let look = self.fetcher.last_look().await?;
+        let after_last = look.at > last.look.at && look.at <= (pace.now)();
+        after_last.then_some(look)
+    }
+
+    /// Takes into use what another program has brought.
+    async fn take_from_cache(&self, shared: &Shared, fixes: &Fixes) {
+        let before = self.fetcher.current();
+        let fetcher = self.fetcher.clone();
+        let loaded = spawn_blocking(move || fetcher.load_cached()).await;
+        match loaded {
+            Ok(Ok(file)) if file.is_none() || file == before => {}
+            Ok(loaded) => {
+                let is_new = loaded.is_ok();
+                cached(loaded);
+                if is_new {
+                    shared.take_over(fixes);
+                }
+            }
+            // The runtime is shutting down.
+            Err(_) => {}
+        }
+    }
+}
+
+impl Last {
+    /// How long after it somebody who asks makes the app look again.
+    fn may_be_sooner(&self, pace: &Pace) -> Duration {
+        // One that was ended in the middle has brought nothing. If that comes
+        // again, it is the server that takes too long.
+        let was_cut_short = !self.look.is_over && self.look.failures <= 1;
+        let pause = match was_cut_short {
+            true => Duration::ZERO,
+            false => pace.again_after,
+        };
+        pause.max(self.look.leave_alone).min(LONGEST_PAUSE)
+    }
 }
 
 /// How long to wait after a look. `failures` are those in a row up to this
 /// one. `luck`, from 0 to 1, spreads the apps out: up to a sixth is added.
-fn pause(failures: u32, leave_alone: Option<Duration>, every: Duration, luck: f64) -> Duration {
+fn pause(failures: u32, leave_alone: Duration, every: Duration, luck: f64) -> Duration {
     let every = every.min(LONGEST_PAUSE);
     let pause = match failures.checked_sub(1) {
         None => every,
@@ -239,7 +422,7 @@ fn pause(failures: u32, leave_alone: Option<Duration>, every: Duration, luck: f6
             .saturating_mul(2_u32.saturating_pow(before))
             .min(every),
     };
-    let pause = pause.max(leave_alone.unwrap_or_default().min(LONGEST_PAUSE));
+    let pause = pause.max(leave_alone.min(LONGEST_PAUSE));
     pause + pause.mul_f64(luck.clamp(0.0, 1.0) / 6.0)
 }
 
@@ -296,11 +479,16 @@ fn judge<P: Counted>(result: Result<Refresh<P>, Error>) -> Outcome {
             info!(%kind, number = serial, "a signed file can't be used: {why}");
             Outcome::default()
         }
+        // Nothing has gone wrong: of the two files there may be only one.
+        Ok(Refresh::NotPublished) => {
+            info!(%kind, "no signed file is published");
+            Outcome::default()
+        }
         Ok(Refresh::NothingNew | Refresh::Off) => Outcome::default(),
         Err(e) => {
             let leave_alone = match &e {
-                Error::NotNow { after, .. } => Some(*after),
-                _ => None,
+                Error::NotNow { after, .. } => (*after).min(LONGEST_PAUSE),
+                _ => Duration::ZERO,
             };
             match &e {
                 // Being offline is nothing to warn of.
@@ -320,15 +508,18 @@ fn judge<P: Counted>(result: Result<Refresh<P>, Error>) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use allmedia_engine::SourceRequest;
     use allmedia_extract::{BoxFuture, ExtractError, Extraction, Extractor, Url};
-    use allmedia_signed::SigningKey;
-    use allmedia_testkit::{Server, ServerConfig, serve};
+    use allmedia_signed::{Kind, SigningKey};
+    use allmedia_testkit::{
+        Gate, Page, PageServer, Server, ServerConfig, serve, serve_pages_logged,
+    };
 
     use super::*;
-    use crate::live::{LiveSources, Sites};
+    use crate::{
+        live::{LiveSources, Sites},
+        torrents::test_dir::TestDir,
+    };
 
     const MINUTE: Duration = Duration::from_secs(60);
     const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -336,7 +527,7 @@ mod tests {
 
     #[test]
     fn pauses_grow_with_the_failures() {
-        let pause = |failures| pause(failures, None, 6 * HOUR, 0.0);
+        let pause = |failures| pause(failures, Duration::ZERO, 6 * HOUR, 0.0);
         assert_eq!(pause(0), 6 * HOUR);
         let minutes = [5, 10, 20, 40, 80, 160, 320, 360, 360];
         for (failures, minutes) in (1..).zip(minutes) {
@@ -347,46 +538,59 @@ mod tests {
 
     #[test]
     fn a_pause_is_as_long_as_the_server_wants_but_no_longer_than_a_week() {
-        let wanted = |after| pause(1, Some(after), 6 * HOUR, 0.0);
+        let wanted = |after| pause(1, after, 6 * HOUR, 0.0);
         assert_eq!(wanted(MINUTE), 5 * MINUTE);
         assert_eq!(wanted(9 * HOUR), 9 * HOUR);
         assert_eq!(wanted(Duration::MAX), LONGEST_PAUSE);
-        assert_eq!(pause(0, None, Duration::MAX, 0.0), LONGEST_PAUSE);
+        assert_eq!(pause(0, Duration::ZERO, Duration::MAX, 0.0), LONGEST_PAUSE);
     }
 
     #[test]
     fn luck_adds_up_to_a_sixth() {
-        assert_eq!(pause(0, None, 6 * HOUR, 0.5), 6 * HOUR + 30 * MINUTE);
-        assert_eq!(pause(0, None, 6 * HOUR, 1.0), 7 * HOUR);
-        assert_eq!(pause(1, Some(HOUR), 6 * HOUR, 1.0), HOUR + 10 * MINUTE);
+        assert_eq!(
+            pause(0, Duration::ZERO, 6 * HOUR, 0.5),
+            6 * HOUR + 30 * MINUTE
+        );
+        assert_eq!(pause(0, Duration::ZERO, 6 * HOUR, 1.0), 7 * HOUR);
+        assert_eq!(pause(1, HOUR, 6 * HOUR, 1.0), HOUR + 10 * MINUTE);
         let luck: Vec<f64> = (0..50).map(|_| luck()).collect();
         assert!(luck.iter().all(|luck| (0.0..=1.0).contains(luck)));
         assert!(luck.iter().any(|other| *other != luck[0]), "{luck:?}");
     }
 
-    #[tokio::test]
-    async fn who_asks_too_soon_is_answered_and_who_asks_later_makes_it_look() {
-        let (tx, mut asked) = mpsc::unbounded_channel();
-        let ask = || {
-            let (ask, answer) = oneshot::channel::<()>();
-            tx.send(ask).unwrap();
-            answer
-        };
-        let later = SystemTime::now() + HOUR;
-        let (first, second) = (ask(), ask());
-        tokio::select! {
-            _ = until(later, later, &mut asked) => panic!("it is not time yet"),
-            answers = async { (first.await, second.await) } => {
-                assert!(answers.0.is_err() && answers.1.is_err());
-            }
+    /// A clock on the wall that stands still until it is set.
+    #[derive(Clone)]
+    struct Wall(Arc<Mutex<(SystemTime, usize)>>);
+
+    impl Wall {
+        fn new() -> Self {
+            let start = SystemTime::UNIX_EPOCH + 24 * 20_000 * HOUR;
+            Self(Arc::new(Mutex::new((start, 0))))
         }
 
-        let mut answer = ask();
-        let ask = until(later, SystemTime::UNIX_EPOCH, &mut asked).await;
-        assert!(ask.is_some());
-        assert!(answer.try_recv() == Err(oneshot::error::TryRecvError::Empty));
-        let ask = until(SystemTime::now(), later, &mut asked).await;
-        assert!(ask.is_none(), "it is time");
+        fn now(&self) -> SystemTime {
+            let (now, reads) = &mut *lock(&self.0);
+            *reads += 1;
+            *now
+        }
+
+        fn goes_on(&self, time: Duration) {
+            lock(&self.0).0 += time;
+        }
+
+        fn is_set_back(&self, time: Duration) {
+            lock(&self.0).0 -= time;
+        }
+
+        /// Waits until the app has read it a few times more. If it was time
+        /// for a look, that has begun by then.
+        async fn is_read(&self) {
+            let reads = || lock(&self.0).1;
+            let enough = reads() + 4;
+            while reads() < enough {
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
     }
 
     /// A site that no extractor understands.
@@ -408,27 +612,78 @@ mod tests {
         }
     }
 
-    /// Looks at the server when a page isn't understood, for as long as
-    /// `patience` allows.
-    fn sites(server: &Server, patience: Duration) -> Sites {
-        // A test key: it exists for the length of one test.
-        let key = SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap();
-        let sources = LiveSources {
-            patches: Some(server.url_for(FILE)),
-            scripts: None,
-        };
-        // Nothing gets there.
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-folder");
-        let mut live = LiveFixes::new(vec![key.public()], sources, folder);
-        live.look_again_after = Duration::ZERO;
-        let net = NetConfig::default();
-        let cx = ExtractCx::new(Net::new(&net).unwrap());
-        let mut registry = Registry::new();
-        registry.add(Changed);
-        let mut sites = Sites::load(cx, registry, Some(&live), &net).unwrap();
-        let shared = Arc::get_mut(&mut sites.0).unwrap();
-        shared.fixes.as_mut().unwrap().patience = patience;
-        sites
+    /// What an app has that outlives it, and its clock.
+    struct Place {
+        folder: TestDir,
+        /// A test key: it exists for the length of one test.
+        key: SigningKey,
+        wall: Wall,
+        /// How long a page waits for a look.
+        patience: Duration,
+        again_after: Duration,
+    }
+
+    /// The app while it runs. It ends when this is dropped.
+    struct App {
+        sites: Sites,
+        closing: watch::Sender<bool>,
+    }
+
+    impl Drop for App {
+        fn drop(&mut self) {
+            self.closing.send_replace(true);
+        }
+    }
+
+    impl Place {
+        /// A page waits for as long as it takes here, and a look may follow
+        /// another one at once.
+        fn new(name: &str) -> Self {
+            Self {
+                folder: TestDir::new(&format!("live-{name}")),
+                key: SigningKey::from_pkcs8(&SigningKey::generate().unwrap()).unwrap(),
+                wall: Wall::new(),
+                patience: HOUR,
+                again_after: Duration::ZERO,
+            }
+        }
+
+        /// Fetches one file, from `source`.
+        fn sites(&self, source: Url) -> Sites {
+            let sources = LiveSources {
+                patches: Some(source),
+                scripts: None,
+            };
+            let mut live = LiveFixes::new(vec![self.key.public()], sources, &*self.folder);
+            live.look_again_after = self.again_after;
+            let net = NetConfig::default();
+            let cx = ExtractCx::new(Net::new(&net).unwrap());
+            let mut registry = Registry::new();
+            registry.add(Changed);
+            let mut sites = Sites::load(cx, registry, Some(&live), &net).unwrap();
+            let shared = Arc::get_mut(&mut sites.0).unwrap();
+            let fixes = shared.fixes.as_mut().unwrap();
+            fixes.patience = self.patience;
+            fixes.pace.glance = Duration::from_millis(1);
+            let wall = self.wall.clone();
+            fixes.pace.now = Box::new(move || wall.now());
+            sites
+        }
+
+        fn start(&self, source: Url) -> App {
+            let sites = self.sites(source);
+            let closing = watch::Sender::new(false);
+            sites.keep_fresh(closing.subscribe());
+            App { sites, closing }
+        }
+    }
+
+    impl App {
+        async fn has_looked(&self) {
+            while self.sites.status().looked_at.is_none() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
     }
 
     async fn is_not_understood(sites: &Sites) {
@@ -440,51 +695,271 @@ mod tests {
         );
     }
 
+    /// A server on which the file is not signed, and is held back.
+    async fn held() -> (Server, Gate) {
+        let server = serve(ServerConfig::new(1)).await;
+        server.add_body(FILE, b"not signed".to_vec(), "\"1\"");
+        let gate = server.hold(FILE, 0);
+        (server, gate)
+    }
+
+    fn looks(server: &Server) -> usize {
+        server.state.requests_to(FILE).len()
+    }
+
+    /// A server that has no such file.
+    async fn nothing_there() -> (PageServer, Url) {
+        let server = serve_pages_logged(Vec::new()).await;
+        let source = format!("{}{FILE}", server.base).parse().unwrap();
+        (server, source)
+    }
+
     #[tokio::test]
     async fn a_page_does_not_wait_for_ever() {
-        let server = serve(ServerConfig::new(1)).await;
+        let (server, _gate) = held().await;
+        let mut place = Place::new("patience");
+        place.patience = Duration::from_millis(20);
         // Nobody looks, and so nobody answers.
-        let sites = sites(&server, Duration::from_millis(20));
-        is_not_understood(&sites).await;
+        is_not_understood(&place.sites(server.url_for(FILE))).await;
+        assert_eq!(looks(&server), 0);
     }
 
     #[tokio::test]
     async fn one_look_is_for_all_who_wait() {
-        let server = serve(ServerConfig::new(1)).await;
-        server.add_body(FILE, b"not signed".to_vec(), "\"1\"");
-        let gate = server.hold(FILE, 0);
-        let sites = sites(&server, HOUR);
-        let closing = watch::Sender::new(false);
-        sites.keep_fresh(closing.subscribe());
+        let (server, gate) = held().await;
+        let place = Place::new("all");
+        let app = place.start(server.url_for(FILE));
         tokio::join!(
-            is_not_understood(&sites),
-            is_not_understood(&sites),
-            is_not_understood(&sites),
+            is_not_understood(&app.sites),
+            is_not_understood(&app.sites),
+            is_not_understood(&app.sites),
             async {
                 gate.holds(1).await;
                 gate.open();
             }
         );
-        assert_eq!(server.state.requests_to(FILE).len(), 1);
-        assert!(sites.status().look_failed);
-        is_not_understood(&sites).await;
-        assert_eq!(server.state.requests_to(FILE).len(), 2);
+        assert_eq!(looks(&server), 1);
+        assert!(app.sites.status().look_failed);
+        is_not_understood(&app.sites).await;
+        assert_eq!(looks(&server), 2);
     }
 
     #[tokio::test]
     async fn nobody_waits_for_a_look_that_the_shutdown_has_ended() {
-        let server = serve(ServerConfig::new(1)).await;
-        server.add_body(FILE, b"not signed".to_vec(), "\"1\"");
-        let gate = server.hold(FILE, 0);
-        let sites = sites(&server, HOUR);
-        let closing = watch::Sender::new(false);
-        sites.keep_fresh(closing.subscribe());
-        tokio::join!(is_not_understood(&sites), async {
+        let (server, gate) = held().await;
+        let place = Place::new("shutdown");
+        let app = place.start(server.url_for(FILE));
+        tokio::join!(is_not_understood(&app.sites), async {
             gate.holds(1).await;
-            closing.send_replace(true);
+            app.closing.send_replace(true);
         });
-        assert_eq!(sites.status().looked_at, None);
+        assert_eq!(app.sites.status().looked_at, None);
         // Nor is there anybody to ask later.
-        is_not_understood(&sites).await;
+        is_not_understood(&app.sites).await;
+    }
+
+    /// Without a failure: that there is no file is none.
+    #[tokio::test]
+    async fn the_next_look_comes_after_the_pause_or_for_a_page() {
+        let (server, source) = nothing_there().await;
+        let looks = || server.requests_to(FILE).len();
+        let mut place = Place::new("pause");
+        place.again_after = 5 * MINUTE;
+        let app = place.start(source);
+        app.has_looked().await;
+        assert!(!app.sites.status().look_failed);
+        place.wall.goes_on(6 * HOUR - MINUTE);
+        place.wall.is_read().await;
+        assert_eq!(looks(), 1);
+        place.wall.goes_on(HOUR + MINUTE);
+        place.wall.is_read().await;
+        assert_eq!(looks(), 2);
+
+        is_not_understood(&app.sites).await;
+        place.wall.goes_on(4 * MINUTE);
+        is_not_understood(&app.sites).await;
+        assert_eq!(looks(), 2, "too soon");
+        place.wall.goes_on(MINUTE);
+        is_not_understood(&app.sites).await;
+        assert_eq!(looks(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_start_goes_by_the_last_look() {
+        let (server, source) = nothing_there().await;
+        let looks = || server.requests_to(FILE).len();
+        let place = Place::new("start");
+        place.start(source.clone()).has_looked().await;
+        for _ in 0..3 {
+            let app = place.start(source.clone());
+            app.has_looked().await;
+            place.wall.is_read().await;
+            assert_eq!(app.sites.status().looked_at, Some(20_000 * 86_400_000));
+        }
+        assert_eq!(looks(), 1);
+        place.wall.goes_on(7 * HOUR);
+        let app = place.start(source);
+        place.wall.is_read().await;
+        assert_eq!(looks(), 2);
+        drop(app);
+    }
+
+    /// It was ahead at the start, as on a computer with two systems, and is
+    /// put right. Once by hours, once by a year.
+    #[tokio::test]
+    async fn a_clock_that_is_set_back_costs_no_more_than_one_pause() {
+        for back in [8 * HOUR, 365 * 24 * HOUR] {
+            let (server, source) = nothing_there().await;
+            let looks = || server.requests_to(FILE).len();
+            let mut place = Place::new("back");
+            place.again_after = 5 * MINUTE;
+            let app = place.start(source.clone());
+            app.has_looked().await;
+
+            // For a page as for the next look.
+            place.wall.is_set_back(back);
+            is_not_understood(&app.sites).await;
+            assert_eq!(looks(), 1, "too soon, for all anybody knows");
+            place.wall.goes_on(5 * MINUTE);
+            is_not_understood(&app.sites).await;
+            assert_eq!(looks(), 2);
+
+            place.wall.is_set_back(back);
+            place.wall.is_read().await;
+            let looked_at = app.sites.status().looked_at;
+            assert_eq!(looked_at, Some(crate::live::unix_ms(place.wall.now())));
+            place.wall.goes_on(6 * HOUR - MINUTE);
+            place.wall.is_read().await;
+            assert_eq!(looks(), 2);
+            place.wall.goes_on(HOUR + MINUTE);
+            place.wall.is_read().await;
+            assert_eq!(looks(), 3);
+            drop(app);
+
+            // While no app runs. Each start is a short one, as those of the
+            // command line are.
+            place.wall.is_set_back(back);
+            for hours in [0, 3, 2] {
+                place.wall.goes_on(hours * HOUR);
+                let _app = place.start(source.clone());
+                place.wall.is_read().await;
+                assert_eq!(looks(), 3);
+            }
+            place.wall.goes_on(2 * HOUR);
+            let _app = place.start(source);
+            place.wall.is_read().await;
+            assert_eq!(looks(), 4);
+        }
+    }
+
+    /// Of a command that has done its work before the server answers.
+    #[tokio::test]
+    async fn a_look_that_was_cut_short_counts_as_one_that_failed() {
+        let (server, gate) = held().await;
+        let source = || server.url_for(FILE);
+        let mut place = Place::new("cut-short");
+        place.again_after = 5 * MINUTE;
+        let cut_short = async |place: &Place, held| {
+            let app = place.start(source());
+            gate.holds(held).await;
+            drop(app);
+        };
+        cut_short(&place, 1).await;
+        for _ in 0..3 {
+            let app = place.start(source());
+            place.wall.is_read().await;
+            assert_eq!(app.sites.status().looked_at, None);
+        }
+        assert_eq!(looks(&server), 1);
+
+        // It has brought nothing, so a page needn't wait for the next one. If
+        // the server is as slow as that again, it has to.
+        let app = place.start(source());
+        tokio::select! {
+            () = is_not_understood(&app.sites) => panic!("the answer is held"),
+            () = gate.holds(2) => {}
+        }
+        drop(app);
+        let app = place.start(source());
+        is_not_understood(&app.sites).await;
+        drop(app);
+        assert_eq!(looks(&server), 2);
+        place.wall.goes_on(12 * MINUTE);
+        cut_short(&place, 3).await;
+        place.wall.goes_on(19 * MINUTE);
+        let app = place.start(source());
+        place.wall.is_read().await;
+        assert_eq!(looks(&server), 3, "the pauses grow");
+        drop(app);
+    }
+
+    /// Two programs with one folder.
+    #[tokio::test]
+    async fn what_a_server_wants_holds_for_every_program() {
+        let busy = Page::new(FILE, "text/plain", "busy").with_status(503);
+        let server = serve_pages_logged(vec![busy.with_header("Retry-After", "86400")]).await;
+        let source: Url = format!("{}{FILE}", server.base).parse().unwrap();
+        let looks = || server.requests_to(FILE).len();
+        let place = Place::new("wants");
+        let one = place.start(source.clone());
+        one.has_looked().await;
+        let two = place.start(source.clone());
+        two.has_looked().await;
+        for hours in [0, 1, 22] {
+            place.wall.goes_on(hours * HOUR);
+            is_not_understood(&one.sites).await;
+            is_not_understood(&two.sites).await;
+            let three = place.start(source.clone());
+            is_not_understood(&three.sites).await;
+            assert!(three.sites.status().look_failed);
+        }
+        assert_eq!(looks(), 1);
+        place.wall.goes_on(HOUR);
+        is_not_understood(&one.sites).await;
+        assert_eq!(looks(), 2);
+        is_not_understood(&two.sites).await;
+        assert_eq!(looks(), 2, "it was told to the other one");
+    }
+
+    #[tokio::test]
+    async fn what_another_program_has_brought_is_used_without_a_request() {
+        let server = serve(ServerConfig::new(1)).await;
+        let mut place = Place::new("brought");
+        place.again_after = 5 * MINUTE;
+        let publish = |number: u64| {
+            let file = place.key.sign(Kind::Patches, number, br#"{"patches": {}}"#);
+            server.add_body(FILE, file.unwrap(), &format!("\"{number}\""));
+        };
+        publish(1);
+        let one = place.start(server.url_for(FILE));
+        one.has_looked().await;
+        let two = place.start(server.url_for(FILE));
+        two.has_looked().await;
+        assert_eq!(looks(&server), 1);
+
+        publish(2);
+        place.wall.goes_on(5 * MINUTE);
+        is_not_understood(&one.sites).await;
+        assert_eq!(one.sites.status().patches, Some(2));
+        assert_eq!(two.sites.status().patches, Some(1));
+        is_not_understood(&two.sites).await;
+        assert_eq!(two.sites.status().patches, Some(2));
+        assert_eq!(looks(&server), 2);
+    }
+
+    /// The next look would only come hours later otherwise.
+    #[tokio::test]
+    async fn a_damaged_cache_is_a_reason_to_look_sooner() {
+        let server = serve(ServerConfig::new(1)).await;
+        let place = Place::new("damaged");
+        let file = place.key.sign(Kind::Patches, 1, br#"{"patches": {}}"#);
+        server.add_body(FILE, file.unwrap(), "\"1\"");
+        place.start(server.url_for(FILE)).has_looked().await;
+        std::fs::write(place.folder.join("patches.signed"), "damaged").unwrap();
+        let app = place.start(server.url_for(FILE));
+        while app.sites.status().patches.is_none() {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(looks(&server), 2);
     }
 }

@@ -76,7 +76,9 @@ impl History {
         if self.log.len() == LOG_LINES {
             self.log.pop_front();
         }
-        // Whoever wrote it, a link in it has no login and no query here.
+        // Whoever wrote it, a link in it has no login and no query here. The
+        // name of a file can be a stranger's, and hides nothing.
+        let text: String = text.chars().filter(|c| !format::is_hidden(*c)).collect();
         let text = words::without_secrets(text.trim());
         let text = match text.char_indices().nth(LINE_MOST) {
             Some((end, _)) => format!("{}…", text[..end].trim_end()),
@@ -148,8 +150,14 @@ impl Row {
             State::Queued => "Queued.".to_owned(),
             State::Scheduled => "Waiting for its time.".to_owned(),
             State::FindingMedia => "Finding media.".to_owned(),
+            State::GettingDetails => "Getting details from peers.".to_owned(),
+            State::ChooseFiles => "Waiting for a choice of files.".to_owned(),
+            State::Checking => format!("Checking what is on disk.{}", progress()),
+            State::Seeding => "Seeding.".to_owned(),
             State::ChooseQuality => "Waiting for a choice of quality.".to_owned(),
             State::Downloading => format!("Downloading.{}", progress()),
+            // It has all there is to have.
+            State::Paused if self.is_done() => "Paused.".to_owned(),
             State::Paused => format!("Paused.{}", progress()),
             State::Finishing => "Finishing.".to_owned(),
             State::Done => match &self.job.dest {
@@ -244,6 +252,19 @@ mod tests {
         history.push(None, &"wörd ".repeat(LINE_MOST), true);
         let last = history.log().last().unwrap();
         assert!(last.text.ends_with('…') && last.text.chars().count() <= LINE_MOST + 1);
+    }
+
+    #[test]
+    fn no_line_hides_a_part_of_a_name() {
+        let mut history = History::default();
+        let name = "a\u{202e}gpj\u{200b}\u{2060}\u{e0041}.exe";
+        history.push(None, &format!("Done: ~/Downloads/{name}"), false);
+        history.push(None, &format!("Failed: can't write {name}"), true);
+        let lines: Vec<_> = history.log().map(|line| line.text.to_string()).collect();
+        assert_eq!(
+            lines,
+            ["Done: ~/Downloads/agpj.exe", "Failed: can't write agpj.exe"]
+        );
     }
 
     #[test]

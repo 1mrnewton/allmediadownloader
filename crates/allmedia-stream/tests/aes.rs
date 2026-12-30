@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
     time::Duration,
@@ -24,9 +24,9 @@ use allmedia_stream::{
     BoxFuture, Cancel, Decryptor, EncryptedPiece, FetchOptions, Fetched, PieceError, PieceId,
     ProgressFn, StreamError, StreamRequest, Url,
     aes::{Aes128, Aes128Error},
-    fetch,
+    fetch, kept,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use support::{Reply, Request, Server, bytes, mp4_box, playlist, segment_index, ts_segment};
 
@@ -251,6 +251,7 @@ fn one_key(plain: &[Vec<u8>], first_sequence: u64, iv: Option<[u8; 16]>, key_lin
 fn options(aes: Aes128) -> FetchOptions {
     FetchOptions {
         decryptor: Some(Arc::new(aes)),
+        retry_delay: Duration::from_millis(1),
         ..FetchOptions::default()
     }
 }
@@ -449,10 +450,13 @@ async fn a_stopped_fetch_carries_on_without_decrypting_finished_pieces_again() {
     };
     let result = fetch(&support::net(), &request, &folder, &stopped).await;
     assert!(matches!(result, Err(StreamError::Cancelled)), "{result:?}");
-    assert_no_temporary_files(&folder);
-    let finished: Vec<usize> = (0..30)
-        .filter(|index| folder.join(format!("seg-{index:06}.ts")).exists())
-        .collect();
+    let there = |end: &str| -> Vec<usize> {
+        let path = |index: &usize| folder.join(format!("seg-{index:06}.ts{end}"));
+        (0..30).filter(|index| path(index).exists()).collect()
+    };
+    let finished = there("");
+    // All there, and stopped before they were decrypted.
+    let encrypted = there(".part");
     assert!(finished.len() >= 12 && finished.len() < 30, "{finished:?}");
 
     server.forget();
@@ -466,8 +470,13 @@ async fn a_stopped_fetch_carries_on_without_decrypting_finished_pieces_again() {
         .unwrap();
     assert_plain(&fetched, &plain);
 
+    assert_no_temporary_files(&folder);
+
     // Asked for and decrypted: the missing ones, each once, and no other.
-    let missing: Vec<usize> = (0..30).filter(|index| !finished.contains(index)).collect();
+    let unfinished: Vec<usize> = (0..30).filter(|index| !finished.contains(index)).collect();
+    let missing: Vec<usize> = (unfinished.iter().copied())
+        .filter(|index| !encrypted.contains(index))
+        .collect();
     let mut asked: Vec<usize> = server
         .targets()
         .iter()
@@ -486,7 +495,7 @@ async fn a_stopped_fetch_carries_on_without_decrypting_finished_pieces_again() {
         })
         .collect();
     decrypted.sort_unstable();
-    assert_eq!(decrypted, missing);
+    assert_eq!(decrypted, unfinished);
     assert_eq!(server.hits("/v/key.bin?token=first"), 0);
     assert_eq!(server.hits("/v/key.bin?token=second"), 1);
     std::fs::remove_dir_all(&folder).unwrap();
@@ -623,9 +632,16 @@ async fn every_fault_of_a_key_has_its_own_sentence_and_shows_no_secret() {
         let text = printed(&error);
         assert_no_secrets(&text, &KEY);
         assert_no_secrets(&text, &OTHER_KEY);
-        // Nothing of the piece is left, neither encrypted nor as noise, and
-        // a fault that stays is not asked about twice.
-        assert_eq!(names(&folder), [""; 0], "{name}");
+        // A fault that stays is not asked about twice. Without a key the
+        // piece stays as it came; with a wrong one nothing of it is left,
+        // neither encrypted nor as noise.
+        if name == "wrong-key" {
+            assert_eq!(names(&folder), [""; 0], "{name}");
+        } else {
+            let left = std::fs::read(folder.join("seg-000000.ts.part")).unwrap();
+            assert!(left == encrypt(&plain[0], KEY, IV), "{name}");
+            assert_eq!(kept(&folder).unwrap().bytes, left.len() as u64, "{name}");
+        }
         let hits = if name == "file-link" { 0 } else { 1 };
         assert_eq!(server.hits("/v/key.bin?token=SECRET"), hits, "{name}");
         std::fs::remove_dir_all(&folder).unwrap();
@@ -666,6 +682,66 @@ async fn a_piece_that_was_cut_off_is_damaged() {
         "segment 0 is damaged: its 501 bytes are not a multiple of 16"
     );
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Fails at the disk: with this kind of error, or because something is in the
+/// way of the file that an [`Aes128`] writes.
+#[derive(Debug)]
+struct NoDisk {
+    inner: Aes128,
+    says: Option<std::io::ErrorKind>,
+}
+
+impl Decryptor for NoDisk {
+    fn decrypt<'a>(
+        &'a self,
+        piece: EncryptedPiece<'a>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        if let Some(kind) = self.says {
+            let source = Arc::new(kind.into());
+            let piece = piece.piece;
+            return Box::pin(async move { Err(Aes128Error::Io { piece, source }.into()) });
+        }
+        let mut plain = piece.path.as_os_str().to_owned();
+        plain.push(".plain");
+        std::fs::create_dir(plain).unwrap();
+        self.inner.decrypt(piece)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_that_does_not_take_the_plain_bytes_is_a_fault_of_the_disk() {
+    use std::io::ErrorKind;
+
+    let server = serve(one_key(&segments(1), 0, None, "key.bin")).await;
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    for says in [
+        Some(ErrorKind::StorageFull),
+        Some(ErrorKind::QuotaExceeded),
+        None,
+    ] {
+        let folder = support::folder("aes-no-disk");
+        let options = FetchOptions {
+            decryptor: Some(Arc::new(NoDisk {
+                inner: Aes128::new(support::net(), &request).unwrap(),
+                says,
+            })),
+            ..FetchOptions::default()
+        };
+        let result = fetch(&support::net(), &request, &folder, &options).await;
+        match result {
+            Err(StreamError::Io { path, source }) => {
+                assert_eq!(path, folder.join("seg-000000.ts.part"));
+                if let Some(kind) = says {
+                    assert_eq!(source.kind(), kind);
+                } else {
+                    assert!(source.raw_os_error().is_some(), "{source:?}");
+                }
+            }
+            other => panic!("expected the disk's fault, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -884,20 +960,76 @@ async fn a_piece_that_is_dropped_while_it_asks_for_the_key_leaves_the_others_wai
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_passing_fault_of_the_key_server_does_not_end_the_fetch() {
-    let server = Server::start(|request| match request.nth {
-        0 => Reply::status(503),
-        1 => Reply::ok(KEY).cut_at(7),
-        _ => Reply::ok(KEY),
+    let plain = segments(4);
+    let files = one_key(&plain, 0, Some(IV), "key.bin");
+    let server = Server::start(move |request| match (request.path(), request.nth) {
+        ("/v/key.bin", 0) => Reply::status(503),
+        ("/v/key.bin", 1) => Reply::ok(KEY).cut_at(7),
+        _ => answer(&files, request),
     })
     .await;
-    let request = StreamRequest::new(server.url("/index.m3u8"));
-    let aes = Aes128::new(support::net(), &request).unwrap();
-    let piece = Alone::new("aes-passing", server.url("/key.bin"), 20);
-    piece.write();
-    aes.decrypt(piece.piece()).await.unwrap();
-    assert!(std::fs::read(&piece.path).unwrap() == piece.plain);
-    assert_eq!(server.hits("/key.bin"), 3);
-    std::fs::remove_dir_all(&piece.folder).unwrap();
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let options = options(Aes128::new(support::net(), &request).unwrap());
+    let folder = support::folder("aes-passing");
+    let fetched = fetch(&support::net(), &request, &folder, &options).await;
+    assert_plain(&fetched.unwrap(), &plain);
+    assert_eq!(server.hits("/v/key.bin"), 3);
+    // The pieces wait for it on the disk.
+    for index in 0..4 {
+        assert_eq!(server.hits(&format!("/v/seg-{index}.ts")), 1);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The server says nothing by which a file could be known again, and that is
+/// not needed: all of each piece is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_was_stopped_while_its_key_was_on_the_way_is_not_asked_for_again() {
+    let plain = segments(6);
+    let files = one_key(&plain, 0, Some(IV), "key.bin");
+    let gate = Arc::new(Notify::new());
+    let is_shut = Arc::new(AtomicBool::new(true));
+    let server = Server::start({
+        let (gate, is_shut) = (Arc::clone(&gate), Arc::clone(&is_shut));
+        move |request| {
+            let reply = answer(&files, request);
+            let waits = request.path() == "/v/key.bin" && is_shut.load(Ordering::SeqCst);
+            if waits { reply.after(&gate) } else { reply }
+        }
+    })
+    .await;
+    let folder = support::folder("aes-late-key");
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let encrypted = |plain: &Vec<u8>| (plain.len() / 16 + 1) as u64 * 16;
+    let all: u64 = plain.iter().map(encrypted).sum();
+
+    let cancel = Cancel::new();
+    let (bytes, mut arrived) = watch::channel(0);
+    let stopped = FetchOptions {
+        cancel: cancel.clone(),
+        progress: Some(ProgressFn::new(move |now| {
+            bytes.send_replace(now.bytes);
+        })),
+        ..options(Aes128::new(support::net(), &request).unwrap())
+    };
+    let net = support::net();
+    let (ended, ()) = tokio::join!(fetch(&net, &request, &folder, &stopped), async {
+        arrived.wait_for(|bytes| *bytes == all).await.unwrap();
+        while server.hits("/v/key.bin") == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        cancel.cancel();
+    });
+    assert!(matches!(ended, Err(StreamError::Cancelled)), "{ended:?}");
+    assert_eq!(kept(&folder).unwrap().bytes, all);
+
+    server.forget();
+    is_shut.store(false, Ordering::SeqCst);
+    let fetched = fetch_v(&server, &folder).await.unwrap();
+    assert_plain(&fetched, &plain);
+    assert_eq!(server.targets(), ["/v/index.m3u8", "/v/key.bin"]);
+    assert_no_temporary_files(&folder);
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 /// The whole stream goes through a proxy. That one cannot reach the key's
@@ -938,10 +1070,7 @@ async fn a_passing_fault_of_the_proxy_does_not_end_the_fetch() {
     assert_eq!(fault.proxy_failure(), Some(ProxyFailure::Refused));
     proxy.forget();
 
-    let options = FetchOptions {
-        decryptor: Some(Arc::new(Aes128::new(net.clone(), &request).unwrap())),
-        ..FetchOptions::default()
-    };
+    let options = options(Aes128::new(net.clone(), &request).unwrap());
     let folder = support::folder("aes-proxy");
     let fetched = fetch(&net, &request, &folder, &options).await.unwrap();
     for (path, plain) in fetched.segments.iter().zip(&plain) {
