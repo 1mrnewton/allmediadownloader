@@ -39,6 +39,7 @@ use super::{
     facts::{FilePriority, SeedingEnd, TorrentTrouble, all_refuse},
     failures,
     hub::Hub,
+    kept::Kept,
     place::{self, Mending, Past, Place, Refusal},
     record::{Marks, Numbers, OnDisk, Origin, Origins, Proof, Proofs, Told},
 };
@@ -673,7 +674,7 @@ impl TorrentTask {
                         watch.look(&handle, &self.shared).await;
                     }
                     if saved.elapsed() >= SAVE {
-                        self.save(&handle).await;
+                        self.save(&handle, &storage).await;
                         saved = Instant::now();
                     }
                 }
@@ -705,17 +706,17 @@ impl TorrentTask {
         made.map_err(|e| failures::of_storage(&e))?;
         self.shared.set_trouble(None);
         // After a crash nobody has to look at the files.
-        self.save(handle).await;
+        self.save(handle, storage).await;
         self.tell(Step::Complete(Numbers::of(&handle.stats()), storage.have()));
         Ok(())
     }
 
-    async fn save(&self, handle: &TorrentHandle) {
+    async fn save(&self, handle: &TorrentHandle, storage: &Arc<DiskStorage>) {
         // Before the state: then that says how they are for good, and any
         // change after it is the user's.
         let whole = self.look().await.whole;
         if let Ok(state) = handle.resume_state().await {
-            self.hub.kept.keep_resume(self.id, state).await;
+            keep_state(&self.hub.kept, self.id, state, storage).await;
         }
         self.tell(Step::Whole(whole));
     }
@@ -730,6 +731,20 @@ impl TorrentTask {
             place::on_disk(&files.root, files.metainfo.info(), have.as_ref())
         });
         look.await.unwrap_or_default()
+    }
+}
+
+/// Keeps this state of a torrent that goes on, once the disk has all of the
+/// pieces it names. A power failure would take those back that only the
+/// system has, and then they would look as if somebody had changed them. If
+/// the disk does not take them, the state before this one stays.
+pub(crate) async fn keep_state(kept: &Kept, id: JobId, state: Vec<u8>, storage: &Arc<DiskStorage>) {
+    let disk = storage.clone();
+    match blocking(move || disk.sync()).await {
+        Ok(Ok(())) => kept.keep_resume(id, state).await,
+        Ok(Err(e)) => warn!(%id, "the state of the torrent isn't saved: {e}"),
+        // That has been told.
+        Err(_) => {}
     }
 }
 

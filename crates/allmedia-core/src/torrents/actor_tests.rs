@@ -9,8 +9,9 @@ use allmedia_extract::Registry;
 use allmedia_settings::Limit;
 use allmedia_torrent::{
     bencode::Item,
+    peer::Block,
     session::{Session, SessionConfig, TorrentRequest},
-    storage::{DiskStorage, Selection},
+    storage::{DiskStorage, Selection, Storage},
 };
 use tokio::sync::broadcast;
 
@@ -20,6 +21,7 @@ use crate::{
     torrents::{
         TorrentFile,
         record::{OnDisk, Proof},
+        run::keep_state,
         test_dir::TestDir,
     },
 };
@@ -477,4 +479,36 @@ async fn the_disk_is_not_waited_for_once_for_each_file() {
         FILES
     );
     seeder.shutdown().await.unwrap();
+}
+
+/// After a power failure a piece of the state that is not right says that
+/// somebody has written to the file.
+#[tokio::test]
+async fn no_state_is_saved_with_pieces_that_the_disk_does_not_have() {
+    let dir = TestDir::new("true-state");
+    let torrent = torrent(&[("a", 40_000)]);
+    let folder = dir.join("downloads");
+    let storage = DiskStorage::open(&folder, torrent.info(), Selection::all()).unwrap();
+    let storage = Arc::new(storage);
+    let write = |index: u32| {
+        let block = Block {
+            index,
+            begin: 0,
+            length: PIECE as u32,
+        };
+        storage.write_block(block, &[0; PIECE]).unwrap();
+        assert!(storage.verify(index).unwrap());
+        storage.save_state().unwrap()
+    };
+    let kept = Kept::new(Some(&dir.join("jobs.sqlite3")));
+    let id = JobId::new();
+    let first = write(0);
+    keep_state(&kept, id, first.clone(), &storage).await;
+    assert_eq!(kept.resume(id).await, first);
+
+    // The disk can't be made to have this one, for its file has gone.
+    let second = write(1);
+    std::fs::remove_file(folder.join("Test/a")).unwrap();
+    keep_state(&kept, id, second, &storage).await;
+    assert_eq!(kept.resume(id).await, first);
 }
