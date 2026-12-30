@@ -1,13 +1,13 @@
 # allmedia-update
 
-Finds a new version of an app, downloads the file for this system and checks
-it. It reads a signed manifest, compares versions, fetches over `https`, checks
-size and SHA-256, and leaves the file ready in a folder.
+Finds a new version of an app, downloads the file for this system, checks it
+and puts it in the place of the app that runs. It reads a signed manifest,
+compares versions, fetches over `https`, checks size and SHA-256, and leaves the
+file ready in a folder. A call of its own [installs it](#putting-it-in-place).
 
-It puts nothing in place and starts nothing. What is left to do for each system
-is [below](#putting-it-in-place). It has no task or timer: the caller decides
-when to look. And it holds no key and no address. Without either it is off,
-makes no request and says so.
+It does nothing by itself: it has no task or timer, and the caller decides when
+to look and when to install. And it holds no key and no address. Without either
+it is off, makes no request and says so.
 
 ```rust,no_run
 use allmedia_net::{Net, NetConfig};
@@ -34,12 +34,10 @@ match updates.check().await? {
     Check::UpToDate | Check::Off => {}
 }
 
-// Right before it is put in place, perhaps after a restart.
+// When the user says so, perhaps after a restart of the app.
 if let Some(ready) = updates.ready().await? {
     println!("{} is at {}", ready.version, ready.path.display());
 }
-// After the start of the new version.
-updates.clean().await?;
 # Ok(())
 # }
 ```
@@ -105,9 +103,10 @@ A file is ready only if it has the size and the SHA-256 of that manifest.
 in the folder. What it returns holds no lock: while a banner with "Restart to
 update" stands for hours, other calls and other processes go on, and `clean`
 deletes the file once a newer manifest no longer offers it. So call `ready`
-again right before the file is used. It gives out only what the newest manifest seen offers. To take back
-a release, publish a manifest with a higher number and an older version, or with
-the repaired one.
+again right before the file is used; `carry_out` reads and checks it once more.
+It gives out only what the newest manifest seen offers. To take back a release,
+publish a manifest with a higher number and an older version, or with the
+repaired one.
 
 Loopback addresses (`127.0.0.1`, `[::1]`) may use `http`, for tests, but only if
 the source of the manifest itself is one.
@@ -122,7 +121,8 @@ Limits of this:
 - A manifest with the serial number of the last one is accepted, so that a slip
   can be corrected. Give every one a number of its own.
 - Whoever can write to the folder can exchange the file between the check and
-  its use. Take a folder that only the user can write to.
+  its use. The folder is made for the user only; if there is one already, its
+  rights stay as they are.
 
 ## Downloads
 
@@ -155,30 +155,112 @@ It is for this crate alone.
   it was put there. With `.part` at the end: one that is not.
 - `manifest.lock`, `download.lock`: empty, for the locks between processes.
 
+- `mount/`: where a disk image is attached while an app is copied out of it.
+
+On Unix the folder and all in it can be read by the user only (0700 and 0600).
+
 `clean` deletes all downloads except what the newest manifest offers.
 
 ## Putting it in place
 
-**Not built, and not tried.** This is what a caller has to see to, once there
-are packages.
+```rust,no_run
+use allmedia_update::{Install, Running, Updates, wait_for_old_version};
 
-In every case: ask the user, let running downloads come to a stop, call `ready`,
-and go on only with what it returns. Check the system's own signature of the new
-app as well. It is a second lock with another key.
+fn main() {
+    // Before anything else, in every version from the first on.
+    wait_for_old_version();
+    // ...
+}
 
-- **macOS** (`.dmg`): attach the image read-only (`hdiutil attach -nobrowse
-  -readonly`), check the bundle in it (`codesign --verify --deep --strict`, and
-  that the team is ours), copy it next to the installed one, detach, and swap
-  the two by renaming. Then start the new one and quit. If the app is not in a
-  place the user can write to, show the image instead.
-- **Windows** (`.msi`): check the Authenticode signature, start `msiexec /i` with
-  the file, and quit so that the installer can replace the program.
-- **Linux, AppImage**: copy the file next to the one that `$APPIMAGE` names, make
-  it executable, rename it over the old one and start it.
-- **Linux, `.deb` and Flatpak**: nothing. The package manager updates these.
-  Leave `Config::sources` empty, so that updates are off.
+/// "Restart" was clicked. Everything is paused and saved.
+async fn restart(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
+    let running = Running::this(env!("CARGO_PKG_VERSION").parse()?)?;
+    // Now, and not before the user was asked.
+    let Some(ready) = updates.ready().await? else {
+        return Ok(());
+    };
+    let installed = Install::plan(&ready, &running)?.carry_out().await?;
+    installed.start_again(["--after-an-update"])?;
+    // Then end this process.
+    Ok(())
+}
 
-After the first start of the new version, call `clean`.
+/// The app is up and works.
+async fn started(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
+    let running = Running::this(env!("CARGO_PKG_VERSION").parse()?)?;
+    updates.clean_after(&running).await?;
+    Ok(())
+}
+```
+
+`plan` changes nothing. It says what will be replaced, or why nothing can be:
+
+| Refused | When |
+|---|---|
+| `PackageManager` | the program is where a `.deb`, Flatpak, Snap or Nix puts it. Leave `Config::sources` empty there, so that updates are off |
+| `NotInstalled` | it runs from anywhere else, such as cargo's folder |
+| `WrongSystem` | the file does not end in `.dmg`, `.AppImage` or `.msi`, as this system needs |
+| `NotWritable` | the user can't change the folder the app is in. That includes an app that runs from the image it came in, or that macOS runs from a hidden place because it was never moved after the download |
+| `NotOurs` | the app belongs to another user, or `$APPIMAGE` is a link |
+| `NotNewer` | that version or a later one runs already |
+
+`carry_out` takes a few seconds and reads the file once more. If it fails, the
+old app is at its place, whole, and what was begun is removed.
+
+- **macOS** (`.dmg`): `hdiutil` attaches the image read-only and unseen. There
+  has to be one app at its top, with the bundle identifier of the running app
+  and the version of the manifest (without its `-beta.1`, which Apple does not
+  allow there). `codesign` checks its seal. `ditto` copies it beside the running
+  app, the image is detached, and the copy is checked again. Then the two change
+  names.
+- **Linux, AppImage**: the file is copied beside the one that `$APPIMAGE` names,
+  hashed there, made executable and renamed over it. `$APPIMAGE` counts only if
+  the program is in `$APPDIR`: a terminal that is an AppImage hands both on to
+  all that is started in it.
+- **Windows** (`.msi`): `msiexec /i` is started with the file, and the caller
+  ends. The installer replaces the programs and does not start the new version,
+  so nor does `start_again`. **Not tried on Windows**, only the command line is
+  tested. The Authenticode signature is not looked at here.
+
+No shell is involved, and the three programs of macOS are called by their full
+paths.
+
+### Who is trusted
+
+The signature of the manifest vouches for the file in every case. On a Mac the
+system's own signature comes on top of it:
+
+- If the running app is signed by a team, the new one has to be signed by the
+  same one, with a certificate that Apple gave out.
+- If it is not, which is so for every build without a certificate, the new one
+  needs an unbroken seal, but that can be from anybody. Then only the
+  manifest's signature vouches for it.
+
+### If it is cut off
+
+The new app gets its place in one step, so at any moment there is a whole one,
+the old or the new. This holds for a crash, and for a power cut too, because
+the copy is written to the disk first. `clean_after`, called once after the
+start, removes the rest: a copy that was not finished, an image that is still
+attached, and the version before. That one stays until then, as
+`.<name>.update-old` beside the app. Nothing brings it back by itself.
+
+One exception: a disk that can't exchange two names. APFS can, HFS+ and network
+drives may not. There it takes two renames. If the second fails, the first is
+undone. If the process ends just between them, there is no app at its place, and
+both versions lie beside it under hidden names.
+
+One app goes with one folder of updates. Two that share an app and not the
+folder do not see each other's locks.
+
+### Starting again
+
+`start_again` starts the new program at once, with `--after-update=<process>` as
+its first argument and a pipe to read from. `wait_for_old_version` waits until
+that pipe is closed, which the system does when the old process ends, and until
+the old process is no longer its parent. By then all its locks are gone. Then it
+runs the program anew, without that argument. So `wait_for_old_version` must stay
+in every later version: without it the new one finds the old one still running.
 
 ## Why it has a version type of its own
 
