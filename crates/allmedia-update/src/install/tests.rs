@@ -1,5 +1,5 @@
 //! Installs with stand-ins for the programs of the system. The same with the
-//! real ones is in `tests/install_mac.rs`.
+//! real ones is in `real_tests.rs`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -14,9 +14,9 @@ use std::{
 use super::{tools::Said, *};
 use crate::{Package, Sha256, System};
 
-const ID: &str = "example.app";
+pub(super) const ID: &str = "example.app";
 /// No shell may see this name.
-const APP: &str = "An \"app\" of $(touch gone) 'n `x`; & more.app";
+pub(super) const APP: &str = "An \"app\" of $(touch gone) 'n `x`; & more.app";
 
 /// Where the process ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +146,7 @@ impl Tools for StandIn {
 
 /// Ends the process with nothing tidied up. Not by `abort`, for which macOS
 /// writes a crash report into the user's folder.
-fn end_here() -> ! {
+pub(super) fn end_here() -> ! {
     use rustix::process::{Signal, getpid, kill_process};
 
     let _ = kill_process(getpid(), Signal::KILL);
@@ -172,7 +172,7 @@ fn copy_all(from: &Path, to: &Path, after_a_file: impl Fn() + Copy) -> io::Resul
 }
 
 /// Every file below a folder, with its content.
-fn content(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn content(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     for entry in fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
@@ -190,7 +190,7 @@ fn content(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// The names in a folder, without those of locks.
-fn names(folder: &Path) -> Vec<String> {
+pub(super) fn names(folder: &Path) -> Vec<String> {
     let entries = fs::read_dir(folder).unwrap();
     let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
     let mut names: Vec<_> = names.filter(|name| !name.ends_with(".lock")).collect();
@@ -198,7 +198,7 @@ fn names(folder: &Path) -> Vec<String> {
     names
 }
 
-fn make_app(path: &Path, id: &str, version: &str, signature: Option<&str>) {
+pub(super) fn make_app(path: &Path, id: &str, version: &str, signature: Option<&str>) {
     let contents = path.join("Contents");
     fs::create_dir_all(contents.join("MacOS")).unwrap();
     let plist = format!(
@@ -231,10 +231,10 @@ fn file_as_ready(path: &Path, version: &str) -> Ready {
 /// A folder with an app in version 0.1.0, an image with 0.2.0 and the folder
 /// of the downloads. Gone after the test, except in the process that is cut
 /// off.
-struct Mac(PathBuf);
+pub(super) struct Mac(pub(super) PathBuf);
 
 impl Mac {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let name = format!("allmedia-update-install-{name}-{}", std::process::id());
         // Beside the program of this test, in the folder cargo builds in.
         let folder = env::current_exe().unwrap().with_file_name(name);
@@ -249,15 +249,15 @@ impl Mac {
         mac
     }
 
-    fn app(&self) -> PathBuf {
+    pub(super) fn app(&self) -> PathBuf {
         self.0.join("apps").join(APP)
     }
 
-    fn theirs(&self) -> PathBuf {
+    pub(super) fn theirs(&self) -> PathBuf {
         self.0.join("image/New name.app")
     }
 
-    fn updates(&self) -> PathBuf {
+    pub(super) fn updates(&self) -> PathBuf {
         self.0.join("updates")
     }
 
@@ -268,11 +268,11 @@ impl Mac {
         }
     }
 
-    fn ready(&self) -> Ready {
+    pub(super) fn ready(&self) -> Ready {
         file_as_ready(&self.updates().join("update-0.2.0-x.dmg"), "0.2.0")
     }
 
-    fn running(&self) -> Running {
+    pub(super) fn running(&self) -> Running {
         Running {
             version: "0.1.0".parse().unwrap(),
             system: Some(System::MacosAarch64),
@@ -289,7 +289,7 @@ impl Mac {
     }
 
     /// The old app is there as it was, and nothing else.
-    fn is_untouched(&self) {
+    pub(super) fn is_untouched(&self) {
         assert_eq!(names(&self.0.join("apps")), [APP]);
         assert_eq!(names(&self.updates()), ["update-0.2.0-x.dmg"]);
         let program = fs::read(self.app().join("Contents/MacOS/run")).unwrap();

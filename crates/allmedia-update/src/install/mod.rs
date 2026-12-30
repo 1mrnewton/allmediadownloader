@@ -9,6 +9,8 @@ mod bundle;
 mod error;
 pub(crate) mod image;
 mod place;
+#[cfg(all(test, target_os = "macos"))]
+mod real_tests;
 mod running;
 mod start;
 #[cfg(all(test, unix))]
