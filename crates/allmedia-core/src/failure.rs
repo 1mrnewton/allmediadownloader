@@ -808,15 +808,21 @@ fn piece_facts(e: &PieceError) -> FailureFacts {
     }
 }
 
+impl From<PartError> for Failure {
+    fn from(e: PartError) -> Self {
+        match e {
+            PartError::File(e) => e.into(),
+            PartError::Stream(e) => e.into(),
+            e => crashed(&e),
+        }
+    }
+}
+
 impl From<AssembleError> for Failure {
     fn from(e: AssembleError) -> Self {
         let kind = match e {
             // What went wrong counts, not in which of the parts.
-            AssembleError::Part { cause, .. } => match *cause {
-                PartError::File(e) => return e.into(),
-                PartError::Stream(e) => return e.into(),
-                e => return crashed(&e),
-            },
+            AssembleError::Part { cause, .. } => return (*cause).into(),
             AssembleError::Finish { ref cause, .. } => {
                 // With the file it is about, which the message leaves out.
                 warn!("putting a download together failed: {cause}");
