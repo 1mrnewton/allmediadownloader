@@ -15,7 +15,7 @@ use tracing::{debug, info};
 
 use crate::{
     Error, Package, Ready, Release, Updates,
-    folder::{Folder, Hold, failed, remove},
+    folder::{Folder, Hold, failed, for_owner_only, remove},
     link::may_fetch,
     sha256::Hasher,
     updates::Inner,
@@ -98,6 +98,7 @@ impl Updates {
         Ok(Ready {
             path,
             version: release.version().clone(),
+            package: release.package.clone(),
         })
     }
 
@@ -240,7 +241,7 @@ impl Inner {
     fn start(&self, release: &Release) -> Result<Start, Error> {
         self.folder.create()?;
         let hold = self.folder.hold_downloads()?.ok_or(Error::Busy)?;
-        if !self.still_offers(release) {
+        if !self.still_offers(release)? {
             // `ready` would not give it out.
             return Err(Error::Replaced);
         }
@@ -273,7 +274,7 @@ impl PartFile {
         options.create(true).truncate(false).read(true).write(true);
         let mut part = Self {
             path: path.to_owned(),
-            file: options.open(path)?,
+            file: for_owner_only(&mut options).open(path)?,
             len: 0,
             hasher: Hasher::new(),
             hold,
@@ -319,7 +320,7 @@ impl PartFile {
         } = self;
         let wrong = if hasher.finish() != release.package.sha256 {
             Some(Error::WrongHash)
-        } else if !inner.still_offers(release) {
+        } else if !inner.still_offers(release)? {
             Some(Error::Replaced)
         } else {
             None

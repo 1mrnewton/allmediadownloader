@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-update"
-description = "Finds, downloads and checks a new version of an app from a signed manifest. Installs nothing."
+description = "Finds, downloads and checks a new version of an app from a signed manifest, and puts it in place."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,9 +22,22 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+# Exchanging two names in one step, so that an app is never missing from its
+# place, and whether a file is this user's. The standard library has neither,
+# and this workspace has no `unsafe` to ask the system with. In the tree
+# already, for the disk space in allmedia-engine.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
+
 [dev-dependencies]
 allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
 allmedia-testkit.workspace = true
+
+# Its program is run as the old and as the new version of an app, so it needs
+# a `main` of its own.
+[[test]]
+name = "start_again"
+harness = false
 
 [lints]
 workspace = true

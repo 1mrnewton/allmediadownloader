@@ -28,6 +28,14 @@ impl Version {
     pub fn is_pre_release(&self) -> bool {
         !self.pre.is_empty()
     }
+
+    /// `1.2.3` for `1.2.3-beta.1`.
+    pub(crate) fn without_pre(&self) -> Self {
+        Self {
+            numbers: self.numbers,
+            pre: String::new(),
+        }
+    }
 }
 
 impl Ord for Version {
