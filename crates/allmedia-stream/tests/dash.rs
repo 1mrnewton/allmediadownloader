@@ -574,8 +574,10 @@ async fn a_stopped_fetch_with_the_same_links_carries_on_without_an_identity() {
         joined(&fetched),
         [&media.init[..], &media.segments.concat()].concat()
     );
-    // The manifest, the index, and the three segments that were missing.
-    assert_eq!(server.requests().len(), 5);
+    // The manifest, the index, and the three segments that were missing. One
+    // more can be complete before the fetch hears that it is to stop.
+    let asked = server.requests().len();
+    assert!((4..=5).contains(&asked), "{asked} requests");
     std::fs::remove_dir_all(folder).unwrap();
 }
 
