@@ -59,7 +59,8 @@ pub(crate) fn state(downloads: &[impl Download], limit: Option<u64>) -> TrayStat
 }
 
 /// Whether the app has something to stay for when its window is closed: a
-/// download that is under "Active", or one that waits for its time (§5.22).
+/// download that is under "Active", one that waits for its time (§5.22), or
+/// one that goes on by itself when the network is back.
 pub(crate) fn has_work(downloads: &[impl Download]) -> bool {
     downloads.iter().any(|download| {
         let job = download.job();
@@ -73,7 +74,7 @@ pub(crate) fn has_work(downloads: &[impl Download]) -> bool {
             // A torrent that sends, or goes on sending at the next of the
             // schedule's times.
             JobState::Completed => sends(job) || job.details.scheduled,
-            JobState::Failed { .. } => false,
+            JobState::Failed { .. } => job.details.waits_for_network,
         }
     })
 }
@@ -239,7 +240,7 @@ mod tests {
                 "no network",
                 vec![no_network(), paused()],
                 attention.clone(),
-                false,
+                true,
             ),
             ("all paused", vec![paused(), paused()], resumes, false),
             (
