@@ -299,6 +299,11 @@ pub(super) fn walk(
                 "it is several files, one behind the other, which can't be read yet",
             ));
         }
+        if is_over && next.id == ids::CLUSTER {
+            return Err(Trouble::Unfit(
+                "it has more media behind the end that it states, which can't be read yet",
+            ));
+        }
         if is_over {
             return Ok(());
         }
@@ -385,5 +390,9 @@ mod tests {
         let mut padded = file(true, &[20]);
         padded.extend([0; 40]);
         assert!(look(&padded).is_ok());
+        // More of the same is not passed over.
+        let mut longer = file(true, &[20]);
+        put_bytes(&mut longer, ids::CLUSTER, &[0; 20]);
+        assert!(matches!(look(&longer), Err(Trouble::Unfit(_))));
     }
 }
