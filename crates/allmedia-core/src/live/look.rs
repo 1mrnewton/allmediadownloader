@@ -296,6 +296,11 @@ fn judge<P: Counted>(result: Result<Refresh<P>, Error>) -> Outcome {
             info!(%kind, number = serial, "a signed file can't be used: {why}");
             Outcome::default()
         }
+        // Nothing has gone wrong: of the two files there may be only one.
+        Ok(Refresh::NotPublished) => {
+            info!(%kind, "no signed file is published");
+            Outcome::default()
+        }
         Ok(Refresh::NothingNew | Refresh::Off) => Outcome::default(),
         Err(e) => {
             let leave_alone = match &e {
