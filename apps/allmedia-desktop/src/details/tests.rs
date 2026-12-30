@@ -15,7 +15,7 @@ use crate::{
         DETAILS_BREAK_FACTS, DETAILS_H, DETAILS_MIN_H, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD,
         ReduceMotion, TABLE_ROW_H, Theme,
     },
-    ui::{Sample, Stage, Work, keyboard_root},
+    ui::{Sample, Work, keyboard_root},
 };
 
 /// The size of the main column in the window of the tests.
@@ -55,7 +55,7 @@ fn open(details: Details, cx: &mut TestAppContext) -> Harness<'_> {
     let (column, cx) = cx.add_window_view(|window, cx| {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        let pane = cx.new(|cx| DetailsPane::new(Stage::default(), window, cx));
+        let pane = cx.new(|cx| DetailsPane::new(window, cx));
         Column { pane, focus }
     });
     let pane = column.read_with(cx, |column, _| column.pane.clone());
@@ -584,6 +584,25 @@ fn the_log_opens_at_its_end_and_follows_it(cx: &mut TestAppContext) {
     pane.events();
     pane.keys("tab enter");
     assert_eq!(pane.events(), [DetailsEvent::CopyLog]);
+}
+
+#[gpui::test]
+fn an_error_in_the_log_has_a_dot_beside_the_word(cx: &mut TestAppContext) {
+    let mut pane = open(one(plain()), cx);
+    let word = pane.bounds("tab Log");
+    assert!(!pane.was_drawn("error dot"));
+    pane.edit(|download| {
+        let is_error = true;
+        download.log.push(LogLine {
+            is_error,
+            ..LogLine::default()
+        });
+    });
+    // The word stays where it was, and the dot is in the space around it.
+    assert_eq!(pane.bounds("tab Log"), word);
+    let dot = pane.bounds("error dot");
+    assert!(dot.right() <= word.right(), "{dot:?} in {word:?}");
+    assert!((dot.center().y - word.center().y).abs() < px(1.));
 }
 
 // ---- height ---------------------------------------------------------------------

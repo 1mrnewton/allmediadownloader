@@ -6,17 +6,19 @@ use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Div, Entity, EventEmitter, FocusHandle,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Render, ScrollHandle, Size, Stateful, Subscription, Task, UniformListScrollHandle, Window,
-    canvas, div, point, prelude::*, px,
+    canvas, div, point, prelude::*, px, relative,
 };
 
 use super::Details;
 use crate::{
     theme::{
         BORDER, CONTROL_SM, DETAILS_BREAK_FACTS, DETAILS_H, DETAILS_MIN_H, DETAILS_TAB_BAR_H,
-        MARKER, MS_DONE_FADE, MS_DONE_HOLD, R_SM, Ring, SP_12, SP_16, SP_20, SPLITTER_HIT, TEXT_MD,
-        TEXT_MD_STRONG, TextExt, Theme, WINDOW_DEFAULT, focus_ring,
+        MARKER, MS_DONE_FADE, MS_DONE_HOLD, R_SM, Ring, SP_2, SP_12, SP_16, SP_20, SPLITTER_HIT,
+        STATE_DOT, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme, WINDOW_DEFAULT, focus_ring,
     },
-    ui::{IconButton, Scrollbar, Stage, hover_label, is_keyboard_nav, shows_ring},
+    ui::{
+        IconButton, Motion, Scrollbar, Stage, hover_label, is_keyboard_nav, shows_ring, state_dot,
+    },
 };
 
 /// The part of the main column that the pane may take, so that the list keeps
@@ -106,8 +108,11 @@ pub(crate) struct DetailsPane {
     /// The size of the main column.
     room: Size<Pixels>,
     drag: Option<Drag>,
-    /// Where the bar without a number moves.
+    /// Where the bar without a number moves, and what moves it. Both are the
+    /// pane's own: it is drawn again without the rest of the window, and what
+    /// moves there must not have it drawn again.
     pub(super) stage: Stage,
+    motion: Entity<Motion>,
     /// While the bar says that the download has just completed.
     completing: Option<Task<()>>,
 
@@ -129,14 +134,15 @@ pub(crate) struct DetailsPane {
     /// The sample under the pointer, in seconds ago.
     pub(super) pointed: Option<usize>,
     _focused: [Subscription; 3],
+    /// How often it was drawn.
+    #[cfg(test)]
+    pub(crate) drawn: usize,
 }
 
 impl EventEmitter<DetailsEvent> for DetailsPane {}
 
 impl DetailsPane {
-    /// `stage` is the one of the window: whoever draws it also begins it and
-    /// draws the motion over it.
-    pub(crate) fn new(stage: Stage, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let stop = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
         let files_focus = stop(cx);
         let area = ScrollHandle::new();
@@ -159,12 +165,14 @@ impl DetailsPane {
         };
         let (folder_button, folder_focused) = button();
         let (link_button, link_focused) = button();
+        let stage = Stage::default();
         Self {
             details: Details::Nothing,
             wanted: Tab::default(),
             height: DETAILS_H,
             room: gpui::size(px(WINDOW_DEFAULT.0), px(WINDOW_DEFAULT.1)),
             drag: None,
+            motion: cx.new(|_| Motion::new(stage.clone())),
             stage,
             completing: None,
             tabs_focus: stop(cx),
@@ -180,6 +188,8 @@ impl DetailsPane {
             graph: Rc::default(),
             pointed: None,
             _focused: [files_focused, folder_focused, link_focused],
+            #[cfg(test)]
+            drawn: 0,
         }
     }
 
@@ -220,6 +230,12 @@ impl DetailsPane {
         cx.notify();
     }
 
+    /// What moves in the pane. The owner draws it over the pane, and not in
+    /// it, for as long as the pane is open.
+    pub(crate) fn motion(&self) -> Entity<Motion> {
+        self.motion.clone()
+    }
+
     /// What it shows.
     pub(crate) fn shown(&self) -> &Details {
         &self.details
@@ -232,12 +248,6 @@ impl DetailsPane {
             self.room = room;
             cx.notify();
         }
-    }
-
-    /// The height from the last time.
-    pub(crate) fn set_height(&mut self, height: f32, cx: &mut Context<Self>) {
-        self.height = height.max(DETAILS_MIN_H);
-        cx.notify();
     }
 
     /// The height it has now, in the room there is.
@@ -336,6 +346,7 @@ impl DetailsPane {
     fn render_tabs(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let current = self.tab();
         let has_ring = shows_ring(&self.tabs_focus, window, cx);
+        let has_error = self.details.has_error();
         let tabs = self.details.tabs().into_iter().map(|tab| {
             let is_current = tab == current;
             // As wide as its word is when it is the current one, so that the
@@ -371,6 +382,17 @@ impl DetailsPane {
                         .relative()
                         .child(widest)
                         .child(word.absolute().top_0().left_0())
+                        .when(tab == Tab::Log && has_error, |word| {
+                            // In the space between two words, which stay
+                            // where they are.
+                            let dot = state_dot(t.state_failed).absolute();
+                            let dot = dot.debug_selector(|| "error dot".into());
+                            word.child(
+                                dot.left(relative(1.))
+                                    .ml(px(SP_2))
+                                    .top(px((TEXT_MD.line - STATE_DOT) / 2.)),
+                            )
+                        })
                         .when(is_current && has_ring, |word| {
                             word.child(focus_ring(Ring::Outside, R_SM, cx))
                         }),
@@ -565,9 +587,14 @@ fn fitting(height: f32, room: Pixels) -> f32 {
 
 impl Render for DetailsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.drawn += 1;
+        }
         let t = Theme::of(cx as &App);
         div()
             .debug_selector(|| "details".into())
+            .child(self.stage.begin())
             .relative()
             .flex()
             .flex_col()

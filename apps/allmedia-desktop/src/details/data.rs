@@ -42,6 +42,12 @@ impl Details {
             Self::Nothing | Self::Several(_) => None,
         }
     }
+
+    /// There is an error to read about in the log.
+    pub(super) fn has_error(&self) -> bool {
+        self.download()
+            .is_some_and(|it| it.log.iter().any(|line| line.is_error))
+    }
 }
 
 /// One download.
@@ -104,6 +110,7 @@ pub(crate) struct Several {
 }
 
 /// What a download is doing (§8.3).
+#[allow(dead_code)] // The core has no torrents and no schedule yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
     #[default]
@@ -235,6 +242,7 @@ pub(crate) struct Tracker {
     pub(crate) next_check: Option<u64>,
 }
 
+#[allow(dead_code)] // There are no torrents yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackerStatus {
     Working,

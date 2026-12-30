@@ -27,7 +27,7 @@ mod toast;
 mod tooltip;
 
 pub(crate) use {
-    badge::{TagKind, count, tag},
+    badge::{TagKind, count, state_dot, tag},
     banner::{Banner, BannerKind},
     bar::{
         BarFill, BarRange, RangeTip, Work, details_bar, details_working_bar, mark_bar, segment_bar,
@@ -57,6 +57,6 @@ pub(crate) use {
     tooltip::{TooltipExt, cut_text},
 };
 
-// Only the gallery (`examples/widgets.rs`) shows these so far.
+// Only the gallery (`examples/widgets.rs`) shows this so far.
 #[allow(unused_imports)]
-pub(crate) use {badge::state_dot, choice::RadioGroup};
+pub(crate) use choice::RadioGroup;
