@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use allmedia_ipc::{Header, Link, MAX_FILE_NAME, MAX_TITLE, Request};
+use allmedia_ipc::{Extension, Header, LeftOut, Link, MAX_FILE_NAME, MAX_TITLE, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -35,6 +35,8 @@ const MAX_TEXT: usize = 500;
 pub(crate) struct Incoming {
     /// `None` if the message is too broken to have one.
     pub(crate) id: Option<i64>,
+    /// Who sent it, if it says so in a way that is understood.
+    pub(crate) from: Option<Extension>,
     /// What it asks for, or why it can't be understood.
     pub(crate) request: Result<Request, String>,
 }
@@ -50,6 +52,8 @@ struct Parts<'a> {
     #[serde(borrow, rename = "type")]
     kind: Option<&'a RawValue>,
     #[serde(borrow)]
+    from: Option<&'a RawValue>,
+    #[serde(borrow)]
     links: Option<&'a RawValue>,
 }
 
@@ -61,6 +65,8 @@ struct Parts<'a> {
 #[derive(Deserialize)]
 struct Found<'a> {
     url: String,
+    #[serde(borrow)]
+    kind: Option<&'a RawValue>,
     page_url: Option<String>,
     #[serde(borrow)]
     page_title: Option<&'a RawValue>,
@@ -75,11 +81,13 @@ pub(crate) fn read(body: &[u8]) -> Incoming {
     let Ok(parts) = serde_json::from_slice::<Parts>(body) else {
         return Incoming {
             id: None,
+            from: None,
             request: Err("The message is not valid.".to_owned()),
         };
     };
     Incoming {
         id: parse(parts.id),
+        from: parse(parts.from),
         request: request(&parts).map_err(str::to_owned),
     }
 }
@@ -114,6 +122,7 @@ fn parse<'a, T: Deserialize<'a>>(part: Option<&'a RawValue>) -> Option<T> {
 
 fn link(found: Found) -> Link {
     let mut link = Link::new(found.url);
+    link.kind = parse(found.kind);
     link.page_url = found.page_url;
     link.page_title = title(found.page_title);
     link.file_name = file_name(found.file_name);
@@ -227,6 +236,8 @@ pub(crate) struct Answer {
     error: Option<Code>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<LeftOut>,
 }
 
 impl Answer {
@@ -238,6 +249,18 @@ impl Answer {
             version: None,
             error: None,
             message: None,
+            left_out: Vec::new(),
+        }
+    }
+
+    /// The app has taken the links but for these.
+    pub(crate) fn taken_without(id: Option<i64>, mut left_out: Vec<LeftOut>) -> Self {
+        for link in &mut left_out {
+            link.message = cut(&link.message);
+        }
+        Self {
+            left_out,
+            ..Self::taken(id)
         }
     }
 
@@ -254,7 +277,7 @@ impl Answer {
         Self {
             ok: false,
             error: Some(error),
-            message: Some(message.chars().take(MAX_TEXT).collect()),
+            message: Some(cut(message)),
             ..Self::taken(id)
         }
     }
@@ -264,8 +287,14 @@ impl Answer {
     }
 }
 
+fn cut(text: &str) -> String {
+    text.chars().take(MAX_TEXT).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use allmedia_ipc::{Browser, LinkKind};
+
     use super::*;
 
     fn links(message: &str) -> Vec<Link> {
@@ -312,6 +341,59 @@ mod tests {
         first.file_name = Some("f.zip".into());
         first.headers = vec![Header::new("Referer", "https://a.example/")];
         assert_eq!(found, [first, Link::new("magnet:?xt=urn:btih:a")]);
+    }
+
+    #[test]
+    fn a_link_keeps_its_kind_if_it_is_one_that_is_known() {
+        for (json, kind) in [
+            (r#""caught""#, Some(LinkKind::Caught)),
+            (r#""chosen""#, Some(LinkKind::Chosen)),
+            (r#""download""#, Some(LinkKind::Download)),
+            (r#""Caught""#, None),
+            (r#""dreamt""#, None),
+            (r#""\ud83d""#, None),
+            ("null", None),
+            ("1", None),
+            (r#"["caught"]"#, None),
+            (r#"{"caught":true}"#, None),
+        ] {
+            assert_eq!(one_link("kind", json).kind, kind, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_message_says_which_extension_sent_it() {
+        let edge = Extension::new(Browser::Edge, "0.1.0");
+        let longest = "1".repeat(allmedia_ipc::MAX_VERSION);
+        let long = |version: &str| format!(r#"{{"browser":"edge","version":"{version}"}}"#);
+        for (from, expected) in [
+            (r#"{"browser":"edge","version":"0.1.0"}"#, edge.clone()),
+            (r#"{"version":"0.1.0","new":1,"browser":"edge"}"#, edge),
+            (&long(&longest), Extension::new(Browser::Edge, &longest)),
+            (&long(&format!("{longest}1")), None),
+            (&long(&"1.".repeat(100_000)), None),
+            (&long("0.1.0 s3cr3t"), None),
+            (r#"{"browser":"s3cr3t","version":"1"}"#, None),
+            (r#"{"browser":"edge","version":1}"#, None),
+            (r#"{"browser":"edge","version":"\ud83d"}"#, None),
+            (r#"{"browser":"edge"}"#, None),
+            (r#""edge""#, None),
+            ("[]", None),
+            ("null", None),
+            ("7", None),
+        ] {
+            for (body, request) in [
+                (r#""type":"ping""#, Request::Ping),
+                (r#""type":"show""#, Request::Show),
+                (r#""type":"add","links":[{"url":"a"}]"#, Request::add(["a"])),
+            ] {
+                let message = format!(r#"{{"v":1,"id":5,{body},"from":{from}}}"#);
+                let incoming = read(message.as_bytes());
+                assert_eq!(incoming.from, expected, "{from}");
+                assert!(!format!("{incoming:?}").contains("s3cr3t"));
+                assert_eq!(incoming.request, Ok(request), "{from}");
+            }
+        }
     }
 
     #[test]
@@ -574,6 +656,18 @@ mod tests {
     fn answers_have_the_form_of_the_contract() {
         let json = |answer: Answer| String::from_utf8(answer.json().unwrap()).unwrap();
         assert_eq!(json(Answer::taken(Some(9))), r#"{"id":9,"ok":true}"#);
+        let without = |message: &str| {
+            let left_out = vec![LeftOut {
+                number: 2,
+                message: message.to_owned(),
+            }];
+            json(Answer::taken_without(Some(9), left_out))
+        };
+        assert_eq!(
+            without("No."),
+            r#"{"id":9,"ok":true,"left_out":[{"number":2,"message":"No."}]}"#
+        );
+        assert!(without(&"\u{1}".repeat(1 << 20)).len() < 4096);
         assert_eq!(
             json(Answer::running(Some(7), false)),
             format!(

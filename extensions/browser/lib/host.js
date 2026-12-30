@@ -1,5 +1,6 @@
 // The way to the app: messages to the native host `app.allmedia.host`.
 
+import { browserName } from "./browser.js";
 import { MAX_URL } from "./media.js";
 import { web } from "./hosts.js";
 
@@ -9,6 +10,7 @@ export const VERSION = 1;
 const ERRORS = new Set(["not_running", "refused", "bad_request", "version", "unknown_outcome"]);
 const MAX_TITLE = 500;
 const MAX_FILE_NAME = 255;
+const MAX_MESSAGE = 200;
 
 /**
  * What a browser says when it did not start the host at all, so that the
@@ -21,9 +23,14 @@ const NOT_STARTED = [
   /no such native application/i,
 ];
 
+/** How the extension came by a link. The README says what the app makes of it. */
+export const CAUGHT = "caught";
+export const CHOSEN = "chosen";
+export const DOWNLOAD = "download";
+
 /** One link of an `add` message. Fields without a value are left out. */
-export function link({ url, pageUrl, pageTitle, fileName, headers = [] }) {
-  const made = { url };
+export function link({ url, kind, pageUrl, pageTitle, fileName, headers = [] }) {
+  const made = { url, kind };
   const page = web(pageUrl);
   if (page && pageUrl.length <= MAX_URL) made.page_url = pageUrl;
   if (pageTitle) made.page_title = cut(pageTitle, MAX_TITLE);
@@ -35,12 +42,28 @@ export function link({ url, pageUrl, pageTitle, fileName, headers = [] }) {
 // By whole characters: half of a surrogate pair is not valid in JSON for the host.
 const cut = (text, max) => [...text].slice(0, max).join("");
 
+/**
+ * What became of one link of an `add`, by its place in the message: "sent",
+ * "not_added" with the app's reason, or the error for all of them.
+ */
+export function became(answer, number = 1) {
+  if (answer.ok) {
+    // One that does not say which it is about can be about any.
+    const left = answer.left_out?.find((one) => one.number === number || one.number === null);
+    return left ? { state: "not_added", message: left.message } : { state: "sent" };
+  }
+  return { state: answer.error === "refused" ? "not_added" : answer.error, message: answer.message };
+}
+
 export class Host {
   #api;
+  /** Goes with every message: the app shows which browsers it has heard from. */
+  #from;
   #nextId = 1;
 
-  constructor(api) {
+  constructor(api, navigator) {
     this.#api = api;
+    this.#from = { browser: browserName(navigator), version: api.runtime.getManifest().version };
   }
 
   ping = () => this.#ask({ type: "ping" });
@@ -79,7 +102,7 @@ export class Host {
         failed(gone?.error?.message ?? this.#api.runtime.lastError?.message);
       });
       try {
-        port.postMessage({ v: VERSION, id, ...body });
+        port.postMessage({ v: VERSION, id, ...body, from: this.#from });
       } catch {
         failed(null);
       }
@@ -89,11 +112,17 @@ export class Host {
 
 /** Only `true` is a yes, and an error that is not in the contract is a riddle. */
 function checked(answer) {
-  if (answer.ok === true) return answer;
+  if (answer.ok === true) {
+    const { left_out: list, ...taken } = answer;
+    return { ...taken, ...(Array.isArray(list) && { left_out: list.map(leftOut) }) };
+  }
   return {
     id: answer.id,
     ok: false,
     error: ERRORS.has(answer.error) ? answer.error : "unknown_outcome",
-    message: typeof answer.message === "string" ? cut(answer.message, 200) : "",
+    message: text(answer.message),
   };
 }
+
+const leftOut = (one) => ({ number: Number.isInteger(one?.number) ? one.number : null, message: text(one?.message) });
+const text = (message) => (typeof message === "string" ? cut(message, MAX_MESSAGE) : "");

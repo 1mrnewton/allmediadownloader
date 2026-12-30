@@ -13,7 +13,8 @@ use std::{
 };
 
 use allmedia_ipc::{
-    Claim, Client, ClientError, Error, Event, Listener, MAX_CLIENTS, Reply, Request, VERSION, claim,
+    Browser, Claim, Client, ClientError, Error, Event, Extension, Listener, MAX_CLIENTS, Reply,
+    Request, VERSION, claim,
 };
 use support::{Folder, LIMIT, primary, secondary, send};
 use tokio::{
@@ -429,6 +430,52 @@ async fn requests_that_make_no_sense_are_refused_with_a_reason() {
 }
 
 /// It holds the lock and never listens.
+/// The messages of builds that name nobody, and of ones that this build does
+/// not understand.
+#[tokio::test]
+async fn a_sender_that_is_not_understood_costs_nothing() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let long = format!(
+        r#","from":{{"browser":"edge","version":"{}"}}"#,
+        "1".repeat(33)
+    );
+    let edge = Extension::new(Browser::Edge, "1").unwrap();
+    for (from, expected) in [
+        ("", None),
+        (r#","from":"edge""#, None),
+        (r#","from":{"browser":"mosaic","version":"1"}"#, None),
+        (&long, None),
+        (
+            r#","from":{"browser":"edge","version":"1","more":[1]}"#,
+            Some(edge),
+        ),
+    ] {
+        for request in [r#""ping""#, r#""add","links":[{"url":"a"}]"#] {
+            let request = frame(&format!(r#"{{"request":{request}{from}}}"#));
+            let mut stream = connect(&folder, &[&hello(VERSION)[..], &request].concat()).await;
+            let mut heard = None;
+            if request.windows(3).any(|part| part == b"add") {
+                loop {
+                    match timeout(LIMIT, listener.next()).await.unwrap() {
+                        Some(Event::Heard(from)) => heard = Some(from),
+                        Some(Event::Request { request, answer }) => {
+                            assert_eq!(request, Request::add(["a"]), "{from}");
+                            assert!(answer.accept());
+                            break;
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                assert_eq!(heard, expected, "{from}");
+            }
+            read_frame(&mut stream).await;
+            let reply = read_frame(&mut stream).await;
+            assert_eq!(reply, serde_json::json!({"reply": "accepted"}), "{from}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_app_that_hangs_is_not_replaced() {
     let folder = Folder::new();

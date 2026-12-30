@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Browser, FAILURES, failing } from "./browser.js";
+import { Browser, FAILURES, failing, without } from "./browser.js";
 
 const taking = () => new Browser({ takeOver: true });
 
@@ -17,6 +17,7 @@ test("the browser's download is cancelled only after the app said yes", async ()
   expect(browser.messages("add")[0].links).toEqual([
     {
       url: "https://files.test/big.iso",
+      kind: "download",
       page_url: "https://files.test/list",
       file_name: "big.iso",
       headers: [{ name: "Referer", value: "https://files.test/list" }],
@@ -35,6 +36,16 @@ for (const [name, [answer]] of Object.entries(FAILURES)) {
     expect(browser.cancelled).toEqual([]);
   });
 }
+
+test("one that the app leaves out goes on in the browser, and the next one is taken", async () => {
+  const browser = taking();
+  browser.app = without((url) => url.endsWith(".iso") && "The app couldn’t add this link.");
+  await browser.download({ id: 5 });
+  expect(browser.messages("add")).toHaveLength(1);
+  expect(browser.cancelled).toEqual([]);
+  await browser.download({ id: 6, url: "https://files.test/a.zip" });
+  expect(browser.cancelled).toEqual([6]);
+});
 
 test("a second download of the link waits for the first one's answer", async () => {
   const browser = taking();

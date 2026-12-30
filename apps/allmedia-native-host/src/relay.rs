@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_ipc::{Client, Endpoint, Error, Reply, Request};
+use allmedia_ipc::{Client, Endpoint, Error, Extension, LeftOut, Reply, Request};
 use tokio::time::sleep;
 
 use crate::{
@@ -52,7 +52,7 @@ impl From<Error> for Failure {
 impl Relay {
     /// Does what the message asks. The one answer to it.
     pub(crate) async fn answer(&self, message: Incoming) -> Answer {
-        let id = message.id;
+        let (id, from) = (message.id, message.from.as_ref());
         let request = match message.request {
             Ok(request) => request,
             Err(problem) => {
@@ -61,8 +61,13 @@ impl Relay {
             }
         };
         let done = match request {
-            Request::Ping => self.ping().await.map(|up| Answer::running(id, up)),
-            request => self.deliver(&request).await.map(|()| Answer::taken(id)),
+            Request::Ping => self.ping(from).await.map(|up| Answer::running(id, up)),
+            request => self.deliver(from, &request).await.map(|left_out| {
+                if !left_out.is_empty() {
+                    report(&format!("the app left out {} of the links", left_out.len()));
+                }
+                Answer::taken_without(id, left_out)
+            }),
         };
         done.unwrap_or_else(|failure| {
             report(&failure.for_the_log());
@@ -76,17 +81,23 @@ impl Relay {
     }
 
     /// Whether the app runs. Never starts it.
-    async fn ping(&self) -> Result<bool, Failure> {
-        match self.client()?.send(&Request::Ping, PING_LIMIT).await {
+    async fn ping(&self, from: Option<&Extension>) -> Result<bool, Failure> {
+        let client = self.client()?;
+        match client.send_from(from, &Request::Ping, PING_LIMIT).await {
             Ok(_) => Ok(true),
             Err(Error::NotRunning) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 
-    async fn deliver(&self, request: &Request) -> Result<(), Failure> {
+    /// The links that the app did not take, when it has taken the others.
+    async fn deliver(
+        &self,
+        from: Option<&Extension>,
+        request: &Request,
+    ) -> Result<Vec<LeftOut>, Failure> {
         let client = self.client()?;
-        match client.send(request, ANSWER_LIMIT).await {
+        match client.send_from(from, request, ANSWER_LIMIT).await {
             Err(Error::NotRunning) => {}
             other => return taken(other),
         }
@@ -100,7 +111,7 @@ impl Relay {
                 return Err(Failure::NotReady);
             }
             match client.send(&Request::Ping, left).await {
-                Ok(_) => match client.send(request, ANSWER_LIMIT).await {
+                Ok(_) => match client.send_from(from, request, ANSWER_LIMIT).await {
                     Err(Error::NotRunning) => {}
                     other => return taken(other),
                 },
@@ -112,10 +123,10 @@ impl Relay {
     }
 }
 
-fn taken(sent: Result<Reply, Error>) -> Result<(), Failure> {
+fn taken(sent: Result<Reply, Error>) -> Result<Vec<LeftOut>, Failure> {
     match sent? {
-        // Its window tells of the links that it could not take.
-        Reply::Accepted | Reply::AcceptedWithout(_) => Ok(()),
+        Reply::Accepted => Ok(Vec::new()),
+        Reply::AcceptedWithout(left_out) => Ok(left_out),
         Reply::Refused(refusal) => Err(Failure::Refused(refusal.message)),
     }
 }
