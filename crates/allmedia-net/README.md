@@ -89,6 +89,10 @@ net.send_with(net.get(url).build()?, &options).await?;
 # Ok(()) }
 ```
 
+A repeated request starts again without what was given before, and asks anew. If
+two have headers for the same requests, `first.then(&second)` asks both: the
+second sees what the first gave, and has the last word.
+
 ## `send_once`, for links you don't trust
 
 A link that a web page names can lead to the user's router, also by a redirect

@@ -27,6 +27,29 @@ type Maker = dyn Fn(&Url, &HeaderMap) -> HeaderMap + Send + Sync;
 /// });
 /// let options = SendOptions::new().each_hop(&token);
 /// ```
+///
+/// # What a hop is
+///
+/// Every time a request is sent, somebody is asked anew:
+///
+/// - After a redirect with the new link, whatever has changed in it. From
+///   `https` to `http` the scheme tells that the way is an open one, and it is
+///   up to who is asked to give nothing secret for it.
+/// - When a request is repeated after a failure. It starts again from the first
+///   link and from the headers it had, so what was given before is not there
+///   twice, and what has ended or was taken back meanwhile is not sent again.
+///
+/// The exception is a server that turns out to want another version of HTTP:
+/// it gets the same headers again right away.
+///
+/// # Two who have headers for the same link
+///
+/// A request has one `HopHeaders`. To have two asked, join them with
+/// [`HopHeaders::then`]. The second gets to see what the first has given, among
+/// the headers that are there already, and what it returns takes the place of
+/// those with the same name. So it decides about a header both have something
+/// for. With `Cookie`, of which a request may have only one, it has to return
+/// the cookies it found together with its own.
 #[derive(Clone, Default)]
 pub struct HopHeaders(Option<Arc<Maker>>);
 
@@ -39,6 +62,39 @@ impl HopHeaders {
     /// It is called while the request is under way, so it has to be quick.
     pub fn new(make: impl Fn(&Url, &HeaderMap) -> HeaderMap + Send + Sync + 'static) -> Self {
         Self(Some(Arc::new(make)))
+    }
+
+    /// Asks this one first and then `next`, for each link. `next` gets the
+    /// headers with those that this one gave, and has the last word.
+    ///
+    /// ```
+    /// use allmedia_net::{HopHeaders, header::{COOKIE, HeaderMap, HeaderValue}};
+    ///
+    /// let saved = HopHeaders::new(|_, _| {
+    ///     HeaderMap::from_iter([(COOKIE, HeaderValue::from_static("saved=1"))])
+    /// });
+    /// // Adds its own to those that are there.
+    /// let from_server = HopHeaders::new(|_, headers| {
+    ///     let there = headers.get(COOKIE).and_then(|there| there.to_str().ok());
+    ///     let all = there.map_or("new=2".into(), |there| format!("{there}; new=2"));
+    ///     HeaderMap::from_iter(all.parse().map(|all| (COOKIE, all)))
+    /// });
+    /// // `Cookie: saved=1; new=2`
+    /// let both = saved.then(&from_server);
+    /// ```
+    pub fn then(&self, next: &Self) -> Self {
+        let (Some(first), Some(second)) = (&self.0, &next.0) else {
+            return if self.is_none() { next } else { self }.clone();
+        };
+        let (first, second) = (first.clone(), second.clone());
+        Self::new(move |url, headers| {
+            let mut made = first(url, headers);
+            let mut so_far = headers.clone();
+            replace(&mut so_far, &made);
+            let last = second(url, &so_far);
+            replace(&mut made, &last);
+            made
+        })
     }
 
     /// Whether there is nobody to ask.
@@ -65,13 +121,17 @@ impl HopHeaders {
             // out of the tables HTTP/2 keeps for a connection.
             value.set_sensitive(true);
         }
-        let headers = request.headers_mut();
-        for name in made.keys() {
-            headers.remove(name);
-        }
-        for (name, value) in &made {
-            headers.append(name, value.clone());
-        }
+        replace(request.headers_mut(), &made);
+    }
+}
+
+/// Puts `new` into `headers`, in the place of those with the same name.
+fn replace(headers: &mut HeaderMap, new: &HeaderMap) {
+    for name in new.keys() {
+        headers.remove(name);
+    }
+    for (name, value) in new {
+        headers.append(name, value.clone());
     }
 }
 
@@ -101,11 +161,12 @@ impl Eq for HopHeaders {}
 #[cfg(test)]
 mod tests {
     use reqwest::{
-        Method,
-        header::{COOKIE, HeaderValue},
+        Method, StatusCode,
+        header::{ACCEPT, COOKIE, HeaderValue},
     };
 
     use super::*;
+    use crate::{SendOptions, redirect::Kept};
 
     fn request(link: &str) -> Request {
         Request::new(Method::GET, Url::parse(link).unwrap())
@@ -141,6 +202,60 @@ mod tests {
         assert_eq!(cookies, ["own=1; jar=hunter2"]);
         assert_eq!(request.headers()["x-other"], "stays");
         assert!(!format!("{request:?} {hop:?}").contains("hunter2"));
+    }
+
+    /// Gives `name=here` as a cookie, behind those that are there.
+    fn adds(name: &'static str) -> HopHeaders {
+        HopHeaders::new(move |url, headers| {
+            let mut all: Vec<_> = (headers.get_all(COOKIE).iter())
+                .map(|value| value.to_str().unwrap().to_owned())
+                .collect();
+            all.push(format!("{name}={}", url.scheme()));
+            HeaderMap::from_iter([(COOKIE, all.join("; ").parse().unwrap())])
+        })
+    }
+
+    #[test]
+    fn the_second_of_two_sees_what_the_first_gave() {
+        let other = HopHeaders::new(|_, headers| {
+            assert_eq!(headers[COOKIE], "own=1; a=https");
+            HeaderMap::from_iter([(ACCEPT, HeaderValue::from_static("*/*"))])
+        });
+        for (both, cookies) in [
+            (adds("a").then(&adds("b")), "own=1; a=https; b=https"),
+            (adds("b").then(&adds("a")), "own=1; b=https; a=https"),
+            (adds("a").then(&other), "own=1; a=https"),
+            (adds("a").then(&HopHeaders::default()), "own=1; a=https"),
+            (HopHeaders::default().then(&adds("a")), "own=1; a=https"),
+        ] {
+            let mut request = request("https://files.example/a");
+            request
+                .headers_mut()
+                .insert(COOKIE, "own=1".parse().unwrap());
+            both.add_to(&mut request);
+            let sent: Vec<_> = request.headers().get_all(COOKIE).iter().collect();
+            assert_eq!(sent, [cookies]);
+        }
+        let nobody = HopHeaders::default();
+        assert!(nobody.then(&nobody).is_none());
+    }
+
+    /// In the order [`Net`](crate::Net) does it.
+    #[test]
+    fn from_https_to_http_the_first_links_headers_stay_behind() {
+        let hop = adds("jar");
+        let mut first = request("https://files.example/a");
+        first.headers_mut().insert(COOKIE, "own=1".parse().unwrap());
+        let kept = Kept::of(&first);
+        hop.add_to(&mut first);
+        assert_eq!(first.headers()[COOKIE], "own=1; jar=https");
+
+        let to = Url::parse("http://files.example/a").unwrap();
+        let options = SendOptions::new().each_hop(&hop);
+        let mut second = kept.redirected(StatusCode::FOUND, to, &options).unwrap();
+        assert_eq!(second.headers().get(COOKIE), None);
+        hop.add_to(&mut second);
+        assert_eq!(second.headers()[COOKIE], "jar=http");
     }
 
     #[test]
