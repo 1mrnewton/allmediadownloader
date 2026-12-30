@@ -134,6 +134,7 @@ dependencies = [
  "cutlass-isobmff",
  "idna",
  "percent-encoding",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
