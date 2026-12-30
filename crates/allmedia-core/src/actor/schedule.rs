@@ -745,7 +745,12 @@ impl Actor {
         }
         self.save_meta(id).await;
         if is_in_use {
-            // What there is of the download is in the other file.
+            // What there is of the download is in the other file, and that is
+            // left to whoever writes to it, for good. The job may have made it,
+            // but does not delete it later either: one that nobody has locked
+            // then can be a paused download, with more in it than this job ever
+            // had. So it stays if the other download is removed, since that has
+            // not made it. A file too many is better than one that is lost.
             if let Some(entry) = self.jobs.get_mut(&id) {
                 entry.rec.downloaded = 0;
                 entry.rec.resume = None;

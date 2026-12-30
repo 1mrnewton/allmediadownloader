@@ -457,6 +457,7 @@ async fn the_partial_file_of_another_program_is_never_deleted_or_emptied() {
         "has changed",
         "comes without ranges",
         "both run",
+        "its maker is removed",
     ] {
         let mut two = Two::new("two-paused").await;
         two.pause_other().await;
@@ -501,11 +502,27 @@ async fn the_partial_file_of_another_program_is_never_deleted_or_emptied() {
         let goes_on = |j: &JobView| j.state == JobState::Downloading && j.downloaded > MIB;
         wait_for(&two.s.core, two.first, "more of it", goes_on).await;
         assert_eq!(two.s.files(), ["sh1.bin.amdpart"]);
-        if end == "both run" {
+        if matches!(end, "both run" | "its maker is removed") {
             // The other one waits a little, and then begins anew.
             two.other.resume(two.second).await.unwrap();
             let begins = |j: &JobView| j.name == "sh1 (1).bin" && j.downloaded > 0;
             wait_for(&two.other, two.second, "another name", begins).await;
+            if end == "its maker is removed" {
+                // It has given the file up, whoever is at work on it now.
+                two.pause_first().await;
+                let was = std::fs::read(&part).unwrap();
+                two.other.remove(two.second, true).await.unwrap();
+                let is_alone = || two.s.files() == ["sh1.bin.amdpart"];
+                wait_until("only the first one's file is left", is_alone).await;
+                assert!(std::fs::read(&part).unwrap() == was);
+                two.s.core.resume(two.first).await.unwrap();
+                wait_for(&two.s.core, two.first, "more of it", goes_on).await;
+                two.gate.open();
+                assert_eq!(two.first_ends_right().await, two.s.path("sh1.bin"));
+                assert_eq!(two.s.files(), ["sh1.bin"]);
+                two.shutdown().await;
+                continue;
+            }
             two.gate.open();
             two.first_ends_right().await;
             two.other_ends_right().await;
