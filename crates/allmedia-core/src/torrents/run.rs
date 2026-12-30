@@ -584,6 +584,8 @@ impl TorrentTask {
             // First of all what outlives a crash.
             kept.note(id, file, proof);
             let step = match note {
+                // Only a crash makes that worth knowing.
+                Note::Making => return,
                 Note::Made(_) => Step::Made(file),
                 Note::Whole(_) => Step::Whole(vec![file]),
             };

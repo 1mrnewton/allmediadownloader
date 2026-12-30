@@ -525,6 +525,12 @@ impl Disk {
             watch.look(file, &opened, &self.folder.root.full(path))?;
             return Ok(opened);
         }
+        // Told first: if the app is cut off right after the file is made,
+        // nothing else says whose it is. With something there already it would
+        // be wrong, and then `create` says what is the matter.
+        if matches!(self.folder.root.look(path), Ok(None)) {
+            watch.note_making(file);
+        }
         let made = self.folder.root.create(path)?;
         let made = made.ok_or_else(|| Error::InTheWay(self.folder.root.full(path)))?;
         let noted = watch.note_made(file, &made);

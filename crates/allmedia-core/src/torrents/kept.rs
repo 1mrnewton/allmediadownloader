@@ -5,7 +5,8 @@
 //! torrent file (`<job>.torrent`) and what the session had to say about the
 //! pieces on the disk when it was last asked (`<job>.resume`). There is also a
 //! list of the files that it has made, with what tells each from any other
-//! that has its place later (`<job>.made`). It grows line by line while the
+//! that has its place later, and before that of each that it is about to make
+//! (`<job>.made`). It grows line by line while the
 //! torrent runs: after a crash nothing else tells those files from the user's.
 //! `dht.nodes` is for all of them.
 //!
@@ -108,7 +109,7 @@ impl Kept {
         self.write(file(id, RESUME), state).await;
     }
 
-    /// Adds what was noted about a file that the torrent has made. Waits until
+    /// Adds what was noted about a file that the torrent makes. Waits until
     /// the system has it: from then on not even a crash of the app takes it
     /// back.
     ///

@@ -101,6 +101,39 @@ fn a_file_is_the_torrents_once_the_storage_has_made_it() {
 }
 
 #[test]
+fn the_owner_hears_of_a_file_before_it_is_there() {
+    let torrent = three();
+    let folder = Folder::new();
+    let path = |name: &str| folder.root().join("t").join(name);
+    // Each note, and how long the file was right then.
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let owners = Owners::new([], {
+        let (told, paths) = (told.clone(), ["a", "b", "c"].map(path));
+        move |file, note| {
+            let length = fs::metadata(&paths[file]).ok().map(|found| found.len());
+            let what = match note {
+                Note::Making => "making",
+                Note::Made(_) => "made",
+                Note::Whole(_) => "whole",
+            };
+            told.lock().unwrap().push((file, what, length));
+        }
+    });
+    let storage =
+        DiskStorage::open_among(folder.root(), &torrent.info, Selection::all(), owners).unwrap();
+    let told = || std::mem::take(&mut *told.lock().unwrap());
+    torrent.fetch(&storage, 0);
+    assert_eq!(told(), [(0, "making", None), (0, "made", Some(0))]);
+
+    // One that somebody else has put there is not about to be made, also if
+    // there is nothing in it.
+    let path = put(&folder, "b", b"");
+    let block = torrent.blocks(2)[0];
+    is_in_the_way(storage.write_block(block, torrent.data_of(block)), &path);
+    assert_eq!(told(), []);
+}
+
+#[test]
 fn the_owner_hears_of_a_file_when_its_last_piece_has_passed() {
     let torrent = three();
     let folder = Folder::new();

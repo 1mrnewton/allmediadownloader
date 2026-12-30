@@ -23,11 +23,17 @@ pub enum Owner {
     Unknown,
 }
 
-/// What a storage says about one of the torrent's own files, with what the
-/// system said about it then. That tells it from another that has its place
-/// later.
+/// What a storage says about one of the torrent's own files. Once it is there,
+/// with what the system said about it then: that tells it from another that
+/// has its place later.
 #[derive(Debug, Clone, Copy)]
 pub enum Note<'a> {
+    /// It is about to make the file, and there was none a moment ago. If this
+    /// is the last that is known of the file, whoever wrote it down was cut
+    /// off before [`Made`](Self::Made). Then an empty file there is the
+    /// torrent's as far as anybody can tell, and one with any byte in it is
+    /// not: the storage writes nothing before `Made` is told.
+    Making,
     /// It has just made the file. Nothing is in it yet.
     Made(&'a Metadata),
     /// All pieces of the file are there, and this is how the storage has left
@@ -45,9 +51,9 @@ impl Owners {
     /// One for each file of the torrent, in its order. Those after the last
     /// are [`Owner::Unknown`].
     ///
-    /// `note` is told of each file that the storage makes, by its number,
-    /// before the first byte is written to it. From then on it is the
-    /// torrent's. It is told once more when the last piece of such a file has
+    /// `note` is told of each file that the storage makes, by its number: right
+    /// before that, and again before the first byte is written to it. From
+    /// then on it is the torrent's. It is told once more when the last piece of such a file has
     /// been found right. Whoever keeps that knows after a crash which files
     /// are the torrent's, and which somebody has changed. It is called on the
     /// thread that writes or checks, and others wait meanwhile.
@@ -136,6 +142,11 @@ impl Watch {
 
     pub(super) fn owner(&self, file: usize) -> Owner {
         self.lock()[file].owner
+    }
+
+    /// The storage is about to make this file.
+    pub(super) fn note_making(&self, file: usize) {
+        (self.owners.note)(file, Note::Making);
     }
 
     /// The storage has just made this file.
