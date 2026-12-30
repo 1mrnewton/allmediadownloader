@@ -41,7 +41,6 @@ pub(crate) enum BarFill {
         head: bool,
     },
     /// Every range of the file that is on disk, in any order.
-    #[allow(dead_code)] // For the details pane, and for the rows with it.
     Ranges {
         ranges: Rc<[BarRange]>,
         /// The size of the file.
@@ -52,7 +51,7 @@ pub(crate) enum BarFill {
     /// The same for a torrent, whose pieces come from everywhere at once: a
     /// column of the bar is filled when all that lies under it is there. So
     /// many small pieces do not look like the whole file.
-    #[allow(dead_code)] // As above.
+    #[allow(dead_code)] // There are no torrents yet.
     Pieces {
         ranges: Rc<[BarRange]>,
         total: u64,

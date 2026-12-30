@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use allmedia_core::JobId;
+use allmedia_core::{JobId, JobRange};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Hsla, Modifiers, MouseButton, MouseDownEvent, Pixels,
     Point, Window, canvas, div, prelude::*, px,
@@ -21,7 +21,7 @@ use crate::{
         MARKER, NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16,
         TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
     },
-    ui::{self, BarFill, Button, ButtonSize, IconButton, Stage, TooltipExt},
+    ui::{self, BarFill, BarRange, Button, ButtonSize, IconButton, Stage, TooltipExt, Work},
 };
 
 /// The hover group of a row: its buttons show while the pointer is on it.
@@ -600,6 +600,20 @@ fn two_lines() -> Div {
     div().flex().flex_col().gap(px(SP_2))
 }
 
+/// A range on disk as the bars draw it. The core does not say of a connection
+/// that it tries again.
+pub(super) fn bar_range(range: &JobRange) -> BarRange {
+    BarRange {
+        start: range.start,
+        end: range.end,
+        work: if range.is_writing {
+            Work::Writing
+        } else {
+            Work::Resting
+        },
+    }
+}
+
 fn progress_column(row: &Row, columns: Columns, stage: &Stage, t: &Theme) -> Div {
     let bar = match row.bar() {
         Bar::None => None,
@@ -617,6 +631,18 @@ fn progress_column(row: &Row, columns: Columns, stage: &Stage, t: &Theme) -> Div
                 fraction,
                 live: moving,
                 head,
+            };
+            Some(ui::segment_bar("bar", fill, t).into_any_element())
+        }
+        Bar::Ranges {
+            ranges,
+            total,
+            moving,
+        } => {
+            let fill = BarFill::Ranges {
+                ranges: ranges.iter().map(bar_range).collect(),
+                total,
+                live: moving,
             };
             Some(ui::segment_bar("bar", fill, t).into_any_element())
         }

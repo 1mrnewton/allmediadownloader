@@ -4,11 +4,12 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use allmedia_core::{
-    CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobState, JobView, Settings,
+    CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobRange, JobState, JobView, Settings,
 };
 
 use super::{failures, words};
@@ -150,28 +151,39 @@ impl Row {
         }
     }
 
-    /// What the bar shows. The core gives one figure per download, so what
-    /// is on disk is drawn as one range from the start.
+    /// Which bytes of the file are on disk, and its size: what a bar needs to
+    /// give each range its place. The core knows no ranges of a stream, nor
+    /// of what has not begun.
+    pub(super) fn ranges(&self) -> Option<(&Arc<[JobRange]>, u64)> {
+        let total = self.job.total.filter(|&total| total > 0)?;
+        let ranges = self.job.details.ranges.as_ref()?;
+        let is_whole = !ranges.is_empty() || self.job.downloaded == 0;
+        is_whole.then_some((ranges, total))
+    }
+
+    /// What the bar shows: the ranges on disk, and one from the start where
+    /// the core has only a figure.
     pub(super) fn bar(&self) -> Bar {
-        let resting = |fraction: Option<f32>| match fraction {
-            Some(fraction) if self.job.downloaded > 0 => Bar::Range {
+        let on_disk = |moving: bool| match (self.ranges(), self.fraction()) {
+            (Some((ranges, total)), _) => Some(Bar::Ranges {
+                ranges: ranges.clone(),
+                total,
+                moving,
+            }),
+            (None, Some(fraction)) => Some(Bar::Range {
                 fraction,
-                moving: false,
-                head: false,
-            },
-            _ => Bar::Empty,
+                moving,
+                head: moving && self.connections > 0,
+            }),
+            (None, None) => None,
         };
         match self.state() {
             State::FindingMedia => Bar::Indeterminate,
-            State::Downloading => match self.fraction() {
-                Some(fraction) => Bar::Range {
-                    fraction,
-                    moving: true,
-                    head: true,
-                },
-                None => Bar::Indeterminate,
-            },
-            State::Queued | State::Paused => resting(self.fraction()),
+            State::Downloading => on_disk(true).unwrap_or(Bar::Indeterminate),
+            State::Queued | State::Paused if self.job.downloaded > 0 => {
+                on_disk(false).unwrap_or(Bar::Empty)
+            }
+            State::Queued | State::Paused => Bar::Empty,
             State::Finishing => Bar::Range {
                 fraction: 1.0,
                 moving: true,
@@ -446,7 +458,7 @@ pub(super) fn links_in(text: &str) -> Vec<&str> {
 }
 
 /// What a row's bar shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Bar {
     /// No bar at all: the row is a record.
     None,
@@ -464,6 +476,14 @@ pub(super) enum Bar {
         moving: bool,
         /// A connection is writing at the end of the range.
         head: bool,
+    },
+    /// The ranges of the file that are on disk, and where more is written.
+    Ranges {
+        ranges: Arc<[JobRange]>,
+        /// The size of the file.
+        total: u64,
+        /// As above.
+        moving: bool,
     },
 }
 
@@ -993,15 +1013,18 @@ impl Downloads {
                     self.rows.insert(at, Row::told(job));
                 }
             },
-            CoreEvent::Changed(job) => {
+            CoreEvent::Changed(mut job) => {
                 if let Some(i) = self.position(job.id) {
                     let row = &mut self.rows[i];
                     // Saved progress lags the live numbers; don't jump back.
-                    let downloaded = if job.state.is_active() {
-                        row.job.downloaded.max(job.downloaded)
-                    } else {
-                        job.downloaded
-                    };
+                    // The ranges are those of the number.
+                    if job.state.is_active() {
+                        let live = &row.job;
+                        if live.downloaded > job.downloaded || job.details.ranges.is_none() {
+                            job.details.ranges = live.details.ranges.clone();
+                        }
+                        job.downloaded = live.downloaded.max(job.downloaded);
+                    }
                     // Only a transfer has a speed. Finding media and
                     // finishing are work too, and move no bytes.
                     if job.state != JobState::Downloading {
@@ -1013,7 +1036,7 @@ impl Downloads {
                     // while the row stays done, until the view ends it.
                     row.completing = job.state == JobState::Completed
                         && (row.completing || row.job.state != JobState::Completed);
-                    row.set_job(JobView { downloaded, ..job });
+                    row.set_job(job);
                 }
             }
             CoreEvent::Removed(id) => self.rows.retain(|r| r.job.id != id),
@@ -1088,7 +1111,12 @@ impl Downloads {
             return;
         };
         let row = &mut self.rows[i];
-        row.job.downloaded = p.downloaded;
+        // Until the server has answered the core has nothing to say of the
+        // file, and what was on disk before still is.
+        if p.downloaded > 0 || p.connections > 0 || p.ranges.is_some() {
+            row.job.downloaded = p.downloaded;
+            row.job.details.ranges = p.ranges.clone();
+        }
         if p.total.is_some() {
             row.job.total = p.total;
         }
@@ -1781,17 +1809,96 @@ mod tests {
 
     const MB: u64 = 1024 * 1024;
 
+    /// Ranges of a file by their first byte and the first that is missing.
+    fn on_disk(ranges: &[(u64, u64)], is_writing: bool) -> Arc<[JobRange]> {
+        let range = |&(start, end): &(u64, u64)| JobRange {
+            start,
+            end,
+            is_writing,
+        };
+        ranges.iter().map(range).collect()
+    }
+
     #[test]
-    fn a_transfer_draws_one_range_with_one_head() {
-        let bar = row(JobState::Downloading, 250, Some(1000)).bar();
+    fn a_transfer_of_which_only_a_figure_is_known_draws_one_range() {
+        let bar = |connections| {
+            let mut row = row(JobState::Downloading, 250, Some(1000));
+            row.connections = connections;
+            row.bar()
+        };
+        let range = |head| Bar::Range {
+            fraction: 0.25,
+            moving: true,
+            head,
+        };
+        assert_eq!(bar(1), range(true));
+        // Nobody writes before the server has answered.
+        assert_eq!(bar(0), range(false));
+    }
+
+    #[test]
+    fn the_bar_has_the_ranges_the_core_tells() {
+        let told = |downloaded, connections, ranges| JobProgress {
+            id: JobId::new(),
+            downloaded,
+            total: Some(1000),
+            speed: 0,
+            connections,
+            eta_secs: None,
+            ranges,
+        };
+        let running = job(JobState::Downloading);
+        let mut d = Downloads::default();
+        d.reset(vec![running.clone()]);
+        let mut hear = |progress| {
+            let id = running.id;
+            d.apply(CoreEvent::Progress(vec![JobProgress { id, ..progress }]));
+            d.rows()[0].bar()
+        };
+        let bar = |ranges, moving| Bar::Ranges {
+            ranges,
+            total: 1000,
+            moving,
+        };
+        let some = on_disk(&[(0, 100), (500, 650)], true);
         assert_eq!(
-            bar,
-            Bar::Range {
-                fraction: 0.25,
-                moving: true,
-                head: true
-            }
+            hear(told(250, 2, Some(some.clone()))),
+            bar(some.clone(), true)
         );
+        // It goes on, and the server is still to answer: what was on disk is.
+        assert_eq!(hear(told(0, 0, None)), bar(some.clone(), true));
+        assert_eq!(d.rows()[0].job.downloaded, 250);
+
+        // At rest it is what the core has saved.
+        let saved = on_disk(&[(0, 100), (500, 640)], false);
+        let mut paused = running.clone();
+        (paused.state, paused.downloaded) = (JobState::Paused, 240);
+        (paused.total, paused.details.ranges) = (Some(1000), Some(saved.clone()));
+        d.apply(CoreEvent::Changed(paused.clone()));
+        assert_eq!(d.rows()[0].bar(), bar(saved.clone(), false));
+
+        // While it runs, what was saved lags what was told.
+        for (at, shown) in [(200, &some), (400, &saved)] {
+            let mut d = Downloads::default();
+            d.reset(vec![running.clone()]);
+            let id = running.id;
+            let progress = told(250, 2, Some(some.clone()));
+            d.apply(CoreEvent::Progress(vec![JobProgress { id, ..progress }]));
+            let mut changed = paused.clone();
+            (changed.state, changed.downloaded) = (JobState::Downloading, at);
+            d.apply(CoreEvent::Changed(changed));
+            assert_eq!(d.rows()[0].bar(), bar(shown.clone(), true), "{at}");
+        }
+
+        // A list that says nothing of what is on disk is no list.
+        paused.details.ranges = Some(on_disk(&[], false));
+        d.apply(CoreEvent::Changed(paused));
+        let one = Bar::Range {
+            fraction: 0.24,
+            moving: false,
+            head: false,
+        };
+        assert_eq!(d.rows()[0].bar(), one);
     }
 
     #[test]
