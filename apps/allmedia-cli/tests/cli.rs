@@ -624,7 +624,7 @@ async fn info_says_which_item_of_a_page_is_which() {
 /// The codecs of the stream on [`dash_page`], its larger picture first, and
 /// some that only ffmpeg can put into a file.
 const CODECS: [&str; 3] = ["avc1.640032", "avc1.640015", "mp4a.40.2"];
-const ODD: [&str; 3] = ["mp4v.20.9", "mp4v.20.8", "ec-3"];
+const ODD: [&str; 3] = ["mp4v.20.9", "mp4v.20.8", "opus"];
 
 /// What a command says about a download that needs ffmpeg, before the advice.
 const NEEDS_FFMPEG: &str =
@@ -721,23 +721,48 @@ async fn a_format_that_needs_ffmpeg_is_refused_with_what_would_do() {
     assert!(ran.err.contains("\nInstall it with "), "{}", ran.err);
 }
 
-/// Whoever names a sound is not told of a film.
-#[tokio::test(flavor = "multi_thread")]
-async fn another_sound_is_named_for_one_that_needs_ffmpeg() {
-    let (server, link) = dash_page().await;
-    change_manifest(&server, |manifest| {
+/// Adds a sound with this codec to the stream on [`dash_page`]: `dash-3`.
+fn add_sound(server: &Server, codec: &str) {
+    change_manifest(server, |manifest| {
         let from = manifest.rfind("<AdaptationSet").unwrap();
         let to = manifest.find("</Period>").unwrap();
         let other = manifest[from..to].replace(r#"id="2""#, r#"id="3""#);
         assert!(other.contains(CODECS[2]), "{other}");
-        let other = other.replace(CODECS[2], ODD[2]);
+        let other = other.replace(CODECS[2], codec);
         format!("{}{other}{}", &manifest[..to], &manifest[to..])
     });
+}
+
+/// Whoever names a sound is not told of a film.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_sound_is_named_for_one_that_needs_ffmpeg() {
+    let (server, link) = dash_page().await;
+    add_sound(&server, ODD[2]);
     let sandbox = Sandbox::new("other-sound");
     let args = ["get", &link, "-f", "dash-3"];
     let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
     let instead = Some(("dash-2", "(audio m4a) works."));
     assert_eq!(named(&ran.err), instead, "{}", ran.err);
+}
+
+/// Nobody makes a file of this sound alone, so nobody is sent to get ffmpeg
+/// for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn ffmpeg_is_not_advised_where_it_would_not_help() {
+    const DOLBY: &str = "ec-3";
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("no-use-of-ffmpeg");
+    let refused = |format| {
+        let args = ["get", &link, "-f", format];
+        let why = "error: this kind of stream can't be saved as a file yet\n";
+        let ran = without_ffmpeg(&sandbox, &args).fails_with(why);
+        assert!(!ran.err.contains("ffmpeg"), "{}", ran.err);
+    };
+    add_sound(&server, DOLBY);
+    refused("dash-3");
+    // It is the only one.
+    change_manifest(&server, |manifest| manifest.replace(CODECS[2], DOLBY));
+    refused("ba");
 }
 
 #[cfg(unix)]
