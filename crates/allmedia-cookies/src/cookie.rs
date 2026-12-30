@@ -135,6 +135,14 @@ impl Cookie {
         self.expires
     }
 
+    /// The site the domain is part of, as [`CookieJar::sites`] names it:
+    /// `example.com` for `www.example.com`.
+    ///
+    /// [`CookieJar::sites`]: crate::CookieJar::sites
+    pub fn site(&self) -> &str {
+        domain::site_of(&self.domain)
+    }
+
     /// Whether the cookie has ended by `now`. A session cookie never has:
     /// when the browser's session ended, nobody told us.
     pub fn is_expired(&self, now: SystemTime) -> bool {

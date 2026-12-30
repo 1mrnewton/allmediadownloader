@@ -174,6 +174,16 @@ pub struct FailureFacts {
     /// to keep a [`Failure`] small, and with it every `Result` around it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreached: Option<Box<Unreached>>,
+    /// The server that said that signing in is needed
+    /// ([`FailureKind::SignInNeeded`], or the status 401 or 403) had been sent
+    /// cookies that the user had handed over. That login no longer works, or
+    /// its user can't see this either.
+    ///
+    /// `false` if only other servers got some, such as that of the page whose
+    /// file was refused, or one that has sent the request on to this one. Also
+    /// if that was a site's own way to a sign-in page on another server.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cookies_sent: bool,
 }
 
 /// A server that could not be reached: its name was not found, or no

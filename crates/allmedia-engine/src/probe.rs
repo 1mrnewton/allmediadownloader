@@ -105,7 +105,7 @@ pub(crate) fn build(
     let mut b = net
         .get(without_login(to.url))
         .header(header::ACCEPT_ENCODING, "identity");
-    let mut options = SendOptions::new().file();
+    let mut options = SendOptions::new().file().each_hop(&req.each_hop);
     let mut authorized = false;
     if is_home {
         let is_own = |name: &str| {

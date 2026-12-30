@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 # A video and its sound, or the pieces of a stream, as one download.
 allmedia-assemble = { path = "../allmedia-assemble" }
+# The cookies the user hands over, for posts that need a login.
+allmedia-cookies = { path = "../allmedia-cookies" }
 allmedia-engine.workspace = true
 allmedia-extract.workspace = true
 allmedia-extractors.workspace = true

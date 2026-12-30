@@ -13,6 +13,8 @@ categories = ["multimedia"]
 
 [dependencies]
 allmedia-extract.workspace = true
+# Sends the look at a file that is not worth repeating.
+allmedia-net.workspace = true
 serde_json.workspace = true
 # The limit on how long a look at a file for the size of its picture may take.
 tokio = { workspace = true, features = ["time"] }
@@ -20,7 +22,6 @@ tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-allmedia-net.workspace = true
 allmedia-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 

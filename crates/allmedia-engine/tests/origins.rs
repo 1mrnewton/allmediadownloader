@@ -17,7 +17,10 @@ use std::{
 use allmedia_engine::{
     DownloadOptions, DownloadRequest, Engine, Outcome, Packing, SourceRequest, UrlSource,
 };
-use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
+use allmedia_net::{
+    HopHeaders, Net, NetConfig, RetryPolicy, Url,
+    header::{COOKIE, HeaderMap},
+};
 use allmedia_testkit::{RequestRecord, Server, ServerConfig, serve};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -171,6 +174,45 @@ async fn the_origin_the_headers_are_for_gets_them_with_every_request() {
         download(&link, &site).await;
         let asked = log(&site);
         assert!(asked.len() > 4 && asked.iter().all(has_all), "{asked:?}");
+    }
+}
+
+/// A cookie that names the server it is for, by its port.
+fn cookies() -> HopHeaders {
+    HopHeaders::new(|url, _| {
+        let cookie = format!("at={}", url.port().unwrap());
+        HeaderMap::from_iter([(COOKIE, cookie.parse().unwrap())])
+    })
+}
+
+#[tokio::test]
+async fn every_request_gets_the_headers_made_for_its_link() {
+    for ranges in [true, false] {
+        let site = serve(ServerConfig {
+            ranges,
+            ..ServerConfig::new(MIB)
+        })
+        .await;
+        let other = serve(ServerConfig::new(1)).await;
+        let link = other.redirect("/back", site.url().as_str());
+        let link = site.redirect("/away", link.as_str());
+        let folder = Folder::new();
+        // The link's own header stays on its origin, as ever.
+        let source = SourceRequest::new(link)
+            .header("X-Token", "own-1")
+            .each_hop(cookies());
+        let handle = engine().start(request(source, folder.0.join("f.bin")));
+        handle.wait().await.unwrap();
+
+        for (server, requests) in [(&other, 1), (&site, if ranges { 6 } else { 3 })] {
+            let port = server.url().port().unwrap();
+            let asked = log(server);
+            assert!(asked.len() >= requests, "{asked:?}");
+            for asked in asked {
+                assert_eq!(asked.header("cookie"), Some(format!("at={port}").as_str()));
+                assert_eq!(asked.header("x-token").is_some(), asked.path == "/away");
+            }
+        }
     }
 }
 

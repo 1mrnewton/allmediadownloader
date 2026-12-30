@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use allmedia_extract::{ExtractCx, Url, util::ext_from_mime};
+use allmedia_net::SendOptions;
 use tokio::time::Instant;
 use tracing::debug;
 
@@ -95,8 +96,10 @@ struct Part {
 /// `len` bytes of the file, or what there is.
 ///
 /// [`ExtractCx`] repeats a request that failed, after as long a wait as the
-/// server asks for. So this one goes to the client below it, with a connection
-/// of those that the host may have.
+/// server asks for. So this one goes to the client below it.
+///
+/// It may come packed and is unpacked here, as a page is. [`allmedia_net::Net`]
+/// does not offer that for a part, so the request says it.
 async fn part(
     cx: &ExtractCx,
     url: &Url,
@@ -106,16 +109,19 @@ async fn part(
 ) -> Option<Part> {
     let range = format!("bytes={from}-{}", from.checked_add(len - 1)?);
     let net = cx.net();
-    let _until_it_is_read = net.limiter().acquire(url).await.ok()?;
-    let mut request = net.client().get(url.clone()).header("Range", range);
+    let mut request = net
+        .get(url.clone())
+        .header("Range", range)
+        .header("Accept-Encoding", "gzip");
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    let response = request.send().await;
-    let mut response = match response.and_then(|response| response.error_for_status()) {
+    let options = SendOptions::new().once().each_hop(cx.hop_headers());
+    let response = net.send_with(request.build().ok()?, &options).await;
+    let mut response = match response {
         Ok(response) => response,
         Err(error) => {
-            debug!(error = %error.without_url(), "a file of the post can't be looked at");
+            debug!(%error, "a file of the post can't be looked at");
             return None;
         }
     };
@@ -226,6 +232,7 @@ mod tests {
     use super::*;
     use allmedia_net::{Net, NetConfig};
     use allmedia_testkit::{Page, ServerConfig, serve, serve_pages_logged};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let size = u32::try_from(body.len() + 8).expect("size");
@@ -383,6 +390,39 @@ mod tests {
             assert_eq!(asked[0].header("range"), Some("bytes=0-65535"));
             assert_eq!(asked[0].header("user-agent"), Some("patched/1"));
         }
+    }
+
+    /// Every line of the request, so that a change to it is made on purpose.
+    #[tokio::test]
+    async fn the_request_and_an_answer_that_is_packed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let host = listener.local_addr().expect("address").to_string();
+        // `gzip` of the bytes "ftyp", stored and not made smaller.
+        let packed = b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x01\x04\0\xfb\xffftyp";
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.expect("read"));
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+            let answer = [head.as_bytes(), packed].concat();
+            socket.write_all(&answer).await.expect("write");
+            String::from_utf8(request).expect("text")
+        });
+        let url = Url::parse(&format!("http://{host}/a.mp4")).expect("url");
+        let found = part(&cx(), &url, &[], 0, 4).await.expect("a part");
+        assert_eq!(found.bytes, b"ftyp");
+        let agent = allmedia_net::DEFAULT_USER_AGENT;
+        assert_eq!(
+            server.await.expect("server"),
+            format!(
+                "GET /a.mp4 HTTP/1.1\r\nrange: bytes=0-3\r\naccept-encoding: gzip\r\n\
+                 accept: */*\r\nuser-agent: {agent}\r\nhost: {host}\r\n\r\n"
+            )
+        );
     }
 
     #[tokio::test]
