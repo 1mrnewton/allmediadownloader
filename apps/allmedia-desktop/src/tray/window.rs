@@ -125,7 +125,7 @@ fn hide(cx: &mut App) {
                 let back = Back {
                     bounds: Some(window.window_bounds()),
                     display: window.display(cx).map(|display| display.id()),
-                    focus: Some(view.leave_window(window, cx)),
+                    focus: view.leave_window(window, cx),
                     stand_in,
                 };
                 window.remove_window();

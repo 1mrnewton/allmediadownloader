@@ -213,6 +213,19 @@ impl DetailsPane {
         self._focused = hear_focus(&self.files_focus, buttons, window, cx);
     }
 
+    /// Whether what has this focus is a control of the pane that keeps it from
+    /// one window to the next.
+    pub(crate) fn has_stop(&self, on: &FocusHandle) -> bool {
+        [
+            &self.tabs_focus,
+            &self.close_focus,
+            &self.folder_button.focus,
+            &self.link_button.focus,
+            &self.files_focus,
+        ]
+        .contains(&on)
+    }
+
     /// Shows this. The tab stays, if it is there.
     pub(crate) fn set(&mut self, details: Details, cx: &mut Context<Self>) {
         self.edit(|shown| *shown = details, cx);

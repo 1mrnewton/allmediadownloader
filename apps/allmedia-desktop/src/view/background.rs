@@ -36,17 +36,17 @@ impl MainView {
     /// The window is about to go, and the app goes on. An open menu, question
     /// or sheet goes with it, as Escape would close it: nothing is removed,
     /// and what waits for its quality waits on. Returns what the keyboard was
-    /// on, for the next window.
-    pub(crate) fn leave_window(&mut self, window: &Window, cx: &mut Context<Self>) -> FocusHandle {
+    /// on, for the next window, if nothing covered it.
+    pub(crate) fn leave_window(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
         let is_covered = self.row_menu.is_some()
             || self.asking.is_some()
             || self.crashed.is_some()
             || self.choosing.is_open();
-        let on = match window.focused(cx) {
-            Some(on) if !is_covered => on,
-            _ if self.order().is_empty() => self.input.focus_handle(cx),
-            _ => self.list_focus.clone(),
-        };
+        let on = window.focused(cx).filter(|_| !is_covered);
         self.window = None;
         self.row_menu = None;
         self.asking = None;
@@ -70,11 +70,26 @@ impl MainView {
             .update(cx, |toasts, cx| toasts.enter(window, cx));
         self.pane.enter(window, cx);
         self.refresh_details(cx);
-        match on {
-            Some(on) => window.focus(on),
-            None => window.focus(&self.input.focus_handle(cx)),
-        }
+        let on = on.filter(|on| self.can_have_keyboard(on, cx)).cloned();
+        window.focus(&on.unwrap_or_else(|| {
+            if self.order().is_empty() {
+                self.input.focus_handle(cx)
+            } else {
+                self.list_focus.clone()
+            }
+        }));
         cx.notify();
+    }
+
+    /// Whether what has this focus is the view's own, and drawn now. Most
+    /// buttons have theirs from the window they are in, and it goes with it.
+    fn can_have_keyboard(&self, on: &FocusHandle, cx: &Context<Self>) -> bool {
+        *on == self.nav_focus
+            || *on == self.input.focus_handle(cx)
+            || (*on == self.list_focus && !self.order().is_empty())
+            || (self.pane.is_open()
+                && (*on == self.pane.focus || self.pane.view.read(cx).has_stop(on)))
+            || (*on == self.choosing.banner_button && self.waiting_banner().is_some())
     }
 
     pub(crate) fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {

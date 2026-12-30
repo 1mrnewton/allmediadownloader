@@ -305,6 +305,73 @@ fn the_window_comes_back_as_it_was(cx: &mut TestAppContext) {
     assert!(screen.is_hidden());
 }
 
+/// Most buttons have their focus from the window they are in.
+#[gpui::test]
+fn the_keyboard_is_on_something_that_is_there_when_the_window_comes_back(cx: &mut TestAppContext) {
+    let mut app = kept("tray-keyboard", DOCK, cx);
+    let screen = &mut app.desk.screen;
+    let id = screen.download("/a.bin", LEN, JobState::Downloading);
+    screen.select(&[id]);
+    let again = |screen: &mut Screen| {
+        screen.close();
+        screen.show_again();
+    };
+    let field = screen.focused();
+    assert!(screen.field_has_focus());
+    again(screen);
+    assert_eq!(screen.focused(), field);
+
+    // A button of the toolbar.
+    screen.keys("tab");
+    assert!(!screen.field_has_focus() && !screen.list_has_focus());
+    again(screen);
+    assert!(screen.list_has_focus());
+    screen.keys("secondary-l");
+    assert!(screen.field_has_focus());
+
+    // The filters.
+    let nav = screen.read(|view| view.nav_focus.clone());
+    screen.cx.update(|window, _| window.focus(&nav));
+    again(screen);
+    assert_eq!(screen.focused(), Some(nav));
+
+    // The details have controls of their own. Tab goes on from there.
+    let (view, pane) = (
+        screen.view.clone(),
+        screen.read(|view| view.pane.focus.clone()),
+    );
+    view.update(screen.cx, |view, cx| view.open_details(cx));
+    screen.cx.run_until_parked();
+    let is_inside = |screen: &mut Screen| {
+        screen
+            .cx
+            .update(|window, cx| pane.contains_focused(window, cx))
+    };
+    screen.focus_list();
+    // Past the button of the row.
+    screen.keys("tab tab");
+    assert!(is_inside(screen));
+    let first = screen.focused();
+    again(screen);
+    assert!(is_inside(screen));
+    assert_eq!(screen.focused(), first);
+    screen.keys("tab");
+    assert!(is_inside(screen) && screen.focused() != first);
+
+    // A banner that is there no more.
+    let banner = screen.read(|view| view.choosing.banner_button.clone());
+    screen.cx.update(|window, _| window.focus(&banner));
+    again(screen);
+    assert!(screen.list_has_focus());
+
+    // No row is shown, so the list can't have it.
+    screen.keys("secondary-3 secondary-l tab");
+    assert!(screen.read(|view| view.order().is_empty()));
+    assert!(!screen.field_has_focus());
+    again(screen);
+    assert!(screen.field_has_focus());
+}
+
 #[gpui::test]
 fn what_was_open_over_the_window_is_gone_and_nothing_was_done(cx: &mut TestAppContext) {
     let mut app = kept("tray-overlays", DOCK, cx);
