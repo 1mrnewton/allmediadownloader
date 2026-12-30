@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::{
     folder, pieces,
     progress::{PartProgress, end_to_end},
+    room::{Size, to_write},
 };
 
 /// The format of the record, and of the work folder it describes. Raised
@@ -118,6 +119,38 @@ impl ResumeRecord {
         let all = self.resting()?;
         let total = all.iter().map(|part| part.total).sum::<Option<u64>>()?;
         Some((total, all.iter().any(|part| part.estimated)))
+    }
+
+    /// Whether the size of the whole is an estimate, also when nobody has made
+    /// one yet: that of a stream is until all of it is there.
+    pub fn is_estimated(&self) -> bool {
+        let parts = self
+            .parts
+            .iter()
+            .flatten()
+            .zip(self.resting().into_iter().flatten());
+        let is_estimate = |(part, now): (&PartRecord, PartProgress)| {
+            let is_new = part.saved == Saved::Nothing && part.shape.starts_with(STREAM);
+            now.estimated || is_new
+        };
+        parts.into_iter().any(is_estimate)
+    }
+
+    /// The bytes that are still to be written: what is missing of the parts,
+    /// and all that is made of them. The parts are there until the end, so
+    /// there has to be room for as much. `None`: the size of one is not known.
+    pub fn to_write(&self) -> Option<u64> {
+        let parts = self.parts.as_ref()?.iter().zip(self.resting()?);
+        let size = |(part, now): (&PartRecord, PartProgress)| {
+            Some(Size {
+                total: now.total?,
+                there: now.downloaded,
+                is_stream: part.shape.starts_with(STREAM),
+            })
+        };
+        let sizes: Option<Vec<Size>> = parts.map(size).collect();
+        let (work, result) = to_write(&sizes?);
+        Some(work.saturating_add(result))
     }
 
     fn resting(&self) -> Option<Vec<PartProgress>> {
@@ -291,6 +324,34 @@ mod tests {
         assert_eq!(read.clone().into_parts(&shapes[..2]), None);
         let other = ["file VP9", "stream AAC", "file AAC"].map(String::from);
         assert_eq!(read.into_parts(&other), None);
+    }
+
+    #[test]
+    fn what_is_still_to_be_written_is_more_than_what_is_missing() {
+        // Missing, the stream joined, and the result.
+        let all = 1000 + 225 + 7;
+        assert_eq!(record().to_write(), Some(all - 357 + 225 + all));
+        assert!(record().is_estimated());
+
+        // Files are not joined, and have a size.
+        let mut files = record();
+        if let Some(parts) = &mut files.parts {
+            parts.remove(1);
+        }
+        assert_eq!(files.to_write(), Some(700 + 1007));
+        assert!(!files.is_estimated());
+
+        // Nobody has asked for the last one yet.
+        for (shape, is_estimated) in [("file AAC", false), ("stream AAC", true)] {
+            if let Some(part) = files.parts.as_mut().and_then(|parts| parts.last_mut()) {
+                part.saved = Saved::Nothing;
+                part.shape = shape.into();
+            }
+            assert_eq!(files.to_write(), None);
+            assert_eq!(files.is_estimated(), is_estimated);
+        }
+        let none = ResumeRecord { parts: None };
+        assert_eq!((none.to_write(), none.is_estimated()), (None, false));
     }
 
     #[test]

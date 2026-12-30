@@ -109,9 +109,114 @@ pub(crate) fn without_login(link: &Url) -> Url {
     link
 }
 
+/// A link that a site gave for what is behind `given`, to print it. It can
+/// have a key in it that lets anybody in for an hour or so, under any name,
+/// and what this tool prints ends up in bug reports. So all of the query is
+/// left out, unless the user has typed each part of it or it is known to be
+/// harmless.
+pub(crate) fn of_site(link: &Url, given: &Url) -> String {
+    let mut link = without_login(link);
+    let is_typed = |pair| given.query_pairs().any(|typed| typed == pair);
+    let mut pairs = link.query_pairs();
+    if !pairs.all(|(name, value)| is_harmless(&name, &value) || is_typed((name, value))) {
+        link.set_query(None);
+        link.set_fragment(None);
+        return format!("{link}?…");
+    }
+    let is_shown = |part: &str| given.fragment() == Some(part) || is_anchor(part);
+    if link.fragment().is_none_or(is_shown) {
+        return link.into();
+    }
+    link.set_fragment(None);
+    format!("{link}#…")
+}
+
+/// Whether this part of a query says only which thing is meant, or how it is
+/// to be shown. An id is no key, and shorter than most.
+fn is_harmless(name: &str, value: &str) -> bool {
+    const NAMES: [&str; 17] = [
+        "v", "id", "list", "index", "item", "page", "p", "lang", "hl", "format", "quality",
+        "width", "height", "w", "h", "dl", "download",
+    ];
+    NAMES.contains(&name) && value.len() <= 64
+}
+
+/// Whether what stands behind the `#` is a place on the page.
+fn is_anchor(part: &str) -> bool {
+    part.len() <= 16 && (part.chars()).all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_in_the_link_of_a_site_is_not_printed() {
+        let given = Url::parse("https://x.test/s/1?id=7&authkey=mine").unwrap();
+        for (link, printed) in [
+            ("https://x.test/a.zip", "https://x.test/a.zip"),
+            (
+                "https://x.test/w?v=1&list=2#t",
+                "https://x.test/w?v=1&list=2#t",
+            ),
+            // The user has it already.
+            (
+                "https://bob:hunter2@x.test/s/1?authkey=mine&page=2",
+                "https://x.test/s/1?authkey=mine&page=2",
+            ),
+            ("https://x.test/s/1?authkey=other", "https://x.test/s/1?…"),
+            (
+                "https://cdn.test/a.zip?id=7&tempauth=v1.tok3n#x",
+                "https://cdn.test/a.zip?…",
+            ),
+            (
+                "https://cdn.test/a.zip?X-Amz-Date=1&X-Amz-Signature=tok3n",
+                "https://cdn.test/a.zip?…",
+            ),
+            (
+                "https://cdn.test/a.zip?key=tok3n",
+                "https://cdn.test/a.zip?…",
+            ),
+            // What the user has typed doesn't make the rest known.
+            (
+                "https://x.test/s/1?authkey=mine&ticket=tok3n",
+                "https://x.test/s/1?…",
+            ),
+            // The keys of some have a place behind the `#`.
+            (
+                "https://x.test/f/7#access_token=tok3n",
+                "https://x.test/f/7#…",
+            ),
+            (
+                "https://x.test/f/7#tok3ntok3ntok3ntok3ntok3n",
+                "https://x.test/f/7#…",
+            ),
+        ] {
+            assert_eq!(of_site(&Url::parse(link).unwrap(), &given), printed);
+        }
+        // Nobody can have a list of all names.
+        for query in [
+            "api_key=tok3n",
+            "apikey=tok3n",
+            "access_key=tok3n",
+            "session=tok3n",
+            "pass=tok3n",
+            "hdnts=exp=1~hmac=tok3n",
+            "e=1&st=tok3n",
+            "tok3n",
+            &format!("id={}", "tok3n".repeat(20)),
+        ] {
+            let link = Url::parse(&format!("https://cdn.test/a.zip?{query}")).unwrap();
+            assert_eq!(
+                of_site(&link, &given),
+                "https://cdn.test/a.zip?…",
+                "{query}"
+            );
+        }
+        // The same, typed by the user.
+        let given = Url::parse("https://x.test/f/7?api_key=mine#tok3ntok3ntok3ntok3n").unwrap();
+        assert_eq!(of_site(&given, &given), given.as_str());
+    }
 
     fn refused(text: &str) -> (String, Option<String>) {
         let stop = parse(text, "get", false).unwrap_err();

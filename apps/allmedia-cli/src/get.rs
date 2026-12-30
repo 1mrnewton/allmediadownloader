@@ -29,7 +29,7 @@ use crate::{
     session::{Answer, Front, Next, Session},
     several::Several,
     stop::{Stop, interrupts},
-    ui::{self, Screen},
+    ui::{self, Screen, Size},
     wait::{Look, Meter},
 };
 
@@ -214,7 +214,8 @@ struct Run<'a, 'f> {
 impl Run<'_, '_> {
     async fn drive(&mut self, request: AddRequest) -> Answer<End> {
         let old = self.session.core.list().await?;
-        if let Some(stop) = failure::finished_away(&old, self.dest.folder()) {
+        // Before anything is looked up or forgotten.
+        if let Some(stop) = still_away(self.session, &old, self.dest, self.record).await? {
             return Ok(End::Kept(Err(stop)));
         }
         let old = old.into_iter().next();
@@ -224,18 +225,18 @@ impl Run<'_, '_> {
             // The last run was cut off just before it tidied up.
             Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
             // Also what was out of reach last time: its folder may be back.
-            Some(job) if same && job.state.can_resume() && failure::saved(&job) > 0 => {
+            Some(job) if same && job.state.can_resume() && failure::may_have_some(&job) => {
                 self.session.core.resume(job.id).await?;
-                self.had_data = true;
-                let saved = failure::saved(&job);
-                (job, Some(saved))
+                let saved = Some(failure::saved(&job)).filter(|bytes| *bytes > 0);
+                self.had_data = saved.is_some();
+                (job, saved)
             }
             // Nothing this command can continue, so it starts afresh, with
             // its own options.
             old => {
                 if let Err(e) = self.dest.check_free() {
-                    let nothing = old.is_none_or(|job| failure::saved(&job) == 0);
-                    return Ok(End::new(!nothing, Err(Stop::failed(e))));
+                    let keep = old.is_some_and(|job| failure::may_have_some(&job));
+                    return Ok(End::new(keep, Err(Stop::failed(e))));
                 }
                 if let Some(job) = old {
                     if !same && failure::saved(&job) > 0 && !is_finished(&job) {
@@ -326,16 +327,14 @@ impl Run<'_, '_> {
         let unsaved = self.session.unsaved().map(str::to_owned);
         match unsaved.as_deref() {
             unsaved if left == Left::Away => {
-                let next = failure::away(&job, unsaved);
-                let folder = self.dest.folder().display();
-                self.session.say(format_args!(
-                    "Stopped. The folder {folder} isn't there now. {next}"
-                ));
+                let next = failure::away(&job, self.dest.folder(), unsaved);
+                self.session.say(format_args!("Stopped. {next}"));
             }
             // It went away in the middle of the download, and what was
             // downloaded with it.
             _ if left == Left::Nothing && self.had_folder && !self.dest.folder().is_dir() => {
-                self.session.say(folder_is_gone(self.dest.folder()));
+                let gone = failure::away_with_nothing(self.dest.folder());
+                self.session.say(format_args!("Stopped. {gone}"));
             }
             Some(why) if left == Left::There || was_running => self.session.say(format_args!(
                 "Stopped at {}, but the progress couldn't be saved: {why}. \
@@ -414,12 +413,27 @@ impl Run<'_, '_> {
     }
 }
 
+/// Why nothing can be done with what the last run left, if the folder that it
+/// is in is not there now.
+pub(crate) async fn still_away(
+    session: &Session<'_>,
+    jobs: &[JobView],
+    dest: &Dest,
+    record: &Record,
+) -> Answer<Option<Stop>> {
+    let folder = dest.folder();
+    Ok(match session.is_away(jobs).await? {
+        true => Some(failure::still_away(jobs, folder, record.database())),
+        false => failure::finished_away(jobs, folder),
+    })
+}
+
 /// What to say when a download begins. `saved`: what the last run left of it,
 /// and whether that is known to be lost. The core doesn't say whether the
 /// engine used the saved part, so if it isn't, this says only what is known.
 pub(crate) fn downloading(job: &JobView, dest: &Dest, saved: Option<(u64, bool)>) -> String {
     let path = dest.shown(core_path(job)).display();
-    let total = job.total.map_or("size unknown".into(), ui::bytes);
+    let total = Size::of(job);
     match saved {
         None => format!("downloading {path} ({total})"),
         Some((saved, false)) => {
@@ -454,16 +468,6 @@ pub(crate) fn no_sound(job: &JobView, asked: Option<&str>) -> Option<String> {
     ))
 }
 
-/// What to say after Ctrl-C when the folder went away in the middle of the
-/// download, and all that was downloaded with it.
-pub(crate) fn folder_is_gone(folder: &Path) -> String {
-    format!(
-        "Stopped. The folder {} is gone, so nothing could be kept, and the same command starts \
-         over. If the folder is on a disk that is not connected, connect that first.",
-        folder.display()
-    )
-}
-
 /// Where the core puts the file, or as much of that as is known.
 fn core_path(job: &JobView) -> &Path {
     job.dest.as_deref().unwrap_or(Path::new(&job.name))
@@ -491,7 +495,7 @@ pub(crate) fn is_finished(job: &JobView) -> bool {
 }
 
 pub(crate) fn of_total(job: &JobView) -> String {
-    ui::of_total(failure::saved(job), job.total)
+    ui::of_total(failure::saved(job), Size::of(job))
 }
 
 #[cfg(test)]

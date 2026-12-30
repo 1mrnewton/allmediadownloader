@@ -714,12 +714,18 @@ pub struct JobDetails {
     /// [`CoreHandle::resume`] has its server looked at right away.
     pub waits_for_network: bool,
     /// What was saved of the download, in bytes, if the folder it is in was
-    /// not there when the last try ended. [`JobView::downloaded`] is 0 then.
+    /// not there when the last try ended, or its disk was not and has left an
+    /// empty one. [`JobView::downloaded`] is 0 then. 0 here: nothing had been
+    /// saved, and all that is there is a partial file that nobody can use. The
+    /// next try takes its place, so nothing of the job is left lying about.
     ///
     /// Nobody can tell whether the folder was deleted, or is on a disk that
-    /// is not connected. If it comes back with what was in it, the next try
-    /// goes on from there; if not, that starts over. So this is no progress
-    /// to promise, and no job to throw away as one that has nothing.
+    /// is not connected. When it is back, the next try goes on from what was
+    /// in it. Until then every try fails with [`DiskProblem::Away`], and to
+    /// start over the job has to be removed and its link added again. Only
+    /// where nothing had been saved and the disk is known to be there it
+    /// starts over by itself. So this is no progress to promise, and no job
+    /// to throw away as one that has nothing.
     pub out_of_reach: Option<u64>,
     /// Which of the [`JobView::downloaded`] bytes are on disk, as they were
     /// last saved; they add up to that number. For a job that is not
@@ -727,6 +733,15 @@ pub struct JobDetails {
     /// [`JobProgress::ranges`]. `None` for a stream, whose size is not known
     /// before its end, for a job that has not begun, and for a complete one.
     pub ranges: Option<Arc<[JobRange]>>,
+    /// [`JobView::total`] is worked out, and not known: that of a stream is
+    /// until all of it is there. As the last try has found it, so `false` for
+    /// a job that has not begun.
+    pub total_is_estimate: bool,
+    /// The bytes that are still to be written before the file is there, as of
+    /// what was last saved. For a download that is put together from parts it
+    /// is what is missing of them and all that is made of them, for they stay
+    /// until the end. `None`: not known, or nothing.
+    pub to_write: Option<u64>,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
@@ -885,6 +900,7 @@ pub(crate) enum Command {
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
+    WaitsForFolder(JobId, oneshot::Sender<Result<bool, CoreError>>),
     Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
     Settings(oneshot::Sender<Arc<Settings>>),
     ChangeSetting(Change, oneshot::Sender<Result<(), CoreError>>),
@@ -1306,6 +1322,14 @@ impl CoreHandle {
     pub async fn set_folder(&self, id: JobId, folder: impl Into<PathBuf>) -> Result<(), CoreError> {
         let folder = folder.into();
         self.ask(|r| Command::SetFolder(id, folder, r)).await?
+    }
+
+    /// Whether a try of this job would fail with [`DiskProblem::Away`] now,
+    /// because what it has is in a folder that is gone, or has another one in
+    /// its place. This looks at the disk and asks no server. A complete job
+    /// waits for nothing.
+    pub async fn waits_for_folder(&self, id: JobId) -> Result<bool, CoreError> {
+        self.ask(|r| Command::WaitsForFolder(id, r)).await?
     }
 
     /// Everything about one torrent: its files, how far they are, who is

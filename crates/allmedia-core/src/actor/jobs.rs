@@ -340,9 +340,10 @@ impl Actor {
             entry.meta.released = false;
             entry.meta.wanted_name = None;
             entry.meta.part = None;
+            entry.meta.home = None;
         }
         let had_parts = old.is_some() && entry.rec.resume.take().is_some();
-        entry.read_ranges();
+        entry.read_saved();
         self.save_meta(id).await;
         if let Some(old) = old.filter(|_| had_parts) {
             self.save(id, Part::Progress).await;
@@ -481,6 +482,7 @@ impl Actor {
                 remove_if_empty(&part_path(&dest));
             }
             entry.meta.part = None;
+            entry.meta.home = None;
             entry.rec.total = Some(bytes);
             entry.rec.downloaded = bytes;
             // Says that there is a work folder: see `drop_work`. The app may
@@ -539,7 +541,7 @@ impl Actor {
             entry.rec.total = entry.rec.total.or(total);
             entry.rec.downloaded = saved.downloaded();
             entry.rec.resume = json;
-            entry.read_ranges();
+            entry.read_saved();
             self.save(id, Part::Progress).await;
         }
     }

@@ -6,6 +6,7 @@ use std::{
 };
 
 use allmedia_engine::{ReserveError, reserve, sanitize_filename};
+use allmedia_extract::{Extractor, Generic, types::MediaInfo};
 use allmedia_store::JobId;
 use percent_encoding::percent_decode_str;
 
@@ -168,6 +169,39 @@ pub(crate) fn stem_from_title(title: &str) -> String {
     sanitize_filename(title)
 }
 
+/// What a file named after `title` is called, if it is to have the extension
+/// `ext`. A title that ends in that already, in any letter case, gets no
+/// second one. `None` if the title has nothing else that a filename can hold.
+pub(crate) fn name_from_title(title: &str, ext: &str) -> Option<String> {
+    let stem = stem_from_title(title);
+    let stem = match stem.rsplit_once('.') {
+        Some((stem, end)) if end.eq_ignore_ascii_case(ext) => stem_from_title(stem),
+        // All that is left of `.mp4`. The word alone is a title.
+        None if stem.eq_ignore_ascii_case(ext) && title.trim_start().starts_with('.') => {
+            return None;
+        }
+        _ => stem,
+    };
+    (!stem.is_empty()).then(|| format!("{stem}.{ext}"))
+}
+
+/// What the file of `info` is called, if it is to have the extension `ext`:
+/// by its title. If that says nothing, by the site and what that calls it, or
+/// by the end of the link of a page that belongs to no site we know.
+pub(crate) fn name_of_media(info: &MediaInfo, ext: &str) -> String {
+    let nameless = || {
+        if info.extractor != Generic.id() && !info.id.is_empty() {
+            return format!("{} {}", info.extractor, info.id);
+        }
+        match name_from_path(&info.webpage_url) {
+            // Without the ending of the page's file.
+            Some(name) => split(&name).0.to_owned(),
+            None => name_from_url(info.webpage_url.as_str()),
+        }
+    };
+    name_from_title(&info.title, ext).unwrap_or_else(|| format!("{}.{ext}", nameless()))
+}
+
 /// Something readable for a job whose filename isn't known yet: the last
 /// part of the link's path, else the host.
 ///
@@ -316,6 +350,46 @@ mod tests {
         ] {
             assert_eq!(stem_from_title(title), stem, "{title:?}");
         }
+    }
+
+    #[test]
+    fn a_title_with_the_extension_gets_no_second_one() {
+        for (title, name) in [
+            ("clip.mp4", Some("clip.mp4")),
+            ("clip.MP4", Some("clip.mp4")),
+            ("clip.mp4.", Some("clip.mp4")),
+            ("Wait....mp4", Some("Wait.mp4")),
+            ("clip.mov", Some("clip.mov.mp4")),
+            ("All about mp4", Some("All about mp4.mp4")),
+            ("MP4", Some("MP4.mp4")),
+            ("...", None),
+            (" . ", None),
+            ("", None),
+            (".mp4", None),
+            (" ... .MP4", None),
+        ] {
+            assert_eq!(name_from_title(title, "mp4").as_deref(), name, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn media_without_a_title_is_called_by_where_it_is_from() {
+        let name = |site: &str, id: &str, title: &str, link: &str| {
+            let link = allmedia_net::Url::parse(link).unwrap();
+            let info = allmedia_extract::util::new_media(site, id, title, link, Vec::new());
+            name_of_media(&info, "mp4")
+        };
+        let (site, page) = ("https://site.test/watch?v=a1", "https://x.test/a/film.html");
+        for title in ["", "...", " . ", ".mp4"] {
+            assert_eq!(name("site", "a1", title, site), "site a1.mp4", "{title:?}");
+            // An id can be anything, and the name goes through the rules for
+            // filenames before there is a file.
+            assert_eq!(name("site", "", title, site), "watch.mp4", "{title:?}");
+            assert_eq!(name("generic", "7", title, page), "film.mp4", "{title:?}");
+            let host = name("generic", "7", title, "https://x.test/?token=tok3n");
+            assert_eq!(host, "x.test.mp4", "{title:?}");
+        }
+        assert_eq!(name("site", "a1", "Film", site), "Film.mp4");
     }
 
     #[test]

@@ -12,9 +12,14 @@ use std::{
     path::Path,
 };
 
-use allmedia_core::{CoreError, FailureKind, JobState, JobView};
+use allmedia_core::{CoreError, DiskFull, DiskProblem, FailureKind, JobState, JobView};
+use allmedia_engine::free_space;
 
-use crate::{paths, stop::Stop, ui};
+use crate::{
+    paths,
+    stop::Stop,
+    ui::{self, Size},
+};
 
 /// What to say about a failure, and whether the next run can use what is
 /// there.
@@ -30,24 +35,39 @@ pub(crate) enum Left {
     Nothing,
     /// What was saved is there.
     There,
-    /// Something was saved, and its folder isn't there now. Nobody can tell
-    /// whether it was deleted or is on a disk that is not connected.
+    /// The folder isn't there now, or is another one ([`gone`]). Nobody can
+    /// tell whether it was deleted or is on a disk that is not connected.
+    /// What was saved is in it. If that is nothing ([`saved`]), there is a
+    /// partial file in it that only the record knows of, and the next run
+    /// takes its place.
     Away,
 }
 
 impl Left {
     /// `folder` is where the file of `job` goes.
     pub(crate) fn of(job: &JobView, folder: &Path) -> Self {
-        if saved(job) == 0 {
+        let is_dir = folder.is_dir();
+        if !may_have_some(job) {
             Self::Nothing
-        } else if !folder.is_dir() {
+        } else if is_dir && has_data(job) {
+            match saved(job) {
+                0 => Self::Nothing,
+                _ => Self::There,
+            }
+        // The core has looked when the download ended. If it was away then,
+        // a folder that is there now says nothing about it.
+        } else if !is_dir || job.downloaded == 0 {
             Self::Away
-        } else if has_data(job) {
-            Self::There
         } else {
             Self::Nothing
         }
     }
+}
+
+/// Whether a stopped job has something in its folder, or may have in one that
+/// is away: see [`Left::Away`]. Its record is all there is to find it by.
+pub(crate) fn may_have_some(job: &JobView) -> bool {
+    job.downloaded > 0 || job.details.out_of_reach.is_some()
 }
 
 /// The bytes a stopped job has, or had when its folder was last there.
@@ -58,20 +78,97 @@ pub(crate) fn saved(job: &JobView) -> u64 {
     }
 }
 
+/// What to do when a folder with something in it is gone.
+pub(crate) const COMES_BACK: &str = "Connect its disk again, or put the folder back";
+
+/// Names a folder that is gone with what was in it, to go behind an article.
+/// There can be another one by now: the download of another item has made it,
+/// or the disk that is gone was connected at one that stays.
+pub(crate) fn gone(folder: &Path) -> String {
+    let shown = folder.display();
+    match folder.is_dir() {
+        false => format!("folder {shown} is gone"),
+        true => format!("folder {shown} is gone, and another one is in its place"),
+    }
+}
+
+/// What to say of a `job` that is [`Left::Away`] and has ended for another
+/// reason than that.
+pub(crate) fn away(job: &JobView, folder: &Path, unsaved: Option<&str>) -> String {
+    if saved(job) == 0 {
+        return away_with_nothing(folder);
+    }
+    let next = was_in_it(job, unsaved);
+    match folder.is_dir() {
+        false => format!("The folder {} isn't there now. {next}", folder.display()),
+        true => format!("The {}. {next}", gone(folder)),
+    }
+}
+
+/// What to say when the folder went away in the middle of the download, and
+/// there is nothing in it that the next run could use.
+pub(crate) fn away_with_nothing(folder: &Path) -> String {
+    let (gone, or_made) = match folder.is_dir() {
+        false => (", and nothing", "; if it was deleted, make it again"),
+        true => (". Nothing", ""),
+    };
+    format!(
+        "The {}{gone} could be kept, so the same command starts over. \
+         If the folder was on a disk, connect that first{or_made}.",
+        self::gone(folder)
+    )
+}
+
 /// What becomes of the saved part of `job` when it is [`Left::Away`]. Goes
 /// behind words that name the folder.
-pub(crate) fn away(job: &JobView, unsaved: Option<&str>) -> String {
-    let saved = ui::of_total(saved(job), job.total);
+fn was_in_it(job: &JobView, unsaved: Option<&str>) -> String {
+    if saved(job) == 0 {
+        // Nor could it be used, wherever the folder is: a server without
+        // ranges, say.
+        return "What was downloaded went with it, so the same command starts over. \
+                If the folder is on a disk that is not connected, connect that first."
+            .into();
+    }
+    let saved = ui::of_total(saved(job), Size::of(job));
     match unsaved {
         None => format!(
-            "The saved part ({saved}) was in it. If the folder comes back, \
-             the same command goes on from there."
+            "The saved part ({saved}) was in it. {COMES_BACK}, and the same command goes on \
+             from there."
         ),
         Some(why) => format!(
             "The saved part ({saved}) was in it, and the progress couldn't be saved: {why}. \
              The next run may start over."
         ),
     }
+}
+
+/// Why nothing is done now: the last run left something of its `jobs` in
+/// `folder`, and that is still away. To start over in its place would cost what
+/// was saved, and leave the old file on the disk for good. Whoever wants that
+/// deletes the `record`.
+pub(crate) fn still_away(jobs: &[JobView], folder: &Path, record: &Path) -> Stop {
+    // The last run can have saved others in the folder that is there now.
+    let is_in_it = |job: &JobView| match job.state {
+        JobState::Completed => !job.dest.as_deref().is_some_and(Path::exists),
+        _ => saved(job) > 0 && Left::of(job, folder) != Left::There,
+    };
+    let has_some = jobs.iter().any(is_in_it);
+    let record = record.display();
+    let next = match jobs {
+        _ if !has_some => format!(
+            "The last run left a file in it that can't be used. Connect its disk first, and the \
+             same command starts over there. To start over without it, delete {record}."
+        ),
+        [job] => format!(
+            "{} To start over instead, delete {record}.",
+            was_in_it(job, None)
+        ),
+        _ => format!(
+            "What the last run saved was in it. {COMES_BACK}, and the same command goes on from \
+             there. To start over instead, delete {record}."
+        ),
+    };
+    Stop::failed(format!("the {}", gone(folder))).with_next(next)
 }
 
 /// Why nothing can be done now, if there are finished ones among the `jobs` of
@@ -117,20 +214,20 @@ pub(crate) fn explain(
         return failed(format!("this link holds {holds}"), Some(next.into()), false);
     }
     let left = Left::of(job, folder);
-    let shown = folder.display();
-    if kind == Some(FailureKind::Disk) && had_data && !folder.is_dir() {
-        let next = match left {
-            Left::Away => away(job, unsaved),
-            // Nothing that was downloaded could be used again, wherever the
-            // folder is: a server without ranges, say.
-            _ => "What was downloaded went with it, so the same command starts over. \
-                  If the folder is on a disk that is not connected, connect that first."
-                .into(),
-        };
-        return failed(format!("the folder {shown} is gone"), Some(next), true);
+    // The core gives a job its place when the folder is there, or was made.
+    let was_there = job.dest.is_some();
+    // One that is in its place can have a trouble of its own.
+    let is_gone = match job.details.facts.disk {
+        Some(DiskProblem::Full { .. } | DiskProblem::NoPermission) => !folder.is_dir(),
+        _ => !folder.is_dir() || left == Left::Away,
+    };
+    if kind == Some(FailureKind::Disk) && was_there && is_gone {
+        // Whatever is left: the record names the partial file.
+        let next = was_in_it(job, unsaved);
+        return failed(format!("the {}", gone(folder)), Some(next), true);
     }
     let why = match kind {
-        Some(FailureKind::Disk) => disk(reason, folder),
+        Some(FailureKind::Disk) => disk(job, reason, folder),
         _ => reason.to_owned(),
     };
     if kind == Some(FailureKind::FileChanged) {
@@ -140,18 +237,14 @@ pub(crate) fn explain(
     }
     match left {
         Left::There => {}
-        Left::Away => {
-            let next = away(job, unsaved);
-            let next = format!("The folder {shown} isn't there now. {next}");
-            return failed(why, Some(next), true);
-        }
+        Left::Away => return failed(why, Some(away(job, folder, unsaved)), true),
         Left::Nothing => {
             let next = had_data
                 .then(|| "Nothing could be kept, so the same command starts over.".to_owned());
             return failed(why, next, false);
         }
     }
-    let kept = ui::of_total(saved(job), job.total);
+    let kept = ui::of_total(saved(job), Size::of(job));
     let mut next = match (unsaved, kind) {
         (Some(why), _) => {
             format!("The progress ({kept}) couldn't be saved: {why}. The next run may start over.")
@@ -245,15 +338,36 @@ pub(crate) fn plain(words: &str) -> String {
     }
 }
 
-/// Why a file couldn't be written into `folder`, which it names. `reason` is
-/// often no more than "Permission denied".
-fn disk(reason: &str, folder: &Path) -> String {
-    let reason = plain(reason);
-    // About the disk as a whole, and it says what to do.
-    if reason.starts_with("not enough space") || reason.starts_with("the disk ") {
-        return with_our_units(&reason);
-    }
+/// Why the file of `job` couldn't be written into `folder`, which this names.
+/// `reason` can name a file that is inside of it for as long as the download
+/// runs, and is often no more than "Permission denied".
+fn disk(job: &JobView, reason: &str, folder: &Path) -> String {
     let shown = folder.display();
+    if let Some(DiskProblem::Full { room }) = job.details.facts.disk {
+        let Some(room) = room.or_else(|| room_for(job, folder)) else {
+            return format!("the disk with {shown} is full; free up some space and try again");
+        };
+        let free = ui::at_most(room.free);
+        return match room.missing() {
+            0 => format!(
+                "the disk with {shown} was full for a moment; {free} are free now, so try again"
+            ),
+            missing => {
+                // Nobody knows the size of a stream before it is there.
+                let about = match job.details.total_is_estimate {
+                    true => "about ",
+                    false => "",
+                };
+                format!(
+                    "not enough space on the disk with {shown}: {about}{} needed, {free} free; \
+                     free up {about}{} and try again",
+                    ui::at_least(room.needed),
+                    ui::at_least(missing)
+                )
+            }
+        };
+    }
+    let reason = plain(reason);
     match trouble(folder) {
         Some(why) => why,
         None if reason.contains(&*folder.to_string_lossy()) => reason,
@@ -261,19 +375,17 @@ fn disk(reason: &str, folder: &Path) -> String {
     }
 }
 
-/// The core counts in units of 1024 too, and writes `KB` for what
-/// [`ui::bytes`] writes as `KiB`. One message must not have both.
-fn with_our_units(words: &str) -> String {
-    let word = |word: &str| {
-        let unit = word.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
-        match unit {
-            "KB" | "MB" | "GB" | "TB" | "PB" | "EB" => {
-                format!("{}iB{}", &unit[..1], &word[unit.len()..])
-            }
-            _ => word.to_owned(),
-        }
-    };
-    words.split(' ').map(word).collect::<Vec<_>>().join(" ")
+/// How much room the rest of `job` needs in `folder` and has there, for a
+/// disk that got full in the middle of a download: then nobody has looked.
+/// `None`: nobody can tell.
+fn room_for(job: &JobView, folder: &Path) -> Option<DiskFull> {
+    /// As much as the core leaves free.
+    const SPARE: u64 = 8 << 20;
+
+    Some(DiskFull {
+        needed: job.details.to_write?.saturating_add(SPARE),
+        free: free_space(folder).ok()?,
+    })
 }
 
 /// What keeps files out of `folder`, if trying shows it. A folder that isn't
@@ -359,7 +471,8 @@ mod tests {
             for (unsaved, end) in [
                 (
                     None,
-                    ". If the folder comes back, the same command goes on from there.",
+                    ". Connect its disk again, or put the folder back, and the same command \
+                     goes on from there.",
                 ),
                 (
                     Some("no room"),
@@ -369,9 +482,50 @@ mod tests {
                 let failed = explain(&away_job(kind), "x", true, folder, unsaved);
                 assert!(failed.keep, "{kind:?}");
                 let next = failed.stop.words().unwrap().next.clone().unwrap();
-                let part = "The saved part (1.0 KiB of 4.0 KiB) was in it";
+                let part = "The saved part (1.00 KB of 4.00 KB) was in it";
                 assert_eq!(next, format!("{start}{part}{end}"));
             }
+        }
+    }
+
+    /// Whatever the words say of the folder, they name the file to delete.
+    #[test]
+    fn a_folder_that_is_still_away_is_named_with_the_record() {
+        let folder = Path::new("/no/such/folder");
+        let record = Path::new("/data/a.sqlite3");
+        let begun = away_job(FailureKind::Disk);
+        let mut useless = begun.clone();
+        useless.details.out_of_reach = Some(0);
+        let mut finished = begun.clone();
+        finished.state = JobState::Completed;
+        finished.details.out_of_reach = None;
+        // One that was saved in another folder since is not in the one that
+        // is gone.
+        let mut elsewhere = finished.clone();
+        elsewhere.dest = Some(std::env::current_exe().unwrap());
+
+        let no_use = "The last run left a file in it that can't be used. Connect its disk first, \
+                      and the same command starts over there. To start over without it, delete \
+                      /data/a.sqlite3.";
+        let some = "What the last run saved was in it. Connect its disk again, or put the folder \
+                    back, and the same command goes on from there. To start over instead, delete \
+                    /data/a.sqlite3.";
+        for (jobs, next) in [
+            (
+                vec![begun.clone()],
+                "The saved part (1.00 KB of 4.00 KB) was in it. Connect its disk again, or put \
+                 the folder back, and the same command goes on from there. To start over instead, \
+                 delete /data/a.sqlite3.",
+            ),
+            (vec![useless.clone()], no_use),
+            (vec![useless.clone(), begun], some),
+            (vec![finished, useless.clone()], some),
+            (vec![useless, elsewhere], no_use),
+        ] {
+            let stop = still_away(&jobs, folder, record);
+            let words = stop.words().unwrap();
+            assert_eq!(words.why, "the folder /no/such/folder is gone");
+            assert_eq!(words.next.as_deref(), Some(next));
         }
     }
 
@@ -392,9 +546,81 @@ mod tests {
         assert_eq!(Left::of(&job, &folder), Left::There);
         fs::set_permissions(&folder, Permissions::from_mode(0o755)).unwrap();
         fs::remove_file(folder.join("a.bin.amdpart")).unwrap();
+        // The core has not found it either, and the folder can be another's.
+        assert_eq!(Left::of(&job, &folder), Left::Away);
+        let failed = explain(&job, "x", true, &folder, None);
+        assert!(failed.keep);
+        let words = failed.stop.words().unwrap();
+        let shown = folder.display();
+        assert_eq!(
+            words.why,
+            format!("the folder {shown} is gone, and another one is in its place")
+        );
+        let next = words.next.as_deref().unwrap();
+        assert!(
+            next.contains(" was in it. Connect its disk again"),
+            "{next}"
+        );
+        // That one may have a trouble of its own.
+        job.details.facts.disk = Some(DiskProblem::Full { room: None });
+        let failed = explain(&job, "x", true, &folder, None);
+        assert!(failed.keep);
+        let words = failed.stop.words().unwrap();
+        assert!(words.why.contains(" full"), "{}", words.why);
+        let next = words.next.as_deref().unwrap();
+        let start = format!("The folder {shown} is gone, and another one is in its place. ");
+        assert!(next.starts_with(&start), "{next}");
+        // The core has found it, and it was deleted since.
+        job.downloaded = KIB;
+        job.details.out_of_reach = None;
         assert_eq!(Left::of(&job, &folder), Left::Nothing);
         fs::remove_dir(&folder).unwrap();
         assert_eq!(Left::of(&job, &folder), Left::Away);
+    }
+
+    #[test]
+    fn a_partial_file_of_no_use_stays_known_while_its_folder_is_away() {
+        let exe = std::env::current_exe().unwrap();
+        let name = format!("amd-no-use-{}", std::process::id());
+        let folder = exe.with_file_name(name);
+        let mut job = away_job(FailureKind::Network);
+        job.dest = Some(folder.join("a.bin"));
+        job.details.out_of_reach = Some(0);
+        let shown = folder.display();
+        let next = |job: &JobView| {
+            let failed = explain(job, "x", true, &folder, None);
+            let words = failed.stop.words().unwrap();
+            (failed.keep, words.next.clone().unwrap())
+        };
+
+        let gone = format!("The folder {shown} is gone, and nothing could be kept, ");
+        let (keep, words) = next(&job);
+        assert!(keep && words.starts_with(&gone), "{words}");
+        // Another one is in its place.
+        std::fs::create_dir_all(&folder).unwrap();
+        let gone = format!(
+            "The folder {shown} is gone, and another one is in its place. Nothing could be kept, "
+        );
+        let (keep, words) = next(&job);
+        assert!(keep && words.starts_with(&gone), "{words}");
+        job.details.failure = Some(FailureKind::Disk);
+        let (keep, words) = next(&job);
+        assert!(
+            keep && words.starts_with("What was downloaded went with it, "),
+            "{words}"
+        );
+        // It is back, and the core can take the file away.
+        std::fs::write(folder.join("a.bin.amdpart"), "x").unwrap();
+        assert_eq!(Left::of(&job, &folder), Left::Nothing);
+        let (keep, words) = next(&job);
+        assert_eq!(
+            (keep, &*words),
+            (
+                false,
+                "Nothing could be kept, so the same command starts over."
+            )
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -437,25 +663,54 @@ mod tests {
     }
 
     #[test]
-    fn a_lack_of_room_is_said_as_it_is() {
-        // The units are the ones that this tool writes everywhere.
-        for (words, want) in [
+    fn a_full_disk_is_told_with_the_folder_and_how_much_to_free() {
+        const MB: u64 = KIB * KIB;
+
+        let folder = Path::new("/no/such/folder");
+        // It names a piece that nobody has heard of.
+        let reason = "couldn't write /no/such/folder/.amd-1/0/7.part: No space left on device";
+        let mut job = away_job(FailureKind::Disk);
+        for (needed, free, want) in [
             (
-                "not enough space on the disk: 4.6 TB needed, 1.0 GB free; \
-                 free up 4.6 TB and try again",
-                "not enough space on the disk: 4.6 TiB needed, 1.0 GiB free; \
-                 free up 4.6 TiB and try again",
+                4 << 50,
+                300 * MB,
+                "not enough space on the disk with /no/such/folder: 4096 TB needed, \
+                 300 MB free; free up 4096 TB and try again",
+            ),
+            // Enough is freed by whoever goes by this.
+            (
+                2 * MB + 1,
+                MB - 1,
+                "not enough space on the disk with /no/such/folder: 2.01 MB needed, \
+                 1023 KB free; free up 1.01 MB and try again",
             ),
             (
-                "the disk was full for a moment; 9.0 MB are free now, so try again",
-                "the disk was full for a moment; 9.0 MiB are free now, so try again",
-            ),
-            (
-                "not enough space on the disk: 1.5 KB needed, 7 B free",
-                "not enough space on the disk: 1.5 KiB needed, 7 B free",
+                MB,
+                9 * MB,
+                "the disk with /no/such/folder was full for a moment; 9.00 MB are free now, \
+                 so try again",
             ),
         ] {
-            assert_eq!(disk(words, Path::new("/x")), want);
+            let room = Some(DiskFull { needed, free });
+            job.details.facts.disk = Some(DiskProblem::Full { room });
+            assert_eq!(disk(&job, reason, folder), want);
         }
+
+        // The write failed, and nobody had counted.
+        job.details.facts.disk = Some(DiskProblem::Full { room: None });
+        assert_eq!(
+            disk(&job, reason, folder),
+            "the disk with /no/such/folder is full; free up some space and try again"
+        );
+        // More than any disk has. The nearest folder there is counts.
+        job.details.to_write = Some((4 << 50) - 8 * MB);
+        let words = disk(&job, reason, folder);
+        let start = "not enough space on the disk with /no/such/folder: 4096 TB needed, ";
+        assert!(words.starts_with(start), "{words}");
+        // Nobody knows the size of a stream before it is there.
+        job.details.total_is_estimate = true;
+        let words = disk(&job, reason, folder);
+        assert!(words.contains(": about 4096 TB needed, "), "{words}");
+        assert!(words.contains("; free up about "), "{words}");
     }
 }

@@ -14,7 +14,7 @@ use crate::{
     caught::Caught,
     failure::DiskProblem,
     list::{Item, Member},
-    saved::{FileId, FileMark},
+    saved::{FileId, FileMark, HomeId},
     torrents::record::TorrentMeta,
 };
 
@@ -103,6 +103,11 @@ pub(crate) struct JobMeta {
     /// ([`crate::saved::is_own_part`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) released: bool,
+    /// When its last try ended the folder of its file was not there, or its
+    /// disk was not ([`crate::saved::OnDisk::Away`]). Its partial file is in
+    /// there, whether or not anything of it was saved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) away: bool,
     /// The name its file would have if that had not been taken in its folder,
     /// so that the file has another one there. For the job that goes to
     /// another folder ([`crate::CoreHandle::set_folder`]).
@@ -116,6 +121,10 @@ pub(crate) struct JobMeta {
     /// again whatever its length.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) part: Option<FileId>,
+    /// The folder that file was made in. Where its disk is not connected there
+    /// can be another one ([`crate::saved::OnDisk::Away`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) home: Option<HomeId>,
     /// The file as it was when the download completed. Only one like it may
     /// be deleted with the job.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,9 +211,11 @@ impl JobMeta {
             list_len: field(id, &mut map, "list_len"),
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
+            away: field(id, &mut map, "away").unwrap_or_default(),
             wanted_name: field(id, &mut map, "wanted_name"),
             caught: field(id, &mut map, "caught"),
             part: field(id, &mut map, "part"),
+            home: field(id, &mut map, "home"),
             file: field(id, &mut map, "file"),
             found_name: field(id, &mut map, "found_name"),
             sort_in: field(id, &mut map, "sort_in"),
@@ -313,9 +324,11 @@ mod tests {
             list_len: Some(3),
             items: Some(vec![0, 2]),
             released: true,
+            away: true,
             wanted_name: Some("clip.mp4".into()),
             caught: Some(crate::caught::example()),
             part: FileId::at(here),
+            home: HomeId::of(here),
             file: FileMark::at(here),
             found_name: Some("clip (HD).mp4".into()),
             sort_in: Some("/home/ama/Downloads".into()),
@@ -338,7 +351,7 @@ mod tests {
             same_as: Some(JobId::new()),
             keep_torrent_file: true,
         };
-        assert!(meta.part.is_some() && meta.file.is_some());
+        assert!(meta.part.is_some() && meta.file.is_some() && meta.home.is_some());
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);
     }

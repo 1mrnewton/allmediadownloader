@@ -362,10 +362,12 @@ async fn a_paused_stream_goes_on_after_a_restart() {
     s.core.pause(id).await.unwrap();
     let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
     assert!(paused.downloaded > 0);
+    assert!(paused.details.total_is_estimate);
     assert_eq!(s.files(), [format!(".amd-{id}")]);
 
     s.restart().await;
     let still = job(&s.core, id).await;
+    assert!(still.details.total_is_estimate);
     assert_eq!(
         (still.state, still.downloaded),
         (JobState::Paused, paused.downloaded)

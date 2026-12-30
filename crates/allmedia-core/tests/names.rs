@@ -132,7 +132,7 @@ async fn a_file_whose_link_has_no_name_gets_the_ending_of_its_type() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_title_that_ends_in_a_dot_gives_one_dot() {
+async fn a_title_gives_a_name_with_one_ending() {
     let (s, site) = Setup::with_parts("names-dots").await;
     let whole = vec![mp4("one", 360, s.server.url_for("/v.mp4"))];
     let parts = vec![
@@ -142,9 +142,11 @@ async fn a_title_that_ends_in_a_dot_gives_one_dot() {
     for (title, formats, name) in [
         ("One file.", whole.clone(), "One file.mp4"),
         ("Two parts...", parts.clone(), "Two parts.mp4"),
-        // Nothing is left of the title: the file's own name, the link's end.
-        ("...", whole, "v.mp4"),
-        ("...", parts, "1.mp4"),
+        ("One.MP4", whole.clone(), "One.mp4"),
+        ("Two.mp4", parts.clone(), "Two.mp4"),
+        // Nothing is left of the title: the site, and what it calls it.
+        ("...", whole, "testsite 1.mp4"),
+        (" . ", parts, "testsite 1 (1).mp4"),
     ] {
         site.set(move |url| page(url, title, formats.clone()));
         let id = s.add("/watch/1").await;

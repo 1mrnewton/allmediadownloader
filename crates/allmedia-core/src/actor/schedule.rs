@@ -21,7 +21,7 @@ use super::{
     timetable::{expected_name, sort},
 };
 use crate::{
-    Failure, FailureKind,
+    DiskProblem, Failure, FailureKind,
     caught::{self, Decided},
     choice::Offer,
     failure::{CRASHED, Data, RunFailure},
@@ -30,7 +30,7 @@ use crate::{
         Place, first_good, is_empty_file, next_dest, part_path, reserve_again, reserve_dest,
         work_path,
     },
-    saved::{FileId, FileMark, OnDisk, Saved, is_other_part, is_own_part},
+    saved::{FileId, FileMark, Home, HomeId, OnDisk, Saved, is_other_part, is_own_part},
     task::{Ended, Internal, JobTask, Lists},
 };
 
@@ -45,8 +45,9 @@ struct Left {
 }
 
 impl Left {
-    /// `resume` is what is to be saved about the job.
-    fn after(entry: &Entry, resume: Option<&str>, data: Data) -> Self {
+    /// `resume` is what is to be saved about the job, and `home` its folder
+    /// as it was. `None`: the run has ended before it got there.
+    fn after(entry: &Entry, resume: Option<&str>, data: Data, home: Option<&Home>) -> Self {
         let saved = resume.and_then(|json| Saved::read(json).ok());
         let downloaded = saved.as_ref().map(Saved::downloaded);
         let left = |data, is_ours| Self {
@@ -63,6 +64,13 @@ impl Left {
             return left(OnDisk::Away, true);
         }
         let part = part_path(dest);
+        // Another disk is in its place, or none. If it is back already, under
+        // another number, the job's own file tells. And if its own disk is
+        // there under the other, that one was away before, and is back.
+        let has_moved = home.is_some_and(|home| !home.is_still(dest));
+        if has_moved && !entry.has_made(&part) && entry.has_its_disk(dest) != Some(true) {
+            return left(OnDisk::Away, true);
+        }
         let is_ours = match data {
             // It was there and then not. The folder may be back by now.
             Data::Gone => entry.has_made(&part),
@@ -70,6 +78,9 @@ impl Left {
                 is_own_part(entry.meta.part, saved.as_ref(), &part) && !entry.meta.released
             }
         };
+        // The run has not got to the folder: that there is one says nothing
+        // about the disk.
+        let is_elsewhere = home.is_none() && entry.is_elsewhere(dest);
         let is_lost = match (&saved, data) {
             (_, Data::Useless) => true,
             // One that has no bytes has no use for its file.
@@ -77,9 +88,14 @@ impl Left {
                 let is_file = matches!(saved, Saved::File(_));
                 (is_file && !is_ours) || saved.on_disk(dest, entry.rec.id) != OnDisk::There
             }
-            (_, data) => data == Data::Gone,
+            // But it has to be known until it can be taken away.
+            (_, data) => data == Data::Gone || is_elsewhere,
         };
-        let data = if is_lost { OnDisk::Gone } else { OnDisk::There };
+        let data = match is_lost {
+            true if is_elsewhere && data == Data::Kept => OnDisk::Away,
+            true => OnDisk::Gone,
+            false => OnDisk::There,
+        };
         left(data, is_ours)
     }
 }
@@ -510,7 +526,10 @@ impl Actor {
         entry.replace = place.replace;
         entry.to_release = None;
         entry.meta.released = false;
+        entry.meta.away = false;
         entry.meta.part = FileId::at(&part_path(&place.dest));
+        entry.meta.home = HomeId::of(&place.dest);
+        entry.home = Home::of(&place.dest);
         entry.meta.found_name = None;
         if total.is_some() {
             entry.rec.total = total;
@@ -551,7 +570,7 @@ impl Actor {
             entry.rec.downloaded = 0;
             entry.rec.resume = None;
             entry.rec.total = entry.rec.total.filter(|_| !has_parts);
-            entry.read_ranges();
+            entry.read_saved();
             self.save(id, Part::Progress).await;
         }
         if has_parts {
@@ -570,13 +589,26 @@ impl Actor {
     /// Reserves the place the job has already, or its first one, which is
     /// named after the first of `names` that is good for a file. Before it
     /// stands the place that was wanted.
+    ///
+    /// A job whose disk is not connected gets none, whatever is in its place:
+    /// see [`DiskProblem::Away`].
     fn reserve_place(
         &self,
         entry: &Entry,
         names: Vec<String>,
     ) -> Result<(PathBuf, Place), Failure> {
         let rec = &entry.rec;
-        let folder = rec.dest.as_deref().map_or(Some(&*rec.dir), Path::parent);
+        // Before anything is made there.
+        let own = rec.dest.as_deref();
+        if let Some(dest) = own.filter(|dest| entry.waits_for_folder(dest)) {
+            let folder = dest.parent().unwrap_or(dest).display();
+            let reason = format!(
+                "the folder {folder} is gone, or another one is in its place; connect its disk \
+                 again, or remove the download to start over"
+            );
+            return Err(Failure::disk(DiskProblem::Away, reason));
+        }
+        let folder = own.map_or(Some(&*rec.dir), Path::parent);
         let failed = |what: &Path, e: &io::Error| {
             let reason = format!("couldn't create {}: {e}", what.display());
             Failure::disk(e.into(), reason)
@@ -691,6 +723,7 @@ impl Actor {
         let Some(run) = entry.run.take() else {
             return;
         };
+        let home = entry.home.take();
 
         let data = result.as_ref().err().map_or(Data::Kept, |e| e.data);
         if let Some(delete_files) = entry.removing {
@@ -712,6 +745,12 @@ impl Actor {
                 Phase::Probing | Phase::Starting => None,
             }
             .or(entry.rec.total);
+            // Also of one that has ended with nothing, because the disk has no
+            // room for it.
+            let is_estimated = match &run.phase {
+                Phase::Downloading(control) => control.saved().is_some_and(|s| s.is_estimated()),
+                Phase::Probing | Phase::Starting => false,
+            };
             // `None`: what was saved before still counts.
             let (update, end) = match result {
                 Ok(Ended::Completed { bytes, .. }) => {
@@ -765,7 +804,7 @@ impl Actor {
                 resume: entry.rec.resume.clone(),
             });
             let left = (end != Ok(JobState::Completed))
-                .then(|| Left::after(entry, update.resume.as_deref(), data));
+                .then(|| Left::after(entry, update.resume.as_deref(), data, home.as_ref()));
             // Nobody may be told that there is something to go on from when
             // there is not.
             if let Some(left) = &left {
@@ -782,9 +821,12 @@ impl Actor {
             entry.rec.total = update.total;
             entry.rec.downloaded = update.downloaded;
             entry.rec.resume = update.resume;
-            entry.read_ranges();
+            entry.read_saved();
+            entry.is_estimated |= is_estimated;
+            entry.meta.away = (left.as_ref()).is_some_and(|left| left.data == OnDisk::Away);
             if end == Ok(JobState::Completed) {
                 entry.meta.part = None;
+                entry.meta.home = None;
                 entry.meta.file = entry.rec.dest.as_deref().and_then(FileMark::at);
             }
             // Of parts that were left by an earlier run, when this one ended

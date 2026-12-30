@@ -6,23 +6,113 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::JobProgress;
+use allmedia_core::{JobProgress, JobState, JobView, LeftOut, LeftOutReason};
 
-/// `1536` → `1.5 KiB`.
+use crate::log::bare_links;
+
+/// `1536` → `1.50 KB`. Written as in the window of the app: units of 1024,
+/// whole numbers under 1 KB and three significant digits from there up.
 pub(crate) fn bytes(n: u64) -> String {
-    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-    let mut v = n as f64;
+    rounded(n, f64::round)
+}
+
+/// The same for what has to be there, never less than `n`: whoever frees as
+/// much as this says has done enough.
+pub(crate) fn at_least(n: u64) -> String {
+    rounded(n, f64::ceil)
+}
+
+/// The same for what there is, never more than `n`.
+pub(crate) fn at_most(n: u64) -> String {
+    rounded(n, f64::floor)
+}
+
+fn rounded(n: u64, round: fn(f64) -> f64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
     let mut unit = 0;
-    // What would be written as "1024.0" belongs to the next unit.
-    while v >= 1023.95 && unit < UNITS.len() - 1 {
-        v /= 1024.0;
+    // What would be written as "1024" belongs to the next unit.
+    while unit < UNITS.len() - 1 && round(value) >= 1024.0 {
+        value /= 1024.0;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", UNITS[unit])
+    let decimals = match unit {
+        0 => 0,
+        // What would be written as "10.00" is "10.0".
+        _ if round(value * 100.0) < 1000.0 => 2,
+        _ if round(value * 10.0) < 1000.0 => 1,
+        _ => 0,
+    };
+    let scale = [1.0, 10.0, 100.0][decimals];
+    let value = round(value * scale) / scale;
+    format!("{value:.decimals$} {}", UNITS[unit])
+}
+
+/// How large a download is or will be, as far as anybody knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Size {
+    Unknown,
+    /// Worked out, and not known: that of a stream until all of it is there.
+    About(u64),
+    Exact(u64),
+}
+
+impl Size {
+    /// The size of `job`, which is not running, or at its start.
+    pub(crate) fn of(job: &JobView) -> Self {
+        let is_guess = job.details.total_is_estimate && job.state != JobState::Completed;
+        Self::new(job.total, is_guess)
     }
+
+    /// There are ranges for what there is of a file, and none for a stream.
+    fn of_running(p: &JobProgress) -> Self {
+        // Before the server has answered, a file has none either.
+        let has_begun = p.downloaded > 0 || p.connections > 0;
+        let has_all = p.total == Some(p.downloaded);
+        Self::new(p.total, has_begun && p.ranges.is_none() && !has_all)
+    }
+
+    fn new(size: Option<u64>, is_guess: bool) -> Self {
+        match size {
+            None => Self::Unknown,
+            Some(size) if is_guess => Self::About(size),
+            Some(size) => Self::Exact(size),
+        }
+    }
+}
+
+impl Display for Size {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("size unknown"),
+            Self::About(size) => write!(f, "about {}", bytes(*size)),
+            Self::Exact(size) => f.write_str(&bytes(*size)),
+        }
+    }
+}
+
+/// Says that something is missing from a list, and why. `None`: nothing is.
+pub(crate) fn left_out(items: &[LeftOut]) -> Option<String> {
+    let is_protected = |item: &&LeftOut| item.reason == LeftOutReason::Protected;
+    let (protected, closed): (Vec<_>, Vec<_>) = items.iter().partition(is_protected);
+    let mut parts = Vec::new();
+    match protected.len() {
+        0 => {}
+        1 => parts.push("1 video is DRM-protected and can't be downloaded".to_owned()),
+        n => parts.push(format!(
+            "{n} videos are DRM-protected and can't be downloaded"
+        )),
+    }
+    match closed.as_slice() {
+        [] => {}
+        // The site has a say in it.
+        [one] => parts.push(format!(
+            "1 video couldn't be opened: {}",
+            one_line(&bare_links(&one.message))
+        )),
+        more => parts.push(format!("{} videos couldn't be opened", more.len())),
+    }
+    (!parts.is_empty()).then(|| parts.join(", and "))
 }
 
 /// `75` → `1:15`, `3725` → `1:02:05`.
@@ -92,11 +182,11 @@ pub(crate) fn waited(time: Duration) -> String {
     }
 }
 
-/// `1.0 MiB of 4.0 MiB`, or only the first when the total is unknown.
-pub(crate) fn of_total(done: u64, total: Option<u64>) -> String {
+/// `1.00 MB of 4.00 MB`, or only the first when the total is unknown.
+pub(crate) fn of_total(done: u64, total: Size) -> String {
     match total {
-        Some(total) => format!("{} of {}", bytes(done), bytes(total)),
-        None => bytes(done),
+        Size::Unknown => bytes(done),
+        total => format!("{} of {total}", bytes(done)),
     }
 }
 
@@ -120,9 +210,9 @@ pub(crate) fn amount(p: &JobProgress) -> String {
         Some(0) => "100.0%".to_owned(),
         Some(t) => format!("{:5.1}%", (p.downloaded as f64 / t as f64).min(1.0) * 100.0),
     };
-    match p.total {
-        Some(t) => format!("{percent}  {} / {}", bytes(p.downloaded), bytes(t)),
-        None => format!("{percent}  {}", bytes(p.downloaded)),
+    match Size::of_running(p) {
+        Size::Unknown => format!("{percent}  {}", bytes(p.downloaded)),
+        total => format!("{percent}  {} / {total}", bytes(p.downloaded)),
     }
 }
 
@@ -221,15 +311,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sizes_are_written_as_in_the_window() {
+        const KB: u64 = 1024;
+        const MB: u64 = 1024 * KB;
+        for (n, want) in [
+            (0, "0 B"),
+            (512, "512 B"),
+            (1023, "1023 B"),
+            (KB, "1.00 KB"),
+            (1536, "1.50 KB"),
+            (MB - 1, "1.00 MB"),
+            (10_235, "10.0 KB"),
+            (24_956_109, "23.8 MB"),
+            (100 * MB - 1, "100 MB"),
+            (700 * MB, "700 MB"),
+            (1023 * MB, "1023 MB"),
+            (1_524_713_390, "1.42 GB"),
+            (4 << 50, "4096 TB"),
+        ] {
+            assert_eq!(bytes(n), want, "{n}");
+        }
+        // One byte more or less than so much.
+        assert_eq!(
+            (at_least(KB + 1), at_most(KB + 1)),
+            ("1.01 KB".into(), "1.00 KB".into())
+        );
+        assert_eq!(
+            (at_least(MB - 1), at_most(MB - 1)),
+            ("1.00 MB".into(), "1023 KB".into())
+        );
+        assert_eq!(
+            (at_least(10 * MB - 1), at_most(10 * MB - 1)),
+            ("10.0 MB".into(), "9.99 MB".into())
+        );
+        assert_eq!(
+            (at_least(5 * MB), at_most(5 * MB)),
+            ("5.00 MB".into(), "5.00 MB".into())
+        );
+        assert_eq!((at_least(7), at_most(7)), ("7 B".into(), "7 B".into()));
+    }
+
+    #[test]
+    fn what_a_list_lacks_is_told_in_one_line() {
+        let protected = LeftOut::new("1", 0, LeftOutReason::Protected, "DRM");
+        let why = "no answer from\nhttps://x.test/a?token=tok3n";
+        let closed = LeftOut::new("2", 1, LeftOutReason::NoAnswer, why);
+        let both = [protected.clone(), closed.clone()];
+        for (items, words) in [
+            (&[][..], None),
+            (
+                &both[..1],
+                Some("1 video is DRM-protected and can't be downloaded"),
+            ),
+            (
+                &both[1..],
+                Some("1 video couldn't be opened: no answer from https://x.test/a"),
+            ),
+            (
+                &[both.clone(), both.clone()].concat()[..],
+                Some(
+                    "2 videos are DRM-protected and can't be downloaded, \
+                     and 2 videos couldn't be opened",
+                ),
+            ),
+        ] {
+            assert_eq!(left_out(items).as_deref(), words);
+        }
+    }
+
+    #[test]
+    fn only_an_estimate_is_about_so_much() {
+        let progress = |downloaded, connections, ranges: Option<&[_]>| JobProgress {
+            id: allmedia_core::JobId::new(),
+            downloaded,
+            total: Some(4096),
+            speed: 0,
+            connections,
+            eta_secs: None,
+            ranges: ranges.map(Into::into),
+        };
+        for (p, want) in [
+            (progress(1024, 1, None), " 25.0%  1.00 KB / about 4.00 KB"),
+            (progress(1024, 1, Some(&[])), " 25.0%  1.00 KB / 4.00 KB"),
+            // Nobody has answered yet.
+            (progress(0, 0, None), "  0.0%  0 B / 4.00 KB"),
+            (progress(4096, 0, None), "100.0%  4.00 KB / 4.00 KB"),
+        ] {
+            assert_eq!(amount(&p), want);
+        }
+        let mut job = JobView {
+            id: allmedia_core::JobId::new(),
+            url: String::new(),
+            name: String::new(),
+            dest: None,
+            state: JobState::Paused,
+            total: Some(4096),
+            downloaded: 1024,
+            created_at: 0,
+            details: allmedia_core::JobDetails::default(),
+        };
+        job.details.site = Some("generic".into());
+        assert_eq!(Size::of(&job), Size::Exact(4096), "a file of a site");
+        job.details.total_is_estimate = true;
+        assert_eq!(Size::of(&job), Size::About(4096));
+        assert_eq!(of_total(1024, Size::of(&job)), "1.00 KB of about 4.00 KB");
+        job.state = JobState::Completed;
+        assert_eq!(Size::of(&job), Size::Exact(4096));
+        job.total = None;
+        assert_eq!(of_total(1024, Size::of(&job)), "1.00 KB");
+    }
+
+    #[test]
     fn formatting() {
-        assert_eq!(bytes(0), "0 B");
-        assert_eq!(bytes(1023), "1023 B");
-        assert_eq!(bytes(1024), "1.0 KiB");
-        assert_eq!(bytes(1536), "1.5 KiB");
-        assert_eq!(bytes(1024 * 1024 - 1), "1.0 MiB");
-        assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
-        assert_eq!(bytes(5 << 50), "5.0 PiB");
-        assert_eq!(bytes(u64::MAX), "16.0 EiB");
         assert_eq!(duration(75), "1:15");
         assert_eq!(duration(3725), "1:02:05");
         assert_eq!(waited(Duration::from_millis(11_900)), "11 s");
