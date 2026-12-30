@@ -87,9 +87,9 @@ impl<P: Content> Fetcher<P> {
     }
 
     /// Tells the other programs, and the next start of this one, of a look.
-    /// If the server had asked an earlier one for more time than this one, the
-    /// rest of that is kept as well.
-    pub async fn keep_look(&self, look: Look) -> Result<(), Error> {
+    /// Returns what is kept: if the server had asked an earlier one for more
+    /// time than this one, the rest of that counts here as well.
+    pub async fn keep_look(&self, look: Look) -> Result<Look, Error> {
         self.on_disk(move |inner| inner.keep_look(look)).await?
     }
 }
@@ -100,14 +100,15 @@ impl<P: Content> Inner<P> {
         self.cache.read_look()?.about(&source)
     }
 
-    fn keep_look(&self, look: Look) -> Result<(), Error> {
+    fn keep_look(&self, look: Look) -> Result<Look, Error> {
         let Some(source) = &self.config.source else {
-            return Ok(());
+            return Ok(look);
         };
         // Until it is written: another program may have been told something.
         let _hold = self.cache.hold()?;
         let look = look.after(self.last_look());
-        self.cache.write_look(&Noted::new(shown(source), &look))
+        self.cache.write_look(&Noted::new(shown(source), &look))?;
+        Ok(look)
     }
 }
 

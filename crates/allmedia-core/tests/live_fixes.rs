@@ -463,7 +463,7 @@ async fn only_a_page_that_is_not_understood_makes_the_app_look() {
         .unwrap();
     first_look(&core).await;
     fails_as_changed(&core, &page_of(&server)).await;
-    assert_eq!(looks(), 3, "the one at the start");
+    assert_eq!(looks(), 2, "not even at the start");
     core.shutdown().await.unwrap();
 }
 
@@ -495,6 +495,70 @@ async fn a_server_that_wants_to_be_left_alone_is() {
     core.shutdown().await.unwrap();
 }
 
+/// Every call of the command line is a start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_forget_what_a_server_wants() {
+    let busy = |path: &str| {
+        let page = Page::new(path, "text/plain", "busy").with_status(503);
+        page.with_header("Retry-After", "86400")
+    };
+    let files = serve_pages_logged(vec![busy(PATCHES), busy(SCRIPTS)]).await;
+    let (server, key, extractor) = (site().await, test_key(), Changing::default());
+    server.expire("/api/1");
+    let dir = temp_dir("live-restarts");
+    let mut live = live(&server, &key, &dir);
+    let address = |path: &str| Url::parse(&format!("{}{path}", files.base)).unwrap();
+    live.sources.patches = Some(address(PATCHES));
+    live.sources.scripts = Some(address(SCRIPTS));
+    for start in 1..=3 {
+        let core = Core::spawn(with_live(&dir, &extractor, live.clone())).await;
+        let core = core.unwrap();
+        first_look(&core).await;
+        assert!(core.live_fixes().look_failed);
+        assert!(!is_understood(&core, &page_of(&server)).await);
+        core.shutdown().await.unwrap();
+        assert_eq!(files.requests_to(PATCHES).len(), 1, "start {start}");
+        assert_eq!(files.requests_to(SCRIPTS).len(), 1, "start {start}");
+    }
+}
+
+/// The usual case at first: values, and no scripts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_not_published_is_no_failure() {
+    let (server, key, extractor) = (site().await, test_key(), Changing::default());
+    server.state.expired_status.store(404, Ordering::SeqCst);
+    api_moves_to(&server, 2);
+    publish_patches(&server, &key, 1, &version("2"));
+    let dir = temp_dir("live-one-file");
+    let live = live(&server, &key, &dir);
+    let start = async || {
+        let core = Core::spawn(with_live(&dir, &extractor, live.clone())).await;
+        core.unwrap()
+    };
+    let core = start().await;
+    first_look(&core).await;
+    assert!(!core.live_fixes().look_failed);
+    assert_eq!(in_use(&core), (Some(1), None));
+    assert!(is_understood(&core, &page_of(&server)).await);
+    core.shutdown().await.unwrap();
+
+    // An earlier script is still used when it is gone from the server.
+    publish_script(&server, &key, 1, NO_USE);
+    server.expire("/api/2");
+    let core = start().await;
+    assert!(!is_understood(&core, &page_of(&server)).await);
+    assert_eq!(in_use(&core), (Some(1), Some(1)));
+    server.expire(SCRIPTS);
+    assert!(!is_understood(&core, &page_of(&server)).await);
+    assert_eq!(server.state.requests_to(SCRIPTS).len(), 3);
+    assert_eq!(in_use(&core), (Some(1), Some(1)));
+    assert!(!core.live_fixes().look_failed);
+    core.shutdown().await.unwrap();
+    let core = start().await;
+    assert_eq!(in_use(&core), (Some(1), Some(1)));
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_live_fixes_nothing_is_asked_or_written() {
     let (server, key, extractor) = (site().await, test_key(), Changing::default());
@@ -502,7 +566,6 @@ async fn without_live_fixes_nothing_is_asked_or_written() {
     api_moves_to(&server, 2);
     let dir = temp_dir("live-off");
     assert!(CoreConfig::new(&*dir).live_fixes.is_none());
-    assert!(LiveFixes::built_in(&dir).is_none(), "there is no key yet");
 
     let mut no_key = live(&server, &key, &dir);
     no_key.keys.clear();
@@ -542,22 +605,22 @@ async fn a_file_that_has_come_is_used_while_the_other_is_held() {
 
     api_moves_to(&server, 2);
     publish_patches(&server, &key, 2, &version("2"));
-    let gate = server.hold(SCRIPTS, 0);
+    let scripts = server.hold(SCRIPTS, 0);
     assert!(is_understood(&core, &page_of(&server)).await);
-    assert_eq!(gate.held(), 1);
+    assert_eq!(scripts.held(), 1);
     assert_eq!(in_use(&core), (Some(2), Some(1)));
-    gate.open();
+    core.shutdown().await.unwrap();
 
-    // The other way round.
+    // The other way round, at a start.
+    scripts.open();
     let gate = server.hold(PATCHES, 0);
-    publish_script(&server, &key, 2, NO_USE);
-    api_moves_to(&server, 3);
-    let page = page_of(&server);
-    tokio::select! {
-        _ = core.inspect(&page) => panic!("the values that repair it are held"),
-        () = wait_until("the script", || in_use(&core) == (Some(2), Some(2))) => {}
-    }
-    assert_eq!(gate.held(), 1);
+    publish_script(&server, &key, 3, NO_USE);
+    let dir = temp_dir("live-other-held");
+    let live = self::live(&server, &key, &dir);
+    let core = Core::spawn(with_live(&dir, &extractor, live)).await;
+    let core = core.unwrap();
+    gate.holds(1).await;
+    wait_until("the script", || in_use(&core) == (None, Some(3))).await;
     core.shutdown().await.unwrap();
 }
 
@@ -612,7 +675,18 @@ async fn a_server_that_never_answers_holds_up_nothing() {
     core.shutdown().await.unwrap();
     assert_eq!(core.live_fixes(), Default::default(), "and never got there");
     assert!(gates.iter().all(|gate| gate.held() == 1));
-    assert!(!dir.join("live-fixes").exists());
+    let made = files_in(&dir.join("live-fixes"));
+    let notes = ["patches.looked.json", "scripts.looked.json"];
+    assert_eq!(made, notes, "that it was asked, and nothing else");
+}
+
+/// Their names, without the locks.
+fn files_in(folder: &Path) -> Vec<String> {
+    let files = std::fs::read_dir(folder).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names.filter(|name| !name.ends_with(".lock")).collect();
+    names.sort();
+    names
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -620,7 +694,7 @@ async fn two_cores_with_one_folder_end_with_the_newer_file() {
     let (server, key, extractor) = (site().await, test_key(), Changing::default());
     api_moves_to(&server, 2);
     publish_patches(&server, &key, 1, &version("1"));
-    publish_script(&server, &key, 1, "function step() { return {}; }");
+    publish_script(&server, &key, 1, NO_USE);
     let dir = temp_dir("live-two");
     let mut live = live(&server, &key, &dir);
     let start = async |live: &LiveFixes| {
@@ -632,21 +706,30 @@ async fn two_cores_with_one_folder_end_with_the_newer_file() {
     core.shutdown().await.unwrap();
 
     publish_patches(&server, &key, 2, &version("2"));
-    publish_script(&server, &key, 2, "function step() { return []; }");
+    publish_script(&server, &key, 2, NO_USE);
     let gates = [server.hold(PATCHES, 0), server.hold(SCRIPTS, 0)];
     let (one, two) = tokio::join!(start(&live), start(&live));
     for core in [&one, &two] {
         assert_eq!(in_use(core), (Some(1), Some(1)), "from the folder");
     }
-    for gate in &gates {
-        gate.holds(2).await;
-        gate.open();
-    }
+    // Neither looks at the start, so soon after the last look. Both do for a
+    // page.
+    let page = page_of(&server);
+    let (by_one, by_two, ()) = tokio::join!(
+        is_understood(&one, &page),
+        is_understood(&two, &page),
+        async {
+            for gate in &gates {
+                gate.holds(2).await;
+            }
+            for gate in &gates {
+                gate.open();
+            }
+        }
+    );
+    assert!(by_one && by_two);
     for core in [&one, &two] {
-        first_look(core).await;
-        assert!(!core.live_fixes().look_failed);
-        assert_eq!(in_use(core), (Some(2), Some(2)));
-        assert!(is_understood(core, &page_of(&server)).await);
+        wait_until("both files", || in_use(core) == (Some(2), Some(2))).await;
         core.shutdown().await.unwrap();
     }
     live.sources = LiveSources::default();

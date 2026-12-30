@@ -541,11 +541,11 @@ async fn the_last_look_is_known_after_a_restart() {
 
     // What another program was told in the meantime is not forgotten.
     let later = look(at + DAY / 4, 0, Duration::ZERO);
-    restarted.keep_look(later).await.unwrap();
     let kept = Look {
         leave_alone: DAY * 3 / 4,
         ..later
     };
+    assert_eq!(restarted.keep_look(later).await.unwrap(), kept);
     assert_eq!(patches.last_look().await, Some(kept));
     let (path, text) = folder.content().pop().unwrap();
     assert!(path.ends_with("patches.looked.json"), "{path:?}");

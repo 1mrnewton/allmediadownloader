@@ -31,11 +31,12 @@ use look::Fixes;
 /// ([`crate::CoreConfig::live_fixes`]).
 ///
 /// What an earlier run left in the folder is used from the start, without the
-/// network. Then the published files are fetched, at once and again every few
-/// hours, and sooner when a site has changed. Nothing waits for that: not the
-/// start, not a download, not the shutdown. Whatever goes wrong with a file,
-/// the extractors go on with what they have, at worst with what is built in,
-/// and the log says why.
+/// network. The published files are fetched every few hours, and sooner when a
+/// site has changed. When that was last done is kept in the folder, for the
+/// next start and for the other programs that share it. Nothing waits for a
+/// look: not the start, not a download, not the shutdown. Whatever goes wrong
+/// with a file, the extractors go on with what they have, at worst with what
+/// is built in, and the log says why.
 #[derive(Clone)]
 pub struct LiveFixes {
     /// Whose files are accepted. One key as a rule, and two for as long as one
@@ -46,12 +47,15 @@ pub struct LiveFixes {
     /// The folder of the cache. Made when there is something to put in it.
     /// Several programs can share one, also at the same moment.
     pub folder: PathBuf,
-    /// How long after a look at the sources comes the next one. Up to a sixth
-    /// is added to that, so that not everybody asks at the same moment.
+    /// How long after a look at a source comes the next one, whichever program
+    /// makes it. Up to a sixth is added to that, so that not everybody asks at
+    /// the same moment. After a look that failed the pause is shorter, unless
+    /// the server says how long it wants to be left alone.
     pub look_every: Duration,
     /// A page that an extractor doesn't understand is a reason to look at
     /// once, and to try that link once more if there is something new. This is
-    /// how old the last look has to be for that.
+    /// how old the last look has to be for that. A server that wants to be left
+    /// alone is not asked for it.
     pub look_again_after: Duration,
 }
 
@@ -165,11 +169,13 @@ pub struct LiveStatus {
     /// built in do all the work.
     pub scripts: Option<u64>,
     /// When the sources were last asked for newer files, in Unix
-    /// milliseconds, whatever came of it. `None` if they were not since the
-    /// core has started.
+    /// milliseconds, whatever came of it. This core or an earlier one did, or
+    /// another program with the same folder. If there are two sources, the time
+    /// of the one that was asked longer ago; `None` until both were.
     pub looked_at: Option<i64>,
     /// That look failed, for at least one of the files: the source could not
-    /// be reached, or what it has was refused. The log says why.
+    /// be reached, or what it has was refused. The log says why. That a file
+    /// is not published is no failure.
     pub look_failed: bool,
 }
 
