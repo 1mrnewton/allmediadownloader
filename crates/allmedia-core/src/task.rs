@@ -347,10 +347,7 @@ impl JobTask {
         let (id, generation) = (self.id, self.generation);
         let asks_all = self.ask == AskQuality::Always;
         let looked = self.look(!asks_all).await;
-        let finish = |mut result: Result<Ended, RunFailure>| {
-            if let Err(failed) = &mut result {
-                self.sent.note(&mut failed.failure);
-            }
+        let finish = |result: Result<Ended, RunFailure>| {
             let _ = self.itx.send(Internal::Finished {
                 id,
                 generation,
@@ -443,8 +440,7 @@ impl JobTask {
         }
     }
 
-    fn choice_gone(&self, mut failure: Failure) {
-        self.sent.note(&mut failure);
+    fn choice_gone(&self, failure: Failure) {
         let _ = self.itx.send(Internal::ChoiceGone {
             id: self.id,
             generation: self.generation,
@@ -566,8 +562,15 @@ impl JobTask {
         };
         let probe = match self.engine.probe(&*source).await {
             Ok(probe) => probe,
-            Err(e) if is_seen => return Err(after_a_look(e).into()),
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                let were_refused = self.sent.were_refused(&e);
+                let mut failed = match is_seen {
+                    true => after_a_look(e).into(),
+                    false => RunFailure::from(e),
+                };
+                failed.failure.facts.cookies_sent = were_refused;
+                return Err(failed);
+            }
         };
         let names = self.media.names(name, &probe.filename);
         let Some(Place { dest, replace }) = self.destination(names, probe.total, false).await
@@ -606,7 +609,9 @@ impl JobTask {
                     (EngineError::LinkExpired, Some(links)) => links.take_failure(),
                     _ => None,
                 };
-                let failed = RunFailure::from(e);
+                let were_refused = self.sent.were_refused(&e);
+                let mut failed = RunFailure::from(e);
+                failed.failure.facts.cookies_sent = were_refused;
                 Err(match why {
                     Some(why) => failed.because(why),
                     None => failed,
@@ -705,7 +710,9 @@ impl JobTask {
             }
             _ => None,
         };
+        let were_refused = self.sent.were_refused(&error);
         let mut failed = RunFailure::from(error);
+        failed.failure.facts.cookies_sent = were_refused;
         if let Some(why) = why {
             failed = failed.because(why);
         }

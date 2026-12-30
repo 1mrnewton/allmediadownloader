@@ -267,8 +267,6 @@ mod tests {
                     is_proxy: true,
                 })),
                 cookies_sent: true,
-                // Not kept: it is taken before a failure gets here.
-                cookies_judged: false,
             },
             waits_for_network: true,
             ask: true,

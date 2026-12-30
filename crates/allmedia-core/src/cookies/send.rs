@@ -11,13 +11,15 @@ use std::{
     time::SystemTime,
 };
 
+use allmedia_assemble::{AssembleError, PartError};
 use allmedia_cookies::{Cookie, CookieJar};
-use allmedia_engine::SourceRequest;
+use allmedia_engine::{EngineError, SourceRequest};
 use allmedia_extract::ExtractError;
 use allmedia_net::{
-    HopHeaders, Url,
+    HopHeaders, NetError, Url,
     header::{COOKIE, HeaderMap, HeaderValue},
 };
+use allmedia_stream::StreamError;
 
 use super::Cookies;
 use crate::{Failure, FailureKind};
@@ -34,12 +36,32 @@ struct Asked {
     last: Option<Box<str>>,
 }
 
-impl Asked {
-    /// Whether the server that refused had got some. Without a name it is the
-    /// one that was asked last.
-    fn has_given(&self, refused: Option<Box<str>>) -> bool {
-        let server = refused.as_ref().or(self.last.as_ref());
-        server.is_some_and(|server| self.got_some.contains(server))
+/// An error of a download, or of what is read for one. If a server's answer is
+/// behind it, it knows the link that was answered.
+pub(crate) trait OfServer {
+    fn net(&self) -> Option<&NetError>;
+}
+
+impl OfServer for EngineError {
+    fn net(&self) -> Option<&NetError> {
+        match self {
+            Self::Net(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl OfServer for AssembleError {
+    fn net(&self) -> Option<&NetError> {
+        let Self::Part { cause, .. } = self else {
+            return None;
+        };
+        match &**cause {
+            PartError::File(e) => e.net(),
+            // A piece that is refused is another error, and asks for no login.
+            PartError::Stream(StreamError::Net(e)) => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -142,50 +164,49 @@ impl Sent {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The failure of a look, with what it says about the saved cookies. An
-    /// error status is that of a link. Who else wants a login, an extractor
-    /// does not say: it is the server whose answer it has read last.
+    /// The failure of a look at a page, with what it says about the saved
+    /// cookies. An error status is that of a link. Who else wants a login, an
+    /// extractor does not say: it is the server whose answer it has read last.
     pub(crate) fn failed(&self, error: ExtractError) -> Failure {
         let refused = error.http_url().map(server_of);
         let mut failure = Failure::from(error);
         if asks_for_login(&failure) {
-            failure.facts.cookies_sent = self.asked().has_given(refused);
-            failure.facts.cookies_judged = true;
+            let asked = self.asked();
+            let server = refused.as_ref().or(asked.last.as_ref());
+            failure.facts.cookies_sent =
+                server.is_some_and(|server| asked.got_some.contains(server));
         }
         failure
     }
 
-    /// Adds to a failure that asks for a login whether the server that asks
-    /// had got saved cookies. Then they are of no use any more, or their user
-    /// may not see this either. Those that another server got say nothing
-    /// about that.
-    pub(crate) fn note(&self, failure: &mut Failure) {
-        if !std::mem::take(&mut failure.facts.cookies_judged) && asks_for_login(failure) {
-            failure.facts.cookies_sent = self.asked().has_given(None);
-        }
-    }
-
-    /// The same for what a look comes to.
-    pub(crate) async fn noted<T>(
-        self,
-        look: impl Future<Output = Result<T, Failure>>,
-    ) -> Result<T, Failure> {
-        let mut looked = look.await;
-        if let Err(failure) = &mut looked {
-            self.note(failure);
-        }
-        looked
+    /// Whether `error` is a server that wants a login and had got saved
+    /// cookies. Then they are of no use any more, or their user may not see
+    /// this either. Those that another server got say nothing about that, and
+    /// the parts of a download come from several at the same time: only the
+    /// link that was refused tells whose answer this is.
+    pub(crate) fn were_refused(&self, error: &impl OfServer) -> bool {
+        let refused = error.net().filter(|e| {
+            let status = e.status().map(|status| status.as_u16());
+            status.is_some_and(wants_login)
+        });
+        let server = refused.and_then(NetError::url).map(server_of);
+        server.is_some_and(|server| self.asked().got_some.contains(&server))
     }
 }
 
 fn asks_for_login(failure: &Failure) -> bool {
-    failure.kind == FailureKind::SignInNeeded || matches!(failure.facts.status, Some(401 | 403))
+    failure.kind == FailureKind::SignInNeeded || failure.facts.status.is_some_and(wants_login)
+}
+
+fn wants_login(status: u16) -> bool {
+    matches!(status, 401 | 403)
 }
 
 #[cfg(test)]
 mod tests {
+    use allmedia_assemble::{PartId, PartRole};
     use allmedia_cookies::CookieList;
-    use allmedia_net::{Method, Request};
+    use allmedia_net::{Method, Request, StatusCode};
 
     use super::*;
     use crate::{CoreConfig, cookies::CookiesError, media::link_request};
@@ -272,14 +293,13 @@ mod tests {
     #[test]
     fn only_who_refuses_counts() {
         let cookies = saved(&[("example.com", "FALSE", "sid", "saved")]);
-        let (run, noted) = cookies.with(link(&[]));
+        let (run, of_run) = cookies.with(link(&[]));
         let (own, other) = ("https://example.com/a", "https://cdn.example/b");
-        let status = |link: &str| {
-            ExtractError::Net(allmedia_net::NetError::Status {
-                status: allmedia_net::StatusCode::FORBIDDEN,
-                url: Url::parse(link).unwrap(),
-            })
+        let refused = |status, link: &str| NetError::Status {
+            status,
+            url: Url::parse(link).unwrap(),
         };
+        let status = |link: &str| ExtractError::Net(refused(StatusCode::FORBIDDEN, link));
         // Links in the order they are asked, the error, and whether it is
         // about the saved login.
         for (asked, error, is_about_it) in [
@@ -300,15 +320,41 @@ mod tests {
             // Meanwhile the run gets pieces of the file.
             for link in [other, own] {
                 sent(&run, link, &[]);
-                let mut failure = look.failed(match &error {
+                let failure = look.failed(match &error {
                     ExtractError::Net(e) => status(e.url().unwrap().as_str()),
                     ExtractError::NotFound => ExtractError::NotFound,
                     _ => ExtractError::LoginRequired,
                 });
-                noted.note(&mut failure);
                 assert_eq!(failure.facts.cookies_sent, is_about_it, "{asked:?} {error}");
-                assert!(!failure.facts.cookies_judged);
             }
+        }
+        // Of a run, the links have been asked in either order by now.
+        let part = |cause: PartError| AssembleError::Part {
+            part: PartId {
+                index: 1,
+                role: PartRole::Sound,
+            },
+            cause: Box::new(cause),
+        };
+        for last in [own, other] {
+            sent(&run, last, &[]);
+            for (link, status, is_about_it) in [
+                (own, StatusCode::FORBIDDEN, true),
+                (own, StatusCode::UNAUTHORIZED, true),
+                (own, StatusCode::NOT_FOUND, false),
+                (other, StatusCode::FORBIDDEN, false),
+                (other, StatusCode::UNAUTHORIZED, false),
+            ] {
+                let e = || refused(status, link);
+                for says in [
+                    of_run.were_refused(&EngineError::Net(e())),
+                    of_run.were_refused(&part(EngineError::Net(e()).into())),
+                    of_run.were_refused(&part(StreamError::Net(e()).into())),
+                ] {
+                    assert_eq!(says, is_about_it, "{link} {status}, last {last}");
+                }
+            }
+            assert!(!of_run.were_refused(&EngineError::LinkExpired));
         }
         // An extractor's own cookies are not the user's.
         let (watched, look) = Sent::of_look(&run);

@@ -102,7 +102,7 @@ use crate::{
     Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
     Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace, caught,
     choice::{Found, Offer},
-    cookies::{Cookies, Sent},
+    cookies::Cookies,
     failure::RunFailure,
     live::Sites,
     media::{Media, link_request, parse_selector},
@@ -711,8 +711,8 @@ impl Actor {
         headers: &[(String, String)],
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
     ) {
-        let (link, sent) = match jobs::parse_link(url) {
-            Ok(url) => self.cookies.with(link_request(url, headers)),
+        let link = match jobs::parse_link(url) {
+            Ok(url) => self.cookies.with(link_request(url, headers)).0,
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
@@ -727,16 +727,16 @@ impl Actor {
                 was_asked: true,
             })
         };
-        self.look(None, reply, sent.noted(look));
+        self.look(None, reply, look);
     }
 
     /// Answers with what a waiting job offers, from memory if it can.
     fn choices(&mut self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
-        let found = self.waiting(id).and_then(|(link, sent, entry)| {
+        let found = self.waiting(id).and_then(|(link, entry)| {
             let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
-            Ok((link, sent, selector, entry.offer.clone()))
+            Ok((link, selector, entry.offer.clone()))
         });
-        let (link, sent, selector, offer) = match found {
+        let (link, selector, offer) = match found {
             Ok(found) => found,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -746,7 +746,7 @@ impl Actor {
         let (media, engine) = (self.media_to_choose_from(id), self.engine.clone());
         let of = Some((id, offer.clone()));
         let look = async move { offer.inspect(&media, &engine, link, &selector).await };
-        self.look(of, reply, sent.noted(look));
+        self.look(of, reply, look);
     }
 
     /// The same with a word about each of `qualities` and every format.
@@ -756,12 +756,12 @@ impl Actor {
         qualities: &[Quality],
         reply: oneshot::Sender<Result<Offers, CoreError>>,
     ) {
-        let found = self.waiting(id).and_then(|(link, sent, entry)| {
+        let found = self.waiting(id).and_then(|(link, entry)| {
             let selectors = qualities.iter().map(|q| parse_selector(&selector_for(q)));
             let selectors = selectors.collect::<Result<Vec<_>, _>>()?;
-            Ok((link, sent, selectors, entry.offer.clone()))
+            Ok((link, selectors, entry.offer.clone()))
         });
-        let (link, sent, selectors, offer) = match found {
+        let (link, selectors, offer) = match found {
             Ok(found) => found,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -771,19 +771,19 @@ impl Actor {
         let (media, engine) = (self.media_to_choose_from(id), self.engine.clone());
         let of = Some((id, offer.clone()));
         let look = async move { offer.offers(&media, &engine, link, &selectors).await };
-        self.look(of, reply, sent.noted(look));
+        self.look(of, reply, look);
     }
 
     /// A job that waits for a choice, and its link.
-    fn waiting(&self, id: JobId) -> Result<(SourceRequest, Sent, &Entry), CoreError> {
+    fn waiting(&self, id: JobId) -> Result<(SourceRequest, &Entry), CoreError> {
         let entry = self.jobs.get(&id).filter(|e| e.removing.is_none());
         let entry = entry.ok_or(CoreError::NoSuchJob(id))?;
         if !entry.awaits_choice() {
             return Err(jobs::NOT_WAITING);
         }
         let url = jobs::parse_link(&entry.rec.url)?;
-        let (link, sent) = (self.cookies).with(link_request(url, &entry.rec.headers));
-        Ok((caught::follow(&entry.meta, link), sent, entry))
+        let (link, _) = (self.cookies).with(link_request(url, &entry.rec.headers));
+        Ok((caught::follow(&entry.meta, link), entry))
     }
 
     /// With the ffmpeg that may have been installed since the last look: the

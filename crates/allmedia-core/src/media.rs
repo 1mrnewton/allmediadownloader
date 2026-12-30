@@ -513,8 +513,13 @@ impl Media {
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
             Err(ExtractError::PlainFile(_)) => {
-                let probe = engine.probe(&UrlSource(link)).await;
-                let probe = probe.map_err(after_a_look)?;
+                let probe = engine.probe(&UrlSource(watched)).await;
+                let probe = probe.map_err(|e| {
+                    let were_refused = sent.were_refused(&e);
+                    let mut failure = after_a_look(e);
+                    failure.facts.cookies_sent = were_refused;
+                    failure
+                })?;
                 Ok(Inspection::Plain {
                     name: probe.filename,
                     size: probe.total,

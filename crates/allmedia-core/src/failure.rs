@@ -180,11 +180,6 @@ pub struct FailureFacts {
     /// if that was a site's own way to a sign-in page on another server.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cookies_sent: bool,
-    /// The look at the page has settled `cookies_sent`, so the run that it is
-    /// part of doesn't: `Sent::note` takes this. (Not the server itself: a
-    /// failure has no room for more.)
-    #[serde(skip)]
-    pub(crate) cookies_judged: bool,
 }
 
 /// A server that could not be reached: its name was not found, or no
