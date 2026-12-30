@@ -607,7 +607,13 @@ fn a_torrent_in_the_list_is_shown_there(cx: &mut TestAppContext) {
         sheet.sheet.read_with(sheet.cx, label)
     };
     assert_eq!(label(&mut sheet), "Download");
+    sheet.click("change");
+    assert_eq!(sheet.events(), [TorrentEvent::ChangeFolder]);
     sheet.update(|sheet, cx| sheet.set_message(Some(Message::AlreadyListed), cx));
+    sheet.cx.run_until_parked();
+    // It is where it is.
+    sheet.click("change");
+    assert_eq!(sheet.events(), []);
     let message = "This torrent is already in the list.";
     assert_eq!(sheet.message().as_deref(), Some(message));
     assert_eq!(label(&mut sheet), "Show it");

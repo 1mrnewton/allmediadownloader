@@ -660,6 +660,57 @@ fn a_torrent_that_is_there_already_is_shown(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_torrent_that_is_there_already_keeps_its_folder(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-same-folder", cx);
+    let other = screen.folders.0.data.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let asked = Rc::new(Cell::new(0));
+    let count = asked.clone();
+    screen.view.update(screen.cx, |view, _| {
+        view.pick_path = Rc::new(move |_, _, _| {
+            count.set(count.get() + 1);
+            Task::ready(Some(other.clone()))
+        });
+    });
+    let file = write(&screen, "same.torrent", &Torrent::three("same").bytes());
+    // It waits in its row: no sheet opens under a typing user.
+    screen.write_link("https://exam");
+    screen.drop_files(std::slice::from_ref(&file));
+    let id = screen.until_row();
+    screen.until_state(id, "Choose files");
+    screen.keys("secondary-l secondary-a backspace");
+    let folder = |screen: &mut Screen| {
+        let core = screen.read_core();
+        let jobs = wait_for(core.list(), PATIENCE).unwrap().unwrap();
+        jobs[0].details.folder.clone()
+    };
+    let before = folder(&mut screen);
+    for state in ["Choose files", "Downloading"] {
+        screen.until_state(id, state);
+        screen.drop_files(std::slice::from_ref(&file));
+        let sheet = screen.until_files();
+        let said = sheet.read_with(screen.cx, |sheet, _| sheet.message_text());
+        assert_eq!(
+            said.as_deref(),
+            Some("This torrent is already in the list.")
+        );
+        screen.click("change");
+        screen.a_while();
+        screen.keys("escape");
+        screen.until_closed();
+        assert_eq!(asked.get(), 0);
+        assert_eq!(folder(&mut screen), before);
+        assert_eq!(screen.told(), Vec::<String>::new());
+        if state == "Choose files" {
+            screen.click("choose same");
+            screen.until_files();
+            screen.keys("enter");
+            screen.until_closed();
+        }
+    }
+}
+
+#[gpui::test]
 fn a_link_to_a_torrent_that_is_there_leads_to_its_row(cx: &mut TestAppContext) {
     let (mut screen, _site) = open_torrents("torrent-same-link", cx);
     let torrent = Torrent::three("same");

@@ -823,7 +823,8 @@ impl TorrentSheet {
         let change = Button::new("change-folder", "Change…")
             .kind(ButtonKind::Quiet)
             .size(ButtonSize::Small)
-            .disabled(self.tree.files() == 0)
+            // One that is in the list has its folder.
+            .disabled(self.tree.files() == 0 || self.is_listed())
             .on_press(cx.listener(|_, _, _, cx| cx.emit(TorrentEvent::ChangeFolder)));
         div()
             .flex()
