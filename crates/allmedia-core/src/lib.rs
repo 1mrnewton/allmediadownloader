@@ -33,13 +33,40 @@
 //! middle of a download, the page is looked at again and the download goes
 //! on with the fresh link, if it leads to the same file.
 //!
+//! Sites change, and then their extractor has to. With
+//! [`CoreConfig::live_fixes`] it can be repaired without a release of the
+//! app: the core fetches signed files with newer values and scripts, and a
+//! page that an extractor doesn't understand any more is tried once more when
+//! there is something new.
+//!
+//! ## Links caught in a browser
+//!
+//! A link can come with the page it was caught on ([`AddRequest::page`]). If
+//! the page's site has an extractor, the page is read first, and what it has
+//! is the download. If it has nothing (it is a feed, the post is gone, the
+//! site wants a sign-in), the caught link is used instead. It is used at once
+//! for a page of any other site, and if it is a document, a picture or
+//! another file that no player loads. The page's title then names what has no
+//! name of its own. Protected media stays protected: the caught link is no
+//! way around that, and on YouTube it is none around any other answer. Which
+//! of the two links a job went for stays with it.
+//!
+//! For the user's categories a download is from the site of its page as well
+//! as from that of its link: a site's videos are often on a host of another
+//! name.
+//!
 //! ## What a job knows
 //!
 //! [`JobView::details`] carries what the core has learned about a job: the
-//! title, the site, a thumbnail, the chosen format, its place in the queue,
-//! and for a failed job the [`FailureKind`], which tells a UI what to offer
+//! title, the site, the chosen format, its place in the queue, and for a
+//! failed job the [`FailureKind`], which tells a UI what to offer
 //! (sign in, try later, nothing). [`FailureFacts`] beside it have what else
 //! is known, as numbers and not as words. It is saved with the job.
+//!
+//! Its small picture ([`JobDetails::picture`]) is a file on this machine, in
+//! a folder beside the database. It is fetched when the page has been read,
+//! and [`CoreEvent::Changed`] tells when it is there. A download never waits
+//! for it. [`CoreHandle::picture`] gets one for a link without a job.
 //!
 //! Which bytes of a file are on disk is in [`JobProgress::ranges`] while the
 //! job runs, and in [`JobDetails::ranges`] while it does not.
@@ -48,6 +75,20 @@
 //! media and its formats, with the one a download would take. The types it
 //! answers with are re-exported here, so an app needs no other crate to
 //! read them.
+//!
+//! ## What is true for all of them
+//!
+//! [`CoreHandle::conditions`] has what is not about one job, and
+//! [`CoreEvent::Conditions`] tells when it changes: how much room is on the
+//! disks the downloads go to, and whether what runs still fits
+//! ([`DiskSpace::is_low`]). A job that failed because its disk was full says
+//! when there is room for it again ([`JobDetails::has_room`]).
+//!
+//! It also has whether there is no network at all
+//! ([`Conditions::no_network`]). Jobs that fail for that reason are marked
+//! ([`JobDetails::waits_for_network`]), the queue stands still, and all of
+//! them go on by themselves when the network is back, or at the next of the
+//! schedule's times. A paused job stays paused.
 //!
 //! ## Letting the user choose
 //!
@@ -77,11 +118,38 @@
 //! - the default quality, for downloads whose format isn't picked yet;
 //! - the path to ffmpeg, for downloads that begin or go on from then on.
 //!   Those that failed for want of it ([`FailureKind::NeedsFfmpeg`]) can be
-//!   resumed; nothing starts by itself.
+//!   resumed; nothing starts by itself;
+//! - the schedule and its speed limits, the categories, and the command after
+//!   a download: see below.
 //!
 //! What an app gives in [`CoreConfig`] counts instead, for one run, and is
 //! never saved. The README of this crate has the settings that are only kept
 //! so far.
+//!
+//! ## The user's timetable
+//!
+//! What the user has set to happen by itself, unless
+//! [`CoreConfig::timetable`] turns all of it off:
+//!
+//! - **The schedule.** Outside of its times nothing is downloaded. A job is
+//!   then [`JobState::Queued`] like any other, with [`JobDetails::scheduled`].
+//!   What runs when a time is over is paused with its progress and goes on at
+//!   the next one; what the user paused stays paused.
+//!   [`CoreHandle::start_now`] starts a job anyway. A page that the user is to
+//!   be asked about is read at any time, so that they are asked while they
+//!   are there.
+//! - **The speed limit** in force is the smaller of the general one and that
+//!   of the time ([`settings::slower`]).
+//! - **The categories.** A download without a folder of its own goes to that
+//!   of its category ([`AddRequest::dir`]). A file stays where it is when the
+//!   rules change.
+//! - **After each download** the core runs the user's command
+//!   ([`settings::read_command`]) with the path of the file as the last
+//!   argument, and sends [`CoreEvent::Finished`].
+//! - **After the last one** it sends [`CoreEvent::AllFinished`].
+//!
+//! To open a file, to show it, and to ask whether the computer is to sleep are
+//! for the app.
 //!
 //! ## Threading
 //!
@@ -96,23 +164,27 @@
 //! as they happen; progress for all running jobs arrives as one batched
 //! [`CoreEvent::Progress`] about 10 times a second. When the queue moves,
 //! the jobs in it hear of their new places in the same rhythm, the front of
-//! the queue first. If a receiver falls behind
-//! it gets `RecvError::Lagged`; call [`CoreHandle::list`] to resync.
+//! the queue first. If a receiver falls behind it gets `RecvError::Lagged`;
+//! call [`CoreHandle::list`] and [`CoreHandle::conditions`] to resync.
 
 mod actor;
+mod caught;
 mod choice;
 mod error;
 mod failure;
 mod list;
+mod live;
 mod media;
 mod meta;
 mod naming;
 mod pick;
 mod preferences;
 mod ranges;
+mod row_facts;
 mod saved;
 mod source;
 mod task;
+mod timetable;
 mod tools;
 
 use std::{
@@ -125,11 +197,12 @@ pub use allmedia_engine::Packing;
 pub use allmedia_extract::{
     Preset, Registry, Selection, Selector, Url,
     types::{
-        Author, FileInfo, Format, FormatKind, Headers, MediaInfo, Playlist, PlaylistEntry,
-        Protocol, Subtitle, Thumbnail,
+        Author, FileInfo, Format, FormatKind, Headers, LeftOut, LeftOutReason, MediaInfo, Playlist,
+        PlaylistEntry, Protocol, Subtitle, Thumbnail,
     },
 };
 pub use allmedia_media::MediaRouter;
+pub use allmedia_media_ffmpeg::PassedOver;
 use allmedia_net::NetConfig;
 /// Everything about the settings: what each can be, the rules of categories
 /// and of the schedule. The types that are needed most are here at the top
@@ -137,13 +210,18 @@ use allmedia_net::NetConfig;
 pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
+pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
+pub use caught::CaughtPage;
 pub use error::CoreError;
-pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind};
+pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, Unreached};
+pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
 pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
 pub use ranges::JobRange;
+pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
 use source::raised;
+pub use timetable::{Clock, SystemClock};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot, watch},
@@ -182,10 +260,15 @@ pub struct CoreConfig {
     pub resume_on_start: bool,
     /// How often progress events are sent.
     pub progress_interval: Duration,
-    /// How often running downloads' progress is saved to the database.
+    /// How often running downloads' progress is saved to the database, and
+    /// their files are synced to the disk: only what is there is saved as
+    /// progress, so a crash or a power cut costs about twice this.
     pub save_interval: Duration,
     /// Extractors that find the media behind a link.
     pub extractors: Registry,
+    /// Repairs for them that come without a release of the app. `None`:
+    /// nothing is fetched, and they stay as they are.
+    pub live_fixes: Option<LiveFixes>,
     /// Which format to download, in the selector language of
     /// [`allmedia_extract::Selector`]. Instead of
     /// [`settings::Values::default_quality`].
@@ -196,9 +279,34 @@ pub struct CoreConfig {
     /// only ffmpeg can put together is left out
     /// ([`FailureKind::NeedsFfmpeg`]).
     pub ffmpeg: Option<PathBuf>,
+    /// The folders ffmpeg is looked for in, instead of `PATH` and the usual
+    /// places of this system. A path that was set is tried first all the
+    /// same. For tests, which must not depend on what is installed.
+    pub ffmpeg_folders: Option<Vec<PathBuf>>,
     /// The media backends to use instead of the app's own: Cutlass, then
     /// ffmpeg. For tests, and for a build with other backends.
     pub media: Option<MediaRouter>,
+    /// Fetch the small picture of each download ([`JobDetails::picture`])
+    /// and keep it in the folder `thumbnails` beside the database. On unless
+    /// it is turned off, for an app that shows none. A core without a
+    /// database has no place for them and fetches none.
+    pub pictures: bool,
+    /// When there is no network, downloads wait for it and then go on by
+    /// themselves ([`Conditions::no_network`]). Off for a program that is to
+    /// end when nothing more can be done: there each of them just fails.
+    pub wait_for_network: bool,
+    /// How the core looks at the disks and for the network.
+    pub watch: Watch,
+    /// Whether what the user has set to happen by itself does: the schedule,
+    /// the folders of the categories, and what follows a download. On, unless
+    /// it is turned off. Then downloads run at any time and go to the folder
+    /// for new downloads, no command is run, and none of
+    /// [`CoreEvent::Finished`], [`CoreEvent::AllFinished`] and
+    /// [`CoreEvent::MoreToDo`] is sent. For a program that is given one thing
+    /// to do, such as the command line.
+    pub timetable: bool,
+    /// The clock that the schedule goes by. For tests.
+    pub clock: Arc<dyn Clock>,
 }
 
 /// What [`Quality::Best`], the default quality, takes: the best video with
@@ -233,15 +341,42 @@ impl CoreConfig {
             progress_interval: Duration::from_millis(100),
             save_interval: Duration::from_secs(2),
             extractors: allmedia_extractors::registry(),
+            live_fixes: None,
             format: None,
             ffmpeg: None,
+            ffmpeg_folders: None,
             media: None,
+            pictures: true,
+            wait_for_network: true,
+            watch: Watch::default(),
+            timetable: true,
+            clock: Arc::new(SystemClock),
         }
     }
 }
 
-/// A new download.
-#[derive(Debug, Clone)]
+/// What a look for ffmpeg came to ([`CoreHandle::ffmpeg`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ffmpeg {
+    /// The one that is used, if there is one.
+    pub used: Option<FfmpegProgram>,
+    /// The files that were tried before it and not taken, each with the
+    /// reason. The one that the settings name is the first of them when it is
+    /// of no use.
+    pub passed_over: Vec<PassedOver>,
+}
+
+/// An ffmpeg that can be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegProgram {
+    pub path: PathBuf,
+    /// As it says it itself: `8.1.1`.
+    pub version: String,
+}
+
+/// A new download. Its `Debug` output has the hosts of its links and the names
+/// of its headers, and nothing else of them.
+#[derive(Clone)]
 pub struct AddRequest {
     pub url: String,
     /// Request headers that came with the link, such as the `Cookie` and
@@ -251,8 +386,18 @@ pub struct AddRequest {
     /// Headers that belong to a single request (`Host`, `Range`,
     /// `Accept-Encoding`, `Connection`) are left out.
     pub headers: Vec<(String, String)>,
-    /// Folder; defaults to the one for new downloads
-    /// ([`settings::Values::save_to`]).
+    /// The page the link was caught on, if a browser gave it. What that
+    /// means is said [above](crate#links-caught-in-a-browser). The headers
+    /// are those of the link: the page gets them only if it is on the same
+    /// origin.
+    pub page: Option<CaughtPage>,
+    /// Folder. The file goes there whatever its category is.
+    ///
+    /// Without one it goes to the folder of its category
+    /// ([`settings::Values::categories`]) or, if it has none, to the one for
+    /// new downloads ([`settings::Values::save_to`]). That is decided for good
+    /// when its name is known, before the first byte is saved. Until then
+    /// [`JobDetails::folder`] is where it would go by what is known.
     pub dir: Option<PathBuf>,
     /// Filename; defaults to the server's. A list of several items doesn't
     /// use it.
@@ -310,6 +455,7 @@ impl Default for AddRequest {
         Self {
             url: String::new(),
             headers: Vec::new(),
+            page: None,
             dir: None,
             filename: None,
             replace: false,
@@ -331,6 +477,17 @@ pub struct Batch {
     /// One for each request, in their order: the job, or why this one was
     /// not added.
     pub jobs: Vec<Result<JobId, CoreError>>,
+}
+
+/// What [`CoreHandle::remove`] has done beside taking the job off the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Removed {
+    /// The file at the place of the download's own, which was to be deleted
+    /// and was left: it is not the one that was downloaded, or it has been
+    /// changed since. `None` if there was no such file, and if none was to be
+    /// deleted.
+    pub left: Option<PathBuf>,
 }
 
 /// Whether the user chooses what to download of a link
@@ -389,7 +546,8 @@ impl AddRequest {
 pub struct JobView {
     pub id: JobId,
     pub url: String,
-    /// Filename if known, otherwise something readable from the URL.
+    /// Filename if known, otherwise the title of the video, otherwise
+    /// something readable from the URL.
     pub name: String,
     pub dest: Option<PathBuf>,
     pub state: JobState,
@@ -401,11 +559,11 @@ pub struct JobView {
     /// that a try begins at the start. A failure that costs what was
     /// downloaded sets it to 0, whatever it was: the server has another file
     /// by now ([`FailureKind::FileChanged`]), or the partial file was
-    /// deleted, alone or with its folder.
+    /// deleted or cut short.
     ///
-    /// It is 0 too after a try that failed while the folder was not there,
-    /// but then the job may not have lost anything: see
-    /// [`JobDetails::out_of_reach`].
+    /// It is 0 too after a try that ended while the folder was not there,
+    /// also if the folder went away in the middle of it. But then the job may
+    /// not have lost anything: see [`JobDetails::out_of_reach`].
     pub downloaded: u64,
     /// Unix milliseconds.
     pub created_at: i64,
@@ -429,8 +587,18 @@ pub struct JobDetails {
     pub site: Option<String>,
     /// Host of the job's link, without a leading `www.`.
     pub host: Option<String>,
+    /// Host of the page the link was caught on ([`AddRequest::page`]), the
+    /// site the user knows it from. Without a leading `www.`.
+    pub page_host: Option<String>,
     /// Link to the media's largest thumbnail.
     pub thumbnail: Option<String>,
+    /// That thumbnail as a file on this machine, once it has been fetched.
+    /// [`CoreEvent::Changed`] tells when it is there. `None` too when it
+    /// can't be had: a job never fails or waits because of it.
+    ///
+    /// The file can go when room is needed for others, and is fetched again
+    /// at the next start. So a file that isn't there is no picture.
+    pub picture: Option<Picture>,
     /// Length of the media in milliseconds.
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
@@ -442,8 +610,21 @@ pub struct JobDetails {
     /// the disk and how much to free on it. Empty for a job that has not
     /// failed.
     pub facts: FailureFacts,
-    /// What an earlier try has saved, in bytes, if the folder it is in was
-    /// not there at the last try. [`JobView::downloaded`] is 0 then.
+    /// The job has failed because its disk was full
+    /// ([`DiskProblem::Full`]), and by now there is room for the rest of it.
+    /// It does not start by itself: [`CoreHandle::resume`] works now.
+    ///
+    /// This is looked at as [`Conditions::disks`] are. It goes back to `false`
+    /// if the room is gone again.
+    pub has_room: bool,
+    /// The job has failed because there is no network
+    /// ([`Conditions::no_network`]). It goes on by itself when that is back,
+    /// also after a restart, or at the next of the schedule's times if it is
+    /// back outside of them. Until then it can be paused, and
+    /// [`CoreHandle::resume`] has its server looked at right away.
+    pub waits_for_network: bool,
+    /// What was saved of the download, in bytes, if the folder it is in was
+    /// not there when the last try ended. [`JobView::downloaded`] is 0 then.
     ///
     /// Nobody can tell whether the folder was deleted, or is on a disk that
     /// is not connected. If it comes back with what was in it, the next try
@@ -465,6 +646,10 @@ pub struct JobDetails {
     /// The folder the file is in, or will be. [`CoreHandle::set_folder`]
     /// changes it for a job that has not begun.
     pub folder: Option<PathBuf>,
+    /// The job has begun and stays in that folder: [`CoreHandle::set_folder`]
+    /// refuses it. What it has on disk is there, or was when the folder could
+    /// last be seen.
+    pub keeps_folder: bool,
     /// The list this job is an item of.
     pub playlist: Option<PlaylistPlace>,
     /// The number of the links that were added together with this one
@@ -474,6 +659,19 @@ pub struct JobDetails {
     pub batch: Option<u64>,
     /// When the download completed, in Unix milliseconds.
     pub completed_at: Option<i64>,
+    /// The job, which is [`JobState::Queued`], waits for one of the times at
+    /// which the user wants downloads to run
+    /// ([`settings::Values::scheduled`]). [`CoreHandle::start_now`] starts it
+    /// all the same.
+    pub scheduled: bool,
+    /// When that time comes, in Unix milliseconds. `None` with `scheduled`:
+    /// never, for the user has set no time.
+    pub starts_at: Option<i64>,
+    /// The name of the job's category as the user's rules are now
+    /// ([`settings::Values::categories`]), whatever folder the file is in. By
+    /// what is known of the file, so it can change until the download begins.
+    /// `None`: none fits, which is [`settings::OTHER`].
+    pub category: Option<String>,
 }
 
 /// Where a job stands in the list it came from.
@@ -531,6 +729,33 @@ pub enum CoreEvent {
     /// The settings have changed, whoever changed them. All of them as they
     /// are now.
     Settings(Arc<Settings>),
+    /// Something has changed that is not about one download, such as the
+    /// room on a disk. All of it as it is now.
+    Conditions(Arc<Conditions>),
+    /// A download has completed, right after the [`CoreEvent::Changed`] that
+    /// says so. Sent once for each, and not for one that was complete when
+    /// the core started.
+    Finished {
+        id: JobId,
+        /// Where its file is.
+        file: PathBuf,
+        /// What the user wants done with it ([`settings::Values::when_done`]).
+        /// That is for the app to do.
+        then: settings::WhenDone,
+    },
+    /// A download has completed or failed, and now there is nothing left to
+    /// do: none runs, waits in the queue or for its time, for the network
+    /// ([`JobDetails::waits_for_network`]), or for a choice. Those that the
+    /// user paused don't count, but pausing or removing the last one is no
+    /// such moment.
+    ///
+    /// Sent once, with what the user wants done then
+    /// ([`settings::Values::when_all_done`]), which is for the app to do. It
+    /// asks first, and [`CoreEvent::MoreToDo`] takes the question back.
+    AllFinished(settings::WhenAllDone),
+    /// After [`CoreEvent::AllFinished`]: a download was added, resumed or
+    /// started again.
+    MoreToDo,
 }
 
 pub(crate) enum Command {
@@ -538,16 +763,23 @@ pub(crate) enum Command {
     AddMany(Vec<AddRequest>, oneshot::Sender<Batch>),
     Pause(JobId, oneshot::Sender<Result<(), CoreError>>),
     Resume(JobId, oneshot::Sender<Result<(), CoreError>>),
+    StartNow(JobId, oneshot::Sender<Result<(), CoreError>>),
     Remove {
         id: JobId,
         delete_files: bool,
-        reply: oneshot::Sender<Result<(), CoreError>>,
+        reply: oneshot::Sender<Result<Removed, CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
+    Conditions(oneshot::Sender<Arc<Conditions>>),
     Inspect {
         url: String,
         headers: Vec<(String, String)>,
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
+    },
+    Picture {
+        link: String,
+        page: String,
+        reply: oneshot::Sender<Result<Option<Picture>, CoreError>>,
     },
     Choices(JobId, oneshot::Sender<Result<Inspection, CoreError>>),
     Offers(
@@ -557,6 +789,7 @@ pub(crate) enum Command {
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
+    Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
     Settings(oneshot::Sender<Arc<Settings>>),
     ChangeSetting(Change, oneshot::Sender<Result<(), CoreError>>),
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
@@ -591,11 +824,13 @@ impl Core {
         let (events, _) = broadcast::channel(4096);
         let actor = actor::Actor::load(config, events.clone()).await?;
         let closing = actor.closing();
+        let sites = actor.sites();
         tokio::spawn(actor.run(cmd_rx));
         Ok(CoreHandle {
             tx: cmd_tx,
             events,
             closing,
+            sites,
             timer: tokio::runtime::Handle::current(),
             runtime: None,
         })
@@ -623,6 +858,7 @@ pub struct CoreHandle {
     /// Raised by the first call of [`CoreHandle::shutdown`], for the actor
     /// may be busy at that moment.
     closing: watch::Sender<bool>,
+    sites: live::Sites,
     /// Where the core runs: a UI may ask from a thread without a timer.
     timer: tokio::runtime::Handle,
     runtime: Option<Arc<RuntimeGuard>>,
@@ -646,11 +882,31 @@ impl CoreHandle {
         make: impl FnOnce(oneshot::Sender<T>) -> Command,
     ) -> Result<T, CoreError> {
         let answer = self.send(make)?;
+        self.answer(answer, self.no_answer()).await
+    }
+
+    /// Waits for the answer to a command until `too_late`, or until the core
+    /// has ended.
+    ///
+    /// That the sender of the answer is dropped is not enough to tell the
+    /// end by. A command that is sent at the very moment the core ends can
+    /// get into the queue after that was emptied for the last time, and there
+    /// it stays, with the sender, for as long as anybody has a handle.
+    async fn answer<T>(
+        &self,
+        mut answer: oneshot::Receiver<T>,
+        too_late: impl Future<Output = ()>,
+    ) -> Result<T, CoreError> {
         tokio::select! {
             biased;
-            answer = answer => answer.map_err(|_| CoreError::Shutdown),
-            () = self.no_answer() => Err(CoreError::Shutdown),
+            answer = &mut answer => return answer.map_err(|_| CoreError::Shutdown),
+            () = self.tx.closed() => {}
+            () = too_late => {}
         }
+        // Nobody sends one any more: what outlives the core, the looks at
+        // links, gives up when it begins to end. But one may have come since
+        // it was looked for above.
+        answer.try_recv().map_err(|_| CoreError::Shutdown)
     }
 
     fn send<T>(
@@ -707,9 +963,36 @@ impl CoreHandle {
         self.ask(|r| Command::Resume(id, r)).await?
     }
 
-    /// Removes a job from the list. With `delete_files`, also deletes the
-    /// downloaded file and any partial data.
-    pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<(), CoreError> {
+    /// Starts a job right away: outside of the times for downloads
+    /// ([`JobDetails::scheduled`]), and also when as many run already as are
+    /// to run at once. It goes on to its end, whatever time it is by then,
+    /// after a failure and a restart too, unless it is paused. After that it
+    /// goes by the times like the others.
+    ///
+    /// The items of a list that is started like this don't go by the times
+    /// either. But each waits for its turn, for a list can be long: no more
+    /// of them start than are to run at once.
+    ///
+    /// A job that is paused or has failed is resumed with this. One that runs
+    /// is not stopped any more when the time is over.
+    /// [`CoreError::NotAllowed`] for one that is complete or waits for a
+    /// choice.
+    pub async fn start_now(&self, id: JobId) -> Result<(), CoreError> {
+        self.ask(|r| Command::StartNow(id, r)).await?
+    }
+
+    /// Removes a job from the list, and what there is of an unfinished
+    /// download from the disk. With `delete_files`, a finished file is
+    /// deleted too.
+    ///
+    /// Only the file that was downloaded is deleted, never one that has its
+    /// name by now or that somebody has written to since. Such a file stays,
+    /// and [`Removed::left`] names it. A job that was completed by a version
+    /// of the app that kept no more than the size is judged by that.
+    ///
+    /// A download that runs stops first, and what it has written goes after
+    /// this has returned.
+    pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<Removed, CoreError> {
         self.ask(|reply| Command::Remove {
             id,
             delete_files,
@@ -721,6 +1004,19 @@ impl CoreHandle {
     /// All jobs in queue order.
     pub async fn list(&self) -> Result<Vec<JobView>, CoreError> {
         self.ask(Command::List).await
+    }
+
+    /// What is not about one download but about all of them, such as how much
+    /// room there is on the disks.
+    ///
+    /// Each change is told once with [`CoreEvent::Conditions`]. The core looks
+    /// at the disks about every 10 seconds, and right after a download has
+    /// ended or a folder has changed, for as long as somebody has
+    /// [subscribed](CoreHandle::subscribe) or a download runs. Otherwise
+    /// nothing is looked at, and this is how it was last. Before the first
+    /// look, which comes right after subscribing, nothing is known.
+    pub async fn conditions(&self) -> Result<Arc<Conditions>, CoreError> {
+        self.ask(Command::Conditions).await
     }
 
     /// What is behind a link, without adding a download: the media on a
@@ -750,6 +1046,25 @@ impl CoreHandle {
             reply,
         })
         .await?
+    }
+
+    /// The small picture at `link`, which was found on `page`, as a file on
+    /// this machine: for a media that [`CoreHandle::inspect`] has found, or
+    /// an item of a list ([`MediaInfo::best_thumbnail`]). A job has its own
+    /// in [`JobDetails::picture`].
+    ///
+    /// It is fetched if it isn't here yet. If a job in the list has the link
+    /// `page`, its headers are used as they are for its own picture, which is
+    /// for the origin of the page alone. A page on the internet can't have
+    /// anything fetched from this machine or the user's own network.
+    ///
+    /// `None`: there is no picture that can be used, or this core keeps none
+    /// ([`CoreConfig::pictures`]). [`CoreError::Failed`]: its server was not
+    /// reached, or the picture can't be saved, and a later call can work.
+    pub async fn picture(&self, link: &str, page: &str) -> Result<Option<Picture>, CoreError> {
+        let (link, page) = (link.to_owned(), page.to_owned());
+        self.ask(|reply| Command::Picture { link, page, reply })
+            .await?
     }
 
     /// What a job that waits for a choice ([`JobDetails::awaiting_choice`])
@@ -885,7 +1200,14 @@ impl CoreHandle {
     ///   download has all only after the next start,
     /// - the path of ffmpeg, for every download that starts from now on.
     ///   Nothing starts by itself because of it: one that has failed without
-    ///   ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed.
+    ///   ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed,
+    /// - the schedule. Downloads that are outside of its times now are paused
+    ///   and wait, and those that waited and are within them start. So does
+    ///   everything that waited when it is switched off,
+    /// - the categories. Downloads that have no file yet go to the folders of
+    ///   the new ones; a file that was begun or is complete stays where it is,
+    /// - the command after a download, and what is told to the app with
+    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`].
     ///
     /// The others are kept for the app that asks for them.
     ///
@@ -895,6 +1217,20 @@ impl CoreHandle {
     /// Then nothing has changed.
     pub async fn change_setting(&self, change: Change) -> Result<(), CoreError> {
         self.ask(|r| Command::ChangeSetting(change, r)).await?
+    }
+
+    /// Which ffmpeg is used, and what was found that is none. If it is being
+    /// looked for right now, after a start or a [`Change::Ffmpeg`], this waits
+    /// for that.
+    ///
+    /// `look_again` looks anew: the user may have installed one since. As
+    /// after a change of the setting nothing starts by itself, and what has
+    /// failed without ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed.
+    ///
+    /// Of backends that the app has given itself ([`CoreConfig::media`])
+    /// nothing is known here.
+    pub async fn ffmpeg(&self, look_again: bool) -> Result<Ffmpeg, CoreError> {
+        self.ask(|r| Command::Ffmpeg(look_again, r)).await
     }
 
     /// Sets the speed limit for all downloads together, in bytes per second.
@@ -930,6 +1266,12 @@ impl CoreHandle {
         self.ask(Command::ResumeAll).await?
     }
 
+    /// Which repairs for site extractors are in use, and when newer ones were
+    /// last looked for. Nothing of either without [`CoreConfig::live_fixes`].
+    pub fn live_fixes(&self) -> LiveStatus {
+        self.sites.status()
+    }
+
     /// Pauses running downloads, saves their progress and stops the core.
     /// Call before the app quits so nothing is lost.
     ///
@@ -948,6 +1290,75 @@ impl CoreHandle {
             return self.ask(Command::Shutdown).await?;
         }
         let answer = self.send(Command::Shutdown)?;
-        answer.await.map_err(|_| CoreError::Shutdown)?
+        self.answer(answer, std::future::pending()).await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::pin::pin;
+
+    use allmedia_extract::ExtractCx;
+
+    use super::*;
+    use crate::live::Sites;
+
+    /// A handle to a core that is this queue and nothing else.
+    fn handle() -> (CoreHandle, mpsc::UnboundedReceiver<Command>) {
+        let (tx, queue) = mpsc::unbounded_channel();
+        let net = allmedia_net::Net::new(&NetConfig::default()).unwrap();
+        let handle = CoreHandle {
+            tx,
+            events: broadcast::channel(1).0,
+            closing: watch::Sender::new(false),
+            sites: Sites::fixed(ExtractCx::new(net), Registry::new()),
+            timer: tokio::runtime::Handle::current(),
+            runtime: None,
+        };
+        (handle, queue)
+    }
+
+    /// Long enough for the slowest machine: only a call that never ends
+    /// takes it.
+    async fn ends<T>(call: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, call).await.expect("it ends")
+    }
+
+    /// The command gets into the queue, and nobody takes it out any more.
+    #[tokio::test]
+    async fn a_call_whose_command_stays_in_the_queue_of_a_core_that_ended_ends() {
+        let (core, mut queue) = handle();
+        let (mut list, mut stop) = (pin!(core.list()), pin!(core.shutdown()));
+        tokio::select! {
+            biased;
+            _ = &mut list => panic!("there is no core"),
+            _ = &mut stop => panic!("there is no core"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(queue.len(), 2);
+        queue.close();
+        assert!(matches!(ends(list).await, Err(CoreError::Shutdown)));
+        assert!(matches!(ends(stop).await, Err(CoreError::Shutdown)));
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_came_right_before_the_end_counts() {
+        let (core, mut queue) = handle();
+        let mut call = pin!(core.shutdown());
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("there is no core"),
+            () = std::future::ready(()) => {}
+        }
+        let Some(Command::Shutdown(reply)) = queue.recv().await else {
+            panic!("another command");
+        };
+        reply.send(Ok(())).unwrap();
+        drop(queue);
+        assert!(ends(call).await.is_ok());
     }
 }

@@ -7,11 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{CoreEvent, FailureFacts, JobId, JobProgress, JobState, JobView, Settings};
+use allmedia_core::{
+    CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobState, JobView, Settings,
+};
 
 use super::{failures, words};
 use crate::{
     format::{self, Day},
+    paths,
     sheet::{media_length, one_line},
     theme::{
         COL_PROGRESS_NARROW_W, COL_PROGRESS_W, FileKind, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS,
@@ -27,8 +30,9 @@ pub(super) struct Row {
     pub(super) connections: u16,
     /// The core waits for an answer about what is behind the link, and the
     /// window has not seen yet whether that is the user's to give. Nobody is
-    /// asked about a list: all of it is taken. Until it is known, the media
-    /// is still being found.
+    /// asked about a file: it is taken as it is. Until it is known, the media
+    /// is still being found. So it is once somebody has answered, until the
+    /// core says how it goes on.
     unopened: bool,
     /// What the page has, if the window has looked: its title does not say.
     media: Option<FileKind>,
@@ -105,7 +109,7 @@ impl Row {
     }
 
     /// What the page calls it, as long as that is all there is to tell it by:
-    /// the core names a download by its link until it has a file for it.
+    /// the core has no name for the file yet.
     fn page_title(&self) -> Option<&str> {
         let title = self.job.details.title.as_deref()?;
         self.job.dest.is_none().then_some(title)
@@ -123,15 +127,20 @@ impl Row {
 
     /// What the file is or will be.
     pub(super) fn kind(&self) -> FileKind {
-        let named = FileKind::from_name(&words::shown_name(&self.job.name, &self.job.url));
-        match self.page_title() {
-            None => named,
-            // A title has no file type, and may end as if it had one.
-            Some(_) => self.media.unwrap_or(match named {
-                FileKind::Audio => FileKind::Audio,
-                _ => FileKind::Video,
-            }),
-        }
+        let (name, link) = (&self.job.name, &self.job.url);
+        let named = |name: &str| FileKind::from_name(&words::shown_name(name, link));
+        let Some(title) = self.page_title() else {
+            return named(name);
+        };
+        // A title has no file type, and may end as if it had one. The core
+        // calls the download by it, unless a name was chosen for the file.
+        let is_song =
+            named(link) == FileKind::Audio || (name != title && named(name) == FileKind::Audio);
+        self.media.unwrap_or(if is_song {
+            FileKind::Audio
+        } else {
+            FileKind::Video
+        })
     }
 
     pub(super) fn state(&self) -> State {
@@ -216,17 +225,22 @@ impl Row {
         known.or_else(|| format::host(&self.job.url))
     }
 
-    /// What a failed row says after its state word. `folder` is where files
-    /// are saved, as it is shown.
+    /// What a failed row says after its state word. It names the folder of
+    /// this download, which can be another than that of the next one; only
+    /// where the core has not said which it is, it names `folder`.
     pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
         self.failure_detail()?;
         let (details, host) = (&self.job.details, self.host());
+        let own = details.folder.as_deref().map(paths::shown);
         Some(failures::sentence(
             details.failure,
             &details.facts,
             &self.job.url,
             host.as_deref(),
-            folder,
+            failures::Place {
+                folder: own.as_deref().unwrap_or(folder),
+                is_kept: details.keeps_folder,
+            },
         ))
     }
 
@@ -1009,6 +1023,12 @@ impl Downloads {
                 }
             }
             CoreEvent::Settings(settings) => return self.set_settings(&settings),
+            // Nothing on screen says any of it yet.
+            CoreEvent::Conditions(_) => return false,
+            // They change nothing in the list.
+            CoreEvent::Finished { .. } | CoreEvent::AllFinished(_) | CoreEvent::MoreToDo => {
+                return false;
+            }
         }
         true
     }
@@ -1153,6 +1173,12 @@ impl Downloads {
         ids_of(&resume.into_iter().rev().collect::<Vec<_>>())
     }
 
+    /// Those that wait for their turn or for their time, the oldest first.
+    pub(super) fn queued(&self, ids: &[JobId]) -> Vec<JobId> {
+        let queued = self.those(ids, |row| row.state() == State::Queued);
+        ids_of(&queued.into_iter().rev().collect::<Vec<_>>())
+    }
+
     /// Every download that waits for its quality, the oldest first.
     pub(super) fn waiting(&self) -> Vec<JobId> {
         let waiting = self.rows.iter().filter(|row| row.waits());
@@ -1289,6 +1315,15 @@ impl Downloads {
             })
             .collect();
         reports.join("\n\n")
+    }
+
+    /// How many can't be finished without ffmpeg.
+    pub(super) fn need_ffmpeg(&self) -> usize {
+        let needs = |row: &&Row| {
+            row.failure_detail().is_some()
+                && row.job.details.failure == Some(FailureKind::NeedsFfmpeg)
+        };
+        self.rows.iter().filter(needs).count()
     }
 
     fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
@@ -2388,6 +2423,26 @@ mod tests {
         // Some are called by their address, with all that is in it.
         page.details.title = Some("https://me:pw@example.com/a?key=1".to_owned());
         assert_eq!(Row::new(page).name(), "https://example.com/a");
+    }
+
+    /// The core calls a download by its title until it has a file, so the
+    /// type is in the link only.
+    #[test]
+    fn a_title_does_not_hide_that_the_link_is_of_a_song() {
+        let mut page = waiting();
+        page.url = "https://me:pw@example.com/song.mp3?key=1".into();
+        for title in ["song", "A song.zip"] {
+            page.name = title.to_owned();
+            page.details.title = Some(title.to_owned());
+            assert_eq!(Row::new(page.clone()).kind(), FileKind::Audio, "{title}");
+        }
+        // The end of a title says nothing, that of a chosen name does.
+        page.url = "https://example.com/watch".into();
+        page.name = "How to make an.mp3".to_owned();
+        page.details.title = Some(page.name.clone());
+        assert_eq!(Row::new(page.clone()).kind(), FileKind::Video);
+        page.name = "mine.mp3".to_owned();
+        assert_eq!(Row::new(page).kind(), FileKind::Audio);
     }
 
     #[test]

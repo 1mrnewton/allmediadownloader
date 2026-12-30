@@ -225,3 +225,45 @@ async fn the_database_is_free_when_the_shutdown_is_answered() {
         drop(core);
     }
 }
+
+/// The app is told to quit twice at once, and something else is asked for at
+/// that moment. The order in which these come to the core is another one each
+/// time; that a call can end in each of them is tested with the core's own
+/// tests, where it is forced.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_that_are_made_while_the_core_ends_all_end() {
+    /// Only a call that never ends takes so long.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let dir = temp_dir("shutdown-calls");
+    for round in 0..50 {
+        let core = Core::spawn(config(&dir)).await.unwrap();
+        let id = core.add(AddRequest::new(server.url())).await.unwrap();
+        let at_once = std::sync::Arc::new(tokio::sync::Barrier::new(7));
+        let call = |which: usize| {
+            let (core, at_once) = (core.clone(), at_once.clone());
+            let link = server.url().to_string();
+            tokio::spawn(async move {
+                at_once.wait().await;
+                match which {
+                    0 | 1 => core.shutdown().await,
+                    2 => core.list().await.map(drop),
+                    3 => core.inspect(&link).await.map(drop),
+                    4 => core.remove(id, true).await.map(drop),
+                    5 => core.add(AddRequest::new(link)).await.map(drop),
+                    _ => core.pause_all().await,
+                }
+            })
+        };
+        for (which, call) in (0..7).map(call).collect::<Vec<_>>().into_iter().enumerate() {
+            let ended = tokio::time::timeout(LIMIT, call).await;
+            let ended = ended.unwrap_or_else(|_| panic!("round {round}: call {which} never ends"));
+            let ended = ended.unwrap();
+            if which < 2 {
+                let is_known = matches!(ended, Ok(()) | Err(CoreError::Shutdown));
+                assert!(is_known, "round {round}: {ended:?}");
+            }
+        }
+        assert!(matches!(core.list().await, Err(CoreError::Shutdown)));
+    }
+}

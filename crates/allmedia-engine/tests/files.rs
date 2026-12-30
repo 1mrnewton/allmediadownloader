@@ -13,7 +13,7 @@ use std::{
 };
 
 use allmedia_engine::{
-    DownloadHandle, DownloadRequest, Engine, EngineError, MAX_FILENAME_BYTES, Outcome,
+    DownloadHandle, DownloadRequest, Engine, EngineError, FileCheck, MAX_FILENAME_BYTES, Outcome,
     ReserveError, ResumeState, Segment, UrlSource, reserve,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
@@ -268,6 +268,78 @@ async fn replacing_waits_for_the_complete_file() {
         assert!(std::fs::read(&dest).unwrap() == *server.body);
         assert_eq!(dir.names(), ["out.bin"]);
     }
+}
+
+#[tokio::test]
+async fn a_file_that_is_turned_down_replaces_nothing() {
+    for ranges in [true, false] {
+        let server = serve(ServerConfig {
+            ranges,
+            ..ServerConfig::new(LEN)
+        })
+        .await;
+        let dir = TempDir::new();
+        let dest = dir.path("out.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        let start = |answer: Result<(), &'static str>| {
+            let mut r = request(server.url(), &dest);
+            r.options.replace = true;
+            let body = server.body.clone();
+            r.options.check = Some(FileCheck::new(move |file| {
+                assert!(std::fs::read(file).unwrap() == *body, "it is complete");
+                answer.map_err(str::to_owned)
+            }));
+            engine().start(r).wait()
+        };
+
+        let error = start(Err("not this one")).await.unwrap_err();
+        assert!(
+            matches!(&error, EngineError::Rejected(why) if why == "not this one"),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(dir.names(), ["out.bin", "out.bin.part"]);
+
+        assert_eq!(completed(start(Ok(())).await.unwrap()), dest);
+        assert!(std::fs::read(&dest).unwrap() == *server.body);
+        assert_eq!(dir.names(), ["out.bin"]);
+    }
+}
+
+/// What the system still has in memory is lost when the disk is pulled out,
+/// so the state for a resume does not claim it. The tests in `room.rs` pull
+/// real disks out.
+#[tokio::test]
+async fn the_resume_state_claims_only_what_was_synced() {
+    let (server, _gate) = held_server(true).await;
+    let dir = TempDir::new();
+    let start = |sync_every| {
+        let mut r = request(server.url(), &dir.path("out.bin"));
+        r.options.sync_every = sync_every;
+        engine().start(r)
+    };
+    let claimed = |handle: &DownloadHandle| handle.control().resume_state().unwrap().downloaded();
+
+    let handle = start(Duration::from_secs(3600));
+    running(&handle).await;
+    assert_eq!(claimed(&handle), 0);
+    // The last sync is when it stops.
+    let control = handle.control();
+    handle.pause();
+    let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
+        panic!("not paused");
+    };
+    assert!(state.downloaded() > 0);
+    assert_eq!(state.downloaded(), control.progress().downloaded);
+
+    let handle = start(Duration::from_millis(10));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while handle.control().resume_state().is_none() || claimed(&handle) == 0 {
+        assert!(Instant::now() < deadline, "never synced");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    handle.pause();
+    handle.wait().await.unwrap();
 }
 
 /// What a process that died between taking the name and moving the file

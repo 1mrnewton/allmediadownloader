@@ -68,6 +68,50 @@ impl NetError {
         }
     }
 
+    /// The link of the server that could not be reached, if that is what went
+    /// wrong: its name was not found, or no connection to it was made in time
+    /// or at all. For a proxy that could not be reached
+    /// ([`NetError::proxy_failure`]) this is the proxy's address. Of the link
+    /// only the server counts: the rest can be missing.
+    ///
+    /// `None` when somebody was there: a connection that broke off, also while
+    /// it was being made secure, one that is not secure, a server that is
+    /// silent, or an answer.
+    ///
+    /// One case looks like a server that is not there and is none: it takes the
+    /// connection and then says nothing while that is to be made secure. The
+    /// time for connecting ([`NetConfig::connect_timeout`]) covers both steps,
+    /// and the error doesn't say in which of them it ran out.
+    ///
+    /// [`NetConfig::connect_timeout`]: crate::NetConfig::connect_timeout
+    pub fn unreached(&self) -> Option<&Url> {
+        match self {
+            Self::Transport(e)
+                if e.is_connect() && tunnel_failure(e).is_none() && !is_tls_failure(e) =>
+            {
+                e.url()
+            }
+            Self::Proxy {
+                failure: ProxyFailure::Unreachable,
+                proxy,
+                source,
+            } if !source.as_ref().is_some_and(is_tls_failure) => Some(proxy),
+            _ => None,
+        }
+    }
+
+    /// The connection was refused: the machine is most likely there, but
+    /// nothing on it answers at that port. Goes with
+    /// [`NetError::unreached`].
+    pub fn is_refused_connection(&self) -> bool {
+        let e = match self {
+            Self::Transport(e) => Some(e),
+            Self::Proxy { source, .. } => source.as_ref(),
+            _ => None,
+        };
+        e.is_some_and(is_refused_connection)
+    }
+
     /// The error of a request that went through `proxy`: the proxy's failure,
     /// or the site's if the proxy did its part.
     pub(crate) fn through_proxy(e: reqwest::Error, proxy: Url) -> Self {
@@ -274,15 +318,7 @@ fn cause(e: &reqwest::Error) -> Option<String> {
     }
 
     let kind = innermost_io(e).map(io::Error::kind);
-    let cut = matches!(
-        kind,
-        Some(
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::BrokenPipe
-        )
-    );
+    let cut = kind.is_some_and(broke_off);
     let http = || chain(e).filter_map(|e| e.downcast_ref::<hyper::Error>());
     // A connection closed before the first byte of a reply has no `io::Error`
     // behind it, only hyper's own error.
@@ -340,25 +376,49 @@ fn no_connection(e: &reqwest::Error, peer: &str) -> Option<String> {
     let io = innermost_io(e)?;
     Some(match io.kind() {
         io::ErrorKind::ConnectionRefused => "connection refused".into(),
-        // TCP connects without reading, so this is the TLS handshake.
-        io::ErrorKind::UnexpectedEof => {
+        // There was a connection, so this is the TLS handshake.
+        kind if broke_off(kind) => {
             format!("the secure connection (TLS) failed: the {peer} closed the connection")
         }
         _ => format!("could not connect: {io}"),
     })
 }
 
+/// Whether a connection was made and then no secure one. Both are the same
+/// step for `reqwest`.
+fn is_tls_failure(e: &reqwest::Error) -> bool {
+    // Only what is connected can break off, so such an end is that of the
+    // handshake. A server that closes the connection without having read all
+    // of it resets it.
+    let is_cut = |io: &io::Error| broke_off(io.kind());
+    tls_failure(e, "server").is_some() || innermost_io(e).is_some_and(is_cut)
+}
+
+/// Whether this is the end of a connection that there was.
+fn broke_off(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+fn is_refused_connection(e: &reqwest::Error) -> bool {
+    innermost_io(e).is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+}
+
 /// Whether a request that failed with `e` may have failed because the server
 /// does not speak the version of HTTP it was sent with. `false` where the
 /// server was not reached, or was reached and took too long.
 pub(crate) fn may_be_the_version(e: &reqwest::Error) -> bool {
-    let refused = || innermost_io(e).is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused);
     !(e.is_builder()
         || e.is_redirect()
         || e.is_timeout()
         || e.is_dns()
         || tunnel_failure(e).is_some()
-        || refused())
+        || is_refused_connection(e))
 }
 
 /// Whether a request failed with `e` because the server said that it has none

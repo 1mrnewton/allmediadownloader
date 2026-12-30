@@ -56,6 +56,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `apps/allmedia-cli` | The `amd` command-line tool |
 | `apps/allmedia-native-host` | The small program a browser starts to hand links to the app |
 | `apps/allmedia-sign` | The maintainer's tool that signs patch files, update manifests and extractor scripts; not shipped |
+| `extensions/browser` | The extension for Chrome, Edge and Firefox: catches the videos on a page and hands links to the app. Plain JavaScript, no build step |
 | `ROADMAP.md` | Milestones and what's next |
 
 More crates arrive milestone by milestone; see [ROADMAP.md](ROADMAP.md).
@@ -70,7 +71,7 @@ cargo run --release -p allmedia-cli -- info https://example.com/big.iso
 
 Ctrl-C pauses and saves progress; run the same command again to resume.
 Options: `-o FILE`, `-d DIR`, `-f FORMAT` (which quality of a page's media, such as
-`-f 'b[res<=?720]'`), `-c CONNECTIONS`, `-l 2M` (speed limit), `-H 'Name: value'`,
+`-f 'b[res<=?720]'`), `--items 1,3-5` (which items of a list), `-c CONNECTIONS`, `-l 2M` (speed limit), `-H 'Name: value'`,
 `-v` (more in the log).
 `amd --help` lists them all.
 
@@ -81,6 +82,7 @@ cargo test --workspace                                # offline tests
 cargo test --workspace --no-fail-fast -- --ignored    # tests that need the internet
 cargo clippy --workspace --all-targets
 cargo fmt --all
+(cd extensions/browser && bun test)                   # the browser extension, needs Bun
 ```
 
 A plain `cargo run` uses your real data and Downloads folders. To try a build

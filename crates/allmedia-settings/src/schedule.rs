@@ -208,7 +208,9 @@ pub struct Slot {
     pub start: Time,
     /// When it is over: the first minute that is not in it.
     pub stop: Time,
-    /// The speed limit in KB/s. `None` is no limit.
+    /// The speed limit in KB/s. `None` is no limit of its own.
+    ///
+    /// The general limit goes on counting beside it: see [`slower`].
     pub limit: Option<u32>,
 }
 
@@ -294,6 +296,16 @@ pub fn next_change(slots: &[Slot], now: Moment) -> Option<Duration> {
     Some(Duration::from_secs(seconds.into()))
 }
 
+/// The limit in force where there are two, such as that of a row and the
+/// general one for all downloads: the smaller of those that are on. `None`
+/// is no limit.
+pub fn slower(one: Option<u64>, other: Option<u64>) -> Option<u64> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.min(other)),
+        (one, other) => one.or(other),
+    }
+}
+
 /// The first two slots that overlap and say different things about the speed,
 /// so that the user can be told which of them counts.
 pub fn clash(slots: &[Slot]) -> Option<(usize, usize)> {
@@ -360,6 +372,19 @@ mod tests {
                 (first..=if last < first { last + 7 } else { last }).collect::<Vec<_>>()
             });
             assert_eq!(Days::of(days), Days(set), "{summary}");
+        }
+    }
+
+    #[test]
+    fn of_two_limits_the_smaller_counts() {
+        for (one, other, both) in [
+            (None, None, None),
+            (Some(5), None, Some(5)),
+            (Some(5), Some(9), Some(5)),
+            (Some(5), Some(5), Some(5)),
+        ] {
+            assert_eq!(slower(one, other), both);
+            assert_eq!(slower(other, one), both);
         }
     }
 

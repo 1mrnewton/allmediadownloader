@@ -1,6 +1,9 @@
 //! Small helpers most extractors need.
 
-use allmedia_net::header::{self, HeaderMap};
+use allmedia_net::{
+    disposition_names,
+    header::{self, HeaderMap},
+};
 use allmedia_types::{Format, FormatKind, Headers, MediaInfo, Protocol, Thumbnail};
 use serde_json::Value;
 use url::Url;
@@ -166,71 +169,11 @@ pub fn percent_decode(s: &str) -> String {
         .into_owned()
 }
 
-/// The file name in a `Content-Disposition` header. `filename*=UTF-8''...`
-/// wins over `filename="..."`, which can't carry every character; some servers
-/// put raw UTF-8 there all the same.
+/// The file name in a `Content-Disposition` header: the better one, if it has
+/// two. As the server wrote it, so it may hold characters that no file name
+/// can have.
 pub fn name_from_disposition(header: &[u8]) -> Option<String> {
-    let header = String::from_utf8_lossy(header);
-    let mut plain = None;
-    for param in header_params(&header) {
-        let Some((key, value)) = param.split_once('=') else {
-            continue;
-        };
-        let value = unquote(value.trim());
-        match key.trim().to_ascii_lowercase().as_str() {
-            "filename*" => {
-                let mut parts = value.splitn(3, '\'');
-                if let (Some(charset), Some(_language), Some(name)) =
-                    (parts.next(), parts.next(), parts.next())
-                    && charset.eq_ignore_ascii_case("utf-8")
-                    && !name.is_empty()
-                {
-                    return Some(percent_decode(name));
-                }
-            }
-            "filename" => plain = Some(value),
-            _ => {}
-        }
-    }
-    plain.filter(|name| !name.is_empty())
-}
-
-/// The `;`-separated parts of a header value; a `;` in quotes doesn't split.
-fn header_params(value: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut quoted, mut escaped) = (0, false, false);
-    for (i, c) in value.char_indices() {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            ';' if !quoted => {
-                out.push(&value[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(&value[start..]);
-    out
-}
-
-/// A header value without the quotes around it, if it has them. The closing
-/// one may be missing.
-fn unquote(value: &str) -> String {
-    let Some(inner) = value.strip_prefix('"') else {
-        return value.to_owned();
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => break,
-            '\\' => out.extend(chars.next()),
-            _ => out.push(c),
-        }
-    }
-    out
+    disposition_names(header).into_iter().next()
 }
 
 /// Decodes base64 in either alphabet (`+/` or `-_`), padded or not. `None` if
@@ -825,55 +768,16 @@ mod tests {
         }
     }
 
+    /// What the reader itself can do is tested where it is, in allmedia-net.
     #[test]
     fn names_in_headers() {
-        for (header, want) in [
-            ("attachment; filename=\"spam.txt\"", Some("spam.txt")),
-            ("attachment; filename=plain.bin", Some("plain.bin")),
-            ("attachment; FileName=a.zip; x=y", Some("a.zip")),
-            ("attachment; filename=\"a; b.zip\"", Some("a; b.zip")),
-            (
-                "attachment; filename=\"a; \\\"b\\\".zip\"",
-                Some("a; \"b\".zip"),
-            ),
-            ("attachment; filename=\"Übung 1.pdf\"", Some("Übung 1.pdf")),
-            // The quotes don't close.
-            ("attachment; filename=\"a b.zip", Some("a b.zip")),
-            // The encoded name is the exact one, wherever it stands.
-            (
-                "attachment; filename=\"caf?.txt\"; filename*=UTF-8''caf%C3%A9%20+1.txt",
-                Some("café +1.txt"),
-            ),
-            (
-                "attachment;filename*=utf-8''C%2Emp4;filename=\"D.mp4\"",
-                Some("C.mp4"),
-            ),
-            ("attachment; filename*=UTF-8'de'a%27b.txt", Some("a'b.txt")),
-            (
-                "attachment; filename*=\"UTF-8''a%20b.deb\"",
-                Some("a b.deb"),
-            ),
-            // An encoded name that can't be read doesn't cost the plain one.
-            (
-                "attachment; filename*=latin1''x%E9; filename=\"x.txt\"",
-                Some("x.txt"),
-            ),
-            (
-                "attachment; filename*=UTF-8''; filename=\"x.txt\"",
-                Some("x.txt"),
-            ),
-            ("attachment; filename*=x.txt", None),
-            ("attachment; filename=\"\"", None),
-            ("attachment", None),
-            ("inline", None),
-            ("", None),
-        ] {
-            let got = name_from_disposition(header.as_bytes());
-            assert_eq!(got.as_deref(), want, "{header}");
-        }
-        // Bytes that aren't UTF-8 don't cost the encoded name.
-        let header = b"attachment; filename=\"\xDCbung.pdf\"; filename*=UTF-8''%C3%9Cbung.pdf";
-        assert_eq!(name_from_disposition(header).as_deref(), Some("Übung.pdf"));
+        let got = |header: &[u8]| name_from_disposition(header);
+        let both = b"attachment; filename=\"caf?.txt\"; filename*=UTF-8''caf%C3%A9.txt";
+        assert_eq!(got(both).as_deref(), Some("café.txt"));
+        let latin1 = b"attachment; filename=\"\xDCbung; 1.pdf\"";
+        assert_eq!(got(latin1).as_deref(), Some("Übung; 1.pdf"));
+        assert_eq!(got(b"attachment; filename=\"\""), None);
+        assert_eq!(got(b"inline"), None);
     }
 
     #[test]

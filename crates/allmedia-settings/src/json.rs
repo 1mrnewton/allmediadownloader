@@ -86,7 +86,8 @@ impl Settings {
     ///   the wrong value.
     /// - A field with an unknown name is kept as it is and written again.
     ///   That goes for the fields of the settings, not for more facts within
-    ///   a category or a row of the schedule.
+    ///   a category, a row of the schedule or a speed limit
+    ///   (`limit_download`, `limit_upload`).
     /// - What is no JSON object, or longer than [`Settings::MAX_BYTES`], is
     ///   [`Problem::Unreadable`].
     pub fn from_json(json: impl AsRef<[u8]>) -> (Self, Vec<Problem>) {

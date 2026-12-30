@@ -6,12 +6,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use allmedia_extract::types::{MediaInfo, Playlist, PlaylistEntry};
+use allmedia_extract::types::{LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry};
 use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord};
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, Failure, FailureFacts, FailureKind, media::Facts, meta::JobMeta};
+use crate::{
+    CoreError, Failure, FailureFacts, FailureKind, caught::of_item, media::Facts, meta::JobMeta,
+};
 
 /// How many lists deep a link is followed: the list behind it, the lists in
 /// that, and the lists in those.
@@ -47,34 +49,113 @@ pub(crate) struct Item {
     pub(crate) id: String,
     /// Its place in the list, counted from 0.
     pub(crate) index: usize,
-    /// How many entries the list had, if the id does not tell which of them
+    /// How many items the list had, if the id does not tell which of them
     /// this is: it was empty, or on several. `None` where it does.
     #[serde(default)]
     pub(crate) unclear_among: Option<usize>,
+    /// Whether the two count the items that could not be had, as
+    /// [`LeftOut::index`] does. Those of older versions do not, nor do they
+    /// tell whether there were any.
+    #[serde(default)]
+    pub(crate) counts_left_out: bool,
 }
 
 impl Item {
+    /// The entry at `index` of `list`, to be found there again. `None` for
+    /// one with a link of its own.
+    pub(crate) fn at(list: &Playlist, index: usize) -> Option<Self> {
+        let PlaylistEntry::Media(info) = list.entries.get(index)? else {
+            return None;
+        };
+        let is_same = |entry: &&PlaylistEntry| matches!(entry, PlaylistEntry::Media(other) if other.id == info.id);
+        let had = list.entries.iter().filter(is_same).count();
+        let not = list.left_out.iter().filter(|item| item.id == info.id);
+        let is_clear = !info.id.is_empty() && had + not.count() == 1;
+        let whole = list.entries.len() + list.left_out.len();
+        Some(Self {
+            id: info.id.clone(),
+            index: *places(list.entries.len(), &list.left_out).get(index)?,
+            unclear_among: (!is_clear).then_some(whole),
+            counts_left_out: true,
+        })
+    }
+
     /// The item as the page has it now; `entries` are those of its list, or
-    /// the one media that is left. Something else is never taken for it.
+    /// the one media that is left, and `left_out` what could not be had of
+    /// it. Something else is never taken for it.
     ///
     /// An id that was the item's alone finds it wherever it is now. Any
     /// other says nothing, so the place has to, and it can only while the
     /// list is as long as it was: when an entry goes, those behind it move
     /// up, and the last one with the id need not be this one.
-    pub(crate) fn take_from(&self, mut entries: Vec<PlaylistEntry>) -> Option<Box<MediaInfo>> {
+    pub(crate) fn find(
+        &self,
+        mut entries: Vec<PlaylistEntry>,
+        left_out: &[LeftOut],
+    ) -> Result<Box<MediaInfo>, Failure> {
         let is_it = |entry: &PlaylistEntry| matches!(entry, PlaylistEntry::Media(info) if info.id == self.id);
-        let mut same = (0..entries.len()).filter(|index| is_it(&entries[*index]));
-        let at = match (self.unclear_among, same.next(), same.next()) {
-            (None, Some(only), None) => only,
-            (Some(count), ..) if count != entries.len() => return None,
-            _ if entries.get(self.index).is_some_and(is_it) => self.index,
-            _ => return None,
+        let places = places(entries.len(), left_out);
+        let had = places.iter().zip(&entries);
+        let had = had.filter(|(_, entry)| is_it(entry));
+        let had = had.map(|(place, _)| *place);
+        let not = left_out.iter().filter(|item| item.id == self.id);
+        // Where in the whole list something has its id.
+        let same: Vec<usize> = had.chain(not.map(|item| item.index)).collect();
+
+        let is_as_long = self
+            .unclear_among
+            .is_none_or(|count| count == entries.len() + left_out.len());
+        let place = match (self.unclear_among, &same[..]) {
+            (None, [only]) => Some(*only),
+            _ if !is_as_long => None,
+            // Nobody can tell what was at that place in the whole list.
+            _ if !self.counts_left_out && !left_out.is_empty() => None,
+            _ => Some(self.index).filter(|place| same.contains(place)),
         };
+        let place = place.ok_or_else(item_gone)?;
+        if let Some(why) = left_out.iter().find(|item| item.index == place) {
+            return Err(not_had(why));
+        }
+        let at = places.binary_search(&place).map_err(|_| item_gone())?;
         match entries.swap_remove(at) {
-            PlaylistEntry::Media(info) => Some(info),
-            PlaylistEntry::Url { .. } => None,
+            PlaylistEntry::Media(info) => Ok(info),
+            PlaylistEntry::Url { .. } => Err(item_gone()),
         }
     }
+}
+
+/// The place in the whole list of each of the `entries` that could be had.
+fn places(entries: usize, left_out: &[LeftOut]) -> Vec<usize> {
+    let taken: HashSet<usize> = left_out.iter().map(|item| item.index).collect();
+    let free = (0..).filter(|place| !taken.contains(place));
+    free.take(entries).collect()
+}
+
+/// The failure of a job whose [`Item`] is still in its list, but could not be
+/// had this time.
+fn not_had(item: &LeftOut) -> Failure {
+    let kind = match item.reason {
+        LeftOutReason::Protected => FailureKind::Drm,
+        LeftOutReason::NoAnswer => FailureKind::Network,
+        LeftOutReason::ServerError => FailureKind::Server,
+        LeftOutReason::Refused => FailureKind::Refused,
+        LeftOutReason::Gone => FailureKind::NotFound,
+        _ => FailureKind::Other,
+    };
+    Failure::new(kind, &item.message)
+}
+
+/// Why none of the items of `list` could be had. `None` if one could, or if
+/// there are none. That one is protected says more than what became of the
+/// others.
+pub(crate) fn none_had(list: &Playlist) -> Option<Failure> {
+    if !list.entries.is_empty() {
+        return None;
+    }
+    let is_protected = |item: &&LeftOut| item.reason == LeftOutReason::Protected;
+    let mut items = list.left_out.iter();
+    let why = items.clone().find(is_protected).or_else(|| items.next())?;
+    Some(not_had(why))
 }
 
 /// The failure of a job whose [`Item`] is not behind its link any more.
@@ -190,7 +271,8 @@ pub(crate) fn may_expand(
 /// `list` or for the `chosen` ones.
 ///
 /// They have its folder, connections and format selector, and its time, so
-/// that they stand in its place after a restart too ([`order_key`]). Its
+/// that they stand in its place after a restart too ([`order_key`]). If the
+/// user started it whatever the time is, that goes for them as well. Its
 /// headers go only where the link they came with leads: to entries on the
 /// same origin. The user's filename can only be that of a single file.
 pub(crate) fn children(
@@ -215,6 +297,11 @@ pub(crate) fn children(
             *with_id.entry(&info.id).or_default() += 1;
         }
     }
+    for item in &list.left_out {
+        *with_id.entry(&item.id).or_default() += 1;
+    }
+    let places = places(list.entries.len(), &list.left_out);
+    let whole = list.entries.len() + list.left_out.len();
 
     let entries = list.entries.iter().enumerate();
     let taken = entries.filter(|(index, _)| is_chosen(index));
@@ -223,6 +310,8 @@ pub(crate) fn children(
         path.push(index);
         let mut child = JobMeta {
             selector: meta.selector.clone(),
+            sort_in: meta.sort_in.clone(),
+            any_time: meta.is_free_of_times(),
             member: Some(Member {
                 parent: rec.id,
                 siblings,
@@ -240,9 +329,11 @@ pub(crate) fn children(
                 let is_clear = !info.id.is_empty() && with_id[info.id.as_str()] == 1;
                 child.item = Some(Item {
                     id: info.id.clone(),
-                    index,
-                    unclear_among: (!is_clear).then_some(list.entries.len()),
+                    index: places[index],
+                    unclear_among: (!is_clear).then_some(whole),
+                    counts_left_out: true,
                 });
+                child.caught = of_item(meta);
                 let facts = Facts::of(info);
                 child.title = facts.title;
                 child.site = Some(facts.site);
@@ -356,8 +447,142 @@ mod tests {
         let new = children(&rec, &JobMeta::default(), &list(then.to_vec()), None);
         let items = new.into_iter().filter_map(|(_, meta)| meta.item);
         items
-            .map(|item| item.take_from(now.to_vec()).map(|info| info.title))
+            .map(|item| item.find(now.to_vec(), &[]).ok().map(|info| info.title))
             .collect()
+    }
+
+    /// The title that the item with this id, or else at this place among
+    /// `count`, has in `now`, or what it fails with.
+    fn found_or_why(
+        id: &str,
+        place: Option<(usize, usize)>,
+        now: Vec<PlaylistEntry>,
+        left_out: &[LeftOut],
+    ) -> Result<String, FailureKind> {
+        let item = Item {
+            id: id.into(),
+            index: place.map_or(7, |(index, _)| index),
+            unclear_among: place.map(|(_, count)| count),
+            counts_left_out: true,
+        };
+        let found = item.find(now, left_out);
+        found.map(|info| info.title).map_err(|e| e.kind)
+    }
+
+    #[test]
+    fn an_item_that_was_left_out_says_why() {
+        let now = || vec![info("a", "A"), info("c", "C")];
+        for (reason, kind) in [
+            (LeftOutReason::Protected, FailureKind::Drm),
+            (LeftOutReason::NoAnswer, FailureKind::Network),
+            (LeftOutReason::ServerError, FailureKind::Server),
+            (LeftOutReason::Refused, FailureKind::Refused),
+            (LeftOutReason::Gone, FailureKind::NotFound),
+            (LeftOutReason::Other, FailureKind::Other),
+        ] {
+            let out = [LeftOut::new("b", 1, reason, "the words for it")];
+            assert_eq!(found_or_why("b", None, now(), &out), Err(kind));
+            assert_eq!(found_or_why("a", None, now(), &out), Ok("A".into()));
+            let gone = Err(FailureKind::NotFound);
+            assert_eq!(found_or_why("d", None, now(), &out), gone);
+            assert_eq!(not_had(&out[0]).message, "the words for it");
+        }
+    }
+
+    #[test]
+    fn an_item_without_an_id_of_its_own_is_left_out_by_its_place() {
+        let now = || vec![info("p", "one"), info("p", "three")];
+        let out = [LeftOut::new("p", 1, LeftOutReason::Refused, "no")];
+        let of_three = |place| found_or_why("p", Some((place, 3)), now(), &out);
+        assert_eq!(of_three(0), Ok("one".into()));
+        assert_eq!(of_three(1), Err(FailureKind::Refused));
+        assert_eq!(of_three(2), Ok("three".into()));
+        // The list had another length: which is which, nobody can tell.
+        for place in 0..4 {
+            let found = found_or_why("p", Some((place, 4)), now(), &out);
+            assert_eq!(found, Err(FailureKind::NotFound), "{place}");
+        }
+    }
+
+    /// Something is left out in both looks at a list of four, and not the
+    /// same: what could be had is as many each time, and not the same.
+    #[test]
+    fn what_was_left_out_at_first_counts_too() {
+        let titles = ["one", "two", "three", "four"];
+        for id in ["p", ""] {
+            let look = |without: usize| {
+                let mut all = titles.map(|title| info(id, title)).to_vec();
+                all.remove(without);
+                let out = LeftOut::new(id, without, LeftOutReason::NoAnswer, "no");
+                Playlist {
+                    left_out: vec![out],
+                    ..list(all)
+                }
+            };
+            let rec = JobRecord::new("https://site.example/p", "/d");
+            for first in 0..4 {
+                let new = children(&rec, &JobMeta::default(), &look(first), None);
+                let items: Vec<Item> = new.into_iter().filter_map(|(_, meta)| meta.item).collect();
+                let then = (0..4).filter(|place| *place != first);
+                for (item, place) in items.iter().zip(then) {
+                    for next in 0..4 {
+                        let now = look(next);
+                        let found = item.find(now.entries, &now.left_out);
+                        let found = found.map(|info| info.title).map_err(|e| e.kind);
+                        let wanted = match place == next {
+                            true => Err(FailureKind::Network),
+                            false => Ok(titles[place].to_owned()),
+                        };
+                        assert_eq!(found, wanted, "{id:?}: {first}, {next}, {place}");
+                    }
+                    let all = titles.map(|title| info(id, title)).to_vec();
+                    assert_eq!(item.find(all, &[]).unwrap().title, titles[place]);
+                    // One is gone for good, or is only not told of.
+                    let now = look(first).entries;
+                    assert_eq!(item.find(now, &[]).unwrap_err().kind, FailureKind::NotFound);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_that_is_shared_with_one_left_out_is_no_id_of_its_own() {
+        let out = vec![LeftOut::new("p", 0, LeftOutReason::NoAnswer, "no")];
+        let first = Playlist {
+            left_out: out.clone(),
+            ..list(vec![info("p", "two")])
+        };
+        let rec = JobRecord::new("https://site.example/p", "/d");
+        let new = children(&rec, &JobMeta::default(), &first, None);
+        let item = new[0].1.item.clone().unwrap();
+        assert_eq!((item.index, item.unclear_among), (1, Some(2)));
+        let both = vec![info("p", "one"), info("p", "two")];
+        assert_eq!(item.find(both, &[]).unwrap().title, "two");
+        let other = item.find(vec![info("p", "one")], &[]).unwrap_err();
+        assert_eq!(other.kind, FailureKind::NotFound);
+    }
+
+    /// Its place and the length are without what was left out, if anything
+    /// was: it did not say.
+    #[test]
+    fn an_item_of_an_older_version_does_not_go_by_a_place_it_cannot_know() {
+        let old = r#"{"id":"p","index":1,"unclear_among":2}"#;
+        let item: Item = serde_json::from_str(old).unwrap();
+        let now = || vec![info("p", "one"), info("p", "two")];
+        assert_eq!(item.find(now(), &[]).unwrap().title, "two");
+        for place in 0..3 {
+            let out = [LeftOut::new("p", place, LeftOutReason::NoAnswer, "no")];
+            let why = item.find(now(), &out).unwrap_err();
+            assert_eq!(why.kind, FailureKind::NotFound, "{place}");
+            let why = item.find(now()[..1].to_vec(), &out).unwrap_err();
+            assert_eq!(why.kind, FailureKind::NotFound, "{place}");
+        }
+        // Its own id is enough.
+        let old = r#"{"id":"b","index":1}"#;
+        let item: Item = serde_json::from_str(old).unwrap();
+        let out = [LeftOut::new("p", 0, LeftOutReason::NoAnswer, "no")];
+        let now = vec![info("a", "A"), info("b", "B")];
+        assert_eq!(item.find(now, &out).unwrap().title, "B");
     }
 
     #[test]

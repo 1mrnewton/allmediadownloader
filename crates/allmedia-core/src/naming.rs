@@ -34,6 +34,14 @@ pub(crate) struct Place {
     pub(crate) replace: bool,
 }
 
+/// The first of `names` that is good for a file, made safe.
+pub(crate) fn first_good(names: impl IntoIterator<Item = String>) -> String {
+    (names.into_iter())
+        .map(|name| sanitize_filename(&name))
+        .find(|name| !name.is_empty())
+        .unwrap_or_else(|| "download".into())
+}
+
 /// Reserves `dir/name`, or `dir/name (1).ext`, `(2)`, … if that is taken: by
 /// a file, by a download that is under way, or by another job (`taken`).
 ///
@@ -138,6 +146,13 @@ fn without_number(name: &str) -> Option<String> {
     let (stem, number) = stem.strip_suffix(')')?.rsplit_once(" (")?;
     let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
     (is_number && !stem.is_empty()).then(|| format!("{stem}{ext}"))
+}
+
+/// What a file named after `title` is called, without its extension. A title
+/// can end in a dot or in several, and the extension brings one of its own.
+/// Empty if the title has nothing that a filename can hold.
+pub(crate) fn stem_from_title(title: &str) -> String {
+    sanitize_filename(title)
 }
 
 /// Something readable for a job whose filename isn't known yet: the last
@@ -271,6 +286,23 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("gone"), dir.join("a.zip")).unwrap();
         let got = reserve_dest(dir, "a.zip", &[], false).unwrap();
         assert_eq!(got.dest, dir.join("a (1).zip"));
+    }
+
+    #[test]
+    fn a_title_leaves_the_dot_to_the_extension() {
+        for (title, stem) in [
+            ("That small heart attack.", "That small heart attack"),
+            ("Wait...", "Wait"),
+            (" Wait . . ", "Wait"),
+            // The dot is behind a mark that isn't seen and that no name keeps.
+            ("Wait.\u{200F}", "Wait"),
+            ("Mr. Smith, vol. 2", "Mr. Smith, vol. 2"),
+            ("Version 1.0", "Version 1.0"),
+            ("...", ""),
+            ("", ""),
+        ] {
+            assert_eq!(stem_from_title(title), stem, "{title:?}");
+        }
     }
 
     #[test]

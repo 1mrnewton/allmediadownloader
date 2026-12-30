@@ -16,6 +16,7 @@ use crate::{format, view::error_text};
 const NOT_A_LINK: &str = "This isn’t a link. Links start with http:// or https://";
 const NO_MAGNETS: &str = "Magnet links can’t be downloaded yet.";
 const NO_FTP: &str = "FTP links can’t be downloaded yet.";
+const NOT_ADDED: &str = "The app couldn’t add this link.";
 const DAMAGED_LINK: &str = "This link has a mistake in it. Copy it again.";
 
 /// Why the core did not take a text for a link. It has one error for all of
@@ -27,6 +28,15 @@ pub(crate) fn reason(text: &str) -> &'static str {
         // It begins as a link does and goes wrong after that.
         "http" | "https" => DAMAGED_LINK,
         _ => NOT_A_LINK,
+    }
+}
+
+/// Why the core has not added one of several links, for the process it came
+/// from. Has nothing of the link in it.
+pub(crate) fn why(text: &str, error: &CoreError) -> &'static str {
+    match is_about_the_link(error) {
+        true => reason(text),
+        false => NOT_ADDED,
     }
 }
 
@@ -59,6 +69,9 @@ pub(crate) struct Refused {
     /// The links it did not take, in the order they were given. They may be
     /// anything, a password too.
     texts: Vec<String>,
+    /// How many links were too broken to be handed to this process. Nothing
+    /// is known of them but that.
+    left_out: usize,
     /// How many links there were.
     of: usize,
 }
@@ -71,7 +84,34 @@ impl Refused {
         // A list that can't be saved matters more than a link that is none.
         let worst = errors.iter().position(|e| !is_about_the_link(e));
         let why = errors.into_iter().nth(worst.unwrap_or(0))?;
-        Some(Self { why, texts, of })
+        Some(Self {
+            why,
+            texts,
+            left_out: 0,
+            of,
+        })
+    }
+
+    /// The same with `left_out` links more that never got here. The reason of
+    /// the others comes first: there is more to say of them.
+    pub(crate) fn and_left_out(refused: Option<Self>, left_out: usize, of: usize) -> Option<Self> {
+        let refused = refused.or_else(|| {
+            (left_out > 0).then(|| Self {
+                why: CoreError::InvalidUrl(String::new()),
+                texts: Vec::new(),
+                left_out,
+                of,
+            })
+        })?;
+        Some(Self {
+            left_out,
+            of,
+            ..refused
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.texts.len() + self.left_out
     }
 
     pub(crate) fn texts(&self) -> &[String] {
@@ -79,12 +119,13 @@ impl Refused {
     }
 
     pub(crate) fn is_all(&self) -> bool {
-        self.texts.len() == self.of
+        self.count() == self.of
     }
 
     /// Why the first one was not added, if that is for its own fault.
     pub(crate) fn fault(&self) -> Option<&'static str> {
-        is_about_the_link(&self.why).then(|| reason(self.texts.first().map_or("", String::as_str)))
+        let first = || self.texts.first().map_or(DAMAGED_LINK, |text| reason(text));
+        is_about_the_link(&self.why).then(first)
     }
 
     /// One reason for all of them.
@@ -105,7 +146,7 @@ impl Refused {
 
     /// In a toast, where they can't be seen.
     pub(crate) fn toast(&self) -> String {
-        let what = not_added(self.texts.len(), self.of);
+        let what = not_added(self.count(), self.of);
         format!("{what}. {}", self.reason())
     }
 
@@ -113,7 +154,7 @@ impl Refused {
     /// and that may be the beginning of a password. So the line is built from
     /// this file's words alone.
     pub(crate) fn log_line(&self) -> String {
-        let (count, of) = (self.texts.len(), self.of);
+        let (count, of) = (self.count(), self.of);
         let why = match &self.why {
             CoreError::InvalidUrl(_) => "invalid link".to_owned(),
             CoreError::UnsupportedLink { .. } => "unsupported link".to_owned(),
@@ -219,6 +260,35 @@ mod tests {
     }
 
     #[test]
+    fn links_that_never_got_here_are_counted_with_the_others() {
+        let with = |texts: &[&str], left_out, of| {
+            let others = (!texts.is_empty()).then(|| refused(texts, of - left_out));
+            Refused::and_left_out(others, left_out, of).unwrap()
+        };
+        for (refused, all, said) in [
+            (with(&[], 1, 3), false, "1 of 3 links wasn’t added. "),
+            (
+                with(&["https://"], 2, 4),
+                false,
+                "3 of 4 links weren’t added. ",
+            ),
+            (with(&["https://"], 1, 2), true, "2 links weren’t added. "),
+        ] {
+            assert_eq!(refused.is_all(), all);
+            assert_eq!(refused.toast(), format!("{said}{DAMAGED_LINK}"));
+        }
+        assert_eq!(
+            with(&[], 1, 3).log_line(),
+            "1 of 3 links not added: invalid link (scheme of the first: other)"
+        );
+        assert_eq!(
+            with(&[MAGNET], 1, 3).toast(),
+            format!("2 of 3 links weren’t added. {NO_MAGNETS}")
+        );
+        assert!(Refused::and_left_out(None, 0, 3).is_none());
+    }
+
+    #[test]
     fn a_core_that_cannot_add_matters_more_than_a_bad_link() {
         let errors = vec![
             (MAGNET.to_owned(), CoreError::InvalidUrl(MAGNET.to_owned())),
@@ -274,7 +344,7 @@ mod tests {
             ("hunter2", "other"),
             ("", "other"),
         ];
-        let core = Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts");
+        let core = Core::start(CoreConfig::new(crate::testing::room())).expect("the core starts");
         for (text, scheme) in texts {
             // The core's real refusal, and one that repeats all of the text.
             // It takes some of these for a link, so nothing may start.

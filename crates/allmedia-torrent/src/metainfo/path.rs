@@ -203,6 +203,11 @@ fn sets_direction(character: char) -> bool {
 
 /// True for the names Windows gives to devices, with or without an extension
 /// and in any letter case.
+///
+/// `is_device_name` in `allmedia-engine` (`probe.rs`) has the same rule, for
+/// the names of all other downloads. This crate does without the engine, so a
+/// change here has to be made there as well, and in the list of names that the
+/// tests of both have.
 fn is_device_name(name: &str) -> bool {
     const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
@@ -212,7 +217,7 @@ fn is_device_name(name: &str) -> bool {
     {
         return true;
     }
-    // COM1 to COM9 and LPT1 to LPT9, the digit also as a superscript.
+    // COM and LPT with one digit, which may be a superscript.
     let Some((port, number)) = stem.split_at_checked(3) else {
         return false;
     };
@@ -573,22 +578,39 @@ mod tests {
         assert_eq!(safe_part(".."), "__");
     }
 
+    /// Names that Windows gives to devices. The tests of `allmedia-engine` (`probe.rs`)
+    /// hold the same list, because the rule is written there once more.
+    const DEVICES: [&str; 30] = [
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+        "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4",
+        "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+    ];
+
+    /// Names that are close to those, and ordinary. The same list as there,
+    /// too.
+    const ORDINARY: [&str; 14] = [
+        "CONSOLE", "CON1", "CONIN", "CONOUT", "null", "COM", "COM10", "COM⁴", "COM¹²", "LPT",
+        "LPTA", "my.nul", "_CON", "a CON",
+    ];
+
     #[test]
     fn device_names_get_a_prefix() {
-        assert_eq!(safe_part("CON"), "_CON");
-        assert_eq!(safe_part("nul"), "_nul");
-        assert_eq!(safe_part("NUL.txt"), "_NUL.txt");
-        assert_eq!(safe_part("aux.tar.gz"), "_aux.tar.gz");
-        assert_eq!(safe_part("com1"), "_com1");
-        assert_eq!(safe_part("LPT9.log"), "_LPT9.log");
-        assert_eq!(safe_part("COM¹"), "_COM¹");
-        assert_eq!(safe_part("PRN .txt"), "_PRN .txt");
-        assert_eq!(safe_part("conout$"), "_conout$");
-        // Close, but ordinary names.
-        assert_eq!(safe_part("CONSOLE"), "CONSOLE");
-        assert_eq!(safe_part("COM"), "COM");
-        assert_eq!(safe_part("null"), "null");
-        assert_eq!(safe_part("my.nul"), "my.nul");
+        for name in DEVICES {
+            for name in [
+                name.to_owned(),
+                name.to_lowercase(),
+                format!("{name}.txt"),
+                format!("{name}.tar.gz"),
+                format!("{name} .txt"),
+            ] {
+                assert_eq!(safe_part(&name), format!("_{name}"));
+            }
+        }
+        for name in ORDINARY {
+            for name in [name.to_owned(), format!("{name}.txt")] {
+                assert_eq!(safe_part(&name), name);
+            }
+        }
     }
 
     fn parts(path: &str) -> Vec<String> {
