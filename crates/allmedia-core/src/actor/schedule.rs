@@ -65,9 +65,10 @@ impl Left {
         }
         let part = part_path(dest);
         // Another disk is in its place, or none. If it is back already, under
-        // another number, the job's own file tells.
+        // another number, the job's own file tells. And if its own disk is
+        // there under the other, that one was away before, and is back.
         let has_moved = home.is_some_and(|home| !home.is_still(dest));
-        if has_moved && !entry.has_made(&part) && !entry.was_in_stand_in() {
+        if has_moved && !entry.has_made(&part) && entry.has_its_disk(dest) != Some(true) {
             return left(OnDisk::Away, true);
         }
         let is_ours = match data {
@@ -77,7 +78,7 @@ impl Left {
                 is_own_part(entry.meta.part, saved.as_ref(), &part) && !entry.meta.released
             }
         };
-        // The run has not got to the folder. That there is one says nothing
+        // The run has not got to the folder: that there is one says nothing
         // about the disk.
         let is_elsewhere = home.is_none() && entry.is_elsewhere(dest);
         let is_lost = match (&saved, data) {
@@ -517,8 +518,6 @@ impl Actor {
             }
         };
 
-        let home = HomeId::of(&place.dest, self.has_stand_in(&place.dest));
-
         let entry = self.jobs.get_mut(&id)?;
         let name = place.dest.file_name();
         entry.rec.filename = Some(name.unwrap_or_default().to_string_lossy().into_owned());
@@ -529,7 +528,7 @@ impl Actor {
         entry.meta.released = false;
         entry.meta.away = false;
         entry.meta.part = FileId::at(&part_path(&place.dest));
-        entry.meta.home = home;
+        entry.meta.home = HomeId::of(&place.dest);
         entry.home = Home::of(&place.dest);
         entry.meta.found_name = None;
         if total.is_some() {
@@ -644,18 +643,6 @@ impl Actor {
             Ok(place) => Ok((wanted, place)),
             Err(e) => Err(failed(&part_path(&wanted), &e)),
         }
-    }
-
-    /// Whether the folder of `dest` is only in the place of one that another
-    /// job waits for.
-    fn has_stand_in(&self, dest: &Path) -> bool {
-        let folder = dest.parent();
-        let is_beside = |other: &&Path| *other != dest && other.parent() == folder;
-        self.jobs.values().any(|entry| {
-            let is_waiting = entry.run.is_none() && entry.rec.state != JobState::Completed;
-            let other = entry.rec.dest.as_deref().filter(is_beside);
-            is_waiting && other.is_some_and(|other| entry.is_elsewhere(other))
-        })
     }
 
     /// Another place for a file whose own was taken while it was downloaded.

@@ -43,6 +43,12 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    /// Of a file that the system says nothing of.
+    const NOTHING: Self = Self {
+        created: None,
+        ino: None,
+    };
+
     /// `None` if there is no file at `path`, or it can't be looked at. A
     /// link is not followed: the app makes none.
     pub(crate) fn at(path: &Path) -> Option<Self> {
@@ -239,40 +245,33 @@ impl Home {
 /// has been away, or the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HomeId {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    folder: Option<FileId>,
+    folder: FileId,
     /// Of the top folder of its disk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    disk: Option<FileId>,
-    /// It was only in the place of the folder of another download, whose disk
-    /// was not connected. When that is, this one is out of sight for good, so
-    /// nobody is to wait for it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    stands_in: bool,
+    disk: FileId,
 }
 
 impl HomeId {
     /// Of a download whose file is to be `dest`.
-    pub(crate) fn of(dest: &Path, stands_in: bool) -> Option<Self> {
+    pub(crate) fn of(dest: &Path) -> Option<Self> {
         let folder = dest.parent()?;
         let found = std::fs::metadata(folder).ok().filter(Metadata::is_dir)?;
-        // FAT and exFAT know no time for the top folder of a disk, and say
-        // 1970 of each.
-        let id = Some(FileId::of(&found)).filter(|id| id.created != Some(0));
+        let (disk, _) = top_of_disk(&std::fs::canonicalize(folder).ok()?)?;
         Some(Self {
-            folder: id,
-            disk: top_of_disk(folder),
-            stands_in,
+            folder: FileId::of(&found),
+            disk,
         })
     }
 
     /// Whether the folder of `dest` is gone, or not the one that `home` was
-    /// saved about. `None`: there is one, and nothing is known to tell it by.
+    /// saved about. `None`: there is one, and nobody can tell.
     pub(crate) fn is_gone(home: Option<Self>, dest: &Path) -> Option<bool> {
         match std::fs::metadata(dest.parent()?) {
             Ok(found) if found.is_dir() => {
-                let id = home?.folder?;
-                Some(!id.is(FileId::of(&found)))
+                let (own, found) = (home?.folder, FileId::of(&found));
+                // FAT and exFAT know no time for the top folder of a disk, and
+                // say 1970 of each.
+                let is_nameless = own.created == Some(0) && found.created == Some(0);
+                (!is_nameless).then(|| !own.is(found))
             }
             Ok(_) => Some(true),
             // One that can't be looked at just now is not gone.
@@ -283,32 +282,34 @@ impl HomeId {
         }
     }
 
-    /// See the field.
-    pub(crate) fn stands_in(self) -> bool {
-        self.stands_in
-    }
-
-    /// Whether its disk is connected where `dest` is, whatever became of the
-    /// folder.
+    /// Whether its disk is one of those that `dest` is on, whatever became of
+    /// the folder: the disk of that, or one that has the place where another
+    /// is connected. What a download has made there is out of sight then, and
+    /// will not come back with any disk.
     pub(crate) fn has_its_disk(self, dest: &Path) -> bool {
         let there = dest.ancestors().skip(1).find(|path| path.is_dir());
-        let top = there.and_then(top_of_disk);
-        matches!((self.disk, top), (Some(own), Some(found)) if own.is(found))
+        // Links can lead to another disk.
+        let mut there = there.and_then(|path| std::fs::canonicalize(path).ok());
+        while let Some((disk, top)) = there.and_then(|path| top_of_disk(&path)) {
+            if self.disk.is(disk) {
+                return true;
+            }
+            there = top.parent().map(Path::to_owned);
+        }
+        // Not every system says anything of the top folder.
+        self.disk == FileId::NOTHING
     }
 }
 
-/// The top folder of the disk that `folder` is on.
-fn top_of_disk(folder: &Path) -> Option<FileId> {
-    // Links can lead to another disk.
-    let folder = std::fs::canonicalize(folder).ok()?;
-    let found = std::fs::metadata(&folder).ok()?;
-    let disk = disk_of(&found);
-    let above = folder.ancestors().skip(1);
-    let on_disk = above.map_while(|path| {
+/// The top folder of the disk that `folder` is on, which has no links in it.
+fn top_of_disk(folder: &Path) -> Option<(FileId, PathBuf)> {
+    let disk = disk_of(&std::fs::metadata(folder).ok()?);
+    let on_disk = folder.ancestors().map_while(|path| {
         let found = std::fs::metadata(path).ok()?;
-        (disk_of(&found) == disk).then_some(found)
+        (disk_of(&found) == disk).then(|| (FileId::of(&found), path))
     });
-    Some(FileId::of(&on_disk.last().unwrap_or(found)))
+    let (id, path) = on_disk.last()?;
+    Some((id, path.to_owned()))
 }
 
 #[cfg(unix)]
@@ -492,9 +493,9 @@ mod tests {
         let folder = folder("home-id");
         let (home, away) = (folder.join("home"), folder.join("away"));
         let dest = home.join("a");
-        assert_eq!(HomeId::of(&dest, false), None);
+        assert_eq!(HomeId::of(&dest), None);
         std::fs::create_dir(&home).unwrap();
-        let id = HomeId::of(&dest, false);
+        let id = HomeId::of(&dest);
         let has_its_disk = || id.unwrap().has_its_disk(&dest);
         std::fs::write(&dest, "some").unwrap();
         assert_eq!(HomeId::is_gone(id, &dest), Some(false));
@@ -518,11 +519,25 @@ mod tests {
         std::fs::remove_file(&home).unwrap();
         std::fs::rename(&away, &home).unwrap();
         assert_eq!(HomeId::is_gone(id, &dest), Some(false));
+        // On a disk that is not connected.
         let another = HomeId {
             disk: id.unwrap().folder,
             ..id.unwrap()
         };
         assert!(!another.has_its_disk(&dest));
+        // FAT says the same of the top of every disk.
+        let nameless = |created| {
+            let id = FileId {
+                created: Some(created),
+                ino: Some(2),
+            };
+            let home = HomeId {
+                folder: id,
+                disk: id,
+            };
+            HomeId::is_gone(Some(home), &dest)
+        };
+        assert_eq!([0, 1].map(nameless), [Some(true); 2]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

@@ -72,6 +72,19 @@ impl Setup {
         away
     }
 
+    /// The folder is taken away while the job runs, and then that is paused.
+    /// Returns where the folder is, and how much the job had.
+    async fn goes_away(&self, id: JobId) -> (PathBuf, u64) {
+        let away = self.take_folder();
+        // It can have noticed by itself, and failed before the pause.
+        if self.core.pause(id).await.is_ok() {
+            wait_for(&self.core, id, "pause", is(JobState::Paused)).await;
+        }
+        let had = job(&self.core, id).await.details.out_of_reach.unwrap();
+        assert!(had > 0);
+        (away, had)
+    }
+
     /// In one step, because the download goes on writing.
     fn delete_folder(&self) {
         std::fs::remove_dir_all(self.take_folder()).unwrap();
@@ -423,48 +436,36 @@ async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
     }
 }
 
-/// The disk goes away after the download has stopped, or before. Until it is
-/// back no try makes a folder in its place, or uses the one that is there: the
-/// half of a file would stay on the disk for good.
+/// Until its folder is back no try makes one in the place, or uses the one that
+/// is there: the half of a file would stay where it is for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_never_starts_over_beside_the_folder_it_is_in() {
     for path in ["/file.bin", "/watch/1"] {
-        for stops_first in [true, false] {
-            let case = format!("{path}, stops first: {stops_first}");
-            let mut s = Setup::new("lost-beside").await;
-            let id = s.half_way(path).await;
-            let (away, had) = if stops_first {
-                let had = s.pauses(id).await.downloaded;
-                (s.take_folder(), had)
-            } else {
-                let away = s.take_folder();
-                s.core.pause(id).await.unwrap();
-                let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
-                (away, paused.details.out_of_reach.unwrap())
-            };
-            let_through(&s.server);
+        let mut s = Setup::new("lost-beside").await;
+        let id = s.half_way(path).await;
+        let (away, had) = s.goes_away(id).await;
+        let_through(&s.server);
+        s.stays_away(id, had).await;
+        s.restart().await;
+        std::fs::create_dir_all(s.downloads()).unwrap();
+        for _ in 0..2 {
             s.stays_away(id, had).await;
-            s.restart().await;
-            std::fs::create_dir_all(s.downloads()).unwrap();
-            for _ in 0..2 {
-                s.stays_away(id, had).await;
-            }
-            // Other downloads are free to use it.
-            let link = AddRequest::new(s.server.url_for("/v.mp4"));
-            let other = s.core.add(link).await.unwrap();
-            s.is_done(other).await;
-            assert!(!s.core.waits_for_folder(other).await.unwrap());
-
-            std::fs::remove_dir_all(s.downloads()).unwrap();
-            std::fs::rename(&away, s.downloads()).unwrap();
-            let from = s.server.state.range_log.lock().unwrap().len();
-            s.completes(id).await;
-            let asked = ranges_since(&s.server, from);
-            let goes_on = asked.iter().any(|r| range_start(r) > 0);
-            assert!(goes_on, "{case}: {asked:?}");
-            assert_eq!(s.files().len(), 1, "{case}: {:?}", s.files());
-            s.core.shutdown().await.unwrap();
         }
+        // Other downloads are free to use it.
+        let link = AddRequest::new(s.server.url_for("/v.mp4"));
+        let other = s.core.add(link).await.unwrap();
+        s.is_done(other).await;
+        assert!(!s.core.waits_for_folder(other).await.unwrap());
+
+        std::fs::remove_dir_all(s.downloads()).unwrap();
+        std::fs::rename(&away, s.downloads()).unwrap();
+        let from = s.server.state.range_log.lock().unwrap().len();
+        s.completes(id).await;
+        let asked = ranges_since(&s.server, from);
+        let goes_on = asked.iter().any(|r| range_start(r) > 0);
+        assert!(goes_on, "{path}: {asked:?}");
+        assert_eq!(s.files().len(), 1, "{path}: {:?}", s.files());
+        s.core.shutdown().await.unwrap();
     }
 }
 
@@ -476,8 +477,7 @@ async fn a_download_in_the_place_of_a_folder_that_is_away_starts_over() {
     for ends_by_itself in [true, false] {
         let mut s = Setup::new("lost-stand-in").await;
         let id = s.half_way("/file.bin").await;
-        let had = s.pauses(id).await.downloaded;
-        let away = s.take_folder();
+        let (away, had) = s.goes_away(id).await;
 
         let sound = fixture("aac.m4a").len() as u64;
         let link = AddRequest::new(s.server.url_for("/v.mp4"));
@@ -517,9 +517,8 @@ async fn a_folder_that_comes_back_without_the_file_is_a_new_start() {
     for path in ["/file.bin", "/watch/1"] {
         let s = Setup::new("lost-back-empty").await;
         let id = s.half_way(path).await;
-        let had = s.pauses(id).await.downloaded;
+        let (away, had) = s.goes_away(id).await;
         let_through(&s.server);
-        let away = s.take_folder();
         s.stays_away(id, had).await;
         for name in files_in(&away) {
             let gone = away.join(name);
@@ -599,7 +598,7 @@ async fn a_missing_folder_that_cannot_be_made_is_missing_and_not_forbidden() {
     std::fs::rename(disks.join("mine"), &away).unwrap();
     allow(&disks, 0o555);
     s.core.resume(id).await.unwrap();
-    assert_eq!(problem(id).await, Some(DiskProblem::Away));
+    assert_eq!(problem(id).await, Some(DiskProblem::MissingFolder));
     assert_eq!(job(&s.core, id).await.details.out_of_reach, Some(had));
     let new = add().await;
     assert_eq!(problem(new).await, Some(DiskProblem::MissingFolder));
@@ -789,15 +788,30 @@ impl Drop for Mounted {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "makes and mounts disk images"]
 async fn a_disk_that_goes_away_under_its_folder_costs_nothing() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        /// Before the disk goes.
+        Paused,
+        /// After it.
+        Pause,
+        Failure,
+    }
     for path in ["/file.bin", "/watch/1"] {
-        for by_pause in [true, false] {
-            let case = format!("{path}, by a pause: {by_pause}");
+        for end in [End::Paused, End::Pause, End::Failure] {
+            let case = format!("{path}, {end:?}");
             let mut s = Setup::new("lost-under-folder").await;
             let image = s.dir.join("disk.dmg");
             make_disk(&image, "APFS");
             let mounted = Mounted::new(&image, &s.downloads());
             let id = s.half_way(path).await;
-            if by_pause {
+            if end == End::Paused {
+                let had = s.pauses(id).await.downloaded;
+                drop(mounted);
+                // Nobody has found out yet.
+                assert_eq!(job(&s.core, id).await.downloaded, had, "{case}");
+                let_through(&s.server);
+                s.stays_away(id, had).await;
+            } else if end == End::Pause {
                 // It goes on, and neither writes nor saves anything until it
                 // is told to stop. So it can't notice by itself before that.
                 s.pauses(id).await;

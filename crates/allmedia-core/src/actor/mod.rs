@@ -283,13 +283,14 @@ impl Entry {
     }
 
     /// Whether what this job left at `dest`, where its file goes, is out of
-    /// reach: its folder is gone, or is another one with nothing of it.
+    /// reach: its folder is gone, or is another one with nothing of it. Unless
+    /// that was found before, only for a folder whose disk is not connected.
     ///
     /// In a folder that is still the same, somebody has deleted the file, or
     /// its disk has lost it. Then there is nothing to wait for.
     fn is_elsewhere(&self, dest: &Path) -> bool {
         let was_away = self.out_of_reach().is_some();
-        if self.was_in_stand_in() || (!was_away && self.rec.downloaded == 0) {
+        if !was_away && (self.rec.downloaded == 0 || self.has_its_disk(dest) != Some(false)) {
             return false;
         }
         let has_data = || {
@@ -302,21 +303,21 @@ impl Entry {
             && !has_data().unwrap_or(false)
     }
 
-    /// See [`HomeId::stands_in`].
-    fn was_in_stand_in(&self) -> bool {
-        self.meta.home.is_some_and(HomeId::stands_in)
+    /// Whether the disk that this job has begun on is connected where `dest`
+    /// is. `None`: nobody knows which one that was.
+    fn has_its_disk(&self, dest: &Path) -> Option<bool> {
+        self.meta.home.map(|home| home.has_its_disk(dest))
     }
 
     /// Whether a run may not begin at `dest`, because it would start over: it
-    /// would throw away what was saved, and leave the old file for good on a
-    /// disk that is only not connected.
+    /// would throw away what the user was told is only out of reach, or leave
+    /// the old file for good on a disk that is not connected.
     ///
-    /// If nothing was saved and the disk is there, neither can happen. One
-    /// that was pulled out may never have got the folder.
+    /// A disk that is there can have lost a folder that was new when it was
+    /// pulled out. If nothing was saved, that is no reason to wait.
     fn waits_for_folder(&self, dest: &Path) -> bool {
-        let has_saved = || self.rec.downloaded > 0 || self.out_of_reach() > Some(0);
-        let has_disk = || (self.meta.home).is_some_and(|home| home.has_its_disk(dest));
-        self.is_elsewhere(dest) && (has_saved() || !has_disk())
+        let had_some = self.out_of_reach() > Some(0);
+        self.is_elsewhere(dest) && (had_some || self.has_its_disk(dest) == Some(false))
     }
 
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept

@@ -300,9 +300,10 @@ pub enum DiskProblem {
     /// there is another one in its place, as where a disk is not connected.
     ///
     /// Nothing was downloaded and nothing touched. The job goes on when the
-    /// folder is back, and never starts over by itself, which would leave the
-    /// old file on its disk for good. Whoever wants that removes the job and
-    /// adds its link again.
+    /// folder is back. It doesn't start over by itself, which would leave the
+    /// old file on its disk for good: whoever wants that removes the job and
+    /// adds its link again. [`crate::CoreHandle::waits_for_folder`] tells
+    /// without a try.
     Away,
     /// Any other, also one from a newer version of the app.
     #[serde(other)]
