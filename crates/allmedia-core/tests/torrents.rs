@@ -1038,6 +1038,52 @@ async fn one_that_was_cut_off_and_left_alone_goes_on_or_goes() {
     seeder.core.shutdown().await.unwrap();
 }
 
+/// How often a piece is read for them is counted where that is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_small_files_in_one_piece_that_were_cut_off_go_on_or_go() {
+    const FILES: usize = 256;
+    let dir = temp_dir("torrent-many-cut-off");
+    let names: Vec<String> = (0..FILES).map(|at| format!("{at}")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&**name, 4096)).collect();
+    let torrent = Torrent::in_pieces(FILES * 4096, "Many", &files, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let mut config = torrent_config(&dir.join("other"));
+    let downloads = config.download_dir.clone();
+    for goes_on in [true, false] {
+        let mut slow = config.clone();
+        slow.speed_limit = Some(200 * 1024);
+        let core = tokio::task::spawn_blocking(move || Core::start(slow));
+        let core = core.await.unwrap().unwrap();
+        let magnet = torrent.magnet(seeder.address);
+        let id = core.add(AddRequest::new(magnet)).await.unwrap();
+        let there = || files_in(&downloads).len();
+        wait_until("some of the files", || there() >= FILES / 4).await;
+        drop(core);
+        config.resume_on_start = false;
+        let core = started_again(&config).await;
+        assert!(there() < FILES);
+        // Beside them, and at the place of one that is still to come or was
+        // begun.
+        let mine = [downloads.join("Many/mine"), downloads.join("Many/255")];
+        std::fs::write(&mine[0], b"mine").unwrap();
+        if goes_on {
+            core.resume(id).await.unwrap();
+            completed(&core, id).await;
+            assert_eq!(torrent.found_in(&downloads).len(), FILES);
+            removed(&core, &dir, id, true).await;
+            assert_eq!(files_in(&downloads), ["Many/mine"]);
+        } else {
+            put(&dir, &mine[1], b"mine as well");
+            removed(&core, &dir, id, true).await;
+            assert_eq!(files_in(&downloads), ["Many/255", "Many/mine"]);
+            assert_eq!(std::fs::read(&mine[1]).unwrap(), b"mine as well");
+        }
+        assert_eq!(std::fs::read(&mine[0]).unwrap(), b"mine");
+        core.shutdown().await.unwrap();
+    }
+    seeder.core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn removal_leaves_what_the_user_has_done_to_a_finished_torrent() {
     let dir = temp_dir("torrent-finished");
