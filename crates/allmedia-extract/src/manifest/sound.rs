@@ -22,6 +22,11 @@ const SAMPLING_RATES: [u32; 8] = [
     16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000,
 ];
 
+/// The bitrates that sound is usually made with, in kbit/s.
+const USUAL_KBPS: [u32; 17] = [
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 448,
+];
+
 /// How a packager names the playlists of its sound tracks: `HLS_AUDIO_128`,
 /// with the kbit/s. The DASH manifest beside them states the same rates.
 const NAMED_BY_RATE: &str = "HLS_AUDIO_";
@@ -71,12 +76,14 @@ fn codec_name(codec: &str) -> String {
 /// states it. In a link that is the number after a codec (`/mp4a/128000/`),
 /// or one with its unit in a name that says it is sound (`audio_128k.m3u8`).
 ///
-/// After a codec there may be a sampling rate as well (`/aac/48000/`). A number
-/// that is one counts only if the group is named by it too: groups are there
-/// for the qualities, and all of those mostly have one sampling rate.
+/// After a codec there may be something else as well: the id of the sound
+/// (`/mp3/123456/`), which is hardly ever a whole number of kbit/s, or its
+/// sampling rate (`/aac/48000/`). Such a number counts only if the group is
+/// named by it too: groups are there for the qualities, and all of those mostly
+/// have one sampling rate.
 pub(super) fn stated_kbps(name: Option<&str>, url: &Url, group: &str) -> Option<u32> {
     let in_group = || says_sound(group).then(|| with_unit(group)).flatten();
-    name.and_then(with_unit)
+    name.and_then(in_name)
         .or_else(|| in_link(url, group))
         .or_else(in_group)
 }
@@ -89,7 +96,8 @@ fn in_link(url: &Url, group: &str) -> Option<u32> {
             _ => return None,
         };
         let names_group = || words(group).iter().any(|(_, word)| *word == pair[1]);
-        let is_bitrate = !SAMPLING_RATES.contains(&bits) || names_group();
+        let is_usual = bits.is_multiple_of(1000) && !SAMPLING_RATES.contains(&bits);
+        let is_bitrate = is_usual || names_group();
         Some(bits / 1000).filter(|kbps| is_bitrate && RATES.contains(kbps))
     });
     let last = parts.last()?;
@@ -122,6 +130,23 @@ fn says_sound(text: &str) -> bool {
             .any(|one| word.eq_ignore_ascii_case(one))
     };
     words(text).iter().any(is_sound)
+}
+
+/// The bitrate in the name of a track. A name is made of words, and there a
+/// `k` alone can count anything: `Radio 100k FM`, `Top 100K`. So it takes the
+/// whole unit, or at the end of the name a number that sound is usually made
+/// with: `English 128k`.
+fn in_name(name: &str) -> Option<u32> {
+    let kbps = with_unit(name)?;
+    let lower = name.to_ascii_lowercase();
+    let has_unit = ["kbps", "kbit", "kb/s"]
+        .iter()
+        .any(|unit| lower.contains(unit));
+    let is_last = || {
+        let number = words(name).into_iter().rev().nth(1);
+        number.is_some_and(|(_, word)| word.parse() == Ok(kbps))
+    };
+    (has_unit || USUAL_KBPS.contains(&kbps) && is_last()).then_some(kbps)
 }
 
 /// The number of a text that has kbit/s for its unit: `128k`, `128 kbps`,
@@ -321,6 +346,48 @@ mod tests {
             ("99999999999k", None),
         ] {
             assert_eq!(with_unit(text), want, "{text}");
+        }
+    }
+
+    /// What sites and packagers write, and numbers that look like it.
+    #[test]
+    fn numbers_that_are_a_bitrate_and_numbers_that_are_not() {
+        for (name, link, group, want) in [
+            // X, Reddit in two generations, Apple.
+            (
+                "Audio",
+                "/pu/pl/mp4a/128000/t.m3u8",
+                "audio-128000",
+                Some(128),
+            ),
+            ("Audio", "/pu/pl/mp4a/64000/t.m3u8", "audio-64000", Some(64)),
+            ("Audio", "/pu/pl/mp4a/32000/t.m3u8", "audio-32000", Some(32)),
+            ("Default", "/v/HLS_AUDIO_160_K_v4.m3u8", "0", Some(160)),
+            ("Default", "/v/HLS_AUDIO_64.m3u8", "audio-1", Some(64)),
+            ("English", "/adv/a1/prog_index.m3u8", "a1", None),
+            // An id after a codec.
+            ("a", "/audio/mp3/123456/playlist.m3u8", "a", None),
+            ("a", "/music/aac/918273/index.m3u8", "a", None),
+            ("a", "/audio/mp3/1048576/p.m3u8", "a", None),
+            // The group knows better.
+            ("a", "/audio/aac/125588/p.m3u8", "aac-125588", Some(125)),
+            // Names of stations and shows.
+            ("Radio 100k FM", "/a.m3u8", "a", None),
+            ("Top 100K, live", "/a.m3u8", "a", None),
+            ("Top 100K", "/a.m3u8", "a", None),
+            ("128k Radio", "/a.m3u8", "a", None),
+            ("English 48k", "/a.m3u8", "a", None),
+            ("English 128k", "/a.m3u8", "a", Some(128)),
+            ("English (320K)", "/a.m3u8", "a", Some(320)),
+            ("128 kbps English", "/a.m3u8", "a", Some(128)),
+            ("English 100 kbit/s, live", "/a.m3u8", "a", Some(100)),
+            ("English, 192 kb/s", "/a.m3u8", "a", Some(192)),
+            // Another word may still say it.
+            ("Radio 100k FM", "/audio_96k.m3u8", "a", Some(96)),
+        ] {
+            let url = Url::parse(&format!("https://cdn.example{link}")).expect("url");
+            let got = stated_kbps(Some(name), &url, group);
+            assert_eq!(got, want, "{name}, {link}, {group}");
         }
     }
 
