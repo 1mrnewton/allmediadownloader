@@ -361,6 +361,34 @@ async fn goes_on(sandbox: &Sandbox, source: impl Fn(&Torrent) -> String) {
     seeder.stop().await;
 }
 
+/// It has so many pieces that it takes a while to see that none is there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_torrent_has_no_files_to_check() {
+    const PIECES: usize = 100_000;
+    const PIECE: usize = 16 * KIB;
+    let sandbox = Sandbox::new("torrent-new");
+    let tracker = Tracker::new().await;
+    let info = Item::dict([
+        ("length", Item::from((PIECES * PIECE) as i64)),
+        ("name", Item::from("large.bin")),
+        ("piece length", Item::from(PIECE as i64)),
+        ("pieces", Item::from(vec![7; 20 * PIECES])),
+    ]);
+    let mut bytes = b"d8:announce".to_vec();
+    bytes.extend(Item::from(&*tracker.link).encode());
+    bytes.extend(b"4:info");
+    bytes.extend(info.encode());
+    bytes.push(b'e');
+    let file = sandbox.path("a.torrent");
+    std::fs::write(&file, bytes).unwrap();
+    let (child, said) = watched(&sandbox, &["get", file.to_str().unwrap()]);
+    until("the peers", || said().contains("  0 peers\n")).await;
+    interrupt(&child);
+    assert_eq!(finish(child).code, Some(130));
+    assert!(!said().contains("checking the files"), "{}", said());
+}
+
 /// Nobody has it. The lines are for a terminal that is none.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]

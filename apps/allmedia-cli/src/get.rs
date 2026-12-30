@@ -357,7 +357,12 @@ impl Run<'_, '_> {
                         announced = true;
                         self.say_continuing(&job, before, lost);
                     }
-                    if saved.is_none() || torrent::is_checking(torrent) {
+                    let is_told = match torrent::is_checking(torrent) {
+                        // Of a new torrent there are no files to look at.
+                        true => self.had_data,
+                        false => saved.is_none(),
+                    };
+                    if is_told {
                         self.meter.draw(self.session.screen(), "", p, &job);
                     }
                 }
