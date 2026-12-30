@@ -328,6 +328,17 @@ The first line, the disk queue, the number of jobs and all times are in
 Not done yet: only TCP is spoken, connections are not encrypted, and no router
 is asked to open the port.
 
+### Checked with other programs
+
+| When | What | From whom |
+|---|---|---|
+| 30 December 2026 | Armbian 26.11.3 for the Raspberry Pi 4, 235 MB, by a magnet link without web seeds: details after 3 seconds, all of it after 38, and the SHA-256 is the project's | Transmission 4.0.6 and 4.1.5, qBittorrent 5.3.1. The DHT named two of them (75 % of the bytes), a tracker the third |
+
+They only gave: all three had the whole file, so nothing was sent to another
+program, and none of them was found by peer exchange. The check is
+`tests/torrent_live.rs` in `allmedia-core`, and it is run by hand. Between
+copies of this app both directions are tested, in `tests/torrent_swap.rs` there.
+
 ## bencode
 
 `decode` gives a `Value` that borrows from the input (byte strings are slices
