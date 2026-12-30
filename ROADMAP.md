@@ -191,15 +191,15 @@ passes on the running app, in both themes.
 - [x] `allmedia-dash`: DASH manifest parser, no I/O
 - [x] HLS and DASH fetchers (parallel segments, AES-128 HLS)
 - [x] HLS, DASH and separate picture and sound download as one file through the core
-- [ ] A stream behaves like a file: its percentage, size and time left can be trusted, it keeps to the speed limit from the start, and a pause keeps what is on disk
+- [x] A stream behaves like a file: its percentage, size and time left can be trusted, it keeps to the speed limit from the start, and a pause keeps what is on disk
 - [x] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A)
-- [ ] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg (done); "Needs ffmpeg" when it's missing (§7.5.1): the failure says so, the help for installing it follows
+- [x] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg; without one the failure says so, and the settings say how to install it (§7.5.1)
 - [x] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
 - [ ] What the suite found in the Cutlass backend: HEVC named so that Apple's players open it, the shape of the pixels, a picture stored on its side, titles
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
 - [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens. A watch page is read and every refusal is told apart (done). Asking for the video's links is on hold: the site answers with a sign-in demand
 - [x] Sites from M3 that needed merging or streams switched on: X, Bluesky, Reddit, Pinterest and Instagram offer the qualities inside their HLS streams
-- [ ] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
+- [x] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
 
 **Done when:** YouTube up to 4K and the HLS/DASH sites download and play,
 with MP4 output produced by Cutlass and no ffmpeg installed.
