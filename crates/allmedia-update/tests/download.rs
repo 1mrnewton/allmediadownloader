@@ -89,6 +89,31 @@ async fn a_release_is_downloaded_once_and_found_after_a_restart() {
     assert_eq!(site.folder.names(), ["manifest.signed", "seen.json"]);
 }
 
+/// Whatever the umask of the process is: these rights are asked for, and a
+/// umask can only take away.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_is_written_is_for_the_user_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let site = Site::new("private", LEN).await;
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let all = || {
+        assert_eq!(mode(&site.folder.0), 0o700);
+        let entries = fs::read_dir(&site.folder.0).unwrap();
+        let paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+        for path in &paths {
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+        }
+        paths.len()
+    };
+    // The manifest, the note, two locks and a part.
+    cut_off(&site).await;
+    assert_eq!(all(), 5);
+    site.download().await.unwrap();
+    assert_eq!(all(), 5);
+}
+
 #[tokio::test]
 async fn a_download_that_was_cut_off_goes_on() {
     let site = Site::new("cut", LEN).await;
@@ -416,6 +441,67 @@ async fn a_newer_manifest_during_a_download_decides() {
             assert_eq!(names, ["manifest.signed", "seen.json"], "{serial}");
         }
     }
+}
+
+/// The newer manifest is being written just when the download ends. Its number
+/// is noted a moment before it is there itself, and this goes through that
+/// moment in small steps. If the two were looked at in between, some of these
+/// downloads would be thrown away, and some would not be found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_that_arrives_at_the_end_costs_no_download() {
+    const TRIES: u32 = 300;
+    let site = Site::new("sweep", 8 * 1024).await;
+    let mut lost = Vec::new();
+    for n in 0..TRIES {
+        let serial = 2 * u64::from(n) + 1;
+        site.publishes(serial, "0.2.0");
+        let release = site.release().await;
+        let gate = site.server.hold(FILE, 4 * 1024);
+        let (app, other) = (site.app(), site.app());
+        let download = tokio::spawn(async move { app.download(&release, |_| {}, pending()).await });
+        gate.holds(1).await;
+        site.publishes(serial + 1, "0.2.0");
+        let check = tokio::spawn(async move { other.check().await });
+        tokio::time::sleep(Duration::from_micros(40) * n).await;
+        gate.open();
+        match download.await.unwrap() {
+            Ok(got) => {
+                let found = site.app().ready().await.unwrap();
+                if found.as_ref() != Some(&got) {
+                    lost.push(format!("{n}: not found"));
+                }
+                fs::remove_file(got.path).unwrap();
+            }
+            Err(e) => lost.push(format!("{n}: {e}")),
+        }
+        available(check.await.unwrap());
+    }
+    assert!(lost.is_empty(), "{} of {TRIES}: {lost:?}", lost.len());
+}
+
+/// The same moment, held open: another process has noted the number of a newer
+/// manifest and not written the manifest yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_file_is_found_while_a_manifest_is_written() {
+    let site = Site::new("writing", LEN).await;
+    let got = site.download().await.unwrap();
+    // What the other process is about to leave in the folder.
+    site.publishes(2, "0.2.0");
+    let theirs = support::Folder::new("writing-theirs");
+    let config = support::config(&theirs.0, &site.url(), &site.key);
+    available(Updates::new(config).check().await);
+
+    let lock = fs::File::open(site.folder.file("manifest.lock")).unwrap();
+    lock.lock().unwrap();
+    fs::copy(theirs.file("seen.json"), site.folder.file("seen.json")).unwrap();
+    let app = site.app();
+    let ready = tokio::spawn(async move { app.ready().await });
+    // Only a `ready` that does not wait can be affected by this.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let manifest = "manifest.signed";
+    fs::copy(theirs.file(manifest), site.folder.file(manifest)).unwrap();
+    lock.unlock().unwrap();
+    assert_eq!(ready.await.unwrap().unwrap(), Some(got));
 }
 
 /// What a caller has from `ready` may be kept while the user is asked.

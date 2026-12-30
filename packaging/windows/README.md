@@ -13,6 +13,7 @@ The sources of an `.msi` and the script that makes it.
 | `allmedia.wxs` | What the installer does |
 | `opens/` | Links and files Windows may offer the app for, each a part of its own, none in use yet |
 | `capabilities.wxs` | The app in "Default apps". It goes in with the first part of `opens/` |
+| `resource.rs` | Puts the icon and the version into the two programs, for their `build.rs` |
 | `sources.py` | Fills in the version, name, id and address of the app, and adds the parts that are on |
 | `icon/` | `AllMedia.ico`, the PNGs in it, and `make.py`, which draws them |
 | `test.py` | What can be checked without Windows: `python3 packaging/windows/test.py` |
@@ -43,13 +44,11 @@ Start menu: All Media Downloader
   where they are. It takes away the files above, the shortcut, and what the
   installer wrote to the registry.
 - **It has the native host take its entries out of the browsers**, by calling
-  `allmedia-native-host uninstall --browser …` for each of the four. *Today
-  that does nothing*: on Windows the program answers that this is up to the
-  installer. No harm is done by that as long as nothing writes these entries,
-  and nothing does. Whoever teaches the program `install` on Windows has to
-  teach it `uninstall` too, and then this call is right. The installer does not
-  write them because it does not know the extension's id in Chrome, which is
-  not in the store.
+  `allmedia-native-host uninstall --browser …` for each of the four. That
+  removes only what `allmedia-native-host install` has written
+  ([its README](../../apps/allmedia-native-host/README.md#manifests)). The
+  installer does not write these entries itself, because it does not know the
+  extension's id in Chrome, which is not in the store.
 - **Never change a GUID** in the `.wxs` files after the first release.
 
 ## Why WiX
@@ -84,8 +83,10 @@ replacing a version, going back when that fails, and uninstalling. The updater
 
 If the EULA is not acceptable, [5.0.2](https://github.com/wixtoolset/wix/releases/tag/v5.0.2)
 of October 2024 is the last version without a fee, and it reads the same kind
-of source. `$WixVersion` in `package.ps1` is the only place to change, and
-that was not tried either.
+of source. That was not tried either. Its number then has to stand in
+`$WixVersion` in `package.ps1` and in the commands of [step 2](#the-owners-steps),
+which `test.py` compares. The line `wix eula accept wix7` in that step is for
+WiX 7 alone and goes.
 
 ## The owner's steps
 
@@ -178,7 +179,18 @@ administrator.
    - the `.msi` of 0.1.0 refuses, and says that a newer version is installed.
 
    `git checkout Cargo.toml Cargo.lock` puts the version back.
-9. **Uninstall it** in *Installed apps*, or with a log:
+9. **Uninstall it.** Before that, give it something to clean up. `abc` stands
+   in for the id of an extension:
+
+   ```powershell
+   $native = "$env:LOCALAPPDATA\Programs\All Media Downloader\allmedia-native-host.exe"
+   & $native install --browser edge --id abc
+   $key = 'HKCU:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\app.allmedia.host'
+   Get-Content (Get-ItemProperty $key).'(default)'
+   ```
+
+   The last line has to show a manifest with the path of that program. Then
+   uninstall the app in *Installed apps*, or with a log:
 
    ```powershell
    msiexec /x AllMediaDownloader-0.1.1-x64.msi /l*v uninstall.log
@@ -188,9 +200,11 @@ administrator.
    - its folder, the entry in the Start menu and the key
      `HKEY_CURRENT_USER\Software\AllMediaDownloader` are gone;
    - the downloads and `%APPDATA%\AllMediaDownloader` are still there;
-   - `uninstall.log` has four lines with `WixQuietExec` for the browsers, each
-     with the answer that this is up to the installer, and no window came up
-     for them.
+   - the key of Edge from the lines above is gone, and so is
+     `%LOCALAPPDATA%\AllMediaDownloader`;
+   - `uninstall.log` has lines with `WixQuietExec` for the browsers: for Edge
+     what was removed, and for each of the other three that there is nothing.
+     No window came up for them.
 10. **Links and files**, only when the app takes them. Until then this shows
     the entries, and a click on one may do nothing useful:
 
@@ -241,14 +255,15 @@ On a Mac, by `test.py`, which reads the files as WiX will get them:
 By hand: `packaging/licences.py --target x86_64-pc-windows-msvc` finds a
 licence for all 383 crates by others that the two programs have on Windows.
 
-Also by hand, the lines for the icon and the version in
-[what the programs need](#what-the-programs-need), in a copy of the source and
-with the GNU tools for Windows (`x86_64-pc-windows-gnu`). The native host was
-built with them. The desktop app was not built for Windows: an empty program
-stood in for it. Read back out of both files: the icon has the number 1 and the
-eight pictures of the `.ico`, and the name and version are right. On the Mac
-`cargo clippy` has nothing to say about both apps with these lines, and no crate
-is new.
+By `packaging/check-systems.sh`, with the GNU tools for Windows
+(`x86_64-pc-windows-gnu`) and not with Microsoft's, as `package.ps1` has them:
+
+- all crates and both programs compile, with their tests and without a warning;
+- the native host has its icon and its version in it.
+
+By hand on 30 December 2026, a debug build of the desktop app with the same
+tools: it builds, and its file has the icon with the number 1, the eight
+pictures of the `.ico`, and the right name and version.
 
 ## Not tried on Windows
 
@@ -261,8 +276,9 @@ All the rest. Above all:
   when its licence is not accepted or its extension is missing. That was read in
   the source of 7.0.1;
 - the build itself, and the app: neither is known to have worked on Windows;
-- the lines for the icon and the version with Microsoft's `rc.exe`, and in the
-  desktop app beside the manifest of gpui;
+- the icon and the version with Microsoft's `rc.exe`, and in the desktop app
+  beside the manifest of gpui;
+- the native host's entries in the real registry;
 - the C runtime inside of the programs (`crt-static`), with everything that is
   written in C and built into them;
 - installing, notifications, upgrading, uninstalling, "Open with" and
@@ -276,108 +292,27 @@ All the rest. Above all:
 native host is a console program on purpose, since the browser talks to it over
 stdin and stdout.
 
-`allmedia.exe` has **no icon and no version** of its own yet. Until it does:
+Both programs have **their icon and their version** in them:
 
-- its window, the taskbar and *Open with* show the picture Windows has for any
-  program. The Start menu, *Installed apps* and notifications have the right
-  one, from the installer;
-- SignPath will not sign it. Its [terms](https://signpath.org/terms) want the
-  name and the version of the product in every signed file, so the native host
-  needs these as well;
-- `package.ps1` warns, and goes on.
+- Without the icon the window, the taskbar and *Open with* show the picture
+  Windows has for any program. gpui 0.2.2 takes the one with the number 1
+  (`src/platform/windows/platform.rs`, `load_icon`), so it has to be that one.
+- Without the version SignPath will not sign. Its
+  [terms](https://signpath.org/terms) want the name and the version of the
+  product in every signed file. `package.ps1` warns if it is missing.
 
-gpui 0.2.2 takes the icon with the number 1 out of the program
-(`src/platform/windows/platform.rs`, `load_icon`), so it has to be that one.
-gpui also brings the manifest, and a second one would be in its way.
+`resource.rs` writes both, and the `build.rs` of each app calls it with the
+name of its program. The crate `embed-resource` (MIT) hands them to `rc.exe`.
+gpui brings that crate as well. gpui also brings the manifest, and a second one
+would be in its way.
 
-These lines add both. They belong to the two apps and are not in yet.
+Cargo picks the crates of a build script by the computer that builds. So this
+one is there on Windows by itself and nowhere else, and a Mac builds the app
+for macOS without it. Whoever builds for Windows on a Mac or on Linux adds
+`--features cross-resource`; without that the program has neither, and the
+build says so.
 
-`apps/allmedia-desktop/Cargo.toml` and `apps/allmedia-native-host/Cargo.toml`,
-before `[lints]`. The crate (MIT) is in `Cargo.lock` already, by way of gpui.
-The next build adds its name there to the two apps, and that has to be
-committed too, because `package.ps1` builds with `--locked`:
-
-```toml
-[build-dependencies]
-# Puts the icon and the version into the program for Windows.
-embed-resource = "3.0"
-```
-
-`apps/allmedia-desktop/build.rs`, a new file:
-
-```rust
-//! Puts the icon and the version into the program for Windows, which shows
-//! them. A program can't be signed without a version. For other systems this
-//! does nothing.
-
-use std::{env, error::Error, fs, path::Path};
-
-const FILE: &str = "allmedia.exe";
-/// What Windows calls the program, in "Open with" and in the Task Manager.
-const ABOUT: &str = "All Media Downloader";
-const ICON: &str = "../../packaging/windows/icon/AllMedia.ico";
-
-fn main() -> Result<(), Box<dyn Error>> {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={ICON}");
-
-    let company = env!("CARGO_PKG_AUTHORS");
-    let version = env!("CARGO_PKG_VERSION");
-    let numbers = concat!(
-        env!("CARGO_PKG_VERSION_MAJOR"),
-        ",",
-        env!("CARGO_PKG_VERSION_MINOR"),
-        ",",
-        env!("CARGO_PKG_VERSION_PATCH"),
-        ",0"
-    );
-    // gpui looks for the icon with the number 1. 0x40004 is Windows, and 1 is
-    // a program. 0409 and 04B0 are English and Unicode.
-    let resource = format!(
-        r#"1 ICON "{ICON}"
-1 VERSIONINFO
-FILEVERSION {numbers}
-PRODUCTVERSION {numbers}
-FILEOS 0x40004
-FILETYPE 1
-BEGIN
-  BLOCK "StringFileInfo"
-  BEGIN
-    BLOCK "040904B0"
-    BEGIN
-      VALUE "CompanyName", "{company}"
-      VALUE "FileDescription", "{ABOUT}"
-      VALUE "FileVersion", "{version}"
-      VALUE "InternalName", "{FILE}"
-      VALUE "OriginalFilename", "{FILE}"
-      VALUE "ProductName", "All Media Downloader"
-      VALUE "ProductVersion", "{version}"
-    END
-  END
-  BLOCK "VarFileInfo"
-  BEGIN
-    VALUE "Translation", 0x0409, 0x04B0
-  END
-END
-"#
-    );
-    let path = Path::new(&env::var("OUT_DIR")?).join("program.rc");
-    fs::write(&path, resource)?;
-    // A computer without a resource compiler still builds the program.
-    // package.ps1 says when the version is missing.
-    embed_resource::compile(&path, embed_resource::NONE).manifest_optional()?;
-    Ok(())
-}
-```
-
-`apps/allmedia-native-host/build.rs` is the same but for two lines:
-
-```rust
-const FILE: &str = "allmedia-native-host.exe";
-const ABOUT: &str = "All Media Downloader, for browsers";
-```
-
-What was checked of these lines is [below](#checked-here).
+What was checked of this is [above](#checked-here).
 
 ## Signing
 

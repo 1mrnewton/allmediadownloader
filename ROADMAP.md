@@ -143,7 +143,7 @@ projects are used only as a reference for how a site works.
 - [x] Add flow: a "Finding media" row appears at once, then a format sheet (presets first, full list on demand)
 - [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
-- [ ] Titles and thumbnails in the list. The core keeps the titles and fetches the pictures (done); the list shows the pictures next
+- [x] Titles and thumbnails in the list
 - [x] Playlists / folders expand into one job per entry. Which entries are wanted is chosen in one sheet in the app, and with `amd get --items`
 - [x] A page with several videos offers each of them, not one video in several qualities, and downloads each
 - [x] Pages in other encodings than UTF-8 give readable titles
@@ -173,7 +173,7 @@ and the details pane, settings and tray (M7) are built to the same design.
 
 - [x] Tokens for a dark and a light theme that follow the system setting; the bundled typeface; a test that recomputes every contrast pair
 - [x] The old look is gone everywhere: violet accent, gradients, glow, window blur, cards
-- [ ] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, status bar, empty states. Built, with the reason of a failure in a row; and a scrollbar in the list; open are the real ranges in the segment bar
+- [x] Main window to the design: sidebar with filters and the speed meter, toolbar and link field, list header, two-line rows with the segment bar, which draws the real ranges on disk, status bar, empty states
 - [x] Icons redrawn as one 16 px outline set, plus the 12 px state marks
 - [x] Controls: buttons, inputs, menus, tooltips, toasts and banners, dialogs, one focus ring, with a gallery (`cargo run -p allmedia-desktop --example widgets`)
 - [x] Rows can be selected and have a menu; removing asks first when it deletes data, in every case
@@ -195,7 +195,7 @@ passes on the running app, in both themes.
 - [x] `allmedia-media-cutlass`: MP4 + AAC paths (merge, fMP4 → MP4, audio to M4A)
 - [x] `allmedia-media-ffmpeg`: everything Cutlass doesn't cover yet, using the user's installed ffmpeg; without one the failure says so, and the settings say how to install it (§7.5.1)
 - [x] Conformance suite: the same inputs through both backends, outputs compared (§7.5)
-- [ ] What the suite found in the Cutlass backend: HEVC named so that Apple's players open it, the shape of the pixels, a picture stored on its side, titles
+- [x] What the suite found in the Cutlass backend: HEVC named so that Apple's players open it, the shape of the pixels, a picture stored on its side (a title in the input is kept once the backend writes tags, see [Cutlass swap](#ongoing-cutlass-swap))
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
 - [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens. A watch page is read and every refusal is told apart (done). Asking for the video's links is on hold: the site answers with a sign-in demand
 - [x] Sites from M3 that needed merging or streams switched on: X, Bluesky, Reddit, Pinterest and Instagram offer the qualities inside their HLS streams
@@ -211,7 +211,7 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 - [ ] MV3 extension: take over browser downloads, "Download with AMD" menu. Built (`extensions/browser`) and tested with a stand-in for the browser, like everything below that the extension does by itself; not yet tried in a real browser
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
 - [ ] Link refresh through the browser for expired, session-bound links
-- [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain. The core keeps them and sends each to its own site only (done); the window and the extension follow
+- [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain. The core keeps them and sends each to its own site only, and the window imports a file site by site (both done); the extension's part follows
 - [ ] Opt-in clipboard monitor
 
 **Catch videos playing on a page** (the "Download this video" button, as in IDM; §8)
@@ -248,13 +248,13 @@ Written from scratch on tokio (§9). Likely split in two:
 - [x] Choking and upload slots
 - [x] A session that downloads and seeds with peers from trackers, resumes, and limits its connections
 - [x] Torrents as a job kind in the core: queue, limits, choice of files, seeding, restarts
-- [ ] File selection in the UI (the sheet is built, not joined to the app yet)
+- [x] File selection in the UI: a magnet link or a `.torrent` file opens the sheet, and the list and the details show the torrent running
 
 **M6b: trackerless + extras**
 - [x] DHT (BEP 5); its nodes can be saved and handed back at the next start
 - [x] Magnet metadata from peers (BEP 9)
 - [x] Peer exchange (PEX)
-- [ ] Web seeds
+- [x] Web seeds (BEP 19)
 - [ ] Seed ratio / time limits, port setting, per-torrent speed limits. The core has all but the last; the window shows them next
 - [ ] `magnet:` and `.torrent` handlers
 
@@ -271,7 +271,7 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 - [ ] Tray / menu bar and notifications. The libraries for all three and for keeping the computer awake are built; the app uses them next
 - [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. Scripts build the macOS bundle and `.dmg`, the `.deb` and the AppImage, and the sources of the `.msi` are written, all unsigned. The Linux and Windows ones have not been tried on those systems
 - [ ] Installers register the native host, `magnet:`, `.torrent` and `allmedia:` links
-- [ ] Self-update from GitHub Releases with a signed manifest. The library finds, downloads and checks an update; the app uses it next, and the installers put it in place
+- [ ] Self-update from GitHub Releases with a signed manifest. The library finds, downloads and checks an update and puts it in place on each system (done, tried with stand-ins on macOS only); the app uses it next
 - [x] Local crash reports → prefilled GitHub issue
 - [ ] Publish the reusable `allmedia-*` crates to crates.io
 
@@ -279,7 +279,7 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 
 ## M8 Live fixes 🚧
 
-- [ ] `allmedia-patches`: fetch the signed patch file from GitHub, check its ed25519 signature, cache it (§6). The core fetches the file, checks it and uses it at once (done); the apps switch it on next. It needs the maintainer's key and an address
+- [ ] `allmedia-patches`: fetch the signed patch file from GitHub, check its ed25519 signature, cache it (§6). The core fetches the file, checks it and uses it at once, and the app and `amd` have it switched on (done). It needs the maintainer's key and an address
 - [x] Offline signing tool for the maintainer
 - [x] If constants aren't enough: signed JS extractors running in `allmedia-js`, step by step (`allmedia-scripts`), in place of a built-in one or beside them
 
@@ -296,7 +296,7 @@ ffmpeg (§7.6):
 - [ ] Opus (`cutlass-opus`)
 - [ ] MP3 conversion (`cutlass-mp3`, `cutlass-aac`)
 - [ ] WebM / MKV (`cutlass-matroska`)
-- [ ] HLS with MPEG-TS segments (`cutlass-mpegts`)
+- [x] HLS with MPEG-TS segments (`cutlass-mpegts`)
 - [ ] MP4 tags and cover art (`ilst` / `covr`)
 - [ ] Embedded subtitles
 - [ ] Publish Cutlass's format crates to crates.io (needed before `allmedia-media-cutlass` can be published)

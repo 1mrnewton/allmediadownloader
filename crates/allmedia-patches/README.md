@@ -15,13 +15,15 @@ let patches = Patches::new(config);
 patches.load_cached()?;                  // at the start, without network
 match patches.refresh().await? {         // whenever the caller likes
     Refresh::New(file) => { /* with_patches(file.payload().patches().clone()) from now on */ }
-    Refresh::NothingNew | Refresh::NotForThisVersion { .. } | Refresh::Off => {}
+    // Nothing new, nothing published, not for this version of the app, or off.
+    _ => {}
 }
 ```
 
 There is no default source and no built-in key. Without either, `refresh` makes
 no request and returns `Off`, and without a key `load_cached` finds nothing.
-There is no task or timer in here either: the caller decides when to refresh.
+There is no task or timer in here either: the caller decides [when to
+refresh](#when-to-refresh).
 
 `Patches` is `Fetcher<Payload>`. The fetcher works for every kind of signed file
 whose payload implements `Content`: which kind it is, how it is read and for
@@ -40,16 +42,16 @@ The payload is JSON in an envelope of
 {
   "app": {"from": "0.2.0", "before": "0.4.0"},
   "patches": {
-    "instagram": {"doc_id": "8845758582119845"},
+    "x": {"query_id": "2ICDjqPd81tulZcYrtpTuQ"},
     "gitlab": {"api_base": "https://gitlab.com/api/v4"}
   }
 }
 ```
 
-- `patches`: by the id of the extractor, then by the name of the value. The
-  names of each extractor are in its site note. A file replaces the one before
-  it as a whole; what it leaves out has its default again. `{"patches": {}}`
-  takes everything back.
+- `patches`: by the id of the extractor, then by the name of the value. Both are
+  in the source of the extractor, where it asks for the value. A name that none
+  asks for changes nothing. A file replaces the one before it as a whole; what
+  it leaves out has its default again. `{"patches": {}}` takes everything back.
 - `app`, optional: the first version the file is for, and the first one that is
   too new for it. One of the two is enough. Other versions of the app keep what
   they have. A test version such as `0.4.0-beta.1` counts as `0.4.0`.
@@ -84,8 +86,14 @@ If not, the values in use stay in use, the cached file stays as it is, and the
 caller is told why. Nothing here is fatal. A server that says no and when to
 ask again (`Retry-After`) gives `Error::NotNow`; it is the caller who waits.
 
-If another process brought a newer file while this one waited for its reply,
-that is no error: the newer file is taken from the cache.
+A server that says that there is no such file (404 or 410) gives
+`Refresh::NotPublished`, which is no error: of the kinds of files, there may be
+only one. An earlier file in the cache stays in use.
+
+If another process brought a newer file while this one waited for its reply, the
+newer one is taken from the cache, provided that this version of the app can use
+it. If it is for other versions, or can't be read, the reply is refused as an
+old one (`Refusal::OldSerial`), and what is in use stays in use.
 
 Limits of this:
 
@@ -104,9 +112,14 @@ Each file is written whole or not at all, and its name begins with the kind:
 - `patches.seen.json`: the highest serial number seen with each key, and the ETag of
   the cached file. The next request sends it, so an unchanged file is not sent
   again.
-- `patches.lock`: empty. Whoever changes the other two holds a lock on it, from
-  reading the note to writing it. So the app and the command-line tool can
+- `patches.looked.json`: when the source was last asked, whether that failed, and
+  for how long the server wants to be left alone. See below.
+- `patches.lock`: empty. Whoever changes one of the others holds a lock on it,
+  from reading a note to writing it. So the app and the command-line tool can
   refresh at the same moment, and the higher number stays.
+
+A program that ends while it writes leaves a file that ends in `.new`. Nobody
+reads it, and the next one that writes deletes it.
 
 A damaged or exchanged `patches.signed` is ignored, and the next refresh
 replaces it. If `patches.seen.json` is lost, the number in the signed file still
@@ -114,3 +127,15 @@ counts.
 
 The numbers are kept by key. When a key is taken out of the app, its numbers no
 longer count, so a stolen key can't block the files of the one that replaces it.
+
+## When to refresh
+
+That is the caller's business, but every program with the folder has to know
+what the others were told, and a command that runs for a second has to know what
+the one before it was told. `Fetcher::keep_look` keeps a `Look`: its time, how
+many have failed in a row, and the server's `Retry-After`. `Fetcher::last_look`
+reads it. `refresh` does neither.
+
+A note counts for the source it is about and for no other. If two programs ask
+at the same moment and only one is told to leave the server alone, that is kept,
+whoever writes last.

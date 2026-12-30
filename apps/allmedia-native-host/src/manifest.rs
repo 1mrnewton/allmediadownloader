@@ -1,10 +1,7 @@
 //! The file by which a browser finds this program and knows which extensions
 //! may start it. The README names the browsers' own pages about it.
 
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +27,10 @@ impl Browser {
         })
     }
 
-    /// Where the manifest of the user `home` belongs.
-    pub(crate) fn place(self, home: &Path) -> PathBuf {
+    /// Where the manifest of the user `home` belongs. On Windows that is up to
+    /// `windows::place`.
+    #[cfg(not(windows))]
+    pub(crate) fn place(self, home: &Path) -> std::path::PathBuf {
         let folder = if cfg!(target_os = "macos") {
             match self {
                 Self::Chrome => "Library/Application Support/Google/Chrome/NativeMessagingHosts",
@@ -52,6 +51,7 @@ impl Browser {
 
     /// The key of the Windows registry whose default value is the path of the
     /// manifest.
+    #[cfg(any(windows, test))]
     pub(crate) fn registry_key(self) -> String {
         let vendor = match self {
             Self::Chrome => r"Google\Chrome",

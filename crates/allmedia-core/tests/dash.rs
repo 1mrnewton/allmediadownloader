@@ -615,29 +615,29 @@ async fn a_live_stream_is_refused_with_clear_words() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_better_pair_that_needs_ffmpeg_gives_way_and_alone_says_so() {
-    let s = Setup::new("dash-webm", |_| {}).await;
+    let s = Setup::new("dash-odd", |_| {}).await;
     let set = |kind: &str, id: &str, codec: &str, size: &str| {
         format!(
-            r#"<AdaptationSet mimeType="{kind}/webm"><Representation id="{id}" codecs="{codec}"
-               bandwidth="900000" {size}><BaseURL>{id}.webm</BaseURL></Representation></AdaptationSet>"#
+            r#"<AdaptationSet mimeType="{kind}/mp4"><Representation id="{id}" codecs="{codec}"
+               bandwidth="900000" {size}><BaseURL>{id}.mp4</BaseURL></Representation></AdaptationSet>"#
         )
     };
-    let webm = [
+    // Codecs that Cutlass does not copy.
+    let odd = [
         set(
             "video",
-            "vp9",
-            "vp09.00.50.08",
+            "mpeg4",
+            "mp4v.20.9",
             r#"width="3840" height="2160""#,
         ),
-        set("audio", "opus", "opus", ""),
+        set("audio", "dolby", "ec-3", ""),
     ]
     .concat();
-    let both = manifest().replace("</Period>", &format!("{webm}</Period>"));
+    let both = manifest().replace("</Period>", &format!("{odd}</Period>"));
     s.offer("/film/", &both);
     let url = s.server.url_for("/film/film.mpd");
     let of = |id: &str, codec: &str, format: Format| Format {
         id: id.into(),
-        ext: "webm".into(),
         protocol: Protocol::Dash,
         track: Some(id.into()),
         vcodec: format.vcodec.is_some().then(|| codec.into()),
@@ -645,8 +645,8 @@ async fn a_better_pair_that_needs_ffmpeg_gives_way_and_alone_says_so() {
         ..format
     };
     let others = [
-        of("vp9", "vp09.00.50.08", h264("", 2160, url.clone())),
-        of("opus", "opus", aac("", url)),
+        of("mpeg4", "mp4v.20.9", h264("", 2160, url.clone())),
+        of("dolby", "ec-3", aac("", url)),
     ];
     s.formats.lock().unwrap().extend(others.clone());
     let id = s.add().await;
@@ -656,7 +656,7 @@ async fn a_better_pair_that_needs_ffmpeg_gives_way_and_alone_says_so() {
     let id = s.add().await;
     let reason = expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
     assert!(reason.contains("ffmpeg"), "{reason}");
-    assert_eq!(s.requests_to("/film/vp9.webm"), 0);
+    assert_eq!(s.requests_to("/film/mpeg4.mp4"), 0);
     s.core.shutdown().await.unwrap();
 }
 
@@ -731,6 +731,15 @@ async fn the_picture_alone_ends_with_its_periods_too() {
     assert_eq!((made.height, made.sound), (Some(720), None));
     let (start, end) = made.video.unwrap();
     is_about(end - start, 3500);
+    s.core.remove(id, true).await.unwrap();
+
+    // Nothing comes after the last period, and it ends all the same.
+    s.offer("/film/", &manifest().replace("PT2.0S", "PT1.5S"));
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    let made = self::made(done.dest.as_ref().unwrap());
+    let (start, end) = made.video.unwrap();
+    assert_eq!(end - start, 1500);
     s.core.shutdown().await.unwrap();
 }
 
@@ -781,12 +790,12 @@ async fn the_streams_ffmpeg_makes_become_whole_files() {
         ("single", H264, "-single_file 1", false),
         ("sidx", H264, "-single_file 1 -global_sidx 1", false),
         ("list", H264, "-use_template 0 -use_timeline 0", false),
-        ("webm", VP9, "-dash_segment_type webm", true),
+        ("webm", VP9, "-dash_segment_type webm", false),
         (
             "webm-single",
             VP9,
             "-dash_segment_type webm -single_file 1",
-            true,
+            false,
         ),
         ("vp9-mp4", VP9, "-dash_segment_type mp4 -strict -2", true),
     ];

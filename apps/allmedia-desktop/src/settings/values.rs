@@ -35,6 +35,8 @@ pub(crate) enum Row {
     SeedTime,
     UploadSlots,
     FindPeers,
+    /// The table of saved ones. The core keeps them, and no setting does.
+    Cookies,
     Scheduled,
     Times,
     Categories,

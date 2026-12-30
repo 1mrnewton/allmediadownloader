@@ -3,8 +3,9 @@
 
 use std::{
     cell::Cell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -28,12 +29,12 @@ use crate::{
         LIST_COL_DURATION, LIST_COL_NUMBER, MS_PANEL_IN, MS_PANEL_OUT, OneLine, PANEL_RISE,
         PRESET_ROW_H, R_LG, ReduceMotion, SHEET_LABEL_W, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN,
         SP_4, SP_8, SP_12, SP_16, TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM,
-        TEXT_SM_STRONG, TextExt, Theme, features_data, features_name,
+        TEXT_SM_STRONG, THUMB, TextExt, Theme, features_data, features_name,
     },
     ui::{
-        Button, ButtonKind, ButtonSize, Check, Checkbox, DIALOG, FocusBack, Scrollbar, Select,
-        TooltipExt, check_box, cut_text, cycle_focus, fitted_line, focus_keeper_in, in_menu,
-        message, panel, radio, row, rows, section, shows_ring, tab_direction,
+        Button, ButtonKind, ButtonSize, Check, Checkbox, DIALOG, FocusBack, Pictures, Scrollbar,
+        Select, TooltipExt, check_box, cut_text, cycle_focus, fitted_line, focus_keeper_in,
+        in_menu, message, panel, picture, radio, row, rows, section, shows_ring, tab_direction,
     },
 };
 
@@ -152,6 +153,8 @@ pub(crate) struct FormatSheet {
     sound_at: Place,
     subtitles_at: Place,
     list_at: Place,
+    /// Holds the one in the header.
+    pictures: Entity<Pictures>,
     /// The choice is to come into sight once the rows have their places: they
     /// are new, or something over them has come or gone.
     to_reveal: bool,
@@ -198,6 +201,20 @@ impl FormatSheet {
     pub(crate) fn formats(&self) -> Vec<String> {
         let formats = self.offer.formats().iter();
         formats.map(|format| format.format.to_string()).collect()
+    }
+
+    /// What each preset gives, or why it can't be had.
+    pub(crate) fn presets_said(&self) -> Vec<(String, Option<Reason>)> {
+        let presets = self.offer.presets.iter();
+        let said = |offered: &PresetOffer| (offered.facts.to_string(), offered.reason.clone());
+        presets.map(said).collect()
+    }
+
+    /// Why each format can't be had, if it can't, by its id.
+    pub(crate) fn formats_said(&self) -> Vec<(String, Option<Reason>)> {
+        let formats = self.offer.formats().iter();
+        let said = |format: &FormatOffer| (format.id.clone(), format.reason.clone());
+        formats.map(said).collect()
     }
 
     /// Why each of several videos can't be ticked now.
@@ -267,6 +284,8 @@ impl FormatSheet {
         let home = home(&chosen, &offer, [&quality, &list, &cancel]);
         let back = FocusBack::take(home, window, cx);
         let scroll = ScrollHandle::new();
+        let pictures = Pictures::new(THUMB, cx);
+        cx.observe(&pictures, |_, _, cx| cx.notify()).detach();
         let mut sheet = Self {
             chosen,
             default: options.preset,
@@ -295,6 +314,7 @@ impl FormatSheet {
             sound_at: Place::default(),
             subtitles_at: Place::default(),
             list_at: Place::default(),
+            pictures,
             to_reveal: true,
             offer,
         };
@@ -319,6 +339,45 @@ impl FormatSheet {
             self.offer_languages(sound, subtitles, cx);
         }
         cx.notify();
+    }
+
+    /// More is known of what is offered: what a quality gives, or that it
+    /// can't be had. Nothing that the user did is undone, unless it was to
+    /// choose something that turns out not to be there.
+    pub(crate) fn refine(&mut self, offer: Offer, cx: &mut Context<Self>) {
+        let before = self.chosen.row();
+        self.chosen = self.chosen.refined(&self.offer, &offer, self.default);
+        self.offer = offer;
+        if self.offer.lacks_ffmpeg() {
+            if self.message != Some(Message::NeedsFfmpeg) {
+                self.set_message(Some(Message::NeedsFfmpeg), cx);
+            }
+        } else if self.message == Some(Message::NeedsFfmpeg) {
+            self.set_message(None, cx);
+        }
+        // What is chosen instead may be out of sight.
+        self.to_reveal |= self.chosen.row() != before;
+        cx.notify();
+    }
+
+    /// Whether it asks about several videos or files.
+    pub(crate) fn is_for_several(&self) -> bool {
+        self.offer.is_for_several()
+    }
+
+    /// The picture of the video has come, or is another one.
+    pub(crate) fn set_picture(&mut self, file: Option<Arc<Path>>, cx: &mut Context<Self>) {
+        if self.offer.picture != file {
+            self.offer.picture = file;
+            cx.notify();
+        }
+    }
+
+    /// Whether the header shows a picture.
+    #[cfg(test)]
+    pub(crate) fn has_picture(&self, cx: &App) -> bool {
+        let file = self.offer.picture.as_ref();
+        file.is_some_and(|file| self.pictures.read(cx).get(file).is_some())
     }
 
     /// Says what is wrong, or that it no longer is. The user can act again.
@@ -347,8 +406,21 @@ impl FormatSheet {
         cx: &mut Context<Self>,
     ) {
         let has_moved_on = self.chosen.choice(&self.offer).as_ref() != Some(choice);
-        if let Some(row) = self.offer.bar(choice, reason) {
-            self.chosen.bar(row);
+        self.refuse_sent(choice, reason, text, has_moved_on, cx);
+    }
+
+    /// The same, where the sheet itself can't tell whether the user has chosen
+    /// something else since: it was for several videos then.
+    pub(crate) fn refuse_sent(
+        &mut self,
+        choice: &Choice,
+        reason: Reason,
+        text: impl Into<SharedString>,
+        has_moved_on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.offer.bar(choice, reason) && !has_moved_on {
+            self.chosen.choose_nothing();
         }
         if self.offer.lacks_ffmpeg() {
             // Another one is of no use.
@@ -383,6 +455,18 @@ impl FormatSheet {
     /// One that can't be had with what is chosen is not among them.
     pub(crate) fn unwanted(&self) -> Vec<usize> {
         self.chosen.unwanted(&self.offer)
+    }
+
+    /// The videos that are wanted and can't be had with this preset, but with
+    /// another one, by their items.
+    pub(crate) fn lacking(&self, preset: Preset) -> Vec<(usize, Reason)> {
+        self.chosen.lacking(&self.offer, preset)
+    }
+
+    /// The preset that is chosen now.
+    pub(crate) fn preset_chosen(&self) -> Option<Preset> {
+        let at = self.chosen.preset()?;
+        Some(self.offer.presets.get(at)?.preset)
     }
 
     /// These of several videos can't be had with this preset, each for its
@@ -813,8 +897,15 @@ impl FormatSheet {
     // ---- drawing ----------------------------------------------------------------
 
     fn header(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let picture = self.offer.picture.as_ref();
-        let picture = picture.and_then(|picture| parts::thumbnail(picture, t, window, cx));
+        // A list has none, whatever its page shows.
+        let file = self.offer.picture.clone();
+        let file = file.filter(|_| !self.offer.is_for_several());
+        self.pictures.update(cx, |pictures, cx| {
+            pictures.want(file.clone(), window, cx);
+        });
+        // While it loads, and when it can't be read, it takes no room.
+        let image = file.and_then(|file| self.pictures.read(cx).get(&file).cloned());
+        let picture = image.map(|image| picture(&image, THUMB));
         let under = words::under_heading(&self.offer);
         div()
             .debug_selector(|| "header".into())
@@ -828,6 +919,7 @@ impl FormatSheet {
             .children(picture)
             .child(
                 div()
+                    .debug_selector(|| "heading".into())
                     .flex()
                     .flex_col()
                     .flex_1()

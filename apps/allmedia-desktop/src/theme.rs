@@ -428,7 +428,6 @@ impl Global for KeyboardNav {}
 
 // ---- opacity ----------------------------------------------------------------
 pub(crate) const OPACITY_DRAGGED: f32 = 0.6; // a row being dragged
-#[expect(dead_code)] // Until files can be dropped on the window.
 pub(crate) const OPACITY_UNDER_DROP: f32 = 0.4; // rows under the drop target
 
 // ---- windows (§4.6, §5.19, §5.22) -------------------------------------------
@@ -491,7 +490,6 @@ pub(crate) const COMPACT_BREAK_SIZE: f32 = 696.;
 #[expect(dead_code)] // As above.
 pub(crate) const COMPACT_BREAK_STATE: f32 = 608.;
 /// Longest hint in a Needs action row, in characters (§5.4.1).
-#[expect(dead_code)] // Until such a row has a hint.
 pub(crate) const ROW_HINT_MAX_CHARS: usize = 45;
 
 // ---- controls ---------------------------------------------------------------
@@ -592,6 +590,9 @@ pub(crate) const SCHED_COL_DAYS: f32 = 140.;
 pub(crate) const SCHED_COL_LIMIT: f32 = 132.;
 pub(crate) const CAT_COL_NAME: f32 = 120.;
 pub(crate) const CAT_COL_FOLDER: f32 = 160.;
+pub(crate) const COOKIE_COL_FROM: f32 = 120.;
+pub(crate) const COOKIE_COL_ADDED: f32 = 88.;
+pub(crate) const COOKIE_COL_REMOVE: f32 = 68.;
 
 // ---- elevation: (offset y, softness) in px; spread 0; colour from the theme --
 pub(crate) const SHADOW_MENU: (f32, f32) = (4., 12.);

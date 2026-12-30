@@ -645,6 +645,17 @@ class Script(unittest.TestCase):
             self.assertIn("   %s\n" % command, steps()[2])
 
 
+class Programs(unittest.TestCase):
+    def test_each_puts_its_own_name_into_itself(self):
+        packages = re.findall(r" -p ([\w-]+)", script())
+        self.assertTrue(packages)
+        for package in packages:
+            build = sources.read(ROOT, "apps/%s/build.rs" % package)
+            self.assertIn('"../../packaging/windows/resource.rs"', build)
+            named = re.findall(r'"([\w-]+)\.exe"', build)
+            self.assertEqual(named, programs_of(package))
+
+
 class Broken(unittest.TestCase):
     """That the checks above find something."""
 

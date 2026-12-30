@@ -25,6 +25,9 @@ fn hex(bytes: [u8; 16]) -> String {
 /// folder that are gone afterwards.
 fn encrypt(name: &str, plain: &[u8], options: &[&str]) -> Vec<u8> {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    // Cargo makes it when it builds the test, so it is missing where a build
+    // folder was copied without it.
+    std::fs::create_dir_all(folder).unwrap();
     let clear = folder.join(format!("{name}.clear"));
     let encrypted = folder.join(format!("{name}.encrypted"));
     std::fs::write(&clear, plain).unwrap();

@@ -84,6 +84,10 @@ impl Extractor for Twitch {
         answer(url).is_some()
     }
 
+    fn refuses(&self, _url: &Url) -> bool {
+        true
+    }
+
     fn extract<'a>(
         &'a self,
         _cx: &'a ExtractCx,

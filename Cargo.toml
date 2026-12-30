@@ -64,6 +64,56 @@ dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
 
+# Optimised even while developing, because the tests spend their time in them.
+# Measured on one laptop, without these entries and with them:
+#
+#   every test of the workspace      808 s, 1512 s of processor time
+#                                 -> 561 s,  431 s
+#   a build of it from nothing       669 s of processor time -> 899 s
+#   the build folder after that      12.8 GB -> 12.5 GB
+#
+# So the longer first build is paid back by the first run of the tests. A
+# change in allmedia-torrent takes 27 s to build instead of 8 s, and its six
+# slowest test programs take 21 s instead of 155 s. An entry that no longer
+# pays should go.
+[profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.encoding_rs]
+opt-level = 3
+[profile.dev.package.icu_collections]
+opt-level = 3
+[profile.dev.package.icu_normalizer]
+opt-level = 3
+[profile.dev.package.idna]
+opt-level = 3
+# Decoding and encoding sound.
+[profile.dev.package.cutlass-aac]
+opt-level = 3
+[profile.dev.package.cutlass-mp3]
+opt-level = 3
+
+# The same for crates of ours, with every check of a debug build.
+[profile.dev.package.allmedia-torrent]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+[profile.dev.package.allmedia-dash]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+[profile.dev.package.allmedia-hls]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+[profile.dev.package.allmedia-stream]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+[profile.dev.package.allmedia-engine]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

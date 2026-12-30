@@ -23,7 +23,9 @@ use allmedia_media_cutlass::CutlassBackend;
 
 use support::{
     INIT, Movie, SEGMENTS, Track, aac, fixture, h264, place, read, read_pieces,
+    sound::{Mp3, unframed},
     ts::{self, Pieces},
+    webm::{self, Segment},
 };
 
 /// Which track of a fixture an output track should match.
@@ -148,6 +150,51 @@ fn transport_stream(name: &str, pieces: &'static str, codec: VideoCodec) -> Case
     .check(move |output| whole_stream(output, pieces))
 }
 
+fn webm_streams() -> Vec<StreamDesc> {
+    let webm = Container::WebM;
+    vec![
+        StreamDesc::video(VideoCodec::Vp9).in_container(webm),
+        StreamDesc::audio(AudioCodec::Opus).in_container(webm),
+    ]
+}
+
+fn vp9_and_opus(dir: &Path, out: Container) -> io::Result<MediaOp> {
+    let [video, audio] = ["webm/vp9.webm", "webm/opus.webm"].map(|name| place(name, dir));
+    let mut streams = webm_streams();
+    let sound = streams.split_off(1);
+    Ok(MediaOp::Merge {
+        video: Input::new(video?, streams),
+        audio: vec![Input::new(audio?, sound)],
+        subtitles: vec![],
+        out: Output::new(dir.join("out"), out),
+    })
+}
+
+/// The output has the tracks of these fixtures, one after the other, with
+/// every block at its time.
+fn in_webm(output: &MediaOutput, names: &[&str]) -> Result<(), String> {
+    let got = webm::read(&output.path);
+    let want = names.iter().flat_map(|name| {
+        let path = fixture(&format!("webm/{name}"));
+        webm::read(&path)
+    });
+    let want: Vec<_> = want.collect();
+    if got.len() != want.len() || got.len() != output.streams.len() {
+        return Err(format!("{} tracks and not {}", got.len(), want.len()));
+    }
+    for (got, want) in got.iter().zip(&want) {
+        let same =
+            got.blocks.len() == want.blocks.len()
+                && got.blocks.iter().zip(&want.blocks).all(|(got, want)| {
+                    got.bytes == want.bytes && (got.at - want.at).abs() <= 500_000
+                });
+        if got.codec() != want.codec() || !same {
+            return Err(format!("the {} is not what went in", want.codec()));
+        }
+    }
+    Ok(())
+}
+
 fn cases() -> Vec<Case> {
     let mp4 = Container::Mp4;
     let m4a = Container::M4a;
@@ -268,24 +315,46 @@ fn cases() -> Vec<Case> {
             })
         })
         .check(|output| whole_stream(output, "h264")),
+        Case::new("merge VP9 + Opus into WebM", |dir| {
+            vp9_and_opus(dir, Container::WebM)
+        })
+        .check(|output| in_webm(output, &["vp9.webm", "opus.webm"])),
+        Case::new("remux WebM into MKV", |dir| {
+            Ok(MediaOp::Remux {
+                input: Input::new(place("webm/av.webm", dir)?, webm_streams()),
+                out: Output::new(dir.join("out.mkv"), Container::Mkv),
+            })
+        })
+        .check(|output| in_webm(output, &["av.webm"])),
+        Case::new("extract Opus audio from WebM into WebM", |dir| {
+            Ok(MediaOp::ExtractAudio {
+                input: Input::new(place("webm/opus.webm", dir)?, webm_streams()[1..].to_vec()),
+                out: Output::new(dir.join("out.webm"), Container::WebM),
+                convert: None,
+            })
+        })
+        .check(|output| in_webm(output, &["opus.webm"])),
+        Case::new("join WebM pieces into WebM", |dir| {
+            let segment = Segment::fixture("webm/av.webm");
+            let init = dir.join("init");
+            fs::write(&init, segment.init())?;
+            let mut segments = Vec::new();
+            for (number, cluster) in segment.clusters().into_iter().enumerate() {
+                segments.push(dir.join(number.to_string()));
+                fs::write(&segments[number], webm::piece(cluster, 0))?;
+            }
+            Ok(MediaOp::JoinSegments {
+                init: Some(init),
+                segments,
+                streams: webm_streams(),
+                out: Output::new(dir.join("out.webm"), Container::WebM),
+            })
+        })
+        .check(|output| in_webm(output, &["av.webm"])),
         // What the backend does not do. The files are never opened: the
         // harness asks `supports` first and shows the reason in its table.
-        Case::new("merge VP9 + Opus into WebM", |dir| {
-            let webm = Container::WebM;
-            fs::write(dir.join("video.webm"), b"not read")?;
-            fs::write(dir.join("audio.webm"), b"not read")?;
-            Ok(MediaOp::Merge {
-                video: Input::new(
-                    dir.join("video.webm"),
-                    vec![StreamDesc::video(VideoCodec::Vp9).in_container(webm)],
-                ),
-                audio: vec![Input::new(
-                    dir.join("audio.webm"),
-                    vec![StreamDesc::audio(AudioCodec::Opus).in_container(webm)],
-                )],
-                subtitles: vec![],
-                out: Output::new(dir.join("out.webm"), webm),
-            })
+        Case::new("merge VP9 + Opus into MP4", |dir| {
+            vp9_and_opus(dir, Container::Mp4)
         }),
         Case::new("extract audio and convert it to MP3", move |dir| {
             Ok(MediaOp::ExtractAudio {
@@ -293,6 +362,26 @@ fn cases() -> Vec<Case> {
                 out: Output::new(dir.join("out.mp3"), Container::Mp3),
                 convert: Some(AudioTarget::new(AudioCodec::Mp3).at_kbps(192)),
             })
+        })
+        .check(|output| match Mp3::read(&output.path) {
+            mp3 if (mp3.rate, mp3.channels, mp3.samples()) == (44_100, 1, 44_100) => Ok(()),
+            _ => Err("it is not one second as the input is".into()),
+        }),
+        Case::new("extract AAC audio from MP4 into raw AAC", move |dir| {
+            Ok(MediaOp::ExtractAudio {
+                input: Input::new(place("av.mp4", dir)?, vec![h264(mp4), aac(mp4)]),
+                out: Output::new(dir.join("out.aac"), Container::Aac),
+                convert: None,
+            })
+        })
+        .check(|output| {
+            let bytes = fs::read(&output.path).map_err(|error| error.to_string())?;
+            let frames = unframed(&bytes).into_iter().map(|(_, frame)| frame);
+            let origin = read(&fixture("av.mp4"))?;
+            let wanted = origin.audio().samples.iter().map(|s| s.payload.clone());
+            let same = frames.eq(wanted);
+            same.then_some(())
+                .ok_or_else(|| "the frames are others".into())
         }),
     ]
 }
@@ -306,13 +395,10 @@ fn the_backend_passes_the_conformance_harness() {
     println!("{report}");
     assert!(report.all_passed(), "\n{report}");
 
-    let refused = [
-        ("merge VP9 + Opus into WebM", "Can't write WebM yet"),
-        (
-            "extract audio and convert it to MP3",
-            "Can't convert audio to MP3 yet",
-        ),
-    ];
+    let refused = [(
+        "merge VP9 + Opus into MP4",
+        "Can't put WebM into an MP4 yet",
+    )];
     for case in &cases {
         let outcome = report
             .outcome(case.name(), "cutlass")
@@ -331,7 +417,7 @@ fn the_backend_passes_the_conformance_harness() {
     }
     assert_eq!(
         cases.len() - refused.len(),
-        15,
-        "fifteen cases are run for real"
+        21,
+        "twenty-one cases are run for real"
     );
 }

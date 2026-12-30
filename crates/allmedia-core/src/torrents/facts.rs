@@ -113,6 +113,10 @@ pub enum TorrentStage {
     /// The files on disk are compared with the torrent.
     Checking {
         percent: u8,
+        /// Pieces that have been looked at, of `pieces`.
+        checked: u32,
+        /// Pieces of the whole torrent.
+        pieces: u32,
     },
     Downloading,
     /// It is complete and sends to others. Its job is
@@ -237,6 +241,8 @@ impl TorrentFacts {
             },
             TorrentState::Checking { done, total } => TorrentStage::Checking {
                 percent: percent(done, total),
+                checked: done,
+                pieces: total,
             },
             TorrentState::Downloading => TorrentStage::Downloading,
             TorrentState::Seeding => TorrentStage::Seeding,
@@ -260,7 +266,11 @@ impl TorrentFacts {
     pub(crate) fn is_other_than(&self, told: &Self) -> bool {
         let stage = |facts: &Self| match facts.stage {
             TorrentStage::GettingDetails { .. } => TorrentStage::GettingDetails { percent: 0 },
-            TorrentStage::Checking { .. } => TorrentStage::Checking { percent: 0 },
+            TorrentStage::Checking { pieces, .. } => TorrentStage::Checking {
+                percent: 0,
+                checked: 0,
+                pieces,
+            },
             stage => stage,
         };
         stage(self) != stage(told) || self.trouble != told.trouble

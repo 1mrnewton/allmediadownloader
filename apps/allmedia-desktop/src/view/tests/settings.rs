@@ -1,21 +1,21 @@
 //! The settings window in the app: over a real core, with the main window
 //! beside it, and again after the app has been started anew.
 
-use std::{cell::RefCell, fs, path::Path, rc::Rc, sync::Arc};
+use std::{cell::RefCell, fs, rc::Rc, sync::Arc};
 
 use allmedia_core::{
-    Format, FormatKind, Settings,
+    Settings,
     settings::{AskQuality, Change, Field, Limit, Quality, Slot, ThemeChoice as Theming, Time},
 };
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
 use tokio::sync::oneshot;
 
-use super::{
-    super::*,
-    choosing::{Site, format},
-    *,
-};
+#[cfg(unix)]
+use super::super::needs::tests::only;
+use super::{super::*, choosing::Site, *};
 use crate::{
+    clipboard::tests::watch_the_one_of_tests,
+    cookies::tests::{VALID, cookies_txt},
     quit::{LastSave, QUIT_WAIT},
     settings::{Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
     settings_window::{self, Setup},
@@ -23,6 +23,8 @@ use crate::{
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
     title_bar::tests::take_notes,
 };
+
+mod cookies;
 
 /// The app: both windows, and what the system would do for them.
 struct Desk<'a> {
@@ -61,6 +63,7 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
     });
     let setup = Setup {
         core: screen.core(),
+        cookies: screen.read(|view| view.logins.saved.clone()),
         font: ".SystemUIFont",
         data: screen.folders.0.data.clone(),
         downloads: screen.read(|view| view.downloads.clone()),
@@ -95,6 +98,34 @@ impl Screen<'_> {
 }
 
 impl Desk<'_> {
+    /// Lets it read the picked file, until the settings ask about it.
+    fn until_asked(&mut self) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let pane = self.pane().expect("the settings window");
+            let importer = pane.view.read_with(&pane.cx, |view, _| view.importer());
+            if importer.unwrap().read_with(&pane.cx, |it, _| it.is_open()) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out waiting for the question");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Lets it work until the table has these sites.
+    fn until_sites(&mut self, sites: &[&str]) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let pane = self.pane().expect("the settings window");
+            let shown = pane.cookies();
+            if shown.iter().map(|[site, ..]| site).eq(sites) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out: {shown:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn pane(&mut self) -> Option<Pane> {
         self.screen.cx.run_until_parked();
         let (window, view) = self.screen.cx.update(|_, cx| settings_window::shown(cx))?;
@@ -206,6 +237,18 @@ impl Pane {
         self.cx.run_until_parked();
     }
 
+    fn has_no_cookies(&self) -> bool {
+        self.view.read_with(&self.cx, |view, cx| {
+            view.saved_sites(cx).is_some_and(<[_]>::is_empty)
+        })
+    }
+
+    /// The table of cookies, as it is read.
+    fn cookies(&self) -> Vec<[String; 3]> {
+        self.view
+            .read_with(&self.cx, |view, cx| view.cookie_lines(cx))
+    }
+
     /// What is wrong in the table of times, or in the dialog of a category.
     fn errors_inside(&self) -> Vec<String> {
         let errors = |view: &SettingsView, cx: &gpui::App| view.errors_inside(cx);
@@ -221,10 +264,11 @@ impl Pane {
     /// Puts the focus into the nav, from where the first Tab is the first row.
     fn click_nav(&mut self, row: Row) {
         let section = match row {
-            Row::Theme | Row::ReduceMotion => "nav General",
+            Row::Theme | Row::ReduceMotion | Row::WatchClipboard => "nav General",
             Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
+            Row::Cookies => "nav Browser",
             Row::Scheduled | Row::Times => "nav Schedule",
             Row::Categories => "nav Categories",
             _ => "nav About",
@@ -361,13 +405,7 @@ const DESIGN: [Section; 9] = [
     ),
     (
         "Browser",
-        &[
-            ("Extension", None),
-            ("Take over downloads from the browser", None),
-            ("Show “Download this video” on pages", None),
-            ("Sites switched off", None),
-            ("Cookies", None),
-        ],
+        &[("Extension", None), ("Cookies", Some(Row::Cookies))],
     ),
     (
         "Torrents",
@@ -451,6 +489,7 @@ fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppCont
             "Downloads",
             "Speed",
             "Media",
+            "Browser",
             "Schedule",
             "Categories",
             "About"
@@ -488,6 +527,32 @@ impl Desk<'_> {
                 pane.keys("tab tab space");
                 self.until_set("less motion", |now| now.reduce_motion);
                 assert!(self.screen.cx.update(|_, cx| cx.global::<ReduceMotion>().0));
+            }
+            Row::WatchClipboard => {
+                // Links that are copied are offered from here on.
+                assert!(!self.settings().watch_clipboard);
+                let reads = self.screen.cx.update(|_, cx| watch_the_one_of_tests(cx));
+                pane.keys("tab tab tab space");
+                self.until_set("the clipboard", |now| now.watch_clipboard);
+                self.screen.copy("https://a.example/a.zip");
+                let end = Instant::now() + PATIENCE;
+                while self.screen.read(|view| view.offered.is_none()) {
+                    assert!(Instant::now() < end, "nothing is offered");
+                    self.screen
+                        .cx
+                        .executor()
+                        .advance_clock(Duration::from_secs(1));
+                    self.screen.a_while();
+                }
+                pane.keys("space");
+                self.until_set("the clipboard off", |now| !now.watch_clipboard);
+                self.screen.until("the end", |view| view.offered.is_none());
+                let before = reads.get();
+                self.screen
+                    .cx
+                    .executor()
+                    .advance_clock(Duration::from_secs(60));
+                assert!(before > 0 && reads.get() == before);
             }
             Row::SaveTo => {
                 let folder = self.screen.folders.0.data.join("elsewhere");
@@ -607,7 +672,7 @@ impl Desk<'_> {
                 self.screen.server.add_file("/now.bin", 2000, "\"v1\"");
                 let link = self.screen.server.url_for("/now.bin");
                 let id = wait(self.screen.core().add(AddRequest::new(link))).unwrap();
-                self.screen.until_state(id, "Queued");
+                self.screen.until_state(id, "Scheduled");
                 // From midnight to midnight, which is always.
                 pane.keys("tab tab enter");
                 self.until_set("a time", |now| now.times == [Slot::NEW]);
@@ -632,6 +697,21 @@ impl Desk<'_> {
                 let folder = self.screen.read(|view| view.folder.join("Video"));
                 assert_eq!(self.folder_of(id), folder);
             }
+            Row::Cookies => {
+                let folder = self.screen.folders.0.data.clone();
+                let hosts = [("127.0.0.1", VALID)];
+                let file = cookies_txt(&folder, "cookies.txt", &hosts);
+                self.picks.replace(Some(file));
+                pane.keys("tab enter");
+                self.until_asked();
+                pane.keys("enter");
+                self.until_sites(&["127.0.0.1"]);
+                // They go with a download from there.
+                self.screen.download("/mine.bin", 2000, JobState::Completed);
+                let requests = self.screen.server.state.requests_to("/mine.bin");
+                let sent = requests.iter().filter_map(|it| it.header("cookie"));
+                assert_eq!(sent.count(), requests.len());
+            }
             Row::Version => {
                 let version = pane
                     .view
@@ -653,7 +733,6 @@ impl Desk<'_> {
             Row::Density
             | Row::OnClose
             | Row::Notify
-            | Row::WatchClipboard
             | Row::WhenDone
             | Row::WhenAllDone
             | Row::LimitUpload
@@ -733,10 +812,12 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         desk.until_set("the theme", |now| now.theme == theme);
         // The nav itself is a stop. Without a limit there is no number.
         for (row, stops) in [
-            (Row::Theme, 3),
+            (Row::Theme, 4),
             (Row::SaveTo, 5),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),
+            // Nothing is saved.
+            (Row::Cookies, 2),
             // While it is off, its table is.
             (Row::Scheduled, 2),
             // The list, the menu of each row and the button.
@@ -882,7 +963,7 @@ fn a_refused_value_is_said_and_the_old_one_stays(cx: &mut TestAppContext) {
 
 /// Lets nobody write there, as a folder of another user.
 #[cfg(unix)]
-fn close_folder(folder: &Path, mode: u32) {
+fn close_folder(folder: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(folder).unwrap();
     fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
@@ -905,12 +986,12 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
         desk.screen.until("the failure", |view| {
             view.list
                 .get(id)
-                .is_some_and(|row| row.failure_message("").is_some())
+                .is_some_and(|row| row.failure_message(&only("")).is_some())
         });
         (id, body)
     };
     let says = |desk: &mut Desk, id: JobId| {
-        let message = |view: &MainView| view.list.get(id)?.failure_message(&view.folder_name);
+        let message = |view: &MainView| view.list.get(id)?.failure_message(&view.surroundings());
         desk.screen.read(message).unwrap()
     };
     let (first, body) = fail(&mut desk, "/first.bin");
@@ -1015,7 +1096,7 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     let id = wait(desk.screen.core().add(AddRequest::new(link))).unwrap();
     let is_failed = |view: &MainView| {
         let row = view.list.get(id);
-        row.is_some_and(|row| row.failure_message("").is_some())
+        row.is_some_and(|row| row.failure_message(&only("")).is_some())
     };
     desk.screen.until("the failure", is_failed);
     // The folder is another one than that for downloads, and yet none that
@@ -1144,7 +1225,7 @@ fn a_download_that_has_begun_says_that_it_stays_in_its_folder(cx: &mut TestAppCo
     set(&desk, Change::LimitDownload(Limit { on: false, ..limit }));
 
     let says = |desk: &mut Desk| {
-        let message = |view: &MainView| view.list.get(id)?.failure_message("");
+        let message = |view: &MainView| view.list.get(id)?.failure_message(&only(""));
         desk.screen
             .until("the failure", |view| message(view).is_some());
         desk.screen.read(message).unwrap()
@@ -1444,7 +1525,11 @@ esac
 #[cfg(unix)]
 #[gpui::test]
 fn what_waits_for_ffmpeg_goes_on_once_there_is_one(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    use allmedia_core::{Format, FormatKind};
+
+    use super::choosing::format;
 
     let ground = Ground::new("set-ffmpeg");
     let site = Site::new(&ground.server);

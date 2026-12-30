@@ -96,7 +96,7 @@ impl Known {
 }
 
 impl Job {
-    fn new(
+    pub(crate) fn new(
         name: &'static str,
         setup: impl Fn(&Sources, &Path) -> io::Result<MediaOp> + Send + Sync + 'static,
     ) -> Self {
@@ -112,7 +112,7 @@ impl Job {
         }
     }
 
-    fn needs(mut self, needs: &[Made]) -> Self {
+    pub(crate) fn needs(mut self, needs: &[Made]) -> Self {
         self.needs.extend(needs);
         self
     }
@@ -129,11 +129,11 @@ impl Job {
         self
     }
 
-    fn picture(self, file: &'static str) -> Self {
+    pub(crate) fn picture(self, file: &'static str) -> Self {
         self.track(Kind::Video, file)
     }
 
-    fn sound(self, file: &'static str) -> Self {
+    pub(crate) fn sound(self, file: &'static str) -> Self {
         self.track(Kind::Audio, file)
     }
 
@@ -149,7 +149,7 @@ impl Job {
         self.last(|track| track.becomes = Some(codec))
     }
 
-    fn language(self, language: &'static str) -> Self {
+    pub(crate) fn language(self, language: &'static str) -> Self {
         self.last(|track| track.language = Some(language))
     }
 
@@ -172,7 +172,7 @@ impl Job {
         self
     }
 
-    fn known(
+    pub(crate) fn known(
         mut self,
         backend: &'static str,
         about: &'static [About],
@@ -188,27 +188,16 @@ impl Job {
     }
 
     /// The same of the installed ffmpeg, which is not ours to mend.
-    fn known_of_ffmpeg(self, about: &'static [About], reason: &'static str) -> Self {
+    pub(crate) fn known_of_ffmpeg(self, about: &'static [About], reason: &'static str) -> Self {
         let mut job = self.known("ffmpeg", about, reason);
         if let Some(known) = job.known.last_mut() {
             known.seen_in = Some("8.1.1");
         }
         job
     }
-
-    /// The run is known to fail, with these words.
-    fn fails(mut self, backend: &'static str, words: &'static str, reason: &'static str) -> Self {
-        self.known.push(Known {
-            backend,
-            wrong: Wrong::Run(words),
-            reason,
-            seen_in: None,
-        });
-        self
-    }
 }
 
-fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
+pub(crate) fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
     match codec.into() {
         Codec::Video(codec) => StreamDesc::video(codec),
         Codec::Audio(codec) => StreamDesc::audio(codec),
@@ -218,7 +207,7 @@ fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
 }
 
 /// A file with one stream in it.
-type One = (&'static str, StreamDesc);
+pub(crate) type One = (&'static str, StreamDesc);
 
 fn out(dir: &Path, container: Container) -> Output {
     Output::new(
@@ -227,7 +216,7 @@ fn out(dir: &Path, container: Container) -> Output {
     )
 }
 
-fn merge(name: &'static str, video: One, audio: One, to: Container) -> Job {
+pub(crate) fn merge(name: &'static str, video: One, audio: One, to: Container) -> Job {
     let (picture, sound) = (video.0, audio.0);
     Job::new(name, move |sources, dir| {
         Ok(MediaOp::Merge {
@@ -246,7 +235,7 @@ fn merge(name: &'static str, video: One, audio: One, to: Container) -> Job {
 
 /// Pieces in this order, with an init piece before them unless `init` is
 /// empty.
-fn join(
+pub(crate) fn join(
     name: &'static str,
     init: &'static str,
     pieces: Vec<String>,
@@ -276,7 +265,12 @@ fn join(
     })
 }
 
-fn remux(name: &'static str, file: &'static str, streams: Vec<StreamDesc>, to: Container) -> Job {
+pub(crate) fn remux(
+    name: &'static str,
+    file: &'static str,
+    streams: Vec<StreamDesc>,
+    to: Container,
+) -> Job {
     Job::new(name, move |sources, dir| {
         Ok(MediaOp::Remux {
             input: Input::new(sources.place(file, dir)?, streams.clone()),
@@ -285,7 +279,7 @@ fn remux(name: &'static str, file: &'static str, streams: Vec<StreamDesc>, to: C
     })
 }
 
-fn extract(
+pub(crate) fn extract(
     name: &'static str,
     file: &'static str,
     streams: Vec<StreamDesc>,
@@ -373,7 +367,7 @@ pub fn all() -> Vec<Job> {
     };
     let ts = || -> Vec<String> { (0..PIECES).map(|n| format!("piece{n}.ts")).collect() };
 
-    vec![
+    let mut all = vec![
         merge(
             "merge H.264 + AAC into MP4",
             ("h264.mp4", h264()),
@@ -426,12 +420,7 @@ pub fn all() -> Vec<Job> {
         }
         .needs(&[Made::Hev1])
         .picture("hevc.mp4")
-        .sound("aac.m4a")
-        .known(
-            "cutlass",
-            &[About::Entry, About::Settings],
-            "it keeps the name hev1, which Apple's players do not open; hvc1 is what they take",
-        ),
+        .sound("aac.m4a"),
         merge(
             "merge AV1 + AAC into MP4",
             ("av1.mp4", stream(Av1, Mp4)),
@@ -531,12 +520,16 @@ pub fn all() -> Vec<Job> {
         )
         .needs(&[Made::Wide])
         .picture("wide.mp4")
-        .sound("wide.mp4")
-        .known(
-            "cutlass",
-            &[About::Looks],
-            "it writes no shape of the pixels, so the picture is shown too narrow or too wide",
-        ),
+        .sound("wide.mp4"),
+        remux(
+            "remux MP4 whose pixels are a little wide into MP4",
+            "wider.mp4",
+            vec![h264(), aac()],
+            Mp4,
+        )
+        .needs(&[Made::Wider])
+        .picture("wider.mp4")
+        .sound("wider.mp4"),
         remux(
             "remux MP4 whose picture is turned into MP4",
             "rotated.mp4",
@@ -544,13 +537,25 @@ pub fn all() -> Vec<Job> {
             Mp4,
         )
         .picture("rotated.mp4")
-        .sound("rotated.mp4")
-        .fails(
-            "cutlass",
-            "the turn can't be carried over yet",
-            "it says that it does this, since nobody tells it of the turn beforehand, and refuses \
-             when it has opened the file",
-        ),
+        .sound("rotated.mp4"),
+        remux(
+            "remux MP4 whose picture is mirrored into MP4",
+            "mirrored.mp4",
+            vec![h264(), aac()],
+            Mp4,
+        )
+        .needs(&[Made::Mirrored])
+        .picture("mirrored.mp4")
+        .sound("mirrored.mp4"),
+        remux(
+            "remux MP4 whose picture is mirrored and turned into MP4",
+            "transposed.mp4",
+            vec![h264(), aac()],
+            Mp4,
+        )
+        .needs(&[Made::Transposed])
+        .picture("transposed.mp4")
+        .sound("transposed.mp4"),
         remux(
             "remux MP4 with a title into MP4",
             "titled.mp4",
@@ -564,7 +569,7 @@ pub fn all() -> Vec<Job> {
         .known(
             "cutlass",
             &[About::Tags],
-            "it leaves out what an input says about itself",
+            "it leaves out what an input says about itself, since its writer has no place for text",
         ),
         remux(
             "remux fragmented M4A into M4A",
@@ -682,5 +687,7 @@ pub fn all() -> Vec<Job> {
             "subrip",
         )
         .needs(&[Made::Vp9, Made::Opus]),
-    ]
+    ];
+    all.extend(crate::webm::all());
+    all
 }

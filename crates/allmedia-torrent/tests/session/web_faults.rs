@@ -389,12 +389,16 @@ async fn one_that_sends_three_bad_pieces_is_dropped() {
     assert_eq!(web.state, WebSeedState::Dropped { reason });
     let asks: Vec<usize> = server.asks().iter().map(|ask| ask.range.len()).collect();
     assert_eq!(asks, [1024 * KIB, 64 * KIB, 64 * KIB]);
-    // All of that was for nothing, and it is known.
-    let bad = asks.iter().sum::<usize>() as u64;
-    until(&started.1, "through with it", |stats| {
-        stats.downloaded == bad && stats.wasted > 0
+    // All that came was for nothing, and it is known. How much that is depends
+    // on when a piece is checked: with the first bad one the rest of what was
+    // asked for is broken off, and what is still on its way is not counted.
+    let (asked, piece) = (asks.iter().sum::<usize>() as u64, 64 * KIB as u64);
+    let stats = until(&started.1, "through with it", |stats| {
+        stats.wasted >= 3 * piece
     })
     .await;
+    assert!(stats.wasted <= stats.downloaded, "{stats:#?}");
+    assert!(stats.downloaded <= asked, "{stats:#?}");
     finish(&torrent, server, started).await;
 }
 

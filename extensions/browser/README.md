@@ -13,8 +13,8 @@ documentation, and has to be checked by hand.
 ## What it does
 
 - **Takes over downloads**, once switched on in the popup. The link goes to the
-  app first; the browser's download is cancelled only after the app said yes.
-  On every other outcome it goes on in the browser untouched.
+  app first; the browser's download is cancelled only after the app has taken
+  it. On every other outcome it goes on in the browser untouched.
 - **Menu** "Download with All Media Downloader" on links, images, video and
   audio.
 - **Catches videos**: media files, HLS and DASH manifests, and `<video>` and
@@ -27,6 +27,8 @@ documentation, and has to be checked by hand.
   at once more. Keys and licence requests
   are never looked at.
 - **Off** per site or everywhere, in the popup.
+- **Says so where the click was** if the app did not take a link: "Not added: "
+  and the app's reason, in the button's place or in the row of the popup.
 
 Quality is chosen in the app, never here. Which site a page belongs to is also
 the app's business: it gets the link of the page and the caught link.
@@ -54,6 +56,9 @@ the app's business: it gets the link of the page and the caught link.
 - The lists of the tabs, and the links that were sent without an answer, are in
   `storage.session`, which is not written to disk.
   Only the switches are in `storage.local`.
+- Every message says which browser this is and which version of the extension,
+  so that the app can show what it is connected to. Nothing else about the
+  browser is sent.
 - Everything goes to the app on this computer and nowhere else.
 - In a private window the extension does nothing unless the user has allowed it
   there in the browser's own settings.
@@ -63,15 +68,41 @@ the app's business: it gets the link of the page and the caught link.
 To `app.allmedia.host`, each to a host process of its own:
 
 ```text
-{"v":1,"id":7,"type":"ping"}
-{"v":1,"id":8,"type":"show"}
-{"v":1,"id":9,"type":"add","links":[{"url":"https://…","page_url":"https://…",
- "page_title":"…","file_name":"…","headers":[{"name":"Referer","value":"…"}]}]}
+{"v":1,"id":7,"type":"ping","from":{"browser":"edge","version":"0.1.0"}}
+{"v":1,"id":8,"type":"show","from":{"browser":"edge","version":"0.1.0"}}
+{"v":1,"id":9,"type":"add","links":[{"url":"https://…","kind":"caught",
+ "page_url":"https://…","page_title":"…","file_name":"…",
+ "headers":[{"name":"Referer","value":"…"}]}],
+ "from":{"browser":"edge","version":"0.1.0"}}
 ```
+
+`kind` says how the extension came by a link, because the app can't see it from
+the link:
+
+| `kind` | What it is | What the app does |
+|---|---|---|
+| `caught` | A video that a player on the page was seen to load: from the button, from the popup, and from the menu on that player | Asks the site's extractor about the page first, if it has one for it, and takes the link if the page has nothing |
+| `chosen` | What the menu was opened on: a link, an image, or a video that was not caught | Downloads this link, whatever the page is |
+| `download` | A download that the browser had begun | The same |
+
+Without a `kind`, as from the first builds of this extension, the app takes a
+link with a page and no page title for a `download` and every other one for
+`caught`.
+
+`from` is the browser (`chrome`, `edge`, `firefox`, or `other` for any other,
+such as Brave or Opera) and the version in this extension's manifest. The app
+keeps when it last heard from each. So that it does, the extension sends a
+ping when the browser starts, when it was installed or updated, and when the
+popup opens, and never by a timer. A ping does not start the app, so an app
+that was closed then hears of the browser with the next message.
 
 Back come `{"id":9,"ok":true}`, for a ping also `running` and `version`, or
 `{"id":9,"ok":false,"error":"…","message":"…"}` with `not_running`, `refused`,
-`bad_request`, `version` or `unknown_outcome`. A browser that could not start
+`bad_request`, `version` or `unknown_outcome`. If the app took only some of
+several links, the yes has `"left_out":[{"number":2,"message":"…"}]`: which
+ones it did not take, the first being 1, and why. A download that was left out
+stays in the browser. A host that is older than this says yes and no more.
+A browser that could not start
 the host counts as `not_running`; a host that ends without an answer counts as
 `unknown_outcome`. After that the link is not sent again until the browser is
 closed, not by a click, the menu or a download, because the app may have it.
@@ -86,6 +117,7 @@ A download of that link stays in the browser.
 | `background.js`, `lib/` | The background script. `lib/extension.js` joins the browser's events to the rest; `lib/media.js` and `lib/tab.js` decide what is an entry |
 | `content.js`, `content/` | The script in pages, and the button. Content scripts can't be modules, so these share one object, `AllMedia` |
 | `popup.*` | The popup |
+| `tools/messages.js` | Writes the messages that the tests of the native host and of the app begin with, by `bun run messages`; a test fails when they are out of date |
 | `theme.css`, `content/theme.js` | The app's colours and sizes. Made from `theme.rs` by `bun run theme`; a test fails when they are out of date |
 | `icons/` | The mark. After a change to an SVG: `for s in 16 32 48 128; do rsvg-convert -w $s -h $s icons/mark.svg -o icons/mark-$s.png; done`, and 16 and 32 for `mark-light` and `mark-dark` |
 
@@ -127,7 +159,8 @@ cargo build -p allmedia-desktop -p allmedia-native-host
 Reload pages that were open before.
 
 1. The popup says "Connected" while the app runs, and "Not running" otherwise.
-   "Open All Media Downloader" starts it.
+   "Open All Media Downloader" starts it. After that the file `browsers` in the
+   app's data folder has a line for this browser.
 2. A page with an MP4 in a `<video>`: the button appears in the player's corner
    while the pointer moves over it, goes after two seconds, and a click brings
    the video to the app. The icon shows 1.
@@ -215,21 +248,21 @@ without their `.m3u8`, "late" is more than ten seconds after the one before, and
 One video is listed more than once:
 
 1. The first quality comes late, and nothing says surely that it is one:
-   `/v/film`, late `/v/a/index`. So late it is known only by a size or a word in
-   `QUALITY` or `TRACK`, by a bitrate behind the master's name, by lying in a
-   folder of that name beside the master, or by that very name in a folder
-   called like a size, a bitrate or a language, or by a folder like
-   `rendition_0`. Not by a mere number, as in
-   `/v/film`, late `/v/film_1`, or `/v/film-1`, late `/v/film-1_0` or
-   `/v/1/film-1`; not by a folder of the name elsewhere, as in `/v/film-1`, late
-   `/v/hls/film-1/2500/index`; and not where the name itself is a number:
-   `/v/7`, late `/v/2500/7`. On a second server names never tell for that long:
-   `/v/film`, late `//edge/x/film_720p`. The button sends the quality. Once one
-   quality is known, the others belong to its master at any time. So it is with
-   the second of two videos whose masters are loaded at once, if it starts later:
-   `/v/video-1`, `/v/cats`, `/v/hls/video-1_2500`, `/v/hls/video-1_5000`, late
+   `/v/film`, late `/v/a/index`. So late it is known only by a size or a word
+   in `QUALITY` or `TRACK`, by a bitrate behind the master's name in the same
+   folder, by lying in a folder of that name beside the master, or by that very
+   name in a folder called like a size, a bitrate or a language, or by a folder
+   like `rendition_0`. Not by a mere number, as in `/v/film`, late `/v/film_1`,
+   or `/v/film-1`, late `/v/film-1_0` or `/v/1/film-1`; not by a folder of the
+   name elsewhere, as in `/v/film-1`, late `/v/hls/film-1/2500/index`; and not
+   where the name itself is a number: `/v/7`, late `/v/2500/7`. On a second
+   server names never tell for that long: `/v/film`, late `//edge/x/film_720p`.
+   The button sends the quality. The same happens to the second of two videos
+   whose masters are loaded at once, if it starts late: `/v/video-1`,
+   `/v/cats`, `/v/hls/video-1_2500`, `/v/hls/video-1_5000`, late
    `/v/hls/cats_2500`, `/v/hls/cats_5000`. The first video is one entry and the
-   second is three, and the button sends the last.
+   second is three, and the button sends the last. Once one quality is known,
+   the others belong to its master at any time.
 2. The qualities lie in quite another folder of the same server: `/lists/42`,
    `/hls/42/720p`, `/hls/42/1080p`. The button sends the master if the first
    quality is not late and they have sizes or bitrates in their names or
@@ -357,7 +390,16 @@ Read on 2026-12-25.
 - Mozilla on [data that leaves an add-on](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/).
   It does not say whether a program on the same computer counts as outside.
   The manifest takes the strict reading and names what the app may get; look
-  at it again before the add-on is signed.
+  at it again before the add-on is signed. By that reading the name of the
+  browser and the version of the add-on, sent since 2026-12-30, would be
+  `technicalAndInteraction`, which can only be optional: the user could say no.
+  The manifest does not name it yet.
+- The names of the browsers, read on 2026-12-30: Microsoft on
+  [detecting Edge](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/user-agent-guidance),
+  MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands)
+  and [user agents](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Browser_detection_using_the_user_agent).
+  When an extension hears that the browser starts:
+  [onStartup](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup).
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
 Licensed under MIT or Apache-2.0, at your option.

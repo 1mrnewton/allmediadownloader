@@ -22,23 +22,32 @@ pub(super) enum Command {
     Retry,
     StartNow,
     ChooseQuality,
+    ImportCookies,
     Open,
     Reveal,
     CopyLink,
     CopyDetails,
+    /// The pieces of a torrent one after the other, or as they come.
+    InOrder,
+    StopSeeding,
+    SeedAgain,
     Remove,
     DeleteFiles,
 }
+
+/// What choosing is called of torrents.
+pub(super) const CHOOSE_FILES: &str = "Choose files…";
 
 /// The commands in the order of the menus, with a line between the groups.
 ///
 /// The first is what Space does, `toggle`: it pauses, or resumes when nothing
 /// can be paused, or tries again when all there is to resume has failed.
-pub(super) fn groups(toggle: Command) -> [Vec<Command>; 3] {
+pub(super) fn groups(toggle: Command) -> [Vec<Command>; 4] {
     use Command as C;
     [
-        vec![toggle, C::StartNow, C::ChooseQuality],
+        vec![toggle, C::StartNow, C::ChooseQuality, C::ImportCookies],
         vec![C::Open, C::Reveal, C::CopyLink, C::CopyDetails],
+        vec![C::InOrder, C::StopSeeding, C::SeedAgain],
         vec![C::Remove, C::DeleteFiles],
     ]
 }
@@ -51,10 +60,14 @@ impl Command {
             Self::Retry => "Retry",
             Self::StartNow => "Start now",
             Self::ChooseQuality => "Choose quality…",
+            Self::ImportCookies => "Import cookies…",
             Self::Open => "Open",
             Self::Reveal => words::SHOW_IN_FOLDER,
             Self::CopyLink => "Copy link",
             Self::CopyDetails => "Copy details",
+            Self::InOrder => "Download in order",
+            Self::StopSeeding => "Stop seeding",
+            Self::SeedAgain => "Seed again",
             Self::Remove => "Remove from list",
             Self::DeleteFiles => "Delete file…",
         }
@@ -74,13 +87,17 @@ impl Command {
             | Self::Retry
             | Self::StartNow
             | Self::ChooseQuality
+            | Self::ImportCookies
             | Self::CopyDetails
+            | Self::InOrder
+            | Self::StopSeeding
+            | Self::SeedAgain
             | Self::DeleteFiles => None,
         }
     }
 
     /// What the item in the menu bar runs. Copying a link has its item in
-    /// the Edit menu there.
+    /// the Edit menu there, and what only torrents have is in their row menu.
     ///
     /// An item with a single key only works where the key does, and the menu
     /// is for wherever the focus is. So it names the key while the list has
@@ -93,9 +110,10 @@ impl Command {
             Self::Retry => Box::new(keys::RetrySelected),
             Self::StartNow => Box::new(keys::StartSelectedNow),
             Self::ChooseQuality => Box::new(keys::ChooseQuality),
+            Self::ImportCookies => Box::new(keys::ImportCookies),
             Self::Open => Box::new(keys::OpenFromMenu),
             Self::Reveal => Box::new(keys::RevealSelected),
-            Self::CopyLink => return None,
+            Self::CopyLink | Self::InOrder | Self::StopSeeding | Self::SeedAgain => return None,
             Self::CopyDetails => Box::new(keys::CopyDetails),
             Self::Remove if in_list => Box::new(keys::RemoveSelected),
             Self::Remove => Box::new(keys::RemoveFromMenu),
@@ -118,7 +136,20 @@ impl Downloads {
                 ids.iter().any(|&id| self.position(id).is_some())
             }
             Command::ChooseQuality => !self.waiting_of(ids).is_empty(),
+            Command::ImportCookies => !self.may_need_login(ids).is_empty(),
             Command::StartNow => !self.queued(ids).is_empty(),
+            Command::InOrder => !self.with_order(ids).is_empty(),
+            Command::StopSeeding => !self.sending(ids).is_empty(),
+            Command::SeedAgain => !self.sent(ids).is_empty(),
+        }
+    }
+
+    /// What the command is called for these downloads.
+    fn label(&self, command: Command, ids: &[JobId]) -> &'static str {
+        match command {
+            Command::ChooseQuality if self.choose_files(ids) => CHOOSE_FILES,
+            Command::CopyLink if self.have_magnets(ids) => "Copy magnet link",
+            command => command.label(),
         }
     }
 
@@ -140,6 +171,8 @@ pub(super) struct Offers {
     /// What the first place of the menus does.
     pub(super) toggle: Command,
     allowed: Vec<Command>,
+    /// The choice that they wait for is one of files.
+    pub(super) choose_files: bool,
     pub(super) can_pause_all: bool,
     pub(super) can_resume_all: bool,
 }
@@ -153,6 +186,7 @@ impl Offers {
             allowed: every
                 .filter(|&command| list.allows(command, selected))
                 .collect(),
+            choose_files: list.choose_files(selected),
             can_pause_all: list.any_can_pause(),
             can_resume_all: list.any_can_resume(),
         }
@@ -185,13 +219,17 @@ impl MainView {
                 entries.push(MenuEntry::Separator);
             }
             for command in group {
-                let (main, ids) = (cx.weak_entity(), ids.to_vec());
-                let mut item = MenuItem::new(command.label()).on_choose(move |window, cx| {
+                let label = self.list.label(command, ids);
+                let (main, of) = (cx.weak_entity(), ids.to_vec());
+                let mut item = MenuItem::new(label).on_choose(move |window, cx| {
                     // The window is there, or there would be no menu.
-                    let _ = main.update(cx, |main, cx| main.perform(command, &ids, window, cx));
+                    let _ = main.update(cx, |main, cx| main.perform(command, &of, window, cx));
                 });
                 if let Some(shortcut) = command.shortcut(toggle) {
                     item = item.shortcut(shortcut);
+                }
+                if command == Command::InOrder {
+                    item = item.checked(self.list.are_in_order(ids));
                 }
                 if command == Command::DeleteFiles {
                     item = item.destructive();
@@ -200,6 +238,13 @@ impl MainView {
             }
         }
         entries
+    }
+
+    /// Starts these downloads before their turn, or their time.
+    pub(super) fn start_now(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
+        self.run(cx, async move |core| {
+            each(ids, "started", async |id| core.start_now(id).await).await
+        });
     }
 
     /// Does this with these downloads: with those of them that are still
@@ -227,26 +272,38 @@ impl MainView {
             }
             Command::CopyLink => {
                 let links = self.list.links(ids);
-                let said = if links.contains('\n') {
-                    "Links copied."
-                } else {
-                    "Link copied."
+                let said = match (self.list.have_magnets(ids), links.contains('\n')) {
+                    (true, true) => "Magnet links copied.",
+                    (true, false) => "Magnet link copied.",
+                    (false, true) => "Links copied.",
+                    (false, false) => "Link copied.",
                 };
                 self.copy(links, said, cx);
             }
             Command::CopyDetails => {
-                let report = self.list.failure_report(ids, &self.folder_name);
+                let report = self.list.failure_report(ids, &self.surroundings());
                 self.copy(report, "Details copied.", cx);
             }
             Command::Remove => self.ask_to_remove(ids, window, cx),
             Command::DeleteFiles => self.ask_to_delete(ids, window, cx),
             Command::ChooseQuality => self.choose_quality(ids, window, cx),
-            Command::StartNow => {
-                let ids = self.list.queued(ids);
+            Command::ImportCookies => self.import_cookies(ids, window, cx),
+            Command::StartNow => self.start_now(self.list.queued(ids), cx),
+            Command::InOrder => {
+                let in_order = !self.list.are_in_order(ids);
+                let ids = self.list.with_order(ids);
                 self.run(cx, async move |core| {
-                    each(ids, "started", async |id| core.start_now(id).await).await
+                    let set = async |id| core.set_sequential(id, in_order).await;
+                    each(ids, "changed", set).await
                 });
             }
+            Command::StopSeeding => {
+                let ids = self.list.sending(ids);
+                self.run(cx, async move |core| {
+                    each(ids, "stopped", async |id| core.stop_seeding(id).await).await
+                });
+            }
+            Command::SeedAgain => self.resume_each(self.list.sent(ids), cx),
         }
     }
 

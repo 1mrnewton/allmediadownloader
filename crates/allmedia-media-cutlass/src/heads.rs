@@ -54,16 +54,40 @@ pub(crate) fn read(
     file: usize,
     tracks: &[u32],
 ) -> Result<Vec<Option<Head>>, MediaError> {
-    walk(pieces, file, tracks).map_err(|trouble| match trouble {
+    walk(pieces, file, tracks).map_err(|trouble| told(trouble, pieces, control, file))
+}
+
+/// The trouble with a file as the run returns it.
+fn told(trouble: Trouble, pieces: &mut Pieces<'_>, control: &Control, file: usize) -> MediaError {
+    let path = pieces.path(file).unwrap_or("".as_ref());
+    match trouble {
+        Trouble::Bad(reason) => MediaError::unreadable(path, reason),
+        Trouble::Unfit(reason) => MediaError::unfit(path, reason, Vec::new()),
         Trouble::Read(error) => fault::read_failed(pieces, control, file, &error),
-        Trouble::Bad(reason) => {
-            MediaError::unreadable(pieces.path(file).unwrap_or("".as_ref()), reason)
-        }
-        Trouble::Unfit(reason) => {
-            let path = pieces.path(file).unwrap_or("".as_ref());
-            MediaError::unfit(path, reason, Vec::new())
-        }
+    }
+}
+
+/// Reads the contents of the first `moov`, the description the demuxer goes
+/// by. An input it has opened has one.
+pub(crate) fn movie(pieces: &mut Pieces<'_>, control: &Control) -> Result<Vec<u8>, MediaError> {
+    find_movie(pieces).map_err(|trouble| {
+        let file = pieces.reading().unwrap_or(0);
+        told(trouble, pieces, control, file)
     })
+}
+
+fn find_movie(pieces: &mut Pieces<'_>) -> Result<Vec<u8>, Trouble> {
+    let (mut at, end) = (0, pieces.len());
+    while at < end {
+        let (kind, body) = header(pieces, at, end)?;
+        if &kind == b"moov" {
+            let mut movie = vec![0; loadable(&body)?];
+            pieces.peek(body.start, &mut movie).map_err(Trouble::Read)?;
+            return Ok(movie);
+        }
+        at = body.end;
+    }
+    Err(DAMAGED)
 }
 
 fn walk(
@@ -257,12 +281,12 @@ fn fragment(moof: &[u8], tracks: &[u32], heads: &mut [Option<Head>]) -> Option<(
 }
 
 /// The `N` bytes at `at`.
-fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..at + N)?.try_into().ok()
+pub(crate) fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
 
 /// The boxes in the contents of another, each with its kind and contents.
-fn children(mut bytes: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+pub(crate) fn children(mut bytes: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
     let mut found = Vec::new();
     // A rest that is too short for a header is padding.
     while bytes.len() >= 8 {

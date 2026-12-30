@@ -93,6 +93,15 @@ impl Extractor for ScriptedExtractor {
         hosts::is_on(&self.script.links, url) && self.builtin.site_for(url).is_none_or(ours)
     }
 
+    /// What the built-in extractor of the site says, as the file has no way to
+    /// say it of a script. It only decides whether a link is offered without
+    /// being asked for: one that the user adds goes to the script either way.
+    fn refuses(&self, url: &Url) -> bool {
+        self.builtin
+            .site_for(url)
+            .is_some_and(|site| site.refuses(url))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,

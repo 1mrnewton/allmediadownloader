@@ -486,7 +486,7 @@ fn ffmpeg_decodes_a_stream_whose_parameter_sets_change() {
         (
             "same-number-hevc",
             VideoCodec::Hevc,
-            "hvc1",
+            "hev1",
             [
                 format!("{x265}:bframes=2:ref=1:qp=30"),
                 format!("{x265}:bframes=2:ref=3:qp=40:amp=1:rect=1"),

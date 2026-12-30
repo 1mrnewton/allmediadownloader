@@ -1,0 +1,102 @@
+use std::{error, fmt, path::PathBuf};
+
+use crate::{Error, System, Version};
+
+/// Why an update was not put in place. The app that is installed is still
+/// there and complete.
+///
+/// The first five say that this copy of the app never can or never may
+/// replace itself, or not where it is now. The user has to update it another
+/// way.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum InstallError {
+    /// The app came with a package manager (`.deb`, Flatpak), which updates it.
+    PackageManager,
+    /// The program runs from no place where an installed app is, such as the
+    /// folder that cargo builds in.
+    NotInstalled(PathBuf),
+    /// The file is not one that installs on this system.
+    WrongSystem(Option<System>),
+    /// The user has no right to change the folder the app is in.
+    NotWritable(PathBuf),
+    /// What would be replaced is a link, or belongs to somebody else.
+    NotOurs(PathBuf),
+    /// The file has changed since [`Updates::ready`](crate::Updates::ready)
+    /// gave it out, or is gone.
+    Changed,
+    /// It is not newer than what is running.
+    NotNewer { found: Version, running: Version },
+    /// It is newer, and not the version the manifest spoke of.
+    OtherVersion { found: Version, expected: Version },
+    /// There is no app in the disk image.
+    NoApp,
+    /// There is more than one app in the disk image.
+    SeveralApps,
+    /// It is another app. Holds its bundle identifier.
+    OtherApp(String),
+    /// An app that does not say what it is, in the way every app does.
+    Unreadable(PathBuf),
+    /// The system's own signature of the app is missing, or does not fit what
+    /// is in it. Holds what `codesign` said.
+    BrokenSeal(String),
+    /// The new app is not signed by the team that signed the running one.
+    OtherTeam,
+    /// A program of the system could not do its part.
+    Tool { program: PathBuf, said: String },
+    /// [`Error::Busy`], or a file that could not be read or written.
+    Files(Error),
+}
+
+impl fmt::Display for InstallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PackageManager => {
+                f.write_str("the package manager that installed this app updates it")
+            }
+            Self::NotInstalled(path) => write!(f, "{} is not an installed app", path.display()),
+            Self::WrongSystem(Some(system)) => {
+                write!(f, "the update is not a file that installs on {system}")
+            }
+            Self::WrongSystem(None) => f.write_str("there are no updates for this system"),
+            Self::NotWritable(path) => write!(f, "no right to change {}", path.display()),
+            Self::NotOurs(path) => write!(
+                f,
+                "{} is a link or belongs to another user, and is not replaced",
+                path.display()
+            ),
+            Self::Changed => f.write_str("the downloaded update has changed or is gone"),
+            Self::NotNewer { found, running } => {
+                write!(f, "the update is version {found}, and {running} is running")
+            }
+            Self::OtherVersion { found, expected } => {
+                write!(f, "the update is version {found} and should be {expected}")
+            }
+            Self::NoApp => f.write_str("there is no app in the update"),
+            Self::SeveralApps => f.write_str("there is more than one app in the update"),
+            Self::OtherApp(id) => write!(f, "the update is another app, {id}"),
+            Self::Unreadable(path) => {
+                write!(f, "{} does not say which app it is", path.display())
+            }
+            Self::BrokenSeal(said) => write!(f, "the signature of the app is not valid: {said}"),
+            Self::OtherTeam => f.write_str("the update is not signed by the makers of this app"),
+            Self::Tool { program, said } => write!(f, "{} failed: {said}", program.display()),
+            Self::Files(e) => e.fmt(f),
+        }
+    }
+}
+
+impl error::Error for InstallError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Files(e) => e.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<Error> for InstallError {
+    fn from(e: Error) -> Self {
+        Self::Files(e)
+    }
+}

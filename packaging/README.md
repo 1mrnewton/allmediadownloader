@@ -1,8 +1,8 @@
 # Packaging
 
 What turns a release build into something people can install. macOS is built
-and tried. The packages for Linux are built, and not tried there yet. Windows
-has a list of what it will need.
+and tried. The packages for Linux are built, and not tried there yet. The
+installer for Windows is written, and not built yet.
 
 | File | What it is |
 |---|---|
@@ -18,6 +18,8 @@ has a list of what it will need.
 | `linux/deb.py` | Puts a folder into a `.deb` |
 | `linux/app.desktop`, `linux/AppRun`, `linux/firefox.json` | The app in the menu, the start of the AppImage, and the native host's manifest for Firefox |
 | `linux/icon/` | The icon: a drawing, five more for small sizes, and the PNGs made from them |
+| `windows/` | The installer for Windows. [Its README](windows/README.md) has a list of its own |
+| `check-systems.sh` | Checks the code for Windows and Linux on another system |
 | `licences.py` | Writes the licences of everything in the shipped programs |
 | `test_licences.py` | Its tests: `python3 packaging/test_licences.py` |
 
@@ -171,22 +173,22 @@ works with it, without an entitlement.
 
 `stapler` changes the image. A checksum for the self-update is made after it.
 
+## The code for Windows and Linux, on a Mac
+
+```sh
+packaging/check-systems.sh
+```
+
+For each crate and app it says whether it compiles for Windows and Linux, with
+its tests and without a warning, and whether the icon and the version get into a
+program for Windows. It starts nothing there, so it finds a slip in code that a
+Mac never compiles, and no fault in what that code does. It is not a part of CI.
+What it needs and leaves out is written at its top.
+
 ## Windows
 
-Nothing is built. It will need:
-
-- an installer for one user, without administrator rights, that puts
-  `allmedia.exe` and `allmedia-native-host.exe` in one folder: the host looks
-  for the app beside itself;
-- a registry key for each browser with the path of the native host's manifest
-  (`allmedia-native-host manifest` writes the text and names the key), and an
-  uninstaller that takes them out again;
-- `magnet:`, `.torrent` and `amd://` in the registry, when the app takes them;
-- an `.ico` from the mark on a full square, radius 8 at 256 px (DESIGN 6.5),
-  built into the program with the version;
-- the `.pdb` of each release, kept as the `.dSYM` is here;
-- `licences.py --target x86_64-pc-windows-msvc`;
-- a signature on both programs and on the installer (SignPath).
+[`windows/README.md`](windows/README.md) has what the installer does, what was
+checked of it on a Mac, and the steps to make and try it on Windows.
 
 ## Linux
 

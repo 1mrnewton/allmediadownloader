@@ -161,16 +161,59 @@ fn a_command_that_can_not_work_is_an_error_and_writes_nothing() {
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
+/// With `--root` a file stands in for each key of the registry.
 #[cfg(windows)]
 #[test]
-fn windows_is_told_the_registry_key() {
-    let home = Folder::new();
-    let output = run(
-        "install",
-        home.path(),
-        &["--browser", "chrome", "--id", "abc"],
-    );
-    assert!(!output.status.success());
-    let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.contains(r"Google\Chrome\NativeMessagingHosts\app.allmedia.host"));
+fn a_manifest_is_installed_and_removed_with_its_key() {
+    for (browser, vendor, id) in [
+        ("chrome", r"Google\Chrome", "abc"),
+        ("edge", r"Microsoft\Edge", "abc"),
+        ("chromium", "Chromium", "abc"),
+        ("firefox", "Mozilla", "amd@example.org"),
+    ] {
+        let home = Folder::new();
+        let key = home.path().join(format!(
+            r"HKEY_CURRENT_USER\SOFTWARE\{vendor}\NativeMessagingHosts\app.allmedia.host"
+        ));
+        let options = ["--browser", browser, "--id", id];
+        // Twice: an update writes it again.
+        for _ in 0..2 {
+            let output = run("install", home.path(), &options);
+            assert!(output.status.success(), "{output:?}");
+        }
+        let place = fs::read_to_string(&key).unwrap();
+        assert!(Path::new(&place).starts_with(home.path().join(r"AppData\Local")));
+        let manifest: Value = serde_json::from_slice(&fs::read(&place).unwrap()).unwrap();
+        assert_eq!(manifest["name"], "app.allmedia.host");
+        let path = manifest["path"].as_str().unwrap();
+        assert!(!path.starts_with(r"\\?\"), "{path}");
+        assert_eq!(
+            Path::new(path).canonicalize().unwrap(),
+            Path::new(HOST).canonicalize().unwrap()
+        );
+
+        // The second time there is nothing to do.
+        for _ in 0..2 {
+            let output = run("uninstall", home.path(), &options);
+            assert!(output.status.success(), "{output:?}");
+            assert!(!key.exists() && !Path::new(&place).exists());
+        }
+
+        // The key of somebody else stays, and the error names it.
+        let other = r"C:\Other\host.json";
+        fs::write(&key, other).unwrap();
+        for command in ["install", "uninstall"] {
+            let output = run(command, home.path(), &options);
+            assert!(!output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stderr).unwrap();
+            assert!(text.contains(vendor) && text.contains(other), "{text}");
+            assert_eq!(fs::read_to_string(&key).unwrap(), other);
+        }
+        assert_eq!(
+            fs::read_dir(home.path().join(r"AppData\Local"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }

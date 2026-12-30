@@ -13,7 +13,7 @@ use std::{
 
 use allmedia_core::{
     Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind,
-    Inspection, MediaInfo, Playlist, PlaylistEntry, Protocol, Url,
+    Inspection, LiveFixes, MediaInfo, Playlist, PlaylistEntry, Protocol, Url,
 };
 use allmedia_extract::ExtractCx;
 use allmedia_net::{Net, NetResponse, header::CONTENT_TYPE};
@@ -24,6 +24,7 @@ use crate::{
     args::InfoArgs,
     kind,
     link::{of_site, without_login},
+    paths,
     stop::{Stop, interrupts},
     ui::{self, Screen, Size},
     wait::Look,
@@ -33,15 +34,21 @@ use crate::{
 /// didn't bring it. The rest is printed without it.
 const EXTRA_WAIT: Duration = Duration::from_secs(10);
 
+/// Of a core that only looks. The download folder is never used, and all but
+/// the live fixes stays in memory.
+pub(crate) fn config() -> CoreConfig {
+    let mut config = CoreConfig::new(PathBuf::new());
+    config.timetable = false;
+    config.live_fixes = LiveFixes::built_in(&paths::data());
+    config
+}
+
 /// Looks at the link and returns the text to print.
 pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     let mut interrupts = interrupts()?;
     let mut screen = Screen::new(args.verbose);
     let mut look = Look::start(&mut screen);
-    // Everything stays in memory, and the download folder is never used:
-    // this core only looks.
-    let mut config = CoreConfig::new(PathBuf::new());
-    config.timetable = false;
+    let config = config();
     let net = Net::new(&config.net).map_err(|e| Stop::failed(e.to_string()))?;
     let core = Core::spawn(config).await?;
     let answer = look_at(&core, net, &url, args.headers);

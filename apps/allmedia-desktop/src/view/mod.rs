@@ -4,13 +4,13 @@
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use allmedia_core::{CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_core::{Conditions, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use allmedia_ipc::Link;
 use allmedia_log::crash::Report;
 use gpui::{
@@ -22,34 +22,41 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
 
 use crate::{
+    clipboard::{Offered, Watcher},
+    cookies::Cookies,
     crash::{self, CrashDialog, CrashEvent, OpenLink},
     format::Day,
-    input::{Submit, TextInput},
+    input::{Clip, Submit, TextInput},
     instance::add_each,
     paths::{self, SaveFolder},
     refused::Refused,
     settings::{PickPath, system_picker},
     theme::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
-        SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
+        SLOT, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
-    ui::{Motion, Sample, Scrollbar, Stage, Toasts, keyboard_root},
+    ui::{Motion, Pictures, Sample, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
+mod banners;
 mod choosing;
 mod commands;
 mod empty;
 mod failures;
+mod files;
 mod header;
 mod history;
 mod keys;
 mod list;
+mod logins;
 mod menu;
 mod menus;
 mod messages;
 mod meter;
 mod model;
+mod needs;
 mod pane;
+mod pieces;
 mod quality;
 mod questions;
 mod row;
@@ -81,6 +88,8 @@ pub(crate) struct MainView {
     /// Where they are saved now, and how that is shown.
     folder: PathBuf,
     folder_name: String,
+    /// The network and the disks, as the core sees them.
+    conditions: Arc<Conditions>,
     /// Whether the last look for ffmpeg found one. It is only known once it
     /// has been asked for.
     has_ffmpeg: bool,
@@ -88,6 +97,14 @@ pub(crate) struct MainView {
     pick_path: PickPath,
     /// The picker that the banner about the folder has opened.
     picking: Option<Task<()>>,
+    /// Asks them for torrent files, and that while it is open.
+    pick_files: files::PickFiles,
+    picking_files: Option<Task<()>>,
+    /// The files that are dragged over the window, of any kind.
+    dragged: Vec<PathBuf>,
+    /// What a drag of a test has with it: only gpui can put files into one.
+    #[cfg(test)]
+    drags: Option<Vec<PathBuf>>,
     input: Entity<TextInput>,
     /// What the core refused of what was in the field, which is marked for as
     /// long as it holds exactly this.
@@ -95,6 +112,9 @@ pub(crate) struct MainView {
     /// The text of the field that the core is taking as a link. The field is
     /// as good as empty while it holds this.
     adding: Option<String>,
+    /// Watches for copied links if the user wants it, and what it offers.
+    copied: Entity<Watcher>,
+    offered: Option<Offered>,
     list: Downloads,
     filter: Filter,
     /// The filter the keyboard is on, while the filters have it.
@@ -106,8 +126,10 @@ pub(crate) struct MainView {
     /// The columns the window has room for; set every render.
     columns: Columns,
     /// The speed of all downloads together, one sample a second, the newest
-    /// last. The core says nothing of uploads.
+    /// last.
     speeds: VecDeque<Sample>,
+    /// The question for the pieces of torrents, until it is answered.
+    asking_pieces: Option<Task<()>>,
     /// The day the rows are read on, which tells how they write a date.
     today: Option<Day>,
     toasts: Entity<Toasts>,
@@ -119,7 +141,13 @@ pub(crate) struct MainView {
     crashed: Option<Crashed>,
     /// The format sheet, and the downloads that wait for one.
     choosing: choosing::Choosing,
+    /// The user's cookies, and the dialog that asks before some are taken.
+    logins: logins::Logins,
     more_places: menu::MorePlaces,
+    /// Those of the rows in sight.
+    pictures: Entity<Pictures>,
+    #[cfg(test)]
+    rows_drawn: std::cell::Cell<usize>,
     /// Nothing can be saved to the folder: a banner says so. Whoever watches
     /// it takes the banner away.
     folder_blocked: bool,
@@ -145,8 +173,8 @@ pub(crate) struct MainView {
     _sampler: Task<()>,
     /// Enter in the link field, the field's edits, the window coming to the
     /// front or leaving it, and the keyboard leaving the filters and arriving
-    /// at the list; and any change of this view.
-    _subscriptions: [Subscription; 6],
+    /// at the list; copied links; and any change of this view.
+    _subscriptions: [Subscription; 9],
 }
 
 /// A text in the link field that the core did not take.
@@ -178,15 +206,21 @@ impl MainView {
         core: CoreHandle,
         font: &'static str,
         downloads: SaveFolder,
+        cookies: Entity<Cookies>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         keys::init(window.window_handle(), cx);
         cx.set_global(KeyboardNav::default());
-        let input =
-            cx.new(|cx| TextInput::new("Paste a link", cx).tab_index(TabPlace::LinkField.index()));
+        let input = cx.new(|cx| {
+            TextInput::new("Paste a link or magnet", cx).tab_index(TabPlace::LinkField.index())
+        });
         let (nav_focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
+        let pictures = Pictures::new(SLOT, cx);
+        let copied = cx.new(|_| Watcher::new(core.clone()));
         let subscriptions = [
+            // One has come.
+            cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx)),
             // The Download button follows whether the field holds anything,
             // and a refused link is forgiven as soon as the text changes.
@@ -197,8 +231,23 @@ impl MainView {
                 }
                 cx.notify();
             }),
+            cx.subscribe(&input, |this, _, clip: &Clip, cx| {
+                this.copied.update(cx, |copied, cx| match clip {
+                    Clip::Copied(text) => copied.copied_here(text, cx),
+                    Clip::Pasted(text) => copied.pasted_here(text, cx),
+                });
+            }),
+            cx.observe(&copied, |this, copied, cx| {
+                this.offered = copied.read(cx).offered();
+                cx.notify();
+            }),
             // The selection marker is neutral while another window is in front.
-            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.copied.update(cx, Watcher::look);
+                }
+                cx.notify();
+            }),
             // gpui tells of the focus while it draws, and does not draw what
             // changes then. So the filters are made ready for the next time
             // when they are left, and the list waits for the end of the
@@ -260,10 +309,18 @@ impl MainView {
             folder,
             pick_path: system_picker(),
             picking: None,
+            pick_files: files::system_picker(),
+            picking_files: None,
+            dragged: Vec::new(),
+            #[cfg(test)]
+            drags: None,
+            conditions: Arc::default(),
             has_ffmpeg: false,
             input,
             not_a_link: None,
             adding: None,
+            copied,
+            offered: None,
             list: Downloads::default(),
             filter: Filter::All,
             nav_at: Filter::All,
@@ -272,6 +329,7 @@ impl MainView {
             visible: Vec::new(),
             columns: Columns::default(),
             speeds: VecDeque::from(vec![Sample::default(); SPEED_SAMPLES_METER]),
+            asking_pieces: None,
             today: Day::today(),
             toasts: cx.new(|cx| Toasts::new(window, cx)),
             offers: None,
@@ -279,7 +337,11 @@ impl MainView {
             asking: None,
             crashed: None,
             choosing: choosing::Choosing::new(cx),
+            logins: logins::Logins::new(cookies, cx),
             more_places: menu::MorePlaces::default(),
+            pictures,
+            #[cfg(test)]
+            rows_drawn: std::cell::Cell::default(),
             folder_blocked: false,
             folder_watch: None,
             content: cx.new(|cx| Content::new(&main, cx)),
@@ -340,7 +402,8 @@ impl MainView {
     fn reset(&mut self, read: Result<ListRead, CoreError>, cx: &mut Context<Self>) {
         let before = self.order();
         match read {
-            Ok((jobs, settings)) => {
+            Ok((jobs, settings, conditions)) => {
+                self.conditions = conditions;
                 self.list.reset(jobs);
                 self.list.set_settings(&settings);
                 self.follow_settings(settings, cx);
@@ -371,6 +434,11 @@ impl MainView {
         if let CoreEvent::Settings(settings) = &event {
             self.follow_settings(settings.clone(), cx);
         }
+        if let CoreEvent::Conditions(now) = &event {
+            self.conditions = now.clone();
+            self.renew_space(cx);
+            cx.notify();
+        }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
             _ => None,
@@ -381,7 +449,9 @@ impl MainView {
                 // What a list becomes was never a link of its own. It bears
                 // the time of the list, and there is nothing to ask about it.
                 if job.details.playlist.is_none() {
-                    self.note_added(job.id, job.created_at);
+                    self.note_added(job);
+                    self.copied
+                        .update(cx, |copied, cx| copied.added(&job.url, cx));
                 }
                 Some(job.id)
             }
@@ -417,12 +487,14 @@ impl MainView {
         }
         if let Some(id) = removed {
             self.selection.forget(id);
+            self.logins.seen.forget(id);
         }
         if let Some(id) = done {
             self.end_completion_later(id, cx);
         }
         if let Some(id) = about {
             self.note_stage(id, cx);
+            self.renew_picture(id, cx);
         }
     }
 
@@ -433,6 +505,8 @@ impl MainView {
             // They offer what the default was then.
             self.choosing.forget_found();
         }
+        self.copied
+            .update(cx, |copied, cx| copied.follow(&self.settings, cx));
         let folder = self.downloads.folder(&self.settings);
         if self.folder != folder {
             self.folder = folder.to_owned();
@@ -464,9 +538,10 @@ impl MainView {
         let now = cx.background_executor().now();
         self.list.second(now, history::now());
         self.refresh_details(cx);
+        self.ask_for_pieces(cx);
         let now = Sample {
             down: self.list.total_speed(),
-            up: 0,
+            up: self.list.total_up_speed(),
         };
         // Skip redraws while everything is idle and the graph is flat.
         let idle = Sample::default();
@@ -511,6 +586,13 @@ impl MainView {
         }
     }
 
+    /// Adds what the banner offers, as a link from outside.
+    fn add_copied(&mut self, cx: &mut Context<Self>) {
+        if let Some(links) = self.copied.update(cx, Watcher::take) {
+            self.add_links(&links, false, cx);
+        }
+    }
+
     /// Adds the links in `text`, which is that of the link field if it was
     /// `typed`.
     fn add_links(&mut self, text: &str, typed: bool, cx: &mut Context<Self>) {
@@ -533,20 +615,14 @@ impl MainView {
                 if this.adding == typed {
                     this.adding = None;
                 }
-                // Show the new downloads even if a filter hides them.
-                if !refused.as_ref().is_some_and(Refused::is_all)
-                    && this.filter != Filter::All
-                    && this.filter != Filter::Active
-                {
-                    this.set_filter(Filter::All, cx);
-                }
+                this.show_added(refused.as_ref(), cx);
                 // What was typed since then is the next link.
                 let is_there = typed.is_some_and(|typed| this.input.read(cx).text() == typed);
                 match refused {
                     None if is_there => this.input.update(cx, |input, cx| input.reset("", cx)),
                     None => {}
                     Some(refused) if is_there => this.keep_refused(&refused, cx),
-                    Some(refused) => this.complain(refused.toast(), cx),
+                    Some(refused) => this.tell_of_refused(&refused, cx),
                 }
                 cx.notify();
             });
@@ -554,10 +630,27 @@ impl MainView {
         .detach();
     }
 
+    /// Shows the new downloads even if the filter hides them. `refused` are
+    /// those that were not added.
+    fn show_added(&mut self, refused: Option<&Refused>, cx: &mut Context<Self>) {
+        let is_hidden = !matches!(self.filter, Filter::All | Filter::Active);
+        if is_hidden && !refused.is_some_and(Refused::is_all) {
+            self.set_filter(Filter::All, cx);
+        }
+    }
+
     /// Leaves in the link field what was not added of its links, and says why.
     fn keep_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
-        if !refused.is_all() {
-            let left = refused.texts().join(" ");
+        if !refused.same_torrents().is_empty() {
+            // Nothing is left to do about any of them.
+            self.input.update(cx, |input, cx| input.reset("", cx));
+            self.tell_of_refused(refused, cx);
+            return;
+        }
+        let left = refused.texts();
+        let typed = self.input.read(cx).text();
+        if !typed.split_whitespace().eq(left.iter().copied()) {
+            let left = left.join(" ");
             self.input.update(cx, |input, cx| input.reset(left, cx));
         }
         match refused.in_field() {
@@ -669,8 +762,17 @@ impl MainView {
     }
 
     fn reveal(&mut self, id: JobId, cx: &mut Context<Self>) {
-        if let Some(file) = self.file_of(id, cx) {
-            cx.reveal_path(&file);
+        if let Some(row) = self.list.get(id)
+            && let Some(file) = row.job.dest.clone()
+        {
+            self.show_in_folder(&file, cx);
+        }
+    }
+
+    /// Shows a file in the system's file manager.
+    fn show_in_folder(&mut self, file: &Path, cx: &mut Context<Self>) {
+        if self.is_there(file, cx) {
+            cx.reveal_path(file);
         }
     }
 
@@ -678,15 +780,21 @@ impl MainView {
     /// the system would do nothing, so the window says so.
     fn file_of(&mut self, id: JobId, cx: &mut Context<Self>) -> Option<PathBuf> {
         let file = self.list.get(id)?.job.dest.clone()?;
-        if file.exists() {
-            return Some(file);
+        self.is_there(&file, cx).then_some(file)
+    }
+
+    fn is_there(&mut self, file: &Path, cx: &mut Context<Self>) -> bool {
+        let is_there = file.exists();
+        if !is_there {
+            self.complain("The file isn’t in its folder any more.", cx);
         }
-        self.complain("The file isn’t in its folder any more.", cx);
-        None
+        is_there
     }
 
     fn copy(&mut self, text: String, said: &'static str, cx: &mut Context<Self>) {
         if !text.is_empty() {
+            self.copied
+                .update(cx, |copied, cx| copied.copied_here(&text, cx));
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.say(said, cx);
         }
@@ -724,6 +832,7 @@ impl MainView {
         let offers = self.offers();
         let labels = menus::Labels {
             toggle: offers.toggle,
+            choose_files: offers.choose_files,
             resumes_all: !offers.can_pause_all && offers.can_resume_all,
             in_list: self.list_focus.is_focused(window),
             has_details: self.pane.is_open(),
@@ -759,7 +868,7 @@ impl MainView {
             .flex()
             .flex_col()
             .child(self.render_toolbar(window, cx))
-            .children(self.render_banner(cx))
+            .children(self.render_banner(window, cx))
             .child(self.render_list_header(&t))
             .child(self.render_list(window, cx))
             .children(self.render_details_room(cx))
@@ -802,6 +911,8 @@ impl Render for MainView {
             .children(self.render_row_menu())
             .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
             .children(self.choosing.sheet())
+            .children(self.choosing.torrent_sheet())
+            .children(self.logins.importer.read(cx).dialog())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
             // Over the scrims of these. A menu is over them wherever it is.
             .child(self.toasts.clone())
@@ -873,10 +984,14 @@ async fn each(
 const FIRST_LIST_WAIT: Duration = Duration::from_millis(100);
 
 /// What the window starts from: every download, and the settings it shows.
-type ListRead = (Vec<JobView>, Arc<Settings>);
+type ListRead = (Vec<JobView>, Arc<Settings>, Arc<Conditions>);
 
 async fn read_list(core: CoreHandle) -> Result<ListRead, CoreError> {
-    Ok((core.list().await?, core.settings().await?))
+    Ok((
+        core.list().await?,
+        core.settings().await?,
+        core.conditions().await?,
+    ))
 }
 
 /// Feeds core events into the view until the view or the core goes away, or

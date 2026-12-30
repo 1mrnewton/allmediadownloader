@@ -268,6 +268,10 @@ impl Extractor for GitLab {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(classify(url), Some(Link::Page(_)))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,

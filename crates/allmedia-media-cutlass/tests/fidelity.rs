@@ -1,0 +1,521 @@
+//! What an output says about its picture beside the samples: which way up it
+//! is, the shape of its pixels, and the name and the settings of HEVC.
+//!
+//! The inputs are the fixtures with other numbers written into them, or put
+//! together again with Cutlass's writer, so no program is needed. The tests at
+//! the end make theirs with ffmpeg, and are ignored by default. One of them
+//! also asks Apple's own reader, which only a Mac has:
+//!
+//! ```text
+//! cargo test -p allmedia-media-cutlass --test fidelity -- --ignored
+//! ```
+
+mod support;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use allmedia_media::{Container, Input, MediaOp, Output, StreamDesc, VideoCodec};
+use cutlass_isobmff::{IsoBmffMux, Mux, MuxOptions, Packet, StreamParams, Timescale};
+
+use support::{
+    INIT, SEGMENTS, Track, aac,
+    ffmpeg::{made, program},
+    fixture, h264, place, read, ts,
+};
+
+const MP4: Container = Container::Mp4;
+const ONE: i32 = 1 << 16;
+const LAST: i32 = 1 << 30;
+
+fn hevc() -> StreamDesc {
+    StreamDesc::video(VideoCodec::Hevc).in_container(MP4)
+}
+
+fn remuxed(input: &Path, streams: Vec<StreamDesc>) -> PathBuf {
+    let out = input.with_extension("remuxed.mp4");
+    let op = MediaOp::Remux {
+        input: Input::new(input, streams),
+        out: Output::new(&out, MP4),
+    };
+    support::run(op).unwrap_or_else(|error| panic!("{}: {error}", input.display()));
+    out
+}
+
+fn merged(picture: &Path, desc: StreamDesc) -> PathBuf {
+    let out = picture.with_extension("merged.mp4");
+    let sound = Input::new(fixture("aac.m4a"), vec![aac(Container::M4a)]);
+    let op = MediaOp::Merge {
+        video: Input::new(picture, vec![desc]),
+        audio: vec![sound],
+        subtitles: vec![],
+        out: Output::new(&out, MP4),
+    };
+    support::run(op).unwrap_or_else(|error| panic!("{}: {error}", picture.display()));
+    out
+}
+
+/// Where the contents of the first box of this name start, wherever it is.
+/// The first track of every file here is its picture.
+fn inside(bytes: &[u8], name: &[u8; 4]) -> Option<usize> {
+    let at = bytes.windows(4).position(|window| window == name)?;
+    Some(at + 4)
+}
+
+fn numbers<const N: usize>(bytes: &[u8], at: usize) -> [i32; N] {
+    std::array::from_fn(|n| {
+        let at = at + 4 * n;
+        i32::from_be_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+    })
+}
+
+fn put(bytes: &mut [u8], at: usize, numbers: &[i32]) {
+    for (n, number) in numbers.iter().enumerate() {
+        bytes[at + 4 * n..][..4].copy_from_slice(&number.to_be_bytes());
+    }
+}
+
+/// How the picture of a file is shown: its matrix, the size it is shown at,
+/// and the shape of its pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    matrix: [i32; 9],
+    size: [i32; 2],
+    pixel: Option<[i32; 2]>,
+}
+
+/// The matrix and the size in a header with times of four bytes, which all
+/// files here have.
+const MATRIX: usize = 40;
+const SIZE: usize = 76;
+
+fn shown(bytes: &[u8]) -> Shown {
+    let header = inside(bytes, b"tkhd").expect("a header");
+    assert_eq!(bytes[header], 0, "times of four bytes");
+    Shown {
+        matrix: numbers(bytes, header + MATRIX),
+        size: numbers(bytes, header + SIZE),
+        pixel: inside(bytes, b"pasp").map(|at| numbers(bytes, at)),
+    }
+}
+
+/// The matrices of a picture of 64x48 that is turned or mirrored, and moved
+/// back to where it can be seen.
+fn turns() -> [(&'static str, [i32; 9]); 6] {
+    let (wide, high) = (64 * ONE, 48 * ONE);
+    [
+        ("90", [0, ONE, 0, -ONE, 0, 0, high, 0, LAST]),
+        ("180", [-ONE, 0, 0, 0, -ONE, 0, wide, high, LAST]),
+        ("270", [0, -ONE, 0, ONE, 0, 0, 0, wide, LAST]),
+        ("mirrored", [-ONE, 0, 0, 0, ONE, 0, wide, 0, LAST]),
+        ("upside-down", [ONE, 0, 0, 0, -ONE, 0, 0, high, LAST]),
+        ("mirrored-90", [0, ONE, 0, ONE, 0, 0, 0, 0, LAST]),
+    ]
+}
+
+#[test]
+fn a_turned_or_mirrored_picture_stays_so() {
+    let dir = support::scratch("fidelity-turned");
+    for (name, matrix) in turns() {
+        let changed = |from: &str| {
+            let mut bytes = fs::read(fixture(from)).expect("read");
+            let header = inside(&bytes, b"tkhd").expect("a header");
+            put(&mut bytes, header + MATRIX, &matrix);
+            let to = dir.join(format!("{name}-{}", from.replace('/', "-")));
+            fs::write(&to, &bytes).expect("write");
+            (to, shown(&bytes))
+        };
+        let same = |out: &Path, want: Shown| {
+            let got = shown(&fs::read(out).expect("read"));
+            assert_eq!(got.matrix, matrix, "{}", out.display());
+            assert_eq!(got, want, "{}", out.display());
+        };
+
+        for from in ["av.mp4", "av.frag.mp4"] {
+            let (input, want) = changed(from);
+            let out = remuxed(&input, vec![h264(MP4), aac(MP4)]);
+            same(&out, want);
+            // Everything else is what it would have been.
+            let plain = read(&fixture(from)).expect("read");
+            let got = read(&out).expect("read back");
+            support::same_media(&got, &[plain.video(), plain.audio()]).expect("the same media");
+        }
+        for (from, desc) in [
+            ("h264.mp4", h264(MP4)),
+            ("h264.frag.mp4", h264(MP4)),
+            ("hevc.mp4", hevc()),
+        ] {
+            let (input, want) = changed(from);
+            same(&merged(&input, desc), want);
+        }
+
+        let (init, want) = changed(INIT);
+        let out = dir.join(format!("{name}-joined.mp4"));
+        let op = MediaOp::JoinSegments {
+            init: Some(init),
+            segments: SEGMENTS.map(fixture).to_vec(),
+            streams: vec![h264(MP4), aac(MP4)],
+            out: Output::new(&out, MP4),
+        };
+        support::run(op).expect("joined");
+        same(&out, want);
+    }
+}
+
+#[test]
+fn the_shape_of_the_pixels_stays() {
+    let dir = support::scratch("fidelity-pixels");
+    for pixel in [[4, 3], [40, 33], [1, 2]] {
+        for (from, desc) in [
+            ("h264.mp4", h264(MP4)),
+            ("h264.frag.mp4", h264(MP4)),
+            ("hevc.mp4", hevc()),
+        ] {
+            let mut bytes = fs::read(fixture(from)).expect("read");
+            let at = inside(&bytes, b"pasp").expect("ffmpeg writes one");
+            put(&mut bytes, at, &pixel);
+            let header = inside(&bytes, b"tkhd").expect("a header");
+            put(&mut bytes, header + SIZE, &[64 * ONE / pixel[1] * pixel[0]]);
+            let input = dir.join(format!("{}-{}-{from}", pixel[0], pixel[1]));
+            fs::write(&input, &bytes).expect("write");
+            for out in [
+                remuxed(&input, vec![desc.clone()]),
+                merged(&input, desc.clone()),
+            ] {
+                let got = shown(&fs::read(&out).expect("read"));
+                assert_eq!(got.pixel, Some(pixel), "{}", out.display());
+                assert_eq!(got, shown(&bytes), "{}", out.display());
+                read(&out).expect("it can still be read");
+            }
+        }
+    }
+}
+
+/// Writes a picture track to a file under another name, with other settings
+/// and samples.
+fn written(to: &Path, from: &Track, fragmented: bool, samples: &[Vec<u8>], settings: Vec<u8>) {
+    let (width, height) = (64, 48);
+    let mut params = StreamParams::video(from.codec, Timescale(from.timescale), width, height);
+    params.sample_entry = *b"hev1";
+    params.extradata = settings;
+    let options = MuxOptions {
+        fragmented,
+        ..MuxOptions::default()
+    };
+    let mut mux = IsoBmffMux::new(std::io::Cursor::new(Vec::new()), options);
+    let track_id = mux.add_stream(&params).expect("a track");
+    for (sample, payload) in from.samples.iter().zip(samples) {
+        let packet = Packet {
+            track_id,
+            payload: payload.clone(),
+            dts: sample.dts,
+            pts: sample.pts,
+            duration: sample.duration,
+            timescale: Timescale(from.timescale),
+            keyframe: sample.keyframe,
+        };
+        mux.write_packet(&packet).expect("a sample");
+    }
+    let bytes = mux.finish_into().expect("finished").into_inner();
+    fs::write(to, bytes).expect("write");
+}
+
+/// The lists of an `hvcC`: the first byte of each, and the units in it.
+fn lists(record: &[u8]) -> Vec<(u8, Vec<Vec<u8>>)> {
+    let mut rest = &record[23..];
+    let two = |rest: &mut &[u8]| {
+        let (number, after) = rest.split_at(2);
+        *rest = after;
+        usize::from(u16::from_be_bytes([number[0], number[1]]))
+    };
+    let mut out = Vec::new();
+    for _ in 0..record[22] {
+        let kind = rest[0];
+        rest = &rest[1..];
+        let units = (0..two(&mut rest)).map(|_| {
+            let len = two(&mut rest);
+            let (unit, after) = rest.split_at(len);
+            rest = after;
+            unit.to_vec()
+        });
+        out.push((kind, units.collect()));
+    }
+    out
+}
+
+fn is_set(kind: u8) -> bool {
+    (32..=34).contains(&(kind & 0x3F))
+}
+
+/// The settings with the lists of sets marked as open to more.
+fn opened(record: &[u8]) -> Vec<u8> {
+    let mut record = record.to_vec();
+    let mut at = 23;
+    for (kind, units) in lists(&record.clone()) {
+        if is_set(kind) {
+            record[at] &= 0x7F;
+        }
+        at += 3 + units.iter().map(|unit| 2 + unit.len()).sum::<usize>();
+    }
+    record
+}
+
+fn measured(unit: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(unit.len()).expect("small");
+    [&len.to_be_bytes(), unit].concat()
+}
+
+/// The parameter sets in the settings of a track, as they stand in a sample.
+fn sets(record: &[u8]) -> Vec<u8> {
+    let sets = lists(record).into_iter().filter(|(kind, _)| is_set(*kind));
+    sets.flat_map(|(_, units)| units)
+        .flat_map(|unit| measured(&unit))
+        .collect()
+}
+
+#[test]
+fn hevc_comes_out_under_the_name_that_plays_everywhere() {
+    let dir = support::scratch("fidelity-hevc");
+    let origin = read(&fixture("hevc.mp4")).expect("read");
+    let origin = origin.video();
+    let plain: Vec<Vec<u8>> = origin.samples.iter().map(|s| s.payload.clone()).collect();
+    let sets = sets(&origin.extradata);
+    let repeated: Vec<Vec<u8>> = origin
+        .samples
+        .iter()
+        .map(|sample| match sample.keyframe {
+            true => [&sets[..], &sample.payload].concat(),
+            false => sample.payload.clone(),
+        })
+        .collect();
+    let open = opened(&origin.extradata);
+    // Some streams have their sets among the pictures and nowhere else.
+    let mut bare = open[..23].to_vec();
+    bare[22] = 0;
+
+    for fragmented in [false, true] {
+        for (name, samples, settings) in [
+            ("bare", &plain, &open),
+            ("repeated", &repeated, &open),
+            ("inside", &repeated, &bare),
+        ] {
+            let input = dir.join(format!("{name}-{fragmented}.mp4"));
+            written(&input, origin, fragmented, samples, settings.clone());
+            let outs = [remuxed(&input, vec![hevc()]), merged(&input, hevc())];
+            for out in outs {
+                let case = out.display();
+                let got = read(&out).expect("read back");
+                let got = got.video();
+                assert_eq!(got.entry, *b"hvc1", "{case}");
+                let samples = got.samples.iter().map(|sample| &sample.payload);
+                assert!(samples.eq(&plain), "{case}: the samples");
+                let is_whole = |(kind, _): &(u8, _)| !is_set(*kind) || kind & 0x80 != 0;
+                let lists = lists(&got.extradata);
+                assert!(lists.iter().all(is_whole), "{case}: {lists:?}");
+                let wanted = self::lists(&origin.extradata);
+                let of_sets = |lists: Vec<(u8, Vec<Vec<u8>>)>| -> Vec<_> {
+                    lists
+                        .into_iter()
+                        .filter(|(kind, _)| is_set(*kind))
+                        .collect()
+                };
+                assert_eq!(of_sets(lists), of_sets(wanted), "{case}");
+            }
+        }
+    }
+    // One that has the name already is copied as it is.
+    let input = place("hevc.mp4", &dir).expect("place");
+    let got = read(&remuxed(&input, vec![hevc()])).expect("read back");
+    assert_eq!(got.video().entry, *b"hvc1");
+    assert_eq!(got.video().extradata, origin.extradata);
+}
+
+/// Matroska keeps the sets in front of the media, where there is only so much
+/// room for those that turn up later.
+#[test]
+fn sets_that_turn_up_late_go_into_matroska_however_many_there_are() {
+    let dir = support::scratch("fidelity-late");
+    let origin = read(&fixture("hevc.mp4")).expect("read");
+    let origin = origin.video();
+    // One for pictures, under a number that is not taken: 1, with one bit in
+    // front of it.
+    let late = |size: usize| [&[34 << 1, 1, 0b0100_1000][..], &vec![0x55; size]].concat();
+    let open = opened(&origin.extradata);
+    for (size, in_front) in [(20, true), (5_000, false)] {
+        let late = measured(&late(size));
+        let samples: Vec<Vec<u8>> = origin
+            .samples
+            .iter()
+            .map(|sample| match sample.keyframe {
+                true => [&late[..], &sample.payload].concat(),
+                false => sample.payload.clone(),
+            })
+            .collect();
+        let input = dir.join(format!("{size}.mp4"));
+        written(&input, origin, false, &samples, open.clone());
+        let out = input.with_extension("mkv");
+        support::run(MediaOp::Remux {
+            input: Input::new(&input, vec![hevc()]),
+            out: Output::new(&out, Container::Mkv),
+        })
+        .unwrap_or_else(|error| panic!("{size}: {error}"));
+        let got = &support::webm::read(&out)[0];
+        let wanted = match in_front {
+            true => origin.samples.iter().map(|s| s.payload.clone()).collect(),
+            false => samples,
+        };
+        let blocks = got.blocks.iter().map(|block| &block.bytes);
+        assert!(blocks.eq(&wanted), "{size}: the samples");
+        let is_there = got.entry.codec_private.len() > origin.extradata.len();
+        assert_eq!(is_there, in_front, "{size}");
+    }
+}
+
+/// `hvc1` says that no sets are among the pictures. Where they have to be
+/// there, the name is the one that allows it.
+#[test]
+fn hevc_whose_sets_change_says_so() {
+    let dir = support::scratch("fidelity-changing");
+    let origin = read(&fixture("hevc.mp4")).expect("read");
+    let origin = origin.video();
+    let of_pictures = lists(&origin.extradata);
+    let of_pictures = of_pictures.iter().find(|(kind, _)| kind & 0x3F == 34);
+    let mut other = of_pictures.expect("a list").1[0].clone();
+    *other.last_mut().expect("contents") ^= 0x40;
+    let last_key = origin.samples.iter().rposition(|sample| sample.keyframe);
+    let last_key = last_key.filter(|key| *key > 0).expect("a later one");
+    let samples: Vec<Vec<u8>> = (0..)
+        .zip(&origin.samples)
+        .map(|(number, sample)| match number == last_key {
+            true => [&measured(&other), &sample.payload[..]].concat(),
+            false => sample.payload.clone(),
+        })
+        .collect();
+    let open = opened(&origin.extradata);
+    for fragmented in [false, true] {
+        let input = dir.join(format!("{fragmented}.mp4"));
+        written(&input, origin, fragmented, &samples, open.clone());
+        for out in [remuxed(&input, vec![hevc()]), merged(&input, hevc())] {
+            let got = read(&out).expect("read back");
+            let got = got.video();
+            assert_eq!(got.entry, *b"hev1", "{}", out.display());
+            assert_eq!(got.extradata, open, "{}", out.display());
+            let payloads = got.samples.iter().map(|sample| &sample.payload);
+            assert!(payloads.eq(&samples), "{}: the samples", out.display());
+        }
+    }
+}
+
+/// Runs a program and returns what it says, both ways.
+fn told(name: &Path, arguments: &[&str]) -> (bool, String) {
+    let output = Command::new(name).args(arguments).output().expect("run");
+    let said = [output.stdout, output.stderr].concat();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&said).trim().to_owned(),
+    )
+}
+
+/// The MD5 of the pictures ffmpeg decodes. A warning fails the test.
+fn decoded(path: &Path) -> String {
+    let path = path.to_str().expect("a plain path");
+    let how = "-map 0:v -fps_mode passthrough -f md5 -";
+    let mut arguments = vec!["-v", "warning", "-nostdin", "-i", path];
+    arguments.extend(how.split(' '));
+    let (went, said) = told(&program("ffmpeg"), &arguments);
+    assert!(
+        went && said.starts_with("MD5=") && !said.contains('\n'),
+        "{path}: {said}"
+    );
+    said
+}
+
+/// Has Apple's frameworks read a file, decode its picture and encode it again.
+/// `None` where there are none.
+fn apple_takes(path: &Path) -> Option<bool> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let to = path.with_extension("apple.mov");
+    let (from, into) = (path.to_str()?, to.to_str()?);
+    let arguments = ["-s", from, "-o", into, "-p", "PresetHighestQuality"];
+    let (went, said) = told(Path::new("/usr/bin/avconvert"), &arguments);
+    println!("avconvert {}\n  went well: {went}", arguments.join(" "));
+    assert!(went || !said.is_empty());
+    Some(went)
+}
+
+#[test]
+#[ignore = "needs ffmpeg with x265, and a Mac for its last part"]
+fn hevc_plays_in_ffmpeg_and_in_apples_players() {
+    let dir = support::scratch("fidelity-players");
+    let picture = "-f lavfi -i testsrc=size=320x240:rate=25 -t 2 -pix_fmt yuv420p \
+        -c:v libx265 -x265-params log-level=error:keyint=25";
+    let first = dir.join("first.mp4");
+    made(&format!("{picture} -tag:v hvc1"), &first);
+    let copy = format!("-i {} -c copy", first.display());
+    let wanted = decoded(&first);
+
+    let mut inputs = Vec::new();
+    for tag in ["hvc1", "hev1"] {
+        for (kind, flags) in [
+            ("plain", ""),
+            ("fragmented", "-movflags +frag_keyframe+empty_moov"),
+        ] {
+            let input = dir.join(format!("{tag}-{kind}.mp4"));
+            made(&format!("{copy} -tag:v {tag} {flags}"), &input);
+            inputs.push(input);
+        }
+    }
+    // The other name is why this is done at all.
+    assert_ne!(apple_takes(&dir.join("hev1-plain.mp4")), Some(true));
+
+    let mut outs = Vec::new();
+    for input in &inputs {
+        outs.extend([remuxed(input, vec![hevc()]), merged(input, hevc())]);
+    }
+    let ts = dir.join("stream.ts");
+    made(&copy, &ts);
+    let desc = || StreamDesc::video(VideoCodec::Hevc).in_container(Container::Ts);
+    outs.push(remuxed(&ts, vec![desc()]));
+    let both = dir.join("both.ts");
+    let sound = "-f lavfi -i sine=frequency=440:sample_rate=44100";
+    let from = first.display();
+    made(&format!("-i {from} {sound} -t 2 -c:v copy -c:a aac"), &both);
+    outs.push(remuxed(&both, ts::both(VideoCodec::Hevc)));
+
+    for out in &outs {
+        assert_eq!(read(out).expect("read back").video().entry, *b"hvc1");
+        assert_eq!(decoded(out), wanted, "{}", out.display());
+        assert_ne!(apple_takes(out), Some(false), "{}", out.display());
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg with x264 and x265"]
+fn a_transport_stream_keeps_the_shape_its_pictures_say() {
+    let dir = support::scratch("fidelity-ts-pixels");
+    for (codec, encoder) in [
+        (VideoCodec::H264, "libx264"),
+        (VideoCodec::Hevc, "libx265 -x265-params log-level=error"),
+    ] {
+        for (shape, sar) in [("4:3", "4/3"), ("40:33", "40/33")] {
+            let input = dir.join(format!("{codec:?}-{}.ts", shape.replace(':', "-")));
+            let source = format!("-f lavfi -i testsrc=size=64x48:rate=25,setsar={sar}");
+            made(
+                &format!("{source} -t 1 -pix_fmt yuv420p -c:v {encoder}"),
+                &input,
+            );
+            let desc = StreamDesc::video(codec).in_container(Container::Ts);
+            let out = remuxed(&input, vec![desc]);
+            let entries = "stream=sample_aspect_ratio";
+            let path = out.to_str().expect("a plain path");
+            let arguments = ["-v", "error", "-show_entries", entries, "-of", "csv=p=0"];
+            let (_, said) = told(&program("ffprobe"), &[&arguments[..], &[path]].concat());
+            assert_eq!(said, shape, "{path}");
+        }
+    }
+}

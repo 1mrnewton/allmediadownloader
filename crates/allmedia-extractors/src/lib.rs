@@ -71,7 +71,82 @@ pub fn registry() -> Registry {
 
 #[cfg(test)]
 mod tests {
+    use allmedia_extract::{ExtractCx, ExtractError, Url};
+    use allmedia_net::{Net, NetConfig};
+
     use super::registry;
+
+    fn refuses(link: &str) -> Option<bool> {
+        let url = Url::parse(link).expect("url");
+        registry().site_for(&url).map(|site| site.refuses(&url))
+    }
+
+    #[tokio::test]
+    async fn what_a_site_refuses_it_answers_without_a_request() {
+        // Nothing listens there: a request would end as a failure to connect.
+        let nowhere = Url::parse("http://127.0.0.1:9").expect("url");
+        let config = NetConfig {
+            proxy: Some(nowhere),
+            ..NetConfig::default()
+        };
+        let cx = ExtractCx::new(Net::new(&config).expect("net"));
+        for link in [
+            "https://www.netflix.com/title/1",
+            "https://open.spotify.com/track/1",
+            "https://bsky.app/profile/sample.example",
+            "https://github.com/o/r",
+            "https://gitlab.com/g/p",
+            "https://www.instagram.com/some.user_1/",
+            "https://www.instagram.com/stories/some.user_1/3000000000000000001/",
+            "https://t-my.sharepoint.com/:f:/g/personal/ann_t_com/EToken_-1",
+            "https://t.sharepoint.com/:x:/r/sites/a/Docs/b.xlsx",
+            "https://www.pinterest.com/sample/a-board/",
+            "https://www.pinterest.com/pin/e1_AbC-d--9_x/",
+            "https://www.reddit.com/r/aww",
+            "https://www.tiktok.com/@some.user",
+            "https://www.twitch.tv/videos/1234567",
+            "https://x.com/sample_user",
+            "https://x.com/i/broadcasts/1AbCdEfGhIjKl",
+            "https://www.youtube.com/playlist?list=PL0123456789",
+        ] {
+            assert_eq!(refuses(link), Some(true), "{link}");
+            let url = Url::parse(link).expect("url");
+            let site = registry();
+            let answer = site.site_for(&url).expect(link).extract(&cx, &url).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(ExtractError::Drm
+                        | ExtractError::NotSupported(_)
+                        | ExtractError::LoginRequired)
+                ),
+                "{link}: {answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_site_refuses_what_it_may_find() {
+        for link in [
+            "https://bsky.app/profile/sample.example/post/3kabcdefghi2x",
+            "https://www.dropbox.com/scl/fi/abc123/a.zip?rlkey=x&dl=0",
+            "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz012345/view",
+            "https://github.com/o/r/releases/latest",
+            "https://github.com/o/r/releases/download/v1/a.zip",
+            "https://gitlab.com/g/p/-/releases/v1.0",
+            "https://www.instagram.com/reel/CxAmPlE0002/",
+            "https://www.mediafire.com/file/abc123def456ghi/a.zip/file",
+            "https://1drv.ms/u/s!AbCdEf123?e=abc123",
+            "https://www.pinterest.com/pin/1000000000000001/",
+            "https://www.reddit.com/r/aww/comments/1abc23/a_slug/",
+            "https://vm.tiktok.com/ZMabc123/",
+            "https://x.com/sample_user/status/1700000000000000001",
+            "https://youtu.be/jNQXAC9IVRw",
+        ] {
+            assert_eq!(refuses(link), Some(false), "{link}");
+        }
+        assert_eq!(refuses("https://example.com/a.zip"), None);
+    }
 
     #[test]
     fn every_site_has_its_own_id() {

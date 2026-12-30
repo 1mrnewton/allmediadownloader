@@ -45,12 +45,16 @@ h1 { font: var(--text-md-strong); }
   display: flex;
   align-items: center;
   gap: var(--sp-12);
-  height: 44px;
+  min-height: 44px;
 }
 #videos li + li { border-top: var(--border) solid var(--border-hairline); }
 .text { flex: 1; min-width: 0; }
 .title, .facts { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .facts { min-height: 16px; color: var(--text-secondary); font: var(--text-sm); }
+/* Why a video was not added, in place of its facts. It is never cut: with a
+   second line the row grows. */
+.why { overflow-wrap: break-word; color: var(--state-warning); font: var(--text-sm); }
+#videos li:has(.why) { padding: var(--sp-4) 0; }
 
 .tag {
   flex: none;

@@ -376,7 +376,7 @@ impl Source for Nowhere {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Tools {
     /// The app's own backends, with ffmpeg looked for in `folder` alone.
     pub(crate) fn of_test(folder: &std::path::Path) -> Self {
@@ -508,7 +508,11 @@ mod tests {
             without.container_for(&[part(std::slice::from_ref(v)), part(std::slice::from_ref(a))])
         };
         assert_eq!(pair(&h264, &aac).ok(), Some(Container::Mp4));
-        assert!(pair(&vp9, &opus).is_err());
+        assert_eq!(pair(&vp9, &opus).ok(), Some(Container::WebM));
+        // An MP4 with VP9 is for ffmpeg, and there is a second choice.
+        assert_eq!(pair(&vp9, &aac).ok(), Some(Container::Mkv));
+        let flac = StreamDesc::audio(AudioCodec::Flac);
+        assert!(pair(&h264, &flac).is_err());
         assert_eq!(without.cannot(true).kind, FailureKind::NeedsFfmpeg);
         assert_eq!(with.cannot(true).kind, FailureKind::Unsupported);
     }

@@ -9,6 +9,12 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# For the tests of the apps, and never for an app that is given to anybody: the
+# key and the addresses for live fixes are those of a test, and not the ones
+# that are built in. Only dev-dependencies switch it on.
+stand-in = []
+
 [dependencies]
 # A video and its sound, or the pieces of a stream, as one download.
 allmedia-assemble = { path = "../allmedia-assemble" }

@@ -37,6 +37,9 @@ pub(crate) struct Period {
     pub(crate) first: usize,
     pub(crate) start: Option<f64>,
     pub(crate) shift: Option<f64>,
+    /// Not in the lists of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) end: Option<f64>,
 }
 
 /// The stored form: names inside the stream's folder, and sizes.
@@ -93,6 +96,7 @@ pub(crate) fn save(folder: &Path, fetched: &Fetched) -> io::Result<u64> {
                 first: period.first,
                 start: period.start,
                 shift: period.shift,
+                end: period.end,
             })
             .collect(),
     };
@@ -178,6 +182,7 @@ mod tests {
             first,
             start,
             shift: start.map(|start| start - 1.5),
+            end: start.map(|start| start + 4.0),
         };
         let periods = [period(0, Some(0.0)), period(1, None)];
         let list = |last: &str| List {

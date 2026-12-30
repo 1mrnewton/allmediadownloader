@@ -13,25 +13,26 @@
 use std::{
     borrow::Cow,
     ffi::OsString,
-    path::{self, Path},
+    path::{self, Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::Duration,
 };
 
-use allmedia_core::{AddRequest, Ask, CaughtPage, CoreError, CoreHandle};
+use allmedia_core::{AddRequest, Ask, CaughtPage, CoreError, CoreHandle, TorrentFile};
 use allmedia_ipc::{
-    Answer, Claim, Client, Endpoint, Error, Event, LeftOut, Link, Listener, Reason, Reply, Request,
-    claim,
+    Answer, Claim, Client, Endpoint, Error, Event, LeftOut, Link, LinkKind, Listener, Reason,
+    Reply, Request, claim,
 };
 use tokio::{
     runtime::{Builder, Runtime},
     select,
     sync::{mpsc, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, spawn_blocking},
 };
 use tracing::{info, warn};
 
 use crate::{
+    browsers::Browsers,
     quit::wait_for,
     refused::{Refused, why},
     startup::{Cause, Failure},
@@ -77,8 +78,7 @@ fn from_anywhere(arg: String) -> String {
     let magnet = arg.get(..7);
     let is_link =
         arg.contains("://") || magnet.is_some_and(|start| start.eq_ignore_ascii_case("magnet:"));
-    let extension = Path::new(&arg).extension();
-    if is_link || !extension.is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
+    if is_link || !is_torrent_file(Path::new(&arg)) {
         return arg;
     }
     match path::absolute(&arg) {
@@ -103,7 +103,11 @@ pub(crate) fn take_place(data: &Path, links: &[Link]) -> Place {
         }
     };
     match runtime.block_on(decide(data, links)) {
-        Decision::App(listener) => Place::App(Ok(Claimed { runtime, listener })),
+        Decision::App(listener) => Place::App(Ok(Claimed {
+            runtime,
+            listener,
+            data: data.to_owned(),
+        })),
         Decision::Alone(error) => Place::App(Err(error)),
         Decision::HandedOver => Place::HandedOver,
         Decision::Failed(why) => Place::Failed(failure(why, links.len(), data)),
@@ -258,6 +262,7 @@ pub(crate) enum WindowTask {
 pub(crate) struct Claimed {
     runtime: Runtime,
     listener: Listener,
+    data: PathBuf,
 }
 
 impl Claimed {
@@ -271,11 +276,12 @@ impl Claimed {
     ) -> (Reception, mpsc::UnboundedReceiver<WindowTask>) {
         let (window, tasks) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
-        let task = self
-            .runtime
-            .spawn(receive(self.listener, core, window, stopped));
+        let browsers = Browsers::of(&self.data);
+        let task = receive(self.listener, core, window, browsers.clone(), stopped);
+        let task = self.runtime.spawn(task);
         let reception = Reception {
             open: Mutex::new(Some((stop, task))),
+            browsers,
             _runtime: self.runtime,
         };
         (reception, tasks)
@@ -292,10 +298,18 @@ impl Claimed {
 #[derive(Debug)]
 pub(crate) struct Reception {
     open: Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
+    browsers: Browsers,
     _runtime: Runtime,
 }
 
 impl Reception {
+    /// The browsers whose extension has spoken to the app, now or in an
+    /// earlier run. It keeps up with those that are heard from here on.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the settings window"))]
+    pub(crate) fn browsers(&self) -> Browsers {
+        self.browsers.clone()
+    }
+
     /// Refuses what has no answer yet and makes room for the next start.
     /// Waits for the request under way, blocking the thread, but not for
     /// long. The core must still run.
@@ -319,8 +333,10 @@ async fn receive(
     mut listener: Listener,
     core: CoreHandle,
     window: mpsc::UnboundedSender<WindowTask>,
+    browsers: Browsers,
     mut stopped: oneshot::Receiver<()>,
 ) {
+    let mut saving = None;
     loop {
         let event = select! {
             biased;
@@ -343,12 +359,22 @@ async fn receive(
                     answer.accept();
                 }
             },
+            Some(Event::Heard(from)) => {
+                browsers.heard(from);
+                // The next request does not wait for the disk.
+                let browsers = browsers.clone();
+                saving = Some(spawn_blocking(move || browsers.save()));
+            }
             // Somebody left without a request. The listener has logged it.
             Some(_) => {}
             None => break,
         }
     }
     listener.close().await;
+    // The last one has all that was heard.
+    if let Some(saving) = saving {
+        let _ = saving.await;
+    }
 }
 
 /// Adds the links that the core takes, and answers. The others are returned,
@@ -389,18 +415,63 @@ pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refu
     tell_of(try_each(core, links).await, 0, of)
 }
 
+/// Adds the torrents of these files, each as a download of its own, and tells
+/// of what is none. The core reads each file once and up to 32 MiB, on a
+/// thread for that: afterwards the user can do with them what they like.
+pub(crate) async fn add_files(core: &CoreHandle, files: Vec<PathBuf>) -> Option<Refused> {
+    let of = files.len();
+    let (files, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| is_torrent_file(f));
+    let texts = files.iter().map(|_| String::new()).collect();
+    let refused = try_all(
+        core,
+        texts,
+        files.into_iter().map(request_for_file).collect(),
+    )
+    .await;
+    let refused = refused.into_iter().map(|(_, text, e)| (text, e));
+    let refused = Refused::of_files(refused.collect(), others.len(), of)?;
+    warn!("{}", refused.log_line());
+    Some(refused)
+}
+
+/// By its name. What is in it is for the core to say.
+pub(crate) fn is_torrent_file(path: &Path) -> bool {
+    let extension = path.extension();
+    extension.is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+}
+
+fn request_for_file(file: PathBuf) -> AddRequest {
+    AddRequest {
+        // What is asked about media is asked about torrents.
+        ask: Ask::AsSet,
+        ..AddRequest::torrent(TorrentFile::Path(file))
+    }
+}
+
 /// A link that the core did not take: its index, its text and why.
 type NotAdded = (usize, String, CoreError);
 
 async fn try_each(core: &CoreHandle, links: Vec<Link>) -> Vec<NotAdded> {
-    let mut refused = Vec::new();
-    for (index, link) in links.into_iter().enumerate() {
-        let text = link.url.clone();
-        if let Err(e) = core.add(request_for(link)).await {
-            refused.push((index, text, e));
-        }
-    }
-    refused
+    let texts = links.iter().map(|link| link.url.clone()).collect();
+    try_all(core, texts, links.into_iter().map(request_for).collect()).await
+}
+
+/// `texts` are what is told of each of the `requests` if it is refused.
+async fn try_all(
+    core: &CoreHandle,
+    texts: Vec<String>,
+    requests: Vec<AddRequest>,
+) -> Vec<NotAdded> {
+    // In one go: the window asks about them together.
+    let jobs = match core.add_many(requests).await {
+        Ok(batch) => batch.jobs,
+        // The core has stopped, and takes none of them.
+        Err(_) => texts.iter().map(|_| Err(CoreError::Shutdown)).collect(),
+    };
+    let links = texts.into_iter().zip(jobs).enumerate();
+    links
+        .filter_map(|(index, (text, job))| Some((index, text, job.err()?)))
+        .collect()
 }
 
 /// For the window and the log: what of the `of` links was not added.
@@ -416,11 +487,22 @@ fn tell_of(refused: Vec<NotAdded>, left_out: usize, of: usize) -> Option<Refused
 /// What the core is to do with a link of another process. Which of the link
 /// and its page is downloaded is for the core to decide.
 fn request_for(link: Link) -> AddRequest {
+    // From another process, or typed. See `from_anywhere`.
+    let file = Path::new(&link.url);
+    if file.is_absolute() && is_torrent_file(file) {
+        return request_for_file(file.to_owned());
+    }
     let headers = link.headers.into_iter();
-    // What was caught or picked from the menu has the title of its tab. The
-    // browser's own download only has the link of the page it was started on,
-    // and often no name yet. The user has chosen this very file.
-    let wants_link = link.page_url.is_some() && link.page_title.is_none();
+    let wants_link = match link.kind {
+        // What the page's player loaded. The page itself may have it better.
+        Some(LinkKind::Caught) => false,
+        // The user has chosen this very file.
+        Some(LinkKind::Chosen | LinkKind::Download) => true,
+        // An extension that knows no kinds. What it caught, or had from the
+        // menu, has the title of its tab. The browser's own download only has
+        // the link of the page it was started on, and often no name yet.
+        None => link.page_url.is_some() && link.page_title.is_none(),
+    };
     // A page that has no address on the web can still have a title.
     let has_page = link.page_url.is_some() || link.page_title.is_some();
     let page = has_page.then(|| CaughtPage {
@@ -459,14 +541,14 @@ fn hosts(links: &[Link]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, thread};
+    use std::{env, fs, thread, time::SystemTime};
 
     use allmedia_core::{
         AskQuality, Change, Core, CoreConfig, Format, FormatKind, Headers, JobState, JobView,
         MediaInfo, Protocol, Registry, Url,
     };
     use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic};
-    use allmedia_ipc::{Header, Refusal};
+    use allmedia_ipc::{Browser, Extension, Header, Refusal};
     use allmedia_testkit::{Server, ServerConfig, serve};
 
     use super::*;
@@ -479,6 +561,7 @@ mod tests {
     /// The running app, with a window that comes forward when it is asked to.
     struct App {
         core: CoreHandle,
+        browsers: Browsers,
         last_save: LastSave,
     }
 
@@ -501,8 +584,12 @@ mod tests {
         fn serve(claimed: Claimed, folders: &Folders) -> (Self, Tasks) {
             let core = start_core(&folders.0.paths()).unwrap();
             let (reception, tasks) = claimed.serve(core.clone());
-            let last_save = LastSave::new(core.clone(), QUIT_WAIT).closing(Some(reception));
-            (Self { core, last_save }, tasks)
+            let app = Self {
+                browsers: reception.browsers(),
+                last_save: LastSave::new(core.clone(), QUIT_WAIT).closing(Some(reception)),
+                core,
+            };
+            (app, tasks)
         }
 
         fn jobs(&self) -> Vec<JobView> {
@@ -528,10 +615,19 @@ mod tests {
 
     /// Another program's request, such as the browser's helper makes.
     fn request(folders: &Folders, request: &Request) -> Result<Reply, Error> {
+        request_from(None, folders, request)
+    }
+
+    /// The same, with what the browser's extension says of itself.
+    fn request_from(
+        from: Option<&Extension>,
+        folders: &Folders,
+        request: &Request,
+    ) -> Result<Reply, Error> {
         let client = Client::new(&Endpoint::new(&folders.0.data).unwrap());
         Runtime::new()
             .unwrap()
-            .block_on(client.send(request, PATIENCE))
+            .block_on(client.send_from(from, request, PATIENCE))
     }
 
     fn send(folders: &Folders, links: Vec<Link>) -> Result<Reply, Error> {
@@ -642,7 +738,10 @@ mod tests {
         let mixed = vec![bad("hunter3:rest"), Link::new(server.url())];
         assert_eq!(
             send(&folders, mixed).unwrap(),
-            without(&[(1, "This isn’t a link. Links start with http:// or https://")])
+            without(&[(
+                1,
+                "This isn’t a link. Links start with http://, https:// or magnet:"
+            )])
         );
         assert_eq!(only_job(&app.core).url, server.url().as_str());
     }
@@ -686,12 +785,12 @@ mod tests {
             send(&folders, mixed).unwrap(),
             without(&[
                 (1, "a link is not valid"),
-                (2, "Magnet links can’t be downloaded yet."),
+                (2, "This link has a mistake in it. Copy it again."),
             ])
         );
         assert_eq!(
             said(&mut tasks),
-            "2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."
+            "2 of 3 links weren’t added. This link has a mistake in it. Copy it again."
         );
         assert_eq!(app.jobs().len(), 3);
 
@@ -702,7 +801,7 @@ mod tests {
         else {
             panic!("taken");
         };
-        let why = "1 of them is a magnet link, which can’t be downloaded yet.";
+        let why = "This link has a mistake in it. Copy it again.";
         assert_eq!(refusal.message, why);
         assert_eq!(said(&mut tasks), format!("2 links weren’t added. {why}"));
         assert_eq!(app.jobs().len(), 3);
@@ -750,8 +849,8 @@ mod tests {
         assert_eq!(
             start(&[&good(2), "magnet:?hunter2", &good(3), &broken]),
             "2 of 4 links were added. The running app didn’t show its window. \
-             Start it again to see them in the list. (link 2: Magnet links can’t be \
-             downloaded yet; link 4: a link is not valid)"
+             Start it again to see them in the list. (link 2: This link has a \
+             mistake in it. Copy it again; link 4: a link is not valid)"
         );
         assert_eq!(app.jobs().len(), 3);
     }
@@ -791,7 +890,79 @@ mod tests {
         assert_eq!((&*page.url, page.title.as_deref()), ("", Some("A")));
     }
 
-    /// The messages that the native host's tests send through the host.
+    #[test]
+    fn a_link_that_says_its_kind_is_not_judged_by_its_title() {
+        for (kind, wants_link) in [
+            (LinkKind::Caught, false),
+            (LinkKind::Chosen, true),
+            (LinkKind::Download, true),
+        ] {
+            for title in [None, Some("A".to_owned())] {
+                let request = request_for(Link {
+                    kind: Some(kind),
+                    page_url: Some("https://page.example/watch".to_owned()),
+                    page_title: title.clone(),
+                    ..Link::new("https://cdn.example/v.mp4")
+                });
+                let page = request.page.unwrap();
+                assert_eq!((page.wants_link, page.title), (wants_link, title));
+            }
+            // Nobody has told of a page.
+            let request = request_for(Link {
+                kind: Some(kind),
+                ..Link::new("https://cdn.example/v.mp4")
+            });
+            assert_eq!(request.page, None);
+        }
+    }
+
+    /// As the extension says it when the browser starts.
+    #[test]
+    fn a_browser_that_was_heard_is_known_also_after_a_restart() {
+        let folders = Folders::new("browsers-heard");
+        let app = App::start(&folders);
+        assert_eq!(app.browsers.known(), []);
+        let before = SystemTime::now() - Duration::from_secs(1);
+        let chrome = Extension::new(Browser::Chrome, "0.1.0").unwrap();
+        let firefox = Extension::new(Browser::Firefox, "0.2.0").unwrap();
+        for from in [&firefox, &chrome] {
+            let reply = request_from(Some(from), &folders, &Request::Ping);
+            assert_eq!(reply.unwrap(), Reply::Accepted);
+        }
+        // A program that is no browser is none.
+        let reply = request(&folders, &Request::Ping);
+        assert_eq!(reply.unwrap(), Reply::Accepted);
+        // The ping has its answer before the app has heard of it.
+        wait_until("both to be known", || app.browsers.known().len() == 2);
+        let known = app.browsers.known();
+        assert_eq!([&known[0].from, &known[1].from], [&chrome, &firefox]);
+        for one in &known {
+            assert!(before <= one.at && one.at <= SystemTime::now(), "{one:?}");
+        }
+        assert!(app.last_save.run());
+        drop(app);
+
+        let file = folders.0.data.join("browsers");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
+        let app = App::start(&folders);
+        assert_eq!(app.browsers.known(), known);
+
+        // Whatever it asks for, a browser is heard.
+        let newer = Extension::new(Browser::Chrome, "0.3.0").unwrap();
+        let reply = request_from(Some(&newer), &folders, &Request::Show);
+        assert_eq!(reply.unwrap(), Reply::Accepted);
+        assert_eq!(app.browsers.known()[0].from, newer);
+        assert!(app.last_save.run());
+    }
+
+    /// The messages that the native host's tests send through the host. The
+    /// extension's own code writes them.
     const FROM_EXTENSION: &str =
         include_str!("../../allmedia-native-host/tests/from-extension.json");
 
@@ -814,9 +985,11 @@ mod tests {
         let bodies = [
             ("/v/master.m3u8?sig=s3cr3t", stream.as_bytes().to_vec()),
             ("/v/The%20clip.mp4?sig=s3cr3t", vec![2; 2000]),
-            ("/get/7?sig=s3cr3t", vec![3; 3000]),
-            ("/Report.pdf?sig=s3cr3t", vec![4; 4000]),
-            ("/get/8?sig=s3cr3t", vec![5; 5000]),
+            ("/Report.pdf?sig=s3cr3t", vec![3; 3000]),
+            ("/In%20full.mp4?sig=s3cr3t", vec![4; 4000]),
+            ("/get/7?sig=s3cr3t", vec![5; 5000]),
+            ("/get/8?sig=s3cr3t", vec![6; 6000]),
+            ("/w/untitled.m3u8?sig=s3cr3t", stream.as_bytes().to_vec()),
         ];
         for (path, body) in &bodies {
             server.add_body(path, body.clone(), path);
@@ -827,9 +1000,11 @@ mod tests {
         let expected = [
             ("A talk_ part 1_2", Some(secret), Some(site)),
             ("The clip.mp4", Some(secret), Some(site)),
-            ("Slides (1).zip", None, Some(watch)),
             ("Report.pdf", None, None),
+            ("In full.mp4", None, None),
+            ("Slides (1).zip", None, Some(watch)),
             ("8", None, Some(watch)),
+            ("untitled", Some(secret), Some(site)),
         ];
         assert_eq!(messages.len(), expected.len());
         for ((links, (path, body)), (name, cookie, referer)) in
@@ -914,12 +1089,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_page_of_a_site_replaces_what_was_caught_and_not_what_was_chosen() {
-        let folders = Folders::new("from-site");
+    /// Hands over what the extension wrote, without its kinds if it is an
+    /// `older` one, to an app that has an extractor for the site of the page.
+    /// The links for which it took the page's video, and those it went for.
+    fn read_and_saved(older: bool) -> (Vec<String>, Vec<String>) {
+        let folders = Folders::new(if older { "from-older" } else { "from-site" });
         let (runtime, server) = file_server();
         let own = "/own.mp4";
-        server.add_body(own, vec![9; 9000], own);
+        let video = vec![200; 9000];
+        server.add_body(own, video.clone(), own);
         let mut extractors = Registry::new();
         extractors.add(Site(server.url_for(own)));
         extractors.set_fallback(Generic);
@@ -930,39 +1108,71 @@ mod tests {
         let core = Core::start(config).unwrap();
         let ask = Change::AskQuality(AskQuality::Never);
         runtime.block_on(core.change_setting(ask)).unwrap();
+        let (reception, _tasks) = claimed(&folders).serve(core.clone());
 
-        // Caught: a stream and a file. Chosen: a download of the browser, a
-        // link from the menu, and a download without a name.
-        let paths = [
-            None,
-            None,
-            Some("/get/7?sig=s3cr3t"),
-            Some("/Report.pdf?sig=s3cr3t"),
-            Some("/get/8?sig=s3cr3t"),
-        ];
-        let messages = from_extension(&server);
-        assert_eq!(messages.len(), paths.len());
-        for (n, (links, path)) in messages.into_iter().zip(paths).enumerate() {
+        let (mut read, mut saved) = (Vec::new(), Vec::new());
+        for (n, mut links) in from_extension(&server).into_iter().enumerate() {
+            let link = links[0].url.clone();
+            let path = link.strip_prefix(&server.base).unwrap().to_owned();
             let body = vec![n as u8; 1000];
-            if let Some(path) = path {
-                server.add_body(path, body.clone(), path);
+            server.add_body(&path, body.clone(), &path);
+            if older {
+                links[0].kind = None;
             }
-            let caught = links[0].url.clone();
-            assert!(runtime.block_on(add_each(&core, links)).is_none());
+            assert_eq!(send(&folders, links).unwrap(), Reply::Accepted);
             let job = || {
                 let jobs = wait_for(core.list(), PATIENCE).unwrap().unwrap();
-                jobs.into_iter().find(|job| job.url == caught).unwrap()
+                jobs.into_iter().find(|job| job.url == link).unwrap()
             };
+            let failed = || matches!(job().state, JobState::Failed { .. });
             wait_until("the download to end", || {
-                let job = job();
-                assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
-                job.state == JobState::Completed
+                job().state == JobState::Completed || failed()
             });
-            let expected = if path.is_some() { body } else { vec![9; 9000] };
-            let saved = fs::read(job().dest.unwrap()).unwrap();
-            assert!(saved == expected, "{caught}");
+            let path = path.replace("?sig=s3cr3t", "");
+            // What this server has for a stream is none. That it was asked for
+            // is all there is to know.
+            if failed() {
+                assert!(path.ends_with(".m3u8"), "{:?}", job());
+                saved.push(path);
+                continue;
+            }
+            let file = fs::read(job().dest.unwrap()).unwrap();
+            if file == video {
+                read.push(path);
+            } else {
+                assert!(file == body, "{path}");
+                saved.push(path);
+            }
         }
+        reception.close();
         wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
+        (read, saved)
+    }
+
+    #[test]
+    fn a_page_of_a_site_replaces_what_was_caught_and_not_what_was_chosen() {
+        let (read, saved) = read_and_saved(false);
+        // The last one is of a page that has no title yet.
+        assert_eq!(
+            read,
+            ["/v/master.m3u8", "/v/The%20clip.mp4", "/w/untitled.m3u8"]
+        );
+        let chosen = ["/Report.pdf", "/In%20full.mp4", "/get/7", "/get/8"];
+        assert_eq!(saved, chosen);
+    }
+
+    /// It can only be told by the title, which is right for most of them.
+    #[test]
+    fn a_link_of_an_older_extension_is_judged_as_before() {
+        let (read, saved) = read_and_saved(true);
+        assert_eq!(
+            read,
+            ["/v/master.m3u8", "/v/The%20clip.mp4", "/In%20full.mp4"]
+        );
+        assert_eq!(
+            saved,
+            ["/Report.pdf", "/get/7", "/get/8", "/w/untitled.m3u8"]
+        );
     }
 
     #[test]
@@ -1014,7 +1224,7 @@ mod tests {
                     assert_eq!(refused.texts(), ["magnet:?xt=urn:btih:abc", "notalink"]);
                     assert_eq!(
                         refused.toast(),
-                        "2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."
+                        "2 of 3 links weren’t added. 1 of them has a mistake in it."
                     );
                 }
                 _ => panic!("the window is not told"),

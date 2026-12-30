@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use allmedia_core::{
-    Settings,
+    CookiesFrom, Settings,
     settings::{Category, Change, Days, Limit, SPEED, Slot, Time},
 };
 
@@ -14,6 +14,8 @@ pub(crate) struct Sample {
     pub(crate) values: Settings,
     pub(crate) facts: Facts,
     pub(crate) hidden: Vec<Row>,
+    /// There are cookies of these.
+    pub(crate) sites: &'static [&'static str],
 }
 
 impl Sample {
@@ -27,6 +29,7 @@ impl Sample {
                 ffmpeg: found("/opt/homebrew/bin/ffmpeg"),
             },
             hidden: Vec::new(),
+            sites: &[],
         }
     }
 
@@ -53,6 +56,21 @@ pub(crate) fn not_ffmpeg() -> Ffmpeg {
         state: FfmpegState::NotFound,
         problem: Some("The chosen file is not ffmpeg.".into()),
     }
+}
+
+/// One cookie of a site, as the browser's extension sends it. It has expired
+/// if the name of the site begins with that.
+pub(crate) fn made_up(site: &str) -> CookiesFrom {
+    let until = if site.starts_with("expired") {
+        1000_u64
+    } else {
+        4_102_444_800
+    };
+    let json = format!(
+        r#"[{{"name":"made","value":"up","domain":"{site}","hostOnly":true,"path":"/",
+             "secure":true,"httpOnly":true,"session":false,"expirationDate":{until}}}]"#
+    );
+    CookiesFrom::Extension(json.into_bytes())
 }
 
 fn times() -> Vec<Slot> {
@@ -145,6 +163,11 @@ pub(crate) const STATES: &[State] = &[
         ] {
             sample.set(change);
         }
+        sample.sites = &[
+            "archive.example",
+            "expired.example",
+            "recordings-of-the-municipal-orchestra-and-its-many-guests.example",
+        ];
     }),
     ("times", |sample| {
         sample.set(Change::Scheduled(true));

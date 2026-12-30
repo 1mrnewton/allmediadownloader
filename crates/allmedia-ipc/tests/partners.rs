@@ -8,17 +8,19 @@ mod support;
 use std::{
     fs::{self, File},
     os::unix::fs::DirBuilderExt,
-    time::{Duration, Instant},
+    sync::mpsc,
+    time::Duration,
 };
 
 use allmedia_ipc::{
-    Claim, Client, ClientError, Error, Event, Listener, MAX_CLIENTS, Reply, Request, VERSION, claim,
+    Browser, Claim, Client, ClientError, Error, Event, Extension, Listener, MAX_CLIENTS, Reply,
+    Request, VERSION, claim,
 };
 use support::{Folder, LIMIT, primary, secondary, send};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    time::timeout,
+    time::{Instant, advance, pause, timeout},
 };
 
 fn frame(json: &str) -> Vec<u8> {
@@ -53,6 +55,21 @@ async fn hung_up(stream: &mut UnixStream) {
     let _ = timeout(LIMIT, stream.read_to_end(&mut rest))
         .await
         .expect("the connection stays open");
+}
+
+/// Stops the clock of the runtime for as long as the answer is kept. It moves
+/// only when the test moves it, so nobody runs out of time because the machine
+/// is slow.
+///
+/// By itself the runtime moves a stopped clock to the next deadline when all
+/// tasks wait, for a socket too. A blocking task that has not ended keeps it
+/// from that. This one ends after [`LIMIT`] at the latest, so a test in which
+/// somebody waits for a deadline fails instead of standing still.
+fn stop_the_clock() -> mpsc::Sender<()> {
+    let (held, let_go) = mpsc::channel();
+    tokio::task::spawn_blocking(move || let_go.recv_timeout(LIMIT));
+    pause();
+    held
 }
 
 async fn dropped(listener: &mut Listener) -> ClientError {
@@ -112,6 +129,8 @@ async fn broken_clients_are_dropped() {
 async fn others_are_served_beside_broken_clients() {
     let folder = Folder::new();
     let mut listener = primary(&folder.endpoint()).await;
+    let _clock = stop_the_clock();
+    let started = Instant::now();
     let mut broken = Vec::new();
     for bytes in [
         vec![],
@@ -123,7 +142,6 @@ async fn others_are_served_beside_broken_clients() {
         }
     }
     let client = Client::new(&folder.endpoint());
-    let started = Instant::now();
     let request = Request::add(["https://a.example/f"]);
     let app = async {
         match listener.next().await {
@@ -134,25 +152,51 @@ async fn others_are_served_beside_broken_clients() {
     let (accepted, reply) = tokio::join!(app, send(&client, &request));
     assert!(accepted);
     assert_eq!(reply, Reply::Accepted);
-    // Well before the first of the others has had its time.
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // The request waited for none of the others: they have all their time
+    // left.
+    assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
 #[tokio::test]
 async fn more_silent_clients_than_places_hardly_delay_the_others() {
+    /// More than the patience with a silent client while all places are
+    /// taken, and less than half of the time it has otherwise.
+    const STEP: Duration = Duration::from_secs(1);
     let folder = Folder::new();
-    let _listener = primary(&folder.endpoint()).await;
+    let mut listener = primary(&folder.endpoint()).await;
+    let _clock = stop_the_clock();
+    let started = Instant::now();
     let mut silent = Vec::new();
-    for _ in 0..(MAX_CLIENTS * 2) {
+    for _ in 1..MAX_CLIENTS {
         silent.push(connect(&folder, &[]).await);
         // The system's queue is short, so the listener must keep up.
         tokio::task::yield_now().await;
     }
-    let started = Instant::now();
-    let client = secondary(&folder.endpoint()).await;
-    assert_eq!(send(&client, &Request::Ping).await, Reply::Accepted);
-    // Well before the first of the others has had its time.
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // The last place. That it is greeted shows that the others have theirs.
+    let mut last = connect(&folder, &hello(VERSION)).await;
+    read_frame(&mut last).await;
+    silent.push(last);
+    // As many again wait in the queue, and the request behind them.
+    for _ in 0..MAX_CLIENTS {
+        silent.push(connect(&folder, &[]).await);
+    }
+    let ask = async {
+        let client = secondary(&folder.endpoint()).await;
+        send(&client, &Request::Ping).await
+    };
+    let wait = async {
+        advance(STEP).await;
+        for _ in 0..MAX_CLIENTS {
+            assert_eq!(dropped(&mut listener).await, ClientError::TooSlow);
+        }
+        // Now those from the queue have the places, one step later.
+        advance(STEP).await;
+    };
+    let (reply, ()) = tokio::join!(ask, wait);
+    assert_eq!(reply, Reply::Accepted);
+    // It took no more than that: the silent ones were sent away well before
+    // the time was up that they have when there is room.
+    assert_eq!(started.elapsed(), 2 * STEP);
 }
 
 /// All places are taken, but not by silent clients.
@@ -228,10 +272,10 @@ async fn closing_does_not_wait_for_a_client_that_was_sent_away() {
     for other in others {
         other.abort();
     }
-    let started = Instant::now();
-    listener.close().await;
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(5), "{took:?} after {event:?}");
+    // Were the client waited for, closing would take the 30 seconds that the
+    // app has for an answer.
+    let closed = timeout(LIMIT, listener.close()).await;
+    assert!(closed.is_ok(), "still not closed after {event:?}");
     drop((held, late));
 }
 
@@ -386,6 +430,52 @@ async fn requests_that_make_no_sense_are_refused_with_a_reason() {
 }
 
 /// It holds the lock and never listens.
+/// The messages of builds that name nobody, and of ones that this build does
+/// not understand.
+#[tokio::test]
+async fn a_sender_that_is_not_understood_costs_nothing() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let long = format!(
+        r#","from":{{"browser":"edge","version":"{}"}}"#,
+        "1".repeat(33)
+    );
+    let edge = Extension::new(Browser::Edge, "1").unwrap();
+    for (from, expected) in [
+        ("", None),
+        (r#","from":"edge""#, None),
+        (r#","from":{"browser":"mosaic","version":"1"}"#, None),
+        (&long, None),
+        (
+            r#","from":{"browser":"edge","version":"1","more":[1]}"#,
+            Some(edge),
+        ),
+    ] {
+        for request in [r#""ping""#, r#""add","links":[{"url":"a"}]"#] {
+            let request = frame(&format!(r#"{{"request":{request}{from}}}"#));
+            let mut stream = connect(&folder, &[&hello(VERSION)[..], &request].concat()).await;
+            let mut heard = None;
+            if request.windows(3).any(|part| part == b"add") {
+                loop {
+                    match timeout(LIMIT, listener.next()).await.unwrap() {
+                        Some(Event::Heard(from)) => heard = Some(from),
+                        Some(Event::Request { request, answer }) => {
+                            assert_eq!(request, Request::add(["a"]), "{from}");
+                            assert!(answer.accept());
+                            break;
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                assert_eq!(heard, expected, "{from}");
+            }
+            read_frame(&mut stream).await;
+            let reply = read_frame(&mut stream).await;
+            assert_eq!(reply, serde_json::json!({"reply": "accepted"}), "{from}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_app_that_hangs_is_not_replaced() {
     let folder = Folder::new();

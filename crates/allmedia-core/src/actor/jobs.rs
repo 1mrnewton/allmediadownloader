@@ -571,7 +571,7 @@ impl Actor {
 const NOT_YET: [&str; 4] = ["magnet", "ftp", "ftps", "sftp"];
 
 /// A link the core can work with.
-pub(super) fn parse_link(text: &str) -> Result<Url, CoreError> {
+pub(crate) fn parse_link(text: &str) -> Result<Url, CoreError> {
     let url = Url::parse(text.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
     if matches!(url.scheme(), "http" | "https") {
         return Ok(url);
