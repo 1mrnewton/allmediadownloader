@@ -5,12 +5,23 @@
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener},
-    sync::atomic::{AtomicU32, Ordering},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
 };
 
-use allmedia_core::{DiskFull, DiskProblem};
+use allmedia_core::{DiskFull, DiskLook, DiskProblem, LookAtDisk};
 
-use super::{super::commands::Command, *};
+use super::{
+    super::{
+        banners::Matter,
+        commands::Command,
+        needs::tests::{conditions, disk},
+    },
+    *,
+};
 use crate::theme::{COL_ACTIONS_W, COL_RATE_W, ROW_HINT_MAX_CHARS, SP_4, SP_16, WINDOW_MIN};
 
 /// Where something with this name is on the screen.
@@ -32,12 +43,6 @@ impl Screen<'_> {
         learn(&mut job.details);
         self.change(CoreEvent::Changed(job));
         id
-    }
-
-    fn change_job(&mut self, id: JobId, change: impl FnOnce(&mut JobView)) {
-        let mut job = self.read(|view| view.list.get(id).unwrap().job.clone());
-        change(&mut job);
-        self.change(CoreEvent::Changed(job));
     }
 
     fn set_look(&mut self, look: ThemeChoice) {
@@ -286,4 +291,171 @@ fn downloads_go_on_by_themselves_when_the_network_is_back(cx: &mut TestAppContex
     }
     screen.until("the news", |view| !view.conditions.no_network);
     assert_eq!(screen.state(paused), Some("Paused"));
+}
+
+// ---- the banners --------------------------------------------------------------
+
+/// The matters of the banner in the order of the design, and what each says.
+const MATTERS: [&str; 5] = [
+    "banner Can’t write to ~/nowhere.",
+    "banner No internet connection. Downloads resume when it’s back.",
+    "banner Macintosh HD is almost full. The active downloads need 3.00 GB more.",
+    "banner 1 download needs ffmpeg.",
+    "banner 1 download is waiting for your choice.",
+];
+
+impl Screen<'_> {
+    /// Has just these matters last.
+    fn last(&mut self, matters: &[usize]) {
+        let lasts = |matter: usize| matters.contains(&matter);
+        self.view.update(self.cx, |view, cx| {
+            view.folder_name = "~/nowhere".to_owned();
+            view.folder_blocked = lasts(0);
+            cx.notify();
+        });
+        const GB: u64 = 1 << 30;
+        let missing = if lasts(2) { 3 * GB } else { 0 };
+        let now = conditions(lasts(1), [disk("Macintosh HD", GB, missing)]);
+        self.change(CoreEvent::Conditions(Arc::new(now)));
+        let rows = self.read(|view| view.list.those(&view.order(), |_| true).len());
+        assert_eq!(rows, 0);
+        if lasts(3) {
+            self.show_stopped("joins", failed(), with_failure(FailureKind::NeedsFfmpeg));
+        }
+        if lasts(4) {
+            let asks = self.show_stopped("asks", JobState::Paused, |details| {
+                details.awaiting_choice = true;
+            });
+            self.view.update(self.cx, |view, cx| {
+                view.list.leave_to_user(asks, true);
+                cx.notify();
+            });
+        }
+        self.cx.run_until_parked();
+    }
+
+    fn clear(&mut self) {
+        for id in self.read(MainView::order) {
+            self.change(CoreEvent::Removed(id));
+        }
+    }
+}
+
+#[gpui::test]
+fn one_banner_shows_at_a_time_and_goes_with_its_matter(cx: &mut TestAppContext) {
+    let mut screen = open("banners", cx);
+    let place = |matter: &Matter| match matter {
+        Matter::Folder => 0,
+        Matter::NoNetwork => 1,
+        Matter::DiskLow { .. } => 2,
+        Matter::Ffmpeg { .. } => 3,
+        Matter::Waiting(_) => 4,
+    };
+    let mut shown = |matters: &[usize]| {
+        screen.last(matters);
+        let shown = screen.read(|view| view.matter().as_ref().map(place));
+        if let Some(shown) = shown {
+            // It is drawn, over all of the main column.
+            let banner = screen.place(MATTERS[shown]);
+            assert_eq!(banner, screen.place("banner"));
+            assert_eq!(banner.left(), px(SIDEBAR_W));
+        }
+        screen.clear();
+        shown
+    };
+    assert_eq!(shown(&[]), None);
+    for first in 0..MATTERS.len() {
+        for second in first + 1..MATTERS.len() {
+            assert_eq!(shown(&[first, second]), Some(first), "with {second}");
+            assert_eq!(shown(&[second]), Some(second), "after {first}");
+        }
+        assert_eq!(shown(&[first]), Some(first));
+        assert_eq!(shown(&[]), None);
+    }
+    assert_eq!(shown(&[0, 1, 2, 3, 4]), Some(0));
+}
+
+// ---- the disk -------------------------------------------------------------------
+
+#[gpui::test]
+fn the_status_bar_says_how_much_room_there_is(cx: &mut TestAppContext) {
+    const GB: u64 = 1 << 30;
+    let ground = Ground::new("room");
+    let mut config = CoreConfig::new(&ground.folders.0.downloads);
+    let free = Arc::new(AtomicU64::new(212 * GB));
+    let look = free.clone();
+    config.watch.disk = LookAtDisk::new(move |_: &Path| {
+        Ok(DiskLook {
+            id: "disk".to_owned(),
+            name: Some("Macintosh HD".to_owned()),
+            free: look.load(Ordering::SeqCst),
+        })
+    });
+    config.watch.disk_every = Duration::from_millis(20);
+    let mut screen = open_on(ground, config, cx);
+    screen.until("a look", |view| !view.conditions.disks.is_empty());
+    let bar = screen.place("212 GB free on Macintosh HD");
+    let window = screen.cx.update(|window, _| window.viewport_size());
+    assert_eq!(bar.right(), window.width - px(SP_16));
+
+    // The download that runs needs more than there is.
+    screen.download("/large.bin", 40_000_000, JobState::Downloading);
+    free.store(1 << 20, Ordering::SeqCst);
+    let is_low = |view: &MainView| matches!(view.matter(), Some(Matter::DiskLow { .. }));
+    screen.until("the warning", is_low);
+    let warns = screen.place("low: 1.00 MB free on Macintosh HD");
+    // With a mark before it.
+    let end = screen.place("212 GB free on Macintosh HD").right();
+    assert_eq!(warns.right(), end);
+    let told = screen.read(|view| view.conditions.disks[0].is_low());
+    assert!(told);
+
+    free.store(212 * GB, Ordering::SeqCst);
+    screen.until("the end of it", |view| view.matter().is_none());
+}
+
+/// Room again starts nothing: the row says that there is some.
+#[gpui::test]
+fn a_disk_with_room_again_says_so_and_waits_for_the_user(cx: &mut TestAppContext) {
+    let ground = Ground::new("room-again");
+    let mut config = CoreConfig::new(&ground.folders.0.downloads);
+    let free = Arc::new(AtomicU64::new(1 << 20));
+    let look = free.clone();
+    config.watch.disk = LookAtDisk::new(move |_: &Path| {
+        Ok(DiskLook {
+            id: "disk".to_owned(),
+            name: Some("Macintosh HD".to_owned()),
+            free: look.load(Ordering::SeqCst),
+        })
+    });
+    config.watch.disk_every = Duration::from_millis(20);
+    let server = ground.server.state.clone();
+    // More than any disk has.
+    server.announced_len.store(1 << 50, Ordering::SeqCst);
+    let link = ground.server.url();
+    let mut screen = open_on(ground, config, cx);
+    let core = screen.read(|view| view.core.clone());
+    let id = wait_for(core.add(AddRequest::new(link)), PATIENCE);
+    let id = id.unwrap().unwrap();
+    screen.until_state(id, "Disk full");
+    let hint = |view: &MainView| {
+        let row = view.list.get(id).unwrap();
+        row.hint(&view.surroundings()).unwrap()
+    };
+    // Rounded up, and with what the core leaves free besides.
+    screen.until("the disk's name", |view| {
+        hint(view) == "Free up 1024.1 TB on Macintosh HD"
+    });
+    // No banner, no toast: the row says it.
+    assert_eq!(screen.read(MainView::matter), None);
+    assert_eq!(screen.told(), [""; 0]);
+
+    free.store(1 << 52, Ordering::SeqCst);
+    screen.until("room", |view| hint(view) == "There’s enough space again");
+    screen.a_while();
+    assert_eq!(screen.state(id), Some("Disk full"));
+    server.announced_len.store(0, Ordering::SeqCst);
+    let row = screen.read(|view| view.list.get(id).unwrap().job.name.clone());
+    screen.click(Box::leak(format!("retry {row}").into_boxed_str()));
+    screen.until_state(id, "Done");
 }

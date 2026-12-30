@@ -189,6 +189,7 @@ impl Choosing {
 }
 
 /// What the banner about waiting downloads says.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Waiting {
     pub(super) count: usize,
     /// Their pages are being read for a sheet.

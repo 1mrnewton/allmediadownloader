@@ -36,6 +36,7 @@ use crate::{
     ui::{Motion, Sample, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
+mod banners;
 mod choosing;
 mod commands;
 mod empty;

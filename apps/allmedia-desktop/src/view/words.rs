@@ -125,6 +125,32 @@ pub(super) fn waiting(count: usize) -> String {
     }
 }
 
+/// The banner over the list while there is no network.
+pub(super) const NO_NETWORK: &str = "No internet connection. Downloads resume when it’s back.";
+
+/// The banner over the list while the downloads that run need this much more
+/// than there is on their disk.
+pub(super) fn disk_low(disk: Option<&str>, missing: u64) -> String {
+    let disk = disk.map_or_else(|| "The disk".to_owned(), disk_name);
+    let missing = format::size(missing);
+    format!("{disk} is almost full. The active downloads need {missing} more.")
+}
+
+/// The right of the status bar.
+pub(super) fn free_space(disk: Option<&str>, free: u64) -> String {
+    let free = format::size(free);
+    match disk {
+        Some(disk) => format!("{free} free on {}", disk_name(disk)),
+        None => format!("{free} free"),
+    }
+}
+
+/// The name of a disk, with something of the line left for the rest.
+fn disk_name(name: &str) -> String {
+    const LONGEST: usize = 32;
+    format::cut_to(name, LONGEST)
+}
+
 /// The banner over the list while some have failed for want of ffmpeg.
 pub(super) fn need_ffmpeg(count: usize) -> String {
     match count {
@@ -494,6 +520,8 @@ mod tests {
         }
         check(&folder_blocked("~/Downloads"));
         check(&need_ffmpeg(2));
+        check(NO_NETWORK);
+        check(&disk_low(Some(&"Films ".repeat(20)), 999 << 40));
         check(&removed(3));
         check(NO_COPIED_LINK);
     }
