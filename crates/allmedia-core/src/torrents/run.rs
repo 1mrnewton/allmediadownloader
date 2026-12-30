@@ -310,6 +310,8 @@ impl TorrentTask {
     }
 
     async fn run(mut self) {
+        let (ending, ended) = oneshot::channel::<()>();
+        let flushing = tokio::spawn(self.hub.kept.clone().keep_flushing(self.id, ended));
         let begun = self.begin().await;
         let mut told = Told::new();
         let (end, numbers) = match begun {
@@ -341,6 +343,9 @@ impl TorrentTask {
             }
         }
         let files = self.look().await;
+        // Nobody writes to the files any more, so there are no more notes.
+        drop(ending);
+        let _ = flushing.await;
         let last = Last {
             numbers,
             files,
@@ -517,6 +522,7 @@ impl TorrentTask {
         root: &Path,
         past: Past,
     ) -> Result<Past, Before> {
+        let known = past.proofs.clone();
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
         let (root, shared) = (root.to_owned(), self.shared.clone());
         let only_seeds = self.only_seeds;
@@ -540,11 +546,17 @@ impl TorrentTask {
             })
         });
         let past = settled.await??;
-        let noted = self
-            .ask(|reply| Step::Origins(past.origins.clone(), reply))
-            .await;
-        noted.ok_or(STOPPED)?;
-        self.hub.kept.keep_proofs(self.id, &past.proofs).await;
+        // For those that go on sending, and there can be many at the start,
+        // that is what is saved already.
+        if !only_seeds || past.origins != plan.origins {
+            let noted = self
+                .ask(|reply| Step::Origins(past.origins.clone(), reply))
+                .await;
+            noted.ok_or(STOPPED)?;
+        }
+        if past.proofs != known {
+            self.hub.kept.keep_proofs(self.id, &past.proofs).await;
+        }
         Ok(past)
     }
 

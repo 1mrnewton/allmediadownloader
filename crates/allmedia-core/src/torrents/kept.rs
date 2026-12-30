@@ -9,6 +9,9 @@
 //! torrent runs: after a crash nothing else tells those files from the user's.
 //! `dht.nodes` is for all of them.
 //!
+//! Only the user can read them: the torrent file of a private tracker has the
+//! key in it that the tracker knows them by.
+//!
 //! A core without a database keeps it in memory.
 
 use std::{
@@ -18,10 +21,15 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
-use allmedia_store::JobId;
+use allmedia_store::{JobId, private};
 use allmedia_torrent::Metainfo;
+use tokio::{
+    sync::oneshot,
+    time::{MissedTickBehavior, interval},
+};
 use tracing::warn;
 
 use super::record::{Proof, Proofs};
@@ -32,9 +40,21 @@ const RESUME: &str = "resume";
 const MADE: &str = "made";
 const DHT: &str = "dht.nodes";
 
+/// How long a note of a complete file may be in the hands of the system only.
+/// A torrent can have thousands of files that are complete in a second, and
+/// the disk takes some milliseconds for each time it is waited for.
+const FLUSH: Duration = Duration::from_secs(1);
+
 /// Clones share it.
 #[derive(Debug, Clone)]
-pub(crate) struct Kept(Arc<Place>);
+pub(crate) struct Kept {
+    place: Arc<Place>,
+    /// The jobs with notes that a power failure could still take back.
+    unsafe_notes: Arc<Mutex<HashSet<JobId>>>,
+    /// How often the disk was waited for.
+    #[cfg(test)]
+    pub(crate) flushes: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 #[derive(Debug)]
 enum Place {
@@ -45,10 +65,15 @@ enum Place {
 impl Kept {
     /// Beside this database.
     pub(crate) fn new(database: Option<&Path>) -> Self {
-        Self(Arc::new(match database {
-            Some(path) => Place::Folder(path.with_file_name(FOLDER)),
-            None => Place::Memory(Mutex::default()),
-        }))
+        Self {
+            place: Arc::new(match database {
+                Some(path) => Place::Folder(path.with_file_name(FOLDER)),
+                None => Place::Memory(Mutex::default()),
+            }),
+            unsafe_notes: Arc::default(),
+            #[cfg(test)]
+            flushes: Arc::default(),
+        }
     }
 
     pub(crate) async fn metainfo(&self, id: JobId) -> Option<Metainfo> {
@@ -71,18 +96,57 @@ impl Kept {
         self.write(file(id, RESUME), state).await;
     }
 
-    /// Adds what was noted about a file that the torrent has made. Waits for
-    /// the disk, and if the file is complete until even a power failure takes
-    /// nothing back: without the note, what somebody writes to it later would
-    /// pass for the torrent's own. One that was only begun and has no note is
-    /// left alone, so that need not wait.
+    /// Adds what was noted about a file that the torrent has made. Waits until
+    /// the system has it: from then on not even a crash of the app takes it
+    /// back.
+    ///
+    /// A power failure can, until it is [flushed](Self::flush). Then a file
+    /// that was complete passes for an unfinished one, and all of it is read
+    /// to see whose it is. That of one that was only begun needs no flushing:
+    /// a file without a note is left alone.
     pub(crate) fn note(&self, id: JobId, at: usize, proof: Proof) {
-        let is_whole = matches!(proof, Proof::Whole(_));
-        if let Err(e) = self
-            .0
-            .append(&file(id, MADE), line(at, proof).as_bytes(), is_whole)
-        {
+        if let Err(e) = (self.place).append(&file(id, MADE), line(at, proof).as_bytes()) {
             warn!(%id, "couldn't save that file {at} of the torrent is its own: {e}");
+        } else if matches!(proof, Proof::Whole(_)) {
+            self.unsafe_notes().insert(id);
+        }
+    }
+
+    fn unsafe_notes(&self) -> std::sync::MutexGuard<'_, HashSet<JobId>> {
+        (self.unsafe_notes.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until a power failure takes back none of the notes of this job.
+    pub(crate) async fn flush(&self, id: JobId) {
+        // One that comes from here on is for the next time, even if the disk
+        // gets it now.
+        if !self.unsafe_notes().remove(&id) {
+            return;
+        }
+        #[cfg(test)]
+        (self.flushes).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.with(move |place| {
+            if let Err(e) = place.sync(&file(id, MADE)) {
+                warn!(%id, "couldn't make sure of the files of the torrent: {e}");
+            }
+        })
+        .await;
+    }
+
+    /// Flushes what comes about this job for as long as the other end of
+    /// `ended` is there, and then a last time.
+    pub(crate) async fn keep_flushing(self, id: JobId, mut ended: oneshot::Receiver<()>) {
+        let mut tick = interval(FLUSH);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let is_over = tokio::select! {
+                _ = &mut ended => true,
+                _ = tick.tick() => false,
+            };
+            self.flush(id).await;
+            if is_over {
+                return;
+            }
         }
     }
 
@@ -94,10 +158,13 @@ impl Kept {
         proofs.filter_map(Result::ok).collect()
     }
 
-    /// In place of all that were noted until now.
+    /// In place of all that were noted until now. A power failure leaves
+    /// either these or the others.
     pub(crate) async fn keep_proofs(&self, id: JobId, proofs: &Proofs) {
         let lines: String = proofs.iter().map(|(at, proof)| line(*at, *proof)).collect();
-        self.write(file(id, MADE), lines.into()).await;
+        #[cfg(test)]
+        (self.flushes).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.save(file(id, MADE), lines.into(), true).await;
     }
 
     pub(crate) async fn dht(&self) -> Option<Vec<u8>> {
@@ -109,6 +176,7 @@ impl Kept {
     }
 
     pub(crate) async fn forget(&self, id: JobId) {
+        self.unsafe_notes().remove(&id);
         self.with(move |place| {
             for kind in [METAINFO, RESUME, MADE] {
                 place.remove(&file(id, kind));
@@ -118,7 +186,8 @@ impl Kept {
     }
 
     /// Deletes what belongs to none of `jobs`: the app was cut off while it
-    /// removed one, or before it had saved a new one.
+    /// removed one, or before it had saved a new one. And closes the rest to
+    /// others: older versions of the app had left it open.
     pub(crate) async fn tidy(&self, jobs: HashSet<JobId>) {
         self.with(move |place| place.tidy(&jobs)).await;
     }
@@ -128,8 +197,12 @@ impl Kept {
     }
 
     async fn write(&self, name: String, bytes: Vec<u8>) {
+        self.save(name, bytes, false).await;
+    }
+
+    async fn save(&self, name: String, bytes: Vec<u8>, is_flushed: bool) {
         self.with(move |place| {
-            if let Err(e) = place.write(&name, bytes) {
+            if let Err(e) = place.write(&name, &bytes, is_flushed) {
                 warn!("couldn't save {name} of the torrents: {e}");
             }
         })
@@ -140,7 +213,7 @@ impl Kept {
         &self,
         work: impl FnOnce(&Place) -> T + Send + 'static,
     ) -> Option<T> {
-        let place = self.0.clone();
+        let place = self.place.clone();
         let worked = tokio::task::spawn_blocking(move || work(&place)).await;
         worked.ok()
     }
@@ -175,40 +248,57 @@ impl Place {
         }
     }
 
-    /// The old one is there until the new one is complete.
-    fn write(&self, name: &str, bytes: Vec<u8>) -> io::Result<()> {
+    /// The old one is there until the new one is complete. That holds after a
+    /// power failure only if it is flushed.
+    fn write(&self, name: &str, bytes: &[u8], is_flushed: bool) -> io::Result<()> {
         match self {
             Self::Folder(folder) => {
-                fs::create_dir_all(folder)?;
+                private::make_folder(folder)?;
                 let new = folder.join(format!("{name}.new"));
-                fs::write(&new, bytes)?;
+                let mut options = fs::File::options();
+                options.write(true).create(true).truncate(true);
+                let mut file = private::for_owner_only(&mut options).open(&new)?;
+                file.write_all(bytes)?;
+                if is_flushed {
+                    file.sync_data()?;
+                }
+                drop(file);
                 fs::rename(&new, folder.join(name))
             }
             Self::Memory(files) => {
                 let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
-                files.insert(name.to_owned(), bytes);
+                files.insert(name.to_owned(), bytes.to_vec());
                 Ok(())
             }
         }
     }
 
-    fn append(&self, name: &str, bytes: &[u8], is_to_last: bool) -> io::Result<()> {
+    fn append(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Folder(folder) => {
-                fs::create_dir_all(folder)?;
-                let mut file = fs::File::options();
-                let mut file = file.append(true).create(true).open(folder.join(name))?;
-                file.write_all(bytes)?;
-                match is_to_last {
-                    true => file.sync_data(),
-                    false => Ok(()),
-                }
+                private::make_folder(folder)?;
+                let mut options = fs::File::options();
+                options.append(true).create(true);
+                let mut file = private::for_owner_only(&mut options).open(folder.join(name))?;
+                file.write_all(bytes)
             }
             Self::Memory(files) => {
                 let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
                 files.entry(name.to_owned()).or_default().extend(bytes);
                 Ok(())
             }
+        }
+    }
+
+    /// Waits until the disk has all of a file. It is fine if there is none.
+    fn sync(&self, name: &str) -> io::Result<()> {
+        let Self::Folder(folder) = self else {
+            return Ok(());
+        };
+        // Not every system flushes a file that is only open for reading.
+        match fs::File::options().append(true).open(folder.join(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            file => file?.sync_data(),
         }
     }
 
@@ -227,6 +317,7 @@ impl Place {
             return;
         };
         // There is no folder before the first torrent.
+        let mut closed = private::close_folder_to_others(folder);
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             let path = entry.path();
             let kind = path.extension().and_then(OsStr::to_str);
@@ -239,7 +330,13 @@ impl Place {
             };
             if is_useless {
                 remove_quietly(&path);
+            } else {
+                closed = closed.and(private::close_to_others(&path));
             }
+        }
+        if let Err(e) = closed {
+            // A disk that knows no rights, for one.
+            warn!("other users of this computer may be able to read what is kept of torrents: {e}");
         }
     }
 }
@@ -300,8 +397,8 @@ mod tests {
             kept.tidy(HashSet::from([id])).await;
             assert_eq!(kept.proofs(id).await, both);
             // The app was cut off in the middle of a line.
-            kept.0
-                .append(&file(id, MADE), b"\n[34,{\"ma", false)
+            (kept.place)
+                .append(&file(id, MADE), b"\n[34,{\"ma")
                 .unwrap();
             assert_eq!(kept.proofs(id).await, both);
             kept.note(id, 3, made);
@@ -311,6 +408,89 @@ mod tests {
             kept.forget(id).await;
             assert!(kept.proofs(id).await.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn the_disk_is_waited_for_once_for_many_files() {
+        let dir = TestDir::new("flushes");
+        let kept = Kept::new(Some(&dir.join("jobs.sqlite3")));
+        let here = fs::metadata(&*dir).unwrap();
+        let (made, whole) = (Proof::of(Note::Made(&here)), Proof::of(Note::Whole(&here)));
+        let flushes = || kept.flushes.load(std::sync::atomic::Ordering::Relaxed);
+        let (id, other) = (JobId::new(), JobId::new());
+        (0..50).for_each(|at| kept.note(id, at, made));
+        kept.flush(id).await;
+        assert_eq!(flushes(), 0, "nothing would be lost");
+        for round in 1..=2 {
+            for at in 0..50 {
+                kept.note(id, at, whole);
+                kept.note(other, at, whole);
+            }
+            // They are there at once.
+            assert_eq!(kept.proofs(id).await.len(), 50);
+            kept.flush(id).await;
+            kept.flush(id).await;
+            assert_eq!(flushes(), round);
+        }
+
+        // By itself, and at the end however soon that comes.
+        let (ending, ended) = oneshot::channel();
+        let flushing = tokio::spawn(kept.clone().keep_flushing(id, ended));
+        kept.note(id, 50, whole);
+        while flushes() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        kept.note(id, 51, whole);
+        drop(ending);
+        flushing.await.unwrap();
+        assert_eq!(flushes(), 4);
+
+        // One that has gone has nothing to be flushed.
+        kept.forget(other).await;
+        kept.flush(other).await;
+        assert_eq!(flushes(), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nobody_else_can_read_it_nor_what_an_older_version_has_left() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("kept-private");
+        let folder = dir.join(FOLDER);
+        let kept = Kept::new(Some(&dir.join("jobs.sqlite3")));
+        let here = fs::metadata(&*dir).unwrap();
+        let id = JobId::new();
+        let modes = || {
+            let entries = fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path());
+            let all = entries.chain([folder.clone()]);
+            let mode = |path: PathBuf| {
+                let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                (path.is_dir(), mode)
+            };
+            let mut modes: Vec<_> = all.map(mode).collect();
+            modes.sort_unstable();
+            modes
+        };
+        let private = [
+            (false, 0o600),
+            (false, 0o600),
+            (false, 0o600),
+            (true, 0o700),
+        ];
+        kept.note(id, 0, Proof::of(Note::Made(&here)));
+        kept.keep_resume(id, b"state".to_vec()).await;
+        kept.keep_dht(b"nodes".to_vec()).await;
+        assert_eq!(modes(), private);
+
+        for entry in fs::read_dir(&folder).unwrap() {
+            let open = fs::Permissions::from_mode(0o644);
+            fs::set_permissions(entry.unwrap().path(), open).unwrap();
+        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        kept.tidy(HashSet::from([id])).await;
+        assert_eq!(modes(), private);
+        assert_eq!(kept.resume(id).await, b"state");
     }
 
     #[tokio::test]

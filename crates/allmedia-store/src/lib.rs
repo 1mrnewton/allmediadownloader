@@ -12,7 +12,7 @@ mod job;
 mod local_time;
 mod lock;
 mod migrations;
-mod private;
+pub mod private;
 
 use std::path::{Path, PathBuf};
 
