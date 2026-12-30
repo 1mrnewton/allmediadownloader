@@ -2,8 +2,8 @@
 //!
 //! A [`Dialog`] is a view of its own. [`Dialog::open`] moves the focus into
 //! it. It emits a [`DialogEvent`] with the answer at once and [`DismissEvent`]
-//! when it has faded out and is to be dropped. The window draws it as the last
-//! child of its root, which it covers.
+//! when it has faded out and is to be dropped. The window draws it over all of
+//! its root, and only its toasts over it.
 
 use std::{collections::HashMap, time::Duration};
 

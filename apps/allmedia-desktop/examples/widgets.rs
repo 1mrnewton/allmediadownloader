@@ -685,8 +685,8 @@ impl Render for Gallery {
                     .child(self.more("corner", Spot::Corner, cx)),
             )
             .children(at_pointer)
-            .child(self.toasts.clone())
             .children(self.dialog.as_ref().map(|(dialog, _)| dialog.clone()))
+            .child(self.toasts.clone())
     }
 }
 
