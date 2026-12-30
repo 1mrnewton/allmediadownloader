@@ -274,10 +274,22 @@ impl Actor {
     // ---- at the start ------------------------------------------------------
 
     /// Goes on sending what was sent when the app stopped, and forgets what
-    /// was kept for jobs that are gone.
+    /// was kept for jobs that are gone. Those that were being removed when it
+    /// was cut off go now.
     pub(super) async fn begin_torrents(&mut self) {
         let jobs = self.jobs.keys().copied().collect();
         self.torrents.hub.kept.tidy(jobs).await;
+        let going = &self.torrents.going;
+        let left = self
+            .jobs
+            .values()
+            .filter(|e| !going.contains_key(&e.rec.id));
+        let removed = left.filter_map(|entry| Some((entry.rec.id, entry.removing?)));
+        let removed: Vec<_> = removed.collect();
+        for (id, delete_files) in removed {
+            info!(%id, "the app was cut off while this torrent was being removed");
+            self.purge_torrent(id, delete_files).await;
+        }
         if self.config.resume_on_start {
             for id in self.visible_where(Entry::is_seeding) {
                 self.send(id).await;
@@ -1382,16 +1394,27 @@ impl Actor {
 
     /// Lets the session close the files of a torrent that is removed.
     /// `false`: it has none open.
-    pub(super) fn remove_torrent(&mut self, id: JobId, delete_files: bool) -> bool {
+    pub(super) async fn remove_torrent(&mut self, id: JobId, delete_files: bool) -> bool {
         if !self.torrents.live.contains_key(&id) {
             return false;
         }
         self.stop_torrent(id);
-        if let Some(entry) = self.jobs.get_mut(&id) {
-            entry.removing = Some(delete_files);
-        }
+        self.note_removal(id, delete_files).await;
         self.emit(CoreEvent::Removed(id));
         true
+    }
+
+    /// Takes a torrent off the list for good, and saves that: whatever becomes
+    /// of the app until its files have gone, it does not come back.
+    async fn note_removal(&mut self, id: JobId, delete_files: bool) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.removing = Some(delete_files);
+        if let Some(torrent) = &mut entry.meta.torrent {
+            torrent.removing = Some(delete_files);
+        }
+        self.save_meta(id).await;
     }
 
     /// Has the removal that comes next answered when the files have gone, if
@@ -1423,17 +1446,23 @@ impl Actor {
     /// a task, and the job goes when that is done. Until then nobody adds the
     /// same torrent again, which would find files that are about to go, and no
     /// other job gets its place.
-    pub(super) fn purge_torrent(&mut self, id: JobId, delete_files: bool) {
+    ///
+    /// If the app is cut off meanwhile, the next start begins anew with it. Of
+    /// the files that are left then, one can stay that is the torrent's: if the
+    /// others that it shared a piece with have gone already, and it has changed
+    /// since the state was saved, its bytes can't be held against anything.
+    pub(super) async fn purge_torrent(&mut self, id: JobId, delete_files: bool) {
         if let Some(live) = self.torrents.live.remove(&id) {
             live.stop();
         }
         let known = self.torrents.known.remove(&id);
         self.torrents.held.remove(&id);
         let answer = self.torrents.leaving.remove(&id);
+        // Before the first file goes.
+        self.note_removal(id, delete_files).await;
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
         };
-        entry.removing = Some(delete_files);
         entry.run = None;
         let Some(torrent) = &entry.meta.torrent else {
             return;
@@ -1529,7 +1558,7 @@ impl Actor {
 
     /// Time is up. A torrent that was sending when it was removed has no run
     /// to say so.
-    pub(super) fn settle_torrents(&mut self) {
+    pub(super) async fn settle_torrents(&mut self) {
         let going = &self.torrents.going;
         let is_left = |entry: &&Entry| {
             let has_run = entry.run.is_some() || going.contains_key(&entry.rec.id);
@@ -1538,7 +1567,7 @@ impl Actor {
         let left = self.jobs.values().filter(is_left);
         let left = left.filter_map(|entry| Some((entry.rec.id, entry.removing?)));
         for (id, delete_files) in left.collect::<Vec<_>>() {
-            self.purge_torrent(id, delete_files);
+            self.purge_torrent(id, delete_files).await;
         }
     }
 

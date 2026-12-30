@@ -11,7 +11,7 @@ use allmedia_torrent::{
     bencode::Item,
     peer::Block,
     session::{Session, SessionConfig, TorrentRequest, storage_state},
-    storage::{DiskStorage, Selection, Storage},
+    storage::{DiskStorage, Note, Selection, Storage},
 };
 use tokio::{
     sync::{OwnedMutexGuard, broadcast},
@@ -363,6 +363,64 @@ async fn who_removes_a_torrent_that_does_not_run_hears_from_the_one_who_looks() 
     assert!(!stage.actor.jobs.contains_key(&id));
     assert!(!stage.actor.has_live_torrents());
     assert_eq!(*removals.lock().await, 1);
+}
+
+/// The app is killed while somebody still looks at the files, or before the
+/// session has closed them.
+#[tokio::test]
+async fn a_removal_that_was_cut_off_is_ended_by_the_next_start() {
+    for is_live in [false, true] {
+        let mut stage = Stage::new("removed-cut-off").await;
+        let changed = stage.at_rest().await;
+        // This one is as the torrent has left it.
+        let own = changed.with_file_name("b");
+        std::fs::write(&own, [0; 30_000]).unwrap();
+        let whole = Proof::of(Note::Whole(&std::fs::metadata(&own).unwrap()));
+        let kept = stage.actor.torrents.hub.kept.clone();
+        kept.note(stage.id, 1, whole);
+        let rec = &mut stage.actor.jobs.get_mut(&stage.id).unwrap().rec;
+        rec.filename = Some("Test".into());
+        stage.actor.save(stage.id, Part::Destination).await;
+        if is_live {
+            stage.begin().await;
+        }
+        let held = kept.removals.clone().lock_owned().await;
+        stage.actor.remove(stage.id, true).await.unwrap();
+        assert_eq!(stage.actor.torrents.going.is_empty(), is_live);
+        let Stage {
+            actor,
+            config,
+            id,
+            dir: _dir,
+            ..
+        } = stage;
+        // What it has begun waits for `held`, and gets no further.
+        drop(actor);
+        assert!(changed.exists() && own.exists());
+
+        let mut actor = Stage::load(&config).await;
+        // Nobody sees it any more, and nothing of it is done twice.
+        assert!(actor.views().is_empty());
+        assert!(matches!(
+            actor.remove(id, false).await,
+            Err(CoreError::NoSuchJob(_))
+        ));
+        actor.begin_torrents().await;
+        actor.schedule().await;
+        assert!(actor.jobs[&id].run.is_none());
+        let gone = tokio::time::timeout(LONG, async {
+            while actor.jobs.contains_key(&id) {
+                let news = actor.irx.recv().await.unwrap();
+                actor.internal(news).await;
+            }
+        });
+        gone.await.unwrap();
+        assert!(changed.exists() && !own.exists(), "{is_live}");
+        assert!(actor.store.get_job(id).await.unwrap().is_none());
+        assert!(actor.torrents.hub.kept.metainfo(id).await.is_none());
+        drop(actor);
+        drop(held);
+    }
 }
 
 #[tokio::test]

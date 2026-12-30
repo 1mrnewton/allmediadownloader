@@ -333,6 +333,7 @@ mod tests {
                 uploaded: 1,
                 has: 2,
                 seeded: 3,
+                removing: Some(true),
                 ..TorrentMeta::new(InfoHash::new([7; 20]))
             }),
             same_as: Some(JobId::new()),

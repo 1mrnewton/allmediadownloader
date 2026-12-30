@@ -359,7 +359,7 @@ impl Actor {
     ) -> Result<Removed, CoreError> {
         self.visible_mut(id)?;
         self.row_facts.pictures.forget(id);
-        if self.remove_torrent(id, delete_files) {
+        if self.remove_torrent(id, delete_files).await {
             return Ok(Removed::default());
         }
         let entry = self.visible_mut(id)?;
@@ -402,7 +402,7 @@ impl Actor {
         let mut removed = Removed::default();
         if self.is_torrent(id) {
             // It says itself what stays: see `answer_when_gone`.
-            self.purge_torrent(id, delete_files);
+            self.purge_torrent(id, delete_files).await;
             return removed;
         }
         let Some(entry) = self.jobs.remove(&id) else {

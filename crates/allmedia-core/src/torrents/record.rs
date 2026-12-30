@@ -407,6 +407,11 @@ pub(crate) struct TorrentMeta {
     pub(crate) has: u64,
     /// Seconds of sending while it was complete, in all runs.
     pub(crate) seeded: u64,
+    /// The user has removed the job, with its files (`true`) or without. To
+    /// look at those can take long, and the job goes after that. If the app is
+    /// cut off before, the next start ends what was begun.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) removing: Option<bool>,
 }
 
 impl TorrentMeta {

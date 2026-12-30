@@ -442,7 +442,10 @@ impl Actor {
                 }
             }
             order.push(rec.id);
-            jobs.insert(rec.id, Entry::new(rec, meta));
+            let mut entry = Entry::new(rec, meta);
+            // For the user it is gone. `begin_torrents` does the rest.
+            entry.removing = entry.meta.torrent.as_ref().and_then(|t| t.removing);
+            jobs.insert(entry.rec.id, entry);
         }
         info!(jobs = order.len(), "core loaded");
         let batches = jobs.values().filter_map(|entry: &Entry| entry.meta.batch);
