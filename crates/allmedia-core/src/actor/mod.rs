@@ -1162,7 +1162,10 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
         // The title goes through the rules for filenames, as the link does:
         // a UI may treat a name as a path or print it to a terminal.
         name: (known_name(rec, meta).map(str::to_owned))
-            .or_else(|| meta.title.as_deref().map(sanitize_filename))
+            .or_else(|| {
+                let title = meta.title.as_ref().or(meta.title_in_list.as_ref());
+                title.map(|title| sanitize_filename(title))
+            })
             .filter(|name| !name.is_empty())
             .or_else(|| caught::row_name(rec, meta))
             .unwrap_or_else(|| name_from_url(&rec.url)),

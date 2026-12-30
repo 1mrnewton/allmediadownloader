@@ -37,6 +37,10 @@ pub(crate) struct JobMeta {
     /// The media's title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
+    /// What the list this job is an item of calls it. It names the job until
+    /// its own link was read, and says nothing of what that leads to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title_in_list: Option<String>,
     /// Id of the extractor that handled the link.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) site: Option<String>,
@@ -192,6 +196,7 @@ impl JobMeta {
         }
         Self {
             title: field(id, &mut map, "title"),
+            title_in_list: field(id, &mut map, "title_in_list"),
             site: field(id, &mut map, "site"),
             thumbnail: field(id, &mut map, "thumbnail"),
             duration_ms: field(id, &mut map, "duration_ms"),
@@ -273,6 +278,7 @@ mod tests {
         let here = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
         let meta = JobMeta {
             title: Some("Sunset: Part 1".into()),
+            title_in_list: Some("Part 1".into()),
             site: Some("generic".into()),
             thumbnail: Some("https://i.example/t.jpg".into()),
             duration_ms: Some(61_000),

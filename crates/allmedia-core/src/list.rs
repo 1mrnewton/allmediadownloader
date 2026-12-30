@@ -274,7 +274,8 @@ pub(crate) fn may_expand(
 /// that they stand in its place after a restart too ([`order_key`]). If the
 /// user started it whatever the time is, that goes for them as well. Its
 /// headers go only where the link they came with leads: to entries on the
-/// same origin. The user's filename can only be that of a single file.
+/// same origin. The user's filename can only be that of a single file. Each is
+/// called what the list calls it until its own link was read.
 pub(crate) fn children(
     rec: &JobRecord,
     meta: &JobMeta,
@@ -324,7 +325,10 @@ pub(crate) fn children(
             ..JobMeta::default()
         };
         let (url, is_same_origin) = match entry {
-            PlaylistEntry::Url { url, .. } => (url.as_str(), Some(url.origin()) == origin),
+            PlaylistEntry::Url { url, title, .. } => {
+                child.title_in_list.clone_from(title);
+                (url.as_str(), Some(url.origin()) == origin)
+            }
             PlaylistEntry::Media(info) => {
                 let is_clear = !info.id.is_empty() && with_id[info.id.as_str()] == 1;
                 child.item = Some(Item {
