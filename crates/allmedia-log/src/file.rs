@@ -152,6 +152,10 @@ pub(crate) fn make_one_folder(folder: &Path) -> io::Result<()> {
 /// are made as the system makes them. One that is there stays as it is: the
 /// user may have let somebody in.
 pub(crate) fn make_folder(folder: &Path) -> io::Result<()> {
+    // That of a bare file name: the one the process is in.
+    if folder.as_os_str().is_empty() {
+        return Ok(());
+    }
     if let Some(above) = folder.parent() {
         fs::create_dir_all(above)?;
     }
