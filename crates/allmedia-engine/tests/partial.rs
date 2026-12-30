@@ -173,6 +173,12 @@ async fn a_partial_file_that_goes_away_ends_the_download_early() {
             let handle = engine().start(r);
             gate.holds(connections).await;
             until(|| handle.progress().downloaded > 0).await;
+            // Without ranges the first look at the link was sent some of the
+            // file too, as much as fits between the two.
+            until(|| server.state.active_on("/file.bin") == connections).await;
+            let served = || server.state.bytes_served_on("/file.bin");
+            let before = served();
+            assert!(before < 2 * third as u64, "{before} of {len}");
 
             // The first one is still open, so the second is another one.
             std::fs::remove_file(&part).unwrap();
@@ -184,8 +190,7 @@ async fn a_partial_file_that_goes_away_ends_the_download_early() {
             let error = ended.expect("it goes on").unwrap_err();
 
             assert!(error.is_partial_file_gone(), "{error:?}");
-            let served = server.state.bytes_served_on("/file.bin");
-            assert!(served <= third as u64 + 1, "{served} of {len}");
+            assert_eq!(served(), before, "it asked for no more");
             if is_replaced {
                 assert!(std::fs::read(&part).unwrap() == foreign, "left alone");
                 assert_eq!(dir.names(), ["out.bin.part"]);
