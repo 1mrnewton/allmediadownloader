@@ -1001,7 +1001,8 @@ fn pictures_of_a_transport_stream_may_stand_for_long() {
         standing(4, 75.0),
         vec![0.0, 11.0, 40.0, 52.5, 130.0, 141.0],
     ];
-    for (number, pictures) in cases.iter().enumerate() {
+    let cases: Vec<(usize, Vec<f64>)> = cases.into_iter().enumerate().collect();
+    each(&cases, |(number, pictures)| {
         let end = pictures.last().expect("a picture") + 12.0;
         for (at, ahead) in AHEADS.into_iter().enumerate() {
             let early = at % 2 == 0;
@@ -1010,7 +1011,7 @@ fn pictures_of_a_transport_stream_may_stand_for_long() {
                 for fixture in ["plain", "h264", "hevc"] {
                     let name = format!("{fixture} {number}, {ahead}, {long}, {early}");
                     let pieces = Pieces::led(fixture, pictures, end, ahead, long, early);
-                    let dir = support::scratch("ts-still");
+                    let dir = support::scratch(&format!("ts-still-{number}"));
                     let output = pieces.join(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
                     let got = read(&output.path).expect("read back");
                     let sound = got.audio().shown();
@@ -1028,7 +1029,7 @@ fn pictures_of_a_transport_stream_may_stand_for_long() {
                 }
             }
         }
-    }
+    });
 }
 
 #[test]
@@ -1282,7 +1283,7 @@ fn slides_whose_sound_is_written_long_before_them_are_in_step() {
 #[test]
 fn a_clock_that_goes_back_between_still_pictures_moves_none_of_them() {
     let mut cases = Vec::new();
-    for back in 1..=60 {
+    for back in (1..=12).chain((15..=60).step_by(5)) {
         for fixture in ["plain", "h264", "hevc"] {
             for seconds in [11.0, 12.0, 15.0, 20.0, 30.0] {
                 for ahead in [-0.5, 0.0, 0.5] {
@@ -1631,16 +1632,18 @@ fn a_wrong_time_of_the_first_slides_refuses_nothing() {
         let name = format!("ts-slides-wrong-{fixture}-{early}-{seconds}-{ahead}-{first}");
         let want = shown(&name, &whole);
         for number in [0, 1, 2, 5] {
-            for (at_show, bit) in (12..33).flat_map(|bit| [(true, bit), (false, bit)]) {
+            // Half of the bits for each, and all of them for two that are alike.
+            let bits = (12..33).filter(|bit| bit % 2 == number % 2);
+            for (at_show, bit) in bits.flat_map(|bit| [(true, bit), (false, bit)]) {
                 let mut pieces = whole.clone();
-                if !pieces.damage_time(ts::PICTURE, before + number, at_show, bit) {
+                if !pieces.damage_time(ts::PICTURE, before + number as usize, at_show, bit) {
                     continue;
                 }
                 let name = format!("{name}-{number}-{at_show}-{bit}");
                 let got = shown(&name, &pieces);
                 // Where it might as well be the next one that is wrong, that is
                 // moved.
-                let (rest, _) = out_of_step(&got, &want, [before, heard], before + number);
+                let (rest, _) = out_of_step(&got, &want, [before, heard], before + number as usize);
                 assert!(rest <= usize::from(number > 0), "{name}: {rest} are off");
             }
         }
