@@ -7,7 +7,7 @@ use std::{error::Error, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use crate::link;
+use crate::{link, message::LeftOut};
 
 /// The most links in one [`Request::Add`].
 pub const MAX_LINKS: usize = 1000;
@@ -45,8 +45,10 @@ impl Request {
         }
     }
 
-    /// Whether the request keeps to the limits. Both sides check: the sender
-    /// for a clear error, the receiver because it trusts nobody.
+    /// Whether the app can take the request, or at least one of its links.
+    /// Both sides check: the sender for a clear error, the receiver because
+    /// it trusts nobody. What is wrong with single links is in the reply
+    /// ([`crate::Reply::AcceptedWithout`]).
     pub fn check(&self) -> Result<(), Problem> {
         let Self::Add { links } = self else {
             return Ok(());
@@ -60,7 +62,35 @@ impl Request {
                 max: MAX_LINKS,
             });
         }
-        links.iter().try_for_each(Link::check)
+        let mut first = None;
+        for link in links {
+            match link.check() {
+                Ok(()) => return Ok(()),
+                Err(problem) => first = first.or(Some(problem)),
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// The request without the links that the app can't take, and what is
+    /// wrong with those.
+    pub(crate) fn sorted(self) -> Result<(Self, Vec<LeftOut>), Problem> {
+        self.check()?;
+        let Self::Add { links } = self else {
+            return Ok((self, Vec::new()));
+        };
+        let mut good = Vec::with_capacity(links.len());
+        let mut left_out = Vec::new();
+        for (index, link) in links.into_iter().enumerate() {
+            match link.check() {
+                Ok(()) => good.push(link),
+                Err(problem) => left_out.push(LeftOut {
+                    number: index + 1,
+                    message: problem.to_string(),
+                }),
+            }
+        }
+        Ok((Self::Add { links: good }, left_out))
     }
 
     /// The request's name, for the log.
@@ -367,5 +397,52 @@ mod tests {
         invalid(|l| l.headers = vec![Header::new("a b", "a")]);
         invalid(|l| l.headers = vec![Header::new("a", "b\r\nc: d")]);
         assert_eq!(add(|l| l.page_title = Some("a\n\tb".into())), Ok(()));
+    }
+
+    #[test]
+    fn a_bad_link_costs_the_others_nothing() {
+        let good = |n| full_of(&format!("https://{n}.example/v"));
+        let mut bad_header = full_of("https://s3cr3t.example/v");
+        bad_header.headers = vec![Header::new("Cookie", "s3cr3t\r\nb: c")];
+        let links = vec![
+            full_of("https://s3cr3t.example/\nv"),
+            good("a"),
+            full_of(&"s3cr3t".repeat(MAX_URL)),
+            bad_header,
+            good("b"),
+        ];
+        let request = Request::Add { links };
+        assert_eq!(request.check(), Ok(()));
+        let (request, left_out) = request.sorted().unwrap();
+        let links = vec![good("a"), good("b")];
+        assert_eq!(request, Request::Add { links });
+        let said: Vec<_> = left_out
+            .iter()
+            .map(|left| (left.number, left.message.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (1, "a link is not valid"),
+                (3, "a link is longer than 16384 bytes"),
+                (4, "a header value is not valid"),
+            ]
+        );
+
+        // Without a good one there is nothing to take.
+        let request = Request::add(["a\nb", ""]);
+        let problem = Problem::Invalid { what: "a link" };
+        assert_eq!(request.check(), Err(problem));
+        assert_eq!(request.sorted(), Err(problem));
+        // The number of links is a limit of the whole.
+        assert!(Request::add(["a"; MAX_LINKS + 1]).sorted().is_err());
+        assert_eq!(Request::Show.sorted(), Ok((Request::Show, Vec::new())));
+    }
+
+    fn full_of(url: &str) -> Link {
+        Link {
+            headers: vec![Header::new("Cookie", "session=s3cr3t")],
+            ..Link::new(url)
+        }
     }
 }

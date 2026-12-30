@@ -155,6 +155,7 @@ dependencies = [
  "allmedia-testkit",
  "gpui",
  "libc",
+ "serde_json",
  "tokio",
  "tracing",
 ]

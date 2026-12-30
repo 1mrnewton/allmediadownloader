@@ -22,6 +22,7 @@ use allmedia_store::{JobId, JobRecord, JobState};
 use super::{Actor, Entry, Phase, expand::News};
 use crate::{
     CoreError,
+    caught::{likely_name, page_link},
     meta::JobMeta,
     naming::name_from_url,
     timetable::{Scheduled, Timetable, category, run},
@@ -61,7 +62,8 @@ impl Entry {
 
     /// Its category as the user's rules are now.
     pub(super) fn category<'a>(&self, timetable: &'a Timetable) -> Option<&'a Category> {
-        timetable.category(&expected_name(&self.rec, &self.meta), &self.rec.url)
+        let name = expected_name(&self.rec, &self.meta);
+        timetable.category(&name, &links_of(&self.rec, &self.meta))
     }
 
     /// Whether it still has something to do. One that waits for the network
@@ -91,8 +93,15 @@ pub(super) fn expected_name(rec: &JobRecord, meta: &JobMeta) -> String {
     });
     match format {
         Some(ext) => format!("media.{ext}"),
-        None => name_from_url(&rec.url),
+        None => likely_name(rec, meta).unwrap_or_else(|| name_from_url(&rec.url)),
     }
+}
+
+/// The links that tell what site the job is from: its own, and that of the
+/// page it was caught on.
+fn links_of<'a>(rec: &'a JobRecord, meta: &'a JobMeta) -> Vec<&'a str> {
+    let page = page_link(meta);
+    page.into_iter().chain([rec.url.as_str()]).collect()
 }
 
 /// Puts a job without a file into the folder of its category, now that its
@@ -102,7 +111,7 @@ pub(super) fn sort(timetable: &Timetable, meta: &JobMeta, rec: &mut JobRecord, n
     let Some(downloads) = meta.sort_in.as_deref().filter(|_| rec.dest.is_none()) else {
         return false;
     };
-    let folder = match timetable.category(name, &rec.url) {
+    let folder = match timetable.category(name, &links_of(rec, meta)) {
         Some(category) => category.folder(downloads),
         None => downloads.to_owned(),
     };
@@ -259,8 +268,9 @@ impl Actor {
                 continue;
             };
             let name = expected_name(&entry.rec, &entry.meta);
-            let was = category(&before.categories, &name, &entry.rec.url);
-            let is = self.timetable.category(&name, &entry.rec.url);
+            let links = links_of(&entry.rec, &entry.meta);
+            let was = category(&before.categories, &name, &links);
+            let is = self.timetable.category(&name, &links);
             let is_another = was.map(|one| &one.name) != is.map(|one| &one.name);
             let is_moved = sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             // The leave to replace a file was for the other folder.

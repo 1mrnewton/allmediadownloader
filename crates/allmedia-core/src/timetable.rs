@@ -122,10 +122,11 @@ impl Timetable {
 
     // ---- categories ----------------------------------------------------------
 
-    /// The category of a file of this name from this link. `None` is "Other".
-    pub(crate) fn category(&self, name: &str, link: &str) -> Option<&Category> {
+    /// The category of a file of this name from these links. `None` is
+    /// "Other".
+    pub(crate) fn category(&self, name: &str, links: &[&str]) -> Option<&Category> {
         self.clock.as_ref()?;
-        category(&self.settings.categories, name, link)
+        category(&self.settings.categories, name, links)
     }
 
     // ---- what follows ----------------------------------------------------------

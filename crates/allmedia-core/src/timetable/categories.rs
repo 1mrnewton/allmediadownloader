@@ -3,8 +3,8 @@
 use allmedia_net::Url;
 use allmedia_settings::Category;
 
-/// The category of a file of this name from the site of this link. `None` is
-/// "Other".
+/// The category of a file of this name from the site of these links: its own,
+/// and that of the page it was found on. `None` is "Other".
 ///
 /// A link has its host in the form that is asked for on the net
 /// (`xn--bcher-kva.example`), and a category has its sites as they were typed
@@ -12,17 +12,24 @@ use allmedia_settings::Category;
 pub(crate) fn category<'a>(
     categories: &'a [Category],
     name: &str,
-    link: &str,
+    links: &[&str],
 ) -> Option<&'a Category> {
+    let hosts: Vec<String> = links.iter().flat_map(|link| forms_of_host(link)).collect();
+    let is_from = |one: &Category| hosts.iter().any(|host| one.matches(name, Some(host)));
+    (categories.iter()).find(|one| one.matches(name, None) || is_from(one))
+}
+
+/// The host of a link, in both forms if it has two.
+fn forms_of_host(link: &str) -> Vec<String> {
     let link = Url::parse(link).ok();
+    let Some(host) = link.as_ref().and_then(Url::host_str) else {
+        return Vec::new();
+    };
     // A dot at the end is the same host.
-    let host = link.as_ref().and_then(Url::host_str);
-    let host = host.map(|host| host.trim_end_matches('.'));
-    let typed = host.and_then(|host| {
-        let (typed, is_one) = idna::domain_to_unicode(host);
-        is_one.ok().map(|()| typed)
-    });
-    (categories.iter()).find(|one| one.matches(name, host) || one.matches(name, typed.as_deref()))
+    let host = host.trim_end_matches('.');
+    let (typed, is_one) = idna::domain_to_unicode(host);
+    let typed = is_one.ok().map(|()| typed).filter(|typed| typed != host);
+    [host.to_owned()].into_iter().chain(typed).collect()
 }
 
 #[cfg(test)]
@@ -58,8 +65,17 @@ mod tests {
             ("a.mp4", "no link", Some("Films")),
             ("a", "https://bucher.example/a", None),
         ] {
-            let is = category(&list, name, link).map(|c| c.name.as_str());
+            let is = category(&list, name, &[link]).map(|c| c.name.as_str());
             assert_eq!(is, found, "{name} from {link}");
         }
+
+        // The first one in the user's order that has either of the hosts.
+        let is = |links: &[&str]| category(&list, "a", links).map(|c| c.name.as_str());
+        let [films, cdn] = ["https://films.example/a", "https://cdn.example/a"];
+        assert_eq!(is(&[films, cdn]), Some("Films"));
+        assert_eq!(is(&[cdn, films]), Some("Films"));
+        assert_eq!(is(&[films, "https://bücher.example/"]), Some("Typed"));
+        assert_eq!(is(&[cdn, cdn]), None);
+        assert_eq!(is(&[]), None);
     }
 }
