@@ -12,7 +12,8 @@ use std::{
 };
 
 use allmedia_core::{
-    Ask, FileInfo, Format, FormatKind, Headers, MediaInfo, MediaRouter, Protocol, Registry, Url,
+    Ask, FileInfo, Format, FormatKind, GoesTo, Headers, MediaInfo, MediaRouter, Protocol, Registry,
+    Url,
 };
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic,
@@ -88,7 +89,7 @@ impl Site {
 
     /// `/watch/list`, and whatever begins so, leads to these links from now
     /// on. The other pages offer what they did.
-    fn list(&self, links: Vec<Url>) {
+    pub(super) fn list(&self, links: Vec<Url>) {
         let before = std::mem::replace(
             &mut *self.answer.lock().unwrap(),
             Box::new(|_| Err(ExtractError::NotFound)),
@@ -353,6 +354,20 @@ impl Screen<'_> {
         self.until("the core's word", |view| {
             view.choosing.is_open() && !view.choosing.is_asking()
         });
+    }
+
+    /// The sheet names where the files go once the core has said so.
+    pub(super) fn until_goes_to(&mut self, sheet: &Entity<FormatSheet>, goes_to: &GoesTo) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            self.cx.run_until_parked();
+            let shown = sheet.read_with(self.cx, |sheet, _| sheet.goes_to());
+            if shown.as_ref() == Some(goes_to) {
+                return;
+            }
+            assert!(Instant::now() < end, "{shown:?} and not {goes_to:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn until_some_sheet(&mut self) -> Entity<FormatSheet> {

@@ -177,6 +177,7 @@ impl Element for Fitted {
         if text != self.whole {
             let mut tip = div()
                 .id(self.id)
+                .debug_selector(|| format!("short {text}"))
                 .size_full()
                 .tip_in(window.text_style().font_features, self.whole.clone())
                 .into_any_element();

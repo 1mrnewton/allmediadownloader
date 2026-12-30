@@ -523,6 +523,7 @@ impl MainView {
             }
             cx.notify();
         }
+        self.ask_where_it_goes(true, cx);
     }
 
     /// A download that has just completed shows it on its bar for the hold

@@ -4,7 +4,7 @@
 use std::{cell::RefCell, fs, rc::Rc, sync::Arc};
 
 use allmedia_core::{
-    Settings,
+    GoesTo, Settings,
     settings::{AskQuality, Change, Field, Limit, Quality, Slot, ThemeChoice as Theming, Time},
 };
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
@@ -20,12 +20,12 @@ use crate::{
     quit::{LastSave, QUIT_WAIT},
     settings::{Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
     settings_window::{self, Setup},
-    sheet::FormatSheet,
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
     title_bar::tests::take_notes,
 };
 
 mod cookies;
+mod folders;
 
 /// The app: both windows, and what the system would do for them.
 struct Desk<'a> {
@@ -1482,10 +1482,9 @@ fn a_folder_goes_to_the_shared_sheet_that_asked_for_it(cx: &mut TestAppContext) 
     let answer = pickers.borrow_mut().pop().unwrap();
     let _ = answer.send(late.clone());
     desk.screen.cx.run_until_parked();
-    let shown = |desk: &mut Desk, sheet: &Entity<FormatSheet>| {
-        sheet.read_with(desk.screen.cx, |sheet, _| sheet.folder().to_owned())
-    };
-    assert_eq!(shown(&mut desk, &sheet), desk.screen.folders.0.downloads);
+    // Both are videos, and go where those go by themselves.
+    let video = GoesTo::Folder(desk.screen.folders.0.downloads.join("Video"));
+    desk.screen.until_goes_to(&sheet, &video);
 
     // Two ask, and the answer finds two others.
     desk.screen.keys("tab tab tab space");
@@ -1501,10 +1500,11 @@ fn a_folder_goes_to_the_shared_sheet_that_asked_for_it(cx: &mut TestAppContext) 
     let late_picker = pickers.borrow_mut().pop().unwrap();
     let _ = late_picker.send(late.clone());
     desk.screen.cx.run_until_parked();
-    assert_eq!(shown(&mut desk, &sheet), desk.screen.folders.0.downloads);
+    desk.screen.until_goes_to(&sheet, &video);
     own_picker.send(own.clone()).unwrap();
     desk.screen.cx.run_until_parked();
-    assert_eq!(shown(&mut desk, &sheet), own);
+    let shown = sheet.read_with(desk.screen.cx, |sheet, _| sheet.goes_to());
+    assert_eq!(shown, Some(GoesTo::Folder(own.clone())));
 
     // It is for all of them, and for these alone.
     desk.screen.keys("shift-tab shift-tab shift-tab enter");

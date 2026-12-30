@@ -3,12 +3,11 @@
 
 use std::{
     cell::RefCell,
-    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
 
-use allmedia_core::{FormatKind, Playlist, PlaylistEntry, Url};
+use allmedia_core::{FormatKind, GoesTo, Playlist, PlaylistEntry, Url};
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
     Render, ScrollDelta, ScrollWheelEvent, SharedString, TestAppContext, VisualTestContext, Window,
@@ -80,7 +79,7 @@ fn open_as<'a>(
     let (width, height) = WINDOW_MIN;
     cx.simulate_resize(size(px(width), px(height * 2.)));
     let mut options = Options {
-        folder: PathBuf::from("/downloads"),
+        goes_to: Some(GoesTo::Folder("/downloads".into())),
         preset,
     };
     change(&mut options);
@@ -370,7 +369,7 @@ fn what_a_sheet_offers_is_new_as_it_comes_up_and_as_it_changes(cx: &mut TestAppC
     let sheet = open(one(&["a"]), cx);
     let before = Instant::now();
     let options = Options {
-        folder: PathBuf::from("/downloads"),
+        goes_to: Some(GoesTo::Folder("/downloads".into())),
         preset: Preset::Best,
     };
     let fresh = sheet.cx.update(|window, cx| {
