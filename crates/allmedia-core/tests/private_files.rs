@@ -153,7 +153,9 @@ async fn the_app() {
     // Once with a folder that was made here, and once with one that the user
     // has opened to others since.
     for (page, own) in [("/watch/1", 0o700), ("/watch/2", 0o755)] {
-        fs::set_permissions(&data, fs::Permissions::from_mode(own)).unwrap();
+        if page == "/watch/2" {
+            fs::set_permissions(&data, fs::Permissions::from_mode(own)).unwrap();
+        }
         let core = Core::spawn(cfg.clone()).await.unwrap();
         let mut request = AddRequest::new(format!("{}{page}", server.base));
         request.headers = vec![("Cookie".into(), "sid=s3cr3t".into())];
