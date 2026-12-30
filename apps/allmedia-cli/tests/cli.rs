@@ -724,28 +724,41 @@ async fn a_format_that_needs_ffmpeg_is_refused_with_what_would_do() {
     assert!(ran.err.contains("\nInstall it with "), "{}", ran.err);
 }
 
-/// Adds a sound with this codec to the stream on [`dash_page`]: `dash-3`.
+/// Adds a better sound with this codec to the stream on [`dash_page`]:
+/// `dash-3`.
 fn add_sound(server: &Server, codec: &str) {
     change_manifest(server, |manifest| {
         let from = manifest.rfind("<AdaptationSet").unwrap();
         let to = manifest.find("</Period>").unwrap();
         let other = manifest[from..to].replace(r#"id="2""#, r#"id="3""#);
         assert!(other.contains(CODECS[2]), "{other}");
+        let other = other.replace(r#"bandwidth="32000""#, r#"bandwidth="96000""#);
+        assert!(other.contains("96000"), "{other}");
         let other = other.replace(CODECS[2], codec);
         format!("{}{other}{}", &manifest[..to], &manifest[to..])
     });
 }
 
-/// Whoever names a sound is not told of a film.
+/// Whoever asks for sound alone, in whatever words, is told of neither a film
+/// nor a silent picture.
 #[tokio::test(flavor = "multi_thread")]
 async fn another_sound_is_named_for_one_that_needs_ffmpeg() {
     let (server, link) = dash_page().await;
-    add_sound(&server, ODD[2]);
     let sandbox = Sandbox::new("other-sound");
-    let args = ["get", &link, "-f", "dash-3"];
-    let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
-    let instead = Some(("dash-2", "(audio m4a) works."));
-    assert_eq!(named(&ran.err), instead, "{}", ran.err);
+    let refused = |format, instead| {
+        let args = ["get", &link, "-f", format];
+        let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+        assert_eq!(named(&ran.err), instead, "{format}: {}", ran.err);
+    };
+    add_sound(&server, ODD[2]);
+    for format in ["dash-3", "ba[tbr>50]"] {
+        refused(format, Some(("dash-2", "(audio m4a) works.")));
+    }
+    // The only sound, beside pictures that can be had.
+    change_manifest(&server, |manifest| manifest.replace(CODECS[2], ODD[2]));
+    for format in ["dash-2", "ba", "ba[tbr>20]"] {
+        refused(format, None);
+    }
 }
 
 /// Nobody makes a file of this sound alone, so nobody is sent to get ffmpeg

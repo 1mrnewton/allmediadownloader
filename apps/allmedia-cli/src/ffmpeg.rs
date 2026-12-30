@@ -109,14 +109,22 @@ fn instead(info: &MediaInfo, offers: &[FormatOffer], asked: Option<&str>) -> Opt
 
     let works = |way| format!("Without ffmpeg, {way} works.");
     let gets = |part| move |way| format!("Without ffmpeg, {way} gets the {part} alone.");
-    let is_sound = |f: &Format| f.kind == FormatKind::AudioOnly && asked == Some(f.id.as_str());
     let has_picture = info.formats.iter().any(|f| f.kind.has_video());
-    if info.formats.iter().any(is_sound) || !has_picture {
-        // Nobody misses the picture.
-        return sound.or(whole).map(works);
+    if !has_picture || asked.is_some_and(|asked| is_for_sound(info, asked)) {
+        // Nobody misses the picture, and one without its sound is no help.
+        return sound.map(works);
     }
     let part = || sound.map(gets("sound")).or(picture.map(gets("picture")));
     whole.map(works).or_else(part)
+}
+
+/// Whether `-f` with this text takes sound alone.
+fn is_for_sound(info: &MediaInfo, asked: &str) -> bool {
+    let Ok(selector) = Selector::parse(asked) else {
+        return false;
+    };
+    let taken = selector.select(&info.formats, info.duration_ms);
+    matches!(taken, Some(Selection::Single(format)) if format.kind == FormatKind::AudioOnly)
 }
 
 /// The best of `formats`, by what the selector `best_of` says of them, as an
