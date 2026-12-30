@@ -24,6 +24,8 @@ allmedia-extract.workspace = true
 # The log file. By path: only the apps use it.
 allmedia-log = { path = "../../crates/allmedia-log" }
 allmedia-net.workspace = true
+# To tell what is wrong with a record, and to keep what is beside it private.
+allmedia-store.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 # The tool's own lines in the log.
 tracing.workspace = true

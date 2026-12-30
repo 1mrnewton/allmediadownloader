@@ -25,7 +25,7 @@ use crate::{
     dest::{Dest, options_key},
     failure::{self, Failed, Left},
     paths,
-    record::{self, Record},
+    record::Record,
     session::{Answer, Front, Next, Session},
     several::Several,
     stop::{Stop, interrupts},
@@ -62,7 +62,9 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
         record,
     };
     match command.run(&mut front).await {
-        Err(e) if record::is_damaged(&e) => {}
+        // It fails every time, so it would be in the way of the download for
+        // good.
+        Err(e) if e.is_damaged() => {}
         Err(e) => return Err(command.record.trouble(e)),
         Ok(result) => return result,
     }

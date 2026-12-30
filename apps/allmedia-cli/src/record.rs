@@ -11,37 +11,12 @@ use std::{
 };
 
 use allmedia_core::CoreError;
+use allmedia_store::StoreError;
 
 use crate::{Result, failure, paths, stop::Stop, ui};
 
 /// How long to wait for the core to close its database.
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(2);
-
-/// What SQLite says about a file that is no database, or one that is broken,
-/// and about a database that isn't one of the core's. The last two: the number
-/// of its version is too low, so the core makes again what is there. Of a file
-/// that is in use, that may not be read or that is on a full disk it says
-/// something else.
-const DAMAGED: [&str; 7] = [
-    "file is not a database",
-    "unsupported file format",
-    "malformed",
-    "no such table: ",
-    "no such column: ",
-    " already exists",
-    "duplicate column name: ",
-];
-
-/// What the core says about a database whose version it doesn't know. A newer
-/// `amd` wrote that, or the number is damaged, and nothing tells which.
-const TOO_NEW: &str = "from a newer version of the app";
-
-/// Whether the core failed because its database is damaged. That one fails
-/// every time, so it would be in the way of its download for good.
-pub(crate) fn is_damaged(e: &CoreError) -> bool {
-    let words = e.to_string();
-    matches!(e, CoreError::Store(_)) && DAMAGED.iter().any(|why| words.contains(why))
-}
 
 /// The files of one command, all named after its key.
 #[derive(Debug)]
@@ -91,7 +66,9 @@ impl Record {
                 "no permission to read the record of this download ({shown})"
             ));
         }
-        if matches!(e, CoreError::Store(_)) && e.to_string().contains(TOO_NEW) {
+        // A newer `amd` wrote that, or the number of its version is damaged,
+        // and nothing tells which.
+        if matches!(e, CoreError::Store(StoreError::TooNew { .. })) {
             let shown = self.database.display();
             return Stop::failed(format!(
                 "the record of this download was made by a newer version of amd, or is damaged \

@@ -3064,13 +3064,29 @@ mod interrupted {
         assert!(!range_starts(&server, from).contains(&0));
     }
 
+    /// The SQLite database `good` as it would be without its tables: only the
+    /// first page is left, and the list of tables on it is empty.
+    fn without_tables(good: &[u8]) -> Vec<u8> {
+        let size = usize::from(u16::from_be_bytes([good[16], good[17]]));
+        let mut page = vec![0; size];
+        page[..100].copy_from_slice(&good[..100]);
+        page[28..32].copy_from_slice(&1_u32.to_be_bytes());
+        // No free pages, and no tree but the one on this page.
+        page[32..40].fill(0);
+        page[52..56].fill(0);
+        // A leaf of a table without a row. Its rows would start at the end.
+        page[100] = 13;
+        page[105..107].copy_from_slice(&good[16..18]);
+        page
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_damaged_record_is_set_aside_and_the_download_starts_over() {
         let server = slow_server(4 * MIB).await;
         let sandbox = Sandbox::new("damaged");
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2"];
-        for n in 1..=5 {
+        for n in 1..=6 {
             let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
             stop_after(&sandbox, &server, &args, served + 2 * MIB)
                 .await
@@ -3093,7 +3109,9 @@ mod interrupted {
                 // The version of the core's is too low. One that is too high
                 // can be right: `a_record_of_a_newer_version_is_named_and_stays`.
                 4 => damaged[63] = 0,
-                _ => damaged[63] = 1,
+                5 => damaged[63] = 1,
+                // A sound one of the right version, with nothing in it.
+                _ => damaged = without_tables(&damaged),
             }
             std::fs::write(&database, &damaged).unwrap();
             let aside = match n {
