@@ -154,15 +154,20 @@ pub(crate) fn open<'a>(
     } else {
         mp4::open(pieces, input, known, watch.control)?
     };
-    if let Err(reason) = check(input, &opened.tracks) {
+    if let Err(reason) = check(input, opened.tracks.iter().map(|track| track.wrote.kind())) {
         return Err(MediaError::unfit(path, reason, opened.holds).into());
     }
     Ok(opened)
 }
 
-/// What the operation says the input holds has to be there.
-fn check(input: &Input, tracks: &[Found]) -> Result<(), &'static str> {
-    let has = |kind| tracks.iter().any(|track| track.wrote.kind() == kind);
+/// What the operation says the input holds has to be there. `found` is what
+/// kind of track each of those that are copied is.
+pub(crate) fn check(
+    input: &Input,
+    found: impl Iterator<Item = StreamKind>,
+) -> Result<(), &'static str> {
+    let found: Vec<StreamKind> = found.collect();
+    let has = |kind| found.contains(&kind);
     let promised = |kind| input.streams.iter().any(|desc| desc.kind() == kind);
     let sound_only = input.take == Take::FirstAudio;
     if !sound_only && promised(StreamKind::Video) && !has(StreamKind::Video) {
@@ -171,7 +176,7 @@ fn check(input: &Input, tracks: &[Found]) -> Result<(), &'static str> {
     if (sound_only || promised(StreamKind::Audio)) && !has(StreamKind::Audio) {
         return Err("it has no audio track");
     }
-    if tracks.is_empty() {
+    if found.is_empty() {
         return Err("it has no video or audio track");
     }
     Ok(())

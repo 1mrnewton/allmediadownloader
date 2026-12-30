@@ -49,6 +49,15 @@ pub(crate) struct Look {
 }
 
 impl Look {
+    #[cfg(test)]
+    pub(crate) fn of(matrix: [i32; 9], size: Option<[u32; 2]>, boxes: Vec<u8>) -> Self {
+        Self {
+            matrix,
+            size,
+            boxes,
+        }
+    }
+
     /// Reads it for the track with this id, whose pictures are stored in this
     /// size. `movie` is the contents of a `moov`. `None` when the picture is
     /// shown as it is stored. Or why it can't be carried over.
@@ -80,6 +89,17 @@ impl Look {
             return Ok((!look.is_usual(stored)).then_some(look));
         }
         Err(DAMAGED)
+    }
+
+    /// The matrix of the track, and the size its picture is shown at before
+    /// it is turned, with 16 bits behind the point.
+    pub(crate) fn shown(&self) -> ([i32; 9], Option<[u32; 2]>) {
+        (self.matrix, self.size)
+    }
+
+    /// The contents of its `pasp` or `clap`, if it has one.
+    pub(crate) fn contents(&self, kind: &[u8; 4]) -> Option<&[u8]> {
+        part(&children(&self.boxes)?, kind)
     }
 
     /// Whether Cutlass writes the same without being told.

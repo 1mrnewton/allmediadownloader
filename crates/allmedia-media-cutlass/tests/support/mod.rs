@@ -12,6 +12,7 @@ pub(crate) mod ffmpeg;
 pub(crate) mod memory;
 pub(crate) mod sound;
 pub(crate) mod ts;
+pub(crate) mod webm;
 
 use std::{
     fs,
@@ -201,6 +202,11 @@ impl Track {
             .iter()
             .find_map(|edit| edit.media_time)
             .unwrap_or(0)
+    }
+
+    /// What is decoded before the first of it is shown, in seconds.
+    pub(crate) fn media_start_seconds(&self) -> f64 {
+        self.media_start() as f64 / f64::from(self.timescale)
     }
 
     /// The moment each sample is shown, in seconds from the start of the

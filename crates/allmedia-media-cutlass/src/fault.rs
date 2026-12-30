@@ -67,7 +67,7 @@ fn is_damage(error: &Error) -> bool {
 /// Whether the file that starts at `at` is media of a kind that is not read
 /// here and that another tool may take. Anything else is no media at all: a
 /// server's error message, a page to sign in on, zeros, noise, or nothing.
-fn is_other_media(pieces: &mut Pieces<'_>, at: u64) -> bool {
+pub(crate) fn is_other_media(pieces: &mut Pieces<'_>, at: u64) -> bool {
     let len = pieces.len().saturating_sub(at);
     let mut head = vec![0; usize::try_from(len.min(1024)).unwrap_or(0)];
     pieces.peek(at, &mut head).is_ok() && (is_known(&head) || starts_with_a_box(&head, len))

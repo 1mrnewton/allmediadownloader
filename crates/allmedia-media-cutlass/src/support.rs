@@ -9,7 +9,7 @@ use allmedia_media::{
     AudioCodec, Container, OpKind, OpSpec, StreamDesc, StreamKind, Support, VideoCodec,
 };
 
-use crate::audio;
+use crate::{audio, matroska};
 
 /// The answer to [`MediaBackend::supports`](allmedia_media::MediaBackend::supports).
 pub(crate) fn supports(spec: &OpSpec) -> Support {
@@ -33,6 +33,7 @@ fn refusal(spec: &OpSpec) -> Option<String> {
     }
     match spec.out {
         Container::Mp4 | Container::M4a => {}
+        Container::WebM | Container::Mkv => return matroska::refusal(spec),
         other => return Some(format!("Can't write {other} yet")),
     }
     if spec
@@ -105,6 +106,9 @@ fn unreadable(kind: OpKind, stream: &StreamDesc) -> Option<String> {
         },
         // A raw AAC file holds one track of sound and is a whole file.
         Some(Container::Aac) if matches!(kind, OpKind::ExtractAudio | OpKind::Remux) => None,
+        Some(from @ (Container::WebM | Container::Mkv)) => {
+            Some(format!("Can't put {from} into an MP4 yet"))
+        }
         Some(other) => Some(format!("Can't read {other} yet")),
         None => Some("The container of the input is not known".into()),
     }
@@ -215,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn webm_is_refused_in_words() {
+    fn webm_goes_into_its_own_family_and_not_into_an_mp4() {
         let merge = spec(
             OpKind::Merge,
             vec![
@@ -224,13 +228,17 @@ mod tests {
             ],
             Container::WebM,
         );
-        assert_eq!(reason(&merge), "Can't write WebM yet");
+        assert_eq!(supports(&merge), Support::Yes);
         // Into MP4 the same streams fail on where they are read from.
         let mut into_mp4 = merge;
         into_mp4.out = Container::Mp4;
-        assert_eq!(reason(&into_mp4), "Can't read WebM yet");
+        assert_eq!(reason(&into_mp4), "Can't put WebM into an MP4 yet");
         let mkv = spec(OpKind::Remux, vec![h264(), aac()], Container::Mkv);
-        assert_eq!(reason(&mkv), "Can't write MKV yet");
+        assert_eq!(supports(&mkv), Support::Yes);
+        let webm = spec(OpKind::Remux, vec![h264(), aac()], Container::WebM);
+        assert_eq!(reason(&webm), "WebM can't hold H.264");
+        let ogg = spec(OpKind::Remux, vec![aac()], Container::Ogg);
+        assert_eq!(reason(&ogg), "Can't write Ogg yet");
     }
 
     #[test]

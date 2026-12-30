@@ -21,8 +21,8 @@ use support::{av::*, *};
 const WIDEVINE: &str = "#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"data:text/plain;base64,AAAA\",\
                         KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"\n";
 
-fn webm(mut format: Format, codec: &str) -> Format {
-    format.ext = "webm".into();
+fn named(mut format: Format, ext: &str, codec: &str) -> Format {
+    format.ext = ext.into();
     for known in [&mut format.vcodec, &mut format.acodec] {
         *known = known.is_some().then(|| codec.into());
     }
@@ -55,7 +55,7 @@ fn everything(server: &Server) -> Vec<Format> {
     for (path, body) in [
         ("/v.mp4", fixture("h264.mp4")),
         ("/a.m4a", fixture("aac.m4a")),
-        ("/v.webm", vec![1; 2000]),
+        ("/v.ogv", vec![1; 2000]),
         ("/a.webm", vec![2; 1000]),
         ("/drm/index.m3u8", playlist(WIDEVINE, "").into_bytes()),
     ] {
@@ -69,8 +69,13 @@ fn everything(server: &Server) -> Vec<Format> {
     vec![
         h264("h264", 1080, server.url_for("/v.mp4")),
         aac("aac", server.url_for("/a.m4a")),
-        webm(h264("vp9", 2160, server.url_for("/v.webm")), "vp9"),
-        webm(aac("opus", server.url_for("/a.webm")), "opus"),
+        // Only ffmpeg joins this one.
+        named(
+            h264("theora", 2160, server.url_for("/v.ogv")),
+            "ogv",
+            "theora",
+        ),
+        named(aac("opus", server.url_for("/a.webm")), "webm", "opus"),
         hls("hls", 480, serve_stream(server, "/hls/", "")),
         hls("drm", 1440, server.url_for("/drm/index.m3u8")),
         track("0", h264("", 720, film.clone())),
@@ -201,7 +206,7 @@ async fn what_is_offered_is_what_a_choice_gets() {
             panic!("{offers:?}");
         };
         let best = if has_ffmpeg {
-            "vp9+aac = 2160p mp4"
+            "theora+aac = 2160p mp4"
         } else {
             "h264+aac = 1080p mp4"
         };
@@ -212,7 +217,7 @@ async fn what_is_offered_is_what_a_choice_gets() {
             "h264+aac = 1080p mp4",
             "aac = audio m4a",
             "aac = audio m4a",
-            "vp9 = 2160p webm, no sound",
+            "theora = 2160p ogv, no sound",
             "NeedsStreams",
         ];
         assert_eq!(taken, expected);
@@ -223,7 +228,7 @@ async fn what_is_offered_is_what_a_choice_gets() {
         let expected = [
             ("h264 = 1080p mp4, no sound", Some("h264+aac = 1080p mp4")),
             ("aac = audio m4a", None),
-            ("vp9 = 2160p webm, no sound", Some(joined)),
+            ("theora = 2160p ogv, no sound", Some(joined)),
             ("opus = audio webm", None),
             ("hls = 480p mp4", None),
             ("Drm", None),

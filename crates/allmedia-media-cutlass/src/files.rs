@@ -51,7 +51,7 @@ impl<'a> Watch<'a> {
     /// read once for the copy, so that is the share of the work done. The
     /// index is read as well, and a copy may have to start over, so the
     /// share is kept just short of the whole until the run is over.
-    fn count(&self, bytes: u64) {
+    pub(crate) fn count(&self, bytes: u64) {
         let read = self.read.get().saturating_add(bytes);
         self.read.set(read);
         let total = self.total.get();

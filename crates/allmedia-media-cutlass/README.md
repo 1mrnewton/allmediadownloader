@@ -2,9 +2,9 @@
 
 A media backend for [`allmedia-media`](../allmedia-media) written on
 [Cutlass](https://github.com/1mrnewton/cutlass)'s container crates. It does
-the MP4 work of a download, turns HLS streams in MPEG-TS pieces into an
-MP4, and makes raw AAC and MP3 of their sound, in pure Rust with no external
-program:
+the MP4, WebM and Matroska work of a download, turns HLS streams in MPEG-TS
+pieces into an MP4, and makes raw AAC and MP3 of their sound, in pure Rust with
+no external program:
 
 | Operation | What it takes | What it writes |
 |---|---|---|
@@ -17,6 +17,11 @@ program:
 | `ExtractAudio` | an MP4, fragmented or plain, an MPEG-TS file or a raw AAC file, with AAC-LC | its frames as they are, as raw AAC |
 | `ExtractAudio` with a conversion to MP3 | the same, with one or two channels | an MP3 |
 | `ExtractAudio` to MP3, with a conversion or without | an MP3 file | the same file |
+| `Merge` | one video file (VP8, VP9 or AV1) and one audio file (Opus or Vorbis), each WebM or MKV; AV1 also from an MP4 | one WebM or MKV |
+| `Merge` | the same and H.264, HEVC and AAC, each from a WebM, MKV or MP4 file | one MKV |
+| `JoinSegments` | the pieces of a WebM stream: its description and its clusters | one WebM or MKV |
+| `Remux` | a WebM or MKV file; an MP4 with AV1, or for MKV with H.264, HEVC or AAC | a WebM or MKV with an index |
+| `ExtractAudio` | a WebM, MKV or MP4 with Opus, Vorbis or AAC | that track alone, unconverted, as WebM or MKV |
 
 But for the MP3 made of AAC, nothing is decoded or encoded; see [Raw AAC and
 MP3](#raw-aac-and-mp3). Every sample goes into the output byte for
@@ -39,7 +44,11 @@ answered from the operation's shape alone, with no file opened:
 
 | Asked for | Reason given |
 |---|---|
-| VP9 + Opus into WebM | `Can't write WebM yet` |
+| VP9 + Opus into MP4 | `Can't put WebM into an MP4 yet` |
+| H.264 into WebM | `WebM can't hold H.264` |
+| Opus into Ogg | `Can't write Ogg yet` |
+| MPEG-TS into MKV | `Can't put MPEG-TS into MKV or WebM yet` |
+| MP4 pieces into MKV, which are joined into an MP4 first | `Can't join MP4 pieces into MKV or WebM yet` |
 | Audio converted to anything but MP3 | `Can't convert audio to Opus yet` |
 | Audio converted from anything but AAC | `Can't convert Opus audio yet` |
 | MP3 at another bitrate than 32 to 320 kbit/s | `MP3 is made at 32 to 320 kbit/s, not 24` |
@@ -70,8 +79,8 @@ but whether it handles real files from sites is not known.
 | Extract audio → M4A (no re-encode) | `cutlass-isobmff` | **Ready, done here** | Run, from plain and fragmented MP4. Writes the `M4A ` brand. |
 | Extract audio → raw AAC | `cutlass-adts` (`AdtsMuxer`), `cutlass-aac` (to look at the first frames) | **Ready, done here** | Run, from plain and fragmented MP4, MPEG-TS and raw AAC. AAC-LC with channel layouts 1 to 7 at the thirteen rates of the header; the rest is refused. Frames compared by MD5, and the files read and decoded by ffmpeg. The writer keeps all it is given in memory, so there is a new one for every 32 KiB. |
 | Convert audio → MP3 | `cutlass-aac` (decoder), `cutlass-mp3` (`Mp3Encoder`), `cutlass-mp3-container` (`Mp3Mux`) | **Ready, done here** for AAC-LC with one or two channels | Run. Length, place and error against ffmpeg's decoder and encoder. The AAC decoder does not do HE-AAC (SBR, PS) or xHE-AAC, and there is no resampler or downmix among these crates. No ID3 tag writer was found; the MP3 container crate writes one note for Apple's players and measures other tags to skip them. |
-| Opus audio | `cutlass-opus` (decoder, encoder), `cutlass-ogg` (`OggMux`), `cutlass-isobmff` (`Opus` entry with `dOps`), `cutlass-matroska` (`A_OPUS`) | **Partly: in Cutlass, not used here** | Read. Merged into `development`. Copying Opus needs no codec, only a container: the MP4 reader and writer have the entry, and the writer adds the pre-skip edit. Not run. |
-| VP9/AV1 + Opus → WebM/MKV | `cutlass-matroska` (`MatroskaDemux`, `MatroskaMux`) | **Partly: in Cutlass, not used here** | Read. No longer a stub: about 7,000 lines, reads and writes Matroska and WebM, with `V_VP9`, `V_AV1`, `V_MPEG4/ISO/AVC`, `V_MPEGH/ISO/HEVC`, `A_OPUS`, `A_VORBIS`, `A_AAC`. Subtitle tracks are listed as not supported. Not run. |
+| Opus audio | `cutlass-opus` (decoder, encoder), `cutlass-ogg` (`OggMux`), `cutlass-isobmff` (`Opus` entry with `dOps`), `cutlass-matroska` (`A_OPUS`) | **WebM and MKV done here**, MP4 and Ogg not | Copying Opus needs no codec, only a container. WebM and MKV are run, see the next row. The rest was read: the MP4 reader and writer have the entry, and the writer adds the pre-skip edit; `cutlass-ogg` has a writer. |
+| VP9/AV1/VP8 + Opus/Vorbis → WebM/MKV, H.264/HEVC + AAC → MKV | `cutlass-matroska` (`MatroskaDemux`, `MatroskaMux`) | **Ready, done here** | Run. Every pair in the table at the top, from files of ffmpeg with libvpx, SVT-AV1, x264, x265, libopus and its own Vorbis and AAC. Every packet compared, read by ffprobe without a warning, and decoded by ffmpeg to the end. What Cutlass does not write is put in here, see [WebM and Matroska](#webm-and-matroska). No subtitles. |
 | HLS with MPEG-TS segments → MP4 | `cutlass-mpegts` (packets, tables, PES, access units), `cutlass-codec` (`avcC`, `hvcC`) | **Ready, done here** | Run. H.264 and HEVC with AAC, with and without B-frames, from ffmpeg's packager with libx264, libx265 and Apple's hardware encoders. Every sample compared with the MP4 the pieces were cut from, and an ffmpeg decode of both. `TsDemux` itself is not used, see [Transport streams](#transport-streams). |
 | Embed title/artist/cover art in MP4/M4A | `cutlass-isobmff` | **Partly: cover only** | Read. The writer embeds a JPEG cover (`set_cover_art`, `ilst`/`covr`) and reads and writes the `iTunSMPB` gapless note. It writes no text tags: no title, artist, album or date. PNG covers are refused. |
 | Embed subtitles | none | **Missing** | Read. `cutlass-isobmff` has no text sample entry (`tx3g`, `wvtt`, `stpp`), and `cutlass-matroska` lists subtitle tracks as not supported. |
@@ -90,10 +99,11 @@ cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c5
 ```
 
 The others come from the same commit in the same way, each with its reason
-beside it: `cutlass-mpegts` and `cutlass-codec` for the above, `cutlass-adts`
+beside it: `cutlass-mpegts` and `cutlass-codec` for the above,
+`cutlass-matroska` and `cutlass-container` for WebM and Matroska, `cutlass-adts`
 for raw AAC, and `cutlass-aac`, `cutlass-mp3`, `cutlass-mp3-container`,
-`cutlass-decode` and `cutlass-encode` for MP3. With `cutlass-container`, which
-they bring along, that is ten Cutlass crates and nothing from crates.io. The repository can be
+`cutlass-decode` and `cutlass-encode` for MP3. That is eleven Cutlass crates,
+all under MIT or Apache-2.0, and nothing from crates.io. The repository can be
 fetched without signing in. The first build downloads the whole repository,
 about 100 MB, into cargo's own cache; later builds do not.
 
@@ -101,8 +111,8 @@ Because of the git dependency this crate cannot be published to crates.io
 (`publish = false`). That changes when the Cutlass crates it needs are
 published.
 
-Moving to a newer Cutlass is one commit id: change `rev` in all of them, run the tests, run the
-ignored ffprobe test.
+Moving to a newer Cutlass is one commit id: change `rev` in all of them, run the
+tests, and run the ignored ones.
 
 ## How a run goes
 
@@ -463,6 +473,119 @@ minutes of stereo at 44.1 kHz in a release build: 11 to 13 s with the bitrate
 left open and 15 to 16 s with 192 kbit/s, 37 to 54 times faster than it plays.
 ffmpeg 8.1.1 took 4 to 7 s and 8 s. Raw AAC takes well under a second.
 
+### WebM and Matroska
+
+**What Cutlass's crate can do.** This was read in its code and then run by the
+tests here.
+
+| | Reader | Writer |
+|---|---|---|
+| Codecs | VP8, VP9, AV1, H.264, HEVC, AAC, Opus and Vorbis, and others that are not used here | the same, and in a WebM the five it may hold |
+| Clusters | one block at a time, from any `Read + Seek` | new ones, each started at a key frame, after 5 s or after 5 MB |
+| Index (`Cues`) | read | written, at the end, with a `SeekHead` that leads there |
+| Several packets in one block (lacing) | all four forms | never |
+| Decoder settings | as they are | as they are, but none for VP9, and it checks those of AAC, Opus and AV1 |
+| Languages | both elements | the older one alone |
+| Unknown sizes, as live files have them | segment and clusters | never |
+| Encryption | says that a track is packed in a way it can't undo | never |
+| Colours, light and screen of HDR | read | written |
+| Size on the screen, turning, cropping | the size | not at all |
+| Subtitles, tags, chapters, attachments | skipped | a cover, nothing else |
+
+**What is added here.** Cutlass writes the media, the clusters and the index.
+It is given settings for each track that are as long as all that is to be said
+of it, and into that place goes the true description, with free space behind it
+(`src/matroska/room.rs`). So there is room for the light and the screen of HDR,
+or for a mesh that a picture lies on, and it is known before the first block.
+More than 4 MiB of it is refused there. Out of WebM and MKV the elements that
+say how a track is decoded, shown and heard are taken over byte for byte. Out of
+an MP4 they are written from its boxes:
+
+| MP4 | Matroska |
+|---|---|
+| the matrix that turns or mirrors a picture | `Projection`, yaw 180 for a mirror, roll for the turn |
+| the shape of its pixels (`pasp`) | `DisplayWidth` and `DisplayHeight`; when that is no whole number of pixels, their ratio in an MKV and the nearest pixel in a WebM, whose guidelines have no ratio |
+| colours, light and screen of HDR (`colr`, `clli`, `mdcv`) | `Colour` |
+| the edit list of the sound | `CodecDelay` and `DiscardPadding` |
+
+The files that ffmpeg reads the same from the MP4 and from the output are in
+the tests: eight ways a picture may stand, HDR, and wide pixels.
+
+What lies beside the media in each block goes along: how see-through a picture
+is, and its light in HDR10+. An MKV has to say in front that there is any
+(`MaxBlockAdditionID`), and that the number 4 is HDR10+
+(`BlockAdditionMapping`). A WebM never says either, so both are written by what
+the blocks turned out to have.
+
+**Times** are counted in milliseconds in the output, as in every WebM. Inside
+they are nanoseconds, and each is rounded for itself when it is written. So
+none is more than half a millisecond off, and picture and sound can't drift
+apart however long the file is. The file starts at zero: what all tracks wait
+for at the start is taken off all alike. How long a packet lasts is said where
+the input says it and left open where it does not. An MP4 whose sound starts
+with the silence of an encoder keeps that silent: ffmpeg 8.1.1 has it played.
+
+**The pieces of a stream** are read each as a file of its own, with the
+description in front. The [rule](#picture-and-sound-that-were-shown-together)
+for a clock that breaks is that of the MP4 pieces, with the same code: it is
+decided once for a piece, for picture and sound together. A clock that goes
+back by more than five seconds inside a file, where nothing says why, is
+refused. So is a piece that describes its tracks otherwise than the first.
+
+**The silent end of a sound** is taken from the last block of each track, in a
+whole file and in every piece, with an index or without, however long the
+picture goes on after it (`src/matroska/marks.rs`). It goes to the last packet
+of the output as a whole. The end of a piece in the middle can be silent in
+Opus alone, as only its packets say how long they are. So where several packets
+of Opus share a block, only the last of them is cut, whatever length the block
+states.
+
+**Protected media** is recognised by its `ContentEncryption`, before anything
+else is asked of the track, and the input refused as protected.
+
+**Memory.** A block or two of each track are held at a time, and those that wait
+for the other track. A merge of 527 MB took 16 MB at most
+(`tests/matroska_memory.rs`). A picture or sound that is missing for long
+makes Cutlass's writer hold up to 64 MiB of the other before it goes on.
+
+**Sound that is over before the picture** keeps its place. There is one
+exception: when the last packet of Vorbis or AAC ends with something that is not
+to be heard, it is written once it is known to be the last. If more than
+64 MiB of picture come after it, it lies behind them, with the right time, and a
+player that reads straight on may miss that one packet.
+
+**What is refused, in words:** a picture of which a part is cut off (`clap`)
+or that is skewed or stretched by its matrix; packed tracks (zlib and the
+like); media that comes before its description, or behind the end that the file
+states; two files in one; a file that ends early, also between two clusters; a
+piece of a stream that ends inside of one, whatever block that is behind;
+pieces of an MP4 stream, and VP9, Opus or Vorbis out of an MP4.
+
+**What can't be seen:** that a piece or a live file is cut short, where it
+states no size for what is missing. That is so between two clusters, and
+between two blocks of a cluster of unknown size. A piece of no bytes at all is
+passed over.
+
+**What is left out without saying:** names and marks of tracks, tags, chapters,
+attachments, subtitles, and the Dolby Vision settings of an MP4 whose picture
+plays without them. When the sound of an MP4 is cut off by more than its last
+packet, the packets behind it stay and are heard. What is silent in the middle
+of a file stays so in Opus whose blocks state their lengths, and is heard
+elsewhere.
+
+**What Cutlass would need** for this to be done without the step at the end,
+and for the rest:
+
+- in the writer: the size on the screen, `Projection`, cropping, settings for
+  VP9, `CodecDelay` and `SeekPreRoll` as they are, no `DefaultDuration` where
+  none is known, `LanguageBCP47`, names and flags, `BlockAdditionMapping`,
+  padding inside a stream, the places of colour samples, subtitles
+- in the reader: `DisplayUnit`, cropping and `Projection`; an error for a file
+  that ends between two elements or has another behind it, which are found here
+  by a walk over the outermost elements (`src/matroska/outline.rs`); the
+  padding at the end of a file that has no index, and which packets share a
+  block (`src/matroska/marks.rs`)
+
 ### What it does not carry over, and says so
 
 - **Protected media.** A track with an encrypted sample entry (`encv`,
@@ -497,10 +620,12 @@ cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffpro
 cargo test -p allmedia-media-cutlass --test audio_damage -- --ignored  # needs ffprobe
 cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpeg with x264 and x265
 cargo test -p allmedia-media-cutlass --test fidelity -- --ignored  # the same, and a Mac for a part
+cargo test -p allmedia-media-cutlass --test matroska -- --ignored  # needs ffmpeg with libvpx, SVT-AV1, x264, x265 and libopus
+cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocapture  # needs a gigabyte of disk
 ```
 
 - `tests/conformance.rs` runs the shared harness of `allmedia-media` over
-  seventeen operations and reads every output back with Cutlass's reader: stream
+  twenty-one operations and reads every output back with Cutlass's reader: stream
   count, codecs, sample count, every sample's bytes and times, and length
   within a frame.
 - `tests/routing.rs`: what is taken, what is refused and why, and a router
@@ -571,8 +696,21 @@ cargo test -p allmedia-media-cutlass --test fidelity -- --ignored  # the same, a
   advert after the first piece of slides, in 216 ways made from the fixtures, and
   one that takes samples away to see that the comparison notices.
 
+- `tests/matroska.rs`: WebM and Matroska. Every merge, remux and extract, with
+  the packets, times and descriptions compared; pieces joined, with a clock that
+  breaks, a hole, and pieces that are missing, empty, of another stream or cut
+  short at any byte; live files, laced blocks, encrypted and packed tracks,
+  languages, HDR10, HDR10+, see-through pictures, and sound that is silent at the end,
+  also in a shared block.
+  The ignored part has ffprobe read merges of what six encoders write, ffmpeg
+  decode them, seek in ten minutes of video, and say how a picture is shown.
+- `tests/matroska_hostile.rs`: 10,000 files and pieces, cut, changed or made of
+  noise from fixed seeds. Each is refused in words or gives a file that is whole.
+- `tests/matroska_memory.rs`: 176 MB through a process that stays at its size,
+  and ignored by default, 527 MB.
+
 The fixtures in `tests/fixtures` are one second of a test pattern and a
-tone, under 100 kB together, and in `ts` three seconds as an MP4 and as the
+tone, under 100 kB together, in `webm` the same for WebM and MKV, under 45 kB, and in `ts` three seconds as an MP4 and as the
 transport stream cut from it, under 180 kB. `tests/fixtures/make.sh` says how each was
 made. ffmpeg made them; neither the crate nor the tests that run by default
 use it. The sound of the audio tests is made while they run, with Cutlass's own
