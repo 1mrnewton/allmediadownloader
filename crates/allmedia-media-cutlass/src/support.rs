@@ -9,6 +9,8 @@ use allmedia_media::{
     AudioCodec, Container, OpKind, OpSpec, StreamDesc, StreamKind, Support, VideoCodec,
 };
 
+use crate::matroska;
+
 /// The answer to [`MediaBackend::supports`](allmedia_media::MediaBackend::supports).
 pub(crate) fn supports(spec: &OpSpec) -> Support {
     match refusal(spec) {
@@ -31,6 +33,7 @@ fn refusal(spec: &OpSpec) -> Option<String> {
     }
     match spec.out {
         Container::Mp4 | Container::M4a => {}
+        Container::WebM | Container::Mkv => return matroska::refusal(spec),
         Container::Aac => return Some("Can't write raw AAC files yet".into()),
         other => return Some(format!("Can't write {other} yet")),
     }

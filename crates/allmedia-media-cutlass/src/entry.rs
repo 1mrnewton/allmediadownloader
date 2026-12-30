@@ -82,6 +82,17 @@ impl Look {
         Err(DAMAGED)
     }
 
+    /// The matrix of the track, and the size its picture is shown at before
+    /// it is turned, with 16 bits behind the point.
+    pub(crate) fn shown(&self) -> ([i32; 9], Option<[u32; 2]>) {
+        (self.matrix, self.size)
+    }
+
+    /// The contents of its `pasp` or `clap`, if it has one.
+    pub(crate) fn contents(&self, kind: &[u8; 4]) -> Option<&[u8]> {
+        part(&children(&self.boxes)?, kind)
+    }
+
     /// Whether Cutlass writes the same without being told.
     fn is_usual(&self, stored: (u32, u32)) -> bool {
         let stored = [stored.0, stored.1].map(|side| side.checked_mul(1 << 16));

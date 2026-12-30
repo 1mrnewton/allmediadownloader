@@ -80,14 +80,15 @@ mod hevc;
 mod input;
 mod job;
 mod language;
+mod matroska;
 mod mp4;
 mod support;
 mod timing;
 mod ts;
 
 use allmedia_media::{
-    BoxFuture, CancelToken, MediaBackend, MediaError, MediaOp, MediaOutput, OpSpec, ProgressSink,
-    Support, Unsupported,
+    BoxFuture, CancelToken, Container, MediaBackend, MediaError, MediaOp, MediaOutput, OpSpec,
+    ProgressSink, Support, Unsupported,
 };
 
 use crate::{
@@ -138,7 +139,11 @@ impl MediaBackend for CutlassBackend {
             let job = job(op).ok_or_else(|| {
                 MediaError::backend(NAME, "an operation was taken that is not written")
             })?;
-            job::start(move |control| copy::run(&job, control), progress, cancel)?.await
+            let run = match job.out.container {
+                Container::WebM | Container::Mkv => matroska::run,
+                _ => copy::run,
+            };
+            job::start(move |control| run(&job, control), progress, cancel)?.await
         })
     }
 }
