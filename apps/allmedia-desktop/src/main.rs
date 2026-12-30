@@ -222,9 +222,7 @@ impl Started {
             }
         }
     }
-}
 
-impl Started {
     /// Begins to answer other processes. From here on there is something to
     /// save.
     fn serve(self) -> Running {
