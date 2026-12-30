@@ -21,8 +21,9 @@ use crate::{
 };
 
 /// Under a folder that is not that of the setting.
-const FOLDER_GIVEN: &str = "ALLMEDIA_DOWNLOAD_DIR sets this folder for this run of the app. The one \
-                            chosen here before is kept, and counts again without it.";
+const FOLDER_GIVEN: &str = "ALLMEDIA_DOWNLOAD_DIR sets this folder for this run of the app, and the \
+                            folders of all categories are in it. What was chosen here before is \
+                            kept, and counts again without it.";
 
 /// A row of the form.
 struct FormRow {

@@ -141,7 +141,8 @@ pub(crate) struct JobMeta {
     pub(crate) found_name: Option<String>,
     /// The download folder as it was when the job was added, if the user has
     /// named no other one for it. The job's category says where in there, or
-    /// beside it, its file goes.
+    /// beside it, its file goes. While the app is given a folder for one run,
+    /// that one counts instead ([`crate::CoreConfig::save_to`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sort_in: Option<PathBuf>,
     /// The user has started it whatever the time is
@@ -169,6 +170,14 @@ impl JobMeta {
     /// Whether it runs whatever the time is, because the user said so.
     pub(crate) fn is_free_of_times(&self) -> bool {
         self.start_now || self.any_time
+    }
+
+    /// The job with this format, as it will be once its page has been read.
+    pub(crate) fn with_format(&self, format: Option<FormatPick>) -> Self {
+        Self {
+            format,
+            ..self.clone()
+        }
     }
 
     /// Reads what [`JobMeta::to_json`] wrote. Unknown fields are ignored and

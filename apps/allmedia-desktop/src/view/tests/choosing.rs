@@ -12,7 +12,8 @@ use std::{
 };
 
 use allmedia_core::{
-    Ask, FileInfo, Format, FormatKind, Headers, MediaInfo, MediaRouter, Protocol, Registry, Url,
+    Ask, FileInfo, Format, FormatKind, GoesTo, Headers, MediaInfo, MediaRouter, Protocol, Registry,
+    Url,
 };
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic,
@@ -88,7 +89,7 @@ impl Site {
 
     /// `/watch/list`, and whatever begins so, leads to these links from now
     /// on. The other pages offer what they did.
-    fn list(&self, links: Vec<Url>) {
+    pub(super) fn list(&self, links: Vec<Url>) {
         let before = std::mem::replace(
             &mut *self.answer.lock().unwrap(),
             Box::new(|_| Err(ExtractError::NotFound)),
@@ -354,6 +355,20 @@ impl Screen<'_> {
         self.until("the core's word", |view| {
             view.choosing.is_open() && !view.choosing.is_asking()
         });
+    }
+
+    /// The sheet names where the files go once the core has said so.
+    pub(super) fn until_goes_to(&mut self, sheet: &Entity<FormatSheet>, goes_to: &GoesTo) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            self.cx.run_until_parked();
+            let shown = sheet.read_with(self.cx, |sheet, _| sheet.goes_to());
+            if shown.as_ref() == Some(goes_to) {
+                return;
+            }
+            assert!(Instant::now() < end, "{shown:?} and not {goes_to:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn until_some_sheet(&mut self) -> Entity<FormatSheet> {
@@ -686,12 +701,24 @@ fn a_restart_changes_nothing_for_a_download_that_waits(cx: &mut TestAppContext) 
     assert_eq!(screen.counted(), Some(2));
     assert_eq!(names(&mut screen), shown);
     assert_eq!(site.looks.load(Ordering::SeqCst), looks, "nobody has asked");
+    // The core names the folder that they are sorted in.
+    let named = |screen: &mut Screen| {
+        screen.read(|view| {
+            let row = view.list.get(id).unwrap();
+            let folder = row.folder().map(Path::to_owned);
+            (folder, row.job.details.folder.clone().unwrap())
+        })
+    };
+    let downloads = screen.folders.0.downloads.clone();
+    assert_eq!(named(&mut screen), (None, downloads.clone()));
 
     screen.press_banner();
     let (_, shared) = screen.until_shared(2);
     assert_eq!(shared, titles);
     screen.keys("enter");
     assert!(screen.file(id) == *small);
+    let video = downloads.join("Video");
+    assert_eq!(named(&mut screen), (Some(video.clone()), video));
 }
 
 #[gpui::test]

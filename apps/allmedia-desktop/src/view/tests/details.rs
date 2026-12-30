@@ -490,6 +490,26 @@ fn a_folder_that_is_not_there_is_said_to_be_gone(cx: &mut TestAppContext) {
     assert_eq!(screen.told(), ["The folder isn’t there."]);
 }
 
+/// A video goes to one folder and its sound alone to another, so before one
+/// of them is chosen there is none to name.
+#[gpui::test]
+fn a_folder_is_named_once_the_quality_is_chosen(cx: &mut TestAppContext) {
+    let mut screen = open("details-waits", cx);
+    let id = screen.show("talk", JobState::Paused);
+    let mut job = screen.read(|view| view.list.get(id).unwrap().job.clone());
+    screen.select(&[id]);
+    screen.keys("secondary-i");
+    let mut told = |awaiting_choice: bool, folder: &str| {
+        job.details.awaiting_choice = awaiting_choice;
+        job.details.folder = Some(folder.into());
+        screen.change(CoreEvent::Changed(job.clone()));
+        screen.shown().folder
+    };
+    assert_eq!(told(true, "/downloads"), None);
+    let video = "/downloads/Video";
+    assert_eq!(told(false, video), Some(video.into()));
+}
+
 #[gpui::test]
 fn what_the_pane_is_about_stays_in_sight(cx: &mut TestAppContext) {
     let mut screen = open("details-sight", cx);

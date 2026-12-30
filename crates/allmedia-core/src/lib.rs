@@ -180,7 +180,8 @@
 //!   of the time ([`settings::slower`]).
 //! - **The categories.** A download without a folder of its own goes to that
 //!   of its category ([`AddRequest::dir`]). A file stays where it is when the
-//!   rules change.
+//!   rules change. [`CoreHandle::goes_to`] says which folder it is before the
+//!   user chooses what to download.
 //! - **After each download** the core runs the user's command
 //!   ([`settings::read_command`]) with the path of the file as the last
 //!   argument, and sends [`CoreEvent::Finished`].
@@ -273,7 +274,7 @@ pub use preferences::selector_for;
 pub use ranges::JobRange;
 pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
 use source::raised;
-pub use timetable::{Clock, SystemClock};
+pub use timetable::{Clock, SystemClock, category_folder};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot, watch},
@@ -300,6 +301,10 @@ pub struct CoreConfig {
     /// neither [`CoreConfig::save_to`] nor the settings name another one.
     pub download_dir: PathBuf,
     /// The folder for new downloads, instead of [`settings::Values::save_to`].
+    /// It counts for the categories too: see [`category_folder`]. And for the
+    /// downloads of earlier runs that have not begun, unless the user has named
+    /// a folder for them; they go back to their own if they don't begin in
+    /// this run either.
     pub save_to: Option<PathBuf>,
     /// Downloads running at the same time; the rest wait in the queue.
     /// Instead of [`settings::Values::downloads_at_once`].
@@ -631,6 +636,22 @@ pub enum Choice {
     },
 }
 
+/// Where the files of a choice go ([`CoreHandle::goes_to`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GoesTo {
+    /// All of them go to this folder.
+    Folder(PathBuf),
+    /// Each goes to the folder of its category, and these are several, or it
+    /// is not known yet what the file will be. This is the download folder
+    /// that they are sorted in.
+    Sorted(PathBuf),
+    /// To several folders, and not because of their categories alone: some of
+    /// the jobs were given a folder of their own, or were added while the
+    /// download folder was another one.
+    Several,
+}
+
 impl AddRequest {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -928,6 +949,10 @@ pub(crate) enum Command {
         oneshot::Sender<Result<Offers, CoreError>>,
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
+    GoesTo(
+        Vec<(JobId, Choice)>,
+        oneshot::Sender<Result<GoesTo, CoreError>>,
+    ),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
     WaitsForFolder(JobId, oneshot::Sender<Result<bool, CoreError>>),
     Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
@@ -1383,6 +1408,27 @@ impl CoreHandle {
     /// A job that doesn't wait is [`CoreError::NotAllowed`].
     pub async fn choose(&self, id: JobId, choice: Choice) -> Result<(), CoreError> {
         self.ask(|r| Command::Choose(id, choice, r)).await?
+    }
+
+    /// Which folder the files of these jobs go to if this is chosen for them,
+    /// with the user's categories as they are now. The folder of a job that
+    /// waits for a choice ([`JobDetails::folder`]) goes by what its link
+    /// looks like, and a video and its sound alone can belong to two
+    /// categories.
+    ///
+    /// For the time before [`CoreHandle::choose`]: nothing is changed, and no
+    /// server is asked. While [`CoreHandle::offers`] is at work, the answer
+    /// goes by what was known before, so ask again after it. A choice that
+    /// can't be had is answered as one that nothing is known of.
+    ///
+    /// A job that waits for nothing goes to the folder it has, and so does
+    /// one whose folder the user has named ([`AddRequest::dir`],
+    /// [`CoreHandle::set_folder`]).
+    ///
+    /// Only the server knows the name that a file has in the end. Where it
+    /// says that the file is of another kind than the page did, that counts.
+    pub async fn goes_to(&self, choices: Vec<(JobId, Choice)>) -> Result<GoesTo, CoreError> {
+        self.ask(|r| Command::GoesTo(choices, r)).await?
     }
 
     /// Has the file of a job go to another folder, which is made if it is not

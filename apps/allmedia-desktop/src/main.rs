@@ -315,6 +315,7 @@ fn open_main(
         forced,
         pick_path: settings::system_picker(),
         open_path: Rc::new(|path, cx| cx.open_with_system(path)),
+        try_folder: settings_window::try_folder(),
     };
     settings_window::begin(setup, now, window, cx);
     cx.activate(true);

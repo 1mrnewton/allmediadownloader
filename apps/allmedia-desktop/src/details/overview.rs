@@ -19,8 +19,8 @@ use crate::{
         TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TextExt, Theme, features_data, features_name,
     },
     ui::{
-        BarFill, BarRange, IconButton, RangeTip, cut_text, details_bar, details_working_bar, mark,
-        path_line,
+        BarFill, BarRange, IconButton, RangeTip, TooltipExt, cut_text, details_bar,
+        details_working_bar, mark, path_line, whole_text,
     },
 };
 
@@ -45,6 +45,7 @@ impl DetailsPane {
     }
 
     fn overview_of(&self, download: &Download, t: &Theme, cx: &Context<Self>) -> Div {
+        let whole = download.whole_message.clone();
         let message = download
             .message
             .clone()
@@ -59,7 +60,15 @@ impl DetailsPane {
                     .text_color(t.text_secondary)
                     // On the first line of the text.
                     .child(div().flex_none().pt(px(SP_2)).child(mark))
-                    .child(cut_text("message", message, usize::MAX).flex_1())
+                    .child(
+                        whole_text(message.clone())
+                            .id("message")
+                            .flex_1()
+                            .min_w_0()
+                            .when_some(whole.filter(|whole| *whole != message), |line, whole| {
+                                line.tip(whole)
+                            }),
+                    )
             });
         overview()
             .child(heading(download.name.clone(), words::summary(download), t))

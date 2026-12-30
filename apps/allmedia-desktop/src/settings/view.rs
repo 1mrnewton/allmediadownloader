@@ -8,8 +8,8 @@ use std::{
 };
 
 use allmedia_core::{
-    Settings,
-    settings::{Change, Field as Setting, Limit, read_command},
+    Settings, category_folder,
+    settings::{Category, Change, Field as Setting, Limit, read_command},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle,
@@ -483,6 +483,11 @@ impl SettingsView {
     /// The download folder.
     pub(crate) fn save_to(&self) -> &Path {
         self.downloads.folder(&self.values)
+    }
+
+    /// Where the files of a category go in this run.
+    pub(super) fn folder_of(&self, category: &Category) -> PathBuf {
+        category_folder(category, self.save_to(), self.downloads.given.as_deref())
     }
 
     /// Whether the environment names the download folder. What is chosen here

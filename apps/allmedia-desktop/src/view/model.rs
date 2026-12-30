@@ -15,7 +15,7 @@ use allmedia_core::{
 };
 
 use super::{
-    failures,
+    failures::{self, Said},
     history::{History, now},
     needs::{self, Surroundings},
     pieces::Pieces,
@@ -374,24 +374,30 @@ impl Row {
         known.or_else(|| format::host(&self.job.url))
     }
 
-    /// The folder its file is in, or will be.
+    /// The folder its file is in, or will be. `None` before the quality is
+    /// chosen: a video and its sound alone can go to different ones. That of
+    /// a torrent is known before its files are.
     pub(super) fn folder(&self) -> Option<&Path> {
-        let known = self.job.details.folder.as_deref();
+        let details = &self.job.details;
+        if details.awaiting_choice && details.torrent.is_none() {
+            return None;
+        }
+        let known = details.folder.as_deref();
         known.or_else(|| self.job.dest.as_deref()?.parent())
     }
 
     /// What a failed row says after its state word. It names the folder of
     /// this download, which can be another than that of the next one; only
     /// where the core has not said which it is, it names that one.
-    pub(super) fn failure_message(&self, around: &Surroundings) -> Option<String> {
+    pub(super) fn failure(&self, around: &Surroundings) -> Option<Said> {
         self.failure_detail()?;
         if let Some(sentence) = self.need_now(around) {
-            return Some(sentence);
+            return Some(Said::Text(sentence));
         }
         let (details, host) = (&self.job.details, self.host());
         let room = needs::Room::of(details, around.conditions);
         let own = details.folder.as_deref().map(paths::shown);
-        Some(failures::sentence(
+        Some(failures::failure(
             details.failure,
             &details.facts,
             &self.job.url,
@@ -403,6 +409,11 @@ impl Row {
             },
             details.fresh_link,
         ))
+    }
+
+    /// The same as one text.
+    pub(super) fn failure_message(&self, around: &Surroundings) -> Option<String> {
+        Some(self.failure(around)?.text())
     }
 
     /// The technical text of a failure, as the core gave it. It is for a

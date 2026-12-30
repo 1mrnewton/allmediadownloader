@@ -39,6 +39,7 @@ use crate::{
 };
 
 mod banners;
+mod blocked;
 mod choosing;
 mod commands;
 mod empty;
@@ -153,10 +154,8 @@ pub(crate) struct MainView {
     pictures: Entity<Pictures>,
     #[cfg(test)]
     rows_drawn: std::cell::Cell<usize>,
-    /// Nothing can be saved to the folder: a banner says so. Whoever watches
-    /// it takes the banner away.
-    folder_blocked: bool,
-    folder_watch: Option<Task<()>>,
+    /// The folders for new downloads that one could not be saved to.
+    watched: Vec<blocked::Watched>,
     /// The regions of the window, which are drawn anew only when something
     /// in them changes, and what moves over them on every frame.
     content: Entity<Content>,
@@ -349,8 +348,7 @@ impl MainView {
             pictures,
             #[cfg(test)]
             rows_drawn: std::cell::Cell::default(),
-            folder_blocked: false,
-            folder_watch: None,
+            watched: Vec::new(),
             content: cx.new(|cx| Content::new(&main, cx)),
             motion: cx.new(|_| Motion::new(stage.clone())),
             stage,
@@ -515,14 +513,15 @@ impl MainView {
         self.copied
             .update(cx, |copied, cx| copied.follow(&self.settings, cx));
         let folder = self.downloads.folder(&self.settings);
-        if self.folder != folder {
+        let is_new = self.folder != folder;
+        if is_new {
             self.folder = folder.to_owned();
             self.folder_name = paths::shown(&self.folder);
-            if self.folder_watch.is_some() {
-                self.watch_folder(cx);
-            }
-            cx.notify();
         }
+        if is_new || before.categories != self.settings.categories {
+            self.follow_folders(cx);
+        }
+        self.ask_where_it_goes(true, cx);
     }
 
     /// A download that has just completed shows it on its bar for the hold
@@ -741,7 +740,7 @@ impl MainView {
         let mut categories = self.settings.categories.iter();
         let category = categories.find(|one| Some(&one.name) == details.category.as_ref());
         let wanted = match category {
-            Some(category) => category.folder(&self.folder),
+            Some(category) => self.folder_of_category(category),
             None => self.folder.clone(),
         };
         let own = details.folder.clone().filter(|own| *own != wanted)?;
