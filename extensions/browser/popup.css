@@ -45,12 +45,14 @@ h1 { font: var(--text-md-strong); }
   display: flex;
   align-items: center;
   gap: var(--sp-12);
-  height: 44px;
+  min-height: 44px;
 }
 #videos li + li { border-top: var(--border) solid var(--border-hairline); }
 .text { flex: 1; min-width: 0; }
 .title, .facts { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .facts { min-height: 16px; color: var(--text-secondary); font: var(--text-sm); }
+/* In place of the facts, and all of it: the row grows with it. */
+.why { padding-bottom: var(--sp-4); overflow-wrap: break-word; color: var(--state-warning); font: var(--text-sm); }
 
 .tag {
   flex: none;

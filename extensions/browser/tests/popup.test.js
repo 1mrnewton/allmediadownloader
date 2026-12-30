@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Browser, failing } from "./browser.js";
+import { Browser, failing, without } from "./browser.js";
 import { Page, load, settle } from "./dom.js";
 import { open } from "../popup.js";
 import { size } from "../lib/facts.js";
@@ -75,6 +75,50 @@ test("a download and its outcome", async () => {
   await browser.settle();
   expect(page.part("message").textContent).toBe("All Media Downloader isn’t running. Open it and try again.");
   expect(page.part("message").className).toBe("failed");
+});
+
+test("three at once, of which the app leaves one out: its row says why, and the others are sent", async () => {
+  const browser = await caught();
+  await browser.request(1, "https://cdn.test/b.webm", { type: "media", mime: "video/webm" });
+  browser.app = without((url) => url.endsWith("master.m3u8") && "The app couldn’t add this link.");
+  const page = await popup(browser);
+  const lines = () => page.part("videos").children.map((row) => row.querySelector(".text").children[1].textContent);
+  const facts = lines();
+  for (const button of page.part("videos").querySelectorAll("button")) button.fire("click");
+  await browser.settle();
+  expect(browser.messages("add")).toHaveLength(3);
+  const [first, , third] = facts;
+  expect(facts[1]).toBe("Stream");
+  expect(lines()).toEqual([first, "Not added: The app couldn’t add this link.", third]);
+  expect(page.part("videos").querySelectorAll(".why").map((why) => why.attributes.role)).toEqual(["alert"]);
+  expect(page.part("message").textContent).toBe("Sent to All Media Downloader");
+  await page.later(4000);
+  await browser.settle();
+  expect(lines()).toEqual(facts);
+});
+
+test("a video that the app refuses says so in its row, until the next click", async () => {
+  const browser = await caught();
+  browser.app = failing({ ok: false, error: "refused", message: "The disk is full." });
+  const page = await popup(browser);
+  const click = async () => {
+    page.part("videos").querySelectorAll("button")[1].fire("click");
+    await browser.settle();
+  };
+  const why = () => page.part("videos").querySelectorAll(".why").map((one) => one.textContent);
+  await click();
+  expect(why()).toEqual(["Not added: The disk is full."]);
+  expect(page.part("message").textContent).toBe("");
+  // A second reason has its own four seconds.
+  await page.later(3000);
+  browser.app = failing({ ok: false, error: "refused", message: "The disk is still full." });
+  await click();
+  await page.later(3000);
+  await browser.settle();
+  expect(why()).toEqual(["Not added: The disk is still full."]);
+  browser.app = without(() => null);
+  await click();
+  expect(why()).toEqual([]);
 });
 
 test("a protected video has a tag in place of the button", async () => {

@@ -102,6 +102,26 @@ test("the sentence for an app that does not run stays for four seconds", async (
   expect(page.label()).toBeNull();
 });
 
+test("a video that was not added: the label says why, for four seconds", async () => {
+  const page = await open({ download: { state: "not_added", message: "Magnet links can’t be downloaded yet." } });
+  page.player("video", FILM);
+  await page.point(100, 100);
+  page.box.querySelector(".main").fire("click");
+  await page.later(3900);
+  expect(page.label()).toBe("Not added: Magnet links can’t be downloaded yet.");
+  expect(page.box.querySelector(".main").dataset.kind).toBe("failed");
+  await page.later(200);
+  expect(page.label()).toBeNull();
+});
+
+test("the reason is cut to a short one, and is not made up", () => {
+  const said = (message) => AllMedia.outcome({ state: "not_added", message }).text;
+  expect(said("a ".repeat(50))).toBe(`Not added: ${"a ".repeat(50)}`);
+  expect(said("Because of ".repeat(20))).toBe(`Not added: ${"Because of ".repeat(9).trim()}…`);
+  expect(said("😀".repeat(101))).toBe(`Not added: ${"😀".repeat(100)}…`);
+  expect(said("")).toBe("All Media Downloader didn’t take this.");
+});
+
 test("a protected video is told at once and has no button to press", async () => {
   const page = await open();
   const player = page.player("video", "blob:https://site.test/1");
@@ -236,8 +256,8 @@ test("switched off it only listens for encrypted media", async () => {
 
 test("the outcome of the menu is told in the corner of the window", async () => {
   const page = await open();
-  page.tell({ type: "notice", state: "refused", message: "The disk is full." });
-  expect(page.label()).toBe("The disk is full.");
+  page.tell({ type: "notice", state: "not_added", message: "The disk is full." });
+  expect(page.label()).toBe("Not added: The disk is full.");
   expect(page.box.style).toMatchObject({ top: "8px", right: "8px" });
 });
 
