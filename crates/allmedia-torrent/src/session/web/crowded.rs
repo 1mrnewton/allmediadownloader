@@ -376,3 +376,41 @@ async fn a_slow_web_seed_is_not_stopped_by_peers_that_never_send() {
     }
     panic!("not done: {:#?}", scene.seeds.infos(scene.now));
 }
+
+#[tokio::test]
+async fn nobody_has_nothing_to_do_for_longer_in_a_torrent_of_many_pieces() {
+    let quiet = Server::Trickle(0, Duration::from_secs(29));
+    for server in [TRICKLE, quiet, Server::Trickle(17 * KIB, STEP)] {
+        for (slow, piece, pieces) in [(2, 16, 200), (8, 256, 40), (31, 16, 200), (31, 256, 40)] {
+            for has_peer in [false, true] {
+                let mut servers = vec![server; slow as usize];
+                if !has_peer {
+                    servers.push(Server::Good);
+                }
+                let length = piece * KIB * pieces;
+                let mut scene = Scene::new(piece * KIB, &[(length, true)], &servers);
+                if has_peer {
+                    scene.join(true).await;
+                }
+                let (mut asks, mut since) = (0, scene.now);
+                while !scene.swarm.is_complete() {
+                    scene.step();
+                    let now = match has_peer {
+                        true => scene.guests[0].asks,
+                        false => scene.asks[slow as usize],
+                    };
+                    if now != asks {
+                        (asks, since) = (now, scene.now);
+                    }
+                    assert!(
+                        scene.now - since <= bound(slow) + MOMENT,
+                        "{server:?}, {slow} slow, {pieces} of {piece} KiB: {:#?}",
+                        scene.seeds.infos(scene.now)
+                    );
+                }
+                // They had one turn before the good one, and no other.
+                assert!(scene.now <= bound(slow) / 2, "{:?}", scene.now);
+            }
+        }
+    }
+}
