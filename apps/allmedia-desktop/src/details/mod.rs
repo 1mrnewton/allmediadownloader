@@ -22,7 +22,7 @@ pub(crate) use {
     data::{Details, DiskRange, Download, LogLine, Several, Speeds, State},
     view::{DetailsEvent, DetailsPane},
 };
-// The core has no torrents yet. The tests and the example draw one.
+// The window has no torrents yet. The tests and the example draw one.
 #[allow(unused_imports)]
 pub(crate) use {
     data::{File, Peer, Torrent, Tracker, TrackerStatus},

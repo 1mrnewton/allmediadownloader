@@ -124,7 +124,7 @@ pub(crate) struct Several {
 }
 
 /// What a download is doing (§8.3).
-#[allow(dead_code)] // The core has no torrents and no schedule yet.
+#[allow(dead_code)] // The window has no torrents and no schedule yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
     #[default]
@@ -256,7 +256,7 @@ pub(crate) struct Tracker {
     pub(crate) next_check: Option<u64>,
 }
 
-#[allow(dead_code)] // There are no torrents yet.
+#[allow(dead_code)] // The window has no torrents yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackerStatus {
     Working,

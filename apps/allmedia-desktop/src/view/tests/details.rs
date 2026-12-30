@@ -460,6 +460,33 @@ fn tab_goes_through_the_pane_after_the_list(cx: &mut TestAppContext) {
     }
 }
 
+/// With no row to be on, the link field is the place to go on from.
+#[gpui::test]
+fn the_pane_is_left_for_the_link_field_when_the_list_is_empty(cx: &mut TestAppContext) {
+    let mut screen = open("details-empty", cx);
+    screen.keys("secondary-i");
+    for leave in ["escape", "secondary-i"] {
+        // The tabs, and Close after them.
+        screen.keys("shift-tab");
+        assert!(screen.pane_has_focus(), "{leave}");
+        screen.keys(leave);
+        assert!(screen.field_has_focus(), "{leave}");
+    }
+    assert!(!screen.is_open());
+}
+
+#[gpui::test]
+fn a_folder_that_is_not_there_is_said_to_be_gone(cx: &mut TestAppContext) {
+    let mut screen = open("details-folder", cx);
+    let id = screen.show("a.zip", JobState::Completed);
+    screen.select(&[id]);
+    screen.keys("secondary-i");
+    assert_eq!(screen.shown().folder.unwrap(), PathBuf::from("/nowhere"));
+    // Close, the link's button and the folder's.
+    screen.keys("shift-tab shift-tab shift-tab enter");
+    assert_eq!(screen.told(), ["The folder isn’t there."]);
+}
+
 #[gpui::test]
 fn what_the_pane_is_about_stays_in_sight(cx: &mut TestAppContext) {
     let mut screen = open("details-sight", cx);

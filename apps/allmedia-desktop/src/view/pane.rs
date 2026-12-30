@@ -168,7 +168,11 @@ impl MainView {
             .tab_place(TabPlace::Details)
             .track_focus(&self.pane.focus)
             .on_action(cx.listener(|this, _: &LeaveDetails, window, cx| {
-                this.focus_list(window, cx);
+                if this.order().is_empty() {
+                    this.focus_link(window, cx);
+                } else {
+                    this.focus_list(window, cx);
+                }
             }))
             .child(
                 div()
