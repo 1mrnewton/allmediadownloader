@@ -484,7 +484,8 @@ A file that is at such a path already is taken for an earlier download and
 written over where it is wrong. Picking a folder where that harms nobody is up
 to the caller. One that knows whose the files are says so with
 `DiskStorage::open_among`: then only the torrent's own are written to, and any
-other is `InTheWay`. It is told of each file that the storage makes.
+other is `InTheWay`. It is told of each file that the storage makes, and when
+all pieces of one of those are there.
 
 ## Input from strangers
 

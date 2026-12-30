@@ -71,7 +71,7 @@ pub use disk::DiskStorage;
 pub use error::Error;
 pub use layout::{Layout, Span};
 pub use memory::MemoryStorage;
-pub use owners::{Owner, Owners};
+pub use owners::{Note, Owner, Owners};
 pub use selection::Selection;
 
 /// Keeps the pieces of one torrent.

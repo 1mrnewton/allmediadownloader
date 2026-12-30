@@ -296,7 +296,9 @@ impl DiskStorage {
         }
         let known = found.known();
         self.pieces.replace_found(found);
-        self.pieces.check(files, &known, progress, cancel)
+        let have = self.pieces.check(files, &known, progress, cancel)?;
+        self.note_whole(0..layout.file_count());
+        Ok(have)
     }
 
     /// The files that were left unfinished when a state was
@@ -380,6 +382,20 @@ impl DiskStorage {
         }
         Ok(has_any)
     }
+
+    /// Tells the owner which of these files are the torrent's and have all of
+    /// their pieces, if that is news.
+    fn note_whole(&self, files: impl Iterator<Item = usize>) {
+        let Some(watch) = &self.files.watch else {
+            return;
+        };
+        for file in files {
+            let has_all = || self.pieces.has_all(self.layout().pieces_of(file));
+            if self.files.parked_in(file).is_none() && has_all() {
+                watch.note_whole(file);
+            }
+        }
+    }
 }
 
 /// The first name in a path.
@@ -404,7 +420,10 @@ impl Storage for DiskStorage {
     }
 
     fn set_selection(&self, selection: Selection) -> Result<(), Error> {
-        self.files.select(self.pieces.layout(), selection)
+        self.files.select(self.pieces.layout(), selection)?;
+        // The last bytes of a file can have come out of the side file.
+        self.note_whole(0..self.layout().file_count());
+        Ok(())
     }
 
     fn write_block(&self, block: Block, data: &[u8]) -> Result<(), Error> {
@@ -418,6 +437,10 @@ impl Storage for DiskStorage {
     fn verify(&self, piece: u32) -> Result<bool, Error> {
         let is_good = self.pieces.verify(&self.files, piece)?;
         self.files.look_at_places(self.layout(), piece, is_good)?;
+        if is_good {
+            let spans = self.layout().spans(piece, 0..u64::MAX);
+            self.note_whole(spans.map(|span| span.file));
+        }
         Ok(is_good)
     }
 
@@ -429,7 +452,9 @@ impl Storage for DiskStorage {
         // A file may have been replaced by another since it was opened.
         self.files.folder.handles.close_idle();
         let known = Bitfield::none(self.layout().piece_count());
-        self.pieces.check(&self.files, &known, progress, cancel)
+        let have = self.pieces.check(&self.files, &known, progress, cancel)?;
+        self.note_whole(0..self.layout().file_count());
+        Ok(have)
     }
 }
 
@@ -489,7 +514,8 @@ impl Disk {
         }
         let made = self.folder.root.create(path)?;
         let made = made.ok_or_else(|| Error::InTheWay(self.folder.root.full(path)))?;
-        watch.note_made(file, &made);
+        let noted = watch.note_made(file, &made);
+        noted.map_err(|error| self.error(file, error))?;
         Ok(made)
     }
 
@@ -643,8 +669,8 @@ impl Disk {
                 Some(path) => {
                     let found = self.folder.root.look_remembering(path, &mut folders)?;
                     match (self.parked_in(file), &self.watch) {
-                        (None, None) => Stamp::of(found),
-                        (None, Some(watch)) => watch.stamp(file, Stamp::of(found)),
+                        (None, None) => Stamp::of(found.as_ref()),
+                        (None, Some(watch)) => watch.stamp(file, Stamp::of(found.as_ref())),
                         (Some(_), _) if found.is_none() => Stamp::Parked,
                         // Some of its bytes are in the one, and some in the
                         // other.
@@ -654,7 +680,7 @@ impl Disk {
             });
         }
         let parts = match &self.parts {
-            Some(parts) => Stamp::of(parts.look(&self.folder)?),
+            Some(parts) => Stamp::of(parts.look(&self.folder)?.as_ref()),
             None => Stamp::Absent,
         };
         Ok(Saved { parts, files })

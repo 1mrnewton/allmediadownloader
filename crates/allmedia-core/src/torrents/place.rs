@@ -127,7 +127,7 @@ fn complete(
         return Ok(None);
     }
     // Nothing of an earlier download gets into them.
-    let owners = Owners::new(info.files().iter().map(|_| Owner::User), |_| ());
+    let owners = Owners::new(info.files().iter().map(|_| Owner::User), |_, _| ());
     let Ok(storage) = DiskStorage::open_among(root, info, marks.selection(), owners) else {
         return Ok(None);
     };

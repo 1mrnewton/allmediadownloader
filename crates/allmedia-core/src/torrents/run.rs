@@ -26,7 +26,7 @@ use allmedia_torrent::{
     session::{
         DetailsSearch, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState, storage_state,
     },
-    storage::{DiskStorage, Owners, Storage},
+    storage::{DiskStorage, Note, Owners, Storage},
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -525,7 +525,10 @@ impl TorrentTask {
     ) -> Result<Arc<DiskStorage>, Before> {
         let (id, generation) = (self.id, self.generation);
         let (kept, itx) = (self.hub.kept.clone(), self.itx.clone());
-        let owners = Owners::new(origins.owners(), move |file| {
+        let owners = Owners::new(origins.owners(), move |file, note| {
+            if !matches!(note, Note::Made(_)) {
+                return;
+            }
             // First of all what outlives a crash.
             kept.note_made(id, file);
             let _ = itx.send(Internal::Torrent(Event::Run {

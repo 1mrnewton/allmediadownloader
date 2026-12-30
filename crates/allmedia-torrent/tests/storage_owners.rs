@@ -11,7 +11,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use allmedia_torrent::storage::{DiskStorage, Error, Owner, Owners, Selection, Storage};
+use allmedia_torrent::storage::{DiskStorage, Error, Note, Owner, Owners, Selection, Storage};
 use support::{Folder, Torrent, check};
 
 const KIB: usize = 1024;
@@ -37,7 +37,10 @@ fn open(
     let root = folder.root();
     let owners = Owners::new(owners.iter().copied(), {
         let (made, root) = (made.clone(), root.clone());
-        move |file| {
+        move |file, note| {
+            if !matches!(note, Note::Made(_)) {
+                return;
+            }
             // It is there, and there is nothing in it yet.
             let path = root.join("t").join(["a", "b", "c"][file]);
             assert_eq!(fs::read(path).unwrap(), b"");
@@ -94,6 +97,51 @@ fn a_file_is_the_torrents_once_the_storage_has_made_it() {
     fs::remove_file(&path).unwrap();
     torrent.fetch(&storage, 2);
     assert_eq!(*made.lock().unwrap(), [1]);
+}
+
+#[test]
+fn the_owner_hears_of_a_file_when_its_last_piece_has_passed() {
+    let torrent = three();
+    let folder = Folder::new();
+    let path = |name: &str| folder.root().join("t").join(name);
+    // With the time of the last change that the note told.
+    let whole = Arc::new(Mutex::new(Vec::new()));
+    let open = |selection, owners: &[Owner]| {
+        let whole = whole.clone();
+        let owners = Owners::new(owners.iter().copied(), move |file, note| {
+            if let Note::Whole(found) = note {
+                whole
+                    .lock()
+                    .unwrap()
+                    .push((file, found.modified().unwrap()));
+            }
+        });
+        DiskStorage::open_among(folder.root(), &torrent.info, selection, owners).unwrap()
+    };
+    let told = || std::mem::take(&mut *whole.lock().unwrap());
+    let changed = |name: &str| fs::metadata(path(name)).unwrap().modified().unwrap();
+
+    let storage = open(Selection::only([0]), &[]);
+    torrent.fetch(&storage, 0);
+    assert_eq!(told(), []);
+    torrent.fetch(&storage, 1);
+    assert_eq!(told(), [(0, changed("a"))]);
+    // The first bytes of the second are in the side file until it is wanted.
+    storage.set_selection(Selection::only([0, 1])).unwrap();
+    torrent.fetch(&storage, 2);
+    assert_eq!(told(), []);
+    torrent.fetch(&storage, 3);
+    assert_eq!(told(), [(1, changed("b"))]);
+    drop(storage);
+
+    // After a crash a check finds them. That of the user is nobody's news.
+    let owners = [Owner::Torrent, Owner::User, Owner::Torrent];
+    let storage = open(Selection::all(), &owners);
+    let before = changed("a");
+    check(&storage);
+    assert_eq!(told(), [(0, before)]);
+    check(&storage);
+    assert_eq!(told(), [], "once");
 }
 
 #[test]

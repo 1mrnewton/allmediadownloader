@@ -46,7 +46,7 @@ pub(super) enum Stamp {
 }
 
 impl Stamp {
-    pub(super) fn of(found: Option<Metadata>) -> Self {
+    pub(super) fn of(found: Option<&Metadata>) -> Self {
         let Some(found) = found else {
             return Self::Absent;
         };
