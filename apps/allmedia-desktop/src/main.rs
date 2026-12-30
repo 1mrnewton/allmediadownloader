@@ -14,6 +14,7 @@ mod format;
 mod input;
 mod instance;
 mod log;
+mod open_links;
 mod paths;
 mod quit;
 mod refused;
@@ -32,6 +33,7 @@ mod view;
 
 use std::{
     path::PathBuf,
+    process::ExitCode,
     rc::Rc,
     sync::Arc,
     thread,
@@ -53,6 +55,7 @@ use crate::{
     cookies::Cookies,
     crash::Watch,
     instance::{Claimed, Place, WindowTask},
+    open_links::options,
     paths::Paths,
     quit::{LastSave, QUIT_WAIT, Signal},
     startup::{Cause, Failure},
@@ -84,11 +87,14 @@ const LIST_WAIT: Duration = QUIT_WAIT.saturating_add(Duration::from_secs(1));
 /// The core has them in memory by then and answers at once.
 const SETTINGS_WAIT: Duration = Duration::from_secs(1);
 
-fn main() {
+fn main() -> ExitCode {
+    let to_open = match options::read(std::env::args_os().skip(1)) {
+        Ok(to_open) => to_open,
+        Err(answer) => return answer.give(),
+    };
     let paths = Paths::detect();
-    let links = instance::links(std::env::args_os().skip(1));
-    let Some(start) = Start::new(&paths, links) else {
-        return;
+    let Some(start) = Start::new(&paths, instance::links(to_open)) else {
+        return ExitCode::SUCCESS;
     };
     let app = Application::new().with_assets(assets::Assets);
     // A click on the icon in the Dock while there is no window.
@@ -102,6 +108,7 @@ fn main() {
         cx.set_global(clipboard::Clipboard::of_system());
         start.open(&paths, cx);
     });
+    ExitCode::SUCCESS
 }
 
 /// A start of the app, before there is a window.
