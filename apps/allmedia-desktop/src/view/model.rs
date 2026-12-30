@@ -4,14 +4,16 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use allmedia_core::{
-    CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobState, JobView, Settings,
+    CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobRange, JobState, JobView, Settings,
 };
 
-use super::{failures, words};
+use super::{failures, history::History, words};
 use crate::{
     format::{self, Day},
     paths,
@@ -45,6 +47,8 @@ pub(super) struct Row {
     /// the row or with it, if the window saw that. Until a hand can have
     /// seen it too, a press there was meant for what stood there before.
     pub(super) remove_moved: Option<Instant>,
+    /// Its speed so far, and what happened to it.
+    pub(super) history: History,
 }
 
 impl Row {
@@ -59,15 +63,18 @@ impl Row {
             completing: false,
             changed: None,
             remove_moved: None,
+            history: History::default(),
         }
     }
 
     /// One the window hears of while it is there to look into it.
     fn told(job: JobView) -> Self {
-        Self {
+        let mut row = Self {
             unopened: State::of(&job) == State::ChooseQuality,
             ..Self::new(job)
-        }
+        };
+        row.log_added();
+        row
     }
 
     /// Takes what the core says of this download now.
@@ -94,6 +101,7 @@ impl Row {
         let now = Instant::now();
         if self.state() != state {
             self.changed = Some(now);
+            self.log_state();
         }
         if self.is_more_last() != was_last || self.has_cancel() != was_cancel {
             self.remove_moved = Some(now);
@@ -150,28 +158,38 @@ impl Row {
         }
     }
 
-    /// What the bar shows. The core gives one figure per download, so what
-    /// is on disk is drawn as one range from the start.
+    /// Which bytes of the file are on disk, and its size: what a bar needs to
+    /// give each range its place. The core knows no ranges of a stream, nor
+    /// of what has not begun.
+    pub(super) fn ranges(&self) -> Option<(&Arc<[JobRange]>, u64)> {
+        let total = self.job.total.filter(|&total| total > 0)?;
+        let ranges = self.job.details.ranges.as_ref();
+        Some((ranges.filter(|ranges| !ranges.is_empty())?, total))
+    }
+
+    /// What the bar shows: the ranges on disk, and one from the start where
+    /// the core has only a figure.
     pub(super) fn bar(&self) -> Bar {
-        let resting = |fraction: Option<f32>| match fraction {
-            Some(fraction) if self.job.downloaded > 0 => Bar::Range {
+        let on_disk = |moving: bool| match (self.ranges(), self.fraction()) {
+            (Some((ranges, total)), _) => Some(Bar::Ranges {
+                ranges: ranges.clone(),
+                total,
+                moving,
+            }),
+            (None, Some(fraction)) => Some(Bar::Range {
                 fraction,
-                moving: false,
-                head: false,
-            },
-            _ => Bar::Empty,
+                moving,
+                head: moving && self.connections > 0,
+            }),
+            (None, None) => None,
         };
         match self.state() {
             State::FindingMedia => Bar::Indeterminate,
-            State::Downloading => match self.fraction() {
-                Some(fraction) => Bar::Range {
-                    fraction,
-                    moving: true,
-                    head: true,
-                },
-                None => Bar::Indeterminate,
-            },
-            State::Queued | State::Paused => resting(self.fraction()),
+            State::Downloading => on_disk(true).unwrap_or(Bar::Indeterminate),
+            State::Queued | State::Paused if self.job.downloaded > 0 => {
+                on_disk(false).unwrap_or(Bar::Empty)
+            }
+            State::Queued | State::Paused => Bar::Empty,
             State::Finishing => Bar::Range {
                 fraction: 1.0,
                 moving: true,
@@ -220,9 +238,15 @@ impl Row {
     }
 
     /// The server the link names.
-    fn host(&self) -> Option<String> {
+    pub(super) fn host(&self) -> Option<String> {
         let known = self.job.details.host.clone();
         known.or_else(|| format::host(&self.job.url))
+    }
+
+    /// The folder its file is in, or will be.
+    pub(super) fn folder(&self) -> Option<&Path> {
+        let known = self.job.details.folder.as_deref();
+        known.or_else(|| self.job.dest.as_deref()?.parent())
     }
 
     /// What a failed row says after its state word. It names the folder of
@@ -446,7 +470,7 @@ pub(super) fn links_in(text: &str) -> Vec<&str> {
 }
 
 /// What a row's bar shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Bar {
     /// No bar at all: the row is a record.
     None,
@@ -464,6 +488,14 @@ pub(super) enum Bar {
         moving: bool,
         /// A connection is writing at the end of the range.
         head: bool,
+    },
+    /// The ranges of the file that are on disk, and where more is written.
+    Ranges {
+        ranges: Arc<[JobRange]>,
+        /// The size of the file.
+        total: u64,
+        /// As above.
+        moving: bool,
     },
 }
 
@@ -953,16 +985,29 @@ impl Downloads {
         self.known = Known::Yes;
         // What the window knows and the core doesn't stays.
         let before = std::mem::take(&mut self.rows).into_iter();
-        let mut waited: HashMap<JobId, Row> = before
-            .filter(|row| row.job.details.awaiting_choice)
-            .map(|row| (row.job.id, row))
-            .collect();
-        let row = |job: JobView| match waited.remove(&job.id) {
-            Some(mut row) => {
+        let mut before: HashMap<JobId, Row> = before.map(|row| (row.job.id, row)).collect();
+        let row = |job: JobView| match before.remove(&job.id) {
+            Some(mut row) if row.job.details.awaiting_choice => {
                 row.set_job(job);
                 row
             }
-            None if is_first => Row::new(job),
+            Some(was) => {
+                let state = was.state();
+                let mut row = Row {
+                    history: was.history,
+                    unopened: State::of(&job) == State::ChooseQuality,
+                    ..Row::new(job)
+                };
+                if row.state() != state {
+                    row.log_state();
+                }
+                row
+            }
+            None if is_first => {
+                let mut row = Row::new(job);
+                row.log_failed_before();
+                row
+            }
             None => Row::told(job),
         };
         self.rows = jobs.into_iter().map(row).collect();
@@ -993,15 +1038,18 @@ impl Downloads {
                     self.rows.insert(at, Row::told(job));
                 }
             },
-            CoreEvent::Changed(job) => {
+            CoreEvent::Changed(mut job) => {
                 if let Some(i) = self.position(job.id) {
                     let row = &mut self.rows[i];
                     // Saved progress lags the live numbers; don't jump back.
-                    let downloaded = if job.state.is_active() {
-                        row.job.downloaded.max(job.downloaded)
-                    } else {
-                        job.downloaded
-                    };
+                    // The ranges are those of the number.
+                    if job.state.is_active() {
+                        let live = &row.job;
+                        if live.downloaded > job.downloaded || job.details.ranges.is_none() {
+                            job.details.ranges = live.details.ranges.clone();
+                        }
+                        job.downloaded = live.downloaded.max(job.downloaded);
+                    }
                     // Only a transfer has a speed. Finding media and
                     // finishing are work too, and move no bytes.
                     if job.state != JobState::Downloading {
@@ -1013,7 +1061,7 @@ impl Downloads {
                     // while the row stays done, until the view ends it.
                     row.completing = job.state == JobState::Completed
                         && (row.completing || row.job.state != JobState::Completed);
-                    row.set_job(JobView { downloaded, ..job });
+                    row.set_job(job);
                 }
             }
             CoreEvent::Removed(id) => self.rows.retain(|r| r.job.id != id),
@@ -1083,12 +1131,26 @@ impl Downloads {
         (self.speed_limit > 0).then_some(self.speed_limit)
     }
 
+    /// Notes the speed of each download, once a second.
+    pub(super) fn second(&mut self, now: Instant, at: i64) {
+        for row in &mut self.rows {
+            let runs = row.job.state == JobState::Downloading;
+            let running = runs.then_some((row.speed, row.job.downloaded));
+            row.history.second(running, now, at);
+        }
+    }
+
     fn progress(&mut self, p: &JobProgress) {
         let Some(i) = self.position(p.id) else {
             return;
         };
         let row = &mut self.rows[i];
-        row.job.downloaded = p.downloaded;
+        // Until the server has answered the core has nothing to say of the
+        // file, and what was on disk before still is.
+        if p.downloaded > 0 || p.connections > 0 || p.ranges.is_some() {
+            row.job.downloaded = p.downloaded;
+            row.job.details.ranges = p.ranges.clone();
+        }
         if p.total.is_some() {
             row.job.total = p.total;
         }
@@ -1326,7 +1388,9 @@ impl Downloads {
         self.rows.iter().filter(needs).count()
     }
 
-    fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
+    /// These rows, in the order they are asked for, without those that `keep`
+    /// leaves out.
+    pub(super) fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
         // Looked up one by one, a long list that is all selected would take
         // long.
         let places: HashMap<JobId, &Row> = self.rows.iter().map(|row| (row.job.id, row)).collect();
@@ -1781,17 +1845,176 @@ mod tests {
 
     const MB: u64 = 1024 * 1024;
 
+    /// Ranges of a file by their first byte and the first that is missing.
+    fn on_disk(ranges: &[(u64, u64)], is_writing: bool) -> Arc<[JobRange]> {
+        let range = |&(start, end): &(u64, u64)| JobRange {
+            start,
+            end,
+            is_writing,
+        };
+        ranges.iter().map(range).collect()
+    }
+
     #[test]
-    fn a_transfer_draws_one_range_with_one_head() {
-        let bar = row(JobState::Downloading, 250, Some(1000)).bar();
+    fn a_transfer_of_which_only_a_figure_is_known_draws_one_range() {
+        let bar = |connections| {
+            let mut row = row(JobState::Downloading, 250, Some(1000));
+            row.connections = connections;
+            row.bar()
+        };
+        let range = |head| Bar::Range {
+            fraction: 0.25,
+            moving: true,
+            head,
+        };
+        assert_eq!(bar(1), range(true));
+        // Nobody writes before the server has answered.
+        assert_eq!(bar(0), range(false));
+    }
+
+    #[test]
+    fn the_bar_has_the_ranges_the_core_tells() {
+        let told = |downloaded, connections, ranges| JobProgress {
+            id: JobId::new(),
+            downloaded,
+            total: Some(1000),
+            speed: 0,
+            connections,
+            eta_secs: None,
+            ranges,
+        };
+        let running = job(JobState::Downloading);
+        let mut d = Downloads::default();
+        d.reset(vec![running.clone()]);
+        let mut hear = |progress| {
+            let id = running.id;
+            d.apply(CoreEvent::Progress(vec![JobProgress { id, ..progress }]));
+            d.rows()[0].bar()
+        };
+        let bar = |ranges, moving| Bar::Ranges {
+            ranges,
+            total: 1000,
+            moving,
+        };
+        let some = on_disk(&[(0, 100), (500, 650)], true);
         assert_eq!(
-            bar,
-            Bar::Range {
-                fraction: 0.25,
-                moving: true,
-                head: true
-            }
+            hear(told(250, 2, Some(some.clone()))),
+            bar(some.clone(), true)
         );
+        // It goes on, and the server is still to answer: what was on disk is.
+        assert_eq!(hear(told(0, 0, None)), bar(some.clone(), true));
+        assert_eq!(d.rows()[0].job.downloaded, 250);
+
+        // At rest it is what the core has saved.
+        let saved = on_disk(&[(0, 100), (500, 640)], false);
+        let mut paused = running.clone();
+        (paused.state, paused.downloaded) = (JobState::Paused, 240);
+        (paused.total, paused.details.ranges) = (Some(1000), Some(saved.clone()));
+        d.apply(CoreEvent::Changed(paused.clone()));
+        assert_eq!(d.rows()[0].bar(), bar(saved.clone(), false));
+
+        // While it runs, what was saved lags what was told.
+        for (at, shown) in [(200, &some), (400, &saved)] {
+            let mut d = Downloads::default();
+            d.reset(vec![running.clone()]);
+            let id = running.id;
+            let progress = told(250, 2, Some(some.clone()));
+            d.apply(CoreEvent::Progress(vec![JobProgress { id, ..progress }]));
+            let mut changed = paused.clone();
+            (changed.state, changed.downloaded) = (JobState::Downloading, at);
+            d.apply(CoreEvent::Changed(changed));
+            assert_eq!(d.rows()[0].bar(), bar(shown.clone(), true), "{at}");
+        }
+
+        // A list that says nothing of what is on disk is no list.
+        paused.details.ranges = Some(on_disk(&[], false));
+        d.apply(CoreEvent::Changed(paused));
+        let one = Bar::Range {
+            fraction: 0.24,
+            moving: false,
+            head: false,
+        };
+        assert_eq!(d.rows()[0].bar(), one);
+    }
+
+    /// The log of the only download, with a mark at what is an error.
+    fn log_of(d: &Downloads) -> Vec<String> {
+        let lines = d.rows()[0].history.log();
+        let text = |line: &crate::details::LogLine| match line.is_error {
+            true => format!("! {}", line.text),
+            false => line.text.to_string(),
+        };
+        lines.map(text).collect()
+    }
+
+    #[test]
+    fn the_log_says_what_happened_while_the_window_was_there() {
+        let mut d = Downloads::default();
+        d.reset(Vec::new());
+        let mut job = job(JobState::Queued);
+        job.url = "https://bob:hunter2@files.test/b.zip?token=tok3n".to_owned();
+        job.downloaded = 0;
+        d.apply(CoreEvent::Added(job.clone()));
+        let mut change = |state, downloaded| {
+            job.state = state;
+            (job.downloaded, job.total) = (downloaded, Some(1000));
+            d.apply(CoreEvent::Changed(job.clone()));
+            log_of(&d).last().cloned().unwrap()
+        };
+        assert_eq!(change(JobState::Probing, 0), "Finding media.");
+        assert_eq!(change(JobState::Downloading, 0), "Downloading.");
+        // It is the same state: nothing happened.
+        assert_eq!(change(JobState::Downloading, 400), "Downloading.");
+        let paused = "Paused. 400 B of 1000 B on disk.";
+        assert_eq!(change(JobState::Paused, 400), paused);
+        let reason = "GET https://bob:hunter2@files.test/b.zip?token=tok3n: 403".to_owned();
+        let failed = JobState::Failed { reason };
+        let why = "! Failed: GET https://files.test/b.zip: 403";
+        assert_eq!(change(failed, 400), why);
+        let begins = ["Added https://files.test/b.zip", "Queued."];
+        assert_eq!(log_of(&d)[..2], begins);
+        assert_eq!(log_of(&d).len(), 6);
+
+        // The window was too far behind, and reads the list again.
+        let log = log_of(&d);
+        d.reset(vec![job.clone()]);
+        assert_eq!(log_of(&d), log);
+        job.state = JobState::Queued;
+        d.reset(vec![job.clone()]);
+        assert_eq!(log_of(&d).len(), log.len() + 1);
+        // What was removed and added again is another download.
+        d.apply(CoreEvent::Removed(job.id));
+        d.apply(CoreEvent::Added(job));
+        assert_eq!(log_of(&d), begins);
+    }
+
+    #[test]
+    fn the_log_of_an_earlier_failure_says_why() {
+        let mut d = Downloads::default();
+        d.reset(vec![job(failed())]);
+        let lines: Vec<_> = d.rows()[0].history.log().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].is_error && lines[0].at.is_none());
+        assert!(lines[0].text.starts_with("Failed: "), "{}", lines[0].text);
+        // Of any other nothing is known.
+        d = Downloads::default();
+        d.reset(vec![job(JobState::Paused)]);
+        assert_eq!(d.rows()[0].history.log().count(), 0);
+    }
+
+    #[test]
+    fn the_seconds_are_noted_of_what_transfers_and_go_with_the_row() {
+        let (running, paused) = (job(JobState::Downloading), job(JobState::Paused));
+        let mut d = Downloads::default();
+        d.reset(vec![running.clone(), paused]);
+        d.apply(progress(running.id, 600));
+        d.second(Instant::now(), 5000);
+        let samples = |d: &Downloads, ix: usize| d.rows()[ix].history.speeds().samples().len();
+        assert_eq!((samples(&d, 0), samples(&d, 1)), (1, 0));
+        assert_eq!(d.rows()[0].history.speeds().samples()[0].down, 300);
+        d.apply(CoreEvent::Removed(running.id));
+        d.apply(CoreEvent::Added(running));
+        assert_eq!(samples(&d, 1), 0);
     }
 
     #[test]

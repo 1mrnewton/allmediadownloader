@@ -83,9 +83,21 @@ fn short_path(whole: &str, fits: impl Fn(&str) -> bool) -> String {
         .unwrap_or_else(|| "…".to_owned())
 }
 
+/// A text as it is drawn on one line. A folder and a name may have a line
+/// break in them, and gpui shapes no line that has one.
+fn on_one_line(text: SharedString) -> SharedString {
+    const BREAKS: [char; 2] = ['\n', '\r'];
+    if text.contains(BREAKS) {
+        text.replace(BREAKS, " ").into()
+    } else {
+        text
+    }
+}
+
 /// A line of text in the style that holds where this is called: only while
 /// elements are laid out or painted.
 fn shape(text: SharedString, window: &Window) -> ShapedLine {
+    let text = on_one_line(text);
     let style = window.text_style();
     let run = TextRun {
         len: text.len(),
@@ -161,6 +173,7 @@ impl Element for Fitted {
         let room = bounds.size.width.ceil() * TEXT_FIT_SLACK;
         let text: SharedString =
             (self.best)(&|line| text_width(&line.to_owned().into(), window) <= room).into();
+        let text = on_one_line(text);
         if text != self.whole {
             let mut tip = div()
                 .id(self.id)
@@ -209,6 +222,14 @@ mod tests {
         assert_eq!(line(7), "Keynot…");
         assert_eq!(line(4), "Key…");
         assert_eq!(line(0), "…");
+    }
+
+    #[test]
+    fn a_line_break_is_drawn_as_a_space() {
+        let drawn = |text: &'static str| on_one_line(text.into());
+        assert_eq!(drawn("/downloads/a\nb"), "/downloads/a b");
+        assert_eq!(drawn("a\r\nb"), "a  b");
+        assert_eq!(drawn("a b"), "a b");
     }
 
     #[test]

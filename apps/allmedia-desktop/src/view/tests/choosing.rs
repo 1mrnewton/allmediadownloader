@@ -709,12 +709,14 @@ fn the_banner_goes_through_all_that_wait(cx: &mut TestAppContext) {
     assert!(screen.banner_has_focus());
     screen.keys("enter");
     // The videos share one, and the list has its own.
-    let (_, names) = screen.until_shared(2);
+    let (shared, names) = screen.until_shared(2);
     assert_eq!(names, ["first", "third"]);
     screen.keys("enter");
     screen.until("the next sheet", |view| {
         let gone_on = !view.list.waits(first) && !view.list.waits(third);
-        gone_on && view.choosing.is_open()
+        // The videos can be on their way before their sheet has closed.
+        let next = view.choosing.sheet();
+        gone_on && next.is_some_and(|sheet| sheet != shared)
     });
     screen.until_sheet("A list");
     screen.keys("escape");

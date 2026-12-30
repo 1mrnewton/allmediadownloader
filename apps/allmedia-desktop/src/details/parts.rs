@@ -1,23 +1,12 @@
 //! The small pieces the tabs are drawn from.
 
-use std::sync::Arc;
-
-use gpui::{
-    AnyElement, App, Div, FocusHandle, FontFeatures, ShapedLine, SharedString, TextRun, Window,
-    canvas, div, prelude::*, px,
-};
+use gpui::{Div, SharedString, div, prelude::*, px};
 
 use crate::{
     format,
-    theme::{KeyboardNav, SP_16, TEXT_FIT_SLACK, TEXT_MD, TextExt, Theme},
-    ui::TooltipExt,
+    theme::{SP_16, TEXT_MD, TextExt, Theme},
+    ui::{Fitted, fitted_line},
 };
-
-/// Names of files and downloads: as the interface, but with the figures as
-/// wide as they are. (§3; this belongs to `theme.rs`.)
-pub(super) fn features_name() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("cv05".into(), 1)]))
-}
 
 /// The one line of a tab that has nothing to show.
 pub(super) fn nothing(text: &'static str, t: &Theme) -> Div {
@@ -33,83 +22,36 @@ pub(super) fn nothing(text: &'static str, t: &Theme) -> Div {
         .child(text)
 }
 
-/// Whether the last move was made with the keyboard.
-pub(super) fn is_keyboard_nav(cx: &App) -> bool {
-    cx.try_global::<KeyboardNav>().is_some_and(|nav| nav.0)
+// ---- a link in a small room -----------------------------------------------------
+
+/// A link on one line, shortened in the middle, and as far as the room asks
+/// for it. What was left out is in the tooltip.
+///
+/// A query and a fragment are never drawn: in a signed link they are longer
+/// than all the rest, and say nothing of what it leads to. In a magnet link
+/// there is nothing else.
+pub(super) fn link_line(id: &'static str, link: SharedString) -> Fitted {
+    let short: SharedString = short_link(&link).into();
+    fitted_line(id, link, short.clone(), move |fits| shorten(&short, fits))
 }
 
-/// Whether the ring of what has this focus is drawn.
-pub(super) fn shows_ring(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
-    focus.is_focused(window) && window.is_window_active() && is_keyboard_nav(cx)
-}
-
-// ---- a link or a path in a small room -------------------------------------------
-
-/// A link or a path on one line, shortened in the middle, and as far as the
-/// room asks for it. What was left out is in the tooltip. It is as wide as
-/// its text, or as the room.
-pub(super) fn short_line(id: &'static str, whole: impl Into<SharedString>) -> Div {
-    let whole = whole.into();
-    let longest = SharedString::from(format::middle(&whole));
-    let takes_room = div()
-        .invisible()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .child(longest);
-    // The text is chosen when the room is known.
-    let drawn = canvas(
-        move |bounds, window, cx| {
-            // Layout rounds sizes, and a text must not be cut for that.
-            let room = bounds.size.width.ceil() * TEXT_FIT_SLACK;
-            let fits = |line: &str| shape(line.to_owned().into(), window).width <= room;
-            let shown = SharedString::from(shorten(&whole, fits));
-            let tip = (shown != whole).then(|| {
-                let mut tip: AnyElement = div().id(id).size_full().tip(whole).into_any_element();
-                tip.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
-                tip
-            });
-            (shape(shown, window), tip)
-        },
-        |bounds, (line, tip), window, cx| {
-            // Failing to draw one glyph is no reason to stop.
-            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
-            if let Some(mut tip) = tip {
-                tip.paint(window, cx);
-            }
-        },
-    );
-    div()
-        .relative()
-        .min_w_0()
-        .child(takes_room)
-        .child(drawn.absolute().inset_0())
-}
-
-/// A line of text in the style in force.
-fn shape(text: SharedString, window: &Window) -> ShapedLine {
-    let style = window.text_style();
-    let run = TextRun {
-        len: text.len(),
-        font: style.font(),
-        color: style.color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let size = style.font_size.to_pixels(window.rem_size());
-    window.text_system().shape_line(text, size, &[run], None)
+fn short_link(link: &str) -> String {
+    if link.starts_with("magnet:") {
+        return link.to_owned();
+    }
+    let end = link.find(['?', '#']).unwrap_or(link.len());
+    format::middle(&link[..end])
 }
 
 /// What stands for the parts that are left out.
 const LEFT_OUT: &str = "…";
 
-/// The text as everywhere in the app, and where that is too long as much of
-/// its end as fits, from a stroke on: the end tells one from another. Of a
-/// magnet link the beginning says more.
-fn shorten(whole: &str, fits: impl Fn(&str) -> bool) -> String {
-    let short = format::middle(whole);
-    if fits(&short) {
-        return short;
+/// A link that is short already, and where that is too long as much of its
+/// end as fits, from a stroke on: the end tells one from another. Of a magnet
+/// link the beginning says more.
+fn shorten(short: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(short) {
+        return short.to_owned();
     }
     // Measuring a line is what costs here, and a link may have thousands of
     // characters. A longer line is a wider one, so the place of the cut is
@@ -128,7 +70,7 @@ fn shorten(whole: &str, fits: impl Fn(&str) -> bool) -> String {
         cuts.get(too_long).map(|&at| end_from(at))
     };
     let is_at_stroke = |at: usize| {
-        short[at..].starts_with(['/', '\\'])
+        short[at..].starts_with('/')
             // The mark of the first cut does not follow that of this one.
             && !short[at + 1..].starts_with(LEFT_OUT)
     };
@@ -148,8 +90,8 @@ mod tests {
 
     use super::*;
 
-    fn line(whole: &str, room: usize) -> String {
-        shorten(whole, |line| line.chars().count() <= room)
+    fn line(link: &str, room: usize) -> String {
+        shorten(&short_link(link), |line| line.chars().count() <= room)
     }
 
     #[test]
@@ -166,12 +108,14 @@ mod tests {
     }
 
     #[test]
-    fn a_path_keeps_its_folder() {
-        let path = "~/Movies/Conference recordings/2026/Keynotes";
-        assert_eq!(line(path, 25), "~/…/2026/Keynotes");
-        assert_eq!(line(path, 16), "…/2026/Keynotes");
-        assert_eq!(line(path, 14), "…/Keynotes");
-        assert_eq!(line(r"D:\Media\Talks\2026\Keynotes", 12), r"…\Keynotes");
+    fn a_signed_link_says_where_it_leads_and_nothing_of_its_signature() {
+        let signed = "https://files.example.org/image.iso?Signature=aB3/x9~Q&Expires=1#t=2";
+        assert_eq!(line(signed, 99), "files.example.org/image.iso");
+        assert_eq!(line(signed, 26), "…/image.iso");
+        assert_eq!(line(signed, 11), "…/image.iso");
+        assert_eq!(line(signed, 6), "…e.iso");
+        assert_eq!(line("https://example.org?key=1", 99), "example.org");
+        assert_eq!(line("https://example.org/#part/2", 99), "example.org/");
     }
 
     #[test]
@@ -187,15 +131,12 @@ mod tests {
         let magnet =
             format!("magnet:?xt=urn:btih:{hash}") + &(0..80).map(tracker).collect::<String>();
         // Without a folder there is no middle to leave out.
-        let signed = format!(
-            "https://files.example.org/file.zip?Signature={}",
-            "aB3/x9~Q".repeat(500)
-        );
-        for link in [magnet, signed] {
+        let long = format!("https://files.example.org/{}", "aB3-x9~Q".repeat(500));
+        for link in [magnet, long] {
             assert!(link.len() > 4000);
             for room in [0, 1, 2, 30, 200, 3000] {
                 let calls = Cell::new(0);
-                let shown = shorten(&link, |line| {
+                let shown = shorten(&short_link(&link), |line| {
                     calls.set(calls.get() + 1);
                     line.chars().count() <= room
                 });
