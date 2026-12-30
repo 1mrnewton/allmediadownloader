@@ -359,9 +359,15 @@ pub(crate) struct Actor {
     done: bool,
 }
 
+/// The most connections to one server. One download may have as many as the
+/// user has set, and all of them go to one server as a rule.
+fn per_host(config: &CoreConfig, preferences: &Preferences) -> usize {
+    usize::from(preferences.connections()).max(config.net.max_connections_per_host)
+}
+
 impl Actor {
     pub(crate) async fn load(
-        mut config: CoreConfig,
+        config: CoreConfig,
         events: broadcast::Sender<CoreEvent>,
     ) -> Result<Self, CoreError> {
         let store = match &config.database {
@@ -369,11 +375,9 @@ impl Actor {
             None => Store::in_memory()?,
         };
         let preferences = Preferences::load(&store, &config).await?;
-        // One download may have as many as the user has set, and all of them
-        // go to one server as a rule.
-        let per_host = &mut config.net.max_connections_per_host;
-        *per_host = usize::from(preferences.connections()).max(*per_host);
         let net = Net::new(&config.net)?;
+        net.limiter()
+            .set_max_per_host(per_host(&config, &preferences));
         let row_facts = RowFacts::new(&config, &net);
         let engine = Engine::new(net.clone());
         let clock = config.timetable.then(|| config.clock.clone());
@@ -702,6 +706,10 @@ impl Actor {
             Field::DownloadsAtOnce => {
                 self.max_active = self.preferences.max_active();
                 self.schedule().await;
+            }
+            Field::Connections => {
+                let per_host = per_host(&self.config, &self.preferences);
+                self.row_facts.net.limiter().set_max_per_host(per_host);
             }
             Field::SaveTo => self.row_facts.disks.look_soon(),
             Field::DefaultQuality => self.media.set_selector(self.preferences.selector()?),

@@ -359,3 +359,56 @@ async fn a_link_can_expire_on_a_server_that_caps_connections() {
     assert_complete(result, &dir, &server.body);
     assert_eq!(link.refreshes(), 1);
 }
+
+/// The number of connections a host gets is changed while they are open.
+#[tokio::test]
+async fn a_running_download_follows_the_connections_a_host_may_have() {
+    let server = serve(ServerConfig::new(16 * MIB)).await;
+    let gate = server.hold("/file.bin", HELD_AT);
+    let dir = TempDir::new("adjusted");
+    let link = Link::new(&server, None);
+    let net = Net::new(&NetConfig {
+        max_connections_per_host: 2,
+        read_timeout: Duration::from_secs(60 * 60),
+        ..NetConfig::default()
+    })
+    .unwrap();
+    let mut request = DownloadRequest::new(link, dir.path("out.bin"));
+    // Sixteen ranges that are not split again: a connection that is closed
+    // because its range became shorter is still counted by the server.
+    request.options.connections = 16;
+    request.options.min_split = MIB as u64;
+    let handle = Engine::new(net.clone()).start(request);
+    soon("two connections", gate.holds(2)).await;
+    until("no more than two", || {
+        server.state.requests_to("/file.bin").len() == 3
+    })
+    .await;
+
+    // Four more, at once: the two that are there are still held.
+    net.limiter().set_max_per_host(6);
+    soon("six connections", gate.holds(6)).await;
+    let state = &server.state;
+    assert_eq!(state.max_active.load(Ordering::SeqCst), 6);
+
+    // Those that are open go on, and three are left when they have ended.
+    net.limiter().set_max_per_host(3);
+    assert_eq!(state.active.load(Ordering::SeqCst), 6);
+    // Slow enough for the next gate to come in time.
+    state.chunk_delay_ms.store(5, Ordering::SeqCst);
+    gate.open();
+    until("no more than three are left", || {
+        state.active.load(Ordering::SeqCst) <= 3
+    })
+    .await;
+    let gate = server.hold("/file.bin", 0);
+    soon("three connections", gate.holds(3)).await;
+    // Time for one too many. The three that are there can't make room.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate.held(), 3);
+    assert!(!handle.is_finished());
+    state.chunk_delay_ms.store(0, Ordering::SeqCst);
+    gate.open();
+    let result = soon("the download", handle.wait()).await;
+    assert_complete(result, &dir, &server.body);
+}
