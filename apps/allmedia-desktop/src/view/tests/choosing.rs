@@ -27,9 +27,6 @@ use crate::{
     theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
 };
 
-/// Far enough apart for two links not to count as added together.
-const APART: Duration = Duration::from_millis(300);
-
 const QUALITIES: [(&str, u32, usize); 3] = [
     ("low", 360, 60_000),
     ("mid", 720, 120_000),
@@ -270,7 +267,6 @@ impl Screen<'_> {
         self.cx
             .write_to_clipboard(ClipboardItem::new_string(link.into()));
         self.keys("secondary-l secondary-v enter");
-        thread::sleep(APART);
         let input = self.read(|view| view.input.clone());
         let end = Instant::now() + PATIENCE;
         while !input.read_with(self.cx, |input, _| input.text().is_empty()) {
@@ -292,9 +288,6 @@ impl Screen<'_> {
     /// Adds links of the site as one command line does. No page is read
     /// before the window knows of all of them. Then all are but the silent.
     pub(super) fn add_together(&mut self, site: &Site, videos: &[&str], silent: &[&'static str]) {
-        self.view.update(self.cx, |view, _| {
-            view.choosing.questions.take_all_together();
-        });
         site.silence(&[""]);
         let link = |video: &&str| {
             // One with a dot is a file.
@@ -790,6 +783,59 @@ fn cancel_takes_away_all_that_a_sheet_opened_for_by_itself(cx: &mut TestAppConte
     screen.until("the list to go", |view| view.list.rows().is_empty());
     // One toast for the two of them, and none for the one.
     assert_eq!(screen.told(), ["Removed 2 downloads."]);
+}
+
+#[gpui::test]
+fn links_added_alone_do_not_share_a_sheet_however_fast(cx: &mut TestAppContext) {
+    let (mut screen, site) = open_site("choose-fast", cx);
+    // Both are in the list before either page has been read.
+    site.silence(&[""]);
+    screen.hand_over("first");
+    screen.hand_over("second");
+    screen.until("two rows", |view| view.list.rows().len() == 2);
+    site.silence(&[]);
+    screen.until_waits("first");
+    screen.until_waits("second");
+    screen.until_some_sheet();
+    let title = screen.sheet_title().expect("a sheet for one video");
+    assert!(["first", "second"].contains(&title.as_str()), "{title}");
+}
+
+#[gpui::test]
+fn the_batch_says_what_was_added_together_and_not_the_time(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_site("choose-batch-number", cx);
+    let mut add = |created_at, batch| {
+        let mut details = JobDetails::default();
+        details.batch = batch;
+        let job = JobView {
+            id: JobId::new(),
+            url: "https://site.test/watch".into(),
+            name: "watch".into(),
+            dest: None,
+            state: JobState::Queued,
+            total: None,
+            downloaded: 0,
+            created_at,
+            details,
+        };
+        screen.change(CoreEvent::Added(job.clone()));
+        job
+    };
+    let together = [add(1000, Some(3)), add(3000, Some(3))];
+    let alone = [add(9000, None), add(9050, None)];
+    let mut is_held_when_read = |mut job: JobView| {
+        job.state = JobState::Paused;
+        job.details.awaiting_choice = true;
+        let id = job.id;
+        screen.change(CoreEvent::Changed(job));
+        screen.read(|view| view.choosing.questions.is_held(id))
+    };
+    let [first, second] = together;
+    assert!(is_held_when_read(first), "the other is still to be read");
+    assert!(!is_held_when_read(second));
+    for job in alone {
+        assert!(!is_held_when_read(job));
+    }
 }
 
 #[gpui::test]
@@ -1903,9 +1949,6 @@ fn links_pasted_together_get_one_quality_and_one_that_is_refused_stays(cx: &mut 
     let site = Site::with(sound_beside_a_stream(&ground.server).into());
     let config = site.config(&ground);
     let mut screen = open_on(ground, config, cx);
-    screen.view.update(screen.cx, |view, _| {
-        view.choosing.questions.take_all_together();
-    });
     let talk = screen.server.url_for("/watch/talk");
     // No page is read before the window knows of all three.
     site.silence(&[""]);

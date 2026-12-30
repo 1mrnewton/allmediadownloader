@@ -16,7 +16,7 @@ use std::{
 
 use allmedia_core::{
     AskQuality, Change, Choice as CoreChoice, CoreError, CoreEvent, CoreHandle, Failure,
-    FailureKind, Inspection, JobId, JobState,
+    FailureKind, Inspection, JobId, JobState, JobView,
 };
 use gpui::{
     App, Context, DismissEvent, Entity, FocusHandle, Focusable, Subscription, Task, Window,
@@ -199,8 +199,9 @@ impl MainView {
     // ---- what the core tells ------------------------------------------------
 
     /// A link was added in this run of the app.
-    pub(super) fn note_added(&mut self, id: JobId, at: i64) {
-        self.choosing.questions.added(id, at);
+    pub(super) fn note_added(&mut self, job: &JobView) {
+        let batch = job.details.batch;
+        self.choosing.questions.added(job.id, batch);
     }
 
     /// A download has changed, or is gone.

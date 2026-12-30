@@ -381,7 +381,7 @@ impl MainView {
                 // What a list becomes was never a link of its own. It bears
                 // the time of the list, and there is nothing to ask about it.
                 if job.details.playlist.is_none() {
-                    self.note_added(job.id, job.created_at);
+                    self.note_added(job);
                 }
                 Some(job.id)
             }
