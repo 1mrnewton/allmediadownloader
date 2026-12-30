@@ -102,6 +102,12 @@ pub(super) fn sentence(
         }
         Some(K::Disk) => match facts.disk {
             Some(DiskProblem::Full { .. }) => place.room.sentence(),
+            // There can be another one in its place.
+            Some(DiskProblem::Away) => about_folder(
+                "The folder ",
+                place.folder,
+                " is gone. Connect its disk, or remove the download to start over.",
+            ),
             // The settings would change nothing for this one.
             _ if place.is_kept => about_folder(
                 "The download stays in ",
@@ -394,6 +400,12 @@ mod tests {
             ),
             (
                 K::Disk,
+                disk(DiskProblem::Away),
+                "The folder ~/Downloads is gone. Connect its disk, or remove the download to \
+                 start over.",
+            ),
+            (
+                K::Disk,
                 disk(DiskProblem::Other),
                 "Can’t write to ~/Downloads. Choose another folder in Settings.",
             ),
@@ -585,6 +597,7 @@ mod tests {
         for problem in [
             DiskProblem::NoPermission,
             DiskProblem::MissingFolder,
+            DiskProblem::Away,
             DiskProblem::Other,
         ] {
             assert!(is_folder(FailureKind::Disk, disk(problem)));
