@@ -436,7 +436,8 @@ async fn the_qualities_inside_the_stream() {
         (FormatKind::VideoOnly, Protocol::Hls)
     );
     assert_eq!((best.width, best.height), (Some(1092), Some(1080)));
-    assert_eq!((best.fps, best.tbr_kbps), (Some(30.0), Some(1402)));
+    // The picture alone: the stream states 1402 with the 128 of its sound.
+    assert_eq!((best.fps, best.tbr_kbps), (Some(30.0), Some(1274)));
     assert_eq!(best.vcodec.as_deref(), Some("avc1.640028"));
     assert_eq!(best.ext, "mp4");
     assert!(best.url.as_str().ends_with("/pl/avc1/1092x1080/one.m3u8"));

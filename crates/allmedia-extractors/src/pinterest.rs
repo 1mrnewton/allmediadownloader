@@ -307,7 +307,7 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
             Item::Video(video) => Extraction::Media(Box::new(media(pin, id, title, page, video))),
             Item::Picture(url) => {
                 let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
-                let name = format!("{title}.{ext}");
+                let name = items::picture_name(&title, id, &ext);
                 Extraction::File(Box::new(FileInfo::new(ID, name, url, page)))
             }
         }),
@@ -1032,6 +1032,14 @@ mod tests {
             panic!("expected a file");
         };
         assert_eq!(file.name, "Sample Pinner on Pinterest.png");
+
+        for (title, name) in [("A boat, of paper.", "A boat, of paper"), ("...", PIN)] {
+            picture["resource_response"]["data"]["title"] = title.into();
+            let Ok(Extraction::File(file)) = from_reply(&picture, PIN) else {
+                panic!("expected a file");
+            };
+            assert_eq!(file.name, format!("{name}.png"));
+        }
     }
 
     #[test]

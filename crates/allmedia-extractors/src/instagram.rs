@@ -451,7 +451,7 @@ impl<'a> Post<'a> {
 
     /// A post that is one picture: an ordinary file, named after the post.
     fn file(&self, picture: Url) -> FileInfo {
-        let name = format!("{}.{}", self.title, picture_ext(&picture));
+        let name = items::picture_name(&self.title, &self.code, &picture_ext(&picture));
         let mut file = FileInfo::new(ID, name, picture, self.page.clone());
         file.http_headers.insert("Referer".into(), self.referer());
         file
@@ -1411,6 +1411,15 @@ mod tests {
         // Found again with a patch: a post with nothing to fetch in it.
         let err = from_json(&media, "CxAmPlE0001", &patches).expect_err("empty");
         assert!(matches!(err, ExtractError::NoMedia(_)), "{err}");
+    }
+
+    #[test]
+    fn a_picture_is_named_after_a_sentence() {
+        let page = PICTURE_PAGE.replace("yellow wall", "yellow wall.");
+        let Extraction::File(file) = read(&page, "CxAmPlE0003").expect("picture") else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Blue door, yellow wall.jpg");
     }
 
     #[test]

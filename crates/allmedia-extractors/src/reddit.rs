@@ -11,7 +11,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::streams;
+use crate::{items, streams};
 
 const ID: &str = "reddit";
 
@@ -436,7 +436,7 @@ impl Post {
         let name = title_from_text(&self.title, TITLE_CHARS).unwrap_or_else(|| self.id.clone());
         Extraction::File(Box::new(FileInfo::new(
             ID,
-            format!("{name}.{ext}"),
+            items::picture_name(&name, &self.id, &ext),
             url,
             self.page.clone(),
         )))
@@ -1193,6 +1193,11 @@ mod tests {
         assert_eq!(info.formats[0].url.path(), "/vid0example2/HLSPlaylist.m3u8");
 
         let Ok(Extraction::File(file)) = embed(&embed_link("https://i.redd.it/pic0.png")) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Otter & friends learn to swim.png");
+        let sentence = embed_link("https://i.redd.it/pic0.png").replace("to swim", "to swim.");
+        let Ok(Extraction::File(file)) = embed(&sentence) else {
             panic!("expected a file");
         };
         assert_eq!(file.name, "Otter & friends learn to swim.png");

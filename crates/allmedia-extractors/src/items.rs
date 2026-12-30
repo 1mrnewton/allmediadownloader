@@ -5,6 +5,8 @@
 //! front or taken out, the download would go on with the neighbour. So an id
 //! is made of the site's own for the media, or else of the path of its file.
 //! One that does change finds nothing, and the download says so.
+//!
+//! And what the file of a post that is one picture is called.
 
 use std::collections::{HashMap, HashSet};
 
@@ -60,6 +62,27 @@ fn file(formats: &[Format], words: fn(&Url) -> String) -> Option<String> {
     formats.iter().map(|format| words(&format.url)).min()
 }
 
+/// The name of the file of a post that is one picture. `id` is there for a
+/// title that a file can't have.
+///
+/// A title can end in a dot or in several, and the extension brings one of its
+/// own. The core has the same rule for what it names after a title, but this
+/// name it takes as it is.
+pub(crate) fn picture_name(title: &str, id: &str, ext: &str) -> String {
+    // After the last dot there can be a mark that only says which way the text
+    // runs. It is not seen, and the core takes it out of a name.
+    let is_edge = |c: char| {
+        let is_mark = matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}')
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        c == '.' || c.is_whitespace() || is_mark
+    };
+    let stem = match title.trim_matches(is_edge) {
+        "" => id,
+        stem => stem,
+    };
+    format!("{stem}.{ext}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +130,24 @@ mod tests {
                 "post-2-https://cdn.example/two.mp4-2",
             ]
         );
+    }
+
+    #[test]
+    fn a_picture_has_one_dot_in_front_of_its_extension() {
+        for (title, want) in [
+            ("Paper boat", "Paper boat.jpg"),
+            ("A paper boat.", "A paper boat.jpg"),
+            ("And then...", "And then.jpg"),
+            ("And then . .", "And then.jpg"),
+            // This one is a character of its own.
+            ("And then…", "And then….jpg"),
+            ("...and then", "and then.jpg"),
+            ("No. 5", "No. 5.jpg"),
+            ("\u{2067}סוף.\u{2069}\u{200F}", "סוף.jpg"),
+            ("...", "1.jpg"),
+            ("", "1.jpg"),
+        ] {
+            assert_eq!(picture_name(title, "1", "jpg"), want, "{title:?}");
+        }
     }
 }

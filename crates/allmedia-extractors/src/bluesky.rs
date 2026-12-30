@@ -10,7 +10,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::streams;
+use crate::{items, streams};
 
 const ID: &str = "bluesky";
 
@@ -298,7 +298,7 @@ fn from_post(
         .collect();
     if let [picture] = pictures.as_slice() {
         let ext = picture_ext(picture, patches);
-        let name = format!("{}.{ext}", post.title());
+        let name = items::picture_name(&post.title(), &post_id(post)?, &ext);
         let file = FileInfo::new(ID, name, picture.clone(), page);
         return Ok(Some(Found::Done(Extraction::File(Box::new(file)))));
     }
@@ -694,6 +694,12 @@ mod tests {
         };
         assert_eq!(file.name, "Sample Author on Bluesky.webp");
         assert!(file.url.path().contains("/feed_fullsize/"));
+
+        thread["thread"]["post"]["record"]["text"] = "Two boats...".into();
+        let Ok(Found::Done(Extraction::File(file))) = parse(&thread) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Two boats.webp");
 
         let none = PatchSet::new();
         for (path, ext) in [("a@jpeg", "jpg"), ("a@png", "png"), ("a", "webp")] {
