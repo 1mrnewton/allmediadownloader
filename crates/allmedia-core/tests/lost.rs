@@ -13,9 +13,11 @@ use std::{
 };
 use std::{path::PathBuf, sync::atomic::Ordering};
 
+#[cfg(target_os = "macos")]
+use allmedia_core::CoreEvent;
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, DiskProblem, FailureFacts, FailureKind,
-    JobId, JobState, JobView,
+    AddRequest, Core, CoreConfig, CoreHandle, DiskProblem, FailureFacts, FailureKind, JobId,
+    JobState, JobView,
 };
 use allmedia_extract::ExtractError;
 use allmedia_testkit::{Server, ServerConfig, serve};
