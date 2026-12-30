@@ -264,6 +264,10 @@ fn one_damaged_cue_of_a_hundred_and_odd_numbers() {
                 "00:00:40,000 00:00:41,000",
                 "00:00:40,000 -- 00:00:41,000",
                 "00:00:40,000 --> ",
+                "x0:00:40,000 --> 00:00:41,000",
+                "O0:00:40,000 --> 00:00:41,000",
+                "\u{fffd}0:00:40,000 --> 00:00:41,000",
+                ":00:40,000 --> 00:00:41,000",
             ] {
                 let mut text = String::new();
                 for cue in 0..100 {
@@ -315,5 +319,38 @@ fn one_damaged_cue_of_a_hundred() {
         assert_eq!(place.at, At::Line(40 * 4 + 2), "{damage}");
         // The cue in front of it has not taken its words.
         assert_eq!(subtitles.track.cues[39].text.words(), "line 39");
+    }
+}
+
+/// Any one sign of the times is replaced, with numbers in the file and without.
+#[test]
+fn a_damaged_byte_anywhere_in_the_times() {
+    let others: Vec<String> = (0..10)
+        .filter(|cue| *cue != 4)
+        .map(|cue| format!("{cue}0000-{cue}1000 line {cue}").replace("00000-0", "0-"))
+        .collect();
+    let damaged = "00:00:40,000 --> 00:00:41,000";
+    for has_numbers in [true, false] {
+        for at in 0..damaged.len() {
+            for damage in ["\u{fffd}", "", "x", " ", "-", ">", ":"] {
+                let mut text = String::new();
+                for cue in 0..10 {
+                    if has_numbers {
+                        text += &format!("{}\n", cue + 1);
+                    }
+                    let mut times = format!("00:00:{cue}0,000 --> 00:00:{cue}1,000");
+                    if cue == 4 {
+                        times.replace_range(at..=at, damage);
+                    }
+                    text += &format!("{times}\nline {cue}\n\n");
+                }
+                let what = format!("{has_numbers}, {at}, {damage:?}");
+                let subtitles = read_srt(&text).unwrap();
+                let mut cues = support::show(&subtitles.track);
+                assert_eq!(cues.len() + subtitles.left_out, 10, "{what}");
+                cues.retain(|cue| !cue.ends_with(" line 4"));
+                assert_eq!(cues, others, "{what}");
+            }
+        }
     }
 }

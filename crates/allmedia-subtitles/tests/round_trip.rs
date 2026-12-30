@@ -99,6 +99,11 @@ fn words_that_are_times() {
         vec![styled("00:00:01,000 00:00:02,000", false, false, None)],
         vec![styled("a\n00:00:01.5 -- 00:00:02\nb", false, true, None)],
         vec![styled("00:00:01,000 --> 00:00:02,000", true, false, None)],
+        vec![styled("at 0:00:01,000 -> 0:00:02", false, false, None)],
+        vec![
+            styled("a\nx0:00:01,000 -", false, false, None),
+            styled("> b", false, true, None),
+        ],
         vec![
             styled("00:00:01,000 ", false, false, None),
             styled("00:00:02", false, true, None),

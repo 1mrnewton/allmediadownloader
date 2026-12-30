@@ -173,8 +173,14 @@ fn plain_number(line: &Line<'_>) -> Option<u64> {
 }
 
 /// Whether a line was meant to have two times, readable or not.
-fn is_like_timing(line: &str) -> bool {
+pub(crate) fn is_like_timing(line: &str) -> bool {
     let line = line.trim_start_matches('\u{feff}').trim_start();
+    let is_whole = |time: Time| time.has_hours && time.has_thousandths;
+    // With an arrow, one whole time on either side is enough. The other may be
+    // damaged from its first character on.
+    if line.contains("->") && has_time(line, is_whole) {
+        return true;
+    }
     line.starts_with(|first: char| first.is_ascii_digit() || first == '-')
         && (line.contains("-->") || has_two_times(line))
 }
@@ -184,13 +190,16 @@ fn is_like_timing(line: &str) -> bool {
 /// have times too, `10:30 - 11:00` or `2:01:39`, but not like this.
 fn has_two_times(line: &str) -> bool {
     let mut rest = line;
-    let begins = clock(&mut rest).is_some_and(|time| time.has_hours && time.has_thousandths);
-    if !begins {
-        return false;
-    }
+    clock(&mut rest).is_some_and(|time| time.has_hours && time.has_thousandths)
+        && has_time(rest, |time| time.has_hours)
+}
+
+/// Whether a time like this is anywhere in a line.
+fn has_time(line: &str, is_wanted: impl Fn(Time) -> bool) -> bool {
+    let mut rest = line;
     while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
         rest = &rest[at..];
-        if clock(&mut { rest }).is_some_and(|time| time.has_hours) {
+        if clock(&mut { rest }).is_some_and(&is_wanted) {
             return true;
         }
         rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -519,6 +528,12 @@ mod tests {
             ("1:23.456 1:24.012", false),
             ("2:01:39 2:02:57", false),
             ("at 00:00:40,000 00:00:41,000", false),
+            ("x0:00:40,000 --> 00:00:41,000", true),
+            (":00:40,000 --> 00:00:41,000", true),
+            ("\u{fffd}0:00:40,000 -> 00:00:41,000", true),
+            ("00:00:40,000 --> x", true),
+            ("at 10:30 --> 11:00", false),
+            ("at 0:10:30 --> 0:11:00", false),
         ] {
             assert_eq!(is_like_timing(line), wanted, "{line}");
         }

@@ -78,9 +78,9 @@ impl Track {
                 .collect();
             // Words that would be read as the times of another cue.
             let words = text.words();
-            let has_arrow = words
-                .lines()
-                .any(|line| line.contains("-->") || srt::timing(line).is_some());
+            let has_arrow = words.lines().any(|line| {
+                line.contains("-->") || srt::timing(line).is_some() || srt::is_like_timing(line)
+            });
             let mut written = String::new();
             for (index, span) in text.spans().iter().enumerate() {
                 if index > 0 && ends_line(&text, index - 1) {
