@@ -15,8 +15,8 @@
 use std::path::Path;
 
 use allmedia_core::{
-    AddRequest, CoreConfig, CoreEvent, DEFAULT_FORMAT, JobProgress, JobState, JobView, LiveFixes,
-    Url,
+    AddRequest, CoreConfig, CoreEvent, DEFAULT_FORMAT, FailureKind, JobProgress, JobState, JobView,
+    LiveFixes, Url,
 };
 
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
     args::GetArgs,
     dest::{Dest, options_key},
     failure::{self, Failed, Left},
-    paths,
+    ffmpeg, paths,
     record::Record,
     session::{Answer, Front, Next, Session},
     several::{Several, unfinished},
@@ -129,6 +129,7 @@ impl Command {
         // Saved work waits for `resume`, so the saved progress is read before
         // anything runs.
         config.resume_on_start = false;
+        config.ffmpeg_folders = paths::ffmpeg();
         if let Some(n) = self.args.connections {
             config.connections = Some(n);
             // The app opens no more than this to one server for all its
@@ -183,6 +184,7 @@ impl Command {
             record: &self.record,
             options: options_key(&self.args.headers, self.format()),
             asked: self.args.format.as_deref(),
+            link: self.request(),
             meter: Meter::new(self.limit()),
             had_data: false,
             had_folder: self.dest.folder().is_dir(),
@@ -219,6 +221,8 @@ struct Run<'a, 'f> {
     options: String,
     /// The format the user asked for, if any.
     asked: Option<&'a str>,
+    /// What this command downloads.
+    link: AddRequest,
     meter: Meter,
     /// Some of the file was there, now or from an earlier run.
     had_data: bool,
@@ -407,7 +411,15 @@ impl Run<'_, '_> {
         // stopped and can't take the partial file away; then the record that
         // names it stays too.
         let keep = failed.keep || !self.session.forget(job.id).await;
-        End::new(keep, Err(failed.stop))
+        let mut stop = failed.stop;
+        if job.details.failure == Some(FailureKind::NeedsFfmpeg) {
+            let advice = ffmpeg::advice(self.link.clone(), self.asked);
+            stop = tokio::select! {
+                advice = advice => stop.with_first(advice),
+                Some(()) = self.session.front.interrupts.recv() => stop.with_first(ffmpeg::HOW),
+            };
+        }
+        End::new(keep, Err(stop))
     }
 
     fn explain(&self, job: &JobView, reason: &str) -> Failed {

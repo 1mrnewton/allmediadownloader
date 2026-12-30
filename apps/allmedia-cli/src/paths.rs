@@ -34,6 +34,13 @@ pub(crate) fn downloads() -> Option<PathBuf> {
     var("ALLMEDIA_DOWNLOAD_DIR")
 }
 
+/// The folder the user set with `ALLMEDIA_FFMPEG_DIR`, if any: the only one to
+/// look for ffmpeg in.
+pub(crate) fn ffmpeg() -> Option<Vec<PathBuf>> {
+    let folder = var("ALLMEDIA_FFMPEG_DIR")?;
+    Some(vec![std::path::absolute(&folder).unwrap_or(folder)])
+}
+
 fn var(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .filter(|v| !v.is_empty())

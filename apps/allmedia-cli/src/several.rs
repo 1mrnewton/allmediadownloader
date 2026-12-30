@@ -17,13 +17,15 @@ use std::{
 };
 
 use allmedia_core::{
-    Ask, Choice, CoreError, CoreEvent, Inspection, JobId, JobProgress, JobState, JobView,
+    Ask, Choice, CoreError, CoreEvent, FailureKind, Inspection, JobId, JobProgress, JobState,
+    JobView,
 };
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
     dest::{Dest, options_key},
     failure::{self, COMES_BACK, Failed, Left},
+    ffmpeg,
     get::{Command, End, downloading, no_sound, of_total, started_over, still_away},
     items::Items,
     log,
@@ -263,7 +265,10 @@ impl<'a, 'f> Several<'a, 'f> {
             match &job.state {
                 JobState::Failed { reason } => {
                     let folder = self.command.dest.folder();
-                    let stop = failure::explain(&job, reason, false, folder, None).stop;
+                    let mut stop = failure::explain(&job, reason, false, folder, None).stop;
+                    if job.details.failure == Some(FailureKind::NeedsFfmpeg) {
+                        stop = stop.with_first(ffmpeg::HOW);
+                    }
                     self.forget([root]).await?;
                     return Ok(Some(self.end(Err(stop))));
                 }
@@ -342,7 +347,13 @@ impl<'a, 'f> Several<'a, 'f> {
                 Ok(()) => {}
                 Err(CoreError::Failed(why)) => {
                     self.forget([job.id]).await?;
-                    return Ok(Some(self.end(Err(Stop::failed(why.message)))));
+                    let stop = match why.kind {
+                        FailureKind::NeedsFfmpeg => {
+                            Stop::failed(ffmpeg::NEEDED).with_next(ffmpeg::HOW)
+                        }
+                        _ => Stop::failed(why.message),
+                    };
+                    return Ok(Some(self.end(Err(stop))));
                 }
                 Err(e) => return Err(e),
             }
@@ -664,6 +675,12 @@ impl<'a, 'f> Several<'a, 'f> {
                     format!("{next}{}", if_missing(&rows, folder))
                 }
             });
+        }
+        // Another format is one for each of the items. So which one would do
+        // is not looked up.
+        let needs = |row: &Row| row.job.details.failure == Some(FailureKind::NeedsFfmpeg);
+        if rows.iter().any(needs) {
+            stop = stop.with_first(ffmpeg::HOW);
         }
         End::new(!is_useless, Err(stop))
     }

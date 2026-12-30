@@ -61,6 +61,15 @@ impl Stop {
         }
     }
 
+    /// The same, with `advice` before what it says there already.
+    pub(crate) fn with_first(self, advice: impl Into<String>) -> Self {
+        let mut next = advice.into();
+        if let Some(rest) = self.words().and_then(|words| words.next.as_deref()) {
+            next = format!("{next}\n{rest}");
+        }
+        self.with_next(next)
+    }
+
     pub(crate) fn code(&self) -> u8 {
         match self {
             Self::Failed(_) => 1,

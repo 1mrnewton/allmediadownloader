@@ -558,6 +558,151 @@ async fn a_picture_and_its_sound_have_one_size_from_the_start() {
     }
 }
 
+/// The codecs of the stream on [`dash_page`], its larger picture first, and
+/// some that only ffmpeg can put into a file.
+const CODECS: [&str; 3] = ["avc1.640032", "avc1.640015", "mp4a.40.2"];
+const ODD: [&str; 3] = ["mp4v.20.9", "mp4v.20.8", "ec-3"];
+
+/// What a command says about a download that needs ffmpeg, before the advice.
+const NEEDS_FFMPEG: &str =
+    "this format needs ffmpeg to become one file, and there is none here that can be used";
+
+/// Runs the command with no other ffmpeg than one in the folder `programs`,
+/// where there is none if the test doesn't put it there.
+fn without_ffmpeg(sandbox: &Sandbox, args: &[&str]) -> Ran {
+    let mut command = sandbox.command(args);
+    command.env("ALLMEDIA_FFMPEG_DIR", sandbox.path("programs"));
+    finish(command.spawn().unwrap())
+}
+
+/// The `-f` that the advice names, with the words behind it.
+fn named(text: &str) -> Option<(&str, &str)> {
+    let (_, way) = text.split_once("Without ffmpeg, -f ")?;
+    way.lines().next()?.split_once(' ')
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_that_needs_ffmpeg_is_refused_with_what_would_do() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("no-ffmpeg");
+    let pieces = || {
+        let asked = FILM.map(|name| server.state.requests_to(&format!("/film/{name}")).len());
+        asked.iter().sum::<usize>()
+    };
+    // Which of the three are odd, the `-f` of the command, the one that is
+    // named instead, and what comes of that: a picture so high, and sound.
+    let whole = "(180p mp4) works.";
+    let sound = "(audio m4a) gets the sound alone.";
+    for (odd, asked, instead, made) in [
+        // Nothing can be had.
+        (&[0, 1, 2][..], None, None, (None, false)),
+        (&[0, 1, 2], Some("dash-2"), None, (None, false)),
+        // The other picture can.
+        (
+            &[0],
+            Some("dash-0"),
+            Some(("dash-1+dash-2", whole)),
+            (Some(180), true),
+        ),
+        (
+            &[0],
+            Some("bv[height>200]+ba"),
+            Some(("dash-1+dash-2", whole)),
+            (Some(180), true),
+        ),
+        // The sound can, and its picture can't.
+        (&[0, 1], None, Some(("dash-2", sound)), (None, true)),
+    ] {
+        change_manifest(&server, |manifest| {
+            let say = |text: String, at: &usize| text.replace(CODECS[*at], ODD[*at]);
+            odd.iter().fold(manifest.to_owned(), say)
+        });
+        let before = pieces();
+        let mut args = vec!["get", &link];
+        args.extend(asked.iter().flat_map(|format| ["-f", format]));
+        let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+        assert!(
+            ran.err.contains(" and run the same command again."),
+            "{}",
+            ran.err
+        );
+        assert_eq!(named(&ran.err), instead, "{}", ran.err);
+        assert_eq!(ran.err.matches("-f ").count(), instead.iter().count());
+        assert!(!ran.err.contains("another format"), "{}", ran.err);
+        assert_eq!(pieces(), before, "nothing is downloaded for that");
+        assert_eq!(sandbox.files(""), [""; 0]);
+
+        if asked.is_none() {
+            // `info` says the same.
+            let info = without_ffmpeg(&sandbox, &["info", &link]).ok().out;
+            let begin = "\nThis format needs ffmpeg to become one file, ";
+            assert!(info.contains(begin), "{info}");
+            assert_eq!(named(&info), instead, "{info}");
+        }
+        let Some((format, _)) = instead else {
+            continue;
+        };
+        without_ffmpeg(&sandbox, &["get", &link, "-f", format]).ok();
+        let files = sandbox.files("");
+        let [file] = files.as_slice() else {
+            panic!("{files:?}");
+        };
+        assert_eq!(tracks_in(&sandbox.path(file)), made);
+        std::fs::remove_file(sandbox.path(file)).unwrap();
+    }
+
+    // As an item of a list it is told with the way to get it.
+    let args = ["get", &link, "--items", "1"];
+    let ran = without_ffmpeg(&sandbox, &args).fails_with("ffmpeg");
+    assert!(ran.err.contains(NEEDS_FFMPEG), "{}", ran.err);
+    assert!(ran.err.contains("\nInstall it with "), "{}", ran.err);
+}
+
+/// Whoever names a sound is not told of a film.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_sound_is_named_for_one_that_needs_ffmpeg() {
+    let (server, link) = dash_page().await;
+    change_manifest(&server, |manifest| {
+        let from = manifest.rfind("<AdaptationSet").unwrap();
+        let to = manifest.find("</Period>").unwrap();
+        let other = manifest[from..to].replace(r#"id="2""#, r#"id="3""#);
+        assert!(other.contains(CODECS[2]), "{other}");
+        let other = other.replace(CODECS[2], ODD[2]);
+        format!("{}{other}{}", &manifest[..to], &manifest[to..])
+    });
+    let sandbox = Sandbox::new("other-sound");
+    let args = ["get", &link, "-f", "dash-3"];
+    let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+    let instead = Some(("dash-2", "(audio m4a) works."));
+    assert_eq!(named(&ran.err), instead, "{}", ran.err);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ffmpeg_that_is_too_old_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (server, link) = dash_page().await;
+    change_manifest(&server, |manifest| {
+        let odd = CODECS.iter().zip(ODD);
+        odd.fold(manifest.to_owned(), |text, (from, to)| {
+            text.replace(from, to)
+        })
+    });
+    let sandbox = Sandbox::new("old-ffmpeg");
+    let program = sandbox.path("programs/ffmpeg");
+    std::fs::create_dir(sandbox.path("programs")).unwrap();
+    let says = "#!/bin/sh\necho 'ffmpeg version 2.8.1 Copyright (c) 2000-2015 the developers'\n";
+    std::fs::write(&program, says).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ran = without_ffmpeg(&sandbox, &["get", &link]).fails_with(NEEDS_FFMPEG);
+    let why = format!(
+        "\n{} can't be used: ffmpeg 2.8.1 is too old. Install it with ",
+        program.display()
+    );
+    assert!(ran.err.contains(&why), "{}", ran.err);
+}
+
 /// Runs `amd get` for the link of [`dash_page`] until everything but the last
 /// piece of the picture is there and that is saved, and kills it.
 async fn kill_part_way(server: &Server, link: &str, sandbox: &Sandbox) {

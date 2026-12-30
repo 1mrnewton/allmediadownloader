@@ -49,6 +49,10 @@ nothing is an option any more, so a link can begin with a dash.
 Without --output or --dir, files are saved in the folder that
 ALLMEDIA_DOWNLOAD_DIR names, else in the current folder.
 
+A few formats need ffmpeg to become one file. It is looked for in the folders
+of PATH and where it is mostly installed, or only in the folder that
+ALLMEDIA_FFMPEG_DIR names.
+
 FORMAT EXAMPLES:
     -f 'b[res<=?720]'           The best single file up to 720p
     -f 'b[ext=webm]/b'          WebM if there is one, else the best

@@ -12,8 +12,9 @@ use std::{
 };
 
 use allmedia_core::{
-    Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind,
-    Inspection, LiveFixes, MediaInfo, Playlist, PlaylistEntry, Protocol, Url,
+    AddRequest, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FailureKind,
+    FileInfo, Format, FormatKind, Inspection, LiveFixes, MediaInfo, Playlist, PlaylistEntry,
+    Protocol, Url,
 };
 use allmedia_extract::ExtractCx;
 use allmedia_net::{Net, NetResponse, header::CONTENT_TYPE};
@@ -22,7 +23,7 @@ use tokio::time::timeout;
 use crate::{
     Result,
     args::InfoArgs,
-    kind,
+    ffmpeg, kind,
     link::{of_site, without_login},
     paths,
     stop::{Stop, interrupts},
@@ -40,6 +41,7 @@ pub(crate) fn config() -> CoreConfig {
     let mut config = CoreConfig::new(PathBuf::new());
     config.timetable = false;
     config.live_fixes = LiveFixes::built_in(&paths::data());
+    config.ffmpeg_folders = paths::ffmpeg();
     config
 }
 
@@ -51,7 +53,7 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     let config = config();
     let net = Net::new(&config.net).map_err(|e| Stop::failed(e.to_string()))?;
     let core = Core::spawn(config).await?;
-    let answer = look_at(&core, net, &url, args.headers);
+    let answer = look_at(&core, net, &url, args.headers.clone());
     let found = tokio::select! {
         found = look.wait_for(&mut screen, answer) => found,
         // Nothing is lost, so there is nothing to say.
@@ -60,24 +62,36 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     // An error means it has stopped already.
     let _ = core.shutdown().await;
     let (found, kind) = found?;
-    describe(&url, found, kind.as_deref())
+    let mut text = describe(&url, &found, kind.as_deref())?;
+    if let Inspection::Media { pick: Err(why), .. } = &found
+        && why.kind == FailureKind::NeedsFfmpeg
+    {
+        let mut link = AddRequest::new(url);
+        link.headers = args.headers;
+        let advice = ffmpeg::advice(link, None);
+        tokio::select! {
+            advice = look.wait_for(&mut screen, advice) => text = format!("{text}{advice}\n"),
+            Some(()) = interrupts.recv() => return Err(Stop::Interrupted),
+        }
+    }
+    Ok(text)
 }
 
 /// The text to print about what was found behind the link.
-fn describe(url: &Url, found: Inspection, kind: Option<&str>) -> Result<String> {
+fn describe(url: &Url, found: &Inspection, kind: Option<&str>) -> Result<String> {
     Ok(match found {
         Inspection::Media { info, pick, .. } => {
-            media(&info, pick.as_ref().map(|p| p.ids.as_slice()))
+            media(info, pick.as_ref().map(|p| p.ids.as_slice()))
         }
-        Inspection::File(file) => site_file(url, &file),
-        Inspection::Playlist(list) => playlist(url, &list),
+        Inspection::File(file) => site_file(url, file),
+        Inspection::Playlist(list) => playlist(url, list),
         Inspection::Plain {
             name,
             size,
             resumable,
             url: last,
             ..
-        } => plain_file(url, &name, size, kind, resumable, &last),
+        } => plain_file(url, name, *size, kind, *resumable, last),
         _ => {
             let why = "this version of amd can't describe what is behind this link";
             return Err(Stop::failed(why));
@@ -194,6 +208,10 @@ fn media(m: &MediaInfo, pick: std::result::Result<&[String], &Failure>) -> Strin
                 out,
                 "* = what the app downloads by default ({DEFAULT_FORMAT})"
             );
+        }
+        // What to do comes behind this.
+        Err(why) if why.kind == FailureKind::NeedsFfmpeg => {
+            let _ = writeln!(out, "{}", ui::sentence(ffmpeg::NEEDED));
         }
         Err(why) => {
             let _ = writeln!(out, "{}", ui::sentence(&why.message));

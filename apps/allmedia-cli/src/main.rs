@@ -10,6 +10,7 @@
 mod args;
 mod dest;
 mod failure;
+mod ffmpeg;
 mod get;
 mod info;
 mod items;

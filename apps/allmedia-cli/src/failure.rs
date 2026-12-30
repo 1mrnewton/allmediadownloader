@@ -16,7 +16,7 @@ use allmedia_core::{CoreError, DiskFull, DiskProblem, FailureKind, JobState, Job
 use allmedia_engine::free_space;
 
 use crate::{
-    paths,
+    ffmpeg, paths,
     stop::Stop,
     ui::{self, Size},
 };
@@ -228,6 +228,8 @@ pub(crate) fn explain(
     }
     let why = match kind {
         Some(FailureKind::Disk) => disk(job, reason, folder),
+        // The core's words are those of the app, whose formats have marks.
+        Some(FailureKind::NeedsFfmpeg) => ffmpeg::NEEDED.to_owned(),
         _ => reason.to_owned(),
     };
     if kind == Some(FailureKind::FileChanged) {
