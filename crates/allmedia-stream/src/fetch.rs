@@ -80,8 +80,8 @@ pub struct FetchOptions {
     /// Asked whether the stream fits on the disk.
     pub room: Option<Arc<dyn Room>>,
     /// What the master playlist says about the stream, in bits per second.
-    /// The size is estimated from it until something is measured. A DASH
-    /// manifest says it by itself.
+    /// The average is better than the peak. The disk is asked for room by it
+    /// before anything is measured. A DASH manifest says it by itself.
     pub bandwidth: Option<u64>,
     /// Decrypts streams under ordinary AES-128 encryption. Without one,
     /// such a stream is refused.

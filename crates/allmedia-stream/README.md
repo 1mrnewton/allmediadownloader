@@ -311,7 +311,8 @@ A failed or cancelled fetch keeps the complete pieces for the next one, and the
 worked out from the playing time: the bytes per second of the pieces whose size
 is known, times the seconds of the others. The size of a piece is known as soon
 as its answer begins. The stated bandwidth (`FetchOptions::bandwidth`, or the
-manifest's) is where that starts, and weighs as much as one piece.
+manifest's) weighs as much as one piece. By itself it is no size, because it is
+most often the peak: `total` is `None` until the size of a segment is known.
 `Progress::estimated` is set until the size of the last piece is known.
 `Sizes` is the same sum for other uses. `bytes` counts everything that has
 arrived, `kept` only what a crash would leave.

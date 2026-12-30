@@ -119,8 +119,9 @@ impl HlsStream {
     }
 
     /// What the master playlist or the site says about this quality, in bits
-    /// per second. The size is estimated from it until something is there to
-    /// measure.
+    /// per second, the average if it is known. The disk is asked for room by it
+    /// until something is there to measure, and the size is estimated with it
+    /// from then on.
     pub fn with_bandwidth(mut self, bits: Option<u64>) -> Self {
         self.bandwidth = bits;
         self
