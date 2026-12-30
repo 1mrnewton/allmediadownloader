@@ -221,18 +221,18 @@ impl Run<'_, '_> {
             // The last run was cut off just before it tidied up.
             Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
             // Also what was out of reach last time: its folder may be back.
-            Some(job) if same && job.state.can_resume() && failure::saved(&job) > 0 => {
+            Some(job) if same && job.state.can_resume() && failure::may_have_some(&job) => {
                 self.session.core.resume(job.id).await?;
-                self.had_data = true;
-                let saved = failure::saved(&job);
-                (job, Some(saved))
+                let saved = Some(failure::saved(&job)).filter(|bytes| *bytes > 0);
+                self.had_data = saved.is_some();
+                (job, saved)
             }
             // Nothing this command can continue, so it starts afresh, with
             // its own options.
             old => {
                 if let Err(e) = self.dest.check_free() {
-                    let nothing = old.is_none_or(|job| failure::saved(&job) == 0);
-                    return Ok(End::new(!nothing, Err(Stop::failed(e))));
+                    let keep = old.is_some_and(|job| failure::may_have_some(&job));
+                    return Ok(End::new(keep, Err(Stop::failed(e))));
                 }
                 if let Some(job) = old {
                     if !same && failure::saved(&job) > 0 && !is_finished(&job) {
@@ -329,7 +329,7 @@ impl Run<'_, '_> {
             // It went away in the middle of the download, and what was
             // downloaded with it.
             _ if left == Left::Nothing && self.had_folder && !self.dest.folder().is_dir() => {
-                let gone = folder_is_gone(self.dest.folder());
+                let gone = failure::away_with_nothing(self.dest.folder());
                 self.session.say(format_args!("Stopped. {gone}"));
             }
             Some(why) if left == Left::There || was_running => self.session.say(format_args!(
@@ -447,16 +447,6 @@ pub(crate) fn no_sound(job: &JobView, asked: Option<&str>) -> Option<String> {
         "Note: this format is the picture alone, so the file will have no sound. \
          If the page has sound, {add} to get both."
     ))
-}
-
-/// What to say when the folder went away in the middle of the download, and
-/// there is nothing in it that the next run could use.
-pub(crate) fn folder_is_gone(folder: &Path) -> String {
-    format!(
-        "The folder {} is gone, and nothing could be kept, so the same command starts over. \
-         If the folder was on a disk, connect that first; if it was deleted, make it again.",
-        folder.display()
-    )
 }
 
 /// Where the core puts the file, or as much of that as is known.

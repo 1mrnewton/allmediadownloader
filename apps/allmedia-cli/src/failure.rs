@@ -35,9 +35,11 @@ pub(crate) enum Left {
     Nothing,
     /// What was saved is there.
     There,
-    /// Something was saved, and its folder isn't there now, or is another one
-    /// ([`gone`]). Nobody can tell whether it was deleted or is on a disk
-    /// that is not connected.
+    /// The folder isn't there now, or is another one ([`gone`]). Nobody can
+    /// tell whether it was deleted or is on a disk that is not connected.
+    /// What was saved is in it. If that is nothing ([`saved`]), there is a
+    /// partial file in it that only the record knows of, and the next run
+    /// takes its place.
     Away,
 }
 
@@ -45,10 +47,13 @@ impl Left {
     /// `folder` is where the file of `job` goes.
     pub(crate) fn of(job: &JobView, folder: &Path) -> Self {
         let is_dir = folder.is_dir();
-        if saved(job) == 0 {
+        if !may_have_some(job) {
             Self::Nothing
         } else if is_dir && has_data(job) {
-            Self::There
+            match saved(job) {
+                0 => Self::Nothing,
+                _ => Self::There,
+            }
         // The core has looked when the download ended. If it was away then,
         // a folder that is there now says nothing about it.
         } else if !is_dir || job.downloaded == 0 {
@@ -57,6 +62,12 @@ impl Left {
             Self::Nothing
         }
     }
+}
+
+/// Whether a stopped job has something in its folder, or may have in one that
+/// is away: see [`Left::Away`]. Its record is all there is to find it by.
+pub(crate) fn may_have_some(job: &JobView) -> bool {
+    job.downloaded > 0 || job.details.out_of_reach.is_some()
 }
 
 /// The bytes a stopped job has, or had when its folder was last there.
@@ -84,6 +95,9 @@ pub(crate) fn gone(folder: &Path) -> String {
 /// What to say of a `job` that is [`Left::Away`] and has ended for another
 /// reason than that.
 pub(crate) fn away(job: &JobView, folder: &Path, unsaved: Option<&str>) -> String {
+    if saved(job) == 0 {
+        return away_with_nothing(folder);
+    }
     let next = was_in_it(job, unsaved);
     match folder.is_dir() {
         false => format!("The folder {} isn't there now. {next}", folder.display()),
@@ -91,9 +105,30 @@ pub(crate) fn away(job: &JobView, folder: &Path, unsaved: Option<&str>) -> Strin
     }
 }
 
+/// What to say when the folder went away in the middle of the download, and
+/// there is nothing in it that the next run could use.
+pub(crate) fn away_with_nothing(folder: &Path) -> String {
+    let (gone, or_made) = match folder.is_dir() {
+        false => (", and nothing", "; if it was deleted, make it again"),
+        true => (". Nothing", ""),
+    };
+    format!(
+        "The {}{gone} could be kept, so the same command starts over. \
+         If the folder was on a disk, connect that first{or_made}.",
+        self::gone(folder)
+    )
+}
+
 /// What becomes of the saved part of `job` when it is [`Left::Away`]. Goes
 /// behind words that name the folder.
 fn was_in_it(job: &JobView, unsaved: Option<&str>) -> String {
+    if saved(job) == 0 {
+        // Nor could it be used, wherever the folder is: a server without
+        // ranges, say.
+        return "What was downloaded went with it, so the same command starts over. \
+                If the folder is on a disk that is not connected, connect that first."
+            .into();
+    }
     let saved = ui::of_total(saved(job), Size::of(job));
     match unsaved {
         None => format!(
@@ -158,16 +193,8 @@ pub(crate) fn explain(
         _ => !folder.is_dir() || left == Left::Away,
     };
     if kind == Some(FailureKind::Disk) && was_there && is_gone {
-        let next = match left {
-            Left::Away => was_in_it(job, unsaved),
-            // Nothing that was downloaded could be used again, wherever the
-            // folder is: a server without ranges, say. The record stays all
-            // the same. It names the partial file, which the next run takes
-            // away.
-            _ => "What was downloaded went with it, so the same command starts over. \
-                  If the folder is on a disk that is not connected, connect that first."
-                .into(),
-        };
+        // Whatever is left: the record names the partial file.
+        let next = was_in_it(job, unsaved);
         return failed(format!("the {}", gone(folder)), Some(next), true);
     }
     let why = match kind {
@@ -479,6 +506,51 @@ mod tests {
         assert_eq!(Left::of(&job, &folder), Left::Nothing);
         fs::remove_dir(&folder).unwrap();
         assert_eq!(Left::of(&job, &folder), Left::Away);
+    }
+
+    #[test]
+    fn a_partial_file_of_no_use_stays_known_while_its_folder_is_away() {
+        let exe = std::env::current_exe().unwrap();
+        let name = format!("amd-no-use-{}", std::process::id());
+        let folder = exe.with_file_name(name);
+        let mut job = away_job(FailureKind::Network);
+        job.dest = Some(folder.join("a.bin"));
+        job.details.out_of_reach = Some(0);
+        let shown = folder.display();
+        let next = |job: &JobView| {
+            let failed = explain(job, "x", true, &folder, None);
+            let words = failed.stop.words().unwrap();
+            (failed.keep, words.next.clone().unwrap())
+        };
+
+        let gone = format!("The folder {shown} is gone, and nothing could be kept, ");
+        let (keep, words) = next(&job);
+        assert!(keep && words.starts_with(&gone), "{words}");
+        // Another one is in its place.
+        std::fs::create_dir_all(&folder).unwrap();
+        let gone = format!(
+            "The folder {shown} is gone, and another one is in its place. Nothing could be kept, "
+        );
+        let (keep, words) = next(&job);
+        assert!(keep && words.starts_with(&gone), "{words}");
+        job.details.failure = Some(FailureKind::Disk);
+        let (keep, words) = next(&job);
+        assert!(
+            keep && words.starts_with("What was downloaded went with it, "),
+            "{words}"
+        );
+        // It is back, and the core can take the file away.
+        std::fs::write(folder.join("a.bin.amdpart"), "x").unwrap();
+        assert_eq!(Left::of(&job, &folder), Left::Nothing);
+        let (keep, words) = next(&job);
+        assert_eq!(
+            (keep, &*words),
+            (
+                false,
+                "Nothing could be kept, so the same command starts over."
+            )
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

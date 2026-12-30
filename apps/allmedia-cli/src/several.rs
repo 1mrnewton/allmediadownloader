@@ -24,7 +24,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::{
     dest::{Dest, options_key},
     failure::{self, COMES_BACK, Failed, Left},
-    get::{Command, End, downloading, folder_is_gone, no_sound, of_total, started_over},
+    get::{Command, End, downloading, no_sound, of_total, started_over},
     items::Items,
     log,
     session::{Answer, Next, Session},
@@ -75,7 +75,9 @@ impl Row {
     /// There is something of it that the next run can use, or was when
     /// `folder` could last be seen.
     fn has_some(&self, folder: &Path) -> bool {
-        self.job.state == JobState::Completed || Left::of(&self.job, folder) != Left::Nothing
+        let has_saved = || failure::saved(&self.job) > 0;
+        self.job.state == JobState::Completed
+            || (has_saved() && Left::of(&self.job, folder) != Left::Nothing)
     }
 
     /// What it left in `folder` was there at its end, and isn't any more.
@@ -545,15 +547,16 @@ impl<'a, 'f> Several<'a, 'f> {
         let has_begun = rows.iter().any(Row::has_begun);
         let mut waiting = Vec::new();
         let mut keep = false;
+        // Partial files of no use, in a folder that was away. The next run
+        // looks for them.
+        let has_files = rows.iter().any(|row| failure::may_have_some(&row.job));
         for row in &rows {
             let item = row.item;
             if row.job.state.is_terminal() {
                 keep |= self.say_end(row).keep;
             // The core hasn't said what became of one that is still running
             // here. The record has it, for the next run.
-            } else if is_running(&row.job.state)
-                || Left::of(&row.job, self.command.dest.folder()) != Left::Nothing
-            {
+            } else if is_running(&row.job.state) || row.has_some(self.command.dest.folder()) {
                 keep = true;
                 let of_total = of_total(&row.job);
                 self.session
@@ -575,7 +578,9 @@ impl<'a, 'f> Several<'a, 'f> {
         let has_some = rows.iter().any(|row| row.has_some(folder));
         let next = match self.session.unsaved() {
             _ if !keep && !has_begun => "Cancelled before anything was downloaded.".to_owned(),
-            _ if is_folder_gone && !has_some => format!("Stopped. {}", folder_is_gone(folder)),
+            _ if is_folder_gone && !has_some => {
+                format!("Stopped. {}", failure::away_with_nothing(folder))
+            }
             _ if !keep => "Stopped. Nothing could be kept, so the next run starts over.".to_owned(),
             Some(why) => {
                 let gone = match is_folder_gone {
@@ -591,7 +596,7 @@ impl<'a, 'f> Several<'a, 'f> {
             }
         };
         self.session.say(next);
-        Ok(End::new(keep, Err(Stop::Interrupted)))
+        Ok(End::new(keep || has_files, Err(Stop::Interrupted)))
     }
 
     /// All are at their end: one line for each, and what that means for the
@@ -642,7 +647,7 @@ impl<'a, 'f> Several<'a, 'f> {
             let has_some = rows.iter().any(|row| row.has_some(folder));
             stop = stop.with_next(match is_folder_gone(&rows, folder) {
                 true if has_some => folder_may_come_back(folder),
-                true => folder_is_gone(folder),
+                true => failure::away_with_nothing(folder),
                 false => {
                     let next = "The same command tries again what failed, and only that.";
                     format!("{next}{}", if_missing(&rows, folder))
@@ -789,7 +794,7 @@ fn if_missing(rows: &[Row], folder: &Path) -> String {
 }
 
 /// What to say when the folder went away, and files that are complete, or
-/// enough of one, with it. Without any see [`folder_is_gone`].
+/// enough of one, with it. Without any see [`failure::away_with_nothing`].
 fn folder_may_come_back(folder: &Path) -> String {
     format!(
         "The {}. {COMES_BACK}, and the same command goes on with what is in it.",
