@@ -1,0 +1,268 @@
+//! What the app does when downloads end, beside showing it in the list: the
+//! notifications of the system (§5.17).
+//!
+//! The view of the main window tells what happens as [`News`], also while
+//! there is no window, and is asked for the words of its rows. Nothing of this
+//! is kept in it. What the system is asked for goes through one [`System`]: the
+//! real one can't be had in a test build ([`system`]).
+//!
+//! The app begins with [`begin`], once it has its window.
+
+mod system;
+
+use std::{collections::HashMap, rc::Rc, time::Duration};
+
+use allmedia_core::{CoreEvent, JobId};
+use allmedia_notify::{Batches, Event, Note, Unavailable};
+use gpui::{App, BorrowAppContext, Entity, Global, SharedString, Subscription, Task};
+
+pub(crate) use self::system::{OfSystem, System};
+use crate::{tray, view::MainView};
+
+/// What the view tells of the downloads, once its list has it. What it finds in
+/// the core's list at a start is no news.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum News {
+    /// A download is complete.
+    Finished(JobId),
+    /// One has failed, and does not wait for the network as far as is known.
+    Failed(JobId),
+}
+
+impl News {
+    /// What an event of the core says by itself, whatever is in the list.
+    pub(crate) fn of(event: &CoreEvent) -> Option<Self> {
+        match event {
+            CoreEvent::Finished { id, .. } => Some(Self::Finished(*id)),
+            _ => None,
+        }
+    }
+}
+
+/// A download that has failed, in the words of its row.
+pub(crate) struct Failure {
+    pub(crate) name: String,
+    pub(crate) reason: String,
+    /// Its server was not there. That may be the network, and then it has not
+    /// failed: see [`HOLD`].
+    pub(crate) may_be_network: bool,
+}
+
+/// So long nothing is said of a download whose server was not there. The core
+/// takes the network to be down once several servers were not there within 90
+/// seconds (`allmedia-core/src/row_facts/network.rs`), and tells only then that
+/// the first of these downloads waits, too, and goes on by itself.
+const HOLD: Duration = Duration::from_secs(90);
+
+/// How often is looked whether the app has become the active one: see
+/// [`wait_for_click`].
+const LOOK: Duration = Duration::from_millis(500);
+
+/// What this needs of the app.
+pub(crate) struct Setup {
+    pub(crate) system: Rc<dyn System>,
+}
+
+struct Notices {
+    setup: Setup,
+    view: Entity<MainView>,
+    /// Whether the main window is in front, where everything is seen.
+    is_in_front: bool,
+    /// Whether anybody is to be told now.
+    tells: bool,
+    /// Which notifications there are, and when.
+    batches: Batches,
+    /// Waits for the end of the batch.
+    batch: Option<Task<()>>,
+    /// Failures that may still turn out to be none.
+    held: HashMap<JobId, Task<()>>,
+    /// Waits for a click on a notification.
+    click: Option<Task<()>>,
+    _heard: [Subscription; 2],
+}
+
+impl Global for Notices {}
+
+/// Does all of this from now on for the downloads in `view`. Called once, after
+/// [`tray::begin`].
+pub(crate) fn begin(setup: Setup, view: &Entity<MainView>, cx: &mut App) {
+    let notices = Notices {
+        setup,
+        is_in_front: tray::is_in_front(cx),
+        tells: true,
+        batches: Batches::new(),
+        batch: None,
+        held: HashMap::new(),
+        click: None,
+        _heard: [
+            cx.subscribe(view, |_, news: &News, cx| hear(news, cx)),
+            // The settings come through the view, too.
+            cx.observe(view, |_, cx| follow(cx)),
+        ],
+        view: view.clone(),
+    };
+    cx.set_global(notices);
+    follow(cx);
+}
+
+fn with<T>(cx: &mut App, f: impl FnOnce(&mut Notices) -> T) -> Option<T> {
+    cx.has_global::<Notices>()
+        .then(|| cx.update_global(|notices: &mut Notices, _| f(notices)))
+}
+
+/// Asks the view, if anybody listens to it.
+fn ask<T>(cx: &App, f: impl FnOnce(&MainView) -> T) -> Option<T> {
+    let notices = cx.try_global::<Notices>()?;
+    Some(f(notices.view.read(cx)))
+}
+
+fn hear(news: &News, cx: &mut App) {
+    match news {
+        News::Finished(id) => {
+            if let Some((name, size)) = ask(cx, |view| view.ended(*id)).flatten() {
+                let size = Some(size);
+                count(Event::Finished { name, size }, cx);
+            }
+        }
+        News::Failed(id) => has_failed(*id, cx),
+    }
+}
+
+/// Goes along with whatever has changed in the view.
+fn follow(cx: &mut App) {
+    let Some(is_wanted) = ask(cx, |view| view.settings().notify) else {
+        return;
+    };
+    let now = cx.background_executor().now();
+    with(cx, |notices| {
+        notices.tells = is_wanted && !notices.is_in_front;
+        // It is all the same to them whether the window shows everything or
+        // nobody wants to be told: nothing is kept for later, and what still
+        // waits is dropped.
+        let in_front = !notices.tells;
+        notices.batches.event(Event::Window { in_front }, now);
+        if in_front {
+            notices.batch = None;
+            notices.held.clear();
+        }
+    });
+}
+
+// ---- notifications ----------------------------------------------------------
+
+/// The main window has come to the front, or has left it.
+pub(crate) fn main_window(is_in_front: bool, cx: &mut App) {
+    with(cx, |notices| notices.is_in_front = is_in_front);
+    follow(cx);
+}
+
+/// Why the system shows no notifications, for the setting. `None` as far as
+/// anybody knows.
+pub(crate) fn why_none(cx: &App) -> Option<SharedString> {
+    let notices = cx.try_global::<Notices>()?;
+    let why = notices.setup.system.answer()?.err()?;
+    Some(match why {
+        Unavailable::NotAllowed => {
+            "The system doesn’t let the app show notifications. You can allow them in its settings."
+        }
+        Unavailable::NoBundle => {
+            "Notifications are only shown when the app runs from its app bundle."
+        }
+        _ => "The system couldn’t show the last notification. The log says why.",
+    }
+    .into())
+}
+
+/// Tells of a download that has failed, but only once it is sure that it does
+/// not wait for the network.
+fn has_failed(id: JobId, cx: &mut App) {
+    // What fails while the window shows it is not told later.
+    if with(cx, |notices| notices.tells) != Some(true) {
+        return;
+    }
+    let failure = ask(cx, |view| view.failure_of(id)).flatten();
+    if failure.is_some_and(|failure| failure.may_be_network) {
+        let wait = cx.background_executor().timer(HOLD);
+        let held = cx.spawn(async move |cx| {
+            wait.await;
+            let _ = cx.update(|cx| {
+                with(cx, |notices| notices.held.remove(&id));
+                tell_failure(id, cx);
+            });
+        });
+        // One that was tried again and has failed once more is held anew.
+        with(cx, |notices| notices.held.insert(id, held));
+    } else {
+        tell_failure(id, cx);
+    }
+}
+
+/// `None` in the view if it is removed, goes on, or waits for the network now.
+fn tell_failure(id: JobId, cx: &mut App) {
+    if let Some(Failure { name, reason, .. }) = ask(cx, |view| view.failure_of(id)).flatten() {
+        count(Event::Failed { name, reason }, cx);
+    }
+}
+
+/// Counts this in the notifications.
+fn count(event: Event, cx: &mut App) {
+    let now = cx.background_executor().now();
+    with(cx, |notices| notices.batches.event(event, now));
+    wait_for_batch(cx);
+}
+
+/// Shows the notification of the batch when that is over.
+fn wait_for_batch(cx: &mut App) {
+    let now = cx.background_executor().now();
+    let due = with(cx, |notices| notices.batches.due()).flatten();
+    let batch = due.map(|due| {
+        let wait = cx
+            .background_executor()
+            .timer(due.saturating_duration_since(now));
+        cx.spawn(async move |cx| {
+            wait.await;
+            let _ = cx.update(|cx| {
+                let now = cx.background_executor().now();
+                if let Some(note) = with(cx, |notices| notices.batches.take(now)).flatten() {
+                    show(note, cx);
+                }
+                wait_for_batch(cx);
+            });
+        })
+    });
+    with(cx, |notices| notices.batch = batch);
+}
+
+fn show(note: Note, cx: &mut App) {
+    with(cx, |notices| notices.setup.system.show(note));
+    wait_for_click(cx);
+}
+
+/// A click on a notification shows the main window. Where the system tells of
+/// it, that is all ([`OfSystem::here`]). macOS tells nobody: a click makes the
+/// app the active one. Whether gpui then hears that the app is opened again, as
+/// it does after a click on the icon in the Dock, is not documented. So as long
+/// as the window is not in front, the app looks whether it has become active.
+fn wait_for_click(cx: &mut App) {
+    let is_active = |cx: &mut App| with(cx, |notices| notices.setup.system.is_active()).flatten();
+    let Some(mut was) = is_active(cx) else {
+        return;
+    };
+    let click = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(LOOK).await;
+            let goes_on = cx.update(|cx| {
+                let is = is_active(cx).unwrap_or_default();
+                let is_opened = is && !std::mem::replace(&mut was, is);
+                if is_opened {
+                    tray::show(cx);
+                }
+                !is_opened && with(cx, |notices| notices.is_in_front) == Some(false)
+            });
+            if !matches!(goes_on, Ok(true)) {
+                return;
+            }
+        }
+    });
+    with(cx, |notices| notices.click = Some(click));
+}

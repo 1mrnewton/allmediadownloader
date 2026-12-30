@@ -97,6 +97,7 @@ fn open_with(row: Row, values: Settings, hidden: Vec<Row>, cx: &mut TestAppConte
         hidden,
         browsers: None,
         cookies: None,
+        no_notifications: None,
         pick_path: Rc::new({
             let (picks, pickers) = (picks.clone(), pickers.clone());
             move |_, _, _| {

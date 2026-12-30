@@ -1,0 +1,141 @@
+//! What the system is asked for when downloads end. The tests put something
+//! else in its place, and can't do otherwise: [`OfSystem`] needs a [`Leave`],
+//! and there is none in a test build.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use allmedia_notify::{Note, Notifier, Shows, Unavailable};
+use gpui::App;
+use tokio::sync::mpsc;
+
+use crate::{APP_ID, APP_NAME, tray};
+
+/// The app, as the notifications name it.
+const APP: allmedia_notify::App = allmedia_notify::App {
+    name: APP_NAME,
+    id: APP_ID,
+};
+
+pub(crate) trait System {
+    /// Shows a notification, without waiting until it is there.
+    fn show(&self, note: Note);
+
+    /// What came of the last notification that the system has answered to.
+    fn answer(&self) -> Option<Result<(), Unavailable>>;
+
+    /// Whether the app is the active one, on a system where that is all that
+    /// a click on a notification does.
+    fn is_active(&self) -> Option<bool>;
+}
+
+/// The leave to ask the real system. Whoever does it holds one.
+///
+/// In a test build this is a type without a value. So nobody can have one, and
+/// what asks for one can't be called: the compiler sees to that, and no test
+/// has to try it.
+#[cfg(not(test))]
+pub(super) struct Leave(());
+#[cfg(test)]
+pub(super) enum Leave {}
+
+impl Leave {
+    #[cfg(not(test))]
+    fn of_this_build() -> Option<Self> {
+        Some(Self(()))
+    }
+
+    #[cfg(test)]
+    fn of_this_build() -> Option<Self> {
+        None
+    }
+}
+
+type Answer = Option<Result<(), Unavailable>>;
+
+/// The system that the app runs on.
+pub(crate) struct OfSystem {
+    notifier: Notifier,
+    answer: Arc<Mutex<Answer>>,
+    _leave: Leave,
+}
+
+impl OfSystem {
+    /// `None` in a test build.
+    pub(crate) fn here(cx: &mut App) -> Option<Self> {
+        let leave = Leave::of_this_build()?;
+        let (clicked, mut clicks) = mpsc::unbounded_channel();
+        // The notification calls from a thread of its own.
+        let shown = allmedia_notify::System::new(APP).on_click(move || {
+            // The app has ended if nobody listens.
+            let _ = clicked.send(());
+        });
+        cx.spawn(async move |cx| {
+            while clicks.recv().await.is_some() {
+                if cx.update(|cx| tray::show(cx).is_some()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        let answer = Arc::<Mutex<Answer>>::default();
+        let notifier = Notifier::start({
+            let answer = answer.clone();
+            move |note| {
+                let shown = shown.show(note);
+                let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
+                *answer = Some(shown.clone());
+                shown
+            }
+        });
+        Some(Self {
+            notifier,
+            answer,
+            _leave: leave,
+        })
+    }
+}
+
+impl System for OfSystem {
+    fn show(&self, note: Note) {
+        self.notifier.show(note);
+    }
+
+    fn answer(&self) -> Option<Result<(), Unavailable>> {
+        self.answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_active(&self) -> Option<bool> {
+        let main = objc2::MainThreadMarker::new()?;
+        Some(objc2_app_kit::NSApplication::sharedApplication(main).isActive())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn is_active(&self) -> Option<bool> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No notification can be shown from here, and nothing else of the real
+    /// system can be done: there is no value of [`Leave`], and `nobody` would not
+    /// compile if there could be one.
+    #[test]
+    fn nobody_can_ask_the_real_system_in_a_test_build() {
+        fn nobody(leave: Leave) -> std::convert::Infallible {
+            match leave {}
+        }
+        fn of_system(system: OfSystem) -> std::convert::Infallible {
+            nobody(system._leave)
+        }
+        let _: [fn(OfSystem) -> std::convert::Infallible; 1] = [of_system];
+        assert!(Leave::of_this_build().is_none());
+        assert_eq!(size_of::<Option<Leave>>(), 0, "`Some` needs no room");
+    }
+}

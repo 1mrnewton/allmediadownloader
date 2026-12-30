@@ -31,6 +31,7 @@ use tracing::{error, warn};
 use crate::{
     APP_ID, browsers,
     cookies::Cookies,
+    notices,
     paths::SaveFolder,
     settings::{
         ChangeId, Facts, Ffmpeg, NO_UPDATES, Options, PickPath, Row, SettingsEvent, SettingsView,
@@ -246,6 +247,7 @@ fn open_anew(keeper: &Entity<Keeper>, row: Option<Row>, cx: &mut App) -> gpui::R
         hidden: WAITING.iter().map(|(row, _)| *row).collect(),
         browsers: Some(this.setup.browsers.clone()),
         cookies: Some(this.setup.cookies.clone()),
+        no_notifications: notices::why_none(cx),
         pick_path: this.setup.pick_path.clone(),
     };
     let window_options = WindowOptions {

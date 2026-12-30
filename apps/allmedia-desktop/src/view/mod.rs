@@ -28,6 +28,7 @@ use crate::{
     format::Day,
     input::{Clip, Submit, TextInput},
     instance::add_each,
+    notices::News,
     paths::{self, SaveFolder},
     refused::Refused,
     settings::{PickPath, system_picker},
@@ -58,6 +59,7 @@ mod messages;
 mod meter;
 mod model;
 mod needs;
+mod news;
 mod pane;
 mod pieces;
 mod quality;
@@ -466,6 +468,7 @@ impl MainView {
         )
         .then(|| self.order());
         let done = self.list.newly_done(&event);
+        let news = News::of(&event);
         let failed = match &event {
             CoreEvent::Changed(job) if self.list.newly_failed(&event).is_some() => Some(job.id),
             _ => None,
@@ -473,8 +476,12 @@ impl MainView {
         if self.list.apply(event) {
             cx.notify();
         }
+        if let Some(news) = news {
+            cx.emit(news);
+        }
         if let Some(id) = failed {
             self.note_failure(id, cx);
+            cx.emit(News::Failed(id));
         }
         if let Some(before) = before {
             let after = self.order();

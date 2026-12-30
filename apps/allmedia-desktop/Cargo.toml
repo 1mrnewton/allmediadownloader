@@ -29,6 +29,9 @@ allmedia-core.workspace = true
 allmedia-ipc = { path = "../../crates/allmedia-ipc" }
 # The log file. By path: only the apps use it.
 allmedia-log = { path = "../../crates/allmedia-log" }
+# Notifications of the system, and what keeps the computer awake while there is
+# work. By path: only this app has them.
+allmedia-notify = { path = "../../crates/allmedia-notify" }
 # The icon and its menu that keep the app within reach while its window is
 # closed. By path: only this app has one.
 allmedia-tray = { path = "../../crates/allmedia-tray" }

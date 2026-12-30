@@ -112,6 +112,7 @@ fn open_with<'a>(
         hidden: Vec::new(),
         browsers: Some(setup),
         cookies: None,
+        no_notifications: None,
         pick_path: Rc::new(|_, _, _| Task::ready(None)),
     };
     let facts = Facts {

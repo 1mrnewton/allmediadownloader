@@ -23,6 +23,7 @@ mod facts;
 mod fresh;
 mod hand_over;
 mod logins;
+mod notices;
 mod offers;
 mod pictures;
 mod settings;

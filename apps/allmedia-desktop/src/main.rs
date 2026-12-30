@@ -14,6 +14,7 @@ mod format;
 mod input;
 mod instance;
 mod log;
+mod notices;
 mod paths;
 mod quit;
 mod refused;
@@ -387,6 +388,10 @@ fn open_main(
     };
     settings_window::begin(setup, now, view.clone(), cx);
     tray::show_icon(cx);
+    if let Some(system) = notices::OfSystem::here(cx) {
+        let system = Rc::new(system);
+        notices::begin(notices::Setup { system }, &view, cx);
+    }
     cx.activate(true);
     if let Some(report) = report {
         let in_browser = Rc::new(|link: &str, cx: &mut App| cx.open_url(link));

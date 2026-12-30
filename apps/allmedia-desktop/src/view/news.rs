@@ -1,0 +1,38 @@
+//! What [`crate::notices`] is told of the downloads, and what it asks about
+//! them.
+
+use allmedia_core::{JobId, Settings};
+use gpui::EventEmitter;
+
+use super::MainView;
+use crate::notices::{Failure, News};
+
+impl EventEmitter<News> for MainView {}
+
+impl MainView {
+    pub(crate) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// The name of a download as the list shows it, and its size.
+    pub(crate) fn ended(&self, id: JobId) -> Option<(String, u64)> {
+        let row = self.list.get(id)?;
+        let size = row.job.total.unwrap_or(row.job.downloaded);
+        Some((row.name().into_owned(), size))
+    }
+
+    /// What there is to say of a download that has failed. `None` if it is
+    /// removed, goes on, or waits for the network.
+    pub(crate) fn failure_of(&self, id: JobId) -> Option<Failure> {
+        let row = self.list.get(id)?;
+        let details = &row.job.details;
+        if details.waits_for_network {
+            return None;
+        }
+        Some(Failure {
+            name: row.name().into_owned(),
+            reason: row.failure_message(&self.surroundings())?,
+            may_be_network: details.facts.unreached.is_some(),
+        })
+    }
+}

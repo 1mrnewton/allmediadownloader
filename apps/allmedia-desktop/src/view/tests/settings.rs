@@ -306,7 +306,9 @@ impl Pane {
     /// Puts the focus into the nav, from where the first Tab is the first row.
     fn click_nav(&mut self, row: Row) {
         let section = match row {
-            Row::Theme | Row::ReduceMotion | Row::WatchClipboard | Row::OnClose => "nav General",
+            Row::Theme | Row::ReduceMotion | Row::OnClose | Row::Notify | Row::WatchClipboard => {
+                "nav General"
+            }
             Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
@@ -588,7 +590,7 @@ impl Desk<'_> {
                 // Links that are copied are offered from here on.
                 assert!(!self.settings().watch_clipboard);
                 let reads = self.screen.cx.update(|_, cx| watch_the_one_of_tests(cx));
-                pane.keys("tab tab tab tab space");
+                pane.keys("tab tab tab tab tab space");
                 self.until_set("the clipboard", |now| now.watch_clipboard);
                 self.screen.copy("https://a.example/a.zip");
                 let end = Instant::now() + PATIENCE;
@@ -609,6 +611,20 @@ impl Desk<'_> {
                     .executor()
                     .advance_clock(Duration::from_secs(60));
                 assert!(before > 0 && reads.get() == before);
+            }
+            Row::Notify => {
+                let system = self.screen.notice();
+                let told = self.screen.finishes("told.zip");
+                self.screen.batch_ends();
+                assert_eq!(system.titles(), ["told.zip"]);
+                pane.keys("tab tab tab tab space");
+                self.until_set("no notifications", |now| !now.notify);
+                let not_told = self.screen.finishes("not-told.zip");
+                self.screen.batch_ends();
+                assert!(system.titles().is_empty());
+                for id in [told, not_told] {
+                    self.screen.change(CoreEvent::Removed(id));
+                }
             }
             Row::Extension => {
                 let lines = |pane: &Pane| {
@@ -810,7 +826,6 @@ impl Desk<'_> {
                 pane.keys("escape");
             }
             Row::Density
-            | Row::Notify
             | Row::WhenDone
             | Row::WhenAllDone
             | Row::LimitUpload
@@ -891,7 +906,7 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         desk.until_set("the theme", |now| now.theme == theme);
         // The nav itself is a stop. Without a limit there is no number.
         for (row, stops) in [
-            (Row::Theme, 5),
+            (Row::Theme, 6),
             (Row::SaveTo, 5),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),

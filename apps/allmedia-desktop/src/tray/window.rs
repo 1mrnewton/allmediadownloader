@@ -22,7 +22,7 @@ use tracing::{error, info};
 
 use super::{Hiding, Keeper, on_icon, with};
 use crate::{
-    main_window,
+    main_window, notices,
     settings::Row,
     settings_window,
     ui::{Toast, ToastKind},
@@ -66,11 +66,24 @@ pub(super) fn watch(window: &mut Window, cx: &mut Context<MainView>) {
     });
     // One that was minimised can come back without us.
     cx.observe_window_activation(window, |_, window, cx| {
-        if window.is_window_active() {
-            cx.defer(came_back);
-        }
+        let is_active = window.is_window_active();
+        cx.defer(move |cx| {
+            if is_active {
+                came_back(cx);
+            }
+            notices::main_window(is_active, cx);
+        });
     })
     .detach();
+}
+
+/// Whether the main window is the one that the user works in.
+pub(crate) fn is_in_front(cx: &mut App) -> bool {
+    let window = with(cx, |keeper| keeper.place.window()).flatten();
+    window.is_some_and(|window| {
+        let is_active = window.update(cx, |_, window, _| window.is_window_active());
+        is_active.unwrap_or_default()
+    })
 }
 
 /// The user closes the main window: it goes and the app goes on, or the app
@@ -152,6 +165,7 @@ fn went_on(place: Place, cx: &mut App) {
         keeper.place = place;
         keeper.notice.went_on();
     });
+    notices::main_window(false, cx);
 }
 
 /// An unseen window, so that the main one is not the last.
