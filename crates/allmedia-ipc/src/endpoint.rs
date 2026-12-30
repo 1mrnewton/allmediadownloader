@@ -1,7 +1,8 @@
 //! Where the processes of one data folder meet.
 
 use std::{
-    fs, io,
+    fs::{self, DirBuilder},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -20,10 +21,30 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Makes the data folder for its owner only, if there is none: what is in
+    /// it says what somebody downloads, and with which logins. The folders
+    /// above it are made as the system makes them. One that is there stays as
+    /// it is, because it can be a folder of the user's.
+    ///
+    /// [`Endpoint::new`] does this too. It is for an app that has to know
+    /// whether there can be a data folder before it asks for anything in it.
+    pub fn make_data_folder(data: &Path) -> io::Result<()> {
+        if let Some(above) = data.parent() {
+            fs::create_dir_all(above)?;
+        }
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(data) {
+            Err(_) if data.is_dir() => Ok(()),
+            made => made,
+        }
+    }
+
     /// The endpoint of the app whose files are in `data`. Makes that folder if
     /// it is missing, so that it has one name however it is written.
     pub fn new(data: &Path) -> Result<Self, Error> {
-        let real = fs::create_dir_all(data).and_then(|()| data.canonicalize());
+        let real = Self::make_data_folder(data).and_then(|()| data.canonicalize());
         let real = real.map_err(io_error("open the data folder"))?;
         let folder = real.join(FOLDER);
         let address = sys::Address::new(&real, &folder, &std::env::temp_dir());
@@ -75,7 +96,35 @@ pub(crate) fn hash(parts: &[&[u8]]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::hash;
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_folder_that_is_made_here_is_for_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let place = std::env::temp_dir().join(format!("amd-ipc-made-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&place);
+        // Made as the system makes a folder.
+        fs::create_dir_all(place.join("control")).unwrap();
+
+        let data = place.join("above").join("data");
+        Endpoint::new(&data).unwrap();
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&place.join("above")), mode(&place.join("control")));
+
+        // The user has let others in, or it was theirs before.
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        Endpoint::new(&data).unwrap();
+        assert_eq!(mode(&data), 0o755);
+
+        // A file has its name.
+        let file = place.join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(Endpoint::make_data_folder(&file).is_err());
+        fs::remove_dir_all(&place).unwrap();
+    }
 
     #[test]
     fn a_hash_is_the_same_in_every_build() {
