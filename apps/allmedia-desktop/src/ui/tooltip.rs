@@ -26,9 +26,17 @@ use crate::theme::{
 
 /// Gives any element with an id a tooltip.
 pub(crate) trait TooltipExt: StatefulInteractiveElement + ParentElement + Sized {
+    /// What a control does.
     fn tip(self, text: impl Into<SharedString>) -> Self {
+        self.tip_in(features_ui(), text)
+    }
+
+    /// The whole of a text of this kind (§3.2): a tooltip looks like the text
+    /// it stands for. A name has `features_name()`, a link or a path has
+    /// `features_data()`.
+    fn tip_in(self, kind: FontFeatures, text: impl Into<SharedString>) -> Self {
         let text = text.into();
-        with_tooltip(self, move || Some((text.clone(), features_ui())))
+        with_tooltip(self, move || Some((text.clone(), kind.clone())))
     }
 }
 impl<E: StatefulInteractiveElement + ParentElement> TooltipExt for E {}
@@ -248,11 +256,14 @@ impl Render for Tooltip {
                     // A tooltip is drawn outside the window's root element,
                     // so it brings the font itself.
                     .font_family(FONT_UI)
-                    .features(features)
+                    .features(features.clone())
                     .text(TEXT_SM)
                     .text_color(t.text_primary)
                     .debug_selector(|| format!("tip {text}"))
-                    .child(fitted(text, TOOLTIP_MAX_LINES, Cut::default())),
+                    .child(
+                        fitted(text, TOOLTIP_MAX_LINES, Cut::default())
+                            .debug_selector(|| format!("tip in {features:?}")),
+                    ),
             );
             Uncovered {
                 child: card.into_any_element(),
@@ -329,9 +340,71 @@ impl Element for Uncovered {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{SharedString, TestAppContext, px};
+    use std::{path::Path, time::Duration};
 
-    use super::{fit, line_count, line_starts, shape, tip_text, with_whole_words};
+    use gpui::{Modifiers, TestAppContext};
+
+    use super::*;
+    use crate::{
+        theme::{features_columns, features_data, features_name},
+        ui::path_line,
+    };
+
+    /// Texts of each kind, one below the other, too long for their room.
+    struct Kinds;
+
+    impl Render for Kinds {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let line = |name: &'static str| {
+                div()
+                    .debug_selector(move || name.into())
+                    .w(px(80.))
+                    .h(px(20.))
+            };
+            let path = Path::new("/a folder/a folder in it/another folder/a-b-c.zip");
+            let name = "a name that is too long for its room";
+            div()
+                .features(features_ui())
+                .child(line("control").child(div().id("control").size_full().tip("Pause")))
+                .child(
+                    line("data").child(
+                        div()
+                            .id("data")
+                            .size_full()
+                            .tip_in(features_data(), "a.example/a-b-c"),
+                    ),
+                )
+                .child(
+                    line("path")
+                        .features(features_columns())
+                        .child(path_line("path", path)),
+                )
+                .child(
+                    line("name")
+                        .features(features_name())
+                        .child(cut_text("name", name, 1)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn a_tooltip_looks_like_the_text_it_stands_for(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (_, cx) = cx.add_window_view(|_, _| Kinds);
+        for (name, kind) in [
+            ("control", features_ui()),
+            ("data", features_data()),
+            ("path", features_columns()),
+            ("name", features_name()),
+        ] {
+            let at = cx.debug_bounds(name).unwrap().center();
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            let tip: &'static str = format!("tip in {kind:?}").leak();
+            assert!(cx.debug_bounds(tip).is_some(), "{name}");
+        }
+    }
 
     #[test]
     fn a_text_is_cut_only_when_it_does_not_fit() {

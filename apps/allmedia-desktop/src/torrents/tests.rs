@@ -1,7 +1,7 @@
 //! The sheet as a person uses it: with keys and a mouse, in a window that is
 //! never on screen.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
@@ -13,7 +13,7 @@ use super::*;
 use crate::{
     theme::{
         ReduceMotion, SCROLLBAR_LANE, SCROLLBAR_THUMB_W, SHEET_WINDOW_MARGIN, SP_8, TABLE_ROW_H,
-        Theme, WINDOW_DEFAULT, WINDOW_MIN,
+        Theme, WINDOW_DEFAULT, WINDOW_MIN, features_data,
     },
     ui::keyboard_root,
 };
@@ -741,6 +741,20 @@ fn what_is_wrong_with_another_folder_is_to_be_read(cx: &mut TestAppContext) {
     sheet.update(|sheet, cx| sheet.set_folder("/elsewhere".into(), there, cx));
     assert_eq!(sheet.message(), None);
     assert_eq!(sheet.row(21), row);
+}
+
+#[gpui::test]
+fn all_of_a_folder_that_was_shortened_is_in_its_tooltip(cx: &mut TestAppContext) {
+    let mut sheet = open(nested(), cx);
+    let folder = "/downloads/conference-recordings/2026/a-b-c";
+    sheet.update(|sheet, cx| sheet.set_folder(folder.into(), None, cx));
+    let at = sheet.bounds("folder").center();
+    sheet.cx.simulate_mouse_move(at, None, Modifiers::default());
+    sheet.cx.executor().advance_clock(Duration::from_secs(1));
+    sheet.cx.run_until_parked();
+    sheet.bounds(format!("tip {folder}").leak());
+    // As a path is drawn, not as a control.
+    sheet.bounds(format!("tip in {:?}", features_data()).leak());
 }
 
 #[gpui::test]

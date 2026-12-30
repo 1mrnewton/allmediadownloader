@@ -17,17 +17,17 @@ use super::{
     words,
 };
 use crate::{
-    format, paths,
+    format,
     theme::{
         BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
-        FILE_COL_SIZE, FeaturesExt, ICON, MS_PANEL_IN, MS_PANEL_OUT, NAME_MIN_W, OneLine,
-        PANEL_RISE, R_LG, ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12,
-        SP_16, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme,
-        features_data, features_name,
+        FILE_COL_SIZE, FeaturesExt, ICON, MS_PANEL_IN, MS_PANEL_OUT, NAME_MIN_W, PANEL_RISE, R_LG,
+        ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12, SP_16, TABLE_ROW_H,
+        TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme, features_data,
+        features_name,
     },
     ui::{
-        Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, Scrollbar, TooltipExt,
-        check_box, cut_text, cycle_focus, focus_keeper, icon, message, panel, row, rows, section,
+        Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, Scrollbar, check_box,
+        cut_text, cycle_focus, focus_keeper, icon, message, panel, path_line, row, rows, section,
         shows_ring, tab_direction,
     },
 };
@@ -774,20 +774,6 @@ impl TorrentSheet {
     }
 
     fn save_to(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let whole = paths::shown(&self.folder);
-        let short = format::middle(&whole);
-        // The tooltip has all of a path that was shortened, by us or by the
-        // edge of its box.
-        let folder = if short == whole {
-            cut_text("folder", whole, 1)
-        } else {
-            div()
-                .id("folder")
-                .min_w_0()
-                .one_line()
-                .child(short)
-                .tip(whole)
-        };
         let change = Button::new("change-folder", "Change…")
             .kind(ButtonKind::Quiet)
             .size(ButtonSize::Small)
@@ -807,10 +793,13 @@ impl TorrentSheet {
                     .child("Save to"),
             )
             .child(
-                folder
+                div()
+                    .debug_selector(|| "folder".into())
+                    .min_w_0()
                     .text(TEXT_MD)
                     .text_color(t.text_secondary)
-                    .features(features_data()),
+                    .features(features_data())
+                    .child(path_line("folder", &self.folder)),
             )
             .child(div().debug_selector(|| "change".into()).child(change))
     }

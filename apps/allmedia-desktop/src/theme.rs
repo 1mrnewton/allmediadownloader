@@ -357,9 +357,15 @@ pub(crate) fn features_ui() -> FontFeatures {
 pub(crate) fn features_name() -> FontFeatures {
     FontFeatures(Arc::new(vec![("cv05".into(), 1)]))
 }
-/// Machine strings (links, paths, hashes): tabular figures and the
-/// disambiguation set with the slashed zero.
+/// Machine strings (links, paths, version numbers, raw error text): the
+/// disambiguation set with the slashed zero. Without the tabular figures as
+/// well, for the hyphens in links and paths.
 pub(crate) fn features_data() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("ss02".into(), 1)]))
+}
+/// Hashes, and machine strings in a column of figures (peer addresses, piece
+/// numbers): the same with tabular figures.
+pub(crate) fn features_columns() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1), ("ss02".into(), 1)]))
 }
 

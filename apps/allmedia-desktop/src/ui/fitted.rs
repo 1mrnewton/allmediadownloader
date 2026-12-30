@@ -165,7 +165,7 @@ impl Element for Fitted {
             let mut tip = div()
                 .id(self.id)
                 .size_full()
-                .tip(self.whole.clone())
+                .tip_in(window.text_style().font_features, self.whole.clone())
                 .into_any_element();
             tip.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
             self.tip = Some(tip);
