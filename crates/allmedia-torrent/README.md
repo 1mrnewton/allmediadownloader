@@ -108,8 +108,8 @@ async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
   behind many torrents, and one throttle can ask several limiters: then the
   smallest limit is what is seen. The session asks for every step of 16 KiB at
   most, so a rate that changes behind the throttle counts from the next step on.
-  What the protocol adds to the files counts as well. Web seeds go through `down` like
-  the peers.
+  What the protocol adds to the files counts as well. Web seeds go through
+  `down` like the peers.
 - **The end.** `stop` closes the connections, writes what has arrived, flushes
   the files and tells the trackers, for which it waits three seconds at most.
   Dropping the `Session` breaks everything off at once. In both cases no task
