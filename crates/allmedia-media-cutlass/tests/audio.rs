@@ -21,7 +21,7 @@ use allmedia_media::{
 use allmedia_media_cutlass::CutlassBackend;
 
 use support::{
-    aac, block_on, fixture, h264, listing, place, read, run, scratch,
+    aac, block_on, fixture, h264, listing, mentions, place, read, run, scratch,
     sound::{Aac, FRAME, Mp3, below, mp3, tones, unframed},
 };
 
@@ -204,6 +204,8 @@ fn an_mp4_becomes_mp3_of_the_same_length_and_sound() {
         sound.m4a(sound.settings(LC), true, &file);
         let output = run(extract(file, vec![aac(Container::M4a)], Container::Mp3)).expect("done");
         is_written(&output, AudioCodec::Mp3, Container::Mp3);
+        // ffmpeg reads what to leave out at the ends under this name alone.
+        assert!(mentions(&output.path, b"LAME"), "{rate} Hz");
         let heard = Mp3::read(&output.path);
         assert_eq!((heard.rate, heard.channels), (rate, channels));
         assert_eq!(heard.samples(), samples, "{rate} Hz, {channels} channels");
