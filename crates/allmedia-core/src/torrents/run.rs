@@ -30,7 +30,7 @@ use allmedia_torrent::{
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    task::AbortHandle,
+    task::{AbortHandle, JoinSet},
     time::{MissedTickBehavior, interval},
 };
 use tracing::{error, warn};
@@ -343,7 +343,7 @@ impl TorrentTask {
                 let _ = reply.send(Ok(()));
             }
         }
-        let files = self.look().await;
+        let files = look(self.files.clone()).await;
         // Nobody writes to the files any more, so there are no more notes.
         drop(ending);
         let _ = flushing.await;
@@ -623,6 +623,15 @@ impl TorrentTask {
             mut limit,
         } = joined;
         let mut watch = Watch::new(self.hub.config().no_peers_after);
+        let mut saver = Saver {
+            kept: self.hub.kept.clone(),
+            id: self.id,
+            files: self.files.clone(),
+            handle: handle.clone(),
+            storage: storage.clone(),
+            saving: JoinSet::new(),
+            again: false,
+        };
         let mut is_complete = false;
         let mut saved = Instant::now();
         let mut tick = ticks();
@@ -653,6 +662,8 @@ impl TorrentTask {
                             break End::Failed(failure);
                         }
                         is_complete = true;
+                        // After a crash nobody has to look at the files.
+                        saver.save();
                         saved = Instant::now();
                     }
                     Err(Error::Stopped) => break End::Stopped,
@@ -674,13 +685,17 @@ impl TorrentTask {
                         watch.look(&handle, &self.shared).await;
                     }
                     if saved.elapsed() >= SAVE {
-                        self.save(&handle, &storage).await;
+                        saver.save();
                         saved = Instant::now();
                     }
                 }
+                Some(whole) = saver.saved() => self.tell(Step::Whole(whole)),
             }
         };
-        if let Ok(state) = handle.stop().await {
+        let state = handle.stop().await;
+        // Or an older state would take the place of the last one.
+        saver.finish().await;
+        if let Ok(state) = state {
             self.hub.kept.keep_resume(self.id, state).await;
         }
         // The last pieces can have come just before it was stopped, or while
@@ -705,32 +720,76 @@ impl TorrentTask {
         let made = blocking(move || disk.create_empty_files()).await?;
         made.map_err(|e| failures::of_storage(&e))?;
         self.shared.set_trouble(None);
-        // After a crash nobody has to look at the files.
-        self.save(handle, storage).await;
         self.tell(Step::Complete(Numbers::of(&handle.stats()), storage.have()));
         Ok(())
     }
+}
 
-    async fn save(&self, handle: &TorrentHandle, storage: &Arc<DiskStorage>) {
-        // Before the state: then that says how they are for good, and any
-        // change after it is the user's.
-        let whole = self.look().await.whole;
-        if let Ok(state) = handle.resume_state().await {
-            keep_state(&self.hub.kept, self.id, state, storage).await;
+/// Which files are there, and which are complete.
+async fn look(files: Option<Files>) -> OnDisk {
+    let Some(files) = files else {
+        return OnDisk::default();
+    };
+    let look = blocking(move || {
+        let have = files.storage.map(|storage| storage.have());
+        place::on_disk(&files.root, files.metainfo.info(), have.as_ref())
+    });
+    look.await.unwrap_or_default()
+}
+
+/// Saves the state of a torrent that goes on, beside the task that goes with
+/// it: the disk is waited for once for each file that was written to, and a
+/// torrent can have thousands. Nobody is to wait for that to hear that it is
+/// complete, or to have other files.
+struct Saver {
+    kept: Kept,
+    id: JobId,
+    files: Option<Files>,
+    handle: TorrentHandle,
+    storage: Arc<DiskStorage>,
+    /// One at most, so that no state takes the place of a newer one. It ends
+    /// with the task of the torrent.
+    saving: JoinSet<Vec<usize>>,
+    /// There is news since that one began.
+    again: bool,
+}
+
+impl Saver {
+    /// Begins to save how things are now, or does so after the save that is
+    /// under way.
+    fn save(&mut self) {
+        if !self.saving.is_empty() {
+            self.again = true;
+            return;
         }
-        self.tell(Step::Whole(whole));
+        let (kept, id, files) = (self.kept.clone(), self.id, self.files.clone());
+        let (handle, storage) = (self.handle.clone(), self.storage.clone());
+        self.saving.spawn(async move {
+            // Before the state: then that says how they are for good, and any
+            // change after it is the user's.
+            let whole = look(files).await.whole;
+            if let Ok(state) = handle.resume_state().await {
+                keep_state(&kept, id, state, &storage).await;
+            }
+            whole
+        });
     }
 
-    /// Which files are there, and which are complete.
-    async fn look(&self) -> OnDisk {
-        let Some(files) = self.files.clone() else {
-            return OnDisk::default();
-        };
-        let look = blocking(move || {
-            let have = files.storage.map(|storage| storage.have());
-            place::on_disk(&files.root, files.metainfo.info(), have.as_ref())
-        });
-        look.await.unwrap_or_default()
+    /// Waits for the end of a save, and gives the files that are complete.
+    /// `None` if there is none under way.
+    async fn saved(&mut self) -> Option<Vec<usize>> {
+        let saved = self.saving.join_next().await?;
+        if std::mem::take(&mut self.again) {
+            self.save();
+        }
+        let crashed = |e| error!(id = %self.id, "saving the state of a torrent crashed: {e}");
+        Some(saved.map_err(crashed).unwrap_or_default())
+    }
+
+    /// Waits until nothing is saved any more. The torrent has stopped, and
+    /// what it said last is still to be kept.
+    async fn finish(mut self) {
+        while self.saving.join_next().await.is_some() {}
     }
 }
 
