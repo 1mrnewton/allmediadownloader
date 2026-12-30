@@ -157,6 +157,7 @@ dependencies = [
  "allmedia-ipc",
  "allmedia-log",
  "allmedia-testkit",
+ "allmedia-torrent",
  "allmedia-tray",
  "gpui",
  "image",

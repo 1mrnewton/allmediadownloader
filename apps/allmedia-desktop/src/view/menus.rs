@@ -21,6 +21,8 @@ use crate::{input, log::OpenLog};
 pub(super) struct Labels {
     /// What Space does to the selection: pause, resume or retry.
     pub(super) toggle: Command,
+    /// What is selected waits for a choice of files, not of a quality.
+    pub(super) choose_files: bool,
     /// Nothing is left to pause: the item resumes all.
     pub(super) resumes_all: bool,
     /// The list has the focus, so its single keys act.
@@ -44,24 +46,34 @@ fn menus(labels: Labels) -> Vec<Menu> {
     };
     // All that a row menu can have, with one about all downloads between them.
     let mut download = Vec::new();
-    for (at, group) in commands::groups(labels.toggle).into_iter().enumerate() {
-        if at == 2 {
+    for group in commands::groups(labels.toggle) {
+        let is_last = group.contains(&Command::Remove);
+        let items = group.into_iter().filter_map(|command| {
+            let name = match command {
+                Command::ChooseQuality if labels.choose_files => commands::CHOOSE_FILES,
+                command => command.label(),
+            };
+            Some(MenuItem::Action {
+                name: name.into(),
+                action: command.action(labels.toggle, labels.in_list)?,
+                os_action: None,
+            })
+        });
+        let items: Vec<_> = items.collect();
+        if items.is_empty() {
+            continue;
+        }
+        if is_last {
             download.push(line());
             download.push(MenuItem::action(
                 pick(labels.resumes_all, "Resume all", "Pause all"),
                 keys::TogglePauseAll,
             ));
         }
-        if at > 0 {
+        if !download.is_empty() {
             download.push(line());
         }
-        download.extend(group.into_iter().filter_map(|command| {
-            Some(MenuItem::Action {
-                name: command.label().into(),
-                action: command.action(labels.toggle, labels.in_list)?,
-                os_action: None,
-            })
-        }));
+        download.extend(items);
     }
     vec![
         menu(
@@ -83,6 +95,7 @@ fn menus(labels: Labels) -> Vec<Menu> {
             vec![
                 MenuItem::action("Add link", keys::FocusLink),
                 MenuItem::action("Add link from clipboard", keys::AddFromClipboard),
+                MenuItem::action("Open torrent file…", keys::OpenTorrentFile),
                 line(),
                 MenuItem::action("Close window", keys::CloseWindow),
             ],
@@ -157,6 +170,7 @@ mod tests {
 
     const REST: Labels = Labels {
         toggle: Command::Pause,
+        choose_files: false,
         resumes_all: false,
         in_list: false,
         has_details: false,
@@ -185,7 +199,10 @@ mod tests {
                 "About All Media Downloader · Settings… · Hide All Media Downloader · \
                  Hide others · Show all · Quit All Media Downloader",
             ),
-            ("File", "Add link · Add link from clipboard · Close window"),
+            (
+                "File",
+                "Add link · Add link from clipboard · Open torrent file… · Close window",
+            ),
             ("Edit", "Undo · Redo · Cut · Copy · Paste · Select all"),
             (
                 "View",
@@ -245,6 +262,11 @@ mod tests {
         });
         assert_eq!(failed[..2], ["Retry", "Start now"]);
         assert_eq!((rest.len(), paused.len()), (failed.len(), failed.len()));
+        let of_files = download(Labels {
+            choose_files: true,
+            ..REST
+        });
+        assert_eq!(of_files[2], "Choose files…");
         let with_details = Labels {
             has_details: true,
             ..REST

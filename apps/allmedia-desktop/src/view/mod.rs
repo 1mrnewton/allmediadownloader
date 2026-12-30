@@ -42,6 +42,7 @@ mod choosing;
 mod commands;
 mod empty;
 mod failures;
+mod files;
 mod header;
 mod history;
 mod keys;
@@ -53,6 +54,7 @@ mod meter;
 mod model;
 mod needs;
 mod pane;
+mod pieces;
 mod quality;
 mod questions;
 mod row;
@@ -94,6 +96,14 @@ pub(crate) struct MainView {
     pick_path: PickPath,
     /// The picker that the banner about the folder has opened.
     picking: Option<Task<()>>,
+    /// Asks them for torrent files, and that while it is open.
+    pick_files: files::PickFiles,
+    picking_files: Option<Task<()>>,
+    /// The files that are dragged over the window, of any kind.
+    dragged: Vec<PathBuf>,
+    /// What a drag of a test has with it: only gpui can put files into one.
+    #[cfg(test)]
+    drags: Option<Vec<PathBuf>>,
     input: Entity<TextInput>,
     /// What the core refused of what was in the field, which is marked for as
     /// long as it holds exactly this.
@@ -112,8 +122,10 @@ pub(crate) struct MainView {
     /// The columns the window has room for; set every render.
     columns: Columns,
     /// The speed of all downloads together, one sample a second, the newest
-    /// last. The core says nothing of uploads.
+    /// last.
     speeds: VecDeque<Sample>,
+    /// The question for the pieces of torrents, until it is answered.
+    asking_pieces: Option<Task<()>>,
     /// The day the rows are read on, which tells how they write a date.
     today: Option<Day>,
     toasts: Entity<Toasts>,
@@ -193,8 +205,9 @@ impl MainView {
     ) -> Self {
         keys::init(cx);
         cx.set_global(KeyboardNav::default());
-        let input =
-            cx.new(|cx| TextInput::new("Paste a link", cx).tab_index(TabPlace::LinkField.index()));
+        let input = cx.new(|cx| {
+            TextInput::new("Paste a link or magnet", cx).tab_index(TabPlace::LinkField.index())
+        });
         let (nav_focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
         let pictures = Pictures::new(SLOT, cx);
         let subscriptions = [
@@ -264,6 +277,11 @@ impl MainView {
             folder,
             pick_path: system_picker(),
             picking: None,
+            pick_files: files::system_picker(),
+            picking_files: None,
+            dragged: Vec::new(),
+            #[cfg(test)]
+            drags: None,
             conditions: Arc::default(),
             has_ffmpeg: false,
             input,
@@ -277,6 +295,7 @@ impl MainView {
             visible: Vec::new(),
             columns: Columns::default(),
             speeds: VecDeque::from(vec![Sample::default(); SPEED_SAMPLES_METER]),
+            asking_pieces: None,
             today: Day::today(),
             toasts: cx.new(|cx| Toasts::new(window, cx)),
             offers: None,
@@ -383,6 +402,7 @@ impl MainView {
         }
         if let CoreEvent::Conditions(now) = &event {
             self.conditions = now.clone();
+            self.renew_space(cx);
             cx.notify();
         }
         let removed = match event {
@@ -479,9 +499,10 @@ impl MainView {
         let now = cx.background_executor().now();
         self.list.second(now, history::now());
         self.refresh_details(cx);
+        self.ask_for_pieces(cx);
         let now = Sample {
             down: self.list.total_speed(),
-            up: 0,
+            up: self.list.total_up_speed(),
         };
         // Skip redraws while everything is idle and the graph is flat.
         let idle = Sample::default();
@@ -548,20 +569,14 @@ impl MainView {
                 if this.adding == typed {
                     this.adding = None;
                 }
-                // Show the new downloads even if a filter hides them.
-                if !refused.as_ref().is_some_and(Refused::is_all)
-                    && this.filter != Filter::All
-                    && this.filter != Filter::Active
-                {
-                    this.set_filter(Filter::All, cx);
-                }
+                this.show_added(refused.as_ref(), cx);
                 // What was typed since then is the next link.
                 let is_there = typed.is_some_and(|typed| this.input.read(cx).text() == typed);
                 match refused {
                     None if is_there => this.input.update(cx, |input, cx| input.reset("", cx)),
                     None => {}
                     Some(refused) if is_there => this.keep_refused(&refused, cx),
-                    Some(refused) => this.complain(refused.toast(), cx),
+                    Some(refused) => this.tell_of_refused(&refused, cx),
                 }
                 cx.notify();
             });
@@ -569,10 +584,27 @@ impl MainView {
         .detach();
     }
 
+    /// Shows the new downloads even if the filter hides them. `refused` are
+    /// those that were not added.
+    fn show_added(&mut self, refused: Option<&Refused>, cx: &mut Context<Self>) {
+        let is_hidden = !matches!(self.filter, Filter::All | Filter::Active);
+        if is_hidden && !refused.is_some_and(Refused::is_all) {
+            self.set_filter(Filter::All, cx);
+        }
+    }
+
     /// Leaves in the link field what was not added of its links, and says why.
     fn keep_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
-        if !refused.is_all() {
-            let left = refused.texts().join(" ");
+        if !refused.same_torrents().is_empty() {
+            // Nothing is left to do about any of them.
+            self.input.update(cx, |input, cx| input.reset("", cx));
+            self.tell_of_refused(refused, cx);
+            return;
+        }
+        let left = refused.texts();
+        let typed = self.input.read(cx).text();
+        if !typed.split_whitespace().eq(left.iter().copied()) {
+            let left = left.join(" ");
             self.input.update(cx, |input, cx| input.reset(left, cx));
         }
         match refused.in_field() {
@@ -752,6 +784,7 @@ impl MainView {
         let offers = self.offers();
         let labels = menus::Labels {
             toggle: offers.toggle,
+            choose_files: offers.choose_files,
             resumes_all: !offers.can_pause_all && offers.can_resume_all,
             in_list: self.list_focus.is_focused(window),
             has_details: self.pane.is_open(),
@@ -830,6 +863,7 @@ impl Render for MainView {
             .children(self.render_row_menu())
             .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
             .children(self.choosing.sheet())
+            .children(self.choosing.torrent_sheet())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
             // Over the scrims of these. A menu is over them wherever it is.
             .child(self.toasts.clone())

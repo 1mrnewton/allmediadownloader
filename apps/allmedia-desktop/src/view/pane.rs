@@ -210,7 +210,7 @@ impl MainView {
             DetailsEvent::CopyLog => self.copy_log(&selected, cx),
             // The pane keeps both.
             DetailsEvent::TabChanged(_) | DetailsEvent::HeightChanged(_) => {}
-            // The core has no download with files to choose from yet.
+            // The tabs of a torrent are still to come.
             DetailsEvent::TickFile { .. } => {}
         }
     }
@@ -309,7 +309,10 @@ fn shown(state: State) -> Shown {
     match state {
         State::Queued => Shown::Queued,
         State::FindingMedia => Shown::FindingMedia,
-        State::ChooseQuality => Shown::Choosing,
+        State::GettingDetails => Shown::GettingDetails,
+        State::ChooseQuality | State::ChooseFiles => Shown::Choosing,
+        State::Checking => Shown::Checking,
+        State::Seeding => Shown::Seeding,
         State::Downloading => Shown::Downloading,
         State::Paused => Shown::Paused,
         State::Finishing => Shown::Finishing,

@@ -169,6 +169,11 @@ impl Dialog {
         cx.notify();
     }
 
+    /// Also once the checkbox is ticked: it is about files that are deleted.
+    fn is_danger(&self) -> bool {
+        self.danger || self.option.as_ref().is_some_and(|(_, on)| *on)
+    }
+
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let option = self.option.as_ref().is_some_and(|(_, on)| *on);
         self.answer(DialogEvent::Confirmed { option }, window, cx);
@@ -206,7 +211,7 @@ impl Dialog {
             "enter" => {
                 cx.stop_propagation();
                 // Held down since before the dialog opened, it is no answer.
-                let meant = !self.danger || self.action.is_focused(window);
+                let meant = !self.is_danger() || self.action.is_focused(window);
                 if meant && !event.is_held {
                     self.confirm(window, cx);
                 }
@@ -231,7 +236,7 @@ impl Dialog {
 impl Render for Dialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
-        let kind = if self.danger {
+        let kind = if self.is_danger() {
             ButtonKind::Danger
         } else {
             ButtonKind::Primary
@@ -448,6 +453,19 @@ mod tests {
         assert_eq!(answers, [DialogEvent::Cancelled]);
         wait_for_the_fade(cx);
         assert!(is_behind_focused(&host, cx));
+    }
+
+    #[gpui::test]
+    fn an_option_that_deletes_files_makes_the_button_red(cx: &mut TestAppContext) {
+        let (host, cx) = open(cx);
+        let dialog = host.read_with(cx, |host, _| host.dialog.clone().unwrap());
+        assert!(!dialog.read_with(cx, |dialog, _| dialog.is_danger()));
+        dialog.update(cx, |dialog, _| {
+            dialog.option = Some(("Also delete the files".into(), false));
+            assert!(!dialog.is_danger());
+            dialog.option = Some(("Also delete the files".into(), true));
+            assert!(dialog.is_danger());
+        });
     }
 
     #[gpui::test]

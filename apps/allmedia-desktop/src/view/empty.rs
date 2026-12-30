@@ -67,7 +67,7 @@ impl MainView {
                     .child(ui::mark_bar(t)),
             )
             .child(heading("No downloads yet", t).mt(px(SP_32)))
-            .child(line(t).child("Paste a link in the field above."))
+            .child(line(t).child(NO_DOWNLOADS))
             .child(
                 line(t)
                     .text(TEXT_SM)
@@ -142,6 +142,9 @@ fn line(t: &Theme) -> Div {
         .text_color(t.text_secondary)
         .text_center()
 }
+
+const NO_DOWNLOADS: &str =
+    "Paste a link in the field above, or drop a torrent file on this window.";
 
 /// The words before and after the folder files are saved to.
 const SAVED_TO: (&str, &str) = ("Files are saved to ", ".");

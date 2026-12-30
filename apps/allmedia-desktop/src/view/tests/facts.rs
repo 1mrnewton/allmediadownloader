@@ -45,7 +45,7 @@ impl Screen<'_> {
         id
     }
 
-    fn set_look(&mut self, look: ThemeChoice) {
+    pub(super) fn set_look(&mut self, look: ThemeChoice) {
         self.cx.update(|window, cx| {
             cx.set_global(look.theme(window.appearance()));
             window.refresh();

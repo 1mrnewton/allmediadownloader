@@ -4,7 +4,8 @@
 //!
 //! Every link is added so that it waits for an answer. Before anybody is
 //! asked, the window looks at what the link led to, and answers by itself
-//! where there is nothing to ask.
+//! where there is nothing to ask. A torrent has a sheet of its own, which is
+//! in `torrent`.
 
 use std::{
     cell::RefCell,
@@ -17,7 +18,7 @@ use std::{
 
 use allmedia_core::{
     AskQuality, Change, Choice as CoreChoice, CoreError, CoreEvent, CoreHandle, Failure,
-    FailureKind, Inspection, JobId, JobState, JobView,
+    FailureKind, Inspection, JobId, JobState, JobView, TorrentInfo,
 };
 use gpui::{
     App, BackgroundExecutor, Context, DismissEvent, Entity, FocusHandle, Focusable, FutureExt as _,
@@ -27,15 +28,20 @@ use tracing::warn;
 
 use super::{
     MainView, keys,
-    model::State,
+    model::{Row, State},
     quality::{self, Refusal, failure},
     questions::{Around, LeadsTo, NotTaken, Opened, Questions, Stage},
 };
 use crate::{
     settings, settings_window,
     sheet::{Choice, Contents, FormatSheet, Message, Offer, Options, Preset, SheetEvent},
+    torrents::TorrentSheet,
     ui::{Toast, ToastKind},
 };
+
+mod torrent;
+
+use torrent::OpenTorrent;
 
 /// How long what a look found is good for a sheet. The core goes by what a
 /// page told for as long, and then reads it again.
@@ -63,7 +69,9 @@ pub(super) struct Choosing {
     /// that does not answer keeps whoever asks waiting, and once is enough.
     found: Found,
     reading: Option<Reading>,
+    /// One of these two is open at a time.
     open: Option<OpenSheet>,
+    torrent: Option<OpenTorrent>,
     /// What had the focus when the first sheet of a round was asked for.
     back: Option<FocusHandle>,
     /// The banner's button. It is gone while a sheet is open.
@@ -71,10 +79,15 @@ pub(super) struct Choosing {
 }
 
 #[derive(Default)]
-struct Found(HashMap<JobId, (Instant, Box<Offer>)>);
+struct Found(HashMap<JobId, (Instant, Offered)>);
+
+enum Offered {
+    Media(Box<Offer>),
+    Torrent(Box<TorrentInfo>),
+}
 
 impl Found {
-    fn note(&mut self, id: JobId, offer: Box<Offer>) {
+    fn note(&mut self, id: JobId, offer: Offered) {
         self.0.insert(id, (Instant::now(), offer));
     }
 
@@ -86,17 +99,31 @@ impl Found {
 
     fn leads_to(&self, id: JobId) -> Option<LeadsTo> {
         let (_, offer) = self.0.get(&id)?;
-        Some(match offer.is_for_several() {
-            true => LeadsTo::List,
-            false => LeadsTo::One,
+        Some(match offer {
+            Offered::Media(offer) if offer.is_for_several() => LeadsTo::List,
+            Offered::Media(_) => LeadsTo::One,
+            Offered::Torrent(_) => LeadsTo::Torrent,
         })
     }
 
     /// What was found for this download. Once: a second sheet for it asks the
     /// core anew.
     fn take(&mut self, id: JobId) -> Option<(JobId, Offer)> {
-        let (_, offer) = self.0.remove(&id)?;
-        Some((id, *offer))
+        match self.0.remove(&id)? {
+            (_, Offered::Media(offer)) => Some((id, *offer)),
+            (_, Offered::Torrent(_)) => None,
+        }
+    }
+
+    /// The same if it is a torrent. Anything else stays.
+    fn take_torrent(&mut self, id: JobId) -> Option<(JobId, TorrentInfo)> {
+        if self.leads_to(id) != Some(LeadsTo::Torrent) {
+            return None;
+        }
+        match self.0.remove(&id)? {
+            (_, Offered::Torrent(info)) => Some((id, *info)),
+            (_, Offered::Media(_)) => None,
+        }
     }
 }
 
@@ -197,18 +224,24 @@ impl Choosing {
             found: Found::default(),
             reading: None,
             open: None,
+            torrent: None,
             back: None,
             banner_button: cx.focus_handle(),
         }
     }
 
-    /// The sheet, for the window to draw over everything else.
+    /// The format sheet, for the window to draw over everything else.
     pub(super) fn sheet(&self) -> Option<Entity<FormatSheet>> {
         self.open.as_ref().map(|open| open.sheet.clone())
     }
 
+    /// The torrent sheet, in the same place.
+    pub(super) fn torrent_sheet(&self) -> Option<Entity<TorrentSheet>> {
+        self.torrent.as_ref().map(|open| open.sheet.clone())
+    }
+
     pub(super) fn is_open(&self) -> bool {
-        self.open.is_some()
+        self.open.is_some() || self.torrent.is_some()
     }
 
     /// Whether the core has yet to say what can be had of the open sheet's
@@ -287,9 +320,7 @@ impl MainView {
             }
         }
         let list = &self.list;
-        self.choosing
-            .questions
-            .catch_up(|id| stage(list.get(id).map(|row| row.state())));
+        self.choosing.questions.catch_up(|id| stage(list.get(id)));
         self.tell_of_stuck();
         self.look_after_sheets(Vec::new(), cx);
     }
@@ -298,12 +329,17 @@ impl MainView {
     fn tell_of_stuck(&mut self) {
         let mut rows = self.list.rows().iter();
         self.choosing.questions.tell_of_stuck(|| {
-            rows.any(|row| matches!(row.state(), State::Downloading | State::Finishing))
+            rows.any(|row| {
+                matches!(
+                    row.state(),
+                    State::Downloading | State::Finishing | State::GettingDetails | State::Checking
+                )
+            })
         });
     }
 
     fn stage_of(&self, id: JobId) -> Stage {
-        stage(self.list.get(id).map(|row| row.state()))
+        stage(self.list.get(id))
     }
 
     /// Opens a sheet for these downloads if one may open by itself, and takes
@@ -367,7 +403,11 @@ impl MainView {
                 match quality::found(found, &this.settings.default_quality) {
                     Ok(quality::Found::Sheet(offer)) => {
                         this.note_media(id, &offer, cx);
-                        this.choosing.found.note(id, offer);
+                        this.choosing.found.note(id, Offered::Media(offer));
+                        this.leave_to_user(id, cx);
+                    }
+                    Ok(quality::Found::Torrent(info)) => {
+                        this.choosing.found.note(id, Offered::Torrent(info));
                         this.leave_to_user(id, cx);
                     }
                     Ok(quality::Found::Take(answer)) => this.take(id, answer, cx),
@@ -452,7 +492,8 @@ impl MainView {
     // ---- opening ------------------------------------------------------------
 
     /// Asks for the quality of those of these downloads that wait for one:
-    /// of the videos in one sheet, and of each list in its own.
+    /// of the videos in one sheet, and of each list in its own. And so for the
+    /// files of each torrent.
     pub(super) fn choose_quality(
         &mut self,
         ids: &[JobId],
@@ -542,7 +583,10 @@ impl MainView {
             match quality::found(found, &self.settings.default_quality) {
                 Ok(quality::Found::Sheet(offer)) => {
                     self.note_media(id, &offer, cx);
-                    self.choosing.found.note(id, offer);
+                    self.choosing.found.note(id, Offered::Media(offer));
+                }
+                Ok(quality::Found::Torrent(info)) => {
+                    self.choosing.found.note(id, Offered::Torrent(info));
                 }
                 Ok(quality::Found::Take(answer)) => self.take(id, answer, cx),
                 Err(e) => self.cannot_ask(id, &e, cx),
@@ -572,6 +616,10 @@ impl MainView {
         let ids = choosing
             .questions
             .share(|id| found.leads_to(id).filter(|_| list.waits(id)));
+        if let Some((id, info)) = ids.first().and_then(|id| found.take_torrent(*id)) {
+            self.open_torrent(id, &info, false, window, cx);
+            return;
+        }
         let links = ids.into_iter().filter_map(|id| found.take(id));
         match About::new(links.collect()) {
             Some((about, offer)) => self.open_sheet(about, offer, window, cx),
@@ -781,12 +829,21 @@ impl MainView {
         if let Some(sheet) = self.choosing.sheet() {
             sheet.update(cx, |sheet, cx| sheet.close(window, cx));
         }
+        if let Some(sheet) = self.choosing.torrent_sheet() {
+            sheet.update(cx, |sheet, cx| sheet.close(window, cx));
+        }
     }
 
     /// The downloads of the open sheet that are no longer there to choose
     /// for. While they are told their quality they go one after another, and
     /// the sheet waits for the last. One that fades out shows what it did.
     fn gone_from_sheet(&self, cx: &App) -> Vec<JobId> {
+        if let Some(open) = &self.choosing.torrent {
+            let is_over = open.is_question()
+                && !open.sheet.read(cx).is_closing()
+                && !self.list.waits(open.id);
+            return is_over.then_some(open.id).into_iter().collect();
+        }
         let open = self.choosing.open.as_ref();
         let Some(open) = open.filter(|open| !open.is_sending && !open.sheet.read(cx).is_closing())
         else {
@@ -802,6 +859,12 @@ impl MainView {
     fn leave_sheet(&mut self, gone: &[JobId], window: &mut Window, cx: &mut Context<Self>) {
         for id in gone {
             self.choosing.questions.leave(*id);
+        }
+        if let Some(open) = &self.choosing.torrent {
+            if gone.contains(&open.id) {
+                self.close_sheet(window, cx);
+            }
+            return;
         }
         let Some(open) = &mut self.choosing.open else {
             return;
@@ -1284,11 +1347,16 @@ fn preset_of(choice: &Choice) -> Option<Preset> {
 }
 
 /// How far a download is, by the state of its row. `None`: it has none.
-fn stage(state: Option<State>) -> Stage {
-    match state {
+fn stage(row: Option<&Row>) -> Stage {
+    if row.is_some_and(Row::is_unopened) {
+        // The core mostly has the answer already.
+        return Stage::Reading;
+    }
+    match row.map(Row::state) {
         Some(State::Queued) => Stage::Queued,
         Some(State::FindingMedia) => Stage::Reading,
-        Some(State::ChooseQuality) => Stage::Waits,
+        Some(State::GettingDetails) => Stage::AskingPeers,
+        Some(State::ChooseQuality | State::ChooseFiles) => Stage::Waits,
         _ => Stage::Settled,
     }
 }

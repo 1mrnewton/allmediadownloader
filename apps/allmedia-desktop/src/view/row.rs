@@ -265,10 +265,15 @@ impl MainView {
     }
 
     /// Retry, "Settings…" while the download needs ffmpeg and there is none,
-    /// or "Choose…" while it waits for its quality.
+    /// "Choose…" while it waits for its quality or its files, or "Show it" if
+    /// its torrent is in another row.
     fn last_button(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Div {
         let id = row.job.id;
+        let same = row.job.details.same_as;
+        let same = same.filter(|_| row.has_failed());
+        let same = same.filter(|same| self.list.get(*same).is_some());
         let (name, button) = match row.action() {
+            _ if same.is_some() => ("show", Button::new("show", "Show it")),
             Some(Action::Choose) => {
                 let button = Button::new("choose", "Choose…");
                 ("choose", button.busy(self.choosing.is_reading(id)))
@@ -286,6 +291,9 @@ impl MainView {
                 cx.stop_propagation();
                 if click.is_keyboard() {
                     window.focus(&this.list_focus);
+                }
+                if let Some(same) = same {
+                    return this.show_row(same, window, cx);
                 }
                 match name {
                     "choose" => return this.choose_quality(&[id], window, cx),
@@ -420,7 +428,10 @@ impl MainView {
             ),
             None => Some(row.facts().join(SEPARATOR))
                 .filter(|facts| !facts.is_empty())
-                .map(|facts| ui::cut_text("facts", format!("{SEPARATOR}{facts}"), 1)),
+                .map(|facts| {
+                    ui::cut_text("facts", format!("{SEPARATOR}{facts}"), 1)
+                        .debug_selector(|| format!("facts {}", row.job.name))
+                }),
         };
         let facts = facts.map(|facts| {
             facts
@@ -447,6 +458,7 @@ impl MainView {
                     .child(mark)
                     .child(
                         div()
+                            .debug_selector(|| format!("word {}", row.job.name))
                             .flex_none()
                             .ml(px(SP_6))
                             .text(TEXT_SM_STRONG)
@@ -722,6 +734,7 @@ fn progress_column(row: &Row, columns: Columns, stage: &Stage, t: &Theme) -> Div
     // Too narrow for both: the percentage stays, and a number is never cut.
     let bytes = bytes.filter(|_| columns.shows_bytes() || percent.is_none());
     two_lines()
+        .debug_selector(|| format!("progress {}", row.job.name))
         .flex_none()
         .w(px(columns.progress_width()))
         .ml(px(SP_16))
@@ -739,6 +752,7 @@ fn progress_column(row: &Row, columns: Columns, stage: &Stage, t: &Theme) -> Div
                 .whitespace_nowrap()
                 .child(
                     div()
+                        .debug_selector(|| format!("percent {}", row.job.name))
                         .flex_1()
                         .text(TEXT_SM_STRONG)
                         .text_color(t.text_secondary)
@@ -746,6 +760,7 @@ fn progress_column(row: &Row, columns: Columns, stage: &Stage, t: &Theme) -> Div
                 )
                 .child(
                     div()
+                        .debug_selector(|| format!("bytes {}", row.job.name))
                         .flex_none()
                         .text(TEXT_SM)
                         .text_color(t.text_tertiary)
@@ -757,6 +772,7 @@ fn progress_column(row: &Row, columns: Columns, stage: &Stage, t: &Theme) -> Div
 fn rate_column(row: &Row, today: Option<Day>, t: &Theme) -> Div {
     let (speed, time) = row.rate_text(today);
     two_lines()
+        .debug_selector(|| format!("rate {}", row.job.name))
         .flex_none()
         .items_end()
         .w(px(COL_RATE_W))
@@ -764,6 +780,7 @@ fn rate_column(row: &Row, today: Option<Day>, t: &Theme) -> Div {
         .whitespace_nowrap()
         .child(
             div()
+                .debug_selector(|| format!("speed {}", row.job.name))
                 .h(px(TEXT_MD.line))
                 .text(TEXT_MD_STRONG)
                 .text_color(t.text_primary)

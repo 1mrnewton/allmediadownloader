@@ -21,6 +21,8 @@ mod facts;
 mod offers;
 mod pictures;
 mod settings;
+mod torrent_rows;
+mod torrents;
 mod tray;
 
 use crate::{
@@ -932,7 +934,7 @@ fn the_field_tells_apart_what_it_can_and_cannot_take(cx: &mut TestAppContext) {
     for (typed, said) in [
         (
             "magnet:?xt=urn:btih:abc",
-            "Magnet links can’t be downloaded yet.",
+            "This link has a mistake in it. Copy it again.",
         ),
         (
             "ftp://files.test/a.zip",
@@ -941,7 +943,7 @@ fn the_field_tells_apart_what_it_can_and_cannot_take(cx: &mut TestAppContext) {
         ("https://", "This link has a mistake in it. Copy it again."),
         (
             "notalink",
-            "This isn’t a link. Links start with http:// or https://",
+            "This isn’t a link. Links start with http://, https:// or magnet:",
         ),
     ] {
         screen.cx.simulate_input(typed);
@@ -973,8 +975,8 @@ fn three_links_and(screen: &Screen, others: &[&str]) -> String {
 fn several_links_are_added_at_once_and_the_refused_ones_stay(cx: &mut TestAppContext) {
     let mut screen = open("field-several", cx);
     screen.show("a.zip", JobState::Paused);
-    let one = "This isn’t a link. Links start with http:// or https://";
-    let two = "2 links weren’t added. Magnet links can’t be downloaded yet.";
+    let one = "This isn’t a link. Links start with http://, https:// or magnet:";
+    let two = "2 links weren’t added. This link has a mistake in it. Copy it again.";
     let magnet = "magnet:?xt=urn:btih:abc";
     let mut rows = 1;
     for (refused, said) in [
@@ -1016,7 +1018,7 @@ fn the_message_under_the_field_fits_the_window(cx: &mut TestAppContext) {
     screen.keys("secondary-v enter");
     screen.until("the refusal", |view| view.not_a_link.is_some());
     let said = "1,200 links weren’t added. This isn’t a link. \
-                Links start with http:// or https://";
+                Links start with http://, https:// or magnet:";
     assert_eq!(screen.refusal().unwrap().1, said);
     let (field, message) = (screen.place("link field"), screen.place("link message"));
     assert!(message.left() == field.left());
@@ -1048,7 +1050,7 @@ fn several_links_are_added_from_the_clipboard_too(cx: &mut TestAppContext) {
         ("", "There’s no link on the clipboard.".to_owned()),
         (
             "word",
-            "The link wasn’t added. This isn’t a link. Links start with http:// or https://"
+            "The link wasn’t added. This isn’t a link. Links start with http://, https:// or magnet:"
                 .to_owned(),
         ),
     ] {
@@ -1093,9 +1095,12 @@ fn a_refused_text_is_told_in_the_same_words_by_all_four_ways(cx: &mut TestAppCon
     for (text, said) in [
         (
             "magnet:?xt=urn:btih:abc",
-            "Magnet links can’t be downloaded yet.",
+            "This link has a mistake in it. Copy it again.",
         ),
-        ("MAGNET:?xt=a", "Magnet links can’t be downloaded yet."),
+        (
+            "MAGNET:?xt=a",
+            "This link has a mistake in it. Copy it again.",
+        ),
         (
             "ftp://bob:hunter2@files.test/a.zip",
             "FTP links can’t be downloaded yet.",
@@ -1116,15 +1121,15 @@ fn a_refused_text_is_told_in_the_same_words_by_all_four_ways(cx: &mut TestAppCon
         // Every part of this one is also in the sentence.
         (
             "link",
-            "This isn’t a link. Links start with http:// or https://",
+            "This isn’t a link. Links start with http://, https:// or magnet:",
         ),
         (
             "not a link",
-            "This isn’t a link. Links start with http:// or https://",
+            "This isn’t a link. Links start with http://, https:// or magnet:",
         ),
         (
             "file:///tmp/a.zip",
-            "This isn’t a link. Links start with http:// or https://",
+            "This isn’t a link. Links start with http://, https:// or magnet:",
         ),
     ] {
         let toast = format!("The link wasn’t added. {said}");
@@ -1192,7 +1197,7 @@ fn links_of_a_second_start_that_are_refused_are_told_in_a_toast(cx: &mut TestApp
     assert!(matches!(second.join().unwrap(), Place::HandedOver));
     assert_eq!(
         screen.told(),
-        ["2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."]
+        ["2 of 3 links weren’t added. 1 of them has a mistake in it."]
     );
     screen.until("the good link", |view| {
         view.list.order(Filter::All).len() == 1
