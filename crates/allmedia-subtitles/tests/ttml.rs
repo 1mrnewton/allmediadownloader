@@ -1,0 +1,223 @@
+//! Reading TTML: how a document says when its cues are shown.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use allmedia_subtitles::{At, ErrorKind, read_ttml};
+use support::check;
+
+/// What every document begins with.
+const ROOT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+    <tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" \
+    xmlns:ttp=\"http://www.w3.org/ns/ttml#parameter\" xml:lang=\"en\"";
+
+fn body(body: &str) -> String {
+    format!("{ROOT}><body>{body}</body></tt>")
+}
+
+#[test]
+fn times() {
+    let cases: &[(&str, &str, &[&str], usize)] = &[
+        (
+            "begin and end, begin and dur, both",
+            "<div><p begin='00:00:01.000' end='00:00:02.500'>a</p>\
+             <p begin='3s' dur='1500ms'>b</p><p begin='5s' dur='9s' end='6s'>c</p></div>",
+            &["1000-2500 a", "3000-4500 b", "5000-6000 c"],
+            0,
+        ),
+        (
+            "nothing around them but the body",
+            "<p begin='1s' end='2s'>a</p>",
+            &["1000-2000 a"],
+            0,
+        ),
+        (
+            "counted from the element around it, and cut where that ends",
+            "<div begin='10s' end='20s'><p begin='1s' end='2s'>a</p><p begin='8s' dur='5s'>b</p>\
+             <p end='3s'>c</p><p>d</p><p begin='11s' end='12s'>x</p></div>",
+            &[
+                "10000-13000 c",
+                "10000-20000 d",
+                "11000-12000 a",
+                "18000-20000 b",
+            ],
+            1,
+        ),
+        (
+            "one after the other",
+            "<div timeContainer='seq' begin='1s'><p dur='1s'>a</p><p dur='2s'>b</p>\
+             <p begin='1s' dur='1s'>c</p></div>",
+            &["1000-2000 a", "2000-4000 b", "5000-6000 c"],
+            0,
+        ),
+        (
+            "spans with times in a cue without",
+            "<p><span begin='1s' end='2s'>a</span> <span begin='2s' end='3s'>b<br/>c</span></p>",
+            &["1000-2000 a", "2000-3000 b/c"],
+            0,
+        ),
+        (
+            "single words of a cue that has its own times",
+            "<p begin='1s' end='4s'><span begin='0s' end='1s'>a</span> <span begin='1s'>b</span></p>",
+            &["1000-4000 a b"],
+            0,
+        ),
+        (
+            "without an end it is not known how long",
+            "<p begin='1s'>x</p><p begin='2s' end='3s'>a</p>",
+            &["2000-3000 a"],
+            1,
+        ),
+        (
+            "times that cannot be read",
+            "<p begin='1s' end='zwei'>x</p><p begin='-1s' end='3s'>x</p>\
+             <div begin='?'><p begin='1s' end='2s'>x</p></div><p begin='2s' end='3s'>a</p>",
+            &["2000-3000 a"],
+            3,
+        ),
+        (
+            "tags that are broken",
+            "<p begin='1s end='2s'>x</p><p begin='2s' end='3s'>a</p>\
+             <p begin='3s' end='4s'>b<p begin='4s' end='5s'><span>c</p></i><p begin=5s end='6s'>d</p>",
+            &["0-6000 d", "2000-3000 a", "3000-4000 b", "4000-5000 c"],
+            1,
+        ),
+    ];
+    for (name, text, cues, left_out) in cases {
+        check(&[(name, &body(text), cues, *left_out)], read_ttml);
+    }
+}
+
+#[test]
+fn frames_and_ticks() {
+    for (root, begin, end, cue) in [
+        ("", "00:00:01:15", "00:00:02:00", "1500-2000 a"),
+        ("ttp:frameRate='25'", "00:00:01:05", "50f", "1200-2000 a"),
+        (
+            "ttp:frameRate='30' ttp:frameRateMultiplier='1000 1001'",
+            "30f",
+            "00:01:00:15",
+            "1001-60501 a",
+        ),
+        (
+            "ttp:tickRate='10000000'",
+            "12345678t",
+            "20000000t",
+            "1235-2000 a",
+        ),
+    ] {
+        let text = format!(
+            "{ROOT} {root}><body><div><p begin='{begin}' end='{end}'>a</p></div></body></tt>"
+        );
+        check(&[(root, &text, &[cue], 0)], read_ttml);
+    }
+}
+
+#[test]
+fn words() {
+    for (name, written, wanted) in [
+        ("spaces and lines", "\n   a\n    b <br/>\n  c  ", "a b/c"),
+        (
+            "kept spaces",
+            "<span xml:space='preserve'>a  b\nc</span>",
+            "a  b/c",
+        ),
+        (
+            "marks",
+            "<span tts:fontStyle='italic'>a</span> <span tts:fontWeight='bold'>b\
+             <span tts:textDecoration='underline'>c</span></span>",
+            "[i|a] [b|b][bu|c]",
+        ),
+        (
+            "marks that are taken back",
+            "<span tts:fontStyle='italic'>a<span tts:fontStyle='normal'>b</span></span>",
+            "[i|a]b",
+        ),
+        (
+            "styles by name",
+            "<span style='it'>a</span><span style='it strong'>b</span>",
+            "[i|a][b|b]",
+        ),
+        (
+            "its own style counts most",
+            "<span style='it' tts:fontStyle='normal'>a</span>",
+            "a",
+        ),
+        (
+            "entities and data",
+            "&lt;i&gt; &amp;amp; R&B <![CDATA[<b>&lt;]]>",
+            "<i> &amp; R&B <b>&lt;",
+        ),
+        (
+            "what is not to be read",
+            "a<metadata>x<br/>y</metadata><!-- z -->b",
+            "ab",
+        ),
+        (
+            "a break with an end tag, or without any",
+            "a<br></br>b<br>c",
+            "a/b/c",
+        ),
+        ("a sign that begins no tag", "1 < 2", "1 < 2"),
+    ] {
+        let text = format!(
+            "{ROOT}><head><metadata><p begin='0s' end='1s'>no</p></metadata><styling>\
+             <style xml:id='it' tts:fontStyle='italic'/>\
+             <style xml:id='strong' style='it' tts:fontWeight='bold' tts:fontStyle='normal'/>\
+             </styling></head><body><p begin='0s' end='1s'>{written}</p></body></tt>"
+        );
+        check(
+            &[(name, &text, &[&format!("0-1000 {wanted}")], 0)],
+            read_ttml,
+        );
+    }
+}
+
+#[test]
+fn other_ways_to_write_the_same() {
+    check(
+        &[
+            (
+                "a prefix, a DOCTYPE and an old namespace",
+                "\u{feff}<?xml version='1.0'?><!DOCTYPE tt [<!ENTITY x 'yyy'>]>\n\
+                 <tt:tt xmlns:tt='http://www.w3.org/2006/10/ttaf1'><tt:body tts:fontStyle='italic'>\
+                 <tt:div><tt:p begin='1s' end='2s'>a<tt:br/>&x;</tt:p></tt:div></tt:body></tt:tt> x",
+                &["1000-2000 [i|a/&x;]"],
+                0,
+            ),
+            (
+                "cut off in the middle",
+                "<tt><body><p begin='1s' end='2s'>a</p><p begin='2s' end='3s'>b",
+                &["1000-2000 a"],
+                1,
+            ),
+            ("an empty document", "<tt/>", &[], 0),
+        ],
+        read_ttml,
+    );
+}
+
+#[test]
+fn what_is_not_ttml() {
+    for text in ["", "WEBVTT", "<html><tt>x</tt></html>", "<!-- <tt> -->"] {
+        let error = read_ttml(text).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotTtml, "{text}");
+    }
+}
+
+#[test]
+fn one_damaged_cue_of_a_hundred() {
+    let mut text = "<tt><body>\n".to_owned();
+    for number in 0..100 {
+        let quote = if number == 40 { "" } else { "'" };
+        text += &format!(
+            "<p begin='{number}s{quote} end='{}s'>line {number}</p>\n",
+            number + 1
+        );
+    }
+    let subtitles = read_ttml(&(text + "</body></tt>")).unwrap();
+    assert_eq!(subtitles.track.cues.len(), 99);
+    assert_eq!(subtitles.left_out, 1);
+    assert_eq!(subtitles.first_left_out.unwrap().at, At::Line(42));
+}
