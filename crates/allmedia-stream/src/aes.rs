@@ -154,7 +154,8 @@ impl Decryptor for Aes128 {
 ///
 /// A fetch passes it on inside
 /// [`PieceError::Decrypt`](crate::PieceError::Decrypt), where a caller can
-/// get it back with `downcast_ref`.
+/// get it back with `downcast_ref`. Only [`Aes128Error::Io`] comes out as
+/// [`StreamError::Io`], like every other fault of the disk.
 ///
 /// Neither the messages nor the `Debug` output hold a link or a byte of a
 /// key.

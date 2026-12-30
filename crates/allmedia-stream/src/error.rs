@@ -247,7 +247,9 @@ pub enum PieceError {
     /// A web page came where a manifest names a whole media file: the link
     /// leads to a folder, or the server shows a page for what is gone.
     WebPage,
-    /// The [`Decryptor`](crate::Decryptor) failed on the piece.
+    /// The [`Decryptor`](crate::Decryptor) failed on the piece. When it was
+    /// the disk that failed [`Aes128`](crate::aes::Aes128), the fetch ends
+    /// with [`StreamError::Io`] instead.
     Decrypt(Box<dyn Error + Send + Sync>),
 }
 

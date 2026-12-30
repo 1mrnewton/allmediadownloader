@@ -684,6 +684,66 @@ async fn a_piece_that_was_cut_off_is_damaged() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// Fails at the disk: with this kind of error, or because something is in the
+/// way of the file that an [`Aes128`] writes.
+#[derive(Debug)]
+struct NoDisk {
+    inner: Aes128,
+    says: Option<std::io::ErrorKind>,
+}
+
+impl Decryptor for NoDisk {
+    fn decrypt<'a>(
+        &'a self,
+        piece: EncryptedPiece<'a>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        if let Some(kind) = self.says {
+            let source = Arc::new(kind.into());
+            let piece = piece.piece;
+            return Box::pin(async move { Err(Aes128Error::Io { piece, source }.into()) });
+        }
+        let mut plain = piece.path.as_os_str().to_owned();
+        plain.push(".plain");
+        std::fs::create_dir(plain).unwrap();
+        self.inner.decrypt(piece)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_that_does_not_take_the_plain_bytes_is_a_fault_of_the_disk() {
+    use std::io::ErrorKind;
+
+    let server = serve(one_key(&segments(1), 0, None, "key.bin")).await;
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    for says in [
+        Some(ErrorKind::StorageFull),
+        Some(ErrorKind::QuotaExceeded),
+        None,
+    ] {
+        let folder = support::folder("aes-no-disk");
+        let options = FetchOptions {
+            decryptor: Some(Arc::new(NoDisk {
+                inner: Aes128::new(support::net(), &request).unwrap(),
+                says,
+            })),
+            ..FetchOptions::default()
+        };
+        let result = fetch(&support::net(), &request, &folder, &options).await;
+        match result {
+            Err(StreamError::Io { path, source }) => {
+                assert_eq!(path, folder.join("seg-000000.ts.part"));
+                if let Some(kind) = says {
+                    assert_eq!(source.kind(), kind);
+                } else {
+                    assert!(source.raw_os_error().is_some(), "{source:?}");
+                }
+            }
+            other => panic!("expected the disk's fault, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_under_drm_is_refused_with_a_decryptor_too() {
     for key in [

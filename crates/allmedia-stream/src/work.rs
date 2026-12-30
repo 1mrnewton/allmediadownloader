@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     error::Error,
     fs as blocking, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -565,7 +565,9 @@ async fn finish(
             sequence: key.sequence,
         };
         let prepared = job.until_halt(decryptor.prepare(encrypted.clone())).await;
-        if let Err(failure) = prepared.and_then(|key| key.map_err(not_decrypted)) {
+        if let Err(failure) =
+            prepared.and_then(|key| key.map_err(|error| not_decrypted(&path, error)))
+        {
             job.keep_whole(index, file, counted, disk).await;
             return Err(failure);
         }
@@ -582,7 +584,7 @@ async fn finish(
             job.keep_whole(index, file, counted, disk).await;
             return Err(Failure::Stop(StreamError::Cancelled));
         }
-        decrypted?.map_err(not_decrypted)?;
+        decrypted?.map_err(|error| not_decrypted(&path, error))?;
         let there = tokio::fs::metadata(file.path()).await;
         size = there.map_err(failed)?.len();
     }
@@ -607,14 +609,19 @@ async fn finish(
         .map_err(failed)
 }
 
-/// A key that did not come for a reason that may pass is asked for again.
-fn not_decrypted(error: Box<dyn Error + Send + Sync>) -> Failure {
-    let may_pass = (error.downcast_ref::<Aes128Error>()).is_some_and(Aes128Error::may_pass);
-    let cause = PieceError::Decrypt(error);
-    if may_pass {
-        Failure::Retry(cause)
-    } else {
-        Failure::Final(cause)
+/// A key that did not come for a reason that may pass is asked for again. A
+/// disk that did not take the plain bytes of the piece at `path` is a fault of
+/// the disk, as it is when the piece itself is written.
+fn not_decrypted(path: &Path, error: Box<dyn Error + Send + Sync>) -> Failure {
+    match error.downcast::<Aes128Error>().map(|error| *error) {
+        Ok(Aes128Error::Io { source, .. }) => {
+            let source = Arc::try_unwrap(source)
+                .unwrap_or_else(|shared| io::Error::new(shared.kind(), shared));
+            Failure::Stop(StreamError::io(path, source))
+        }
+        Ok(error) if error.may_pass() => Failure::Retry(PieceError::Decrypt(error.into())),
+        Ok(error) => Failure::Final(PieceError::Decrypt(error.into())),
+        Err(error) => Failure::Final(PieceError::Decrypt(error)),
     }
 }
 
