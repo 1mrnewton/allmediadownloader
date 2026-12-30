@@ -37,8 +37,13 @@ const MOST_SEEDS: usize = 32;
 const MOST_LOADING: usize = 4;
 
 /// Whoever sends less than this in the time of [`Timing::request`] makes room
-/// for others that wait for one of those places.
+/// for others that have nothing to do.
 const LEAST: u64 = 64 * 1024;
+
+/// So often in a row it goes as soon as that is found out. From then on it
+/// gets twice as long each further time, so that also one that is always so
+/// slow gets a piece done, however many others there are.
+const SHORT_TURNS: u32 = 3;
 
 /// After so many bad pieces a web seed is not asked again.
 const MOST_BAD: u32 = 3;
@@ -199,21 +204,28 @@ struct Load {
     run: Run,
     since: Duration,
     bytes: u64,
-    pace: Pace,
     /// A request is under way.
     is_asking: bool,
     task: Option<AbortHandle>,
 }
 
-/// Whether a server sends enough to keep its place. Time is cut into
+/// Whether a server sends enough to keep what it has. Time is cut into
 /// stretches, or one that was fast at first could rest on that.
+///
+/// They go on from one load to the next. If each load began a new one, those
+/// that take a piece from one another would never come to an end of theirs.
 #[derive(Debug, Default)]
 struct Pace {
     /// What has come in this stretch, and the time it took.
     bytes: u64,
     waited: Duration,
-    /// How the last one was.
+    /// The last one was slow, and it was in this load.
     is_slow: bool,
+    /// So many were slow since it has sent all it was asked for, or was sent
+    /// away.
+    slow: u32,
+    /// So often it was sent away since it has sent all it was asked for.
+    sent_away: u32,
 }
 
 impl Pace {
@@ -221,11 +233,25 @@ impl Pace {
         self.bytes += bytes;
         self.waited += waited;
         if self.waited >= stretch {
-            *self = Self {
-                is_slow: self.bytes < LEAST,
-                ..Self::default()
-            };
+            self.is_slow = self.bytes < LEAST;
+            self.slow = self.slow.saturating_add(u32::from(self.is_slow));
+            (self.bytes, self.waited) = (0, Duration::ZERO);
         }
+    }
+
+    /// True if it has had its time and has made little of it.
+    fn is_over(&self) -> bool {
+        let doubled = self.sent_away.saturating_sub(SHORT_TURNS - 1).min(20);
+        self.is_slow && self.slow >= 1 << doubled
+    }
+
+    fn send_away(&mut self) {
+        self.slow = 0;
+        self.sent_away = self.sent_away.saturating_add(1);
+    }
+
+    fn finish(&mut self) {
+        (self.slow, self.sent_away) = (0, 0);
     }
 }
 
@@ -262,6 +288,7 @@ struct Seed {
     is_proven: bool,
     /// Pieces from it that are being checked.
     unchecked: BTreeSet<u32>,
+    pace: Pace,
     /// Bytes per second in the last load. 0 if there was none.
     speed: u64,
     /// When it was asked last. `None` comes before any time.
@@ -282,9 +309,10 @@ impl Seed {
             && (self.is_proven || self.unchecked.is_empty())
     }
 
-    /// True if it holds a place and sends next to nothing.
-    fn is_slow(&self) -> bool {
-        matches!(&self.state, State::Loading(load) if load.pace.is_slow)
+    /// True if it is asked for something that would come sooner from others who
+    /// have nothing to do, because it sends next to nothing.
+    fn is_in_the_way(&self) -> bool {
+        matches!(self.state, State::Loading(_)) && self.pace.is_over()
     }
 }
 
@@ -329,6 +357,7 @@ impl WebSeeds {
                 bad: 0,
                 is_proven: false,
                 unchecked: BTreeSet::new(),
+                pace: Pace::default(),
                 speed: 0,
                 asked: None,
                 look: Duration::ZERO,
@@ -402,11 +431,13 @@ impl WebSeeds {
         };
         match news.what {
             What::Bytes(bytes, waited) => {
-                load.bytes += bytes.len() as u64;
-                load.pace.add(bytes.len() as u64, waited, stretch);
+                let length = bytes.len() as u64;
+                load.bytes += length;
                 load.run.push(&bytes);
-                self.seeds[at].downloaded += bytes.len() as u64;
-                self.seeds[at].down.add(bytes.len() as u64, now);
+                let seed = &mut self.seeds[at];
+                seed.pace.add(length, waited, stretch);
+                seed.downloaded += length;
+                seed.down.add(length, now);
                 self.hand_on(at, swarm, now);
             }
             What::Done => load.is_asking = false,
@@ -510,9 +541,6 @@ impl WebSeeds {
                 && until <= now
             {
                 seed.state = State::Ready;
-                if let Some(key) = seed.key {
-                    swarm.web_wake(key);
-                }
             }
         }
 
@@ -523,28 +551,61 @@ impl WebSeeds {
         if !may_ask {
             return orders;
         }
+        // Peers come first: what is given back here they are asked for right
+        // after, unless other web seeds have it by then.
+        let mut in_the_way = self.in_the_way();
+        in_the_way.retain(|at| {
+            let key = self.seeds[*at].key;
+            key.is_some_and(|key| swarm.web_keeps_from_peer(key))
+        });
+        if let Some(at) = in_the_way.first() {
+            self.send_away(*at, swarm, now);
+            return orders;
+        }
+
         // Everybody gets a turn.
         let mut ready: Vec<usize> = (0..self.seeds.len())
             .filter(|at| self.seeds[*at].is_waiting(now))
             .collect();
         ready.sort_by_key(|at| self.seeds[*at].asked);
-        // As many of the slow ones go as others wait for a place.
+        // As many go as others wait for a place.
         let places = MOST_LOADING - self.count_loading();
-        let slow: Vec<usize> = (0..self.seeds.len())
-            .filter(|at| self.seeds[*at].is_slow())
-            .take(ready.len().saturating_sub(places))
-            .collect();
-        for at in slow {
-            self.failed(at, Fault::Slow, None, swarm, now);
+        let short = ready.len().saturating_sub(places);
+        for at in self.in_the_way().into_iter().take(short) {
+            self.send_away(at, swarm, now);
         }
         for at in ready {
             if self.count_loading() == MOST_LOADING {
                 break;
             }
-            self.begin(at, swarm, &mut new_key, now);
+            // And as many as it takes for one to have something to do.
+            while !self.begin(at, swarm, &mut new_key, now) {
+                let Some(other) = self.in_the_way().first().copied() else {
+                    break;
+                };
+                self.send_away(other, swarm, now);
+            }
             orders.extend(self.go_on(at, swarm, true, now));
         }
         orders
+    }
+
+    /// Those that have to go if somebody else has nothing to do.
+    fn in_the_way(&self) -> Vec<usize> {
+        (0..self.seeds.len())
+            .filter(|at| self.seeds[*at].is_in_the_way())
+            .collect()
+    }
+
+    /// Ends the load of one that is [in the way](Self::in_the_way). Others can
+    /// begin what it has begun.
+    fn send_away(&mut self, at: usize, swarm: &mut Swarm, now: Duration) {
+        let seed = &mut self.seeds[at];
+        seed.pace.send_away();
+        if let Some(key) = seed.key {
+            swarm.web_too_slow(key, now);
+        }
+        self.failed(at, Fault::Slow, None, swarm, now);
     }
 
     fn count_loading(&self) -> usize {
@@ -552,14 +613,15 @@ impl WebSeeds {
         self.seeds.iter().filter(is_loading).count()
     }
 
-    /// Has the picker say what a web seed is to be asked for.
+    /// Has the picker say what a web seed is to be asked for. False if there is
+    /// nothing.
     fn begin(
         &mut self,
         at: usize,
         swarm: &mut Swarm,
         new_key: &mut impl FnMut() -> PeerKey,
         now: Duration,
-    ) {
+    ) -> bool {
         let most = self.most(at, swarm);
         let seed = &mut self.seeds[at];
         let key = *seed.key.get_or_insert_with(|| {
@@ -567,24 +629,28 @@ impl WebSeeds {
             swarm.web_join(key);
             key
         });
+        // Not before: while it only waits for its turn, what it has begun is
+        // for whoever can go on with it.
+        swarm.web_wake(key);
         let blocks = swarm.web_run(key, most, now);
         let Some(run) = Run::new(swarm.info(), &blocks) else {
             seed.look = now + LOOK_AGAIN;
-            return;
+            return false;
         };
         self.loads += 1;
         seed.asked = Some(now);
+        seed.pace.is_slow = false;
         seed.state = State::Loading(Load {
             number: self.loads,
             run,
             since: now,
             bytes: 0,
-            pace: Pace::default(),
             is_asking: false,
             task: None,
         });
         // Some pieces are nothing but padding.
         self.hand_on(at, swarm, now);
+        true
     }
 
     /// How many bytes to ask a web seed for. The picker makes that one piece
@@ -634,6 +700,7 @@ impl WebSeeds {
                 seed.speed = u64::try_from(speed).unwrap_or(u64::MAX);
             }
             seed.failures = 0;
+            seed.pace.finish();
             seed.state = State::Ready;
             return None;
         };
@@ -645,8 +712,7 @@ impl WebSeeds {
         if !is_needed {
             seed.state = State::Ready;
             // What else it was to bring can come from anybody.
-            swarm.web_rest(key);
-            swarm.web_wake(key);
+            swarm.web_give_back(key);
             return None;
         }
         if load.is_asking || !may_ask {
@@ -843,6 +909,9 @@ fn fault(error: &NetError) -> Fault {
 fn is_silence(error: &NetError) -> bool {
     matches!(error, NetError::Transport(error) if error.is_timeout() && !error.is_connect())
 }
+
+#[cfg(test)]
+mod crowded;
 
 #[cfg(test)]
 mod tests {

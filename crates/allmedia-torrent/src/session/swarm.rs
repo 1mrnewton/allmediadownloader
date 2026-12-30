@@ -1525,6 +1525,24 @@ impl Swarm {
         self.picker.unchoked(key);
     }
 
+    /// What it was asked for can come from others, though it is there.
+    pub(super) fn web_give_back(&mut self, key: PeerKey) {
+        self.picker.give_back(key);
+        self.ask_all = true;
+    }
+
+    /// The same because next to nothing comes from it.
+    pub(super) fn web_too_slow(&mut self, key: PeerKey, now: Duration) {
+        self.picker.too_slow(key, now);
+        self.ask_all = true;
+    }
+
+    /// True if there is nothing to ask a peer for that could send what this
+    /// web seed is asked for.
+    pub(super) fn web_keeps_from_peer(&self, key: PeerKey) -> bool {
+        self.picker.keeps_from_peer(key)
+    }
+
     /// What to ask it for now, `most` bytes or one piece.
     pub(super) fn web_run(&mut self, key: PeerKey, most: u64, now: Duration) -> Vec<Block> {
         let run = self.picker.next_run(key, most, now);
