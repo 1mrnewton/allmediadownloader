@@ -8,11 +8,6 @@
 
 use allmedia_core::JobId;
 
-/// Links added within this of each other were added together: those of one
-/// command line, or of one press in the browser. The core has no word for
-/// it, so the time of adding has to tell. Nobody pastes two links this fast.
-const TOGETHER_MS: u64 = 250;
-
 /// How far a download is on its way to a question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -92,31 +87,20 @@ pub(super) enum NotTaken {
     KeepWaiting,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Questions {
     /// The batches of which something is still to be read.
     batches: Vec<Batch>,
     round: Option<Round>,
-    /// [`TOGETHER_MS`], but for a test that can't tell how long it takes to
-    /// add two links.
-    together_ms: u64,
 }
 
-impl Default for Questions {
-    fn default() -> Self {
-        Self {
-            batches: Vec::new(),
-            round: None,
-            together_ms: TOGETHER_MS,
-        }
-    }
-}
-
-/// Links that were added together, in that order.
+/// Links that were added together, in that order: those of one command line,
+/// of one press in the browser, or pasted in one go.
 #[derive(Debug)]
 struct Batch {
-    /// When the last of them was added, in Unix milliseconds.
-    last_at: i64,
+    /// The number the core has given them. `None` for a link that was added
+    /// alone.
+    number: Option<u64>,
     links: Vec<(JobId, Stage)>,
     /// Those that wait are no secret any more: the rest will take long.
     is_told: bool,
@@ -156,23 +140,14 @@ impl Round {
 }
 
 impl Questions {
-    /// From now on every link counts as added together with the one before,
-    /// however long that took.
-    #[cfg(test)]
-    pub(super) fn take_all_together(&mut self) {
-        self.together_ms = u64::MAX;
-    }
-
-    /// A link was added, at this time in Unix milliseconds.
-    pub(super) fn added(&mut self, id: JobId, at: i64) {
+    /// A link was added, alone or with the others of its batch.
+    pub(super) fn added(&mut self, id: JobId, number: Option<u64>) {
         let link = (id, Stage::Queued);
-        match self.batches.last_mut() {
-            Some(batch) if at.abs_diff(batch.last_at) <= self.together_ms => {
-                batch.last_at = batch.last_at.max(at);
-                batch.links.push(link);
-            }
-            _ => self.batches.push(Batch {
-                last_at: at,
+        let mut batches = self.batches.iter_mut();
+        match batches.find(|batch| number.is_some() && batch.number == number) {
+            Some(batch) => batch.links.push(link),
+            None => self.batches.push(Batch {
+                number,
                 links: vec![link],
                 is_told: false,
             }),
@@ -345,7 +320,7 @@ mod tests {
     fn a_link_is_asked_about_once_it_has_been_read() {
         let mut questions = Questions::default();
         let [id] = ids();
-        questions.added(id, 5000);
+        questions.added(id, Some(7));
         assert_eq!(questions.note(id, Stage::Reading), []);
         assert_eq!(questions.note(id, Stage::Waits), [id]);
         // Once: later news of it opens nothing.
@@ -356,8 +331,8 @@ mod tests {
     fn links_added_together_are_asked_about_when_the_last_was_read() {
         let mut questions = Questions::default();
         let [first, file, second, broken] = ids();
-        for (at, id) in [first, file, second, broken].into_iter().enumerate() {
-            questions.added(id, 5000 + 200 * at as i64);
+        for id in [first, file, second, broken] {
+            questions.added(id, Some(7));
         }
         assert_eq!(questions.note(second, Stage::Waits), []);
         assert_eq!(questions.note(file, Stage::Settled), []);
@@ -373,7 +348,7 @@ mod tests {
         let mut questions = Questions::default();
         let [video, file, late] = ids();
         for id in [video, file, late] {
-            questions.added(id, 5000);
+            questions.added(id, Some(7));
         }
         let tell = |questions: &mut Questions, is_blocked| {
             questions.tell_of_stuck(|| is_blocked);
@@ -400,7 +375,7 @@ mod tests {
         let mut questions = Questions::default();
         let [first, second, late] = ids();
         for id in [first, second, late] {
-            questions.added(id, 5000);
+            questions.added(id, Some(7));
         }
         questions.note(first, Stage::Waits);
         questions.note(second, Stage::Waits);
@@ -415,29 +390,34 @@ mod tests {
     fn links_added_one_after_another_do_not_wait_for_each_other() {
         let mut questions = Questions::default();
         let [first, second] = ids();
-        questions.added(first, 5000);
-        questions.added(second, 5251);
+        questions.added(first, None);
+        questions.added(second, None);
         assert_eq!(questions.note(second, Stage::Waits), [second]);
         assert_eq!(questions.note(first, Stage::Waits), [first]);
-        // Also when the clock was set back between them.
-        let [first, second] = ids();
-        questions.added(first, 9000);
-        questions.added(second, 2000);
+        // Nor do two batches, whatever comes between their links.
+        let [first, second, third, alone] = ids();
+        questions.added(first, Some(1));
+        questions.added(second, Some(2));
+        questions.added(alone, None);
+        questions.added(third, Some(1));
         assert_eq!(questions.note(second, Stage::Waits), [second]);
+        assert_eq!(questions.note(alone, Stage::Waits), [alone]);
+        assert_eq!(questions.note(third, Stage::Waits), []);
+        assert_eq!(questions.note(first, Stage::Waits), [first, third]);
     }
 
     #[test]
     fn a_link_that_went_away_holds_up_no_other() {
         let mut questions = Questions::default();
         let [first, second] = ids();
-        questions.added(first, 5000);
-        questions.added(second, 5000);
+        questions.added(first, Some(7));
+        questions.added(second, Some(7));
         assert_eq!(questions.note(first, Stage::Waits), []);
         assert_eq!(questions.note(second, Stage::Settled), [first]);
         // Nor is one asked about that went away after it was read.
         let [first, second] = ids();
-        questions.added(first, 9000);
-        questions.added(second, 9000);
+        questions.added(first, Some(9));
+        questions.added(second, Some(9));
         questions.note(first, Stage::Waits);
         questions.note(first, Stage::Settled);
         assert_eq!(questions.note(second, Stage::Waits), [second]);
@@ -450,7 +430,7 @@ mod tests {
         assert_eq!(questions.note(old, Stage::Waits), []);
         // It is the same after it was missed in the middle of things.
         let [missed] = ids();
-        questions.added(missed, 5000);
+        questions.added(missed, Some(7));
         questions.catch_up(|_| Stage::Waits);
         assert_eq!(questions.note(missed, Stage::Waits), []);
     }

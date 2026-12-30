@@ -56,7 +56,7 @@ pub(crate) fn path_line(id: &'static str, path: &Path) -> Fitted {
 
 /// A path as everywhere in the app, and where that is too long only its last
 /// two parts, or its last. The end of a path says the most.
-fn short_path(whole: &str, fits: impl Fn(&str) -> bool) -> String {
+pub(crate) fn short_path(whole: &str, fits: impl Fn(&str) -> bool) -> String {
     let short = format::middle(whole);
     if fits(&short) {
         return short;

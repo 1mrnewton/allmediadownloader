@@ -159,6 +159,11 @@ impl Day {
         Some(day)
     }
 
+    fn weekday(self) -> &'static str {
+        // The first of them was a Thursday.
+        ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][self.0.rem_euclid(7) as usize]
+    }
+
     /// The Gregorian year, the month from 0 and the day of the month. Years
     /// are counted from March, so that the leap day is the last of its year.
     fn date(self) -> (i64, usize, i64) {
@@ -203,6 +208,18 @@ fn on_day(day: Day, secs: i64, today: Day) -> String {
     } else {
         format!("{date} {month} {year}")
     }
+}
+
+/// When something begins, seen from `now`: `02:00` within a day, and later
+/// with its weekday, `Mon 02:00`. Both are in Unix milliseconds. `None` as
+/// above.
+pub(crate) fn starts(at: i64, now: i64) -> Option<String> {
+    let (day, secs) = local(at.div_euclid(1000))?;
+    let time = format!("{:02}:{:02}", secs / 3600, secs / 60 % 60);
+    if at.saturating_sub(now) < DAY * 1000 {
+        return Some(time);
+    }
+    Some(format!("{} {time}", day.weekday()))
 }
 
 /// The time of day of a moment, to the second: `14:02:31`. `at` is in Unix
@@ -290,13 +307,30 @@ const LEFT_OUT: &str = "…";
 /// nothing between those to leave out, nothing is left out.
 pub(crate) fn middle(text: &str) -> String {
     // A magnet link has no host and no path to keep.
-    if text.starts_with("magnet:") {
+    if is_magnet(text) {
         return text.to_owned();
     }
     match link_without_scheme(text) {
         Some(link) => middle_of_link(link),
         None => middle_of_path(text),
     }
+}
+
+/// A name for a place with room for this many characters: its beginning.
+pub(crate) fn cut_to(name: &str, room: usize) -> String {
+    if name.chars().count() <= room {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(room.saturating_sub(1)).collect();
+    format!("{}{LEFT_OUT}", start.trim_end())
+}
+
+/// Whether this is a magnet link. Its scheme can be in capitals, as that of
+/// any link.
+pub(crate) fn is_magnet(text: &str) -> bool {
+    const START: &str = "magnet:?";
+    let start = text.get(..START.len());
+    start.is_some_and(|start| start.eq_ignore_ascii_case(START))
 }
 
 /// What follows `scheme://`, if the text starts with a scheme.
@@ -612,6 +646,21 @@ mod tests {
     }
 
     #[test]
+    fn a_start_has_its_weekday_when_it_is_not_soon() {
+        // Monday, 28 December 2026.
+        let day = Day(20_815);
+        assert_eq!((day.date(), day.weekday()), ((2026, 11, 28), "Mon"));
+        assert_eq!(Day(day.0 + 6).weekday(), "Sun");
+        assert_eq!(Day(-1).weekday(), "Wed");
+        let (now, hour) = (day.0 * DAY * 1000, 3_600_000);
+        let starts = |hours: i64| starts(now + hours * hour, now).unwrap();
+        assert_eq!(starts(5).len(), "02:00".len());
+        assert_eq!(starts(23).len(), "02:00".len());
+        assert_eq!(starts(24 * 3), format!("Thu {}", &starts(24 * 3)[4..]));
+        assert_eq!(starts(24 * 3).len(), "Thu 02:00".len());
+    }
+
+    #[test]
     fn local_time_is_the_offset_from_utc() {
         let now = 1_798_212_720;
         let offset = i64::from(local_offset(now).expect("an offset"));
@@ -710,6 +759,9 @@ mod tests {
     fn a_magnet_link_is_left_alone() {
         let magnet = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&tr=udp://tracker.example/a/b/announce";
         assert_eq!(middle(magnet), magnet);
+        let capitals = magnet.replace("magnet:", "MAGNET:");
+        assert_eq!(middle(&capitals), capitals);
+        assert!(!is_magnet("magnet") && !is_magnet("magnet: a film") && !is_magnet("magné:?"));
     }
 
     #[test]

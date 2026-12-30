@@ -17,7 +17,6 @@ use crate::theme::{BANNER_H, BORDER, SP_8, SP_16, TEXT_MD, TextExt, Theme};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BannerKind {
     Error,
-    #[allow(dead_code)] // Drawn as §5.14 has it. No banner of the app warns yet.
     Warning,
     Info,
 }

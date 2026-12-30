@@ -7,8 +7,9 @@
 
 use std::{
     collections::HashMap,
+    error::Error,
     fs as blocking, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -21,6 +22,7 @@ use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
     Cancel, EncryptedPiece, FetchOptions, PieceError, Sizes, StreamError,
+    aes::Aes128Error,
     answer::{Expected, Failure, expect, is_web_page, refused, transport, with_retries},
     disk::{Disk, PartFile},
     parts::{self, Partial, part_name},
@@ -72,6 +74,8 @@ pub(crate) struct Job {
     listed: Mutex<HashMap<usize, u64>>,
     /// Held while the list is written.
     list: Mutex<()>,
+    /// Whether it began with something of an earlier one.
+    pub(crate) goes_on: bool,
     pub(crate) options: FetchOptions,
     pub(crate) last_may_be_missing: bool,
 }
@@ -101,6 +105,7 @@ impl Job {
         let listed = start.parts.iter().map(|(index, part)| (*index, part.bytes));
         let listed = listed.collect();
         Self {
+            goes_on: !start.parts.is_empty(),
             sender,
             folder,
             pieces: start.pieces,
@@ -182,6 +187,24 @@ impl Job {
         taken_back.map_err(|error| self.list_failed(error))
     }
 
+    /// Leaves a piece as it is on disk: all there, and still encrypted.
+    async fn keep_whole(
+        self: &Arc<Self>,
+        index: usize,
+        file: PartFile,
+        counted: Counted<'_>,
+        disk: &Disk,
+    ) {
+        if file.keep().await.is_ok() {
+            let identity = self.pieces[index].identity;
+            let whole = Partial::whole(identity, counted.hand_over());
+            self.parts().insert(index, whole.clone());
+            // For a process that is killed before the key comes. Without this
+            // line the piece is brought again then, and no more.
+            let _ = self.list(index, whole, disk).await;
+        }
+    }
+
     fn list_failed(&self, error: io::Error) -> Failure {
         let path = self.folder.join(parts::FILE_NAME);
         Failure::Stop(StreamError::io(&path, error))
@@ -232,7 +255,8 @@ pub(crate) async fn work(job: Arc<Job>, events: mpsc::UnboundedSender<Event>, di
 }
 
 /// Brings the piece at `index` to disk under its final name, trying again
-/// as often as the options allow. The piece is announced on `events` the
+/// as often as the options allow; a try that brought more of it than there was
+/// does not count. The piece is announced on `events` the
 /// moment it has its name.
 async fn fetch_piece(
     job: &Arc<Job>,
@@ -242,7 +266,8 @@ async fn fetch_piece(
 ) -> Result<(), StreamError> {
     let id = job.pieces[index].id;
     let (retries, delay) = (job.options.piece_retries, job.options.retry_delay);
-    let brought = with_retries(id, retries, delay, &job.halt, || {
+    let reached = || job.parts().get(&index).map_or(0, |part| part.bytes);
+    let brought = with_retries(id, retries, delay, &job.halt, reached, || {
         try_piece(job, index, events, disk)
     });
     match brought.await {
@@ -290,9 +315,9 @@ async fn try_piece(
     let answer = loop {
         let part = job.parts().get(&index).cloned();
         if let Some(part) = &part
-            && part.bytes == part.total
+            && part.is_whole()
         {
-            // It was stopped after its last byte.
+            // It was stopped after its last byte, or its key did not come.
             let reopened = PartFile::reopen(path.clone(), part.bytes, disk).await;
             let file = reopened.map_err(failed)?;
             job.parts().remove(&index);
@@ -349,6 +374,14 @@ async fn try_piece(
             failure,
             Failure::Retry(_) | Failure::Stop(StreamError::Cancelled)
         );
+        // Stopped between the last byte and the end of the answer.
+        let is_whole = expected
+            .exact
+            .is_some_and(|exact| counted.bytes > 0 && counted.bytes == from + exact);
+        let part = match is_whole {
+            true => Some(Partial::whole(job.pieces[index].identity, counted.bytes)),
+            false => part,
+        };
         if is_cut
             && let Some(mut part) = part
             && counted.bytes > 0
@@ -402,15 +435,22 @@ async fn ask(job: &Job, index: usize, part: Option<Partial>) -> Result<Option<An
             Err(Failure::Retry(cause)) => return Err(Failure::Retry(cause)),
             Err(_) => return Ok(None),
         };
-        let is_other = matches!((part.file, expected.file), (Some(a), Some(b)) if a != b);
-        if is_other || part.validator.is_contradicted_by(&response) {
+        let sizes = part.file.zip(expected.file);
+        let is_same_size = sizes.is_some_and(|(ours, theirs)| ours == theirs);
+        if sizes.is_some() && !is_same_size
+            || !part.validator.is_borne_out_by(&response, is_same_size)
+        {
             return Ok(None);
         }
+        let known = Partial {
+            file: part.file.or(expected.file),
+            ..part.clone()
+        };
         return Ok(Some(Answer {
             response,
             expected,
             from: part.bytes,
-            part: Some(part.clone()),
+            part: Some(known),
         }));
     }
     let expected = match expect(piece.range, &response, most) {
@@ -498,7 +538,8 @@ async fn receive(
 }
 
 /// Decrypts a piece that is all there, if it has to be, and gives it its
-/// name.
+/// name. Up to the moment in which its bytes begin to change, a failure or a
+/// stop leaves all of it for another try.
 async fn finish(
     job: &Arc<Job>,
     index: usize,
@@ -516,19 +557,34 @@ async fn finish(
 
     let mut size = counted.bytes;
     if let (Some(key), Some(decryptor)) = (&piece.key, &job.options.decryptor) {
-        // The file holds either kind of bytes from here on.
-        let taken_back = job.take_back(index, disk).await;
-        taken_back.map_err(|error| job.list_failed(error))?;
         let encrypted = EncryptedPiece {
             piece: piece.id,
-            path: file.path(),
+            path: &path,
             key_uri: &key.uri,
             iv: key.iv,
             sequence: key.sequence,
         };
-        job.until_halt(decryptor.decrypt(encrypted))
-            .await?
-            .map_err(|error| Failure::Final(PieceError::Decrypt(error)))?;
+        let prepared = job.until_halt(decryptor.prepare(encrypted.clone())).await;
+        if let Err(failure) =
+            prepared.and_then(|key| key.map_err(|error| not_decrypted(&path, error)))
+        {
+            job.keep_whole(index, file, counted, disk).await;
+            return Err(failure);
+        }
+        // The file holds either kind of bytes once the decryptor has begun.
+        let taken_back = job.take_back(index, disk).await;
+        taken_back.map_err(|error| job.list_failed(error))?;
+        let mut has_begun = false;
+        let decrypted = job.until_halt(async {
+            has_begun = true;
+            decryptor.decrypt(encrypted).await
+        });
+        let decrypted = decrypted.await;
+        if !has_begun {
+            job.keep_whole(index, file, counted, disk).await;
+            return Err(Failure::Stop(StreamError::Cancelled));
+        }
+        decrypted?.map_err(|error| not_decrypted(&path, error))?;
         let there = tokio::fs::metadata(file.path()).await;
         size = there.map_err(failed)?.len();
     }
@@ -551,6 +607,22 @@ async fn finish(
     file.rename(job.folder.join(&piece.name), settle)
         .await
         .map_err(failed)
+}
+
+/// A key that did not come for a reason that may pass is asked for again. A
+/// disk that did not take the plain bytes of the piece at `path` is a fault of
+/// the disk, as it is when the piece itself is written.
+fn not_decrypted(path: &Path, error: Box<dyn Error + Send + Sync>) -> Failure {
+    match error.downcast::<Aes128Error>().map(|error| *error) {
+        Ok(Aes128Error::Io { source, .. }) => {
+            let source = Arc::try_unwrap(source)
+                .unwrap_or_else(|shared| io::Error::new(shared.kind(), shared));
+            Failure::Stop(StreamError::io(path, source))
+        }
+        Ok(error) if error.may_pass() => Failure::Retry(PieceError::Decrypt(error.into())),
+        Ok(error) => Failure::Final(PieceError::Decrypt(error.into())),
+        Err(error) => Failure::Final(PieceError::Decrypt(error)),
+    }
 }
 
 /// One more piece that is being brought, for as long as this lives.

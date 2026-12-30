@@ -415,6 +415,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_waits_for_a_server_as_long_as_a_file_does() {
+        let options = AssemblyOptions::default();
+        let waited = |delay: Duration, retries: u32| -> Duration {
+            (1..=retries).map(|times| retry_wait(delay, times)).sum()
+        };
+        let (file, stream) = (options.files, options.streams);
+        let file = waited(file.retry_delay, file.max_retries);
+        let stream = waited(stream.retry_delay, stream.piece_retries);
+        assert!(stream >= file, "{stream:?} and {file:?}");
+        assert!(stream < file * 2, "{stream:?} and {file:?}");
+    }
+
+    #[test]
     fn only_what_can_get_better_is_tried_again() {
         let status = |code| {
             EngineError::Net(NetError::Status {

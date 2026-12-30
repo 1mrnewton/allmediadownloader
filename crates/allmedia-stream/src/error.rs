@@ -144,6 +144,10 @@ pub enum StreamError {
         piece: Option<PieceId>,
         /// The status the server answered with.
         status: u16,
+        /// The answer, with the link that was refused in full
+        /// ([`NetError::url`]): it tells whose server this was, and so whose
+        /// login. `None` when no server has said it.
+        answer: Option<NetError>,
     },
     /// A piece could not be downloaded. The pieces already complete stay in
     /// the folder for the next fetch.
@@ -243,11 +247,22 @@ pub enum PieceError {
     /// A web page came where a manifest names a whole media file: the link
     /// leads to a folder, or the server shows a page for what is gone.
     WebPage,
-    /// The [`Decryptor`](crate::Decryptor) failed on the piece.
+    /// The [`Decryptor`](crate::Decryptor) failed on the piece. When it was
+    /// the disk that failed [`Aes128`](crate::aes::Aes128), the fetch ends
+    /// with [`StreamError::Io`] instead.
     Decrypt(Box<dyn Error + Send + Sync>),
 }
 
 impl StreamError {
+    /// [`StreamError::Expired`], for a link that was refused with `answer`.
+    pub(crate) fn expired(piece: Option<PieceId>, answer: NetError) -> Self {
+        Self::Expired {
+            piece,
+            status: answer.status().map_or(0, |status| status.as_u16()),
+            answer: Some(answer),
+        }
+    }
+
     /// True for [`StreamError::Expired`]: the caller should plan again and
     /// fetch into the same folder.
     pub fn is_expired(&self) -> bool {
@@ -369,12 +384,14 @@ impl fmt::Display for StreamError {
             Self::Expired {
                 piece: None,
                 status,
+                ..
             } => {
                 write!(f, "the playlist link has expired (status {status})")
             }
             Self::Expired {
                 piece: Some(piece),
                 status,
+                ..
             } => write!(f, "the link of {piece} has expired (status {status})"),
             Self::Piece {
                 piece,
@@ -510,11 +527,26 @@ mod tests {
 
     #[test]
     fn an_expired_link_says_so_and_can_be_told_apart() {
-        let error = StreamError::Expired {
-            piece: Some(PieceId::Init),
-            status: 403,
+        let link = "https://me:hunter2@cdn.example/init.mp4?token=s3cr3t";
+        let answer = NetError::Status {
+            status: allmedia_net::StatusCode::FORBIDDEN,
+            url: link.parse().unwrap(),
         };
+        let error = StreamError::expired(Some(PieceId::Init), answer);
         assert!(error.is_expired());
+        // The link is there for who asks for it, and in no message.
+        match &error {
+            StreamError::Expired {
+                answer: Some(answer),
+                ..
+            } => assert_eq!(answer.url().unwrap().as_str(), link),
+            other => panic!("expected an answer in {other:?}"),
+        }
+        let debug = format!("{error:?}");
+        assert!(
+            !debug.contains("hunter2") && !debug.contains("s3cr3t"),
+            "{debug}"
+        );
         assert_eq!(
             error.to_string(),
             "the link of the initialization section has expired (status 403)"

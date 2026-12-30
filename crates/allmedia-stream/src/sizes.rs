@@ -17,8 +17,10 @@ const MEASURED: f64 = 0.1;
 /// whole is that of the pieces that are known, and for the others the time
 /// they play at the bytes per second that were measured in the known ones.
 ///
-/// What the playlist states is the start. It counts as much as one piece that
-/// was measured, so it soon counts for little: it is most often the peak.
+/// What the playlist states is most often the peak, which can be twice the
+/// average. So it is no size to show to anybody: before a piece was measured
+/// it only tells what the stream will have at the least. After that it counts
+/// as much as one more piece, and so soon for little.
 ///
 /// It has no clock and asks nobody. All it knows is what it is told.
 #[derive(Debug, Clone)]
@@ -43,12 +45,13 @@ pub struct Sizes {
 /// What [`Sizes`] makes of what it was told.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Estimate {
-    /// The bytes of the whole stream. `None` while there is nothing to go by.
+    /// The bytes of the whole stream. `None` until the size of a piece that
+    /// plays is known.
     pub total: Option<u64>,
     /// `total` is an estimate: the size of some piece is not known.
     pub estimated: bool,
     /// What the stream will have at the least, as far as can be told. Less
-    /// than `total` as long as that goes by what the playlist states.
+    /// than `total` as long as little is measured.
     pub least: u64,
 }
 
@@ -164,7 +167,7 @@ impl Sizes {
         };
         let with = |rest: f64| self.all_bytes.saturating_add(rest as u64);
         Estimate {
-            total: rest.map(with),
+            total: rest.filter(|_| self.timed_seconds > 0.0).map(with),
             estimated: true,
             least: with(rest.unwrap_or_default() * sure),
         }
@@ -202,12 +205,18 @@ mod tests {
     }
 
     #[test]
-    fn what_the_playlist_states_is_the_start_and_soon_counts_for_little() {
+    fn what_the_playlist_states_is_no_size_and_soon_counts_for_little() {
         let mut sizes = Sizes::new(vec![Some(4.0); 60], Some(16_000));
         // 240 seconds of 2000 bytes. It is the peak, so not all of it is sure.
-        assert_eq!(total(&sizes), Some(480_000));
-        assert_eq!(sizes.estimate().least, 240_000);
-        for index in 0..6 {
+        let stated = Estimate {
+            total: None,
+            estimated: true,
+            least: 240_000,
+        };
+        assert_eq!(sizes.estimate(), stated);
+        sizes.settle(0, 4000);
+        assert!(total(&sizes).is_some_and(|total| total < 480_000));
+        for index in 1..6 {
             sizes.settle(index, 4000);
         }
         let now = sizes.estimate();

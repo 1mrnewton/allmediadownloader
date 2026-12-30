@@ -47,9 +47,14 @@ pub(super) async fn read(
         offset: range.offset,
     };
     let (retries, delay) = (options.piece_retries, options.retry_delay);
-    let part = with_retries(first, retries, delay, &options.cancel, || {
-        read_part(sender, file, range, first, options)
-    });
+    let part = with_retries(
+        first,
+        retries,
+        delay,
+        &options.cancel,
+        || 0,
+        || read_part(sender, file, range, first, options),
+    );
     let (bytes, size) = match part.await {
         Ok(part) => part,
         Err(StreamError::Piece { cause, .. }) if !is_passing(&cause) => return Ok(Index::None),

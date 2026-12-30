@@ -58,8 +58,8 @@ impl OfServer for AssembleError {
         };
         match &**cause {
             PartError::File(e) => e.net(),
-            // A piece that is refused is another error, and asks for no login.
             PartError::Stream(StreamError::Net(e)) => Some(e),
+            PartError::Stream(StreamError::Expired { answer, .. }) => answer.as_ref(),
             _ => None,
         }
     }
@@ -346,10 +346,16 @@ mod tests {
                 (other, StatusCode::UNAUTHORIZED, false),
             ] {
                 let e = || refused(status, link);
+                let piece = StreamError::Expired {
+                    piece: None,
+                    status: status.as_u16(),
+                    answer: Some(e()),
+                };
                 for says in [
                     of_run.were_refused(&EngineError::Net(e())),
                     of_run.were_refused(&part(EngineError::Net(e()).into())),
                     of_run.were_refused(&part(StreamError::Net(e()).into())),
+                    of_run.were_refused(&part(piece.into())),
                 ] {
                     assert_eq!(says, is_about_it, "{link} {status}, last {last}");
                 }

@@ -2,7 +2,7 @@
 //! questions before something is lost, and what did not work. The core's own
 //! text is for the log and is never shown.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::PathBuf};
 
 use allmedia_core::CoreError;
 
@@ -114,6 +114,18 @@ pub(super) fn removed(count: usize) -> String {
     format!("Removed {} downloads.", format::count(count))
 }
 
+/// Said when files were to be deleted and are not the ones that were
+/// downloaded: somebody has put others in their place, or changed them.
+pub(super) fn files_left(files: &[PathBuf]) -> String {
+    let [file] = files else {
+        let count = format::count(files.len());
+        return format!("{count} files were left: they aren’t the ones that were downloaded.");
+    };
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let name = format::cut_to(&name, 32);
+    format!("“{name}” was left: it isn’t the file that was downloaded.")
+}
+
 /// The banner over the list while downloads wait for their quality.
 pub(super) fn waiting(count: usize) -> String {
     match count {
@@ -123,6 +135,32 @@ pub(super) fn waiting(count: usize) -> String {
             format::count(count)
         ),
     }
+}
+
+/// The banner over the list while there is no network.
+pub(super) const NO_NETWORK: &str = "No internet connection. Downloads resume when it’s back.";
+
+/// The banner over the list while the downloads that run need this much more
+/// than there is on their disk.
+pub(super) fn disk_low(disk: Option<&str>, missing: u64) -> String {
+    let disk = disk.map_or_else(|| "The disk".to_owned(), disk_name);
+    let missing = format::size(missing);
+    format!("{disk} is almost full. The active downloads need {missing} more.")
+}
+
+/// The right of the status bar.
+pub(super) fn free_space(disk: Option<&str>, free: u64) -> String {
+    let free = format::size(free);
+    match disk {
+        Some(disk) => format!("{free} free on {}", disk_name(disk)),
+        None => format!("{free} free"),
+    }
+}
+
+/// The name of a disk, with something of the line left for the rest.
+fn disk_name(name: &str) -> String {
+    const LONGEST: usize = 32;
+    format::cut_to(name, LONGEST)
 }
 
 /// The banner over the list while some have failed for want of ffmpeg.
@@ -148,7 +186,7 @@ pub(super) fn stay_in_folder(count: usize) -> String {
 
 /// The banner over the list while the folder can't be written to.
 pub(super) fn folder_blocked(folder: &str) -> String {
-    format!("Can’t write to {folder}.")
+    format!("Can’t write to {}.", format::middle(folder))
 }
 
 /// The name of the download of `link` as it may be shown. The core names a
@@ -494,7 +532,12 @@ mod tests {
         }
         check(&folder_blocked("~/Downloads"));
         check(&need_ffmpeg(2));
+        check(NO_NETWORK);
+        check(&disk_low(Some(&"Films ".repeat(20)), 999 << 40));
         check(&removed(3));
+        let file = PathBuf::from("/a").join("a long name ".repeat(9));
+        check(&files_left(std::slice::from_ref(&file)));
+        check(&files_left(&[file.clone(), file]));
         check(NO_COPIED_LINK);
     }
 
