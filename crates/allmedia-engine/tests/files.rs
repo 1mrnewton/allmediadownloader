@@ -542,7 +542,10 @@ async fn a_pause_leaves_a_path_that_somebody_else_has_reserved_meanwhile() {
     let (server, _gate) = held_server(false).await;
     let dir = TempDir::new();
     let part = dir.path("out.bin.part");
-    let handle = engine().start(request(server.url(), &dir.path("out.bin")));
+    let mut r = request(server.url(), &dir.path("out.bin"));
+    // It doesn't look for the file before the pause.
+    r.options.sync_every = Duration::from_secs(3600);
+    let handle = engine().start(r);
     running(&handle).await;
     std::fs::remove_file(&part).unwrap();
     let theirs = reserve(&part).unwrap().keep();

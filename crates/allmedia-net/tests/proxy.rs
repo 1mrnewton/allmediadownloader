@@ -174,6 +174,10 @@ async fn a_proxy_that_resets_the_secure_connection_was_reached() {
         let err = failure(&through(&format!("https://{addr}")), link).await;
         assert_eq!(err.proxy_failure(), Some(ProxyFailure::Unreachable));
         assert_eq!(err.unreached(), None, "somebody was there: {err:?}");
+        assert!(err.to_string().contains("TLS"), "{err}");
+
+        let err = failure(&through(&format!("http://{addr}")), link).await;
+        assert!(!err.to_string().contains("TLS"), "not to this one: {err}");
     }
 }
 

@@ -226,7 +226,8 @@ mod small_disk {
     const DISKS: [(&str, bool); 3] = [("APFS", true), ("HFS+", false), ("ExFAT", false)];
 
     /// Whether the last sync was before the disk went or never, the download
-    /// goes on from what is on it.
+    /// goes on from what is on it. If that is nothing the state knows of, it
+    /// starts over in the same file, for the disk has no room for two.
     #[tokio::test]
     #[ignore = "makes and mounts disk images"]
     async fn a_disk_that_is_pulled_out_leaves_no_holes() {
@@ -269,7 +270,11 @@ mod small_disk {
                     gate.open();
                     disk.connect();
                     let mut again = request(server.url(), &dest);
-                    again.resume = control.resume_state();
+                    let part = disk.root().join("out.bin.part");
+                    again.resume = control
+                        .resume_state()
+                        .filter(|state| state.is_in(&part).unwrap());
+                    assert!(again.resume.is_some() || !is_synced, "{case}");
                     let log = || server.state.range_log.lock().unwrap().clone();
                     let before = log().len();
                     let ended = engine().start(again).wait().await.unwrap();

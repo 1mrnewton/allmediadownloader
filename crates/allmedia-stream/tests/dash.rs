@@ -538,9 +538,14 @@ async fn a_fetch_that_was_stopped_carries_on_also_with_new_links() {
     let whole = [init, segments.concat()].concat();
     let request = StreamRequest::new(server.url(MANIFEST));
     for (name, request, again) in [
-        ("dash-resume-signed", request.clone().identity("job 7"), 4),
+        // One more can be complete before the fetch hears that it is to stop.
+        (
+            "dash-resume-signed",
+            request.clone().identity("job 7"),
+            3..=4,
+        ),
         // Without a word on what the stream is, other links are other pieces.
-        ("dash-resume-plain", request, 9),
+        ("dash-resume-plain", request, 9..=9),
     ] {
         let folder = folder(name);
         let stopped = dash::fetch(&net(), &request, "v", &folder, &stop_after(5)).await;
@@ -550,8 +555,9 @@ async fn a_fetch_that_was_stopped_carries_on_also_with_new_links() {
         let fetched = dash::fetch(&net(), &request, "v", &folder, &options()).await;
         assert_eq!(joined(&fetched.unwrap()), whole);
         let asked = server.targets();
-        assert_eq!(asked.len(), 1 + again, "{asked:?}");
-        if again == 4 {
+        // The manifest, and the pieces.
+        assert!(again.contains(&(asked.len() - 1)), "{asked:?}");
+        if again.end() == &4 {
             assert!(!asked.iter().any(|target| target.contains("init.mp4")
                 || target.contains("s-1.m4s")
                 || target.contains("s-4.m4s")));

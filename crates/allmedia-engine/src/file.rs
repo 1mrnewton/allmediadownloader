@@ -1,18 +1,46 @@
 //! The partial file every connection writes into, at explicit offsets, and
 //! how it becomes the finished file.
+//!
+//! ## One writer
+//!
+//! A download holds a lock on its partial file for as long as it writes to
+//! it. Whoever finds the file locked leaves it alone
+//! ([`EngineError::PartialInUse`]): two that write to one file make a file
+//! that nobody has sent, or cut off what the other has written. So nothing is
+//! read from the file for a resume, and nothing in it is changed, before it is
+//! locked. The system lets go of the lock when the process ends, however it
+//! does, and a file system without locks doesn't stop a download.
+//!
+//! Not on Windows. A lock is binding there: nobody can read the file through
+//! another handle, not even the process that has locked it. What the user
+//! has open on a half-finished film would fail, and so would a virus scanner.
+//! There [`reserve`] alone keeps downloads apart. Linux makes the lock
+//! binding for a file on an SMB share, too. There it stays, because without it
+//! two computers could write to one file, and nothing here reads a partial
+//! file while it is written, but for [`PartFile::finish`], which knows.
 
 use std::{
-    fs::{File, OpenOptions},
-    io,
+    fs::{File, Metadata, OpenOptions, TryLockError},
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
+    time::Duration,
 };
+
+use tracing::debug;
 
 use crate::{
     EngineError, FileCheck, MAX_FILENAME_BYTES,
     error::{PartFileGone, ReserveError},
     probe::split_extension,
 };
+
+/// How often a partial file is opened when each time another one has its name
+/// by the time it is locked.
+const TRIES: u32 = 8;
+
+/// How long a disk has to let go of a lock until nobody waits for it any more.
+const LET_GO: Duration = Duration::from_secs(1);
 
 /// A file opened once and shared by all connections. Writes go to explicit
 /// offsets (`pwrite` on Unix, `seek_write` on Windows), so connections never
@@ -23,23 +51,102 @@ pub(crate) struct PartFile {
     path: PathBuf,
 }
 
+/// A partial file that is not kept open by this alone. For work that waits for
+/// a disk: if the download has let go of the file by the time the work
+/// begins, there is nothing left to do.
+#[derive(Debug, Clone)]
+pub(crate) struct WeakPartFile {
+    file: Weak<File>,
+    path: PathBuf,
+}
+
+impl WeakPartFile {
+    pub(crate) fn upgrade(&self) -> Option<PartFile> {
+        Some(PartFile {
+            file: self.file.upgrade()?,
+            path: self.path.clone(),
+        })
+    }
+}
+
 impl PartFile {
-    /// Opens (or creates) the partial file. With `truncate`, any old content is
-    /// dropped (fresh start); otherwise it's kept (resume).
-    pub(crate) fn open(path: &Path, truncate: bool) -> io::Result<Self> {
+    pub(crate) fn downgrade(&self) -> WeakPartFile {
+        WeakPartFile {
+            file: Arc::downgrade(&self.file),
+            path: self.path.clone(),
+        }
+    }
+
+    /// Opens the partial file, or creates it, and locks it. What is in it
+    /// stays. Blocks.
+    pub(crate) fn open(path: &Path) -> Result<Self, EngineError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(truncate)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let mut tries = 0;
+        loop {
+            let file = Self::locked(options.open(path)?, path)?;
+            tries += 1;
+            // Whoever had the lock until now may have given the file its
+            // name, or deleted it, since it was opened here.
+            if tries == TRIES || !matches!(file.is_in_place(true), Ok(false)) {
+                return Ok(file);
+            }
+        }
+    }
+
+    /// Opens and locks the partial file if it is there. `None` also if it
+    /// can't be written to. Blocks.
+    pub(crate) fn open_existing(path: &Path) -> Result<Option<Self>, EngineError> {
+        // Opening something else than a file can do anything.
+        if !std::fs::metadata(path).is_ok_and(|there| there.is_file()) {
+            return Ok(None);
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+            return Ok(None);
+        };
+        let file = Self::locked(file, path)?;
+        // As above.
+        Ok(match file.is_in_place(true) {
+            Ok(false) => None,
+            _ => Some(file),
+        })
+    }
+
+    fn locked(file: File, path: &Path) -> Result<Self, EngineError> {
+        match try_lock(&file, path) {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(EngineError::PartialInUse(path.to_owned()));
+            }
+            Err(TryLockError::Error(e)) => {
+                debug!(path = %path.display(), error = %e, "can't lock the partial file");
+            }
+        }
         Ok(Self {
             file: Arc::new(file),
             path: path.to_owned(),
         })
+    }
+
+    /// Lets others write to the file. For when this download doesn't any
+    /// more, but may have the file open a little longer: a sync that a slow
+    /// disk is busy with would hold the lock too.
+    pub(crate) async fn unlock(&self) {
+        // On a network this is a question to the server.
+        let unlock = self.blocking(|file| file.file.unlock());
+        let _ = tokio::time::timeout(LET_GO, unlock).await;
+    }
+
+    /// Drops what is in the file. Blocks.
+    pub(crate) fn clear(&self) -> io::Result<()> {
+        self.file.set_len(0)
+    }
+
+    pub(crate) fn contents(&self) -> &File {
+        &self.file
     }
 
     /// Gives the file its full size up front, so every connection can write
@@ -55,30 +162,10 @@ impl PartFile {
     }
 
     pub(crate) async fn write_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<()> {
-        let file = self.file.clone();
-        tokio::task::spawn_blocking(move || write_all_at(&file, &buf, offset))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(|e| gone_or(e, &self.path))
-    }
-
-    /// Drops what was written: a paused download that can't be resumed has
-    /// no use for it. A `reserved` file stays, empty, because it is what
-    /// keeps the path for this download. If ours was deleted and another
-    /// file has the path by now, that one is left alone.
-    pub(crate) fn discard(self, reserved: bool) {
-        // If this fails, what was written stays on disk until the next run
-        // truncates the file. No reason to fail the pause. It does fail on
-        // a full APFS disk, which has no room to note the new length. Only
-        // deleting works there, but that would give a reserved path away.
-        let _ = if reserved {
-            self.file.set_len(0)
-        } else if is_another_file(&self.file, &self.path) {
-            Ok(())
-        } else {
-            drop(self.file);
-            std::fs::remove_file(&self.path)
-        };
+        self.blocking(move |file| {
+            write_all_at(&file.file, &buf, offset).map_err(|e| gone_or(e, &file.path))
+        })
+        .await
     }
 
     /// Has the system bring what was written to the disk. Blocks.
@@ -86,77 +173,158 @@ impl PartFile {
         self.file.sync_all().map_err(|e| gone_or(e, &self.path))
     }
 
-    /// Whether the file is still where it was opened. Blocks: a disk on the
-    /// network that has gone may never say so.
-    pub(crate) fn is_in_place(&self) -> bool {
-        std::fs::metadata(&self.path).is_ok() && !is_another_file(&self.file, &self.path)
+    /// Does `work` where it may block. If nobody waits for it any more and
+    /// the file is closed by the time its turn comes, it isn't done.
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let file = self.downgrade();
+        let work = move || match file.upgrade() {
+            Some(file) => work(&file),
+            None => Err(io::ErrorKind::Interrupted.into()),
+        };
+        tokio::task::spawn_blocking(work)
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Deletes the file. If it was deleted already and another one has the
+    /// path by now, that one is left alone. Blocks.
+    pub(crate) fn delete(self) {
+        if !matches!(self.is_in_place(false), Ok(false)) {
+            // While it is locked, so that nobody has begun to write to it.
+            let path = self.path;
+            if std::fs::remove_file(&path).is_err_and(|e| !is_missing(&e)) {
+                // Not every system deletes an open file.
+                drop(self.file);
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Deletes the file if nothing is in it. Another one that has the path by
+    /// now is left alone, empty or not: it may be a reservation. Blocks.
+    pub(crate) fn delete_if_empty(&self) -> io::Result<()> {
+        if self.file.metadata()?.len() == 0 && self.is_in_place(false)? {
+            std::fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the file is still where it was opened: it was not deleted, and
+    /// no other one has its name. An error says nothing about that, only that
+    /// the disk doesn't tell. Blocks: a disk on the network that has gone may
+    /// never say so.
+    ///
+    /// `grows`: somebody writes to the end of it meanwhile.
+    pub(crate) fn is_in_place(&self, grows: bool) -> io::Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(there) => is_same(&self.file, &there, grows),
+            Err(e) if is_missing(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fails with [`EngineError::Rejected`] if `check` has something against
+    /// the complete file, and with [`PartFileGone`] if that is no longer where
+    /// it was opened.
+    pub(crate) async fn check(&self, check: FileCheck) -> Result<(), EngineError> {
+        let checked = self.blocking(move |file| {
+            if matches!(file.is_in_place(false), Ok(false)) {
+                return Err(PartFileGone::error(&file.path));
+            }
+            if !can_be_read(&file.path) {
+                // By others, while it is locked.
+                let _ = file.file.unlock();
+            }
+            Ok(check.look(&file.path))
+        });
+        checked.await?.map_err(EngineError::Rejected)
     }
 
     /// Moves the file to its final name, which it returns: `dest`, or with
     /// `replace` off and something there already, the next free name after it
-    /// ([`numbered`]). With a `check` only if that has nothing against it.
-    /// [`sync`](Self::sync) comes first: this does not do it.
+    /// ([`numbered`]). [`sync`](Self::sync) comes first: this does not do it.
     ///
     /// Fails with [`PartFileGone`] if the file is no longer where it was
     /// opened.
-    pub(crate) async fn finish(
-        self,
-        dest: PathBuf,
-        replace: bool,
-        check: Option<FileCheck>,
-    ) -> Result<PathBuf, EngineError> {
+    pub(crate) async fn finish(self, dest: PathBuf, replace: bool) -> Result<PathBuf, EngineError> {
         tokio::task::spawn_blocking(move || {
+            if matches!(self.is_in_place(false), Ok(false)) {
+                return Err(PartFileGone::error(&self.path).into());
+            }
             let Self { file, path } = self;
-            if is_another_file(&file, &path) {
-                return Err(PartFileGone::error(&path).into());
-            }
-            if let Some(check) = check {
-                check.look(&path).map_err(EngineError::Rejected)?;
-            }
+            // Locked until it has its name, or another download could take
+            // the complete file for its own to begin in.
+            let placed = place(&path, dest.clone(), replace);
+            let _ = file.unlock();
             drop(file);
-            Ok(place(&path, dest, replace).map_err(|e| gone_or(e, &path))?)
+            let placed = match placed {
+                // Not every system moves an open file.
+                Err(e) if !is_missing(&e) => place(&path, dest, replace),
+                placed => placed,
+            };
+            Ok(placed.map_err(|e| gone_or(e, &path))?)
         })
         .await
         .map_err(io::Error::other)?
     }
 }
 
+/// Locks the file for as long as it is open, unless somebody else has. See the
+/// module's documentation.
+#[cfg(not(windows))]
+fn try_lock(file: &File, _path: &Path) -> Result<(), TryLockError> {
+    // Stands in for a file system that has no locks.
+    #[cfg(test)]
+    if _path.to_string_lossy().contains("without-locks") {
+        return Err(TryLockError::Error(io::ErrorKind::Unsupported.into()));
+    }
+    file.try_lock()
+}
+
+#[cfg(windows)]
+fn try_lock(_file: &File, _path: &Path) -> Result<(), TryLockError> {
+    Ok(())
+}
+
+/// Whether one who opens the file at `path` anew can read it.
+fn can_be_read(path: &Path) -> bool {
+    File::open(path)
+        .and_then(|mut file| file.read(&mut [0]))
+        .is_ok()
+}
+
 /// `e`, or the reason behind it: the partial file is not at `path` any more.
 fn gone_or(e: io::Error, path: &Path) -> io::Error {
     match std::fs::metadata(path) {
-        Err(m)
-            if matches!(
-                m.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            PartFileGone::error(path)
-        }
+        Err(m) if is_missing(&m) => PartFileGone::error(path),
         _ => e,
     }
 }
 
-/// Whether the file at `path` is not the open one: ours was deleted, and
-/// something else (another download's partial file) has its name now. That
-/// must neither become the finished file nor be deleted as ours.
+/// Whether a look at a path failed because nothing is there.
+fn is_missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether the open file is the one that was looked at.
 #[cfg(unix)]
-fn is_another_file(open: &File, path: &Path) -> bool {
+fn is_same(open: &File, there: &Metadata, _grows: bool) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    match (open.metadata(), std::fs::metadata(path)) {
-        (Ok(ours), Ok(there)) => (ours.dev(), ours.ino()) != (there.dev(), there.ino()),
-        // Nothing is there, or the disk fails: the rename will say.
-        _ => false,
-    }
+    let ours = open.metadata()?;
+    Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
 }
 
 /// The standard library can't tell two files apart here yet. The length can,
-/// most of the time.
+/// most of the time, unless it changes between the two looks.
 #[cfg(not(unix))]
-fn is_another_file(open: &File, path: &Path) -> bool {
-    match (open.metadata(), std::fs::metadata(path)) {
-        (Ok(ours), Ok(there)) => ours.len() != there.len(),
-        _ => false,
-    }
+fn is_same(open: &File, there: &Metadata, grows: bool) -> io::Result<bool> {
+    Ok(grows || open.metadata()?.len() == there.len())
 }
 
 /// Claims the path of a partial file before a download starts, by creating
@@ -208,18 +376,28 @@ pub fn reserve(part_path: impl Into<PathBuf>) -> Result<Reservation, ReserveErro
     }
 }
 
-/// Claims the first free numbered name after `path`, where another file is
-/// that is to stay as it is ([`reserve`]). Blocks.
-pub(crate) fn reserve_beside(path: &Path) -> io::Result<PathBuf> {
+/// Makes and locks a file with the first free numbered name after `path`,
+/// where another file is that is to stay as it is. Blocks.
+///
+/// It is open from the start, so that it can always be told from one that
+/// has its name later.
+pub(crate) fn create_beside(path: &Path) -> Result<PartFile, EngineError> {
     // The new name is kept as text, so what isn't text in it is given up.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let mut n = 1;
     loop {
-        match reserve(path.with_file_name(numbered(&name, n))) {
-            Ok(reservation) => return Ok(reservation.keep()),
-            Err(ReserveError::Taken) => n += 1,
-            Err(ReserveError::Io(e)) => return Err(e),
+        let beside = path.with_file_name(numbered(&name, n));
+        match create_new(&beside) {
+            Ok(file) => match PartFile::locked(file, &beside) {
+                // Somebody found it in the instant before it was locked, and
+                // writes to it.
+                Err(EngineError::PartialInUse(_)) => {}
+                locked => return locked,
+            },
+            Err(e) if is_taken(&e, &beside) => {}
+            Err(e) => return Err(e.into()),
         }
+        n += 1;
     }
 }
 
@@ -321,7 +499,7 @@ fn is_taken(e: &io::Error, path: &Path) -> bool {
 
 /// Takes back a file made with [`create_new`]. One that has content by now
 /// is somebody's data, however it got there, and stays.
-pub(crate) fn remove_if_empty(path: &Path) {
+fn remove_if_empty(path: &Path) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         let _ = std::fs::remove_file(path);
     }
@@ -393,6 +571,40 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_partial_file_has_one_writer_and_keeps_its_bytes_from_the_others() {
+        let name = format!("allmedia-engine-lock-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let path = dir.join("a.part");
+        let is_in_use = |opened: Result<(), EngineError>| match opened {
+            Ok(()) => false,
+            Err(EngineError::PartialInUse(there)) => there == path,
+            Err(e) => panic!("{e}"),
+        };
+        let open = || is_in_use(PartFile::open(&path).map(drop));
+        let open_existing = || is_in_use(PartFile::open_existing(&path).map(drop));
+
+        assert!(PartFile::open_existing(&path).unwrap().is_none());
+        let first = PartFile::open(&path).unwrap();
+        write_all_at(&first.file, b"data", 0).unwrap();
+        assert!(open() && open_existing());
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        // A clone has the same lock.
+        drop(first.clone());
+        assert!(open());
+
+        // Given back though something still has the file open.
+        first.file.unlock().unwrap();
+        assert!(!open() && !open_existing());
+        // Deleted, it says nothing about the next one.
+        let first = PartFile::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!open());
+        drop(first);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_failed_move_gives_the_name_back() {
