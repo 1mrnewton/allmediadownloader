@@ -16,7 +16,7 @@ use super::facts::{FilePriority, SeedingEnd};
 use crate::saved::{self, FileId};
 
 /// When a torrent stops uploading, instead of what the settings say
-/// ([`crate::Choice::Torrent`]).
+/// ([`crate::Choice::Torrent`], [`crate::TorrentLimits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeedLimit {
     pub ratio: RatioLimit,
@@ -32,11 +32,33 @@ impl SeedLimit {
         }
     }
 
+    /// Without what this torrent has reached: with that it would end again as
+    /// soon as it begins.
+    pub(crate) fn beyond(mut self, torrent: &TorrentMeta) -> Self {
+        let has_sent = |ratio: f64| torrent.uploaded as f64 >= ratio * torrent.has as f64;
+        // Nobody has looked at its files if it has nothing.
+        if torrent.has > 0 && self.ratio.ratio().is_some_and(has_sent) {
+            self.ratio.on = false;
+        }
+        let seeded = Duration::from_secs(torrent.seeded);
+        if self.time.time().is_some_and(|time| seeded >= time) {
+            self.time.on = false;
+        }
+        self
+    }
+
     pub(crate) fn for_session(self) -> session::SeedLimit {
         session::SeedLimit {
             ratio: self.ratio.ratio(),
             time: self.time.time(),
         }
+    }
+}
+
+impl Default for SeedLimit {
+    /// The one of settings that nobody has changed.
+    fn default() -> Self {
+        Self::of(&Values::default())
     }
 }
 
@@ -389,6 +411,9 @@ pub(crate) struct TorrentMeta {
     pub(crate) sequential: bool,
     /// `None`: as in the settings.
     pub(crate) seed_limit: Option<SeedLimit>,
+    /// Bytes per second, beside the general limit.
+    pub(crate) download_limit: Option<u64>,
+    pub(crate) upload_limit: Option<u64>,
     /// Its files are in a folder of their own, because their name was taken
     /// in the folder of the job.
     pub(crate) is_apart: bool,

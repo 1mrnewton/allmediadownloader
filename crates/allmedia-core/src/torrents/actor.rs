@@ -49,11 +49,12 @@ use crate::{
     task::Internal,
     torrents::{
         FilePriority, SeedLimit, SeedingEnd, TorrentCommand, TorrentDetails, TorrentFacts,
-        TorrentInfo, TorrentStage,
+        TorrentInfo, TorrentLimits, TorrentStage,
         asked::Asked,
         failures,
         hub::{Hub, Wishes},
         kept::Kept,
+        limits::OwnLimits,
         place::{self, Mending, Past, Place},
         record::{Marks, Numbers, Origin, Origins, Seeding, TorrentMeta},
         run::{
@@ -84,6 +85,9 @@ pub(super) struct Torrents {
     looks: HashMap<JobId, VecDeque<FileChoice>>,
     /// Complete torrents that go on sending when it is time for that.
     held: HashSet<JobId>,
+    /// The speed limits of each alone, for those that have run. The session
+    /// keeps them between two runs, while a torrent waits for its choice.
+    own: HashMap<JobId, OwnLimits>,
     /// Who waits to hear which file of a torrent stays. That is only known
     /// when the session has closed them and somebody has looked at them.
     leaving: HashMap<JobId, Answer>,
@@ -204,11 +208,16 @@ impl Torrents {
             known: HashMap::new(),
             looks: HashMap::new(),
             held: HashSet::new(),
+            own: HashMap::new(),
             leaving: HashMap::new(),
             going: HashMap::new(),
             ending: Arc::default(),
         }
     }
+}
+
+fn upload_slots(settings: &Settings) -> usize {
+    usize::try_from(settings.upload_slots).unwrap_or(usize::MAX)
 }
 
 fn of(settings: &Settings) -> Wishes {
@@ -487,15 +496,13 @@ impl Actor {
         if seeding == Seeding::On && (is_on || is_held) {
             return Some(Err(CoreError::NotAllowed("this download isn't paused")));
         }
-        // It has reached that one, and would end again at once.
-        let mut limit = torrent.seed_limit.unwrap_or(settings);
-        match seeding {
-            Seeding::Over(SeedingEnd::Ratio) => limit.ratio.on = false,
-            Seeding::Over(SeedingEnd::Time) => limit.time.on = false,
-            _ => {}
-        }
-        if limit != torrent.seed_limit.unwrap_or(settings) {
-            torrent.seed_limit = Some(limit);
+        let limit = torrent.seed_limit.unwrap_or(settings);
+        if matches!(seeding, Seeding::Over(_)) {
+            // The limit may be a higher one than that which it had reached.
+            let beyond = limit.beyond(torrent);
+            if beyond != limit {
+                torrent.seed_limit = Some(beyond);
+            }
         }
         torrent.seeding = Seeding::On;
         self.save_meta(id).await;
@@ -529,17 +536,14 @@ impl Actor {
                 seed_limit,
             } => {
                 if let Some(limit) = seed_limit {
-                    // The rules are those of the settings.
-                    let mut rules = Settings::default();
-                    rules.apply(Change::SeedRatio(limit.ratio))?;
-                    rules.apply(Change::SeedTime(limit.time))?;
+                    limit.check()?;
                 }
                 if let Some(no_file) = files.iter().find(|at| !torrent.files.is_file(**at)) {
                     return Err(no_such_file(*no_file));
                 }
                 torrent.files = torrent.files.only(&files);
                 torrent.sequential = sequential;
-                torrent.seed_limit = seed_limit;
+                torrent.seed_limit = seed_limit.or(torrent.seed_limit);
                 folder
             }
             _ => {
@@ -613,6 +617,9 @@ impl Actor {
             }
             TorrentCommand::SetSequential(id, is_sequential, reply) => {
                 let _ = reply.send(self.set_sequential(id, is_sequential).await);
+            }
+            TorrentCommand::SetLimits(id, limits, reply) => {
+                let _ = reply.send(self.set_limits(id, limits).await);
             }
             TorrentCommand::StopSeeding(id, reply) => {
                 let _ = reply.send(self.stop_seeding(id).await);
@@ -808,6 +815,26 @@ impl Actor {
         Ok(())
     }
 
+    async fn set_limits(&mut self, id: JobId, limits: TorrentLimits) -> Result<(), CoreError> {
+        let general = SeedLimit::of(self.preferences.saved());
+        let entry = self.visible_mut(id)?;
+        let torrent = entry.meta.torrent.as_mut().ok_or(NO_TORRENT)?;
+        limits.check()?;
+        torrent.download_limit = limits.download;
+        torrent.upload_limit = limits.upload;
+        torrent.seed_limit = limits.seeding;
+        self.save_meta(id).await;
+        if let Some(own) = self.torrents.own.get(&id) {
+            own.set(&limits);
+        }
+        if let Some(live) = self.torrents.live.get(&id) {
+            let limit = limits.seeding.unwrap_or(general);
+            let _ = live.orders.send(Order::Limit(limit.for_session()));
+        }
+        self.announce(id);
+        Ok(())
+    }
+
     async fn stop_seeding(&mut self, id: JobId) -> Result<(), CoreError> {
         let entry = self.visible_mut(id)?;
         let is_over = matches!(entry.seeding(), None | Some(Seeding::Over(_)));
@@ -847,6 +874,8 @@ impl Actor {
         };
         let known = self.torrents.known.get(&id).cloned();
         let hub = self.torrents.hub.clone();
+        let limits = TorrentLimits::of(&torrent);
+        let in_force = limits.with(hub.rates(), self.preferences.saved());
         let live = self.torrents.live.get(&id);
         let handle = live.and_then(|live| Some((live.handle.clone()?, live.has_files)));
         tokio::spawn(async move {
@@ -881,6 +910,8 @@ impl Actor {
                 details.met(peers, trackers, handle.stats().pieces);
             }
             details.listens_at = hub.address().await;
+            details.limits = limits;
+            details.in_force = in_force;
             let _ = reply.send(Ok(details));
         });
     }
@@ -957,6 +988,8 @@ impl Actor {
         let (stop, stopped) = watch::channel(false);
         let (orders, ordered) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared::default());
+        let own = self.torrents.own.entry(id).or_default().clone();
+        own.set(&torrent.map(TorrentLimits::of).unwrap_or_default());
         let only_seeds = entry.rec.state == JobState::Completed;
         let task = TorrentTask {
             id,
@@ -969,6 +1002,7 @@ impl Actor {
             only_seeds,
             stop: stopped,
             orders: ordered,
+            own,
             shared: shared.clone(),
             files: None,
         };
@@ -1199,7 +1233,7 @@ impl Actor {
             marks: torrent.files.clone(),
             sequential: torrent.sequential,
             limit: limit.for_session(),
-            upload_slots: usize::try_from(settings.upload_slots).unwrap_or(usize::MAX),
+            upload_slots: upload_slots(&settings),
             root: entry.root(),
             has_begun: entry.rec.downloaded > 0,
             search,
@@ -1457,6 +1491,7 @@ impl Actor {
         }
         let known = self.torrents.known.remove(&id);
         self.torrents.held.remove(&id);
+        self.torrents.own.remove(&id);
         let answer = self.torrents.leaving.remove(&id);
         // Before the first file goes.
         self.note_removal(id, delete_files).await;

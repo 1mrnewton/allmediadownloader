@@ -40,6 +40,7 @@ use super::{
     failures,
     hub::Hub,
     kept::Kept,
+    limits::OwnLimits,
     place::{self, Mending, Past, Place, Refusal},
     record::{Marks, Numbers, OnDisk, Origin, Origins, Proof, Proofs, Told},
 };
@@ -227,6 +228,8 @@ pub(crate) struct TorrentTask {
     /// Raised to end the run.
     pub(crate) stop: watch::Receiver<bool>,
     pub(crate) orders: mpsc::UnboundedReceiver<Order>,
+    /// The speed limits of this torrent alone. The actor changes them.
+    pub(crate) own: OwnLimits,
     pub(crate) shared: Arc<Shared>,
     /// Once it has a place for them.
     pub(crate) files: Option<Files>,
@@ -414,7 +417,7 @@ impl TorrentTask {
                 request.seeding = plan.limit;
                 request.upload_slots = plan.upload_slots;
                 request.peers = self.magnet.as_ref().map(peers).unwrap_or_default();
-                self.hub.limit(&mut request);
+                self.hub.limit(&mut request, &self.own);
                 session.add(request).map_err(failed)?
             }
         };
@@ -434,7 +437,7 @@ impl TorrentTask {
         let session = self.hub.session().await?;
         self.hub.forget(self.info_hash).await;
         let mut request = TorrentRequest::magnet(magnet);
-        self.hub.limit(&mut request);
+        self.hub.limit(&mut request, &self.own);
         let handle = (session.add(request)).map_err(|e| failures::of_session(&e))?;
         self.tell(Step::Joined(handle.clone(), false));
 

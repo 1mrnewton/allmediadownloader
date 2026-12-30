@@ -338,6 +338,8 @@ mod tests {
                 files: serde_json::from_str("\"-lnhp\"").unwrap(),
                 sequential: true,
                 seed_limit: Some(SeedLimit::of(&Settings::default())),
+                download_limit: Some(5000),
+                upload_limit: Some(6000),
                 origins: serde_json::from_str("\"-mwf\"").unwrap(),
                 is_apart: true,
                 is_open: true,
