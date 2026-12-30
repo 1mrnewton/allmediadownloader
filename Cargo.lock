@@ -424,6 +424,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-subtitles"
+version = "0.1.0"
+
+[[package]]
 name = "allmedia-testkit"
 version = "0.1.0"
 dependencies = [
