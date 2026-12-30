@@ -177,6 +177,11 @@ impl Saved {
         }
     }
 
+    /// True if something is at the place of a file.
+    pub(super) fn is_there(&self, file: usize) -> bool {
+        !matches!(self.files[file], Stamp::Absent | Stamp::Parked)
+    }
+
     /// True if a file has a place of its own, now and `then`, and nobody
     /// touched it.
     pub(super) fn is_same_file(&self, then: &Self, file: usize) -> bool {

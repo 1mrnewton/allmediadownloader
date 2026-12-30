@@ -126,6 +126,34 @@ async fn a_header_that_does_not_fit_the_rest_is_damage() {
     }
 }
 
+/// The version is ours, and another program has made the rest, or somebody
+/// has taken something away.
+#[tokio::test]
+async fn a_database_without_our_tables_or_columns_is_damage() {
+    let folder = Folder::new("tables");
+    let good = folder.good().await;
+    for (name, change, why) in [
+        ("settings", "DROP TABLE settings", "no such table: settings"),
+        ("jobs", "DROP TABLE jobs", "no such table: jobs"),
+        (
+            "column",
+            "ALTER TABLE jobs DROP COLUMN kind",
+            "no such column: kind",
+        ),
+        (
+            "key",
+            "DROP TABLE settings; CREATE TABLE settings (key TEXT, value TEXT)",
+            "ON CONFLICT",
+        ),
+    ] {
+        let db = folder.with(&format!("{name}.sqlite3"), &good);
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.execute_batch(change).unwrap();
+        other.close().unwrap();
+        assert_damaged(&refused(&db), &db, why);
+    }
+}
+
 /// SQLite reads no more of a file than it is asked for, so a database can
 /// open although some of it is gone.
 #[tokio::test]

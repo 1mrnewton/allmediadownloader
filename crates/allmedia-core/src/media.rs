@@ -533,8 +533,10 @@ impl Media {
         link: &SourceRequest,
         most: usize,
     ) -> Result<Option<Vec<u8>>, Failure> {
-        let cx = self.sites.cx(link);
-        let mut response = cx.get(&link.url, &[]).await.map_err(Failure::from)?;
+        let (watched, sent) = Sent::of_look(link);
+        let cx = self.sites.cx(&watched);
+        let response = cx.get(&watched.url, &[]).await;
+        let mut response = response.map_err(|e| sent.failed(e))?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(Failure::from)? {
             body.extend_from_slice(&chunk);

@@ -31,6 +31,16 @@ pub(crate) struct Torrent {
 impl Torrent {
     /// A folder `name` with these files, whose bytes no other torrent has.
     pub(crate) fn new(name: &str, files: &[(&str, usize)], trackers: &[&str]) -> Self {
+        Self::in_pieces(PIECE, name, files, trackers)
+    }
+
+    /// The same with pieces of another length.
+    pub(crate) fn in_pieces(
+        piece: usize,
+        name: &str,
+        files: &[(&str, usize)],
+        trackers: &[&str],
+    ) -> Self {
         let salt = name.bytes().map(usize::from).sum::<usize>();
         let contents: Vec<Vec<u8>> = files
             .iter()
@@ -39,7 +49,7 @@ impl Torrent {
             .collect();
         let hashes: Vec<u8> = contents
             .concat()
-            .chunks(PIECE)
+            .chunks(piece)
             .flat_map(|piece| *InfoHash::of(piece).as_bytes())
             .collect();
         let entry = |(path, length): &(&str, usize)| {
@@ -51,7 +61,7 @@ impl Torrent {
         let info = Item::dict([
             ("files", Item::list(files.iter().map(entry))),
             ("name", Item::from(name)),
-            ("piece length", Item::from(PIECE as i64)),
+            ("piece length", Item::from(piece as i64)),
             ("pieces", Item::from(hashes)),
         ]);
         let mut bytes = b"d".to_vec();

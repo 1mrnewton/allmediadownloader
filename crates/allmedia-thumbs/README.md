@@ -99,7 +99,8 @@ on the disk. What a crash leaves is removed at the next start.
 The last use is the file's time of change, noted once a minute at most.
 
 **Who can see them.** On Unix a picture has mode 0600, and the folder 0700 if it is
-made here. A folder that is there keeps its rights.
+made here. A folder that is there keeps its rights. Pictures of an older version of
+the app, which let others see them, are closed when the folder is opened.
 
 **Damage.** Nothing is decoded here, so a file with errors inside can get through.
 If the window can't show one, delete it: the server is asked again at the next `get`.

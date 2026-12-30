@@ -360,7 +360,7 @@ impl Actor {
     ) -> Result<Removed, CoreError> {
         self.visible_mut(id)?;
         self.row_facts.pictures.forget(id);
-        if self.remove_torrent(id, delete_files) {
+        if self.remove_torrent(id, delete_files).await {
             return Ok(Removed::default());
         }
         let entry = self.visible_mut(id)?;
@@ -388,7 +388,8 @@ impl Actor {
         Ok(self.purge(id, delete_files, false).await)
     }
 
-    /// Deletes a stopped job from memory, disk and the database.
+    /// Deletes a stopped job from memory, disk and the database. For a torrent
+    /// this only begins, and `torrent_gone` is the end of it.
     ///
     /// `just_completed`: the run that ended a moment ago finished the file.
     /// The saved state doesn't say so, because a job that is being removed
@@ -400,13 +401,16 @@ impl Actor {
         just_completed: bool,
     ) -> Removed {
         let mut removed = Removed::default();
+        if self.is_torrent(id) {
+            // It says itself what stays: see `answer_when_gone`.
+            self.purge_torrent(id, delete_files).await;
+            return removed;
+        }
         let Some(entry) = self.jobs.remove(&id) else {
             return removed;
         };
         self.order.retain(|j| *j != id);
-        if entry.meta.torrent.is_some() {
-            removed.left = self.purge_torrent(&entry, delete_files).await;
-        } else if let Some(dest) = &entry.rec.dest {
+        if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
             let is_complete = just_completed || entry.rec.state == JobState::Completed;
             let file = if just_completed {

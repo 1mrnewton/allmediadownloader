@@ -202,7 +202,13 @@ impl Origins {
     /// [proof](Proof) to say.
     pub(crate) fn note(&mut self, proofs: &Proofs) {
         for (file, proof) in proofs {
-            if matches!(self.of(*file), Origin::Unknown | Origin::Made) {
+            let is_news = match self.of(*file) {
+                Origin::Unknown | Origin::Made => true,
+                // The complete one had gone, and another was being made.
+                Origin::Whole => *proof == Proof::Making,
+                Origin::Found => false,
+            };
+            if is_news {
                 self.set(*file, proof.origin());
             }
         }
@@ -254,6 +260,9 @@ impl FromIterator<(usize, Origin)> for Origins {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Proof {
+    /// It was about to be made, and nothing was there. The app was cut off
+    /// before there was more to say, so nothing is in it if it is there.
+    Making,
     Made(FileId),
     /// All of it was there, and this is how the torrent has left it.
     Whole(saved::FileMark),
@@ -268,6 +277,7 @@ pub(crate) type Proofs = HashMap<usize, Proof>;
 impl Proof {
     pub(crate) fn of(note: Note<'_>) -> Self {
         match note {
+            Note::Making => Self::Making,
             Note::Made(found) => Self::Made(FileId::of(found)),
             Note::Whole(found) => Self::Whole(saved::FileMark::of(found)),
         }
@@ -275,14 +285,17 @@ impl Proof {
 
     pub(crate) fn origin(self) -> Origin {
         match self {
-            Self::Made(_) => Origin::Made,
+            Self::Making | Self::Made(_) => Origin::Made,
             Self::Whole(_) => Origin::Whole,
         }
     }
 
-    /// Whether this is the file, whatever has been written to it.
+    /// Whether this is the file, whatever has been written to it. One of which
+    /// it is only known that it was about to be made has to be empty. If it is
+    /// somebody else's all the same, there is nothing in it to be lost.
     pub(crate) fn is_of(self, found: &Metadata) -> bool {
         let id = match self {
+            Self::Making => return found.is_file() && found.len() == 0,
             Self::Made(id) => id,
             Self::Whole(mark) => mark.id(),
         };
@@ -394,6 +407,11 @@ pub(crate) struct TorrentMeta {
     pub(crate) has: u64,
     /// Seconds of sending while it was complete, in all runs.
     pub(crate) seeded: u64,
+    /// The user has removed the job, with its files (`true`) or without. To
+    /// look at those can take long, and the job goes after that. If the app is
+    /// cut off before, the next start ends what was begun.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) removing: Option<bool>,
 }
 
 impl TorrentMeta {
@@ -477,12 +495,17 @@ mod tests {
         let mut origins = Origins(vec![Unknown, Made, Whole, Found]);
         origins.note(&[(0, made), (1, whole), (2, made), (3, whole)].into());
         assert_eq!(origins.0, [Made, Whole, Whole, Found]);
+        // Of the third there is only to say that it was to be made anew.
+        origins.note(&[(2, Proof::Making), (3, Proof::Making), (4, Proof::Making)].into());
+        assert_eq!(origins.0, [Made, Whole, Made, Found, Made]);
 
         assert!(made.is_of(&here) && whole.is_of(&here));
         assert!(whole.is_whole(&here) && !made.is_whole(&here));
         let folder = std::fs::metadata(std::env::temp_dir()).unwrap();
         assert!(!made.is_of(&folder) && !whole.is_whole(&folder));
-        for proof in [made, whole] {
+        // There is something in it.
+        assert!(!Proof::Making.is_of(&here) && !Proof::Making.is_of(&folder));
+        for proof in [Proof::Making, made, whole] {
             let text = serde_json::to_string(&proof).unwrap();
             assert_eq!(serde_json::from_str::<Proof>(&text).unwrap(), proof);
         }
