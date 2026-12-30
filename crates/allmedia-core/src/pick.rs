@@ -1021,13 +1021,16 @@ mod tests {
         };
         let mp4 = Pieces::In(Some(Container::Mp4));
         let ts = Pieces::In(Some(Container::Ts));
+        let webm = Pieces::In(Some(Container::WebM));
         let protected = Pieces::No(ExtractError::Drm.into());
         for (pieces, ffmpeg, expected) in [
             (vec![(1, mp4)], false, "high"),
-            (vec![(1, ts.clone())], true, "high"),
-            // A transport stream is for ffmpeg.
-            (vec![(1, ts.clone())], false, "low"),
-            (vec![(1, ts.clone()), (0, ts.clone())], false, "240"),
+            (vec![(1, ts.clone())], false, "high"),
+            (vec![(1, ts)], true, "high"),
+            (vec![(1, webm.clone())], true, "high"),
+            // WebM is for ffmpeg.
+            (vec![(1, webm.clone())], false, "low"),
+            (vec![(1, webm.clone()), (0, webm.clone())], false, "240"),
             // What is not protected is there for everybody.
             (vec![(1, protected.clone()), (0, protected)], true, "240"),
         ] {
@@ -1037,7 +1040,7 @@ mod tests {
         }
 
         let only = info(vec![hls("high", FormatKind::Muxed, Some(720))]);
-        let playlists = read(&[(1, ts)]);
+        let playlists = read(&[(1, webm)]);
         let selector = Selector::parse(DEFAULT_FORMAT).unwrap();
         let offered = Offered::new(&only, &kit, &playlists);
         let failure = offered.pick(&selector).unwrap_err();
@@ -1050,7 +1053,8 @@ mod tests {
         let formats: Vec<Format> = (1..=20)
             .map(|n| hls(&n.to_string(), FormatKind::Muxed, Some(n * 10)))
             .collect();
-        let ts = Pieces::In(Some(Container::Ts));
+        // What only ffmpeg takes.
+        let webm = Pieces::In(Some(Container::WebM));
         let mp4 = Pieces::In(Some(Container::Mp4));
         let protected = Pieces::No(ExtractError::Drm.into());
         let read = |pieces: &[&Pieces]| {
@@ -1061,15 +1065,15 @@ mod tests {
             playlists
         };
         for (pieces, guess) in [
-            (vec![&ts, &ts], None),
-            (vec![&ts, &ts, &ts], Some(Some(Container::Ts))),
-            (vec![&mp4, &ts, &ts, &ts], None),
-            (vec![&ts, &ts, &ts, &protected], None),
+            (vec![&webm, &webm], None),
+            (vec![&webm, &webm, &webm], Some(Some(Container::WebM))),
+            (vec![&mp4, &webm, &webm, &webm], None),
+            (vec![&webm, &webm, &webm, &protected], None),
             (vec![&protected, &protected, &protected], None),
         ] {
             assert_eq!(read(&pieces).guess(&formats[19]), guess, "{pieces:?}");
         }
-        let playlists = read(&[&ts, &ts, &ts]);
+        let playlists = read(&[&webm, &webm, &webm]);
         // Of the sound they tell nothing, and it has not been read itself.
         let audio = hls("a", FormatKind::AudioOnly, None);
         assert_eq!(playlists.guess(&audio), None);
@@ -1214,19 +1218,19 @@ mod tests {
     #[test]
     fn a_stream_chosen_by_its_id_says_why_whatever_else_there_is() {
         let kit = Kit::of_test(false);
-        let ts = Pieces::In(Some(Container::Ts));
+        let webm = Pieces::In(Some(Container::WebM));
         let drm = Pieces::No(ExtractError::Drm.into());
         let live = Pieces::No(Failure::new(FailureKind::Unsupported, "a live stream"));
         let stream = |kind| hls("s", kind, Some(720));
         for (stream, pieces, kind) in [
             (
                 stream(FormatKind::Muxed),
-                Some(&ts),
+                Some(&webm),
                 FailureKind::NeedsFfmpeg,
             ),
             (
                 stream(FormatKind::VideoOnly),
-                Some(&ts),
+                Some(&webm),
                 FailureKind::NeedsFfmpeg,
             ),
             (stream(FormatKind::Muxed), Some(&drm), FailureKind::Drm),

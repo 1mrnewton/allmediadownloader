@@ -44,7 +44,11 @@ fn refusal(spec: &OpSpec) -> Option<String> {
     if spec.inputs.is_empty() {
         return Some("The streams of the input are not known".into());
     }
-    if let Some(reason) = spec.inputs.iter().find_map(unreadable_container) {
+    if let Some(reason) = spec
+        .inputs
+        .iter()
+        .find_map(|stream| unreadable(spec.kind, stream))
+    {
         return Some(reason);
     }
 
@@ -85,9 +89,19 @@ fn refusal(spec: &OpSpec) -> Option<String> {
 }
 
 /// Why a stream cannot be read where it sits now, if it cannot.
-fn unreadable_container(stream: &StreamDesc) -> Option<String> {
+fn unreadable(kind: OpKind, stream: &StreamDesc) -> Option<String> {
     match stream.container {
         Some(Container::Mp4 | Container::M4a) => None,
+        // The pieces of a stream, or one file of it. A merge gets its
+        // streams joined first, and they are MP4 then.
+        Some(Container::Ts) => match kind {
+            OpKind::JoinSegments | OpKind::Remux => match stream.video_codec() {
+                Some(VideoCodec::Av1) => Some("Can't copy AV1 video out of MPEG-TS yet".into()),
+                _ => None,
+            },
+            OpKind::ExtractAudio => Some("Can't take the audio out of MPEG-TS yet".into()),
+            _ => Some("Can't merge MPEG-TS files yet".into()),
+        },
         Some(other) => Some(format!("Can't read {other} yet")),
         None => Some("The container of the input is not known".into()),
     }
@@ -239,16 +253,39 @@ mod tests {
     }
 
     #[test]
-    fn a_transport_stream_is_refused_in_words() {
+    fn a_transport_stream_is_joined_and_remuxed_and_no_more() {
         let ts = |codec: StreamDesc| codec.in_container(Container::Ts);
-        let join = spec(
-            OpKind::JoinSegments,
-            vec![ts(h264()), ts(aac())],
-            Container::Mp4,
+        let hevc = || video(VideoCodec::Hevc, Container::Ts);
+        for kind in [OpKind::JoinSegments, OpKind::Remux] {
+            for (streams, out) in [
+                (vec![ts(h264()), ts(aac())], Container::Mp4),
+                (vec![hevc(), ts(aac())], Container::Mp4),
+                (vec![hevc()], Container::Mp4),
+                (vec![ts(aac())], Container::Mp4),
+                (vec![ts(aac())], Container::M4a),
+            ] {
+                let spec = spec(kind, streams, out);
+                assert_eq!(supports(&spec), Support::Yes, "{spec}");
+            }
+        }
+        let no = |kind, streams, out| reason(&spec(kind, streams, out));
+        let (join, mp4, m4a) = (OpKind::JoinSegments, Container::Mp4, Container::M4a);
+        assert_eq!(
+            no(join, vec![video(VideoCodec::Av1, Container::Ts)], mp4),
+            "Can't copy AV1 video out of MPEG-TS yet"
         );
-        assert_eq!(reason(&join), "Can't read MPEG-TS yet");
-        let remux = spec(OpKind::Remux, vec![ts(h264())], Container::Mp4);
-        assert_eq!(reason(&remux), "Can't read MPEG-TS yet");
+        assert_eq!(
+            no(join, vec![audio(AudioCodec::Mp3, Container::Ts)], m4a),
+            "Can't copy MP3 audio yet"
+        );
+        assert_eq!(
+            no(OpKind::Merge, vec![ts(h264()), aac()], mp4),
+            "Can't merge MPEG-TS files yet"
+        );
+        assert_eq!(
+            no(OpKind::ExtractAudio, vec![ts(h264()), ts(aac())], m4a),
+            "Can't take the audio out of MPEG-TS yet"
+        );
     }
 
     #[test]
@@ -354,8 +391,13 @@ mod tests {
             spec(OpKind::Tag, vec![aac()], Container::M4a),
             spec(OpKind::Remux, vec![h264()], Container::WebM),
             spec(
+                OpKind::ExtractAudio,
+                vec![aac().in_container(Container::Ts)],
+                Container::M4a,
+            ),
+            spec(
                 OpKind::Remux,
-                vec![h264().in_container(Container::Ts)],
+                vec![video(VideoCodec::Av1, Container::Ts)],
                 Container::Mp4,
             ),
             spec(OpKind::Merge, vec![h264()], Container::Mp4),

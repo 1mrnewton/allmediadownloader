@@ -2,17 +2,20 @@
 
 A media backend for [`allmedia-media`](../allmedia-media) written on
 [Cutlass](https://github.com/1mrnewton/cutlass)'s container crates. It does
-the MP4 work of a download in pure Rust, with no external program:
+the MP4 work of a download, and turns HLS streams in MPEG-TS pieces into an
+MP4, in pure Rust with no external program:
 
 | Operation | What it takes | What it writes |
 |---|---|---|
 | `Merge` | one video file (H.264, HEVC or AV1) and one AAC audio file, each a plain or fragmented MP4 | one plain MP4 |
 | `JoinSegments` | the init piece and the fragmented MP4 pieces of an HLS or DASH stream | one plain MP4 (M4A for audio alone) |
-| `Remux` | an MP4 or M4A file, fragmented or plain | a plain MP4 or M4A |
+| `JoinSegments` | the MPEG-TS pieces of an HLS stream: H.264 or HEVC video, AAC audio, or one of them | one plain MP4 (M4A for the sound alone) |
+| `Remux` | an MP4 or M4A file, fragmented or plain, or one MPEG-TS file as above | a plain MP4 or M4A |
 | `ExtractAudio` | an MP4 with an AAC track | that track alone, unconverted, as M4A |
 
 Nothing is decoded or encoded. Every sample goes into the output byte for
-byte.
+byte. The pictures of a transport stream get the form an MP4 stores them in,
+which changes the marks between their units and nothing in them.
 
 ```rust
 use std::sync::Arc;
@@ -30,7 +33,9 @@ answered from the operation's shape alone, with no file opened:
 |---|---|
 | VP9 + Opus into WebM | `Can't write WebM yet` |
 | Audio converted to MP3 | `Can't convert audio to MP3 yet` |
-| MPEG-TS segments into MP4 | `Can't read MPEG-TS yet` |
+| AV1 in MPEG-TS | `Can't copy AV1 video out of MPEG-TS yet` |
+| A merge of MPEG-TS files, which are joined first instead | `Can't merge MPEG-TS files yet` |
+| The audio track taken out of an MPEG-TS file with a picture | `Can't take the audio out of MPEG-TS yet` |
 | Opus audio in an MP4 | `Can't copy Opus audio yet` |
 | Title, artist, cover art | `Can't write tags yet` |
 | Subtitles | `Can't put subtitles into a file yet` |
@@ -57,7 +62,7 @@ but whether it handles real files from sites is not known.
 | Convert audio → MP3 | `cutlass-aac` (decoder), `cutlass-mp3` (`Mp3Encoder`), `cutlass-mp3-container` (`Mp3Mux`) | **Partly: in Cutlass, not used here** | Read. All three are in the `development` branch now. The AAC decoder is AAC-LC only: by its own notes it does not do HE-AAC (SBR, PS) or xHE-AAC. No ID3 tag writer was found; the MP3 container crate only measures tags to skip them. |
 | Opus audio | `cutlass-opus` (decoder, encoder), `cutlass-ogg` (`OggMux`), `cutlass-isobmff` (`Opus` entry with `dOps`), `cutlass-matroska` (`A_OPUS`) | **Partly: in Cutlass, not used here** | Read. Merged into `development`. Copying Opus needs no codec, only a container: the MP4 reader and writer have the entry, and the writer adds the pre-skip edit. Not run. |
 | VP9/AV1 + Opus → WebM/MKV | `cutlass-matroska` (`MatroskaDemux`, `MatroskaMux`) | **Partly: in Cutlass, not used here** | Read. No longer a stub: about 7,000 lines, reads and writes Matroska and WebM, with `V_VP9`, `V_AV1`, `V_MPEG4/ISO/AVC`, `V_MPEGH/ISO/HEVC`, `A_OPUS`, `A_VORBIS`, `A_AAC`. Subtitle tracks are listed as not supported. Not run. |
-| HLS with MPEG-TS segments → MP4 | `cutlass-mpegts` (`TsDemux`, `TsMux`) | **Partly: in Cutlass, not used here** | Read. No longer a stub: about 9,500 lines. The reader gives AAC as raw frames with their configuration, which is what an MP4 takes, and H.264 and HEVC as Annex B access units, which is not: an MP4 needs length-prefixed units and an `avcC`/`hvcC` record. `cutlass-codec` has the conversions (`annex_b_to_length`, `write_avc_config`, `write_hevc_config`). Joining the two is work for this crate. Not run. |
+| HLS with MPEG-TS segments → MP4 | `cutlass-mpegts` (packets, tables, PES, access units), `cutlass-codec` (`avcC`, `hvcC`) | **Ready, done here** | Run. H.264 and HEVC with AAC, with and without B-frames, from ffmpeg's packager with libx264, libx265 and Apple's hardware encoders. Every sample compared with the MP4 the pieces were cut from, and an ffmpeg decode of both. `TsDemux` itself is not used, see [Transport streams](#transport-streams). |
 | Embed title/artist/cover art in MP4/M4A | `cutlass-isobmff` | **Partly: cover only** | Read. The writer embeds a JPEG cover (`set_cover_art`, `ilst`/`covr`) and reads and writes the `iTunSMPB` gapless note. It writes no text tags: no title, artist, album or date. PNG covers are refused. |
 | Embed subtitles | none | **Missing** | Read. `cutlass-isobmff` has no text sample entry (`tx3g`, `wvtt`, `stpp`), and `cutlass-matroska` lists subtitle tracks as not supported. |
 
@@ -74,8 +79,10 @@ By git, pinned to one commit, in this crate's own manifest:
 cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
 ```
 
-It brings in three Cutlass crates (`cutlass-isobmff`, `cutlass-codec`,
-`cutlass-container`) and nothing from crates.io. The repository can be
+`cutlass-mpegts` and `cutlass-codec` come from the same commit in the same
+way. Together they bring in five Cutlass crates (`cutlass-isobmff`,
+`cutlass-mpegts`, `cutlass-adts`, `cutlass-codec`, `cutlass-container`) and
+nothing from crates.io. The repository can be
 fetched without signing in. The first build downloads the whole repository,
 about 100 MB, into cargo's own cache; later builds do not.
 
@@ -83,7 +90,7 @@ Because of the git dependency this crate cannot be published to crates.io
 (`publish = false`). That changes when the Cutlass crates it needs are
 published.
 
-Moving to a newer Cutlass is one line: change `rev`, run the tests, run the
+Moving to a newer Cutlass is one commit id: change `rev` in all three, run the tests, run the
 ignored ffprobe test.
 
 ## How a run goes
@@ -91,15 +98,18 @@ ignored ffprobe test.
 - The copy runs on a thread of its own. The future `run` returns never
   blocks the thread that polls it, and the crate needs no async runtime.
 - All inputs are opened and understood before anything is written. An
-  input that is missing, cut short, not MP4, or not what the operation says
-  leaves the output's folder as it was.
+  input that is missing, of another kind, or not what the operation says
+  leaves the output's folder as it was. So does an MP4 that is cut short.
 - The output is written to `.<name>.<process>-<n>.part` beside its final
   place and renamed when it is whole. The output may be one of the inputs.
 - A cancel is seen between two samples and inside every read. The run
   removes its temporary file and returns `MediaError::Cancelled`. Dropping
   the future does the same.
 - Progress is the share of the input bytes read, reported at most ten
-  times a second. It never goes back.
+  times a second. It never goes back. When a copy has to start over (see
+  [Transport streams](#transport-streams)), it runs ahead and waits at 99 %.
+- The media is not held in memory, however long a stream is. Only the index
+  is, which has an entry for every sample.
 - Errors are `MediaError`. Nothing of Cutlass's types leaves the crate.
 
 ### What the output keeps
@@ -140,11 +150,13 @@ file, in whatever order the tracks lie in it:
   goes on, moves nothing. There is no room for the samples of the overlap, so
   they pass by in an instant, and until they have that track is late.
 - **A hole** of up to ten seconds in which no track has a sample is held.
-  Everything after it plays at its own time.
+  Everything after it plays at its own time. While a picture that was decoded
+  early is still to be shown, there is no hole.
 - **A longer jump forwards, or any other jump back**, is a break in the
   clock. It is closed up by one amount for all tracks: the largest that puts
-  no track's new samples before the end of its old ones. A track that is not
-  in the file is moved with the others.
+  no track's new samples before the end of its old ones, and no new picture
+  before one that is still to be shown. A track that is not in the file is
+  moved with the others.
 
 **Inside a file the times are trusted as they are**, a jump forwards
 included. A file in which a track starts again (a fragment that starts more
@@ -165,10 +177,181 @@ The limits of this:
 
 The two files of a merge have a clock each, and neither is corrected.
 
+### Transport streams
+
+A `.ts` file is read as packets of 188 bytes (also with the 4 bytes in front
+or the 16 behind that some have). `src/ts.rs` lists the parts.
+
+**What is taken.** The first program with a picture or sound, and of it the
+first H.264 or HEVC stream and the first AAC stream. Timed metadata (ID3) and
+everything else is left out. For an M4A only the sound is taken. A stream
+that is listed and never has anything in it is left out too.
+
+**A picture or sound that starts late**, in a table after the first, is taken as
+well and keeps its place in time. An MP4 needs to know its tracks from the
+start. So what the operation says is there is looked for in the later tables
+before anything is written, and when something turns up that it did not mention,
+the copy starts over and looks through the whole stream first.
+
+**Whether an input is one** is told by its first bytes, and by what the
+operation says when those say nothing.
+
+**Where the parameter sets go.** The track is `avc1` or `hvc1`, always.
+
+| The sets (SPS, PPS, VPS) | What is written |
+|---|---|
+| Stay the same, however often they are repeated | Once, in the track's description |
+| One with a number that was not there before | Added to the description |
+| One comes again under its number with other contents | The copy starts over. Every key picture then carries the sets it needs, and the description has the first ones |
+| Another picture size, colour format or bit depth | Refused, with both sizes in the message: one track can't hold it |
+
+The standard's names for tracks with sets among the pictures are `avc3` and
+`hev1`. Apple's players refuse files that have them. With the usual names
+AVFoundation (macOS 27) played the same files and showed every picture as
+ffmpeg does, so those are written.
+
+**Times.** They have 33 bits and start again from zero after 26.5 hours; a
+turn is no break. Between pieces the rule above holds. A frame that starts in
+one piece and ends in the next belongs to the first. A picture without a time
+follows the one before it by the same step; when pictures are shown in another
+order than they are stored in, that can't be told, and the input is refused.
+
+**A time that is wrong**, by a damaged bit for instance, moves nothing but the
+picture or the sound it is of. Every PES packet waits for the next one of its
+stream, which says whether the clock has gone to a new place or the time was
+wrong.
+
+That a time is not where it was due does not make it wrong: a stream may have
+gaps, and a gap stays where it was. **A time is replaced only when one flipped
+bit explains the difference**, and then by the time without that flip. The first
+sound of a stream is due as long before the next one as it lasts itself. When
+sound is missing between the two and no single bit accounts for it, the first
+keeps its time, and the hole stays behind it. Any other time is believed. Only
+one that can't be right, because it goes back inside a piece or is far from
+all there is in either stream, counts as if there were none: such a picture
+comes after the one before it, and such sound is left out, unless it fills
+the hole it is in to the end.
+
+Where the next time is in another piece, which may have a clock of its own, the
+pictures of its own piece decide instead: a clip may have all its sound in one
+PES packet. The first picture of a clock, when its time is wrong, starts with the
+sound of its piece. When it says that it is decoded more than five minutes before
+it is shown, one of the two times is wrong, and the one that is near the sound
+counts. Less than 50 ms is not noticed, and refuses nothing.
+
+A time to show a picture at is looked at when it is more than a second away from
+what is usual, and none of the 16 pictures decoded after it comes that late as
+well. It is believed too, unless one bit explains it or it waits for more than
+five minutes. When the clock jumps far ahead or back after such a picture, those
+that come later say nothing about it, and it is decided there and then. When
+the times of the pictures go back and forth all the time, the input is refused.
+
+**Pictures may stand for as long as they like, and the sound may be written long
+before them.** An encoder that is given few pictures puts all the sound of a
+clip in front of the first one. So where the sound was when a picture was
+written says nothing. Inside a piece times only go forward: those that come in
+order are right, however far apart they are. The sound says whether the clock
+went on between two pieces. The first and the last picture of a clip, which have
+a neighbour on one side only, are right when they lie among the times of the
+sound that belongs to their piece.
+
+**A first picture that is decoded early.** Encoders that store pictures in
+another order than they are shown in have the first one decoded one or two whole
+pictures before it is shown. With slides that is half a minute. Picture and
+sound of a piece belong together when their first times are near each other,
+decoded or shown, and a break between two clips is closed up by when they are
+shown, so it leaves no gap. The pictures of the second clip that would have to
+be decoded before the end of the first are decoded later, and shown on time.
+
+**In a stream of video alone** nothing says whether a picture stood for long
+between two pieces or the clock jumped. So the rule for holes holds there too:
+with more than ten seconds between the last picture of one piece and the first
+of the next, the gap is closed up, and the picture before it lasts as long as
+the one before that in its piece, or a thirtieth of a second. Up to ten seconds,
+and inside a piece, every picture stands for as long as it did. Pictures stay in
+their order, and none lies before the start of the file.
+
+Damage goes unnoticed, or an unusual stream is taken for a damaged one, in these
+cases:
+
+| Case | What happens |
+|---|---|
+| A clock starts anew between two pieces, and a time right beside that place is wrong by less than ten seconds, or lies between the old clock and the new, or the clip after it has a first picture that is decoded early | It is taken as it is. The rest of the file may be off by about as much, or the input is refused |
+| A clip on a clock of its own has all sound of its first piece in one PES packet, and that packet's time is wrong by less than twelve seconds or so | It is taken as it is, and the clip's picture and sound are out of step by as much |
+| The same clip, and the time of its first picture is wrong, or that of the packet while the pictures stand for long | Nothing says which of the two is wrong. The first picture may be shown before or after the others by what the bit is worth, or the input is refused |
+| Among pictures that stand long, a wrong time still lies between its neighbours, or a picture says it is shown later but before the sound of its clip is over | It is taken as it is. A clip after it starts later by as much as the picture is shown after the end |
+| Among pictures that stand long, a wrong time comes after the next one, but before the one after that, and nothing says at what pace they come | It may be taken as it is, and the next one is put after it instead |
+| A clip on a clock of its own, such as an advert, is cut in between slides whose sound lies in other pieces than they do | The slides after it may be out of step with their sound, by as long as some of them stand |
+| A clip whose first picture is decoded early is cut before its sound starts, so that its first piece has pictures alone. That takes a key picture among the first three or so | Picture and sound of that clip may be out of step, by seconds |
+| The first picture of slides is decoded early, the time it is shown at is wrong, and the sound of its clip has not started when the next two pictures have | It is shown when it is decoded, and the sound starts after it by as much as that is early |
+| There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
+| Two or more bits of one time are wrong | It is believed when it could be right, and the file has the gap that it says. When it can't be, the picture follows the one before it, and the sound is left out |
+| Sound is missing right after the first sound of a clock, for exactly as long as one bit is worth, to within a millisecond. With whole frames at 44.1 kHz that takes 46.6 s | The first sound may be taken for the wrong one, and be put right in front of the second |
+| Sound is missing for about as long as one bit is worth, to within 50 ms or a 64th of it (1.5 s, 2.9 s, 11.7 s and so on), and only the last PES packet of a clip or of the stream comes after that | It may be put right behind the sound before the hole: a wrong time would look the same |
+| A picture waits long to be shown and nothing of the sound says that this is right: the sound is over or away by then, or in PES packets of many seconds of which the next has not come. It is later than usual by what one bit is worth, to within 50 ms or a 64th of it: 1.5 s, 2.9 s, 11.7 s and so on. It may be the last picture of a clip or one in the middle | It is shown right after those before it |
+| The sound was away for more than ten seconds and is back in the same piece as a slide that is shown earlier than that by what one bit is worth, to within 50 ms | The slide may be shown when the sound comes back |
+| Slides are decoded early, and their sound is away for more than ten seconds at a time. Slides of up to ten seconds stay in step but for a few places of the hole. Those that stand longer have between two pieces no more to go by than pictures alone (see above) | The hole may be closed up, or the input is refused because its times seem to start again inside a piece |
+| A clip follows whose clock is behind by less than a second or two, and its pictures go on across the border | That is an overlap in one track only (see above). Some of the sound at the border passes by in an instant |
+
+**What is damaged or missing** is left out, and what follows keeps its time:
+
+| Input | What happens |
+|---|---|
+| A piece is missing | A hole of up to ten seconds stays, a longer one is closed up, for both tracks alike |
+| A piece is cut in the middle, or packets are missing | The picture that is not whole is left out, also when it lies in several PES packets, and one of which nothing says that it is whole. Frames of sound that are whole stay |
+| A piece is empty, or has tables only | Passed over |
+| A piece has filling behind its packets: one byte over and over, or a few bytes of any kind | Passed over. Nothing is left out |
+| A piece has other bytes in it that are no packets | They are passed over, and the picture they are in is left out |
+| Bytes are missing from the middle of a packet | It is filled up with what comes behind the hole, and no other packet starts where it ends. It counts as missing with all that is in it, and so do the pictures and the sound it had a part of |
+| A piece has no packet at all | Refused: it is something else, such as an error page |
+| The first pieces do not start with a key picture | Pictures before the first key picture are left out, sound is not |
+| A later piece does not | Copied as it is |
+
+**A piece that ends early, exactly between two packets**, looks like a piece
+that is whole. Its last picture is known to be cut when its PES packet says how
+long it is, which writers do for small pictures, or when the packets are
+counted on through the pieces, which shows at the start of the next one. It
+can't be seen, and the picture is written as far as it goes, in the last piece
+of a stream, in a stream that counts anew in every piece, and when a multiple of
+16 packets is missing, because the count goes to 16. Two streams or tables have
+to agree that the count goes on before it is relied on.
+
+**A hole that can't be seen.** When the number of bytes that are missing is a
+multiple of 188 and they are not whole packets, everything after the hole is
+where it should be, and the packet it starts in passes for whole. The same goes
+for a hole that reaches into the last packet of a piece: what is left of that
+looks like a few bytes behind the packets. The picture or sound in that packet
+may then be written with a part of another in it.
+
+**Sound.** AAC frames are taken out of their ADTS headers, which make the
+description of the track. HE-AAC (v1 and v2) that is signalled only inside the
+stream is copied with it and described as the AAC it is built on; players find
+it as they do in the stream (tried with ffmpeg and AVFoundation). A change of
+sample rate, channels or profile that lasts is refused. So are channel layouts
+that only the stream itself describes, and several blocks in one frame.
+
+**Refused by name:** scrambled packets (a few among clear ones are enough, one
+alone is taken for damage), SAMPLE-AES, sound that is MP3, MP2,
+AC-3, E-AC-3, Opus or AAC in LATM frames, video that is MPEG-2 or MPEG-4 part 2,
+and a stream that changes from one codec to another part-way.
+
+**What a transport stream can't say** is lost before it gets here: the silence
+an encoder puts in front of the first sound (one packet, 23 ms at 44.1 kHz) is
+heard, and the last packet is not shortened.
+
+**Why not `TsDemux`.** It reads one file, not pieces. It takes a packet counter
+that starts again in the next piece for a loss and drops the picture before it,
+keeps to the first table of a program, and does not report a change of the
+sound's settings or scrambled packets as such. What it is built of is used:
+packet headers, tables, the PES assembler and the finder of picture borders.
+`write_avc_config` leaves out the four bytes that High profiles add, and
+`write_hevc_config` always says 4:2:0 and goes by the profile for the depth;
+both are set right here.
+
 ### What it does not carry over, and says so
 
 - **Protected media.** A track with an encrypted sample entry (`encv`,
-  `enca`) is recognised and the input refused by name. Nothing here
+  `enca`), or a transport stream that is scrambled or encrypted, is recognised and the input refused by name. Nothing here
   decrypts.
 - **A picture stored turned.** A phone writes an upright video as a
   sideways picture and a note to turn it. Cutlass's writer does not write
@@ -199,31 +382,67 @@ The two files of a merge have a clock each, and neither is corrected.
 ```sh
 cargo test -p allmedia-media-cutlass
 cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffprobe and ffmpeg
+cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpeg with x264 and x265
 ```
 
 - `tests/conformance.rs` runs the shared harness of `allmedia-media` over
-  ten operations and reads every output back with Cutlass's reader: stream
+  fifteen operations and reads every output back with Cutlass's reader: stream
   count, codecs, sample count, every sample's bytes and times, and length
   within a frame.
 - `tests/routing.rs`: what is taken, what is refused and why, and a router
   with only this backend planning the MP4 merge on it.
+- `tests/ts.rs`: transport streams. Pieces cut at every packet, tables that
+  change, several programs, a picture or sound that starts late, holes, damage,
+  packets lost at every place, bytes missing from inside them, protection, changed parameter
+  sets, and 300 streams damaged at random. The pieces were cut from an MP4
+  with nothing re-encoded, and every sample is compared with that MP4's.
+- `tests/memory.rs`: 160 MB of pictures through a process that stays at its
+  size.
 - `tests/cancel.rs`: a cancel, and a dropped future, in the middle of a
-  merge of an input made large at test time.
+  merge of an input made large at test time, and a cancel in the middle of a
+  long transport stream.
 - `tests/timing.rs`: streams made from the fixtures by rewriting the decode
-  times of their pieces, one file per piece: holes, steps of any size,
-  restarts, pieces without one of the tracks, sound that is a constant bit
-  before or after the picture, and a thousand random mixtures of these. Each
-  with the picture first, the sound first, and each track in a fragment of
-  its own. The distance between every picture and every sound of a piece is
-  compared with the input's. Then several fragments in one file: exact with
-  a steady clock, refused when it starts again.
+  times of their pieces, one file per piece: holes, steps of any size, restarts,
+  pieces without one of the tracks, sound that is a constant bit before or after
+  the picture, and a thousand random mixtures of these. Each with the picture
+  first, the sound first, and each track in a fragment of its own. The distance
+  between every picture and every sound of a piece is compared with the input's.
+  Then several fragments in one file: exact with a steady clock, refused when it
+  starts again. For transport streams: a clock that breaks between pieces or
+  turns over, a missing piece, pictures that stand for up to minutes while the
+  sound goes on, clips that start with a still picture on a clock of their own,
+  sound that is written up to a whole clip before its pictures, first pictures
+  that are decoded early, 1500 mixtures of clips at any pace on clocks that
+  break anywhere, 1500 of clips with all sound of a piece in one PES packet,
+  pictures without sound, and single bits changed in the times of pictures and
+  sound, also of slides, of a still that opens a clip, of a piece's only
+  sound, and of the last pictures before a clock that is far ahead.
+- `tests/holes.rs`: sound that is missing from transport streams, behind the
+  first sound of the stream and of a clip on another clock, with small and large
+  PES packets: a lost packet, holes of any length up to seconds, and 300 joins
+  of clips with one stretch of sound taken out. The sound stays where it was,
+  and so does the hole. The same for holes of up to 40 s between PES packets
+  that are as long, and between slides that are decoded early. Then 800 joins of
+  pictures at any times with sound in PES packets of any length, and single bits
+  changed in the first sound of a clip and in the time a picture is shown at.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
   inputs, protected and turned files, existing outputs, progress.
-- `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output
-  and compares an ffmpeg decode of it with a decode of its inputs. It also
-  checks a stream whose times had to be mended.
+- `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output and
+  compares an ffmpeg decode of it with a decode of its inputs. It also checks a
+  stream whose times had to be mended, transport streams made on the spot whose
+  parameter sets change or whose pictures stand for long, and the description of
+  eight colour formats and depths against ffmpeg's.
+- `tests/encoded.rs` has x264, with and without pictures stored in another
+  order, and x265 encode slides and clips that open with a still picture, and
+  joins them in 1580 ways: on one clock, on clocks that go back by 1 to 60
+  seconds, beside a moving clip, and with clips that have all their sound in
+  one PES packet. It also changes single bits in the times of the first picture
+  of such clips. Those tests are ignored by default. Two need no encoder: an
+  advert after the first piece of slides, in 216 ways made from the fixtures, and
+  one that takes samples away to see that the comparison notices.
 
 The fixtures in `tests/fixtures` are one second of a test pattern and a
-tone, under 100 kB together. `tests/fixtures/make.sh` says how each was
+tone, under 100 kB together, and in `ts` three seconds as an MP4 and as the
+transport stream cut from it, under 180 kB. `tests/fixtures/make.sh` says how each was
 made. ffmpeg made them; neither the crate nor the tests that run by default
 use it.
