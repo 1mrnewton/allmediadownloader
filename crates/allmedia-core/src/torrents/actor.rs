@@ -13,7 +13,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -76,6 +79,8 @@ pub(super) struct Torrents {
     looks: HashMap<JobId, VecDeque<FileChoice>>,
     /// Complete torrents that go on sending when it is time for that.
     held: HashSet<JobId>,
+    /// Raised when the core has ended, for whoever still reads files.
+    ending: Arc<AtomicBool>,
 }
 
 /// A torrent that has a task.
@@ -180,6 +185,7 @@ impl Torrents {
             known: HashMap::new(),
             looks: HashMap::new(),
             held: HashSet::new(),
+            ending: Arc::default(),
         }
     }
 }
@@ -625,6 +631,7 @@ impl Actor {
     fn look_for(&self, id: JobId, choice: FileChoice, look: Look) {
         let kept = self.torrents.hub.kept.clone();
         let itx = self.itx.clone();
+        let ending = self.torrents.ending.clone();
         tokio::spawn(async move {
             let saved = kept.resume(id).await;
             let looked = tokio::task::spawn_blocking(move || {
@@ -636,10 +643,9 @@ impl Actor {
                     saved,
                     is_last: !look.is_open,
                 };
-                let (root, never) = (&look.root, AtomicBool::new(false));
-                let (marks, files) = (&look.marks, &look.files);
+                let (root, marks, files) = (&look.root, &look.marks, &look.files);
                 let refused = Mending::Refused;
-                let origins = place::settle(root, info, marks, files, &past, refused, &never)?;
+                let origins = place::settle(root, info, marks, files, &past, refused, &ending)?;
                 Ok(Looked { origins, have })
             });
             let looked = looked.await.unwrap_or_else(|_| Err(failures::stopped()));
@@ -1373,6 +1379,7 @@ impl Actor {
         let root = entry.root();
         let mut origins = torrent.origins.clone();
         let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
+        let ending = self.torrents.ending.clone();
         let removal = tokio::spawn(async move {
             if let Some(info_hash) = info_hash {
                 hub.forget(info_hash).await;
@@ -1388,7 +1395,7 @@ impl Actor {
                     is_apart,
                     all: delete_files,
                 };
-                let _ = tokio::task::spawn_blocking(move || removal.run()).await;
+                let _ = tokio::task::spawn_blocking(move || removal.run(&ending)).await;
             }
             hub.kept.forget(id).await;
         });
@@ -1419,6 +1426,7 @@ impl Actor {
     }
 
     pub(super) async fn end_torrents(&mut self) {
+        self.torrents.ending.store(true, Ordering::Relaxed);
         self.torrents.hub.stop().await;
     }
 

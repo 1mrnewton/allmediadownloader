@@ -9,7 +9,7 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use allmedia_torrent::storage::{DiskStorage, Error, Note, Owner, Owners, Selection, Storage};
 use support::{Folder, Torrent, check};
@@ -173,7 +173,7 @@ fn a_file_nobody_wants_and_somebody_has_stays_as_it_is() {
     let owners = [Owner::Torrent];
     let (storage, _) = open(&torrent, &folder, Selection::only([0]), &owners);
     let storage = storage.unwrap();
-    let never = std::sync::atomic::AtomicBool::new(false);
+    let never = AtomicBool::new(false);
     let have = storage.resume(&saved, &mut |_| (), &never).unwrap();
     assert_eq!(support::missing(&have), [2, 3, 4, 5]);
 }
@@ -302,14 +302,61 @@ fn a_file_that_has_changed_is_told_from_the_one_that_was_left() {
     };
     change("a", &|_| ());
     assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![0]));
-    assert!(plain().still_has(&state, 0).unwrap());
+    let never = AtomicBool::new(false);
+    assert!(plain().still_has(&state, 0, &never).unwrap());
     change("b", &|content| content[0] ^= 1);
     change("c", &|content| content.push(0));
     assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![0, 1, 2]));
     for file in [1, 2] {
-        assert!(!plain().still_has(&state, file).unwrap());
+        assert!(!plain().still_has(&state, file, &never).unwrap());
     }
     // It has gone, which is no other file at its place.
     fs::remove_file(path("a")).unwrap();
     assert_eq!(plain().changed_since(&state).unwrap(), Some(vec![1, 2]));
+}
+
+#[test]
+fn a_file_that_was_written_over_is_told_from_the_one_that_was_left() {
+    let torrent = three();
+    let folder = Folder::new();
+    let (storage, _) = open(&torrent, &folder, Selection::all(), &[]);
+    let storage = storage.unwrap();
+    // The last piece gives the third file its full length. One is missing.
+    torrent.fetch(&storage, 3);
+    torrent.fetch(&storage, 5);
+    let state = storage.save_state().unwrap();
+    drop(storage);
+    let path = folder.root().join("t/c");
+    let as_left = fs::read(&path).unwrap();
+    let right = &torrent.files[2];
+    assert_eq!(as_left.len(), right.len());
+    let in_the_missing = 20 * KIB;
+    let mut edited = right.clone();
+    edited[in_the_missing] ^= 1;
+    let mut spoilt = as_left.clone();
+    spoilt[39 * KIB] ^= 1;
+    let others = vec![7; right.len()];
+    for (content, still_has, has_some) in [
+        (&as_left, true, true),
+        (right, true, true),
+        (&edited, false, true),
+        (&spoilt, false, true),
+        (&others, false, false),
+        (&MINE.to_vec(), false, false),
+    ] {
+        // Into the same file: nothing but the bytes can tell.
+        fs::write(&path, content).unwrap();
+        let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([]));
+        let storage = storage.unwrap();
+        let never = AtomicBool::new(false);
+        assert_eq!(storage.still_has(&state, 2, &never).unwrap(), still_has);
+        assert_eq!(storage.has_some_of(&state, 2, &never).unwrap(), has_some);
+        let ended = AtomicBool::new(true);
+        if content.len() == right.len() {
+            let result = storage.still_has(&state, 2, &ended);
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        }
+        // Nothing was known of the file, or nothing at all.
+        assert!(storage.has_some_of(b"", 2, &never).unwrap());
+    }
 }

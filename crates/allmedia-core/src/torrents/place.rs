@@ -226,7 +226,11 @@ pub(crate) fn settle(
     let changed = storage.changed_since(&past.saved).map_err(of_storage)?;
     let is_known = changed.is_some();
     let changed: HashSet<usize> = changed.unwrap_or_default().into_iter().collect();
-    let still_has = |file| storage.still_has(&past.saved, file).map_err(of_storage);
+    let still_has = |file| {
+        storage
+            .still_has(&past.saved, file, cancel)
+            .map_err(of_storage)
+    };
     let mut settled = Vec::with_capacity(files.len());
     let mut damaged = Vec::new();
     for &file in files {
@@ -382,7 +386,10 @@ impl Removal {
     /// in, also if it has taken the place of an unfinished file. And unless
     /// all is to go, so does every file that was complete once, and every
     /// other that is not just as the torrent has left it.
-    pub(crate) fn run(self) {
+    ///
+    /// `cancel` ends the reading of files. Those that nothing can be told
+    /// about then stay.
+    pub(crate) fn run(self, cancel: &AtomicBool) {
         let Self { root, info, .. } = &self;
         // With no file selected it takes nothing out of the side file.
         let storage = DiskStorage::open(root, info, Selection::only([])).ok();
@@ -409,7 +416,7 @@ impl Removal {
             let (Some(storage), Some(saved)) = (&storage, &self.saved) else {
                 return true;
             };
-            !changed.contains(&file) || storage.still_has(saved, file).unwrap_or(false)
+            !changed.contains(&file) || storage.still_has(saved, file, cancel).unwrap_or(false)
         };
         for file in 0..info.files().len() {
             let is_useless = match self.origins.of(file) {

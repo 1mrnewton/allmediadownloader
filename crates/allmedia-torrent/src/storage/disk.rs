@@ -14,7 +14,7 @@ use super::pieces::{At, Files, Found, Pieces};
 use super::root::Root;
 use super::saved::{Saved, Stamp, reaches};
 use super::{CheckProgress, Error, Layout, Selection, Storage, names};
-use crate::peer::{Bitfield, Block};
+use crate::peer::{BLOCK_SIZE, Bitfield, Block};
 use crate::{Info, InfoHash};
 
 /// Keeps the files of a torrent in a folder.
@@ -357,10 +357,15 @@ impl DiskStorage {
         Ok(Some(files.filter(is_changed).collect()))
     }
 
-    /// Whether a file that has [changed](Self::changed_since) is still the
-    /// one of the state: every piece of it that was there is right, there was
-    /// one, and it is as long as it was. Reads those pieces.
-    pub fn still_has(&self, saved: &[u8], file: usize) -> Result<bool, Error> {
+    /// Whether a file that has [changed](Self::changed_since) still has what
+    /// it had by the state, and nothing else: it is as long as it was, every
+    /// piece of it that was there is right, and there was one. Each of the
+    /// others has come since, or still has a block without a byte, which no
+    /// peer had sent.
+    ///
+    /// It reads the file. `cancel` ends that, as it does a
+    /// [check](Storage::check).
+    pub fn still_has(&self, saved: &[u8], file: usize, cancel: &AtomicBool) -> Result<bool, Error> {
         let layout = self.pieces.layout();
         let state = Saved::from_bytes(saved, self.info_hash, layout);
         let Some((then, known, had)) = state else {
@@ -373,14 +378,71 @@ impl DiskStorage {
         }
         let mut has_any = false;
         for piece in layout.pieces_of(file) {
-            if known.get(piece) && had.get(piece) {
-                has_any = true;
-                if !self.verify(piece)? {
-                    return Ok(false);
-                }
+            let was_there = known.get(piece) && had.get(piece);
+            has_any |= was_there;
+            let is_as_left = !was_there && self.has_gap(piece, file)?;
+            if !is_as_left
+                && !self
+                    .pieces
+                    .verify_unless(&self.files, piece, cancel, || {})?
+            {
+                return Ok(false);
             }
         }
         Ok(has_any)
+    }
+
+    /// Whether a file that was written to since a state was
+    /// [saved](Self::save_state) can still be the one of that state: one of
+    /// the pieces it had is right, or it had none. Stops at the first.
+    pub fn has_some_of(
+        &self,
+        saved: &[u8],
+        file: usize,
+        cancel: &AtomicBool,
+    ) -> Result<bool, Error> {
+        let layout = self.pieces.layout();
+        let state = Saved::from_bytes(saved, self.info_hash, layout);
+        let Some((_, known, had)) = state else {
+            return Ok(true);
+        };
+        let was_there = |piece: &u32| known.get(*piece) && had.get(*piece);
+        let mut had_none = true;
+        for piece in layout.pieces_of(file).filter(was_there) {
+            had_none = false;
+            if (self.pieces).verify_unless(&self.files, piece, cancel, || {})? {
+                return Ok(true);
+            }
+        }
+        Ok(had_none)
+    }
+
+    /// Whether a block of this piece lacks all of its bytes in this file:
+    /// they are zeros, or the file ends before.
+    fn has_gap(&self, piece: u32, file: usize) -> Result<bool, Error> {
+        let block = u64::from(BLOCK_SIZE);
+        let mut buffer = [0; BLOCK_SIZE as usize];
+        for span in self.layout().spans(piece, 0..u64::MAX) {
+            if span.file != file {
+                continue;
+            }
+            let mut start = span.at.start;
+            while start < span.at.end {
+                let end = span.at.end.min((start / block + 1) * block);
+                let bytes = &mut buffer[..(end - start) as usize];
+                let at = At {
+                    file,
+                    offset: span.range.start + (start - span.at.start),
+                    piece,
+                    in_piece: start,
+                };
+                if !self.files.read(at, bytes)? || bytes.iter().all(|byte| *byte == 0) {
+                    return Ok(true);
+                }
+                start = end;
+            }
+        }
+        Ok(false)
     }
 
     /// Tells the owner which of these files are the torrent's and have all of

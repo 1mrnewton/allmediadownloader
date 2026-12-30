@@ -269,7 +269,7 @@ impl Pieces {
 
     /// Checks one piece and marks it. `hashing` is called if there is
     /// anything to hash.
-    fn verify_unless(
+    pub(super) fn verify_unless(
         &self,
         files: &dyn Files,
         piece: u32,
