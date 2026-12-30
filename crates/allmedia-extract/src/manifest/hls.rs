@@ -248,13 +248,17 @@ fn is_sound(variant: &Variant, codecs: &Codecs) -> bool {
 /// The bitrate of a video whose sound is apart, in the group of these tracks.
 ///
 /// Both numbers a playlist can give, `BANDWIDTH` and `AVERAGE-BANDWIDTH`, are
-/// those of the video together with the tracks that play with it, and of
-/// several tracks with the one that has most bits (RFC 8216, 4.3.4.2). The
-/// sound is downloaded as a format of its own, with its own bitrate. So the
-/// sizes of the two would count it twice if it stayed in here.
+/// meant to be those of the video together with the tracks that play with it,
+/// and of several tracks with the one that has most bits (RFC 8216, 4.3.4.2).
+/// The sound is downloaded as a format of its own, with its own bitrate. So
+/// the sizes of the two would count it twice if it stayed in here.
 ///
 /// It stays when the playlist doesn't say how much of the number is sound, and
 /// when what it says can't be: a track with more bits than the whole.
+///
+/// The result is an estimate and no more. Some packagers state the video
+/// alone, ffmpeg 8.1.1 among them, and nothing in the playlist tells. Then
+/// this is too low by the bitrate of the sound, and so is the size.
 fn without_sound(kbps: u32, tracks: Option<&Group>) -> u32 {
     let sound = tracks.map_or(0, |group| group.sound_kbps);
     if sound < kbps { kbps - sound } else { kbps }
