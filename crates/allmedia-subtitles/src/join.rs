@@ -44,8 +44,10 @@ pub enum Clock {
     /// The times start again at 0 in every piece.
     Piece,
     /// One of the last two, and nothing says which: there is no word for it
-    /// in a manifest, and both are in use. The cues decide: read the wrong
-    /// way, they are over before their piece begins, or are far behind it.
+    /// in a manifest, and both are in use. The cues decide, all together: read
+    /// the wrong way, most are not on the screen while their piece is. A few
+    /// that are odd, or pieces that begin a little earlier or later than the
+    /// caller was told, change nothing.
     StreamOrPiece {
         /// As in [`Clock::Stream`].
         first_picture: u64,
@@ -79,6 +81,8 @@ pub struct Joiner {
     /// Pieces, and the samples in them: what a cue can be repeated in.
     parts: usize,
     parted: Vec<Parted>,
+    /// When each piece begins, also of those without cues.
+    begins: Vec<i64>,
 }
 
 /// A cue and the part it was found in.
@@ -137,6 +141,7 @@ impl Joiner {
             pieces: 0,
             parts: 0,
             parted: Vec::new(),
+            begins: Vec::new(),
         }
     }
 
@@ -159,7 +164,7 @@ impl Joiner {
     /// a limit is passed. Nothing of the piece is then kept. The next one can
     /// be added all the same, and counts as the next.
     pub fn push_webvtt(&mut self, text: &str, start: u64) -> Result<(), Error> {
-        self.push(|joiner| {
+        self.push(start, |joiner| {
             let map = webvtt::read(text, &mut joiner.sink)?;
             // Only this clock has a use for the map.
             let map = match joiner.clock {
@@ -184,7 +189,7 @@ impl Joiner {
     /// When the piece is not TTML, or a limit is passed. As with
     /// [`push_webvtt`](Self::push_webvtt), nothing of it is then kept.
     pub fn push_ttml(&mut self, text: &str, start: u64) -> Result<(), Error> {
-        self.push(|joiner| {
+        self.push(start, |joiner| {
             ttml::read(text, Within::File, &mut joiner.sink)?;
             joiner.sort_in(Source {
                 piece: whole(start),
@@ -206,7 +211,7 @@ impl Joiner {
     /// [`push_webvtt`](Self::push_webvtt), nothing of it is then kept. A
     /// single sample that cannot be read is left out.
     pub fn push_mp4(&mut self, track: &Mp4Track, piece: &[u8], start: u64) -> Result<(), Error> {
-        self.push(|joiner| {
+        self.push(start, |joiner| {
             let samples = track.samples(piece, &mut joiner.sink)?;
             let first = samples.first().map_or(0, |sample| sample.start);
             for sample in samples {
@@ -244,7 +249,13 @@ impl Joiner {
     }
 
     /// Reads a piece, or takes back what was read of it.
-    fn push(&mut self, read: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+    fn push(
+        &mut self,
+        start: u64,
+        read: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        // True of a piece that is refused as well.
+        self.begins.push(whole(start));
         let Self {
             clock,
             parts,
@@ -314,23 +325,26 @@ impl Joiner {
 
     /// Finds out whether the times go on from piece to piece.
     fn settle_clock(&mut self) {
-        let both = || {
-            self.parted
-                .iter()
-                .filter_map(|cue| Some((cue.piece, cue.times, cue.in_piece?)))
-        };
-        // How many cues would be over before their piece begins, and how far
-        // behind its beginning all are together.
-        let odds = |all: &mut dyn Iterator<Item = (i64, (i64, i64))>| {
-            all.fold((0_usize, 0_u128), |(over, far), (piece, (start, end))| {
-                (
-                    over + usize::from(end <= piece),
-                    far + u128::from(start.abs_diff(piece)),
-                )
-            })
-        };
-        let stream = odds(&mut both().map(|(piece, times, _)| (piece, times)));
-        let in_piece = odds(&mut both().map(|(piece, _, times)| (piece, times)));
+        self.begins.sort_unstable();
+        self.begins.dedup();
+        // How far the cues reach out of their pieces, on both sides and all
+        // together, and then how far from the beginning of its piece each
+        // begins. One cue adds about as much to the wrong reading as any
+        // other, so it is the many that decide.
+        let mut stream = (0_u128, 0_u128);
+        let mut in_piece = (0_u128, 0_u128);
+        for cue in &self.parted {
+            let Some(other) = cue.in_piece else {
+                continue;
+            };
+            let piece_end = piece_end(&self.begins, cue.piece);
+            for (sum, (start, end)) in [(&mut stream, cue.times), (&mut in_piece, other)] {
+                let before = (cue.piece - start).max(0).unsigned_abs();
+                let behind = (end - piece_end).max(0).unsigned_abs();
+                sum.0 += u128::from(before) + u128::from(behind);
+                sum.1 += u128::from(start.abs_diff(cue.piece));
+            }
+        }
         if in_piece < stream {
             for cue in &mut self.parted {
                 cue.times = cue.in_piece.unwrap_or(cue.times);
@@ -434,6 +448,19 @@ impl Joiner {
             left_out: self.sink.tally.left_out,
             first_left_out: self.sink.tally.first_left_out,
         }
+    }
+}
+
+/// When a piece ends: where the next begins. The last is taken to be as long as
+/// the one before it. Of a single piece only the beginning is known.
+///
+/// `begins` is in order and has `piece` in it.
+fn piece_end(begins: &[i64], piece: i64) -> i64 {
+    let next = begins.partition_point(|begin| *begin <= piece);
+    match (begins.get(next), next.checked_sub(2)) {
+        (Some(end), _) => *end,
+        (None, Some(before)) => piece + (piece - begins[before]),
+        (None, None) => piece,
     }
 }
 

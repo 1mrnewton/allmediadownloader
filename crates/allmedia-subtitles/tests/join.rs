@@ -340,6 +340,91 @@ fn ten_dash_pieces_of_text() {
     }
 }
 
+/// Which clock it is, is for the many cues to say and not for a single one.
+#[test]
+fn odd_cues_do_not_decide_about_the_clock() {
+    /// The piece it is in, and its times as they are written there.
+    type Odd = (u64, u64, u64);
+    let clock = Clock::StreamOrPiece { first_picture: 0 };
+    let odd: [(&str, Option<Odd>); 5] = [
+        ("none", None),
+        ("over as its piece begins", Some((3, 28_000, 30_000))),
+        ("over just before", Some((3, 28_000, 29_980))),
+        ("over long before", Some((9, 0, 1000))),
+        ("far behind", Some((2, 9_000_000, 9_001_000))),
+    ];
+    // By how much the pieces really begin earlier or later than is said.
+    for shift in [0, 300, -300, 2000, -2000_i64] {
+        for (name, odd) in odd {
+            for in_piece in [false, true] {
+                let mut joiner = Joiner::new(clock);
+                let mut wanted = Vec::new();
+                for number in TEN {
+                    let from = number * LENGTH;
+                    let base = if in_piece { 0 } else { from };
+                    let mut piece = "WEBVTT\n\n".to_owned();
+                    // One right behind the cut, and one until the next.
+                    for (begin, end) in [(100, 1100), (LENGTH - 900, LENGTH)] {
+                        let Some(begin) = (base + begin).checked_add_signed(shift) else {
+                            continue;
+                        };
+                        let end = (base + end).saturating_add_signed(shift);
+                        piece += &format!("{} --> {}\nline {number}\n\n", time(begin), time(end));
+                        let back = if in_piece { from } else { 0 };
+                        wanted.push(format!("{}-{} line {number}", begin + back, end + back));
+                    }
+                    if let Some((_, start, end)) = odd.filter(|(piece, ..)| *piece == number) {
+                        piece += &format!("{} --> {}\nodd\n", time(start), time(end));
+                    }
+                    joiner.push_webvtt(&piece, from).unwrap();
+                }
+                let subtitles = joiner.finish();
+                let mut cues = show(&subtitles.track);
+                cues.retain(|cue| !cue.ends_with("odd"));
+                assert_eq!(cues, wanted, "{name}, {shift}, {in_piece}");
+                assert_eq!(subtitles.left_out, 0);
+            }
+        }
+    }
+}
+
+/// Few cues in few pieces are enough.
+#[test]
+fn a_clock_is_known_from_little() {
+    for (name, pieces, wanted) in [
+        (
+            "one in the second piece",
+            vec![(0, vec![]), (1, vec![(12, 14)])],
+            12,
+        ),
+        ("at its end", vec![(0, vec![]), (1, vec![(18, 20)])], 18),
+        ("in it, from 0", vec![(0, vec![]), (1, vec![(8, 10)])], 18),
+        (
+            "a live stream",
+            vec![(500, vec![(4999, 5002), (5003, 5005)])],
+            4999,
+        ),
+        ("the same, from 0", vec![(500, vec![(1, 2), (3, 5)])], 5001),
+        ("a gap", vec![(1, vec![(11, 12)]), (7, vec![(71, 72)])], 11),
+        (
+            "a gap, from 0",
+            vec![(1, vec![(9, 10)]), (7, vec![(1, 2)])],
+            19,
+        ),
+    ] {
+        let mut joiner = Joiner::new(Clock::StreamOrPiece { first_picture: 0 });
+        for (number, cues) in pieces {
+            let mut piece = "WEBVTT\n\n".to_owned();
+            for (start, end) in cues {
+                piece += &format!("{} --> {}\na\n\n", time(start * 1000), time(end * 1000));
+            }
+            joiner.push_webvtt(&piece, number * LENGTH).unwrap();
+        }
+        let track = joiner.finish().track;
+        assert_eq!(track.cues[0].start, wanted * 1000, "{name}");
+    }
+}
+
 /// Tracks with everything in them, in pieces of any length.
 #[test]
 fn random_tracks_in_random_pieces() {

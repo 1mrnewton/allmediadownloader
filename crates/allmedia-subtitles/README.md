@@ -118,7 +118,7 @@ pieces on their own.
 | `Hls` | are tied to the clock of the pictures by `X-TIMESTAMP-MAP`. That clock starts again after 2^33 ticks, so of all the moments a time can mean it is the one closest to its piece |
 | `Stream` | go on from piece to piece |
 | `Piece` | start again in every piece |
-| `StreamOrPiece` | are one of the last two. A DASH manifest does not say which, so the cues decide: read the wrong way they are over before their piece begins, or are far behind it |
+| `StreamOrPiece` | are one of the last two. A DASH manifest does not say which, so the cues decide, all together: read the wrong way, most are not on the screen while their piece is |
 
 Two cues are one when they have the same words with the same marks, are in
 different pieces, or different samples of one, and overlap or touch. Two
