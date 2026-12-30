@@ -121,7 +121,7 @@ trait Blocks {
 
 /// A track of an input that goes into the output.
 struct Track {
-    /// What Cutlass is told about it, with [room](room) in it.
+    /// What Cutlass is told about it, with [room] in it.
     params: StreamParams,
     /// How many samples at its end are not to be heard, if that is known.
     padding: Option<u64>,

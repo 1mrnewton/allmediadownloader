@@ -798,41 +798,48 @@ mod tests {
 
     #[test]
     fn what_no_backend_can_join_gives_way_to_the_next_best() {
-        let vp9 = || codec(video("vp9", 2160), "webm", "vp09.00.50.08");
+        // The first pair is one that only ffmpeg reads.
+        let theora = || codec(video("theora", 2160), "ogv", "theora");
         let h264 = || codec(video("h264", 1080), "mp4", "avc1.640028");
-        let opus = || Format {
+        let vorbis = || Format {
             tbr_kbps: Some(160),
-            ..codec(sound("opus"), "webm", "opus")
+            ..codec(sound("vorbis"), "ogg", "vorbis")
         };
         let aac = || Format {
             tbr_kbps: Some(128),
             ..codec(sound("aac"), "m4a", "mp4a.40.2")
         };
-        let page = info(vec![file("360", 360), h264(), vp9(), aac(), opus()]);
+        let page = info(vec![file("360", 360), h264(), theora(), aac(), vorbis()]);
         let none = Playlists::default();
         assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "h264+aac");
         assert_eq!(
             picked_with(&page, DEFAULT_FORMAT, true, &none).unwrap(),
-            "vp9+opus"
+            "theora+vorbis"
         );
         // The selector's limits count each time.
         let at_most_720 = Preset::MaxHeight(720).selector();
         assert_eq!(picked(&page, &at_most_720).unwrap(), "360");
 
         // No pair at all: the best single file.
-        let page = info(vec![file("360", 360), vp9(), opus()]);
+        let page = info(vec![file("360", 360), theora(), vorbis()]);
         assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "360");
 
         // Nothing but what needs ffmpeg.
-        let page = info(vec![vp9(), opus()]);
-        for selector in [DEFAULT_FORMAT, DEFAULT_SELECTOR, "vp9+opus"] {
+        let page = info(vec![theora(), vorbis()]);
+        for selector in [DEFAULT_FORMAT, DEFAULT_SELECTOR, "theora+vorbis"] {
             let failure = why(&page, selector);
             assert_eq!(failure.kind, FailureKind::NeedsFfmpeg, "{selector}");
             assert!(failure.message.contains("ffmpeg"), "{}", failure.message);
         }
         // The parts by themselves are files like any other.
-        assert_eq!(picked(&page, "bv").unwrap(), "vp9");
-        assert_eq!(picked(&page, "ba").unwrap(), "opus");
+        assert_eq!(picked(&page, "bv").unwrap(), "theora");
+        assert_eq!(picked(&page, "ba").unwrap(), "vorbis");
+
+        // WebM needs nobody.
+        let vp9 = codec(video("vp9", 2160), "webm", "vp09.00.50.08");
+        let opus = codec(sound("opus"), "webm", "opus");
+        let page = info(vec![file("360", 360), h264(), vp9, opus]);
+        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "vp9+opus");
     }
 
     #[test]
@@ -860,8 +867,8 @@ mod tests {
     /// The core's default and the preset "Best" are two texts, and one choice.
     #[test]
     fn the_best_is_the_same_by_either_name() {
-        let webm = |id: &str, height| codec(video(id, height), "webm", "vp9");
-        let opus = |id: &str| codec(sound(id), "webm", "opus");
+        let theora = |id: &str, height| codec(video(id, height), "ogv", "theora");
+        let vorbis = |id: &str| codec(sound(id), "ogg", "vorbis");
         let stream = |id: &str, height| hls(id, FormatKind::Muxed, Some(height));
         let silent = |id: &str, height| hls(id, FormatKind::VideoOnly, Some(height));
         let track = |id: &str, kind, height| Format {
@@ -890,13 +897,13 @@ mod tests {
             ),
             (
                 "a pair for ffmpeg and a file",
-                info(vec![file("360", 360), webm("v", 1080), opus("a")]),
+                info(vec![file("360", 360), theora("v", 1080), vorbis("a")]),
                 Ok("360"),
                 Ok("v+a"),
             ),
             (
                 "a pair for ffmpeg",
-                info(vec![webm("v", 1080), opus("a")]),
+                info(vec![theora("v", 1080), vorbis("a")]),
                 needs,
                 Ok("v+a"),
             ),
@@ -1022,15 +1029,17 @@ mod tests {
         let mp4 = Pieces::In(Some(Container::Mp4));
         let ts = Pieces::In(Some(Container::Ts));
         let webm = Pieces::In(Some(Container::WebM));
+        let ogg = Pieces::In(Some(Container::Ogg));
         let protected = Pieces::No(ExtractError::Drm.into());
         for (pieces, ffmpeg, expected) in [
             (vec![(1, mp4)], false, "high"),
             (vec![(1, ts.clone())], false, "high"),
             (vec![(1, ts)], true, "high"),
-            (vec![(1, webm.clone())], true, "high"),
-            // WebM is for ffmpeg.
-            (vec![(1, webm.clone())], false, "low"),
-            (vec![(1, webm.clone()), (0, webm.clone())], false, "240"),
+            (vec![(1, webm)], false, "high"),
+            (vec![(1, ogg.clone())], true, "high"),
+            // Ogg is for ffmpeg.
+            (vec![(1, ogg.clone())], false, "low"),
+            (vec![(1, ogg.clone()), (0, ogg.clone())], false, "240"),
             // What is not protected is there for everybody.
             (vec![(1, protected.clone()), (0, protected)], true, "240"),
         ] {
@@ -1040,7 +1049,7 @@ mod tests {
         }
 
         let only = info(vec![hls("high", FormatKind::Muxed, Some(720))]);
-        let playlists = read(&[(1, webm)]);
+        let playlists = read(&[(1, ogg)]);
         let selector = Selector::parse(DEFAULT_FORMAT).unwrap();
         let offered = Offered::new(&only, &kit, &playlists);
         let failure = offered.pick(&selector).unwrap_err();
@@ -1054,7 +1063,7 @@ mod tests {
             .map(|n| hls(&n.to_string(), FormatKind::Muxed, Some(n * 10)))
             .collect();
         // What only ffmpeg takes.
-        let webm = Pieces::In(Some(Container::WebM));
+        let ogg = Pieces::In(Some(Container::Ogg));
         let mp4 = Pieces::In(Some(Container::Mp4));
         let protected = Pieces::No(ExtractError::Drm.into());
         let read = |pieces: &[&Pieces]| {
@@ -1065,15 +1074,15 @@ mod tests {
             playlists
         };
         for (pieces, guess) in [
-            (vec![&webm, &webm], None),
-            (vec![&webm, &webm, &webm], Some(Some(Container::WebM))),
-            (vec![&mp4, &webm, &webm, &webm], None),
-            (vec![&webm, &webm, &webm, &protected], None),
+            (vec![&ogg, &ogg], None),
+            (vec![&ogg, &ogg, &ogg], Some(Some(Container::Ogg))),
+            (vec![&mp4, &ogg, &ogg, &ogg], None),
+            (vec![&ogg, &ogg, &ogg, &protected], None),
             (vec![&protected, &protected, &protected], None),
         ] {
             assert_eq!(read(&pieces).guess(&formats[19]), guess, "{pieces:?}");
         }
-        let playlists = read(&[&webm, &webm, &webm]);
+        let playlists = read(&[&ogg, &ogg, &ogg]);
         // Of the sound they tell nothing, and it has not been read itself.
         let audio = hls("a", FormatKind::AudioOnly, None);
         assert_eq!(playlists.guess(&audio), None);
@@ -1134,22 +1143,28 @@ mod tests {
     #[test]
     fn a_dash_pair_for_ffmpeg_gives_way_to_one_for_us() {
         let (picture, voice) = (FormatKind::VideoOnly, FormatKind::AudioOnly);
-        let vp9 = codec(track("vp9", picture, Some(2160)), "webm", "vp09.00.50.08");
-        let opus = Format {
+        // Codecs that only ffmpeg copies.
+        let theora = codec(track("theora", picture, Some(2160)), "mp4", "theora");
+        let dolby = Format {
             tbr_kbps: Some(160),
-            ..codec(track("opus", voice, None), "webm", "opus")
+            ..codec(track("dolby", voice, None), "m4a", "ec-3")
         };
         let h264 = codec(track("h264", picture, Some(1080)), "mp4", "avc1.640028");
         let aac = codec(track("aac", voice, None), "m4a", "mp4a.40.2");
         let none = Playlists::default();
-        let page = info(vec![vp9.clone(), opus.clone(), h264, aac]);
+        let page = info(vec![theora.clone(), dolby.clone(), h264, aac]);
         assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "h264+aac");
         let best = picked_with(&page, DEFAULT_FORMAT, true, &none).unwrap();
-        assert_eq!(best, "vp9+opus");
-        let page = info(vec![vp9, opus]);
+        assert_eq!(best, "theora+dolby");
+        let page = info(vec![theora, dolby]);
         let failure = why(&page, DEFAULT_FORMAT);
         assert_eq!(failure.kind, FailureKind::NeedsFfmpeg);
         assert!(failure.message.contains("ffmpeg"), "{}", failure.message);
+        // WebM needs nobody.
+        let vp9 = codec(track("vp9", picture, Some(2160)), "webm", "vp09.00.50.08");
+        let opus = codec(track("opus", voice, None), "webm", "opus");
+        let page = info(vec![vp9, opus]);
+        assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "vp9+opus");
     }
 
     #[test]
@@ -1218,19 +1233,19 @@ mod tests {
     #[test]
     fn a_stream_chosen_by_its_id_says_why_whatever_else_there_is() {
         let kit = Kit::of_test(false);
-        let webm = Pieces::In(Some(Container::WebM));
+        let ogg = Pieces::In(Some(Container::Ogg));
         let drm = Pieces::No(ExtractError::Drm.into());
         let live = Pieces::No(Failure::new(FailureKind::Unsupported, "a live stream"));
         let stream = |kind| hls("s", kind, Some(720));
         for (stream, pieces, kind) in [
             (
                 stream(FormatKind::Muxed),
-                Some(&webm),
+                Some(&ogg),
                 FailureKind::NeedsFfmpeg,
             ),
             (
                 stream(FormatKind::VideoOnly),
-                Some(&webm),
+                Some(&ogg),
                 FailureKind::NeedsFfmpeg,
             ),
             (stream(FormatKind::Muxed), Some(&drm), FailureKind::Drm),
@@ -1315,7 +1330,7 @@ mod tests {
             video("v", 1080),
             video("w", 480),
             sound("a"),
-            codec(video("vp9", 2160), "webm", "vp9"),
+            codec(video("theora", 2160), "ogv", "theora"),
         ]);
         let chosen = |ids: &[&str]| {
             Offered::new(&page, &kit, &none).chosen(ids.iter().map(|id| id.to_string()).collect())
@@ -1350,7 +1365,7 @@ mod tests {
                 "{ids:?}"
             );
         }
-        let Err(CoreError::Failed(failure)) = chosen(&["vp9", "a"]) else {
+        let Err(CoreError::Failed(failure)) = chosen(&["theora", "a"]) else {
             panic!("needs ffmpeg");
         };
         assert_eq!(failure.kind, FailureKind::NeedsFfmpeg);
