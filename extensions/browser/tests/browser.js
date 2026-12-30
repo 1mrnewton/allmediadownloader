@@ -90,7 +90,7 @@ export class Browser {
     return {
       runtime: {
         id: ID,
-        ...signals("onMessage", "onInstalled", "onStartup"),
+        ...signals("onMessage", "onInstalled", "onStartup", ...(this.chrome ? ["onEnabled"] : [])),
         getManifest: () => ({ manifest_version: 3, version: "0.1.0" }),
         getURL: (path) => OWN + path,
         lastError: undefined,

@@ -92,8 +92,9 @@ link with a page and no page title for a `download` and every other one for
 `from` is the browser (`chrome`, `edge`, `firefox`, or `other` for any other,
 such as Brave or Opera) and the version in this extension's manifest. The app
 keeps when it last heard from each. So that it does, the extension sends a
-ping when the browser starts, when it was installed or updated, and when the
-popup opens, and never by a timer. A ping does not start the app, so an app
+ping when the browser starts, when it was installed or updated, when it was
+switched on again (Chrome says so since version 155), and when the popup opens,
+and never by a timer. A ping does not start the app, so an app
 that was closed then hears of the browser with the next message.
 
 Back come `{"id":9,"ok":true}`, for a ping also `running` and `version`, or
@@ -399,7 +400,10 @@ Read on 2026-12-25.
   MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands)
   and [user agents](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Browser_detection_using_the_user_agent).
   When an extension hears that the browser starts:
-  [onStartup](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup).
+  [onStartup](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup)
+  and [onEnabled](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onEnabled),
+  which [Firefox](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime)
+  does not have.
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
 Licensed under MIT or Apache-2.0, at your option.

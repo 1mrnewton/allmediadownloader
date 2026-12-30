@@ -168,11 +168,13 @@ export function start(api, navigator) {
     Promise.all([settings.ready, store.ready]).then(() => sender.download(item));
   });
 
-  // Whenever the browser starts, and when the extension is new in it, the app
-  // hears that it is there. The popup does the same. A ping starts no app.
+  // Whenever the browser starts, and when the extension is new in it or was
+  // switched on again, the app hears that it is there. The popup does the same. A ping starts no app.
   const greet = () => void host.ping();
   api.runtime.onStartup.addListener(greet);
   api.runtime.onInstalled.addListener(greet);
+  // Since Chrome 155. Firefox does not have it.
+  api.runtime.onEnabled?.addListener(greet);
 
   // The menu
 
