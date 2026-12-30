@@ -1299,6 +1299,47 @@ mod tests {
         assert!(tasks.try_recv().is_err());
     }
 
+    /// One of the app's own never gets to the core, and each of the others is
+    /// answered by its own place.
+    #[test]
+    fn a_link_for_the_link_field_goes_to_the_window_alone() {
+        let folders = Folders::new("offered");
+        let (app, mut tasks) = App::serve(claimed(&folders), &folders);
+        let (_runtime, server) = file_server();
+        let good = server.url().to_string();
+        let own = "allmedia:add?url=https%3A%2F%2Fa.example%2Ff";
+        assert_eq!(
+            send(&folders, vec![Link::new(own)]).unwrap(),
+            Reply::Accepted
+        );
+        assert!(app.jobs().is_empty());
+        let mut offered = || match tasks.blocking_recv() {
+            Some(WindowTask::Offer(links)) => links,
+            _ => panic!("no link is offered"),
+        };
+        assert_eq!(offered(), ["https://a.example/f"]);
+
+        let links = [
+            "allmedia:add?url=ftp%3A%2F%2Fa.example",
+            own,
+            &good,
+            "notalink",
+        ];
+        let no_link = "This isn’t a link. Links start with http://, https:// or magnet:";
+        assert_eq!(
+            send(&folders, links.map(Link::new).to_vec()).unwrap(),
+            without(&[(1, "FTP links can’t be downloaded yet."), (4, no_link)])
+        );
+        assert_eq!(offered(), ["https://a.example/f"]);
+        match tasks.blocking_recv() {
+            Some(WindowTask::Tell(refused)) => {
+                assert_eq!(refused.texts(), ["ftp://a.example", "notalink"]);
+            }
+            _ => panic!("the window is not told"),
+        }
+        assert_eq!(only_job(&app.core).url, good);
+    }
+
     #[test]
     fn a_second_start_has_the_window_tell_of_the_links_that_were_refused() {
         let folders = Folders::new("mixed");
