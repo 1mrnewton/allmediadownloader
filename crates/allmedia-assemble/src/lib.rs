@@ -34,6 +34,7 @@ mod pieces;
 mod plan;
 mod progress;
 mod record;
+mod room;
 mod shared;
 mod stream;
 mod throttle;
@@ -45,7 +46,7 @@ pub use dash::{DashStream, DashTrack};
 pub use error::{AssembleError, PartError};
 pub use folder::{discard, placed};
 pub use progress::{Phase, Progress};
-pub use record::ResumeRecord;
+pub use record::{ResumeRecord, recover};
 pub use stream::{HlsStream, StreamFetch};
 
 /// The example in the README is compiled with the doc tests.

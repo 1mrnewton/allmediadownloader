@@ -42,6 +42,7 @@
 pub mod aes;
 mod answer;
 mod aside;
+mod connections;
 mod container;
 mod control;
 pub mod dash;
@@ -51,19 +52,26 @@ mod estimate;
 mod fetch;
 mod folder;
 mod limits;
+mod parts;
 mod pieces;
 mod plan;
 mod playlist;
 mod request;
+mod sizes;
 mod state;
+mod work;
 
+pub use connections::{Connections, Taken};
 pub use container::Container;
-pub use control::{BoxFuture, Cancel, Decryptor, EncryptedPiece, Progress, ProgressFn, Throttle};
+pub use control::{
+    BoxFuture, Cancel, Decryptor, EncryptedPiece, NoRoom, Progress, ProgressFn, Room, Throttle,
+};
 pub use error::{PieceError, PieceId, StreamError};
-pub use fetch::{FetchOptions, Fetched, PeriodTimes, fetch};
+pub use fetch::{FetchOptions, Fetched, Kept, PeriodTimes, fetch, kept};
 pub use limits::Limits;
 pub use plan::{AudioTrack, MasterPlan, MediaPlan, Plan, Resolution, Variant, plan};
 pub use request::StreamRequest;
+pub use sizes::{Estimate, Sizes};
 
 /// The URL type of this crate's API, from the `url` crate.
 pub use url::Url;

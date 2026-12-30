@@ -303,13 +303,25 @@ async fn answer(
     let active = shared.active.fetch_add(1, Ordering::SeqCst) + 1;
     shared.max_active.fetch_max(active, Ordering::SeqCst);
     let reply = handler(&request);
-    let written = write(&mut socket, &reply).await;
-    shared.active.fetch_sub(1, Ordering::SeqCst);
-    written?;
+    let answering = Answering(&shared.active);
+    write(&mut socket, &reply, answering).await?;
     socket.shutdown().await
 }
 
-async fn write(socket: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
+/// One request that is being answered, until this is dropped.
+struct Answering<'a>(&'a AtomicUsize);
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn write(
+    socket: &mut TcpStream,
+    reply: &Reply,
+    answering: Answering<'_>,
+) -> std::io::Result<()> {
     tokio::time::sleep(reply.delay).await;
     if let Some(gate) = &reply.gate {
         gate.notified().await;
@@ -343,7 +355,14 @@ async fn write(socket: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
         Some(bytes) => &reply.body[..bytes.min(reply.body.len())],
         None => &reply.body,
     };
+    // The client may ask for more the moment it has the last byte, and this
+    // answer is no longer open then. One that breaks off is open for longer.
+    let (body, last) = body.split_at(body.len().saturating_sub(1));
     socket.write_all(body).await?;
+    if reply.cut_at.is_none() {
+        drop(answering);
+    }
+    socket.write_all(last).await?;
     socket.flush().await?;
     tokio::time::sleep(reply.linger).await;
     Ok(())

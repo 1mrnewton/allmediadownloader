@@ -62,6 +62,19 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   once, so the two always go by the same manifest. The video comes first,
   then the sound. All parts download at the same time and share the engine's
   global speed limit with every other download.
+- **Connections.** `options.connections` is the number for the whole assembly.
+  A sound file takes a quarter, another file the rest, and the pieces of streams
+  take one each as they come free. With one connection the parts take turns.
+- **Progress.** The total is the sum of the parts. That of a stream is an
+  estimate until the size of its last piece is known, and `estimated` says so.
+  Once a twentieth is there, the total is held so that the percentage does not
+  fall by more than half a point when an estimate grows. A pause and the record
+  keep the total.
+- **Room on the disk.** Before the first piece of any stream, and again when an
+  estimate grows, the disk is asked for what is missing, the streams once more
+  if they are joined before a merge, and the result. If that does not fit, the
+  download ends in `StreamError::NoRoom` with both numbers. No backend lets go
+  of an input before its output is complete, so the pieces stay until then.
 - **Finish.** A stream's pieces are joined first, then the parts are merged. A
   single part is joined or remuxed straight into the result.
   What a part holds is what the caller said until a media backend has looked
@@ -82,6 +95,7 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   into the next period for more than two samples end in
   `AssembleError::OutOfStep`: there is no file rather than one that is out of
   step. Segments that begin after the end of their period are left out.
+  That goes for a track that is saved alone too.
 - **Work folder.** Everything lies in the assembly's own work folder until the
   end, and the folder goes with success. `discard` removes it for a download
   that is given up. With `options.keep_note` the folder stays after success,
@@ -96,6 +110,10 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   checked against the disk, so an old record costs time and never a wrong
   file. A finish that was cut off is done again from the parts, without a
   request. A record from an unknown version starts the download over.
+  The work folder says what its parts are. So a start without a record carries
+  on with the pieces of an app that was killed before it stored one, and
+  `recover` brings a record up to what the folder holds. A run that ends with
+  nothing to go on from leaves no work folder.
 - **Errors.** One part that fails stops the others, which keep their progress.
   `AssembleError::Part` says which part it was and has the engine's or the
   stream's own error. After an error, the control still gives the record.

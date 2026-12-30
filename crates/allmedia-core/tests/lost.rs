@@ -31,7 +31,8 @@ impl Setup {
         let site = Site::new(|_| Err(ExtractError::NotFound));
         let dir = temp_dir(name);
         let mut cfg = config(&dir);
-        cfg.connections = Some(1);
+        // One for the picture and one for the sound, which share them.
+        cfg.connections = Some(2);
         cfg.database = Some(dir.join("amd.sqlite3"));
         cfg.extractors = site.registry();
         cfg.resume_on_start = false;

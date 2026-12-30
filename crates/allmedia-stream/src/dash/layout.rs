@@ -355,7 +355,7 @@ pub(super) fn layout(
     // One text for the stream and the track in it. The length in front keeps
     // the end of one from being taken for the start of the other.
     let stream = stream.map(|text| format!("{} {text}{track}", text.len()));
-    let piece = |id, url: Url, range: Option<ByteRange>, name: String, refuse_page| {
+    let piece = |id, url: Url, range: Option<ByteRange>, name: String, seconds, refuse_page| {
         let range = range.map(|range| allmedia_hls::ByteRange {
             length: range.length,
             offset: range.offset,
@@ -367,6 +367,7 @@ pub(super) fn layout(
             range,
             name,
             key: None,
+            seconds,
             refuse_page,
         }
     };
@@ -385,7 +386,7 @@ pub(super) fn layout(
             more => format!("init-{more:06}.{extension}"),
         };
         let (url, range) = (init.url.clone(), init.byte_range);
-        pieces.push(piece(PieceId::Init, url, range, name, false));
+        pieces.push(piece(PieceId::Init, url, range, name, Some(0.0), false));
     }
     let inits = pieces.len();
 
@@ -406,7 +407,8 @@ pub(super) fn layout(
         for (segment, index) in section.segments.into_iter().zip(start..) {
             let name = format!("seg-{index:06}.{}", pieces::extension(&segment.url));
             let id = PieceId::Segment(index);
-            pieces.push(piece(id, segment.url, segment.range, name, section.whole));
+            let Segment { url, range, .. } = segment;
+            pieces.push(piece(id, url, range, name, segment.duration, section.whole));
         }
     }
     pieces::check(&pieces, limits)?;
@@ -417,5 +419,6 @@ pub(super) fn layout(
         discontinuities,
         periods,
         last_may_be_missing,
+        bandwidth: None,
     })
 }

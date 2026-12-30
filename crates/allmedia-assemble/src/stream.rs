@@ -28,6 +28,10 @@ use allmedia_stream::{
 /// - It stops promptly when [`FetchOptions::cancel`] is used, returns
 ///   [`StreamError::Cancelled`] once nothing touches the folder any more,
 ///   and keeps the complete pieces.
+/// - What the folder has can be told by [`allmedia_stream::kept`]: a start
+///   after a crash goes by it.
+/// - Every request waits for one of [`FetchOptions::connections`], and
+///   [`FetchOptions::room`] is asked before the first piece.
 /// - A folder that a fetch before it still holds is waited for, as long as
 ///   [`FetchOptions::folder_wait`] says. [`StreamError::Busy`] is final.
 /// - Every byte goes through [`FetchOptions::throttle`], and progress to
@@ -78,6 +82,7 @@ pub struct HlsStream {
     request: Mutex<StreamRequest>,
     lookup: Option<Arc<Lookup>>,
     decryptor: Option<Arc<dyn Decryptor>>,
+    bandwidth: Option<u64>,
 }
 
 impl HlsStream {
@@ -88,6 +93,7 @@ impl HlsStream {
             request: Mutex::new(request),
             lookup: None,
             decryptor: None,
+            bandwidth: None,
         }
     }
 
@@ -111,6 +117,14 @@ impl HlsStream {
         self
     }
 
+    /// What the master playlist or the site says about this quality, in bits
+    /// per second. The size is estimated from it until something is there to
+    /// measure.
+    pub fn with_bandwidth(mut self, bits: Option<u64>) -> Self {
+        self.bandwidth = bits;
+        self
+    }
+
     fn request(&self) -> StreamRequest {
         self.request
             .lock()
@@ -129,6 +143,7 @@ impl StreamFetch for HlsStream {
             if self.decryptor.is_some() {
                 options.decryptor.clone_from(&self.decryptor);
             }
+            options.bandwidth = self.bandwidth.or(options.bandwidth);
             fetch(&self.net, &self.request(), folder, &options).await
         })
     }

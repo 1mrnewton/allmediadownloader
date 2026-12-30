@@ -14,6 +14,9 @@ use crate::{AssembleError, assembly::absolute};
 
 /// Marks a folder as an assembly's, and is locked while one runs in it.
 const LOCK_FILE: &str = "assembly.lock";
+/// What the parts are whose bytes are in the folder: see
+/// [`WorkFolder::note_shapes`].
+const PARTS_FILE: &str = "parts.json";
 /// See [`Note`].
 const NOTE_FILE: &str = "output.json";
 
@@ -83,7 +86,7 @@ impl WorkFolder {
 
     /// Where a stream part's pieces land.
     pub(crate) fn stream(&self, index: usize) -> PathBuf {
-        self.path.join(format!("part-{index}"))
+        stream(&self.path, index)
     }
 
     /// Where a stream part is after its pieces were joined.
@@ -100,6 +103,19 @@ impl WorkFolder {
     /// that the result has its place. Blocks.
     pub(crate) fn clear_but_the_note(&self) -> Result<(), AssembleError> {
         self.clear_but(&[LOCK_FILE, NOTE_FILE])
+    }
+
+    /// Notes what the parts are that will land here. It is there from the
+    /// start: a run that was cut off before anybody stored its record is
+    /// carried on by it. Holds no link. Blocks.
+    pub(crate) fn note_shapes(&self, shapes: &[String]) -> Result<(), AssembleError> {
+        let path = self.path.join(PARTS_FILE);
+        write_json(&path, &shapes).map_err(|error| AssembleError::io(&path, error))
+    }
+
+    /// Has the next start without a record begin anew. Blocks.
+    pub(crate) fn forget_shapes(&self) {
+        let _ = fs::remove_file(self.path.join(PARTS_FILE));
     }
 
     fn clear_but(&self, kept: &[&str]) -> Result<(), AssembleError> {
@@ -171,6 +187,15 @@ impl WorkFolder {
 
 pub(crate) fn file(work: &Path, index: usize) -> PathBuf {
     work.join(format!("part-{index}.media"))
+}
+
+pub(crate) fn stream(work: &Path, index: usize) -> PathBuf {
+    work.join(format!("part-{index}"))
+}
+
+/// What the parts in `work` are, if an earlier run noted it. Blocks.
+pub(crate) fn shapes(work: &Path) -> Option<Vec<String>> {
+    read_json(&work.join(PARTS_FILE))
 }
 
 pub(crate) fn joined(work: &Path, index: usize) -> PathBuf {
