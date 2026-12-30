@@ -599,23 +599,59 @@ fn a_plan_says_no_before_anything_is_done() {
     mac.is_untouched();
 }
 
+/// Has something happen to the folder of the app between the two renames.
+fn between(mac: &Mac, happens: impl Fn(&Path) + Send + Sync + 'static) -> StandIn {
+    let apps = mac.0.join("apps");
+    StandIn {
+        old_disk: true,
+        at: Some((Step::Between, Box::new(move || happens(&apps)))),
+        ..mac.tools()
+    }
+}
+
 #[test]
 fn an_app_that_can_not_be_swapped_is_put_back() {
     let mac = Mac::new("back");
-    let tools = StandIn {
-        old_disk: true,
-        ..mac.tools()
-    };
-    // There is no new one, so the second rename fails.
-    let error = place::swap(&tools, &mac.app()).unwrap_err();
-    assert!(matches!(error, Error::Folder { .. }), "{error:?}");
+    // There is no new one any more, so the second rename fails.
+    let tools = between(&mac, |apps| {
+        fs::remove_dir_all(apps.join(format!(".{APP}.update-new"))).unwrap();
+    });
+    let error = mac.install(tools).0.unwrap_err();
+    assert!(
+        matches!(error, InstallError::Files(Error::Folder { .. })),
+        "{error:?}"
+    );
     mac.is_untouched();
+}
 
-    // Between the two renames, all there is of the app is beside its place.
-    let aside = mac.0.join("apps").join(format!(".{APP}.update-old"));
-    fs::rename(mac.app(), &aside).unwrap();
-    tidy(&tools, &mac.updates(), Some(&mac.app())).unwrap();
-    assert!(aside.exists());
+/// Neither the new one can be put in its place nor the old one back.
+#[test]
+fn an_app_that_can_not_be_put_back_is_not_lost() {
+    let mac = Mac::new("not-back");
+    let (old, new) = (content(&mac.app()), content(&mac.theirs()));
+    let allow = |apps: &Path, mode| fs::set_permissions(apps, PermissionsExt::from_mode(mode));
+    let tools = between(&mac, move |apps| allow(apps, 0o555).unwrap());
+    let error = mac.install(tools).0.unwrap_err();
+    allow(&mac.0.join("apps"), 0o755).unwrap();
+
+    let apps = mac.0.join("apps").canonicalize().unwrap();
+    let aside = apps.join(format!(".{APP}.update-old"));
+    assert!(
+        error.to_string().contains(aside.to_str().unwrap()),
+        "{error}"
+    );
+    let InstallError::NotPutBack {
+        app,
+        old: at,
+        new: copy,
+        ..
+    } = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!([app, at], [apps.join(APP), aside]);
+    assert_eq!(copy, apps.join(format!(".{APP}.update-new")));
+    both_are_beside_the_place(&mac, &old, &new);
 }
 
 /// An AppImage in version 0.1.0, and the file of 0.2.0.

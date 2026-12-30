@@ -205,7 +205,8 @@ async fn started(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
 | `NotNewer` | that version or a later one runs already |
 
 `carry_out` takes a few seconds and reads the file once more. If it fails, the
-old app is at its place, whole, and what was begun is removed.
+old app is at its place, whole, and what was begun is removed. There is
+[one exception](#if-it-is-cut-off), with an error of its own, `NotPutBack`.
 
 On a Mac the app at the place need not be the one that runs: somebody can put a
 newer one there by hand and not start it yet. Then `carry_out` fails with
@@ -254,10 +255,11 @@ attached, and the version before. That one stays until then, as
 
 One exception: a disk that can't exchange two names. APFS can, HFS+ and network
 drives may not. There it takes two renames. If the second fails, the first is
-undone. If the process ends just between them, there is no app at its place, and
-both versions lie beside it, whole, as `.<name>.update-old` and
-`.<name>.update-new`. Nothing deletes them then: they are all there is of the
-app.
+undone. If the process ends just between them, or if the first can't be undone
+either, there is no app at its place, and both versions lie beside it, whole, as
+`.<name>.update-old` and `.<name>.update-new`. Nothing deletes them then: they
+are all there is of the app. `NotPutBack` says where they are, for the user, who
+has to rename one of them.
 
 One app goes with one folder of updates. Two that share an app and not the
 folder do not see each other's locks.

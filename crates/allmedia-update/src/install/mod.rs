@@ -109,7 +109,8 @@ impl Install {
     ///
     /// Before this, the caller has paused what is running and saved
     /// everything: on Windows it starts the installer, which wants the app to
-    /// end. After an error the old app is still at its place, and may go on.
+    /// end. After an error the old app is still at its place, and may go on;
+    /// only after [`InstallError::NotPutBack`] it is somewhere else.
     ///
     /// If the future is dropped, the work is still brought to its end.
     /// [`Error::Busy`] while a download into the folder is going on.
@@ -187,7 +188,11 @@ impl Install {
             Ok(about.program(app))
         };
         work().inspect_err(|_| {
-            let _ = place::remove(&new);
+            // Without an app at its place, the copy is one of the two that are
+            // left.
+            if app.symlink_metadata().is_ok() {
+                let _ = place::remove(&new);
+            }
         })
     }
 

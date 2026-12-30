@@ -10,7 +10,10 @@ use std::{
 
 use tracing::warn;
 
-use super::tools::{Step, Tools};
+use super::{
+    InstallError,
+    tools::{Step, Tools},
+};
 use crate::{Error, folder::failed};
 
 /// How the names of what is beside an app end: the new one until it has the
@@ -61,7 +64,10 @@ pub(super) fn remove(path: &Path) -> Result<(), Error> {
 }
 
 /// Puts the folder `new_beside(path)` at `path`, and what was there aside.
-pub(super) fn swap(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
+///
+/// If it fails, the old app is at its place, but for one case:
+/// [`InstallError::NotPutBack`].
+pub(super) fn swap(tools: &dyn Tools, path: &Path) -> Result<(), InstallError> {
     let (new, old) = (beside(path, NEW), beside(path, OLD));
     match tools.exchange(&new, path) {
         // Never a moment without an app at its place.
@@ -76,7 +82,7 @@ pub(super) fn swap(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
             swap_in_two(tools, path, &new, &old)?;
             tools.reached(Step::Swapped);
         }
-        Err(e) => return Err(failed(path)(e)),
+        Err(e) => return Err(failed(path)(e).into()),
     }
     tools.reached(Step::PutAside);
     if let Some(folder) = path.parent() {
@@ -89,15 +95,24 @@ pub(super) fn swap(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
 /// For disks that can't exchange two names, such as those of a Mac before
 /// APFS. If the process ends between the two renames, the app is not at its
 /// place. Both versions are complete beside it then, and nothing deletes them.
-fn swap_in_two(tools: &dyn Tools, path: &Path, new: &Path, old: &Path) -> Result<(), Error> {
+fn swap_in_two(tools: &dyn Tools, path: &Path, new: &Path, old: &Path) -> Result<(), InstallError> {
     fs::rename(path, old).map_err(failed(path))?;
     tools.reached(Step::Between);
-    fs::rename(new, path).map_err(|e| {
-        if let Err(e) = fs::rename(old, path) {
-            warn!(path = %old.display(), error = %e, "the app could not be put back");
+    let Err(why) = fs::rename(new, path) else {
+        return Ok(());
+    };
+    match fs::rename(old, path) {
+        Ok(()) => Err(failed(path)(why).into()),
+        Err(source) => {
+            warn!(path = %path.display(), error = %why, "the new app could not be put in place");
+            Err(InstallError::NotPutBack {
+                app: path.to_owned(),
+                old: old.to_owned(),
+                new: new.to_owned(),
+                source,
+            })
         }
-        failed(path)(e)
-    })
+    }
 }
 
 /// Whether the system or the disk does not know how to exchange two names.
