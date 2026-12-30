@@ -59,7 +59,7 @@ impl Drop for Held {
         // While the lock is held, so nobody else can be writing the state.
         // A fetch that waits for the lock finds out that its file is gone,
         // and starts over: see `is_at`.
-        if !parts::is_there(&self.folder) && state::remove_if_empty(&self.folder) {
+        if parts::remove_if_empty(&self.folder) && state::remove_if_empty(&self.folder) {
             let _ = fs::remove_file(self.folder.join(LOCK_FILE));
         }
     }

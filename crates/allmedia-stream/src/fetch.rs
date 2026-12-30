@@ -50,6 +50,12 @@ pub struct FetchOptions {
     /// default is 3, which makes four tries. This is on top of the client's
     /// own retries of a request that never got an answer.
     pub piece_retries: u32,
+    /// How often what has arrived of a piece that takes long is synced to the
+    /// disk and noted, so that the next fetch goes on from there if the
+    /// process is killed. The default is two seconds. It is done less often on
+    /// a disk that takes long over it, and only for pieces that can be gone on
+    /// with.
+    pub sync_every: Duration,
     /// The wait before the first of those retries. It doubles each time, up
     /// to ten seconds. The default is 250 ms.
     pub retry_delay: Duration,
@@ -82,6 +88,7 @@ impl Default for FetchOptions {
             parallel: 6,
             connections: None,
             piece_retries: 3,
+            sync_every: Duration::from_secs(2),
             retry_delay: Duration::from_millis(250),
             folder_wait: Duration::from_secs(10),
             limits: Limits::default(),
@@ -189,7 +196,7 @@ pub struct Fetched {
 /// what there is of the others, if the server sends parts of files and says
 /// by what a file can be known again (a strong `ETag` or a `Last-Modified`):
 /// the next fetch asks for the rest of those alone. A fetch that ends before
-/// its first piece is complete, and with less than half a mebibyte of others,
+/// its first segment is complete, and with less than half a mebibyte of others,
 /// leaves nothing: it removes its own files again, and the folder too if it was
 /// the one to create it. [`Cancel`] names the two exceptions.
 ///
@@ -384,6 +391,7 @@ async fn bring(
         total: job.pieces.len(),
         done: job.pieces.len() - left,
         kept: sizes.iter().flatten().sum(),
+        is_over: false,
         last: None,
     };
     report.send(&job);
@@ -412,6 +420,7 @@ async fn bring(
                     }
                     sizes[index] = Some(size);
                     job.sizes().settle(index, size);
+                    job.unlist(index);
                     left -= 1;
                     report.done += 1;
                     report.kept += size;
@@ -430,6 +439,7 @@ async fn bring(
                 }
                 Some(Event::Missing { index }) => {
                     job.sizes().leave_out(index);
+                    job.unlist(index);
                     left -= 1;
                     report.total -= 1;
                     duration = duration.saturating_sub(last_may_be_missing.unwrap_or_default());
@@ -484,12 +494,27 @@ async fn bring(
                 }
             }
         }
-        report.kept += put_away(&own_disk, &job, &sizes).await;
+        // Not kept open: the file may go.
+        drop(state);
+        let has_segment = sizes[inits..].iter().any(Option::is_some);
+        match put_away(&own_disk, &job, &sizes, has_segment).await {
+            Some(bytes) => report.kept += bytes,
+            None => (report.kept, report.done) = (0, 0),
+        }
+        report.is_over = true;
         // What is not kept is not there any more.
         job.bytes.store(report.kept, Ordering::SeqCst);
         report.send(&job);
     }
     outcome?;
+    // Everything on it has its final name by now. If it stays, nothing bears it
+    // out.
+    let _ = own_disk
+        .run({
+            let folder = folder.to_owned();
+            move || parts::remove(&folder)
+        })
+        .await;
 
     // Without the last piece, if it turned out not to exist. Of several
     // initialization sections, all the same, the first stands for all.
@@ -524,21 +549,23 @@ async fn bring(
     })
 }
 
-/// Removes the list of beginnings before the first of them changes, and the
-/// files on it that are of no use for this stream.
+/// Takes the beginnings that are of no use for this stream off the list, and
+/// removes their files.
 async fn forget_parts(disk: &Disk, job: &Arc<Job>) -> Result<(), StreamError> {
     let job = Arc::clone(job);
     let folder = job.folder.clone();
     let failed = |error| StreamError::io(folder.join(parts::FILE_NAME), error);
     let removed = disk.run(move || {
         let listed = parts::load(&job.folder)?;
-        parts::remove(&job.folder)?;
         let used = job.parts();
-        let used: Vec<&str> = used
-            .keys()
-            .map(|index| job.pieces[*index].name.as_str())
+        let used: HashMap<&str, &Partial> = (used.iter())
+            .map(|(index, part)| (job.pieces[*index].name.as_str(), part))
             .collect();
-        for name in listed.keys().filter(|name| !used.contains(&name.as_str())) {
+        parts::save(&job.folder, used.iter().map(|(name, part)| (*name, *part)))?;
+        for name in listed
+            .keys()
+            .filter(|name| !used.contains_key(name.as_str()))
+        {
             let _ = std::fs::remove_file(job.folder.join(part_name(name)));
         }
         Ok(())
@@ -547,8 +574,14 @@ async fn forget_parts(disk: &Disk, job: &Arc<Job>) -> Result<(), StreamError> {
 }
 
 /// Lists what is there of pieces that are not complete, and removes what is of
-/// no use. Returns how many bytes are kept that way.
-async fn put_away(disk: &Disk, job: &Arc<Job>, sizes: &[Option<u64>]) -> u64 {
+/// no use. Returns how many bytes are kept that way. `None` when there is next
+/// to nothing: then an initialization section goes too.
+async fn put_away(
+    disk: &Disk,
+    job: &Arc<Job>,
+    sizes: &[Option<u64>],
+    has_segment: bool,
+) -> Option<u64> {
     // A temporary file can be left by a try that failed, or by the work of a
     // decryptor. Only pieces that were taken can have one.
     let taken = job.next.load(Ordering::SeqCst).min(job.todo.len());
@@ -558,7 +591,8 @@ async fn put_away(disk: &Disk, job: &Arc<Job>, sizes: &[Option<u64>]) -> u64 {
     let parts = std::mem::take(&mut *job.parts());
     let bytes: u64 = parts.values().map(|part| part.bytes).sum();
     let job = Arc::clone(job);
-    let is_worth_it = bytes >= WORTH_KEEPING || sizes.iter().any(Option::is_some);
+    let is_worth_it = bytes >= WORTH_KEEPING || has_segment;
+    let complete: Vec<usize> = (0..sizes.len()).filter(|i| sizes[*i].is_some()).collect();
     let kept = disk.run(move || {
         let list = (parts.iter())
             .filter(|_| is_worth_it)
@@ -574,9 +608,17 @@ async fn put_away(disk: &Disk, job: &Arc<Job>, sizes: &[Option<u64>]) -> u64 {
         for index in useless {
             let _ = std::fs::remove_file(job.part_path(index));
         }
-        Ok(if is_kept { bytes } else { 0 })
+        if !is_worth_it {
+            // First the file that lists them, so that it never says too much.
+            state::start(&job.folder, std::iter::empty())?;
+            for index in complete {
+                let _ = std::fs::remove_file(job.folder.join(&job.pieces[index].name));
+            }
+            return Ok(None);
+        }
+        Ok(Some(if is_kept { bytes } else { 0 }))
     });
-    kept.await.unwrap_or_default()
+    kept.await.unwrap_or(Some(0))
 }
 
 /// Asks whether the disk has room for the stream.
@@ -743,8 +785,9 @@ struct Report<'a> {
     function: Option<&'a ProgressFn>,
     total: usize,
     done: usize,
-    /// See [`Progress::kept`].
+    /// The bytes of the complete pieces; at the end, all that is kept.
     kept: u64,
+    is_over: bool,
     last: Option<Progress>,
 }
 
@@ -755,11 +798,12 @@ impl Report<'_> {
         };
         let bytes = job.bytes.load(Ordering::SeqCst);
         let estimate = job.sizes().estimate();
+        let listed = if self.is_over { 0 } else { job.listed_bytes() };
         let progress = Progress {
             pieces_done: self.done,
             pieces_total: self.total,
             bytes,
-            kept: self.kept,
+            kept: self.kept + listed,
             total: estimate.total.map(|total| total.max(bytes)),
             estimated: estimate.estimated,
             active: job.active.load(Ordering::SeqCst),

@@ -17,19 +17,22 @@ use std::{
 
 use allmedia_hls::ByteRange;
 use allmedia_net::{NetError, NetResponse, header::IF_RANGE};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
     Cancel, EncryptedPiece, FetchOptions, PieceError, Sizes, StreamError,
     answer::{Expected, Failure, expect, is_web_page, refused, transport, with_retries},
     disk::{Disk, PartFile},
-    parts::{Partial, part_name},
+    parts::{self, Partial, part_name},
     pieces::Piece,
     request::Sender,
 };
 
 /// How much of a piece the speed limit is asked about at a time.
 const SLICE: usize = 16 * 1024;
+/// A disk that is slow to sync is asked to less often: this many times as long
+/// as it took passes until the next time.
+const SYNC_REST: u32 = 10;
 
 /// What a worker tells the task that runs the fetch.
 #[derive(Debug)]
@@ -64,6 +67,11 @@ pub(crate) struct Job {
     /// By the index of the piece, what is on disk of those that nobody is
     /// bringing at the moment. `bytes` has it.
     parts: Mutex<HashMap<usize, Partial>>,
+    /// By the index of the piece, how much of it the list in the folder
+    /// speaks of: see [`parts::add`].
+    listed: Mutex<HashMap<usize, u64>>,
+    /// Held while the list is written.
+    list: Mutex<()>,
     pub(crate) options: FetchOptions,
     pub(crate) last_may_be_missing: bool,
 }
@@ -90,6 +98,8 @@ impl Job {
         start: Start,
     ) -> Self {
         let in_parts: u64 = start.parts.values().map(|part| part.bytes).sum();
+        let listed = start.parts.iter().map(|(index, part)| (*index, part.bytes));
+        let listed = listed.collect();
         Self {
             sender,
             folder,
@@ -101,6 +111,8 @@ impl Job {
             active: AtomicUsize::new(0),
             sizes: Mutex::new(start.sizes),
             parts: Mutex::new(start.parts),
+            listed: Mutex::new(listed),
+            list: Mutex::new(()),
             options: options.clone(),
             last_may_be_missing: start.last_may_be_missing,
         }
@@ -119,12 +131,60 @@ impl Job {
         self.folder.join(part_name(&self.pieces[index].name))
     }
 
+    fn listed(&self) -> MutexGuard<'_, HashMap<usize, u64>> {
+        self.listed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bytes of pieces that are not complete which the next fetch would
+    /// find if this one were cut off now.
+    pub(crate) fn listed_bytes(&self) -> u64 {
+        self.listed().values().sum()
+    }
+
+    /// The piece is complete, or does not exist.
+    pub(crate) fn unlist(&self, index: usize) {
+        self.listed().remove(&index);
+    }
+
+    /// Puts `part`, which was synced, on the list.
+    async fn list(self: &Arc<Self>, index: usize, part: Partial, disk: &Disk) -> io::Result<()> {
+        let bytes = part.bytes;
+        let job = Arc::clone(self);
+        let added = disk.run(move || {
+            let _writing = job.list.lock().unwrap_or_else(PoisonError::into_inner);
+            parts::add(&job.folder, &job.pieces[index].name, &part)
+        });
+        added.await?;
+        match bytes {
+            0 => self.unlist(index),
+            _ => drop(self.listed().insert(index, bytes)),
+        }
+        Ok(())
+    }
+
+    /// Takes a piece off the list. Comes before the bytes that are on it
+    /// change.
+    async fn take_back(self: &Arc<Self>, index: usize, disk: &Disk) -> io::Result<()> {
+        if !self.listed().contains_key(&index) {
+            return Ok(());
+        }
+        let none = Partial::none(self.pieces[index].identity);
+        self.list(index, none, disk).await
+    }
+
     /// Gives up what is on disk of a piece. Its file stays for whoever
     /// writes it anew.
-    pub(crate) fn start_over(&self, index: usize) {
+    async fn start_over(self: &Arc<Self>, index: usize, disk: &Disk) -> Result<(), Failure> {
         if let Some(part) = self.parts().remove(&index) {
             self.bytes.fetch_sub(part.bytes, Ordering::SeqCst);
         }
+        let taken_back = self.take_back(index, disk).await;
+        taken_back.map_err(|error| self.list_failed(error))
+    }
+
+    fn list_failed(&self, error: io::Error) -> Failure {
+        let path = self.folder.join(parts::FILE_NAME);
+        Failure::Stop(StreamError::io(&path, error))
     }
 
     /// The result of `work`, unless the fetch ends first.
@@ -190,7 +250,11 @@ async fn fetch_piece(
             cause: PieceError::Status(404),
             ..
         }) if job.last_may_be_missing && index + 1 == job.pieces.len() => {
-            job.start_over(index);
+            // What an earlier fetch had of it goes. If that fails, it is a file
+            // too many, and nothing that speaks of it is left at the end.
+            let _ = job.start_over(index, disk).await;
+            let part = job.part_path(index);
+            let _ = disk.run(move || blocking::remove_file(part)).await;
             let _ = events.send(Event::Missing { index });
             Ok(())
         }
@@ -233,11 +297,11 @@ async fn try_piece(
             let file = reopened.map_err(failed)?;
             job.parts().remove(&index);
             let counted = Counted::resumed(&job.bytes, part.bytes);
-            return finish(job, index, file, counted, events).await;
+            return finish(job, index, file, counted, events, disk).await;
         }
         match ask(job, index, part).await? {
             Some(answer) => break answer,
-            None => job.start_over(index),
+            None => job.start_over(index, disk).await?,
         }
     };
     let Answer {
@@ -256,12 +320,17 @@ async fn try_piece(
         job.parts().remove(&index);
         (file, Counted::resumed(&job.bytes, from))
     } else {
-        job.start_over(index);
+        job.start_over(index, disk).await?;
         let created = PartFile::create(path.clone(), disk).await;
         (created.map_err(failed)?, Counted::new(&job.bytes))
     };
     let most = from.saturating_add(expected.most);
-    let received = receive(job, &mut response, &mut file, &mut counted, most).await;
+    let coming = Coming {
+        index,
+        part: part.as_ref(),
+        most,
+    };
+    let received = receive(job, &mut response, &mut file, &mut counted, coming, disk).await;
     // The answer is read as far as it is wanted: the host slot is free for
     // the next piece while this one is finished on disk.
     drop(response);
@@ -294,7 +363,7 @@ async fn try_piece(
         // A decryptor may ask the server for the key.
         drop((active, connection));
     }
-    finish(job, index, file, counted, events).await
+    finish(job, index, file, counted, events, disk).await
 }
 
 /// Asks for a piece, or for what is missing of it when `part` of it is on
@@ -359,19 +428,32 @@ async fn ask(job: &Job, index: usize, part: Option<Partial>) -> Result<Option<An
     }))
 }
 
-/// Writes the body of an answer to `file`. The piece may have `most` bytes.
+/// The piece that an answer brings.
+struct Coming<'a> {
+    index: usize,
+    /// See [`Answer::part`].
+    part: Option<&'a Partial>,
+    /// The bytes it may have.
+    most: u64,
+}
+
+/// Writes the body of an answer to `file`. Now and then what is there is synced
+/// and put on the list, if the piece can be gone on with.
 ///
 /// Nothing is counted or written before the speed limit has let it through,
 /// with one exception: a fetch that is stopped keeps what it has received.
 async fn receive(
-    job: &Job,
+    job: &Arc<Job>,
     response: &mut NetResponse,
     file: &mut PartFile,
     counted: &mut Counted<'_>,
-    most: u64,
+    Coming { index, part, most }: Coming<'_>,
+    disk: &Disk,
 ) -> Result<(), Failure> {
     let path = file.path().to_owned();
     let failed = |error: io::Error| Failure::Stop(StreamError::io(&path, error));
+    let every = job.options.sync_every;
+    let (mut synced, mut wait) = (Instant::now(), every);
     loop {
         let chunk = match job.until_halt(response.chunk()).await? {
             Ok(Some(chunk)) => chunk,
@@ -399,6 +481,18 @@ async fn receive(
             file.write(now).await.map_err(failed)?;
             paid?;
             rest = later;
+            if let Some(part) = part
+                && synced.elapsed() >= wait
+            {
+                let begun = Instant::now();
+                file.sync().await.map_err(failed)?;
+                let mut now = part.clone();
+                now.bytes = counted.bytes;
+                let listed = job.list(index, now, disk).await;
+                listed.map_err(|error| job.list_failed(error))?;
+                synced = Instant::now();
+                wait = every.max((synced - begun).saturating_mul(SYNC_REST));
+            }
         }
     }
 }
@@ -411,6 +505,7 @@ async fn finish(
     mut file: PartFile,
     counted: Counted<'_>,
     events: &mpsc::UnboundedSender<Event>,
+    disk: &Disk,
 ) -> Result<(), Failure> {
     let piece = &job.pieces[index];
     let path = file.path().to_owned();
@@ -421,6 +516,9 @@ async fn finish(
 
     let mut size = counted.bytes;
     if let (Some(key), Some(decryptor)) = (&piece.key, &job.options.decryptor) {
+        // The file holds either kind of bytes from here on.
+        let taken_back = job.take_back(index, disk).await;
+        taken_back.map_err(|error| job.list_failed(error))?;
         let encrypted = EncryptedPiece {
             piece: piece.id,
             path: file.path(),

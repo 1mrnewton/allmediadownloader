@@ -142,6 +142,15 @@ impl PartFile {
         })
     }
 
+    /// Has everything that was written to the file so far put on disk.
+    pub(crate) async fn sync(&mut self) -> io::Result<()> {
+        self.flush().await?;
+        let file = self.file.take().ok_or_else(closed)?;
+        let synced = self.disk.run(move || file.sync_data().map(|()| file));
+        self.file = Some(synced.await?);
+        Ok(())
+    }
+
     /// Closes the file and leaves it where it is, with everything that was
     /// written to it on disk.
     pub(crate) async fn keep(mut self) -> io::Result<()> {

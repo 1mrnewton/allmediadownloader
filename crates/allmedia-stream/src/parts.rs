@@ -23,13 +23,16 @@
 //! The fields are the piece's file name, its identity, the bytes that are
 //! there, the bytes it has, those of the file it is a part of (`-` when nobody
 //! said), and what the server said the file is known by. The list is written
-//! when a fetch ends without a result, and removed when the next one begins to
-//! change the files. So after a crash there is no list, and pieces that were
-//! under way start again: how much of them had reached the disk is not known.
+//! when a fetch ends without a result. While one runs, a line is added now and
+//! then for every piece that takes long, after the bytes it speaks of were
+//! synced: that is what a process that is killed leaves. The last line about a
+//! piece counts, and one with no bytes takes back those before it. It is there
+//! before the first bytes of a file change, so a line never speaks of bytes
+//! that are others by now.
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::Path,
 };
@@ -104,6 +107,17 @@ pub(crate) struct Partial {
 }
 
 impl Partial {
+    /// For a line that says that nothing of a piece is there.
+    pub(crate) fn none(identity: u64) -> Self {
+        Self {
+            identity,
+            bytes: 0,
+            total: 0,
+            file: None,
+            validator: Validator::Tag("-".to_owned()),
+        }
+    }
+
     /// What to note about a piece whose answer has just begun, if its
     /// beginning can be of use later. `total` is what the piece has.
     pub(crate) fn begin(
@@ -143,21 +157,28 @@ pub(crate) fn load(folder: &Path) -> io::Result<HashMap<String, Partial>> {
     };
     let mut parts = parse(&text);
     parts.retain(|name, part| {
+        // More of it may have come after the last line.
         fs::metadata(folder.join(part_name(name)))
-            .is_ok_and(|file| file.is_file() && file.len() == part.bytes)
+            .is_ok_and(|file| file.is_file() && file.len() >= part.bytes)
     });
     Ok(parts)
 }
 
 fn parse(text: &str) -> HashMap<String, Partial> {
+    let mut parts = HashMap::new();
     let mut lines = text.split_inclusive('\n');
     if lines.next().map(str::trim_end) != Some(HEADER) {
-        return HashMap::new();
+        return parts;
     }
     // A last line without an end is not finished.
-    lines
-        .filter_map(|line| read_line(line.strip_suffix('\n')?))
-        .collect()
+    for (name, part) in lines.filter_map(|line| read_line(line.strip_suffix('\n')?)) {
+        if part.bytes == 0 {
+            parts.remove(&name);
+        } else {
+            parts.insert(name, part);
+        }
+    }
+    parts
 }
 
 fn read_line(line: &str) -> Option<(String, Partial)> {
@@ -178,8 +199,7 @@ fn read_line(line: &str) -> Option<(String, Partial)> {
             _ => return None,
         },
     };
-    let is_beginning = part.bytes > 0 && part.bytes <= part.total;
-    is_beginning.then(|| (name.to_owned(), part))
+    (part.bytes <= part.total).then(|| (name.to_owned(), part))
 }
 
 /// The list is only ever about files in its own folder.
@@ -192,6 +212,45 @@ pub(crate) fn part_name(piece: &str) -> String {
     format!("{piece}.part")
 }
 
+fn line(name: &str, part: &Partial) -> String {
+    let file = part
+        .file
+        .map_or_else(|| "-".to_owned(), |size| size.to_string());
+    let kind = match part.validator {
+        Validator::Tag(_) => "tag",
+        Validator::Date(_) => "date",
+    };
+    format!(
+        "{name} {:016x} {} {} {file} {kind} {}\n",
+        part.identity,
+        part.bytes,
+        part.total,
+        part.validator.as_str()
+    )
+}
+
+/// Adds what is there of a piece to the list. One caller at a time.
+///
+/// Blocks.
+pub(crate) fn add(folder: &Path, name: &str, part: &Partial) -> io::Result<()> {
+    let path = folder.join(FILE_NAME);
+    // Not kept open: that would keep the folder from being removed on some
+    // systems, and it is a few times a minute.
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut text = String::new();
+    if file.metadata()?.len() == 0 {
+        text = format!("{HEADER}\n");
+    }
+    // One write: a line is either there or not.
+    text.push_str(&line(name, part));
+    file.write_all(text.as_bytes())?;
+    if part.bytes == 0 {
+        // What it takes back must be gone before the file changes.
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
 /// Writes the list, or removes it when there is nothing to list.
 ///
 /// Blocks.
@@ -202,20 +261,7 @@ pub(crate) fn save<'a>(
     let mut text = format!("{HEADER}\n");
     let empty = text.len();
     for (name, part) in parts {
-        let file = part
-            .file
-            .map_or_else(|| "-".to_owned(), |size| size.to_string());
-        let kind = match part.validator {
-            Validator::Tag(_) => "tag",
-            Validator::Date(_) => "date",
-        };
-        text.push_str(&format!(
-            "{name} {:016x} {} {} {file} {kind} {}\n",
-            part.identity,
-            part.bytes,
-            part.total,
-            part.validator.as_str()
-        ));
+        text.push_str(&line(name, part));
     }
     if text.len() == empty {
         return remove(folder);
@@ -241,9 +287,10 @@ pub(crate) fn remove(folder: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether `folder` has a list. Blocks.
-pub(crate) fn is_there(folder: &Path) -> bool {
-    folder.join(FILE_NAME).exists()
+/// Removes the list of `folder` if nothing on it is there. True when the
+/// folder is without one now. Blocks.
+pub(crate) fn remove_if_empty(folder: &Path) -> bool {
+    load(folder).is_ok_and(|parts| parts.is_empty()) && remove(folder).is_ok()
 }
 
 #[cfg(test)]
@@ -284,10 +331,33 @@ mod tests {
         assert_eq!(read["a.ts"], tag);
         fs::write(folder.join("b.ts.part"), "1234567").unwrap();
         assert_eq!(load(&folder).unwrap()["b.ts"], dated);
+        assert!(!remove_if_empty(&folder));
 
-        assert!(is_there(&folder));
         save(&folder, std::iter::empty()).unwrap();
-        assert!(!is_there(&folder));
+        assert!(!folder.join(FILE_NAME).exists());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_last_line_about_a_piece_counts() {
+        let folder: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/allmedia-stream-tests")
+            .join(format!("parts-added-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.ts.part"), "123456789").unwrap();
+        let tag = |bytes| part(bytes, Validator::Tag("\"a\"".to_owned()));
+        add(&folder, "a.ts", &tag(5)).unwrap();
+        add(&folder, "a.ts", &tag(8)).unwrap();
+        // The file has a byte more by now, which nobody vouches for.
+        assert_eq!(load(&folder).unwrap()["a.ts"], tag(8));
+        add(&folder, "a.ts", &tag(0)).unwrap();
+        assert!(load(&folder).unwrap().is_empty());
+        add(&folder, "a.ts", &tag(2)).unwrap();
+        assert_eq!(load(&folder).unwrap()["a.ts"], tag(2));
+        fs::remove_file(folder.join("a.ts.part")).unwrap();
+        assert!(remove_if_empty(&folder));
+        assert!(!folder.join(FILE_NAME).exists());
         fs::remove_dir_all(&folder).unwrap();
     }
 

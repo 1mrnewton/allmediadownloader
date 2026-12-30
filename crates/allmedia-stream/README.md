@@ -252,15 +252,17 @@ beginnings. The next fetch asks for the rest alone, with `If-Range`. If the file
 is another one by now, or the server sends all of it after all, the piece
 starts over, and that costs no retry. Of an encrypted piece the encrypted bytes
 are kept, and all of it is decrypted at the end; one that is stopped while it
-is being decrypted starts over. A process that is killed writes no such list,
-and loses the pieces it was in the middle of.
+is being decrypted starts over. While a fetch runs, what has come of a piece
+that takes long is synced and noted there too, every `FetchOptions::sync_every`
+(two seconds): a process that is killed loses no more than that.
 
 `kept` says how much is in a folder, without a fetch: after a kill, for
 instance.
 
 A fetch that ends with next to nothing, whether it was cancelled, dropped or
-failed, leaves nothing. That is one without a complete piece and with less than
-512 KiB of beginnings. It removes its files again, and every folder it
+failed, leaves nothing. That is one without a complete segment (an
+initialization section alone does not count) and with less than 512 KiB of
+beginnings. It removes its files again, and every folder it
 created. A folder that was there before stays. There are two exceptions:
 
 - When several fetches start on a missing folder at the same moment and none

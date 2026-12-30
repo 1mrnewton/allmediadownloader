@@ -25,7 +25,9 @@ pub struct Progress {
     /// back first, so this can step down.
     pub bytes: u64,
     /// Of `bytes`, those the next fetch finds in the folder if this one is
-    /// cut off now. While pieces arrive that is the complete ones; the last
+    /// cut off now. While pieces arrive that is the complete ones and what was
+    /// synced of others, see
+    /// [`FetchOptions::sync_every`](crate::FetchOptions::sync_every); the last
     /// report of a fetch that was stopped has everything it kept.
     pub kept: u64,
     /// The size of the whole stream, once there is something to go by: see
@@ -70,8 +72,8 @@ impl fmt::Debug for ProgressFn {
 /// also in the middle of a piece. Every complete piece stays in the folder
 /// and in the state file, so the next fetch into that folder carries on. So
 /// does the beginning of a piece, if the server can send the rest of it alone.
-/// If nothing of that is there, or no more than a few kilobytes, the fetch
-/// removes what it made, and the folder is free for another one. With two
+/// If no segment is complete and there is less than half a mebibyte of such
+/// beginnings, the fetch removes what it made, and the folder is free for another one. With two
 /// exceptions it is then as it was before:
 ///
 /// - Of several fetches that start on a missing folder at the same moment and

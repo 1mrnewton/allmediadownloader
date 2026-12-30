@@ -20,6 +20,7 @@ use allmedia_stream::{
     ProgressFn, StreamError, StreamRequest, fetch, kept,
 };
 use support::{Reply, Request, Server, bytes};
+use tokio::sync::watch;
 
 const SIZE: usize = 1024 * 1024;
 const COUNT: usize = 3;
@@ -92,6 +93,35 @@ async fn server(kind: Kind, text: String, share: &Arc<AtomicUsize>, version: usi
         }
     })
     .await
+}
+
+/// What a process leaves that is killed once every piece was noted `times`.
+/// The list goes first: files only grow.
+async fn killed_after(server: &Server, folder: &Path, times: usize, copy: &Path) {
+    let cancel = Cancel::new();
+    let options = FetchOptions {
+        cancel: cancel.clone(),
+        sync_every: Duration::ZERO,
+        ..options()
+    };
+    let is_noted = || {
+        let list = std::fs::read_to_string(folder.join("stream.parts")).unwrap_or_default();
+        (0..COUNT).all(|index| list.matches(&format!("seg-{index:06}.ts ")).count() >= times)
+    };
+    let (net, request) = (support::net(), request(server));
+    let (ended, ()) = tokio::join!(fetch(&net, &request, folder, &options), async {
+        while !is_noted() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let names = std::fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+        names.sort_by_key(|name| name != "stream.parts");
+        for name in names {
+            std::fs::copy(folder.join(&name), copy.join(&name)).unwrap();
+        }
+        cancel.cancel();
+    });
+    assert!(matches!(ended, Err(StreamError::Cancelled)), "{ended:?}");
 }
 
 /// Fetches until `bytes` are there, and stops then. Returns the last report.
@@ -292,6 +322,151 @@ async fn a_connection_that_breaks_is_gone_on_with_in_the_same_fetch() {
         assert_eq!(last, SIZE - 1);
     }
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_that_is_killed_in_the_middle_of_its_pieces_loses_little() {
+    let sent: Vec<Vec<u8>> = (0..COUNT).map(segment).collect();
+    let (folder, copy) = (support::folder("cut"), support::folder("cut-copy"));
+    let share = Arc::new(AtomicUsize::new(300 * 1024));
+    let server = server(Kind::Tagged, playlist(""), &share, 0).await;
+    killed_after(&server, &folder, 1, &copy).await;
+
+    // Twice: what the second run goes on with, it loses as little of.
+    let again = support::folder("cut-again");
+    let had = kept(&copy).unwrap();
+    assert_eq!(had.pieces, 0);
+    assert!(had.bytes > 0, "{had:?}");
+    server.forget();
+    // Once in the list it begins with, and once more.
+    killed_after(&server, &copy, 2, &again).await;
+    let starts = |server: &Server| -> u64 {
+        let asked = pieces_asked(server);
+        assert_eq!(asked.len(), COUNT);
+        let start = |request: &Request| request.range().expect("the rest alone").0 as u64;
+        asked.iter().map(start).sum()
+    };
+    assert_eq!(starts(&server), had.bytes);
+
+    let more = kept(&again).unwrap();
+    assert!(more.bytes > had.bytes, "{more:?} after {had:?}");
+    server.forget();
+    share.store(0, Ordering::SeqCst);
+    let fetched = whole(&server, &again).await;
+    assert_eq!(starts(&server), more.bytes);
+    assert!(read(&fetched) == sent);
+    assert!(!again.join("stream.parts").exists());
+    for folder in [folder, copy, again] {
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_noted_of_a_piece_does_not_count_once_it_starts_again() {
+    let (folder, copy) = (support::folder("anew"), support::folder("anew-copy"));
+    let much = Arc::new(AtomicUsize::new(300 * 1024));
+    let old = server(Kind::Tagged, playlist(""), &much, 0).await;
+    stopped_at(&old, &folder, (300 * 1024 * COUNT) as u64).await;
+
+    // Other files under the same names. More of them comes than was there of
+    // the old ones, and the process ends before any of it is noted.
+    let share = Arc::new(AtomicUsize::new(900 * 1024));
+    let new = server(Kind::Tagged, playlist(""), &share, 1).await;
+    let cancel = Cancel::new();
+    let (there, mut is_there) = watch::channel(false);
+    let options = FetchOptions {
+        cancel: cancel.clone(),
+        sync_every: FOREVER,
+        progress: Some(ProgressFn::new(move |progress| {
+            if progress.bytes == (900 * 1024 * COUNT) as u64 {
+                there.send_replace(true);
+            }
+        })),
+        ..options()
+    };
+    let (net, request) = (support::net(), request(&new));
+    let (ended, ()) = tokio::join!(fetch(&net, &request, &folder, &options), async {
+        is_there.wait_for(|there| *there).await.unwrap();
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+        }
+        cancel.cancel();
+    });
+    assert!(matches!(ended, Err(StreamError::Cancelled)), "{ended:?}");
+    assert!(copy.join("seg-000000.ts.part").exists());
+    assert_eq!(kept(&copy).unwrap(), Kept::default());
+    for folder in [folder, copy] {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+/// Writes the first bytes of what it is to make, and gets no further.
+#[derive(Debug)]
+struct Stuck(watch::Sender<usize>);
+
+impl Decryptor for Stuck {
+    fn decrypt<'a>(
+        &'a self,
+        piece: EncryptedPiece<'a>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+        Box::pin(async move {
+            let mut data = std::fs::read(piece.path)?;
+            data[..1000].fill(0);
+            std::fs::write(piece.path, data)?;
+            self.0.send_modify(|begun| *begun += 1);
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_noted_of_a_piece_does_not_count_once_it_is_decrypted() {
+    let (folder, copy) = (support::folder("half-plain"), support::folder("half-copy"));
+    let text = playlist("#EXT-X-KEY:METHOD=AES-128,URI=\"key\",IV=0x01\n");
+    let server = server(Kind::Tagged, text, &Arc::default(), 0).await;
+    let cancel = Cancel::new();
+    let (begun, mut has_begun) = watch::channel(0);
+    let options = FetchOptions {
+        cancel: cancel.clone(),
+        sync_every: Duration::ZERO,
+        decryptor: Some(Arc::new(Stuck(begun))),
+        ..FetchOptions::default()
+    };
+    let (net, request) = (support::net(), request(&server));
+    let (ended, ()) = tokio::join!(fetch(&net, &request, &folder, &options), async {
+        has_begun.wait_for(|begun| *begun == COUNT).await.unwrap();
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+        }
+        cancel.cancel();
+    });
+    assert!(matches!(ended, Err(StreamError::Cancelled)), "{ended:?}");
+    let list = std::fs::read_to_string(copy.join("stream.parts")).unwrap();
+    assert!(list.contains("seg-000000.ts "), "{list}");
+    assert!(copy.join("seg-000000.ts.part").exists());
+    assert_eq!(kept(&copy).unwrap(), Kept::default());
+    for folder in [folder, copy] {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_initialization_section_alone_is_not_worth_keeping() {
+    let place = support::folder("init-alone");
+    let folder = place.join("show");
+    let text = playlist("#EXT-X-MAP:URI=\"init.mp4\"\n");
+    let server = Server::start(move |request| match request.path() {
+        path if path.ends_with(".m3u8") => support::playlist(&text),
+        path if path.ends_with("init.mp4") => Reply::ok(bytes(77, 800)),
+        _ => Reply::ok(segment(0)).cut_at(0).linger(FOREVER),
+    })
+    .await;
+    let last = stopped_at(&server, &folder, 800).await;
+    assert_eq!((last.pieces_done, last.bytes, last.kept), (0, 0, 0));
+    assert!(!folder.exists());
+    std::fs::remove_dir_all(&place).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
