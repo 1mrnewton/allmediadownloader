@@ -227,17 +227,13 @@ impl Joiner {
 
     fn read_ttml(&mut self, sample: &mp4::Sample<'_>) -> Result<(), Error> {
         let within = Within::Sample(sample.at);
-        // Behind the document there may be pictures, which it refers to.
-        let text = match std::str::from_utf8(sample.data) {
-            Ok(text) => text,
-            Err(error) => {
-                std::str::from_utf8(&sample.data[..error.valid_up_to()]).unwrap_or_default()
-            }
-        };
+        // A byte that is no UTF-8 costs a letter and not the document. Behind
+        // that there may be pictures, but nothing is read there.
+        let text = String::from_utf8_lossy(sample.data);
         if text.trim().is_empty() {
             return Ok(());
         }
-        match ttml::read(text, within, &mut self.sink) {
+        match ttml::read(&text, within, &mut self.sink) {
             // One sample is not the piece.
             Err(error) if error.kind == crate::ErrorKind::NotTtml => {
                 self.sink.leave_out(At::Byte(sample.at));

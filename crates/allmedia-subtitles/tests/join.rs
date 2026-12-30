@@ -554,6 +554,44 @@ fn a_sample_gives_its_times_to_a_document_without() {
     }
 }
 
+/// A byte that is no UTF-8 costs a letter, or the cue whose time it is in.
+#[test]
+fn a_stray_byte_in_a_document() {
+    let init = Mp4Track::read(&mp4::init(b"stpp", 1000)).unwrap();
+    let read = |mark: &str, behind: &[u8]| {
+        let mut text = "<tt><head><title>TITLE</title></head><body>".to_owned();
+        for number in 0..100 {
+            let next = number + 1;
+            text += &format!("<p begin='{number}s' end='{next}s'>line {number}.</p>");
+        }
+        let mut bytes = (text + "</body></tt>").into_bytes();
+        let at = bytes
+            .windows(mark.len())
+            .position(|window| window == mark.as_bytes())
+            .unwrap();
+        bytes[at] = 0xe9;
+        bytes.extend(behind);
+        let mut joiner = Joiner::new(Clock::Stream { first_picture: 0 });
+        let piece = mp4::piece(0, &[(100_000, bytes)]);
+        joiner.push_mp4(&init, &piece, 0).unwrap();
+        joiner.finish()
+    };
+    // The last is the beginning of a picture behind the document.
+    for (mark, behind, left_out) in [
+        ("line 40.", &b""[..], 0),
+        ("TITLE", b"", 0),
+        ("40s' end", b"", 1),
+        ("TITLE", b"\x89PNG\r\n\x1a\n\0\0<p>", 0),
+    ] {
+        let subtitles = read(mark, behind);
+        assert_eq!(subtitles.left_out, left_out, "{mark}");
+        assert_eq!(subtitles.track.cues.len(), 100 - left_out, "{mark}");
+        assert_eq!(subtitles.track.cues[99 - left_out].text.words(), "line 99.");
+    }
+    let letter = &read("line 40.", b"").track.cues[40];
+    assert_eq!(letter.text.words(), "\u{fffd}ine 40.");
+}
+
 #[test]
 fn an_error_says_which_piece_and_where() {
     let limits = Limits {
