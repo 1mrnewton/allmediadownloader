@@ -268,7 +268,7 @@ use fresh::Adds;
 pub use fresh::{Added, FreshLink};
 pub use link_kind::LinkKind;
 pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
-pub use media::{FormatOffer, Inspection, Offers};
+pub use media::{ExpectedSize, FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
 pub use ranges::JobRange;
@@ -731,6 +731,9 @@ pub struct JobDetails {
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
     pub format: Option<String>,
+    /// The ids of the same, as in [`FormatPick::ids`]: what it is among the
+    /// formats that the page offers. Empty while none is chosen.
+    pub format_ids: Vec<String>,
     /// The other videos on the page that could not be had, and why: the job
     /// is the only one that is left. On the page of a protected film it can be
     /// the trailer, so this belongs beside the title. As the page was when it
@@ -786,6 +789,12 @@ pub struct JobDetails {
     /// until all of it is there. As the last try has found it, so `false` for
     /// a job that has not begun.
     pub total_is_estimate: bool,
+    /// The size of the chosen format by what the page says, of a picture and
+    /// its sound together. For the start of a download that is made of parts:
+    /// its [`JobView::total`] is not known before it runs. As the page was
+    /// when it was last read, so `None` for a job whose page has not been
+    /// read since the start of the app, and where the page says too little.
+    pub expected_size: Option<ExpectedSize>,
     /// The bytes that are still to be written before the file is there, as of
     /// what was last saved. For a download that is put together from parts it
     /// is what is missing of them and all that is made of them, for they stay

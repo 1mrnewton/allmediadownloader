@@ -3,6 +3,7 @@
 
 use std::{
     env,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
@@ -32,6 +33,25 @@ pub(crate) fn records() -> PathBuf {
 /// The download folder the user set with `ALLMEDIA_DOWNLOAD_DIR`, if any.
 pub(crate) fn downloads() -> Option<PathBuf> {
     var("ALLMEDIA_DOWNLOAD_DIR")
+}
+
+/// The folder the user set with `ALLMEDIA_FFMPEG_DIR`, if any: the only one to
+/// look for ffmpeg in.
+pub(crate) fn ffmpeg() -> Option<Vec<PathBuf>> {
+    let folder = var("ALLMEDIA_FFMPEG_DIR")?;
+    Some(vec![std::path::absolute(&folder).unwrap_or(folder)])
+}
+
+/// The address the user set with `ALLMEDIA_TORRENT_IP`, if any: the only one at
+/// which others can reach a torrent. One that can't be read is an error, as it
+/// may have been set to keep a torrent off all others.
+pub(crate) fn torrent_ip() -> Result<Option<IpAddr>, String> {
+    let Some(set) = var("ALLMEDIA_TORRENT_IP") else {
+        return Ok(None);
+    };
+    let ip = set.to_str().and_then(|text| text.trim().parse().ok());
+    let wrong = || "ALLMEDIA_TORRENT_IP must be an IP address, such as 192.168.1.5";
+    ip.map(Some).ok_or_else(|| wrong().to_owned())
 }
 
 fn var(name: &str) -> Option<PathBuf> {

@@ -17,13 +17,15 @@ use std::{
 };
 
 use allmedia_core::{
-    Ask, Choice, CoreError, CoreEvent, Inspection, JobId, JobProgress, JobState, JobView,
+    Ask, Choice, CoreError, CoreEvent, FailureKind, Inspection, JobId, JobProgress, JobState,
+    JobView,
 };
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
     dest::{Dest, options_key},
     failure::{self, COMES_BACK, Failed, Left},
+    ffmpeg,
     get::{Command, End, downloading, no_sound, of_total, started_over, still_away},
     items::Items,
     log,
@@ -263,7 +265,10 @@ impl<'a, 'f> Several<'a, 'f> {
             match &job.state {
                 JobState::Failed { reason } => {
                     let folder = self.command.dest.folder();
-                    let stop = failure::explain(&job, reason, false, folder, None).stop;
+                    let mut stop = failure::explain(&job, reason, false, folder, None).stop;
+                    if job.details.failure == Some(FailureKind::NeedsFfmpeg) {
+                        stop = stop.with_first(ffmpeg::HOW);
+                    }
                     self.forget([root]).await?;
                     return Ok(Some(self.end(Err(stop))));
                 }
@@ -342,7 +347,13 @@ impl<'a, 'f> Several<'a, 'f> {
                 Ok(()) => {}
                 Err(CoreError::Failed(why)) => {
                     self.forget([job.id]).await?;
-                    return Ok(Some(self.end(Err(Stop::failed(why.message)))));
+                    let stop = match why.kind {
+                        FailureKind::NeedsFfmpeg => {
+                            Stop::failed(ffmpeg::NEEDED).with_next(ffmpeg::HOW)
+                        }
+                        _ => Stop::failed(why.message),
+                    };
+                    return Ok(Some(self.end(Err(stop))));
                 }
                 Err(e) => return Err(e),
             }
@@ -519,8 +530,8 @@ impl<'a, 'f> Several<'a, 'f> {
             1 => String::new(),
             n => format!("{} of {n}  ", done.count() + 1),
         };
-        let state = &self.rows[at].job.state;
-        self.meter.draw(self.session.screen(), &place, p, state);
+        let job = &self.rows[at].job;
+        self.meter.draw(self.session.screen(), &place, p, job);
     }
 
     /// The core tells of the jobs for a list a moment after it has made them.
@@ -629,7 +640,7 @@ impl<'a, 'f> Several<'a, 'f> {
             // After Ctrl-C the core has stopped and can't take the partial
             // files away; then the record that names them stays too.
             for row in &rows {
-                is_useless &= self.session.forget(row.job.id).await;
+                is_useless &= self.session.forget(&row.job).await;
             }
         } else if rows.iter().any(|row| row.job.state != JobState::Completed) {
             // Only a core that has stopped tells whether the progress is
@@ -664,6 +675,12 @@ impl<'a, 'f> Several<'a, 'f> {
                     format!("{next}{}", if_missing(&rows, folder))
                 }
             });
+        }
+        // Another format is one for each of the items. So which one would do
+        // is not looked up.
+        let needs = |row: &Row| row.job.details.failure == Some(FailureKind::NeedsFfmpeg);
+        if rows.iter().any(needs) {
+            stop = stop.with_first(ffmpeg::HOW);
         }
         End::new(!is_useless, Err(stop))
     }
@@ -758,6 +775,10 @@ impl<'a, 'f> Several<'a, 'f> {
         let note = Note {
             options: Options::of(self.command),
             count: self.count,
+            asked: Some(Asked {
+                download: self.command.download(),
+                items: self.items.to_string(),
+            }),
             rows: self.rows.iter().map(|row| (row.item, row.job.id)).collect(),
         };
         self.command.record.save_note(NOTE, &note.to_string())
@@ -863,12 +884,39 @@ impl Options {
     }
 }
 
+/// What a run was asked for. One with other items has a record of its own, so
+/// this is all it can know of the others.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    /// [`Dest::key`] without items.
+    download: String,
+    items: String,
+}
+
+/// The items of the last run that is not finished, had the same `download`
+/// ([`Dest::key`] without items) and has left its record in `folder`.
+pub(crate) fn unfinished(folder: &Path, download: &str) -> Option<String> {
+    let found = std::fs::read_dir(folder).ok()?.flatten().filter_map(|e| {
+        let name = e.file_name();
+        let database = name.to_str()?.strip_suffix(&format!(".{NOTE}"))?;
+        // One that was set aside is not gone on with.
+        let is_kept = !database.strip_suffix(".sqlite3")?.contains('.');
+        let note = Note::read(&std::fs::read_to_string(e.path()).ok()?)?;
+        let asked = note.asked.filter(|asked| asked.download == download)?;
+        let is_kept = is_kept && folder.join(database).exists();
+        is_kept.then_some((e.metadata().ok()?.modified().ok()?, asked.items))
+    });
+    found.max().map(|(_, items)| items)
+}
+
 /// What the next run has to know that the core doesn't.
 #[derive(Debug, PartialEq, Eq)]
 struct Note {
     options: Options,
     /// How many items the list has.
     count: usize,
+    /// `None`: an older version wrote the note.
+    asked: Option<Asked>,
     /// The item of each job, in the order of the core.
     rows: Vec<(usize, JobId)>,
 }
@@ -879,7 +927,12 @@ const FIRST: &str = "items-1";
 impl fmt::Display for Note {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Options { format, headers } = &self.options;
-        writeln!(f, "{FIRST} {format} {headers} {}", self.count)?;
+        write!(f, "{FIRST} {format} {headers} {}", self.count)?;
+        // An older version doesn't look further than the number.
+        if let Some(Asked { download, items }) = &self.asked {
+            write!(f, " {download} {items}")?;
+        }
+        writeln!(f)?;
         for (item, job) in &self.rows {
             writeln!(f, "{item} {job}")?;
         }
@@ -900,6 +953,13 @@ impl Note {
             headers: first.next()?.to_owned(),
         };
         let count = first.next()?.parse().ok()?;
+        let asked = first
+            .next()
+            .zip(first.next())
+            .map(|(download, items)| Asked {
+                download: download.to_owned(),
+                items: items.to_owned(),
+            });
         let row = |line: &str| {
             let (item, job) = line.split_once(' ')?;
             Some((item.parse().ok()?, job.parse().ok()?))
@@ -907,6 +967,7 @@ impl Note {
         Some(Self {
             options,
             count,
+            asked,
             rows: lines.map(row).collect::<Option<_>>()?,
         })
     }
@@ -1001,16 +1062,24 @@ mod tests {
 
     #[test]
     fn a_note_says_what_was_written() {
-        let note = Note {
+        let mut note = Note {
             options: Options {
                 format: "f".into(),
                 headers: "h".into(),
             },
             count: 5,
+            asked: Some(Asked {
+                download: "d".into(),
+                items: "2,4".into(),
+            }),
             rows: vec![(2, JobId::new()), (4, JobId::new()), (4, JobId::new())],
         };
         let text = note.to_string();
-        assert_eq!(Note::read(&text), Some(note));
+        let old = text.replacen(" d 2,4\n", "\n", 1);
+        assert_eq!(Note::read(&text).as_ref(), Some(&note));
+        // As an older version writes it.
+        note.asked = None;
+        assert_eq!(Note::read(&old), Some(note));
         for broken in ["", "x", "items-2 f h 5", "items-1 f h", "items-1 f h five"] {
             assert_eq!(Note::read(broken), None, "{broken:?}");
         }

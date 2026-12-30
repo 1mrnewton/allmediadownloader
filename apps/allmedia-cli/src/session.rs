@@ -3,7 +3,7 @@
 
 use std::fmt::Display;
 
-use allmedia_core::{Core, CoreConfig, CoreError, CoreEvent, CoreHandle, JobId, JobView};
+use allmedia_core::{Core, CoreConfig, CoreError, CoreEvent, CoreHandle, JobId, JobState, JobView};
 use tokio::sync::{
     broadcast::{self, error::RecvError, error::TryRecvError},
     mpsc,
@@ -151,8 +151,19 @@ impl<'a> Session<'a> {
     }
 
     /// Takes a job off the core's list, and says whether that worked.
-    pub(crate) async fn forget(&self, id: JobId) -> bool {
-        !self.stopped && self.core.remove(id, false).await.is_ok()
+    pub(crate) async fn forget(&self, job: &JobView) -> bool {
+        !self.stopped && self.remove(job).await.is_ok()
+    }
+
+    /// Takes a job off the core's list. The files that it has finished stay.
+    pub(crate) async fn remove(&self, job: &JobView) -> Answer<()> {
+        // To the core, the files of a torrent that are to be empty are
+        // finished as soon as they are made. Before anything is downloaded
+        // they are only in the way of the next run.
+        let is_torrent = job.details.torrent.is_some();
+        let is_new = job.state != JobState::Completed && failure::saved(job) == 0;
+        self.core.remove(job.id, is_torrent && is_new).await?;
+        Ok(())
     }
 
     /// Stops the core and waits until it has let go of its database.

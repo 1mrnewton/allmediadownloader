@@ -388,7 +388,7 @@ impl JobTask {
             && let Some(facts) = &mut facts
         {
             // What the selector would take is not the user's choice.
-            facts.format = None;
+            (facts.format, facts.size) = (None, None);
         }
         // An ordinary file has nothing to tell, and its link is all there
         // is. What was found on a page can be found there again when the
@@ -672,7 +672,6 @@ impl JobTask {
         let first = parts.iter().map(|part| part.request.clone()).collect();
         let links = self.page_links(plan, first, stopped);
 
-        let merging = parts.len() > 1;
         let how = finish_as(parts.len(), container);
         let guessed = parts.iter().any(|part| part.shape.is_guess);
         let shapes: Vec<PartShape> = parts.iter().map(|part| part.shape.clone()).collect();
@@ -723,19 +722,18 @@ impl JobTask {
         };
         let why = match &error {
             e if e.is_expired() => links.take_failure(),
-            AssembleError::Unsupported(_) => Some(kit.cannot(merging)),
+            AssembleError::Unsupported(_) => Some(kit.why_not(&shapes)),
             // Found out only from the media: the site had not said, or had
             // said something else.
-            AssembleError::Finish { part, cause }
-                if kit.lacks_ffmpeg
-                    && is_for_another_tool(
-                        cause,
-                        part.map_or(&[], |part| &said[part.index]),
-                        guessed,
-                    ) =>
-            {
-                warn!(id = %self.id, "needs ffmpeg: {cause}");
-                Some(kit.cannot(merging))
+            AssembleError::Finish { part, cause } => {
+                let part = part.map(|part| part.index);
+                let said = part.map_or(&[][..], |part| &said[part]);
+                let holds = for_another_tool(cause, said, guessed);
+                let why = holds.and_then(|holds| kit.why_unfit(&assembly, part, holds));
+                if why.is_some() {
+                    warn!(id = %self.id, "needs ffmpeg: {cause}");
+                }
+                why
             }
             _ => None,
         };
@@ -866,15 +864,22 @@ fn not_protected(file: &Path) -> Result<(), String> {
     allmedia_media_ffmpeg::protection(file).map_or(Ok(()), Err)
 }
 
-/// Whether a tool that knows more formats could do something with the part
-/// this error is about, which was `said` to have these streams. If one of them
-/// is not there at all, none can, unless it was `guessed`.
-fn is_for_another_tool(error: &MediaError, said: &[StreamKind], guessed: bool) -> bool {
+/// What is in the part this error is about, if a tool that knows more formats
+/// may be able to do something with it. The part was `said` to have these
+/// streams. If one of them is not there at all, none can, unless it was
+/// `guessed`.
+fn for_another_tool<'a>(
+    error: &'a MediaError,
+    said: &[StreamKind],
+    guessed: bool,
+) -> Option<&'a [StreamDesc]> {
     let MediaError::InputUnfit { holds, .. } = error else {
-        return false;
+        return None;
     };
     let is_there = |kind: &StreamKind| holds.iter().any(|held| held.kind() == *kind);
-    holds.is_empty() || said.iter().all(is_there) || (guessed && said.iter().any(is_there))
+    let is_worth_a_try =
+        holds.is_empty() || said.iter().all(is_there) || (guessed && said.iter().any(is_there));
+    is_worth_a_try.then_some(holds)
 }
 
 #[cfg(test)]
@@ -889,7 +894,7 @@ mod tests {
         let vp9 = || StreamDesc::video(VideoCodec::Vp9);
         let opus = || StreamDesc::audio(AudioCodec::Opus);
         let helps = |holds: Vec<StreamDesc>, said: &[StreamKind], guessed| {
-            is_for_another_tool(&MediaError::unfit("/v", "odd", holds), said, guessed)
+            for_another_tool(&MediaError::unfit("/v", "odd", holds), said, guessed).is_some()
         };
         assert!(helps(vec![vp9(), opus()], &[video, sound], false));
         assert!(helps(vec![], &[video], false), "nobody looked that far");
@@ -898,6 +903,6 @@ mod tests {
         assert!(helps(vec![opus()], &[video, sound], true));
         assert!(!helps(vec![vp9()], &[sound], true));
         let damaged = MediaError::unreadable("/v", "it is cut short");
-        assert!(!is_for_another_tool(&damaged, &[video], true));
+        assert!(for_another_tool(&damaged, &[video], true).is_none());
     }
 }

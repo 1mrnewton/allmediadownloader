@@ -411,13 +411,15 @@ impl Actor {
         // there again.
         meta.left_out = facts.left_out;
         let is_new = *meta != before;
+        let has_size = entry.expected_size != facts.size;
+        entry.expected_size = facts.size;
         if is_new {
             // The format says what the file will be.
             let name = expected_name(&entry.rec, &entry.meta);
             entry.replace &= !sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             self.save_meta(id).await;
         }
-        if self.find_picture(id, true) || is_new {
+        if self.find_picture(id, true) || is_new || has_size {
             self.announce(id);
         }
     }
