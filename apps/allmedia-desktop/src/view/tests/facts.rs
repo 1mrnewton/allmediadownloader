@@ -413,6 +413,10 @@ fn the_status_bar_says_how_much_room_there_is(cx: &mut TestAppContext) {
         })
     });
     config.watch.disk_every = Duration::from_millis(20);
+    // Written from its beginning to its end, the file takes up only what has
+    // come. With several gaps in it, the system gives it all of its room
+    // after a few seconds, and then it needs no more.
+    config.connections = Some(1);
     let mut screen = open_on(ground, config, cx);
     screen.until("a look", |view| !view.conditions.disks.is_empty());
     let bar = screen.place("212 GB free on Macintosh HD");
