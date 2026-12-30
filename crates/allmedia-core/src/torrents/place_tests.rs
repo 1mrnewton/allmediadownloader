@@ -350,6 +350,64 @@ fn what_happens_to_a_file_does_not_make_its_neighbour_the_users() {
 }
 
 #[test]
+fn a_change_to_an_unfinished_file_does_not_make_its_neighbour_the_users() {
+    // They share piece 1. All of that has come, and nobody had looked at it.
+    let shared = [(1, 0), (1, 1), (1, 2), (1, 3)];
+    let flip = |at: usize| {
+        move |content: &mut Vec<u8>| {
+            content[9] ^= 1;
+            content[at] ^= 1;
+        }
+    };
+    let cut = |content: &mut Vec<u8>| {
+        content[9] ^= 1;
+        content.pop();
+    };
+    let add = |content: &mut Vec<u8>| {
+        content[9] ^= 1;
+        content.extend(b"TAG");
+    };
+    // The second has pieces of its own, or none.
+    let long = 11 * BLOCK;
+    let short = 2 * BLOCK;
+    for (second, change, is_told) in [
+        (long, &flip(3 * BLOCK) as &dyn Fn(&mut Vec<u8>), true),
+        (long, &cut, true),
+        (long, &add, true),
+        (short, &cut, true),
+        (short, &add, true),
+        // Nothing says which of the two it was.
+        (short, &flip(BLOCK), false),
+    ] {
+        let stage = Stage::of("place-both-begun", 4 * BLOCK, 6 * BLOCK, second);
+        let [first, other] = [0, 1].map(|file| stage.path(file));
+        for stop in [Stop::Killed, Stop::KilledEarly] {
+            let pieces: &[usize] = if second == long { &[0, 2] } else { &[0] };
+            let past = stage.run_into(pieces, &shared, stop);
+            assert_eq!([0, 1].map(|file| past.origins.of(file)), [Origin::Made; 2]);
+            let mut content = stage.right(1).to_vec();
+            change(&mut content);
+            fs::write(&other, &content).unwrap();
+            // Only the one that was changed is in the way.
+            let words = refused(stage.settle(&past, &Told::new()));
+            let named = if is_told { &other } else { &first };
+            assert!(words.contains(&*named.to_string_lossy()), "{words}");
+            assert_eq!(stage.remove(&past, true).as_ref(), Some(named));
+            assert_eq!(first.exists(), !is_told, "{stop:?}");
+            assert_eq!(fs::read(&other).unwrap(), content);
+            fs::remove_dir_all(stage.dir.join("t")).unwrap();
+
+            // Another file in its place tells as much.
+            let past = stage.run_into(pieces, &shared, stop);
+            replace(&other, &content);
+            assert_eq!(stage.remove(&past, true).as_ref(), Some(&other));
+            assert!(!first.exists() && other.exists());
+            fs::remove_dir_all(stage.dir.join("t")).unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_file_that_has_come_to_its_end_before_a_crash_is_no_partial_one() {
     // The last piece was written, and nobody had looked at it yet.
     let stage = Stage::of("place-all-there", 4 * BLOCK, 7 * BLOCK, 0);

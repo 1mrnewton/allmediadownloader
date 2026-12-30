@@ -283,7 +283,7 @@ impl<'a> Sight<'a> {
             let is_on_its_way = self.storage.lacks_a_block(piece)?;
             if is_on_its_way && !was_there {
                 rest = Rest::Part;
-            } else if self.is_spoilt_by_another(piece, file, is_on_its_way) {
+            } else if self.is_spoilt_by_another(piece, file, is_on_its_way, had.as_ref())? {
                 has_spoilt = true;
             } else {
                 return Ok(Rest::Theirs);
@@ -296,28 +296,79 @@ impl<'a> Sight<'a> {
     }
 
     /// Whether this piece, which is not right, can be so because of another
-    /// file that has a part of it: somebody has deleted that one, or changed
-    /// it after it was complete.
-    fn is_spoilt_by_another(&self, piece: u32, file: usize, lacks_a_block: bool) -> bool {
-        let mut spans = self.storage.layout().spans(piece, 0..u64::MAX);
-        spans.any(|span| {
+    /// file that has a part of it: somebody has deleted that one, changed it
+    /// after it was complete, or written into it before. `had` are the pieces
+    /// of the saved state.
+    fn is_spoilt_by_another(
+        &self,
+        piece: u32,
+        file: usize,
+        lacks_a_block: bool,
+        had: Option<&Bitfield>,
+    ) -> Result<bool, Error> {
+        for span in self.storage.layout().spans(piece, 0..u64::MAX) {
             if span.file == file || span.is_empty() {
-                return false;
+                continue;
             }
             let path = self.info.safe_path(span.file);
             let found = path.and_then(|path| fs::symlink_metadata(self.root.join(path)).ok());
             let Some(found) = found else {
                 // Unless its bytes are in the side file.
-                return lacks_a_block;
+                if lacks_a_block {
+                    return Ok(true);
+                }
+                continue;
             };
             let proof = self.past.proofs.get(&span.file);
-            match self.past.origins.of(span.file) {
+            let is_cause = match self.past.origins.of(span.file) {
                 _ if self.is_as_saved(span.file) => false,
                 Origin::Whole => proof.is_none_or(|proof| !proof.is_whole(&found)),
                 Origin::Found => true,
-                Origin::Made | Origin::Unknown => false,
+                Origin::Made => {
+                    self.is_other(span.file, &found)
+                        || self.is_written_to(span.file, &found, had)?
+                }
+                Origin::Unknown => false,
+            };
+            if is_cause {
+                return Ok(true);
             }
-        })
+        }
+        Ok(false)
+    }
+
+    /// Whether an unfinished file shows that somebody has written to it: by
+    /// its length, or in a piece that is all its own. What is in a piece that
+    /// it shares can be the work of another file.
+    fn is_written_to(
+        &self,
+        file: usize,
+        found: &Metadata,
+        had: Option<&Bitfield>,
+    ) -> Result<bool, Error> {
+        let layout = self.storage.layout();
+        let length = found.len();
+        let mut pieces = layout.pieces_of(file);
+        if length > layout.file_length(file)
+            || pieces.any(|piece| ends_in_a_block(layout, piece, file, length))
+        {
+            return Ok(true);
+        }
+        for piece in layout.pieces_of(file) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let mut spans = layout.spans(piece, 0..u64::MAX);
+            let is_its_own = spans.all(|span| span.file == file || span.is_empty());
+            if !is_its_own || self.storage.verify(piece)? {
+                continue;
+            }
+            let was_there = had.is_some_and(|had| had.get(piece));
+            if was_there || !self.storage.lacks_a_block(piece)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `found` is a file that the torrent has made and that was never
