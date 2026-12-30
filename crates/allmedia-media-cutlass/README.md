@@ -453,8 +453,8 @@ back by more than five seconds inside a file, where nothing says why, is
 refused. So is a piece that describes its tracks otherwise than the first.
 
 **The silent end of a sound** is taken from the last block of each track, in a
-whole file and in every piece, with an index or without
-(`src/matroska/outline.rs`). It goes to the last packet of the output as a
+whole file and in every piece, with an index or without, however long the
+picture goes on after it (`src/matroska/marks.rs`). It goes to the last packet of the output as a
 whole. The end of a piece in the middle can be silent in Opus alone, as only
 its packets say how long they are.
 

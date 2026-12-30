@@ -12,9 +12,6 @@
 //! the sizes the elements state, and [`Outline::check`] looks for it, or
 //! [`walk`] in a piece that has no description.
 //!
-//! And the reader finds what is silent at the end of a sound only in a file that
-//! has an index. Here it is taken from the last block ([`silence`]).
-//!
 //! Only the headers of elements are read, and two of the elements themselves,
 //! which may have a few megabytes at most.
 
@@ -50,9 +47,6 @@ pub(super) type Clusters = VecDeque<(u64, u64)>;
 
 /// How many of them there are. A writer starts one every few seconds.
 const LAST: usize = 32;
-
-/// The most elements in them that are looked at.
-const MOST_IN_LAST: u32 = 100_000;
 
 /// The parts of a file before its media.
 pub(super) struct Outline {
@@ -103,21 +97,25 @@ impl From<io::Error> for Trouble {
     }
 }
 
-struct Element {
-    id: u32,
+pub(super) struct Element {
+    pub(super) id: u32,
     /// Where its contents start.
-    data: u64,
-    size: Option<u64>,
+    pub(super) data: u64,
+    pub(super) size: Option<u64>,
 }
 
 impl Element {
-    fn end(&self) -> Option<u64> {
+    pub(super) fn end(&self) -> Option<u64> {
         self.data.checked_add(self.size?)
     }
 }
 
 /// The element at `at` of a file of `len` bytes, or `None` at its end.
-fn element(file: &mut (impl Read + Seek), at: u64, len: u64) -> Result<Option<Element>, Trouble> {
+pub(super) fn element(
+    file: &mut (impl Read + Seek),
+    at: u64,
+    len: u64,
+) -> Result<Option<Element>, Trouble> {
     let mut header = [0; HEADER];
     let there = usize::try_from(len.saturating_sub(at)).unwrap_or(HEADER);
     let header = &mut header[..there.min(HEADER)];
@@ -142,14 +140,14 @@ fn element(file: &mut (impl Read + Seek), at: u64, len: u64) -> Result<Option<El
     }))
 }
 
-fn cut_short(len: u64, needed: u64) -> Trouble {
+pub(super) fn cut_short(len: u64, needed: u64) -> Trouble {
     Trouble::Damaged(format!(
         "it is cut short: it ends after {len} bytes and should have at least {needed}"
     ))
 }
 
 /// The contents of an element that has to be read whole.
-fn contents(
+pub(super) fn contents(
     file: &mut (impl Read + Seek),
     element: &Element,
     len: u64,
@@ -363,80 +361,6 @@ fn end_of_blocks(
         at = end;
     }
     Ok(at)
-}
-
-/// How much of the last block of a track is not to be heard, in nanoseconds.
-/// Nothing is said of a file that is damaged there: the reader does that.
-pub(super) fn silence(
-    file: &mut (impl Read + Seek),
-    clusters: &Clusters,
-    track: u64,
-) -> Result<u64, Trouble> {
-    let mut left = MOST_IN_LAST;
-    // From the last to the first.
-    for (start, end) in clusters {
-        match last_block(file, *start, *end, track, &mut left) {
-            Ok(None) => {}
-            Ok(Some(silent)) => return Ok(silent),
-            Err(Trouble::Damaged(_) | Trouble::Unfit(_)) => return Ok(0),
-            Err(trouble) => return Err(trouble),
-        }
-    }
-    Ok(0)
-}
-
-/// What the last block of the track between these two places says of that, or
-/// `None` when there is none.
-fn last_block(
-    file: &mut (impl Read + Seek),
-    mut at: u64,
-    end: u64,
-    track: u64,
-    left: &mut u32,
-) -> Result<Option<u64>, Trouble> {
-    let mut found = None;
-    while let Some(part) = element(file, at, end)? {
-        *left = left.checked_sub(1).ok_or(Trouble::Unfit("too many"))?;
-        let part_end = part.end().filter(|part_end| *part_end <= end);
-        let part_end = part_end.ok_or_else(|| cut_short(end, end.saturating_add(1)))?;
-        match part.id {
-            ids::SIMPLE_BLOCK if track_of(file, &part)? == Some(track) => found = Some(0),
-            ids::BLOCK_GROUP => {
-                let (mut is_of_track, mut silent) = (false, 0);
-                let mut inside = part.data;
-                while let Some(child) = element(file, inside, part_end)? {
-                    *left = left.checked_sub(1).ok_or(Trouble::Unfit("too many"))?;
-                    match child.id {
-                        ids::BLOCK => is_of_track = track_of(file, &child)? == Some(track),
-                        ids::DISCARD_PADDING if child.size.is_some_and(|size| size <= 8) => {
-                            let number = contents(file, &child, part_end)?;
-                            let number = ebml::int(child.id, &number).unwrap_or(0);
-                            // Below zero it would be at the start.
-                            silent = u64::try_from(number).unwrap_or(0);
-                        }
-                        _ => {}
-                    }
-                    let next = child.end();
-                    inside = next.ok_or_else(|| cut_short(end, end.saturating_add(1)))?;
-                }
-                if is_of_track {
-                    found = Some(silent);
-                }
-            }
-            _ => {}
-        }
-        at = part_end;
-    }
-    Ok(found)
-}
-
-/// The number of the track a block belongs to.
-fn track_of(file: &mut (impl Read + Seek), block: &Element) -> Result<Option<u64>, Trouble> {
-    let mut start = Vec::new();
-    file.seek(SeekFrom::Start(block.data))?;
-    let most = block.size.unwrap_or(0).min(8);
-    file.take(most).read_to_end(&mut start)?;
-    Ok(ebml::read_vint(&start).ok().map(|(track, _)| track))
 }
 
 #[cfg(test)]

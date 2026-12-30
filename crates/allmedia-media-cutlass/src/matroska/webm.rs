@@ -27,8 +27,9 @@ use cutlass_matroska::{
 use super::{
     Block, Blocks, LATEST, NS, Opened, Track, damaged_times,
     disk::{Fault, Stitched, size},
+    marks::{Mark, Marks, silence},
     names,
-    outline::{Clusters, MAGIC, Outline, Trouble, silence, walk},
+    outline::{Clusters, MAGIC, Outline, Trouble, walk},
     room::Elements,
     starts_again,
 };
@@ -69,9 +70,11 @@ struct Copied {
     codec: Copyable,
     /// Samples per second of sound.
     rate: u32,
-    /// What of its last packet of sound in this piece is not to be heard, in
-    /// samples.
-    padding: u64,
+    /// What of its last block of sound in this piece is not to be heard, in
+    /// samples, if that was found.
+    padding: Option<u64>,
+    /// How many of its packets were read of this piece.
+    read: u64,
     /// How long a block lasts that does not say so itself, if that is stated.
     usual: Option<i64>,
     /// When the block that is shown last starts, on the input's clock.
@@ -79,8 +82,15 @@ struct Copied {
     /// When the last block starts and how long it lasts.
     last: Option<(i64, i64)>,
     /// The last block of sound, kept back to see if there is another.
-    held: Option<Block>,
+    held: Option<Held>,
     beside: Beside,
+}
+
+struct Held {
+    block: Block,
+    /// Which packet of its track in this piece it is. `None` when it is from a
+    /// piece before, and has been cut.
+    packet: Option<u64>,
 }
 
 /// What a track's blocks have beside their media, each under a number: how
@@ -170,6 +180,8 @@ pub(super) struct Webm<'a> {
     /// The number of the piece that is read, and it.
     file: usize,
     piece: Option<Piece<'a>>,
+    /// What its blocks say that the reader does not.
+    marks: Option<Marks<'a>>,
     /// What was read of it to see when its tracks start.
     ahead: VecDeque<Timed>,
     tracks: Vec<Copied>,
@@ -181,6 +193,8 @@ pub(super) struct Webm<'a> {
 /// A block with the time its input gives it.
 struct Timed {
     track: usize,
+    /// Which packet of its track in this piece it is.
+    number: u64,
     packet: Packet,
     at: i64,
     lasts: Option<i64>,
@@ -274,6 +288,7 @@ pub(super) fn open<'a>(
         end: outline.beyond(first).filter(|_| in_pieces),
         file: 0,
         piece: None,
+        marks: None,
         ahead: VecDeque::new(),
         tracks: Vec::new(),
         clock: Clock::new([]),
@@ -349,7 +364,8 @@ pub(super) fn open<'a>(
                 Copyable::Opus => OPUS_RATE,
                 _ => stream.params().sample_rate().unwrap_or(0),
             },
-            padding: 0,
+            padding: None,
+            read: 0,
             usual: entry.default_duration.and_then(|ns| i64::try_from(ns).ok()),
             latest: None,
             last: None,
@@ -395,18 +411,19 @@ impl Blocks for Webm<'_> {
             };
             if let Some(next) = next {
                 self.watch.count(size(next.packet.bytes()));
+                let packet = Some(next.number);
                 let block = self.placed(next)?;
                 let copied = &mut self.tracks[block.track];
                 if !copied.codec.is_sound() {
                     return Ok(Some(block));
                 }
-                match copied.followed_by(block) {
+                match copied.followed_by(Held { block, packet }) {
                     Some(ready) => return Ok(Some(ready)),
                     None => continue,
                 }
             }
             if self.piece.take().is_some() {
-                self.tracks.iter_mut().for_each(Copied::cut);
+                self.cut()?;
             }
             if self.file + 1 >= self.paths.len() {
                 return Ok(self.tracks.iter_mut().find_map(Copied::last_of_all));
@@ -490,14 +507,50 @@ impl<'a> Webm<'a> {
         let path = &self.paths[self.file];
         let mut file = Stitched::open(Vec::new(), path, control)?;
         for track in &mut self.tracks {
+            track.read = 0;
+            track.padding = None;
             if track.codec.is_sound() {
                 let silent = silence(&mut file, &piece.clusters, track.number.into());
                 let silent = silent.map_err(|trouble| stopped(control, trouble.of(path)))?;
-                track.padding = samples(silent, track.rate);
+                track.padding = silent.map(|silent| samples(silent, track.rate));
             }
         }
+        let numbers = self.tracks.iter().map(|track| track.number.into());
+        self.marks = Some(Marks::new(file, numbers));
         self.piece = Some(piece);
         self.look_ahead()
+    }
+
+    /// The block that a packet of this piece is from.
+    fn mark(&mut self, track: usize, packet: u64) -> Result<Option<Mark>, MediaError> {
+        let Some(marks) = &mut self.marks else {
+            return Ok(None);
+        };
+        let path = &self.paths[self.file];
+        let found = marks.find(track, packet);
+        found.map_err(|trouble| stopped(self.watch.control, trouble.of(path)))
+    }
+
+    /// Takes off the last block of each sound what of it is not to be heard, at
+    /// the end of a piece.
+    fn cut(&mut self) -> Result<(), MediaError> {
+        for track in 0..self.tracks.len() {
+            let copied = &self.tracks[track];
+            let packet = copied.held.as_ref().and_then(|held| held.packet);
+            let padding = match (copied.padding, packet) {
+                (Some(padding), _) => padding,
+                (None, Some(packet)) => self.padding(track, packet)?,
+                (None, None) => 0,
+            };
+            self.tracks[track].cut(padding);
+        }
+        Ok(())
+    }
+
+    /// What of the block with this packet is not to be heard, in samples.
+    fn padding(&mut self, track: usize, packet: u64) -> Result<u64, MediaError> {
+        let silent = self.mark(track, packet)?.map_or(0, |mark| mark.silent);
+        Ok(samples(silent, self.tracks[track].rate))
     }
 
     /// Reads on until it is known when each track starts in this piece, and
@@ -540,9 +593,12 @@ impl<'a> Webm<'a> {
             let Some(track) = self.tracks.iter().position(|track| track.number == number) else {
                 continue;
             };
-            self.tracks[track].beside.see(&packet);
+            let copied = &mut self.tracks[track];
+            copied.beside.see(&packet);
+            let number = copied.read;
+            copied.read += 1;
             let path = &self.paths[self.file];
-            return Ok(Some(self.tracks[track].timed(track, packet, path)?));
+            return Ok(Some(copied.timed(track, number, packet, path)?));
         }
     }
 
@@ -553,6 +609,7 @@ impl<'a> Webm<'a> {
             packet,
             at,
             lasts,
+            ..
         } = next;
         let copied = &mut self.tracks[track];
         let latest = copied.latest.unwrap_or(at);
@@ -601,7 +658,13 @@ impl Copied {
     ///
     /// A packet of Opus says how long it is, so a length that the container
     /// rounded is not used, unless it is one that leaves out some of the sound.
-    fn timed(&mut self, track: usize, packet: Packet, path: &Path) -> Result<Timed, MediaError> {
+    fn timed(
+        &mut self,
+        track: usize,
+        number: u64,
+        packet: Packet,
+        path: &Path,
+    ) -> Result<Timed, MediaError> {
         let scale = i128::from(packet.timescale().ticks_per_second().max(1));
         let exact = |ticks: i64| {
             let time = i128::from(ticks) * i128::from(NS) / scale;
@@ -648,36 +711,41 @@ impl Copied {
         }
         Ok(Timed {
             track,
+            number,
             packet,
             at,
             lasts,
         })
     }
 
-    /// Takes off the block that is held what of it is not to be heard, now that
-    /// it is known to be the last of its piece.
+    /// Takes off the block that is held what of it is not to be heard, so many
+    /// samples, now that it is known to be the last of its piece.
     ///
     /// More than a block can have is damage, and players take no notice of it.
-    fn cut(&mut self) {
-        let can_be = 1..=2 * u64::from(self.rate);
-        let is_cut = can_be.contains(&self.padding);
-        let Some(block) = self.held.as_mut().filter(|_| is_cut) else {
+    fn cut(&mut self, padding: u64) {
+        let Some(held) = self.held.as_mut() else {
             return;
         };
+        // One from a piece before has been cut.
+        let can_be = 1..=2 * u64::from(self.rate);
+        if held.packet.take().is_none() || !can_be.contains(&padding) {
+            return;
+        }
+        let block = &mut held.block;
         if self.codec == Copyable::Opus {
             let whole = opus_packet_samples(&block.bytes).map(u64::from);
-            let Some(whole) = whole.filter(|whole| *whole >= self.padding) else {
+            let Some(whole) = whole.filter(|whole| *whole >= padding) else {
                 return;
             };
-            block.lasts = Some(time(whole, self.rate) - time(self.padding, self.rate));
+            block.lasts = Some(time(whole, self.rate) - time(padding, self.rate));
         }
-        block.padding = Some(self.padding);
+        block.padding = Some(padding);
     }
 
     /// The block that is held, when another follows it. Opus says by its length
     /// what of it is not to be heard, and other sound can't.
-    fn followed_by(&mut self, block: Block) -> Option<Block> {
-        let mut ready = self.held.replace(block)?;
+    fn followed_by(&mut self, held: Held) -> Option<Block> {
+        let mut ready = self.held.replace(held)?.block;
         ready.padding = None;
         Some(ready)
     }
@@ -688,7 +756,7 @@ impl Copied {
     /// knows it, that is how far the block lies behind the one before it, and it
     /// is never less than what is taken off.
     fn last_of_all(&mut self) -> Option<Block> {
-        let mut block = self.held.take()?;
+        let mut block = self.held.take()?.block;
         if let Some(padding) = block.padding
             && self.codec != Copyable::Opus
         {

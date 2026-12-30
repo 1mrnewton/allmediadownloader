@@ -1119,10 +1119,10 @@ fn what_is_silent_at_the_end_of_a_piece_stays_so() {
     }
 }
 
-/// The sound may be over long before the picture is.
-#[test]
-fn the_end_of_the_sound_is_found_before_the_last_cluster() {
-    let dir = support::scratch("webm-early-end");
+/// A file whose sound is over in its first cluster, with 5 ms at its end that
+/// are not to be heard. Behind the second of the fixture come so many more
+/// pictures of so many bytes, one a second.
+fn sound_that_is_over(pictures: u64, size: usize) -> Segment {
     let mut segment = Segment::fixture("webm/av.webm");
     let clusters = segment.clusters().into_iter().map(<[u8]>::to_vec);
     let mut clusters: Vec<_> = clusters.collect();
@@ -1164,12 +1164,33 @@ fn the_end_of_the_sound_is_found_before_the_last_cluster() {
     let clusters = clusters.into_iter().map(|cluster| (ids::CLUSTER, cluster));
     segment.parts.extend(clusters);
     segment.change_tracks(without_a_usual_length);
+    let mut block = vec![0x81, 0, 0, 0x80];
+    block.extend(&read(&webm("av.webm"))[0].blocks[0].bytes);
+    block.resize(size.max(block.len()), 0);
+    for second in 1..=pictures {
+        let mut cluster = Vec::new();
+        put_uint(&mut cluster, ids::TIMESTAMP, second * 1000);
+        put_bytes(&mut cluster, ids::SIMPLE_BLOCK, &block);
+        segment.parts.push((ids::CLUSTER, cluster));
+    }
+    segment
+}
+
+/// The sound may be over long before the picture is.
+#[test]
+fn the_end_of_the_sound_is_found_before_the_last_cluster() {
+    let dir = support::scratch("webm-early-end");
     let (path, out) = (dir.join("in.webm"), dir.join("out.webm"));
-    fs::write(&path, segment.indexed()).expect("write");
-    assert_eq!(discards(&path).iter().flatten().count(), 1);
-    run(remux(&path, vec![vp9(), opus()], &out, Container::WebM)).expect("remuxed");
-    let found: Vec<_> = discards(&out).into_iter().flatten().collect();
-    assert_eq!(found, [5 * MS]);
+    for pictures in [0, 100] {
+        let segment = sound_that_is_over(pictures, 0);
+        for bytes in [segment.indexed(), segment.whole()] {
+            fs::write(&path, bytes).expect("write");
+            assert_eq!(discards(&path).iter().flatten().count(), 1);
+            run(remux(&path, vec![vp9(), opus()], &out, Container::WebM)).expect("remuxed");
+            let found: Vec<_> = discards(&out).into_iter().flatten().collect();
+            assert_eq!(found, [5 * MS], "{pictures}");
+        }
+    }
 }
 
 /// What a recorder writes that does not know how long it will go on: a segment
