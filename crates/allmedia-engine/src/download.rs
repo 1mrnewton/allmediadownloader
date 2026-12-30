@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 use crate::{
     EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
     SegmentTable, Source, SourceRequest,
+    error::PartFileGone,
     file::{PartFile, remove_if_empty, reserve_beside},
     marks::{Found, KnownBy, Marks},
     packed::Encoding,
@@ -30,6 +31,7 @@ use crate::{
     segments::SegmentIdx,
     synced::Synced,
     traffic::{Doubt, MAX_REPEATS, Refusal, Refused, Traffic, Unanswered},
+    watch::Watch,
 };
 
 /// Tuning for one download.
@@ -76,6 +78,11 @@ pub struct DownloadOptions {
     /// fills up costs as much: it can refuse in a sync what it took before,
     /// and nothing tells what of it. On a disk that takes long over it, it
     /// is done less often, about every ten seconds.
+    ///
+    /// Each time the download also looks whether its partial file is still
+    /// there, and ends if it isn't
+    /// ([`EngineError::is_partial_file_gone`]). It does that from a server
+    /// without ranges too, where nothing is synced before the end.
     pub sync_every: Duration,
 }
 
@@ -460,10 +467,6 @@ const SLOW: Duration = Duration::from_secs(3);
 
 /// How many times [`SLOW`] a download waits for that sync.
 const PATIENCE: u32 = 20;
-
-/// How long a disk has to say whether the partial file is there, until the
-/// next time.
-const LOOK: Duration = Duration::from_secs(1);
 
 /// A connection writes what it has received at least this often, however
 /// little it is. Progress counts written bytes: under a speed limit a
@@ -1149,14 +1152,16 @@ async fn run_segmented(
             shared.synced.distrust();
         }
         // Nobody writes any more, so this one has everything. If it fails,
-        // the state says less.
-        tokio::select! {
-            biased;
-            synced = sync(shared, &file) => if let Err(e) = synced {
-                warn!(path = %part_path.display(), "couldn't sync: {e}");
-            },
-            _ = waiting.join_next() => {
-                warn!(path = %part_path.display(), "not waiting for the disk any longer");
+        // the state says less. A file that is not there any more needs none.
+        if !broken.as_ref().is_some_and(PartFileGone::is_in) {
+            tokio::select! {
+                biased;
+                synced = sync(shared, &file) => if let Err(e) = synced {
+                    warn!(path = %part_path.display(), "couldn't sync: {e}");
+                },
+                _ = waiting.join_next() => {
+                    warn!(path = %part_path.display(), "not waiting for the disk any longer");
+                }
             }
         }
         fetched?;
@@ -1174,20 +1179,30 @@ async fn run_segmented(
 /// Has the disk take what was written to `file` so far, and notes it for the
 /// resume state.
 async fn sync(shared: &Arc<Shared>, file: &PartFile) -> io::Result<()> {
-    let (shared, file) = (shared.clone(), file.clone());
+    let (shared, file) = (shared.clone(), file.downgrade());
     let written = |shared: &Shared| shared.written().unwrap_or_default();
-    let work = move || shared.synced.sync(|| written(&shared), || file.sync());
+    // Its turn may come only after another sync, and by then nobody may want
+    // it any more.
+    let sync = move || match file.upgrade() {
+        Some(file) => file.sync(),
+        None => Err(io::ErrorKind::Interrupted.into()),
+    };
+    let work = move || shared.synced.sync(|| written(&shared), sync);
     tokio::task::spawn_blocking(work)
         .await
         .map_err(io::Error::other)?
 }
 
 /// Syncs the file now and then for as long as the download runs, until that
-/// fails.
+/// fails or the file isn't there any more.
 async fn keep_synced(shared: &Arc<Shared>, file: &PartFile, every: Duration) -> io::Error {
+    let mut watch = Watch::new(file, false);
     let mut wait = every;
     loop {
         tokio::time::sleep(wait).await;
+        if watch.is_gone().await {
+            return PartFileGone::error(file.path());
+        }
         let began = Instant::now();
         if let Err(e) = sync(shared, file).await {
             return e;
@@ -1210,17 +1225,13 @@ fn rest_after(took: Duration, every: Duration) -> Duration {
 /// is synced.
 async fn patience(shared: Arc<Shared>, file: PartFile) {
     stopped(&mut shared.signal.subscribe()).await;
-    let mut asked = None;
+    let mut watch = Watch::new(&file, false);
     for _ in 0..PATIENCE {
         tokio::time::sleep(SLOW).await;
-        let mut look = asked.take().unwrap_or_else(|| {
-            let file = file.clone();
-            tokio::task::spawn_blocking(move || file.is_in_place())
-        });
-        match tokio::time::timeout(LOOK, &mut look).await {
-            Ok(Ok(true)) => shared.synced.trust(),
-            Ok(_) => return shared.synced.distrust(),
-            Err(_) => asked = Some(look),
+        match watch.is_in_place().await {
+            Some(Ok(true)) => shared.synced.trust(),
+            Some(_) => return shared.synced.distrust(),
+            None => {}
         }
     }
 }
@@ -2327,48 +2338,58 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
             .map_err(|e| room::write_error(e, part_path, missing))
     };
     let mut offset = 0u64;
-    let mut buf = Vec::with_capacity(request.options.write_buffer);
-    let mut flushed = Instant::now();
-    loop {
-        let chunk = tokio::select! {
-            biased;
-            _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
-            chunk = res.chunk() => chunk.map_err(EngineError::from)?,
-        };
-        match chunk {
-            Some(mut chunk) => {
-                connection.received();
-                while !chunk.is_empty() {
-                    let piece = chunk.split_to(chunk.len().min(PIECE));
-                    let n = piece.len() as u64;
-                    buf.extend_from_slice(&piece);
-                    let limits =
-                        async { tokio::join!(global.consume(n), request.options.limit.consume(n)) };
-                    tokio::select! {
-                        biased;
-                        _ = stopped(&mut signal) => return Ok(Outcome::Paused(None)),
-                        _ = limits => {}
-                    }
-                    if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY
-                    {
-                        let len = buf.len() as u64;
-                        write(offset, std::mem::take(&mut buf)).await?;
-                        offset += len;
-                        shared.downloaded.store(offset, Ordering::Relaxed);
-                        flushed = Instant::now();
-                    }
+    // `false`: stopped.
+    let receive = async {
+        let mut buf = Vec::with_capacity(request.options.write_buffer);
+        let mut flushed = Instant::now();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = stopped(&mut signal) => return Ok(false),
+                chunk = res.chunk() => chunk.map_err(EngineError::from)?,
+            };
+            let Some(mut chunk) = chunk else {
+                break;
+            };
+            connection.received();
+            while !chunk.is_empty() {
+                let piece = chunk.split_to(chunk.len().min(PIECE));
+                let n = piece.len() as u64;
+                buf.extend_from_slice(&piece);
+                let limits =
+                    async { tokio::join!(global.consume(n), request.options.limit.consume(n)) };
+                tokio::select! {
+                    biased;
+                    _ = stopped(&mut signal) => return Ok(false),
+                    _ = limits => {}
                 }
-            }
-            None => {
-                if !buf.is_empty() {
+                if buf.len() >= request.options.write_buffer || flushed.elapsed() >= FLUSH_EVERY {
                     let len = buf.len() as u64;
                     write(offset, std::mem::take(&mut buf)).await?;
                     offset += len;
                     shared.downloaded.store(offset, Ordering::Relaxed);
+                    flushed = Instant::now();
                 }
-                break;
             }
         }
+        if !buf.is_empty() {
+            let len = buf.len() as u64;
+            write(offset, buf).await?;
+            offset += len;
+            shared.downloaded.store(offset, Ordering::Relaxed);
+        }
+        Ok::<_, EngineError>(true)
+    };
+    let mut watch = Watch::new(&file, true);
+    let complete = tokio::select! {
+        biased;
+        received = receive => received?,
+        () = watch.gone(request.options.sync_every) => {
+            return Err(PartFileGone::error(part_path).into());
+        }
+    };
+    if !complete {
+        return Ok(Outcome::Paused(None));
     }
 
     if expected != UNKNOWN && offset != expected {
@@ -2377,12 +2398,8 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         )));
     }
     shared.total.store(offset, Ordering::Relaxed);
-    let synced = {
-        let file = file.clone();
-        tokio::task::spawn_blocking(move || file.sync()).await
-    };
-    synced
-        .unwrap_or_else(|e| Err(io::Error::other(e)))
+    file.blocking(PartFile::sync)
+        .await
         .map_err(|e| room::write_error(e, part_path, 0))?;
     let path = finish(request, file, packed).await?;
     info!(path = %path.display(), bytes = offset, "download complete");

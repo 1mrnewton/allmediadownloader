@@ -147,6 +147,55 @@ async fn before_the_first_byte_a_file_with_data_in_it_is_another_ones() {
     }
 }
 
+/// The server holds the download after a third of the bytes and never sends
+/// more: it is the download that has to notice.
+#[tokio::test]
+async fn a_partial_file_that_goes_away_ends_the_download_early() {
+    let len = 6 * MIB;
+    let foreign = vec![9; len];
+    for ranges in [true, false] {
+        for is_replaced in [true, false] {
+            if is_replaced && cfg!(not(unix)) {
+                continue; // told by its length only
+            }
+            let server = serve(ServerConfig {
+                ranges,
+                ..ServerConfig::new(len)
+            })
+            .await;
+            let connections = if ranges { 2 } else { 1 };
+            let third = len / 3;
+            let gate = server.hold("/file.bin", (third / connections) as u64);
+            let dir = TempDir::new();
+            let part = dir.path("out.bin.part");
+            let mut r = request(server.url(), &dir.path("out.bin"));
+            r.options.sync_every = Duration::from_millis(20);
+            let handle = engine().start(r);
+            gate.holds(connections).await;
+            until(|| handle.progress().downloaded > 0).await;
+
+            // The first one is still open, so the second is another one.
+            std::fs::remove_file(&part).unwrap();
+            if is_replaced {
+                std::fs::write(&part, &foreign).unwrap();
+            }
+            let limit = Duration::from_secs(120);
+            let ended = tokio::time::timeout(limit, handle.wait()).await;
+            let error = ended.expect("it goes on").unwrap_err();
+
+            assert!(error.is_partial_file_gone(), "{error:?}");
+            let served = server.state.bytes_served_on("/file.bin");
+            assert!(served <= third as u64 + 1, "{served} of {len}");
+            if is_replaced {
+                assert!(std::fs::read(&part).unwrap() == foreign, "left alone");
+                assert_eq!(dir.names(), ["out.bin.part"]);
+            } else {
+                assert_eq!(dir.names(), [""; 0]);
+            }
+        }
+    }
+}
+
 /// Two states as they were saved on 30 December 2026: of a file of 1 MiB and
 /// 17 bytes, before its first byte and with 96 KiB in each half.
 #[tokio::test]

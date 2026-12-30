@@ -2,10 +2,10 @@
 //! how it becomes the finished file.
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use crate::{
@@ -23,7 +23,32 @@ pub(crate) struct PartFile {
     path: PathBuf,
 }
 
+/// A partial file that is not kept open by this alone. For work that waits for
+/// a disk: if the download has let go of the file by the time the work
+/// begins, there is nothing left to do.
+#[derive(Debug, Clone)]
+pub(crate) struct WeakPartFile {
+    file: Weak<File>,
+    path: PathBuf,
+}
+
+impl WeakPartFile {
+    pub(crate) fn upgrade(&self) -> Option<PartFile> {
+        Some(PartFile {
+            file: self.file.upgrade()?,
+            path: self.path.clone(),
+        })
+    }
+}
+
 impl PartFile {
+    pub(crate) fn downgrade(&self) -> WeakPartFile {
+        WeakPartFile {
+            file: Arc::downgrade(&self.file),
+            path: self.path.clone(),
+        }
+    }
+
     /// Opens (or creates) the partial file. With `truncate`, any old content is
     /// dropped (fresh start); otherwise it's kept (resume).
     pub(crate) fn open(path: &Path, truncate: bool) -> io::Result<Self> {
@@ -55,11 +80,31 @@ impl PartFile {
     }
 
     pub(crate) async fn write_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<()> {
-        let file = self.file.clone();
-        tokio::task::spawn_blocking(move || write_all_at(&file, &buf, offset))
+        self.blocking(move |file| {
+            write_all_at(&file.file, &buf, offset).map_err(|e| gone_or(e, &file.path))
+        })
+        .await
+    }
+
+    /// Has the system bring what was written to the disk. Blocks.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all().map_err(|e| gone_or(e, &self.path))
+    }
+
+    /// Does `work` where it may block. If nobody waits for it any more and
+    /// the file is closed by the time its turn comes, it isn't done.
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let file = self.downgrade();
+        let work = move || match file.upgrade() {
+            Some(file) => work(&file),
+            None => Err(io::ErrorKind::Interrupted.into()),
+        };
+        tokio::task::spawn_blocking(work)
             .await
             .map_err(io::Error::other)?
-            .map_err(|e| gone_or(e, &self.path))
     }
 
     /// Drops what was written: a paused download that can't be resumed has
@@ -73,7 +118,7 @@ impl PartFile {
         // deleting works there, but that would give a reserved path away.
         let _ = if reserved {
             self.file.set_len(0)
-        } else if is_another_file(&self.file, &self.path) {
+        } else if self.is_replaced() {
             Ok(())
         } else {
             drop(self.file);
@@ -81,15 +126,27 @@ impl PartFile {
         };
     }
 
-    /// Has the system bring what was written to the disk. Blocks.
-    pub(crate) fn sync(&self) -> io::Result<()> {
-        self.file.sync_all().map_err(|e| gone_or(e, &self.path))
+    /// Whether the file is still where it was opened: it was not deleted, and
+    /// no other one has its name. An error says nothing about that, only that
+    /// the disk doesn't tell. Blocks: a disk on the network that has gone may
+    /// never say so.
+    ///
+    /// `grows`: somebody writes to the end of it meanwhile.
+    pub(crate) fn is_in_place(&self, grows: bool) -> io::Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(there) => is_same(&self.file, &there, grows),
+            Err(e) if is_missing(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
-    /// Whether the file is still where it was opened. Blocks: a disk on the
-    /// network that has gone may never say so.
-    pub(crate) fn is_in_place(&self) -> bool {
-        std::fs::metadata(&self.path).is_ok() && !is_another_file(&self.file, &self.path)
+    /// Whether another file has the path now: ours was deleted, and something
+    /// else (another download's partial file) has its name. That must neither
+    /// become the finished file nor be deleted as ours.
+    fn is_replaced(&self) -> bool {
+        // If nothing is there or the disk fails, the rename will say.
+        std::fs::metadata(&self.path)
+            .is_ok_and(|there| !is_same(&self.file, &there, false).unwrap_or(true))
     }
 
     /// Moves the file to its final name, which it returns: `dest`, or with
@@ -106,10 +163,10 @@ impl PartFile {
         check: Option<FileCheck>,
     ) -> Result<PathBuf, EngineError> {
         tokio::task::spawn_blocking(move || {
-            let Self { file, path } = self;
-            if is_another_file(&file, &path) {
-                return Err(PartFileGone::error(&path).into());
+            if self.is_replaced() {
+                return Err(PartFileGone::error(&self.path).into());
             }
+            let Self { file, path } = self;
             if let Some(check) = check {
                 check.look(&path).map_err(EngineError::Rejected)?;
             }
@@ -124,39 +181,32 @@ impl PartFile {
 /// `e`, or the reason behind it: the partial file is not at `path` any more.
 fn gone_or(e: io::Error, path: &Path) -> io::Error {
     match std::fs::metadata(path) {
-        Err(m)
-            if matches!(
-                m.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            PartFileGone::error(path)
-        }
+        Err(m) if is_missing(&m) => PartFileGone::error(path),
         _ => e,
     }
 }
 
-/// Whether the file at `path` is not the open one: ours was deleted, and
-/// something else (another download's partial file) has its name now. That
-/// must neither become the finished file nor be deleted as ours.
+/// Whether a look at a path failed because nothing is there.
+fn is_missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether the open file is the one that was looked at.
 #[cfg(unix)]
-fn is_another_file(open: &File, path: &Path) -> bool {
+fn is_same(open: &File, there: &Metadata, _grows: bool) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    match (open.metadata(), std::fs::metadata(path)) {
-        (Ok(ours), Ok(there)) => (ours.dev(), ours.ino()) != (there.dev(), there.ino()),
-        // Nothing is there, or the disk fails: the rename will say.
-        _ => false,
-    }
+    let ours = open.metadata()?;
+    Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
 }
 
 /// The standard library can't tell two files apart here yet. The length can,
-/// most of the time.
+/// most of the time, unless it changes between the two looks.
 #[cfg(not(unix))]
-fn is_another_file(open: &File, path: &Path) -> bool {
-    match (open.metadata(), std::fs::metadata(path)) {
-        (Ok(ours), Ok(there)) => ours.len() != there.len(),
-        _ => false,
-    }
+fn is_same(open: &File, there: &Metadata, grows: bool) -> io::Result<bool> {
+    Ok(grows || open.metadata()?.len() == there.len())
 }
 
 /// Claims the path of a partial file before a download starts, by creating

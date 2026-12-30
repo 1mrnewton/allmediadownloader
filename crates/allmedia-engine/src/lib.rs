@@ -85,6 +85,7 @@ mod segments;
 mod source;
 mod synced;
 mod traffic;
+mod watch;
 
 pub use download::{
     DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, FileCheck, Outcome,

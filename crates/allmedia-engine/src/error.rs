@@ -90,15 +90,18 @@ impl EngineError {
     /// folder of the destination is missing, say), so ask this method
     /// rather than the kind.
     ///
-    /// It is noticed when a write fails or when the download is complete.
-    /// Most systems go on writing to a deleted file without complaint, so
-    /// it can take until the end. A pause, or another error, that comes
-    /// first says nothing about it: look whether the partial file is there
-    /// before telling the user that progress was kept.
+    /// The download looks every now and then
+    /// ([`DownloadOptions::sync_every`](crate::DownloadOptions::sync_every)),
+    /// because most systems go on writing to a deleted file without
+    /// complaint. It also ends like this if another file is at the path by
+    /// then. That one is left as it is. On Windows it is only told by its
+    /// length. A pause, or another error, that comes first says nothing about
+    /// it: look whether the partial file is there before telling the user
+    /// that progress was kept.
     ///
     /// [`DownloadControl::resume_state`]: crate::DownloadControl::resume_state
     pub fn is_partial_file_gone(&self) -> bool {
-        matches!(self, Self::Io(e) if e.get_ref().is_some_and(|e| e.is::<PartFileGone>()))
+        matches!(self, Self::Io(e) if PartFileGone::is_in(e))
     }
 
     /// The server is refusing more work from us right now (429 Too Many
@@ -142,6 +145,11 @@ pub(crate) struct PartFileGone(PathBuf);
 impl PartFileGone {
     pub(crate) fn error(path: &Path) -> io::Error {
         io::Error::new(io::ErrorKind::NotFound, Self(path.to_owned()))
+    }
+
+    /// Whether this is what is behind `e`.
+    pub(crate) fn is_in(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|e| e.is::<Self>())
     }
 }
 
