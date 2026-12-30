@@ -4,8 +4,10 @@
 //! the next fetch asks for the rest of it alone. That works when the server
 //! sends parts of files and says something by which a file can be known
 //! again: a strong `ETag` or a `Last-Modified`. The next answer has to be for
-//! exactly the bytes that are missing and must not contradict what is
-//! known, otherwise the piece starts again.
+//! exactly the bytes that are missing, of a file of the same size, and has to
+//! bear out what is known; otherwise the piece starts again. `If-Range` alone
+//! is no promise: there are servers that do not know it, and send the end of
+//! whatever is there now.
 //!
 //! What is kept is what the server sent. A piece under AES-128 is decrypted
 //! only when all of it is there, so its beginning is kept encrypted and goes
@@ -21,7 +23,7 @@
 //! ```
 //!
 //! The fields are the piece's file name, its identity, the bytes that are
-//! there, the bytes it has, those of the file it is a part of (`-` when nobody
+//! there, the bytes it has, those of the file it is in (`-` when nobody
 //! said), and what the server said the file is known by. The list is written
 //! when a fetch ends without a result. While one runs, a line is added now and
 //! then for every piece that takes long, after the bytes it speaks of were
@@ -64,14 +66,8 @@ pub(crate) enum Validator {
 impl Validator {
     /// The better one of those in the answer.
     fn of(response: &NetResponse) -> Option<Self> {
-        let text = |name: HeaderName| {
-            let value = response.headers().get(name)?.to_str().ok()?.trim();
-            (!value.is_empty()).then(|| value.to_owned())
-        };
-        // A weak one does not promise the same bytes.
-        let tag = text(ETAG).filter(|tag| tag.starts_with('"'));
-        tag.map(Self::Tag)
-            .or_else(|| text(LAST_MODIFIED).map(Self::Date))
+        let tag = strong_tag(response).map(|tag| Self::Tag(tag.to_owned()));
+        tag.or_else(|| text(response, LAST_MODIFIED).map(|date| Self::Date(date.to_owned())))
     }
 
     /// As it is sent in `If-Range`.
@@ -81,16 +77,31 @@ impl Validator {
         }
     }
 
-    /// Whether the answer is about another file. One that says nothing is
-    /// not: it was asked for the rest on the condition that the file is the
-    /// same.
-    pub(crate) fn is_contradicted_by(&self, response: &NetResponse) -> bool {
-        match (self, Self::of(response)) {
-            (Self::Tag(ours), Some(Self::Tag(theirs))) => *ours != theirs,
-            (Self::Date(ours), Some(Self::Date(theirs))) => *ours != theirs,
-            _ => false,
+    /// Whether an answer with the rest of a file is about the same file.
+    /// `is_same_size`: it says that the file has the size that is known.
+    ///
+    /// A server that sends an `ETag` with the file has to repeat it with a
+    /// part, so one that does not is not believed. It may leave out the
+    /// `Last-Modified` when it was asked with `If-Range` (RFC 9110, 15.3.7);
+    /// then the size has to do.
+    pub(crate) fn is_borne_out_by(&self, response: &NetResponse, is_same_size: bool) -> bool {
+        match self {
+            Self::Tag(ours) => strong_tag(response) == Some(ours),
+            Self::Date(ours) => {
+                text(response, LAST_MODIFIED).map_or(is_same_size, |theirs| theirs == ours)
+            }
         }
     }
+}
+
+fn text(response: &NetResponse, name: HeaderName) -> Option<&str> {
+    let value = response.headers().get(name)?.to_str().ok()?.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+/// A weak one does not promise the same bytes.
+fn strong_tag(response: &NetResponse) -> Option<&str> {
+    text(response, ETAG).filter(|tag| tag.starts_with('"'))
 }
 
 /// The beginning of a piece.
@@ -101,7 +112,7 @@ pub(crate) struct Partial {
     pub(crate) bytes: u64,
     /// Bytes the piece has.
     pub(crate) total: u64,
-    /// The size of the file it is a part of.
+    /// The size of the file it is in, which can be all of that.
     pub(crate) file: Option<u64>,
     pub(crate) validator: Validator,
 }

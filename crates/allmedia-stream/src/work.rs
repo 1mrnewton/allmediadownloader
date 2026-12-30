@@ -402,15 +402,22 @@ async fn ask(job: &Job, index: usize, part: Option<Partial>) -> Result<Option<An
             Err(Failure::Retry(cause)) => return Err(Failure::Retry(cause)),
             Err(_) => return Ok(None),
         };
-        let is_other = matches!((part.file, expected.file), (Some(a), Some(b)) if a != b);
-        if is_other || part.validator.is_contradicted_by(&response) {
+        let sizes = part.file.zip(expected.file);
+        let is_same_size = sizes.is_some_and(|(ours, theirs)| ours == theirs);
+        if sizes.is_some() && !is_same_size
+            || !part.validator.is_borne_out_by(&response, is_same_size)
+        {
             return Ok(None);
         }
+        let known = Partial {
+            file: part.file.or(expected.file),
+            ..part.clone()
+        };
         return Ok(Some(Answer {
             response,
             expected,
             from: part.bytes,
-            part: Some(part.clone()),
+            part: Some(known),
         }));
     }
     let expected = match expect(piece.range, &response, most) {

@@ -85,8 +85,8 @@ pub(crate) struct Expected {
     pub(crate) exact: Option<u64>,
     /// The answer may never be longer than this.
     pub(crate) most: u64,
-    /// The size of the whole file, when the answer is a part of it and says
-    /// so.
+    /// The size of the whole file, when the answer says so: one that is the
+    /// whole of it by its length, one that is a part in `Content-Range`.
     pub(crate) file: Option<u64>,
 }
 
@@ -119,12 +119,13 @@ pub(crate) fn expect(
         return Ok(Expected {
             exact: declared,
             most,
-            file: None,
+            file: declared,
         });
     };
 
     let length = range.length;
-    let mut file = None;
+    // Without `Content-Range` it is the whole file, or it is refused below.
+    let mut file = declared;
     if partial {
         let answered = response
             .headers()

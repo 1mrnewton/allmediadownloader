@@ -250,7 +250,9 @@ the server sends parts of files (it answered with 206, or said
 the file by a strong `ETag` or a `Last-Modified`. `stream.parts` lists these
 beginnings. The next fetch asks for the rest alone, with `If-Range`. If the file
 is another one by now, or the server sends all of it after all, the piece
-starts over, and that costs no retry. Of an encrypted piece the encrypted bytes
+starts over, and that costs no retry. Some servers don't know `If-Range`, so
+the answer itself has to bear out that the file is the same: by its size, and by
+the same `ETag` or date. Only the date may be missing if the size is right. Of an encrypted piece the encrypted bytes
 are kept, and all of it is decrypted at the end; one that is stopped while it
 is being decrypted starts over. While a fetch runs, what has come of a piece
 that takes long is synced and noted there too, every `FetchOptions::sync_every`
