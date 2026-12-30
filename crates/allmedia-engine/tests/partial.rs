@@ -201,6 +201,51 @@ async fn a_partial_file_that_goes_away_ends_the_download_early() {
     }
 }
 
+#[tokio::test]
+async fn a_download_that_is_cancelled_leaves_the_file_it_was_given_and_no_other() {
+    for ranges in [true, false] {
+        let server = serve(ServerConfig {
+            ranges,
+            ..ServerConfig::new(MIB)
+        })
+        .await;
+        let _gate = server.hold("/file.bin", 100 * KIB as u64);
+        let dir = TempDir::new();
+        let part = dir.path("out.bin.part");
+        let handle = engine().start(request(server.url(), &dir.path("out.bin")));
+        until(|| handle.progress().downloaded > 0).await;
+        handle.cancel();
+        assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+        assert_eq!(dir.names(), ["out.bin.part"], "ranges: {ranges}");
+        if !ranges {
+            continue;
+        }
+
+        // One that had to begin beside a file that isn't its own.
+        std::fs::remove_file(&part).unwrap();
+        let handle = engine().start(request(server.url(), &dir.path("out.bin")));
+        until(|| handle.progress().downloaded > 0).await;
+        let state = paused(handle).await;
+        std::fs::write(&part, vec![9; MIB]).unwrap();
+        let mut r = request(server.url(), &dir.path("out.bin"));
+        r.resume = Some(state.clone());
+        let handle = engine().start(r.clone());
+        until(|| handle.progress().downloaded > 0).await;
+        assert_eq!(dir.names(), ["out.bin (1).part", "out.bin.part"]);
+        handle.cancel();
+        assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+        assert_eq!(dir.names(), ["out.bin.part"]);
+        assert!(std::fs::read(&part).unwrap() == vec![9; MIB], "left alone");
+
+        // Before anything is known, a pause gives the state back.
+        let handle = engine().start(r.clone());
+        assert_eq!(paused(handle).await, state);
+        let handle = engine().start(r);
+        handle.cancel();
+        assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+    }
+}
+
 /// Two states as they were saved on 30 December 2026: of a file of 1 MiB and
 /// 17 bytes, before its first byte and with 96 KiB in each half.
 #[tokio::test]
