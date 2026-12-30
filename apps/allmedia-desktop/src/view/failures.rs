@@ -8,7 +8,7 @@
 use allmedia_core::{DiskProblem, FailureFacts, FailureKind, Url};
 
 use super::needs::Room;
-use crate::ui::short_path;
+use crate::{format, ui::short_path};
 
 /// Said when there is nothing better to say.
 pub(super) const UNKNOWN: &str = "Couldn’t finish this download. Open the log for details.";
@@ -38,6 +38,7 @@ pub(super) fn sentence(
     place: Place<'_>,
 ) -> String {
     use FailureKind as K;
+    let short = |host| format::ends(host, HOST_MAX);
     let who = host.map_or_else(|| "The server".to_owned(), short);
     let text = match kind {
         Some(K::Network) => {
@@ -178,20 +179,6 @@ fn about_folder(before: &str, folder: &str, after: &str) -> String {
     let room = LONGEST - before.chars().count() - after.chars().count();
     let folder = short_path(folder, |text| text.chars().count() <= room);
     format!("{before}{folder}{after}")
-}
-
-/// A host, with its middle left out when it is long. Its end is the part that
-/// says whose it is.
-fn short(host: &str) -> String {
-    let count = host.chars().count();
-    if count <= HOST_MAX {
-        return host.to_owned();
-    }
-    let head = HOST_MAX / 3;
-    let tail = HOST_MAX - head - 1;
-    let start: String = host.chars().take(head).collect();
-    let end: String = host.chars().skip(count - tail).collect();
-    format!("{start}…{end}")
 }
 
 #[cfg(test)]
@@ -557,10 +544,5 @@ mod tests {
                 }
             }
         }
-        assert!(
-            short(&host).ends_with(".cdn.example.com"),
-            "{}",
-            short(&host)
-        );
     }
 }
