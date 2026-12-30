@@ -1442,10 +1442,10 @@ impl CoreHandle {
     /// - the categories. Downloads that have no file yet go to the folders of
     ///   the new ones; a file that was begun or is complete stays where it is,
     /// - the command after a download, and what is told to the app with
-    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`].
-    /// - the upload limit, and when torrents stop sending, but for those that
-    ///   have a limit of their own. The upload slots are for torrents that
-    ///   start from now on.
+    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`],
+    /// - the upload limit and the upload slots, for torrents that run too,
+    /// - when torrents stop sending, but for those that have a limit of their
+    ///   own ([`CoreHandle::set_torrent_limits`]).
     ///
     /// The port for torrents and the search for peers without a tracker
     /// ([`settings::Values::find_peers`]) count from the first torrent that

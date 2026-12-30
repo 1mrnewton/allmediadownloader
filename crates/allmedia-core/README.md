@@ -121,6 +121,28 @@ opens no browser's own store. What a cookie is, and which link it is for, is in
 What it can't do: a cookie that a server sets on the way is not kept, so a login
 that the site renews with every visit ends when the browser's copy moves on.
 
+## The limits of a single torrent
+
+`CoreHandle::set_torrent_limits` gives one torrent a download limit, an upload
+limit and a seeding limit of its own. Each of the three is either `None`, as in
+the settings now and when these change, or a value in the range that the setting
+has. They are saved with the job, and a change counts at once while the torrent
+runs.
+
+- **The two speed limits count beside the general ones**, so the smaller of both
+  is what is seen. What a torrent leaves of the general limit because of its own
+  is for the other downloads. The general download limit is the one of this hour,
+  if the schedule has one. What comes from web servers (web seeds) counts for the
+  download limit like what comes from peers.
+- **The seeding limit takes the place of the general one**, ratio and time
+  together, and may be higher or lower. A torrent that sends and has reached it
+  ends. One that has ended stays so when it gets a higher one, until the user
+  resumes it; then it goes on as far as that. A limit that it has reached when it
+  is resumed is switched off for this torrent.
+- **`CoreHandle::torrent` tells both**: `TorrentDetails::limits` is what is set
+  for this torrent alone, `None` where nothing is, and `TorrentDetails::in_force`
+  what it keeps to, with the general limits.
+
 ## Settings that are kept but do nothing yet
 
 The core holds all of the user's settings (`allmedia-settings`), saves them and
@@ -133,11 +155,11 @@ To one server the core opens at most 16 connections for all downloads together,
 or as many as `connections` says if that is more. This follows the setting at
 once; when it becomes less, as the connections that are open end.
 
-Of those for torrents, the upload limit and the seed limits count at once, but
-for a torrent that has seed limits of its own. The upload slots count for a
-torrent that starts after the change. The port and the search for peers without
-a tracker count from the first torrent that runs, until the core stops: a change
-after that is for the next start.
+Of those for torrents, the upload limit, the seed limits and the upload slots
+count at once, also for torrents that run. With fewer slots some peers lose
+theirs. The port and the search for peers without a tracker count from the first
+torrent that runs, until the core stops: a change after that is for the next
+start.
 
 These are stored, and nothing in the core acts on them:
 
