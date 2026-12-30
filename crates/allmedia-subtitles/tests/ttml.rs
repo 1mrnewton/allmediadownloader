@@ -247,3 +247,67 @@ fn one_broken_end_tag_of_a_hundred() {
         }
     }
 }
+
+/// One byte of a cue's own markup is replaced, at every place and by all kinds
+/// of signs. The other cues are not touched by it.
+#[test]
+fn a_damaged_byte_anywhere_in_a_cue() {
+    const DAMAGED: usize = 4;
+    for (open, pattern, close) in [
+        (
+            "<div>",
+            "<p begin='{b}s' end='{e}s'>line {n}</p>\n",
+            "</div>",
+        ),
+        (
+            "",
+            "<p xml:id='c{n}' begin='{b}s' end='{e}s' region='r'>\
+             <span style='s'>line</span><br/><span>{n}</span></p>",
+            "",
+        ),
+        (
+            "<div>",
+            "<p><span begin='{b}s' end='{e}s'>line {n}</span></p>",
+            "</div>",
+        ),
+        (
+            "<div><div>",
+            "<p begin='{b}s' dur='1s'><metadata ttm:desc='x'/>line {n}</p>",
+            "</div></div>",
+        ),
+        // All of them in one paragraph.
+        (
+            "<p>",
+            "<span begin='{b}s' end='{e}s'>line {n}</span> ",
+            "</p>",
+        ),
+    ] {
+        let written: Vec<String> = (0..10)
+            .map(|number| {
+                pattern
+                    .replace("{b}", &(number + 10).to_string())
+                    .replace("{e}", &(number + 11).to_string())
+                    .replace("{n}", &number.to_string())
+            })
+            .collect();
+        let read = |written: &[String]| {
+            read_ttml(&body(&format!("{open}{}{close}", written.concat()))).unwrap()
+        };
+        let whole = read(&written);
+        assert_eq!((whole.track.cues.len(), whole.left_out), (10, 0));
+        let mut others = whole.track.cues;
+        others.remove(DAMAGED);
+
+        let cue = &written[DAMAGED];
+        for at in 0..cue.len() {
+            for damage in ["\u{fffd}", "", "x", " ", "<", ">", "/", "'", "&", "0"] {
+                let mut written = written.clone();
+                written[DAMAGED] = format!("{}{damage}{}", &cue[..at], &cue[at + 1..]);
+                let what = &written[DAMAGED];
+                let mut rest = read(&written).track.cues;
+                rest.retain(|cue| others.contains(cue));
+                assert_eq!(rest, others, "{what}");
+            }
+        }
+    }
+}

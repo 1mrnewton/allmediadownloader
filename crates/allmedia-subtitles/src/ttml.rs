@@ -32,6 +32,7 @@ pub(crate) fn read(text: &str, within: Within, sink: &mut Sink) -> Result<(), Er
         styles: HashMap::new(),
         open: Vec::new(),
         cues: Vec::new(),
+        prefix: "",
         line: 1,
         sink,
     };
@@ -45,6 +46,7 @@ pub(crate) fn read(text: &str, within: Within, sink: &mut Sink) -> Result<(), Er
                 }
                 seen_root = true;
                 reader.clock = Clock::of(&tag);
+                reader.prefix = prefix_of(tag.name);
                 reader.start(&tag)?;
             }
             Token::Start(tag) => reader.start(&tag)?,
@@ -74,8 +76,38 @@ enum Kind {
     Paragraph,
     /// `span` and the elements around a cue.
     Known,
-    /// Any other. The text in it is not for the screen.
-    Other,
+    /// One that TTML does not have, under the prefix of the document's own: a
+    /// name that is misspelt or damaged. What is in it is read all the same.
+    Unknown,
+    /// One with another prefix. The text in it is not for the screen.
+    Foreign,
+    /// Metadata, layout and animation. Nothing in it is for the screen.
+    Aside,
+}
+
+impl Kind {
+    fn of(tag: &Tag<'_>, prefix: &str) -> Self {
+        match local(tag.name) {
+            "p" => Self::Paragraph,
+            "tt" | "head" | "styling" | "body" | "div" | "span" => Self::Known,
+            "metadata" | "title" | "desc" | "copyright" | "agent" | "name" | "actor" | "layout"
+            | "region" | "style" | "initial" | "set" | "animate" | "animation" | "resources"
+            | "image" | "audio" | "data" | "source" | "chunk" | "profile" | "features"
+            | "feature" | "extensions" | "extension" => Self::Aside,
+            _ if prefix_of(tag.name) == prefix => Self::Unknown,
+            _ => Self::Foreign,
+        }
+    }
+
+    /// Whether words in it are for the screen.
+    fn is_shown(self) -> bool {
+        !matches!(self, Self::Foreign | Self::Aside)
+    }
+}
+
+/// The prefix of a name, with its colon.
+fn prefix_of(name: &str) -> &str {
+    &name[..name.len() - local(name).len()]
 }
 
 /// An element that has not ended yet.
@@ -158,6 +190,8 @@ struct Reader<'a, 's> {
     styles: HashMap<&'a str, StyleChange>,
     open: Vec<Open<'a>>,
     cues: Vec<Cue>,
+    /// What stands in front of the names that are TTML's.
+    prefix: &'a str,
     line: usize,
     sink: &'s mut Sink,
 }
@@ -208,14 +242,15 @@ impl<'a> Reader<'a, '_> {
         let at = self.at();
         let name = local(tag.name);
         let parent_kind = self.open.last().map_or(Kind::Known, |parent| parent.kind);
-        let kind = match name {
-            _ if parent_kind == Kind::Other => Kind::Other,
-            "p" => Kind::Paragraph,
-            "tt" | "head" | "styling" | "body" | "div" | "span" => Kind::Known,
-            _ => Kind::Other,
+        let kind = match (parent_kind, Kind::of(tag, self.prefix)) {
+            (Kind::Aside, _) => Kind::Aside,
+            // The tag around it may be all that is left of the cue before.
+            (_, Kind::Paragraph) => Kind::Paragraph,
+            (Kind::Foreign, Kind::Known | Kind::Unknown) if !self.cues.is_empty() => Kind::Foreign,
+            (_, kind) => kind,
         };
         if name == "br" {
-            if let Some(cue) = self.cues.last_mut().filter(|_| parent_kind != Kind::Other) {
+            if let Some(cue) = self.cues.last_mut().filter(|_| parent_kind.is_shown()) {
                 cue.text.push('\n', &Look::default());
             }
             // Nothing is ever in it, so a missing end tag does no harm.
@@ -241,9 +276,21 @@ impl<'a> Reader<'a, '_> {
         let is_timed_inside = [wanted.begin, wanted.end, wanted.duration]
             .iter()
             .any(Option::is_some);
+        // Inside a span that is a cue, one that begins when that is over could
+        // never be seen. So it is the next, and the end of the last is missing.
+        if is_timed_inside
+            && let Some(last) = self.open.iter().rposition(|open| open.has_cue)
+            && self.open[last].kind != Kind::Paragraph
+            && self.open[last]
+                .end
+                .is_some_and(|end| element.begin >= Some(end))
+        {
+            self.close_to(last)?;
+            element = self.timed(tag, kind, &wanted);
+        }
         element.has_cue = kind == Kind::Paragraph
-            || (name == "span"
-                && kind == Kind::Known
+            || ((name == "span" || kind == Kind::Unknown)
+                && kind.is_shown()
                 && is_timed_inside
                 && self.cues.last().is_some_and(|cue| !cue.is_timed));
 
@@ -280,7 +327,10 @@ impl<'a> Reader<'a, '_> {
             Some(parent) => parent.begin.unwrap_or(0),
             None => 0,
         };
-        let mut is_damaged = tag.is_broken || parent.is_some_and(|parent| parent.is_damaged);
+        // A name that nobody knows is damage enough. The times of a broken tag
+        // like that are in the next one, or were never there.
+        let mut is_damaged = (tag.is_broken && kind != Kind::Unknown)
+            || parent.is_some_and(|parent| parent.is_damaged);
         let mut time = |written: Option<&str>| {
             let time = self.clock.time(written?);
             is_damaged |= time.is_none();
@@ -328,12 +378,24 @@ impl<'a> Reader<'a, '_> {
     }
 
     fn end(&mut self, name: &str) -> Result<(), Error> {
-        // An end tag without a start tag means nothing. One whose children
-        // have not ended ends them too.
-        match self.open.iter().rposition(|open| open.name == name) {
-            Some(index) => self.close_to(index),
-            None => Ok(()),
+        // One whose children have not ended ends them too.
+        let mut index = self.open.iter().rposition(|open| open.name == name);
+        if index.is_none() && local(name) != "br" {
+            // One of the two tags is damaged when they do not fit each other.
+            // An element that nobody knows, or a span that is a cue, would go
+            // on to the end of what it is in, and take all cues until there
+            // with it. It is not looked for outside of the paragraph this is
+            // in.
+            index = self
+                .open
+                .iter()
+                .rposition(|open| open.kind != Kind::Known || open.has_cue)
+                .filter(|index| self.open[*index].kind != Kind::Paragraph);
         }
+        if let Some(index) = index {
+            self.close_to(index)?;
+        }
+        Ok(())
     }
 
     /// Ends all open elements down to this one.
@@ -371,12 +433,13 @@ impl<'a> Reader<'a, '_> {
     }
 
     fn words(&mut self, words: &str, has_entities: bool) -> Result<(), Error> {
-        let (Some(element), Some(cue)) = (self.open.last(), self.cues.last_mut()) else {
+        let Some(element) = self.open.last() else {
             return Ok(());
         };
-        if element.kind == Kind::Other {
+        let kind = element.kind;
+        let Some(cue) = self.cues.last_mut().filter(|_| kind.is_shown()) else {
             return Ok(());
-        }
+        };
         cue.length += words.len();
         self.sink.check_length(cue.length, cue.at)?;
         self.sink.step(words.len());
