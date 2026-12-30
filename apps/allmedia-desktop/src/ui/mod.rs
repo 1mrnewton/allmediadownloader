@@ -17,6 +17,7 @@ mod icon;
 mod menu;
 mod message;
 mod motion;
+mod pictures;
 mod popup;
 mod rows;
 mod scrollbar;
@@ -48,6 +49,7 @@ pub(crate) use {
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
     message::message,
     motion::{Motion, Stage},
+    pictures::{Pictures, picture},
     rows::{row, rows},
     scrollbar::Scrollbar,
     section::section,

@@ -376,6 +376,12 @@ impl Row {
         matches!(self.state(), State::Queued | State::FindingMedia)
     }
 
+    /// The file with its small picture, if there is one.
+    pub(super) fn picture(&self) -> Option<&Path> {
+        let picture = self.job.details.picture.as_ref();
+        picture.map(|picture| picture.path.as_path())
+    }
+
     /// Whether pausing would keep it from going on.
     fn can_pause(&self) -> bool {
         self.job.state.can_pause() || self.job.details.waits_for_network

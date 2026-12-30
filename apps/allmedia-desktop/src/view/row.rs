@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use allmedia_core::{JobId, JobRange};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Hsla, Modifiers, MouseButton, MouseDownEvent, Pixels,
-    Point, Window, canvas, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, Hsla, Modifiers, MouseButton, MouseDownEvent,
+    Pixels, Point, Window, canvas, div, prelude::*, px,
 };
 
 use super::{
@@ -18,9 +18,9 @@ use crate::{
     format::Day,
     settings, settings_window,
     theme::{
-        self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FeaturesExt, FileKind, KeyboardNav,
-        MARKER, NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16,
-        TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
+        self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FeaturesExt, KeyboardNav, MARKER,
+        NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD,
+        TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
     },
     ui::{self, BarFill, BarRange, Button, ButtonSize, IconButton, Stage, TooltipExt, Work},
 };
@@ -45,6 +45,8 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        self.rows_drawn.set(self.rows_drawn.get() + 1);
         let row = &self.list.rows()[ix];
         let id = row.job.id;
         let columns = self.columns;
@@ -115,7 +117,7 @@ impl MainView {
                     .h(px(BORDER))
                     .bg(t.border_hairline),
             )
-            .child(slot(row.kind(), t))
+            .child(self.slot(row, t, cx))
             .child(self.name_column(row, t));
         // Buttons show under the pointer, on a selected row and with the
         // keyboard.
@@ -370,6 +372,30 @@ impl MainView {
         if self.presses.removes(row, Press::now(id, click)) {
             self.ask_to_remove(&[id], window, cx);
         }
+    }
+
+    /// The picture slot. Without a picture it holds the bare type glyph at
+    /// its left edge and keeps its width, so names line up.
+    fn slot(&self, row: &Row, t: &Theme, cx: &App) -> Div {
+        let file = row.picture();
+        let image = file.and_then(|file| self.pictures.read(cx).get(file));
+        let part = match image {
+            Some(image) => ui::picture(image, SLOT).into_any_element(),
+            None => {
+                let kind = row.kind();
+                ui::icon(kind.icon(), kind.color(t)).into_any_element()
+            }
+        };
+        let name = if image.is_some() { "picture" } else { "glyph" };
+        div()
+            .debug_selector(|| format!("{name} {}", row.job.name))
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(SLOT.0))
+            .h(px(SLOT.1))
+            .mr(px(SP_12))
+            .child(part)
     }
 
     fn name_column(&self, row: &Row, t: &Theme) -> Div {
@@ -639,19 +665,6 @@ fn on_patch(part: Div, standing: Standing, t: &Theme) -> Div {
             .group_hover(ROW, move |s| s.bg(selected_hover)),
         Standing::Plain | Standing::SelectedBehind => part.bg(t.fill_hover),
     }
-}
-
-/// The picture slot. Without a picture it holds the bare type glyph at its
-/// left edge and keeps its width, so names line up.
-fn slot(kind: FileKind, t: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(px(SLOT.0))
-        .h(px(SLOT.1))
-        .mr(px(SP_12))
-        .child(ui::icon(kind.icon(), kind.color(t)))
 }
 
 fn two_lines() -> Div {

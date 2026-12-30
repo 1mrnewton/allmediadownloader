@@ -1,17 +1,15 @@
 //! The pieces the sheet is drawn from that `ui` has none of: why a row can't
-//! be chosen, the button that opens the formats table, and the picture.
+//! be chosen, and the button that opens the formats table.
 
 use gpui::{
-    App, ClickEvent, Div, FocusHandle, Hsla, ImgResourceLoader, IntoElement, KeyDownEvent,
-    ObjectFit, RenderImage, Resource, SharedString, Stateful, Window, div, img, prelude::*, px,
+    App, ClickEvent, Div, FocusHandle, Hsla, KeyDownEvent, SharedString, Stateful, Window, div,
+    prelude::*, px,
 };
-use std::sync::Arc;
 
-use super::offer::{Picture, Reason};
+use super::offer::Reason;
 use crate::{
     theme::{
-        CONTROL_SM, R_MD, R_SM, Ring, SP_4, SP_8, TEXT_SM, TEXT_SM_STRONG, THUMB, TextExt, Theme,
-        focus_ring,
+        CONTROL_SM, R_MD, Ring, SP_4, SP_8, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme, focus_ring,
     },
     ui::{TagKind, mark, shows_ring, tag},
 };
@@ -104,45 +102,4 @@ pub(super) fn disclosure(
         .when(shows_ring(focus, window, cx), |b| {
             b.child(focus_ring(Ring::Outside, R_MD, cx))
         })
-}
-
-/// The picture in the header, once it is there. While it loads, and when it
-/// can't be read, it takes no room.
-pub(super) fn thumbnail(
-    picture: &Picture,
-    t: &Theme,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<impl IntoElement + use<>> {
-    let (width, height) = THUMB;
-    let image: Arc<RenderImage> = match picture {
-        Picture::Bytes(image) => image.clone().use_render_image(window, cx)?,
-        Picture::File(path) => {
-            let file = Resource::Path(path.as_path().into());
-            window.use_asset::<ImgResourceLoader>(&file, cx)?.ok()?
-        }
-    };
-    // gpui rounds the picture before it is cut to its frame, which leaves the
-    // corners of a taller or wider one square. A frame in the colour of the
-    // sheet, just outside, covers them.
-    let corners = div()
-        .absolute()
-        .inset(px(-R_SM))
-        .border(px(R_SM))
-        .rounded(px(R_SM + R_SM))
-        .border_color(t.bg_raised);
-    Some(
-        div()
-            .relative()
-            .flex_none()
-            .w(px(width))
-            .h(px(height))
-            .child(
-                div()
-                    .size_full()
-                    .overflow_hidden()
-                    .child(img(image).size_full().object_fit(ObjectFit::Cover)),
-            )
-            .child(corners),
-    )
 }

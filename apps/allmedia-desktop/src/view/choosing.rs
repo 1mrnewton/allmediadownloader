@@ -9,8 +9,9 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -518,10 +519,11 @@ impl MainView {
     fn open_sheet(
         &mut self,
         about: About,
-        offer: Offer,
+        mut offer: Offer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        offer.picture = self.picture_for(&about);
         let options = Options {
             folder: self.folder_of(&about.ids()),
             preset: quality::preset(&self.settings.default_quality),
@@ -553,6 +555,26 @@ impl MainView {
             is_sending: false,
             _events: events,
         });
+    }
+
+    /// The sheet for one video shows the picture that its row has.
+    fn picture_for(&self, about: &About) -> Option<Arc<Path>> {
+        match about {
+            About::One(id) => self.list.get(*id)?.picture().map(Arc::from),
+            About::Together(_) => None,
+        }
+    }
+
+    /// Shows the picture of this download in its sheet, if that is open: it
+    /// often comes after the sheet has.
+    pub(super) fn renew_picture(&mut self, id: JobId, cx: &mut Context<Self>) {
+        let open = self.choosing.open.as_ref();
+        let own = |open: &&OpenSheet| matches!(open.about, About::One(one) if one == id);
+        if let Some(open) = open.filter(own) {
+            let file = self.picture_for(&open.about);
+            open.sheet
+                .update(cx, |sheet, cx| sheet.set_picture(file, cx));
+        }
     }
 
     /// The folder that the files of these downloads go to. Where they don't
@@ -987,8 +1009,9 @@ impl MainView {
                 choosing.questions.leave(id);
             }
         }
-        if let Some((about, offer)) = About::new(left) {
-            if let Some(open) = &mut choosing.open {
+        if let Some((about, mut offer)) = About::new(left) {
+            offer.picture = self.picture_for(&about);
+            if let Some(open) = &mut self.choosing.open {
                 open.about = about;
             }
             sheet.update(cx, |sheet, cx| sheet.set_offer(offer, cx));

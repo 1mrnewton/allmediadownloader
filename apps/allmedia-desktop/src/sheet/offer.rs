@@ -5,12 +5,12 @@
 //! which formats the app can download at all, is told by the caller
 //! ([`Answers`]); this module only puts it into rows.
 
-use std::{cmp::Reverse, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{cmp::Reverse, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use allmedia_core::{
     Format, FormatKind, Inspection, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Url,
 };
-use gpui::{Image, SharedString};
+use gpui::SharedString;
 
 use super::{
     choice::{Choice, Row},
@@ -110,14 +110,6 @@ impl Reason {
     }
 }
 
-/// The picture of a video. Loading it from the network is the caller's part.
-#[allow(dead_code)] // For the thumbnails the core is to keep as files.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Picture {
-    File(PathBuf),
-    Bytes(Arc<Image>),
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Offer {
     /// `None` for videos that only came together by being added together.
@@ -127,7 +119,9 @@ pub(crate) struct Offer {
     pub(crate) host: Option<SharedString>,
     /// The browser the link was caught in, by its name.
     pub(crate) caught_in: Option<SharedString>,
-    pub(crate) picture: Option<Picture>,
+    /// The file with the picture of a video, which is the caller's to get. It
+    /// may come later ([`super::FormatSheet::set_picture`]).
+    pub(crate) picture: Option<Arc<Path>>,
     /// None for a list of files, which have no qualities.
     pub(crate) presets: Vec<PresetOffer>,
     pub(crate) contents: Contents,

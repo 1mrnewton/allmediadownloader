@@ -122,7 +122,7 @@ impl Site {
         });
     }
 
-    fn set(
+    pub(super) fn set(
         &self,
         answer: impl Fn(&Url) -> Result<Extraction, ExtractError> + Send + Sync + 'static,
     ) {
@@ -188,7 +188,7 @@ pub(super) fn format(id: &str, height: u32, url: &Url) -> Format {
     }
 }
 
-fn media(page: &Url, formats: Vec<Format>) -> MediaInfo {
+pub(super) fn media(page: &Url, formats: Vec<Format>) -> MediaInfo {
     let name = page.path().trim_start_matches("/watch/").to_owned();
     MediaInfo {
         extractor: "testsite".into(),
@@ -245,7 +245,7 @@ fn film(server: &Server, heights: [u32; 2]) -> [Format; 3] {
 }
 
 /// The window with an empty list, and the site.
-fn open_site<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Site) {
+pub(super) fn open_site<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Site) {
     let ground = Ground::new(name);
     let site = Site::new(&ground.server);
     let config = site.config(&ground);
@@ -432,7 +432,7 @@ impl Screen<'_> {
     }
 
     /// Closes the window's core, as quitting does.
-    fn quit(self) -> Ground {
+    pub(super) fn quit(self) -> Ground {
         let core = self.read_core();
         wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
         Ground {

@@ -31,9 +31,9 @@ use crate::{
     settings::{PickPath, system_picker},
     theme::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
-        SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
+        SLOT, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
-    ui::{Motion, Sample, Scrollbar, Stage, Toasts, keyboard_root},
+    ui::{Motion, Pictures, Sample, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
 mod banners;
@@ -124,6 +124,10 @@ pub(crate) struct MainView {
     /// The format sheet, and the downloads that wait for one.
     choosing: choosing::Choosing,
     more_places: menu::MorePlaces,
+    /// Those of the rows in sight.
+    pictures: Entity<Pictures>,
+    #[cfg(test)]
+    rows_drawn: std::cell::Cell<usize>,
     /// Nothing can be saved to the folder: a banner says so. Whoever watches
     /// it takes the banner away.
     folder_blocked: bool,
@@ -150,7 +154,7 @@ pub(crate) struct MainView {
     /// Enter in the link field, the field's edits, the window coming to the
     /// front or leaving it, and the keyboard leaving the filters and arriving
     /// at the list; and any change of this view.
-    _subscriptions: [Subscription; 6],
+    _subscriptions: [Subscription; 7],
 }
 
 /// A text in the link field that the core did not take.
@@ -190,7 +194,10 @@ impl MainView {
         let input =
             cx.new(|cx| TextInput::new("Paste a link", cx).tab_index(TabPlace::LinkField.index()));
         let (nav_focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
+        let pictures = Pictures::new(SLOT, cx);
         let subscriptions = [
+            // One has come.
+            cx.observe(&pictures, |_, _, cx| cx.notify()),
             cx.subscribe(&input, |this, _, _: &Submit, cx| this.add(cx)),
             // The Download button follows whether the field holds anything,
             // and a refused link is forgiven as soon as the text changes.
@@ -285,6 +292,9 @@ impl MainView {
             crashed: None,
             choosing: choosing::Choosing::new(cx),
             more_places: menu::MorePlaces::default(),
+            pictures,
+            #[cfg(test)]
+            rows_drawn: std::cell::Cell::default(),
             folder_blocked: false,
             folder_watch: None,
             content: cx.new(|cx| Content::new(&main, cx)),
@@ -433,6 +443,7 @@ impl MainView {
         }
         if let Some(id) = about {
             self.note_stage(id, cx);
+            self.renew_picture(id, cx);
         }
     }
 
