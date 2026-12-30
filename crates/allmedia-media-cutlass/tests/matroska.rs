@@ -713,7 +713,7 @@ fn packets_that_share_a_block_get_a_time_each() {
     let packets = read(&webm("opus.webm"))[0].blocks.clone();
     let mut cluster = Vec::new();
     put_uint(&mut cluster, ids::TIMESTAMP, 0);
-    for (number, pair) in packets.chunks_exact(2).enumerate() {
+    for (number, pair) in packets.as_chunks::<2>().0.iter().enumerate() {
         let mut block = vec![0x81];
         let at = i16::try_from(number * 40).expect("small");
         block.extend(at.to_be_bytes());
