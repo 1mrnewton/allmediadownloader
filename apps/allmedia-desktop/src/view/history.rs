@@ -148,8 +148,14 @@ impl Row {
             State::Queued => "Queued.".to_owned(),
             State::Scheduled => "Waiting for its time.".to_owned(),
             State::FindingMedia => "Finding media.".to_owned(),
+            State::GettingDetails => "Getting details from peers.".to_owned(),
+            State::ChooseFiles => "Waiting for a choice of files.".to_owned(),
+            State::Checking => format!("Checking what is on disk.{}", progress()),
+            State::Seeding => "Seeding.".to_owned(),
             State::ChooseQuality => "Waiting for a choice of quality.".to_owned(),
             State::Downloading => format!("Downloading.{}", progress()),
+            // It has all there is to have.
+            State::Paused if self.is_done() => "Paused.".to_owned(),
             State::Paused => format!("Paused.{}", progress()),
             State::Finishing => "Finishing.".to_owned(),
             State::Done => match &self.job.dest {

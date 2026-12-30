@@ -15,6 +15,9 @@ pub(super) enum Stage {
     Queued,
     /// Its page is being read.
     Reading,
+    /// Others are asked what is in a torrent, which can take long and may
+    /// never come to anything. What was added with it does not wait for that.
+    AskingPeers,
     /// It has been read and waits for its quality.
     Waits,
     /// There is nothing to ask about it: it downloads, has failed, was
@@ -29,11 +32,12 @@ pub(super) enum LeadsTo {
     One,
     /// A playlist, or a page with several videos.
     List,
+    Torrent,
 }
 
 /// Which of these share the next sheet, and which are asked about after it
-/// (§5.10.2). A list has a sheet to itself. The others are asked about
-/// together, wherever in the round the first of them is.
+/// (§5.10.2). A list has a sheet to itself, and so has a torrent. The others
+/// are asked about together, wherever in the round the first of them is.
 fn share_out(asked: &[(JobId, LeadsTo)]) -> (Vec<JobId>, Vec<JobId>) {
     let first = asked.first();
     let shares = |link: &&(JobId, LeadsTo)| match first {
@@ -171,8 +175,16 @@ impl Questions {
         if batch.has(Stage::Queued) || batch.has(Stage::Reading) {
             return Vec::new();
         }
-        let read = self.batches.remove(at).links.into_iter();
-        read.filter(|link| link.1 == Stage::Waits)
+        let links = std::mem::take(&mut batch.links).into_iter();
+        let (asking, read): (Vec<_>, Vec<_>) = links.partition(|link| link.1 == Stage::AskingPeers);
+        if asking.is_empty() {
+            self.batches.remove(at);
+        } else {
+            // Each comes out by itself when its time has come.
+            batch.links = asking;
+        }
+        read.into_iter()
+            .filter(|link| link.1 == Stage::Waits)
             .map(|link| link.0)
             .collect()
     }

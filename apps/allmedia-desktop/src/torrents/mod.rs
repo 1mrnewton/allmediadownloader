@@ -17,8 +17,8 @@ mod tree;
 mod view;
 mod words;
 
-#[allow(unused_imports)] // Until the window opens the sheet: only the example does.
 pub(crate) use {
+    names::{shown, title},
     offer::{DiskSpace, Options, Torrent, TorrentFile},
     view::{Message, TorrentEvent, TorrentSheet},
 };

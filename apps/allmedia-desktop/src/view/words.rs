@@ -4,9 +4,12 @@
 
 use std::{borrow::Cow, path::PathBuf};
 
-use allmedia_core::CoreError;
+use allmedia_core::{CoreError, TorrentProblem};
 
-use super::model::{Question, looks_like_link};
+use super::{
+    files,
+    model::{Question, looks_like_link},
+};
 use crate::{format, refused};
 
 /// The file manager has a name of its own on each system.
@@ -42,6 +45,11 @@ pub(super) mod key {
 /// How long a download still waits: `2nd in queue`.
 pub(super) fn queue_place(place: usize) -> String {
     format!("{} in queue", format::ordinal(place))
+}
+
+/// How fast torrents send: `↑ 124 KB/s`.
+pub(super) fn up_speed(bytes_per_sec: u64) -> String {
+    format!("↑ {}", format::speed(bytes_per_sec))
 }
 
 /// What is asked before `count` downloads leave the list, of which `losing`
@@ -83,7 +91,53 @@ pub(super) fn remove_question(
         title,
         body,
         action: "Remove",
-        option: (files > 0).then_some("Also delete the finished files from disk"),
+        option: (files > 0).then_some(ALSO_FILES),
+        is_danger: true,
+    }
+}
+
+const ALSO_FILES: &str = "Also delete the finished files from disk";
+
+/// The same where the `losing` that have not finished are torrents, or some of
+/// them are, and have something on disk. A file of a torrent that is complete
+/// is the user's, and so is what they have put into its folder.
+pub(super) fn remove_torrents_question(
+    count: usize,
+    only: Option<&str>,
+    losing: usize,
+    files: usize,
+) -> Question {
+    let question = remove_question(count, only, losing, 0, files);
+    let who = question.body.split_once('.').map_or("", |(who, _)| who);
+    let what = if only.is_some() {
+        "Its incomplete files"
+    } else {
+        "Incomplete files"
+    };
+    let body = format!(
+        "{who}. {what} will be deleted from disk. Complete files, and files you added to the \
+         folder, stay."
+    );
+    Question { body, ..question }
+}
+
+/// What is asked before `count` downloads leave the list that have all
+/// arrived, and of which `sending` still send to others. Nothing is lost.
+pub(super) fn stop_seeding_question(count: usize, only: Option<&str>, sending: usize) -> Question {
+    let question = remove_question(count, only, 0, 0, count);
+    let body = match (only, sending) {
+        (Some(_), _) => "This torrent stops seeding. Its files stay on disk.".to_owned(),
+        (None, 1) => "One of them stops seeding. The files stay on disk.".to_owned(),
+        (None, n) if n == count => "They stop seeding. The files stay on disk.".to_owned(),
+        (None, n) => format!(
+            "{} of them stop seeding. The files stay on disk.",
+            format::count(n)
+        ),
+    };
+    Question {
+        body,
+        is_danger: false,
+        ..question
     }
 }
 
@@ -106,6 +160,29 @@ pub(super) fn delete_question(count: usize, only: Option<&str>) -> Question {
         body: body.to_owned(),
         action,
         option: None,
+        is_danger: true,
+    }
+}
+
+/// The same if there is a torrent with a folder of its own among them.
+pub(super) fn delete_folders_question(count: usize, only: Option<&str>) -> Question {
+    let question = delete_question(count, only);
+    let (body, action) = match only {
+        Some(_) => (
+            "Its files are deleted from disk, and the download leaves the list. Files you added \
+             to its folder stay. This can’t be undone.",
+            "Delete files",
+        ),
+        None => (
+            "The files are deleted from disk, and the downloads leave the list. Files you added \
+             to their folders stay. This can’t be undone.",
+            question.action,
+        ),
+    };
+    Question {
+        body: body.to_owned(),
+        action,
+        ..question
     }
 }
 
@@ -121,8 +198,7 @@ pub(super) fn files_left(files: &[PathBuf]) -> String {
         let count = format::count(files.len());
         return format!("{count} files were left: they aren’t the ones that were downloaded.");
     };
-    let name = file.file_name().unwrap_or_default().to_string_lossy();
-    let name = format::cut_to(&name, 32);
+    let name = format::cut_to(&files::name_of(file), 32);
     format!("“{name}” was left: it isn’t the file that was downloaded.")
 }
 
@@ -279,6 +355,10 @@ pub(crate) fn error_text(error: &CoreError) -> String {
         }
         CoreError::InvalidFormat(_) => {
             "The app can’t read its quality setting. Open the log for details.".to_owned()
+        }
+        CoreError::SameTorrent(_) => refused::SAME_TORRENT.to_owned(),
+        CoreError::Failed(why) if why.facts.torrent == Some(TorrentProblem::Unreadable) => {
+            refused::UNREADABLE_TORRENT.to_owned()
         }
         CoreError::NoSuchJob(_) => "This download isn’t in the list any more.".to_owned(),
         // The core refuses only pausing and resuming this way: the download

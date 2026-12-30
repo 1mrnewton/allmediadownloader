@@ -25,6 +25,7 @@ actions!(
         // The link field.
         FocusLink,
         AddFromClipboard,
+        OpenTorrentFile,
         LeaveLinkField,
         FocusList,
         // The list.
@@ -154,6 +155,7 @@ fn bindings() -> Vec<KeyBinding> {
     let mut all = vec![
         KeyBinding::new("secondary-l", FocusLink, window),
         KeyBinding::new("secondary-shift-v", AddFromClipboard, window),
+        KeyBinding::new("secondary-o", OpenTorrentFile, window),
         // The field has its own binding for this; here it is for a link
         // pasted while the list has the focus.
         KeyBinding::new("secondary-v", input::Paste, window),
@@ -261,11 +263,15 @@ impl MainView {
         let allows = |command| offers.allow(command);
         let can_toggle = allows(offers.toggle);
         let can_pause_all = offers.can_pause_all || offers.can_resume_all;
+        let root = Self::takes_files(root, cx);
         root.on_action(cx.listener(|this, _: &FocusLink, window, cx| {
             this.focus_link(window, cx);
         }))
         .on_action(cx.listener(|this, _: &AddFromClipboard, _, cx| {
             this.add_from_clipboard(cx);
+        }))
+        .on_action(cx.listener(|this, _: &OpenTorrentFile, _, cx| {
+            this.open_torrent_files(cx);
         }))
         // The field takes this itself while it has the focus.
         .on_action(cx.listener(|this, paste: &input::Paste, window, cx| {
@@ -415,6 +421,28 @@ impl MainView {
         {
             self.keyboard_on(id, gpui::ScrollStrategy::Center, cx);
         }
+    }
+
+    /// Selects this row, and nothing else, and brings it into view, whatever
+    /// the filter was. The keyboard goes there.
+    pub(super) fn show_row(
+        &mut self,
+        id: allmedia_core::JobId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.order().contains(&id) {
+            self.set_filter(Filter::All, cx);
+        }
+        let Some(at) = self.order().iter().position(|&other| other == id) else {
+            let gone = allmedia_core::CoreError::NoSuchJob(id);
+            self.complain(super::error_text(&gone), cx);
+            return;
+        };
+        self.selection.select(id);
+        window.focus(&self.list_focus);
+        self.scroll_to(at, gpui::ScrollStrategy::Center, cx);
+        cx.notify();
     }
 
     fn step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {

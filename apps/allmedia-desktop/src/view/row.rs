@@ -265,10 +265,15 @@ impl MainView {
     }
 
     /// Retry, "Settings…" while the download needs ffmpeg and there is none,
-    /// or "Choose…" while it waits for its quality.
+    /// "Choose…" while it waits for its quality or its files, or "Show it" if
+    /// its torrent is in another row.
     fn last_button(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Div {
         let id = row.job.id;
+        let same = row.job.details.same_as;
+        let same = same.filter(|_| row.has_failed());
+        let same = same.filter(|same| self.list.get(*same).is_some());
         let (name, button) = match row.action() {
+            _ if same.is_some() => ("show", Button::new("show", "Show it")),
             Some(Action::Choose) => {
                 let button = Button::new("choose", "Choose…");
                 ("choose", button.busy(self.choosing.is_reading(id)))
@@ -286,6 +291,9 @@ impl MainView {
                 cx.stop_propagation();
                 if click.is_keyboard() {
                     window.focus(&this.list_focus);
+                }
+                if let Some(same) = same {
+                    return this.show_row(same, window, cx);
                 }
                 match name {
                     "choose" => return this.choose_quality(&[id], window, cx),

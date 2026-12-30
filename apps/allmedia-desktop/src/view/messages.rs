@@ -54,7 +54,16 @@ impl MainView {
     /// another process has handed to it. Whoever asked it has written the
     /// log's line.
     pub(crate) fn opened_links_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
-        self.complain(refused.toast(), cx);
+        self.tell_of_refused(refused, cx);
+    }
+
+    /// Says why some of what was added is not in the list, where it can't be
+    /// seen any more. A torrent that is there already is shown.
+    pub(super) fn tell_of_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
+        match refused.same_torrent() {
+            Some(id) => self.tell_of_same_torrent(id, cx),
+            None => self.complain(refused.toast(), cx),
+        }
     }
 
     // ---- questions ----------------------------------------------------------
@@ -73,7 +82,7 @@ impl MainView {
             body: question.body.into(),
             action: question.action.into(),
         };
-        let dialog = Dialog::open(text, true, window, cx);
+        let dialog = Dialog::open(text, question.is_danger, window, cx);
         if let Some(option) = question.option {
             dialog.update(cx, |dialog, cx| dialog.set_option(option, false, cx));
         }
