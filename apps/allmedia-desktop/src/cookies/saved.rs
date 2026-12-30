@@ -2,10 +2,10 @@
 //! sends no event when they change, so all changes go through here.
 
 use allmedia_core::{CookieSite, CookiesFile, CookiesFrom, CoreHandle};
-use gpui::{App, Context, EventEmitter, SharedString, Task};
+use gpui::{App, Context, EventEmitter, SharedString, Task, WeakEntity};
 use tracing::warn;
 
-use super::words;
+use super::{importer::Importer, words};
 
 /// The cookies of a site were imported. This is its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub(crate) struct Cookies {
     /// Those that are being removed. The core may still name them.
     going: Vec<String>,
     reading: Option<Task<()>>,
+    /// Those of all windows, open or not any more.
+    importers: Vec<WeakEntity<Importer>>,
 }
 
 impl EventEmitter<Imported> for Cookies {}
@@ -29,6 +31,7 @@ impl Cookies {
             sites: None,
             going: Vec::new(),
             reading: None,
+            importers: Vec::new(),
         };
         cookies.read(cx);
         cookies
@@ -47,6 +50,17 @@ impl Cookies {
     pub(super) fn has(&self, site: &str) -> bool {
         let mut sites = self.sites.iter().flatten();
         sites.any(|saved| saved.site == site)
+    }
+
+    pub(super) fn add_importer(&mut self, importer: WeakEntity<Importer>) {
+        self.importers.retain(|one| one.upgrade().is_some());
+        self.importers.push(importer);
+    }
+
+    /// Whether the user is asked in a window other than that of `asking`.
+    pub(super) fn is_busy_elsewhere(&self, asking: &WeakEntity<Importer>, cx: &App) -> bool {
+        let mut others = self.importers.iter().filter(|one| *one != asking);
+        others.any(|one| one.upgrade().is_some_and(|one| one.read(cx).is_busy()))
     }
 
     /// Asks the core, which also knows what has expired since. An answer to an

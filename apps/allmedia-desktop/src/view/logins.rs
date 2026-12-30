@@ -3,6 +3,7 @@
 //! them with. Nothing is tried again by itself.
 
 use allmedia_core::JobId;
+use allmedia_ipc::Answer;
 use gpui::{AppContext, Context, Entity, Subscription, Window};
 
 use super::{
@@ -27,7 +28,7 @@ pub(super) struct Logins {
 
 impl Logins {
     pub(super) fn new(saved: Entity<Cookies>, cx: &mut Context<MainView>) -> Self {
-        let importer = cx.new(|_| Importer::new(saved.clone(), Place::Elsewhere));
+        let importer = cx.new(|cx| Importer::new(saved.clone(), Place::Elsewhere, cx));
         let events = [
             cx.observe(&saved, |this, saved, cx| {
                 this.logins.follow(&saved, cx);
@@ -121,6 +122,37 @@ impl MainView {
         let pick_path = self.pick_path.clone();
         self.logins.importer.update(cx, |importer, cx| {
             importer.pick_file(Some(wanted), &pick_path, window, cx);
+        });
+    }
+
+    /// Asks the user about the cookies that the extension handed over for the
+    /// page of `site`. The window comes forward with the question, and stays
+    /// where it is without one: then the user reads why in the browser, whose
+    /// popup would close.
+    pub(crate) fn take_cookies(
+        &mut self,
+        site: String,
+        json: Vec<u8>,
+        answer: Answer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asking.is_some() || self.crashed.is_some() || self.choosing.is_open() {
+            answer.refuse_with(words::ASKING);
+            return;
+        }
+        let answer = move |opened, window: &mut Window, cx: &mut gpui::App| match opened {
+            Ok(()) => {
+                cx.activate(true);
+                window.activate_window();
+                answer.accept();
+            }
+            Err(why) => {
+                answer.refuse_with(why);
+            }
+        };
+        self.logins.importer.update(cx, |importer, cx| {
+            importer.hand_over(json, site, answer, window, cx);
         });
     }
 
