@@ -59,11 +59,19 @@ fn patient() -> FetchOptions {
 
 /// The segments the server was asked for, each exactly once.
 fn asked(server: &Server) -> BTreeSet<usize> {
-    let targets: Vec<String> = server
-        .targets()
-        .into_iter()
-        .filter(|target| !target.contains(".m3u8"))
-        .collect();
+    once(server.targets())
+}
+
+/// [`asked`], of the requests that fetch number `fetch` made.
+fn asked_by(server: &Server, fetch: usize) -> BTreeSet<usize> {
+    let mut requests = server.requests();
+    requests.retain(|request| number(request) == fetch);
+    once(requests.into_iter().map(|request| request.target).collect())
+}
+
+/// The segments among `targets`, each exactly once.
+fn once(mut targets: Vec<String>) -> BTreeSet<usize> {
+    targets.retain(|target| !target.contains(".m3u8"));
     let segments: BTreeSet<usize> = targets
         .iter()
         .map(|target| segment_index(target).unwrap())
@@ -180,7 +188,7 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
         })),
         ..FetchOptions::default()
     };
-    let first = fetch(&support::net(), &request, &folder, &options).await;
+    let first = fetch(&support::net(), &numbered(&request, 1), &folder, &options).await;
     assert!(matches!(first, Err(StreamError::Cancelled)), "{first:?}");
 
     // The state file is whole and says only what is true: every piece it
@@ -231,7 +239,6 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
     std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
 
     // Second fetch, same folder.
-    server.forget();
     holds.store(false, Ordering::SeqCst);
     let seen: Arc<Mutex<Vec<Progress>>> = Arc::default();
     let options = FetchOptions {
@@ -241,7 +248,7 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
         })),
         ..FetchOptions::default()
     };
-    let second = fetch(&support::net(), &request, &folder, &options)
+    let second = fetch(&support::net(), &numbered(&request, 2), &folder, &options)
         .await
         .unwrap();
 
@@ -249,7 +256,7 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
     // that was cut short. Nothing that was complete is asked for again.
     let mut missing: BTreeSet<usize> = (0..40).filter(|index| !complete.contains(index)).collect();
     missing.insert(truncated);
-    assert_eq!(asked(&server), missing);
+    assert_eq!(asked_by(&server, 2), missing);
 
     assert_byte_exact(&second, &vod);
     assert_eq!(recorded(&folder), (0..40).collect());
@@ -597,7 +604,7 @@ async fn a_cancelled_fetch_gives_up_the_pieces_of_another_stream() {
     assert_byte_exact(&fetched, &vod);
 
     server.forget();
-    let other = StreamRequest::new(server.url("/held/index.m3u8"));
+    let other = numbered(&StreamRequest::new(server.url("/held/index.m3u8")), 2);
     let options = patient();
     let (ended, ()) = tokio::join!(fetch(&net, &other, &folder, &options), async {
         while asked(&server).is_empty() {
@@ -610,9 +617,9 @@ async fn a_cancelled_fetch_gives_up_the_pieces_of_another_stream() {
     let files = (0..4).map(|index| format!("seg-00000{index}.ts"));
     assert_eq!(names(&folder), files.collect());
 
-    server.forget();
-    let fetched = fetch(&net, &first, &folder, &patient()).await.unwrap();
-    assert_eq!(asked(&server), (0..4).collect());
+    let again = numbered(&first, 3);
+    let fetched = fetch(&net, &again, &folder, &patient()).await.unwrap();
+    assert_eq!(asked_by(&server, 3), (0..4).collect());
     assert_byte_exact(&fetched, &vod);
     std::fs::remove_dir_all(&folder).unwrap();
 }
