@@ -1059,6 +1059,58 @@ async fn info_lists_every_quality_of_a_stream() {
     );
 }
 
+/// Both commands say that something of the page can't be had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protected_video_of_a_list_is_told() {
+    let hls = "application/vnd.apple.mpegurl";
+    let film = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:9\n\
+        #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://1\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
+        #EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:9,\na.m4s\n#EXT-X-ENDLIST\n";
+    let clip = |path| Page::new(path, "video/mp4", vec![b'x'; 20 * KIB]);
+    let base = serve_pages(vec![
+        Page::new(
+            "/watch",
+            "text/html",
+            "<title>Three</title><video src=\"/1.mp4\"></video>\
+             <video src=\"/film.m3u8\"></video><video src=\"/2.mp4\"></video>",
+        ),
+        Page::new("/film.m3u8", hls, film),
+        clip("/1.mp4"),
+        clip("/2.mp4"),
+    ])
+    .await;
+    let link = format!("{base}/watch");
+    let sandbox = Sandbox::new("one-protected");
+    let words = "1 video is DRM-protected and can't be downloaded";
+    let ran = sandbox.run(&["info", &link]).ok();
+    let line = format!("\nentries:     2\nleft out:    {words}\n");
+    assert!(ran.out.contains(&line), "{}", ran.out);
+    let ran = sandbox.run(&["get", &link, "--items", "all"]).ok();
+    assert_eq!(ran.err.matches(words).count(), 1, "{}", ran.err);
+    assert!(ran.err.contains(&format!("\n{words}.\n")), "{}", ran.err);
+    assert_eq!(sandbox.files("out").len(), 2);
+}
+
+/// Three digits of it, and the same three.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_commands_tell_one_size_in_one_unit() {
+    let server = serve(ServerConfig::new(3 * MIB / 2)).await;
+    let sandbox = Sandbox::new("one-size");
+    let link = server.url();
+    let out = sandbox.run(&["info", link.as_str()]).ok().out;
+    let size = out.lines().find_map(|line| line.strip_prefix("size: "));
+    let (size, exact) = size.unwrap().trim().split_once(" (").unwrap();
+    assert_eq!((size, exact), ("1.50 MB", "1572864 bytes)"));
+    let err = sandbox.run(&["get", link.as_str()]).ok().err;
+    for line in ["Downloading ", "Saved "] {
+        let line = err.lines().find(|l| l.starts_with(line)).unwrap();
+        assert!(line.contains(&format!("({size}")), "{line}");
+    }
+    for text in [&out, &err] {
+        assert!(!text.contains("iB"), "{text}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn info_on_a_plain_file() {
     let server = serve(ServerConfig {

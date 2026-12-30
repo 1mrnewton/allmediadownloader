@@ -109,9 +109,73 @@ pub(crate) fn without_login(link: &Url) -> Url {
     link
 }
 
+/// A link that a site gave for what is behind `given`, to print it. It can
+/// have a key in its query that lets anybody in for an hour or so, and what
+/// this tool prints ends up in bug reports. Then all of the query is left
+/// out, unless the user has typed that key.
+pub(crate) fn of_site(link: &Url, given: &Url) -> String {
+    let mut link = without_login(link);
+    let is_typed = |pair| given.query_pairs().any(|typed| typed == pair);
+    let mut keys = link.query_pairs().filter(|(name, _)| names_a_key(name));
+    if keys.all(is_typed) {
+        return link.into();
+    }
+    link.set_query(None);
+    link.set_fragment(None);
+    format!("{link}?…")
+}
+
+/// Whether the value that has this name in a query opens something.
+fn names_a_key(name: &str) -> bool {
+    const PARTS: [&str; 8] = [
+        "token",
+        "auth",
+        "sig",
+        "secret",
+        "credential",
+        "password",
+        "policy",
+        "jwt",
+    ];
+    let name = name.to_ascii_lowercase();
+    name == "key" || PARTS.iter().any(|part| name.contains(part))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_in_the_link_of_a_site_is_not_printed() {
+        let given = Url::parse("https://x.test/s/1?id=7&authkey=mine").unwrap();
+        for (link, printed) in [
+            ("https://x.test/a.zip", "https://x.test/a.zip"),
+            (
+                "https://x.test/w?v=1&list=2#t",
+                "https://x.test/w?v=1&list=2#t",
+            ),
+            // The user has it already.
+            (
+                "https://bob:hunter2@x.test/s/1?authkey=mine&page=2",
+                "https://x.test/s/1?authkey=mine&page=2",
+            ),
+            ("https://x.test/s/1?authkey=other", "https://x.test/s/1?…"),
+            (
+                "https://cdn.test/a.zip?id=7&tempauth=v1.tok3n#x",
+                "https://cdn.test/a.zip?…",
+            ),
+            (
+                "https://cdn.test/a.zip?X-Amz-Date=1&X-Amz-Signature=tok3n",
+                "https://cdn.test/a.zip?…",
+            ),
+            (
+                "https://cdn.test/a.zip?key=tok3n",
+                "https://cdn.test/a.zip?…",
+            ),
+        ] {
+            assert_eq!(of_site(&Url::parse(link).unwrap(), &given), printed);
+        }
+    }
 
     fn refused(text: &str) -> (String, Option<String>) {
         let stop = parse(text, "get", false).unwrap_err();

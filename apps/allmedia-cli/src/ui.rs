@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::{JobProgress, JobState, JobView};
+use allmedia_core::{JobProgress, JobState, JobView, LeftOut, LeftOutReason};
+
+use crate::log::bare_links;
 
 /// `1536` → `1.50 KB`. Written as in the window of the app: units of 1024,
 /// whole numbers under 1 KB and three significant digits from there up.
@@ -93,6 +95,30 @@ impl Display for Size {
             Self::Exact(size) => f.write_str(&bytes(*size)),
         }
     }
+}
+
+/// Says that something is missing from a list, and why. `None`: nothing is.
+pub(crate) fn left_out(items: &[LeftOut]) -> Option<String> {
+    let is_protected = |item: &&LeftOut| item.reason == LeftOutReason::Protected;
+    let (protected, closed): (Vec<_>, Vec<_>) = items.iter().partition(is_protected);
+    let mut parts = Vec::new();
+    match protected.len() {
+        0 => {}
+        1 => parts.push("1 video is DRM-protected and can't be downloaded".to_owned()),
+        n => parts.push(format!(
+            "{n} videos are DRM-protected and can't be downloaded"
+        )),
+    }
+    match closed.as_slice() {
+        [] => {}
+        // The site has a say in it.
+        [one] => parts.push(format!(
+            "1 video couldn't be opened: {}",
+            one_line(&bare_links(&one.message))
+        )),
+        more => parts.push(format!("{} videos couldn't be opened", more.len())),
+    }
+    (!parts.is_empty()).then(|| parts.join(", and "))
 }
 
 /// `75` → `1:15`, `3725` → `1:02:05`.
@@ -329,6 +355,34 @@ mod tests {
             ("5.00 MB".into(), "5.00 MB".into())
         );
         assert_eq!((at_least(7), at_most(7)), ("7 B".into(), "7 B".into()));
+    }
+
+    #[test]
+    fn what_a_list_lacks_is_told_in_one_line() {
+        let protected = LeftOut::new("1", 0, LeftOutReason::Protected, "DRM");
+        let why = "no answer from\nhttps://x.test/a?token=tok3n";
+        let closed = LeftOut::new("2", 1, LeftOutReason::NoAnswer, why);
+        let both = [protected.clone(), closed.clone()];
+        for (items, words) in [
+            (&[][..], None),
+            (
+                &both[..1],
+                Some("1 video is DRM-protected and can't be downloaded"),
+            ),
+            (
+                &both[1..],
+                Some("1 video couldn't be opened: no answer from https://x.test/a"),
+            ),
+            (
+                &[both.clone(), both.clone()].concat()[..],
+                Some(
+                    "2 videos are DRM-protected and can't be downloaded, \
+                     and 2 videos couldn't be opened",
+                ),
+            ),
+        ] {
+            assert_eq!(left_out(items).as_deref(), words);
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! `amd info`: what is behind a link, without downloading it.
 //!
-//! Links are printed with their queries: they are what was asked for. Only a
-//! login is left out.
+//! The link that was given is printed with its query: that is what was asked
+//! for. One that a site gave can have a key in there, and is printed without
+//! ([`of_site`]). A login is left out of both.
 
 use std::{
     fmt::Write,
@@ -22,7 +23,7 @@ use crate::{
     Result,
     args::InfoArgs,
     kind,
-    link::without_login,
+    link::{of_site, without_login},
     stop::{Stop, interrupts},
     ui::{self, Screen, Size},
     wait::Look,
@@ -52,19 +53,24 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     // An error means it has stopped already.
     let _ = core.shutdown().await;
     let (found, kind) = found?;
+    describe(&url, found, kind.as_deref())
+}
+
+/// The text to print about what was found behind the link.
+fn describe(url: &Url, found: Inspection, kind: Option<&str>) -> Result<String> {
     Ok(match found {
         Inspection::Media { info, pick, .. } => {
             media(&info, pick.as_ref().map(|p| p.ids.as_slice()))
         }
-        Inspection::File(file) => site_file(&file),
-        Inspection::Playlist(list) => playlist(&list),
+        Inspection::File(file) => site_file(url, &file),
+        Inspection::Playlist(list) => playlist(url, &list),
         Inspection::Plain {
             name,
             size,
             resumable,
             url: last,
             ..
-        } => plain_file(&url, &name, size, kind.as_deref(), resumable, &last),
+        } => plain_file(url, &name, size, kind, resumable, &last),
         _ => {
             let why = "this version of amd can't describe what is behind this link";
             return Err(Stop::failed(why));
@@ -279,34 +285,40 @@ fn exact_size(size: Option<u64>) -> String {
     )
 }
 
-fn site_file(f: &FileInfo) -> String {
+/// The site's own link to the file is not shown. It is good for an hour or
+/// so, for anybody.
+fn site_file(url: &Url, f: &FileInfo) -> String {
     format!(
         "name:        {}\nsite:        {}\nsize:        {}\nlink:        {}\n",
         ui::one_line(&f.name),
         f.extractor,
         exact_size(f.size),
-        without_login(&f.url)
+        without_login(url)
     )
 }
 
 /// One line per entry: its number, which is the one `--items` takes, its title
 /// when the site gives one, and its link. All of them: one that is not there
-/// could not be chosen.
-fn playlist(list: &Playlist) -> String {
+/// could not be chosen. What the site didn't give has no number.
+fn playlist(url: &Url, list: &Playlist) -> String {
     let title = list.title.as_deref().unwrap_or(&list.id);
     let count = list.entries.len();
     let mut out = format!(
-        "playlist:    {}\nsite:        {}\nentries:     {count}\n\n",
+        "playlist:    {}\nsite:        {}\nentries:     {count}\n",
         ui::one_line(title),
         list.extractor,
     );
+    if let Some(missing) = ui::left_out(&list.left_out) {
+        let _ = writeln!(out, "left out:    {missing}");
+    }
+    out.push('\n');
     let width = count.to_string().len();
     for (n, entry) in (1..).zip(&list.entries) {
         let (title, link) = match entry {
             PlaylistEntry::Media(m) => (ui::one_line(&m.title), &m.webpage_url),
             PlaylistEntry::Url { url } => (String::new(), url),
         };
-        let link = without_login(link);
+        let link = of_site(link, url);
         let gap = if title.is_empty() { "" } else { "  " };
         let _ = writeln!(out, "  {n:>width$}  {title}{gap}{link}");
     }
@@ -355,9 +367,8 @@ fn plain_file(
     );
     // The user's login is sent as a header and is not in the address that
     // answered. A redirect can lead to a link that holds another one.
-    let last = without_login(last);
-    if last != without_login(url) {
-        let _ = writeln!(out, "final url:   {last}");
+    if without_login(last) != without_login(url) {
+        let _ = writeln!(out, "final url:   {}", of_site(last, url));
     }
     out
 }
@@ -366,8 +377,11 @@ fn plain_file(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use allmedia_core::{FailureFacts, FailureKind};
-    use allmedia_extract::util::{new_format, new_media};
+    use allmedia_core::{FailureFacts, FailureKind, LeftOut, LeftOutReason};
+    use allmedia_extract::{
+        BoxFuture, ExtractError, Extraction, Extractor,
+        util::{new_format, new_media},
+    };
     use allmedia_testkit::{Page, ServerConfig, serve, serve_pages_logged};
 
     use super::*;
@@ -648,16 +662,17 @@ site:        test
             entries: vec![
                 PlaylistEntry::Media(Box::new(titled)),
                 PlaylistEntry::Url {
-                    url: url("https://u:p@x.test/2?key=1"),
+                    url: url("https://u:p@x.test/2?n=1"),
                 },
             ],
             left_out: vec![],
         };
+        let given = url("https://x.test/p");
         assert_eq!(
-            playlist(&list),
+            playlist(&given, &list),
             "playlist:    p\nsite:        test\nentries:     2\n\n  \
              1  First of two  https://x.test/watch\n  \
-             2  https://x.test/2?key=1\n\n\
+             2  https://x.test/2?n=1\n\n\
              `amd get <link> --items 1,3-5` downloads the ones you name, `--items all` all.\n"
         );
 
@@ -668,24 +683,91 @@ site:        test
                 url: url(&format!("https://x.test/{n}")),
             })
             .collect();
-        let text = playlist(&list);
-        assert!(text.contains("entries:     23\n"), "{text}");
+        let why = (LeftOutReason::Protected, "DRM");
+        list.left_out.push(LeftOut::new("x", 3, why.0, why.1));
+        let text = playlist(&given, &list);
+        let counts = "entries:     23\n\
+                      left out:    1 video is DRM-protected and can't be downloaded\n\n";
+        assert!(text.contains(counts), "{text}");
         assert!(text.contains("\n   1  https://x.test/1\n"), "{text}");
         assert!(text.contains("\n  23  https://x.test/23\n\n`amd"), "{text}");
 
         list.entries.clear();
-        assert!(playlist(&list).ends_with("entries:     0\n\n"));
+        list.left_out.clear();
+        assert!(playlist(&given, &list).ends_with("entries:     0\n\n"));
     }
 
-    #[test]
-    fn the_file_of_a_site_is_shown_without_the_login() {
-        let link = url("https://u:p@cdn.x.test/a.zip?key=1");
-        let file = FileInfo::new("site", "a.zip", link, url("https://x.test/a"));
-        assert_eq!(
-            site_file(&file),
-            "name:        a.zip\nsite:        site\nsize:        unknown\n\
-             link:        https://cdn.x.test/a.zip?key=1\n"
-        );
+    /// A site that shares a file and a folder. The links to the files have a
+    /// key that is good for an hour.
+    struct Share(Url);
+
+    impl Extractor for Share {
+        fn id(&self) -> &'static str {
+            "share"
+        }
+
+        fn matches(&self, link: &Url) -> bool {
+            link.path().starts_with("/s/")
+        }
+
+        fn extract<'a>(
+            &'a self,
+            _: &'a ExtractCx,
+            link: &'a Url,
+        ) -> BoxFuture<'a, std::result::Result<Extraction, ExtractError>> {
+            let file = |name: &str| {
+                let mut file = self.0.clone();
+                file.set_query(Some(&format!("name={name}&tempauth=v1.tok3n")));
+                file
+            };
+            Box::pin(async move {
+                if link.path() == "/s/file" {
+                    let file = FileInfo::new("share", "a.zip", file("a"), link.clone());
+                    return Ok(Extraction::File(Box::new(file)));
+                }
+                let entries = ["a", "b"].map(|name| PlaylistEntry::Url { url: file(name) });
+                Ok(Extraction::Playlist(Playlist {
+                    extractor: "share".into(),
+                    id: "folder".into(),
+                    title: Some("Shared".into()),
+                    webpage_url: link.clone(),
+                    entries: entries.into(),
+                    left_out: vec![],
+                }))
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_file_or_folder_is_shown_without_the_key_to_it() {
+        let server = serve(ServerConfig::new(10)).await;
+        server.add_file("/file.bin?name=a&tempauth=v1.tok3n", 1536, "\"a\"");
+        let mut config = CoreConfig::new(PathBuf::new());
+        config.extractors.add(Share(server.url()));
+        let core = Core::spawn(config).await.unwrap();
+        let files = without_login(&server.url());
+        for (link, end) in [
+            (
+                "https://u:p@x.test/s/file?e=mine",
+                "size:        1.50 KB (1536 bytes)\nlink:        https://x.test/s/file?e=mine\n"
+                    .to_owned(),
+            ),
+            (
+                "https://x.test/s/folder?e=mine",
+                format!(
+                    "\n  1  {files}?…\n  2  {files}?…\n\n`amd get <link> --items 1,3-5` \
+                     downloads the ones you name, `--items all` all.\n"
+                ),
+            ),
+        ] {
+            let link = url(link);
+            let net = Net::new(&Default::default()).unwrap();
+            let (found, kind) = look_at(&core, net, &link, Vec::new()).await.unwrap();
+            let text = describe(&link, found, kind.as_deref()).unwrap();
+            assert!(text.ends_with(&end), "{text}");
+            assert!(!text.contains("tok3n") && !text.contains("u:p"), "{text}");
+        }
+        core.shutdown().await.unwrap();
     }
 
     #[test]
@@ -698,13 +780,13 @@ site:        test
             "name:        a.zip\nsize:        2.00 KB (2048 bytes)\n\
              resumable:   yes (multi-connection)\n"
         );
-        let moved = url("https://v:q@cdn.x.test/a.zip?key=2");
+        let moved = url("https://v:q@cdn.x.test/a.zip?key=2&n=1");
         let text = plain_file(&asked, "a.zip", None, None, true, &moved);
         assert_eq!(
             text,
             "name:        a.zip\nsize:        unknown\n\
              resumable:   no (single connection)\n\
-             final url:   https://cdn.x.test/a.zip?key=2\n"
+             final url:   https://cdn.x.test/a.zip?…\n"
         );
     }
 }

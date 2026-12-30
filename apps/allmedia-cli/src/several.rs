@@ -264,10 +264,13 @@ impl<'a, 'f> Several<'a, 'f> {
                 Next::Event(_) => {}
             }
         }
-        let count = match self.session.core.choices(root).await? {
-            Inspection::Playlist(list) => list.entries.len(),
+        let (count, left_out) = match self.session.core.choices(root).await? {
+            Inspection::Playlist(list) => (list.entries.len(), ui::left_out(&list.left_out)),
             _ => return self.only(job).await,
         };
+        if let Some(missing) = left_out {
+            self.session.say(format_args!("{missing}."));
+        }
         // Says what is wrong with the numbers, if something is.
         if let Err(why) = self.items.numbers(count) {
             return self.refuse(root, why).await;
