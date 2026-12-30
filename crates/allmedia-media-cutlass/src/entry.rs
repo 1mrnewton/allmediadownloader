@@ -138,7 +138,7 @@ fn both(track: [i32; 9], movie: [i32; 9]) -> Option<[i32; 9]> {
         let (row, column) = (n / 3, n % 3);
         // The last number of a row has 30 bits behind the point.
         let products = [16, 16, 30].into_iter().enumerate().map(|(k, bits)| {
-            i128::from(track[row * 3 + k]) * i128::from(movie[k * 3 + column]) >> bits
+            (i128::from(track[row * 3 + k]) * i128::from(movie[k * 3 + column])) >> bits
         });
         *cell = i32::try_from(products.sum::<i128>()).ok()?;
     }
@@ -153,7 +153,12 @@ fn entry_boxes(parts: &[([u8; 4], &[u8])]) -> Option<Vec<u8>> {
         contents = part(&children(contents)?, kind)?;
     }
     let entries = children(contents.get(8..)?)?;
-    let boxes = children(entries.first()?.1.get(ENTRY..)?)?;
+    let entry = entries.first()?.1;
+    // Some writers put a rest behind the boxes that is none, and the reader
+    // passes over it.
+    let boxes: Vec<_> = within(entry, &(0..entry.len()), ENTRY)
+        .filter_map(|(kind, place)| Some((kind, entry.get(place.start + 8..place.end)?)))
+        .collect();
     let mut out = Vec::new();
     for (kind, len) in [(b"pasp", 8), (b"clap", 32)] {
         // One of another length says nothing, nor do pixels without a side.
@@ -369,7 +374,8 @@ mod tests {
 
     #[test]
     fn boxes_that_say_nothing_are_left_out() {
-        for boxes in [pasp(0, 1), pasp(1, 0), boxed(b"clap", &[1; 31])] {
+        let rest = [&boxed(b"avcC", &[1])[..], &[0; 20]].concat();
+        for boxes in [pasp(0, 1), pasp(1, 0), boxed(b"clap", &[1; 31]), rest] {
             let movie = movie(false, UPRIGHT, 1, UPRIGHT, [64, 48], &boxes);
             assert_eq!(Look::read(&movie, 1, STORED), Ok(None));
         }
