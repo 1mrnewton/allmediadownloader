@@ -18,6 +18,7 @@ use allmedia_net::Url;
 use allmedia_settings::AskQuality;
 use allmedia_store::JobId;
 use allmedia_stream::{BoxFuture, StreamError, StreamRequest, aes::Aes128};
+use allmedia_torrent::Metainfo;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::AbortHandle,
@@ -38,6 +39,10 @@ use crate::{
     saved::Saved,
     source::{NoFreshLink, PageLinks, PageSource},
     tools::{Kit, PartShape, containers_instead, finish as finish_as},
+    torrents::{
+        MOST_BYTES, failures, is_torrent_file,
+        run::{Event, Step},
+    },
 };
 
 /// How many names one run tries for its file. Each one but the last was free
@@ -134,6 +139,8 @@ pub(crate) enum Internal {
         /// Dropped once the job has failed.
         done: oneshot::Sender<()>,
     },
+    /// About the torrents.
+    Torrent(Event),
     /// From no run of a job: a server has said something to a look at a link.
     Answered,
     /// From no run of a job: what the database lacked has been written, or
@@ -301,6 +308,9 @@ pub(crate) struct JobTask {
     /// What a list behind the link is to the job.
     pub(crate) lists: Lists,
     pub(crate) connections: usize,
+    /// If the link leads to a torrent file, the torrent is wanted, and not
+    /// the file.
+    pub(crate) opens_torrents: bool,
     /// See [`crate::CoreConfig::save_interval`].
     pub(crate) sync_every: Duration,
     pub(crate) resume: Option<Saved>,
@@ -562,6 +572,11 @@ impl JobTask {
             Err(e) if is_seen => return Err(after_a_look(e).into()),
             Err(e) => return Err(e.into()),
         };
+        let kind = probe.content_type.as_deref();
+        if self.opens_torrents && links.is_none() && is_torrent_file(&probe.filename, kind) {
+            self.open_torrent().await?;
+            return Ok(None);
+        }
         let names = self.media.names(name, &probe.filename);
         let Some(Place { dest, replace }) = self.destination(names, probe.total, false).await
         else {
@@ -606,6 +621,20 @@ impl JobTask {
                 })
             }
         }
+    }
+
+    /// Reads the torrent file behind the link, and leaves the job to the
+    /// actor.
+    async fn open_torrent(&self) -> Result<(), Failure> {
+        let bytes = self.media.fetch(&self.link, MOST_BYTES).await?;
+        let bytes = bytes.ok_or_else(failures::too_large)?;
+        let metainfo = Metainfo::from_bytes(&bytes).map_err(|e| failures::unreadable(&e))?;
+        let _ = self.itx.send(Internal::Torrent(Event::Run {
+            id: self.id,
+            generation: self.generation,
+            step: Step::Found(Box::new(metainfo)),
+        }));
+        Ok(())
     }
 
     /// Downloads `parts` into the job's work folder and has them made one

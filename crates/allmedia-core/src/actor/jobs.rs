@@ -18,7 +18,7 @@ use super::{
     timetable::{expected_name, sort, sort_in},
 };
 use crate::{
-    AddRequest, Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind, Removed,
+    Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind, Removed,
     caught::{self, Caught},
     choice::{Offer, Offering},
     list::checked,
@@ -27,6 +27,7 @@ use crate::{
     naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
     saved::{FileMark, Finished, Saved},
+    torrents::asked::Adding,
 };
 
 /// The answer to a question about the choice of a job that has none open.
@@ -34,14 +35,14 @@ pub(super) const NOT_WAITING: CoreError =
     CoreError::NotAllowed("this download isn't waiting for a choice");
 
 /// How long the other jobs wait for the files of a removed one to go.
-const REMOVAL: Duration = Duration::from_secs(2);
+pub(super) const REMOVAL: Duration = Duration::from_secs(2);
 
 /// How long a start waits to hear which jobs have their file already.
 const LOOKS: Duration = Duration::from_secs(5);
 
 impl Actor {
-    pub(super) async fn add(&mut self, req: AddRequest) -> Result<JobId, CoreError> {
-        let added = self.add_one(req, None, true).await;
+    pub(super) async fn add(&mut self, adding: impl Into<Adding>) -> Result<JobId, CoreError> {
+        let added = self.add_one(adding.into(), None, true).await;
         if added.is_ok() {
             self.note_more_to_do();
         }
@@ -50,7 +51,7 @@ impl Actor {
     }
 
     /// Links that belong together, in one batch.
-    pub(super) async fn add_many(&mut self, requests: Vec<AddRequest>) -> Batch {
+    pub(super) async fn add_many(&mut self, requests: Vec<Adding>) -> Batch {
         let number = self.next_batch;
         // So many events at once would push others out of the channel.
         let is_few = requests.len() <= EVENTS_PER_TICK;
@@ -70,10 +71,16 @@ impl Actor {
     /// be told `at_once`, the UIs hear of this one when its turn comes.
     async fn add_one(
         &mut self,
-        req: AddRequest,
+        adding: Adding,
         batch: Option<u64>,
         at_once: bool,
     ) -> Result<JobId, CoreError> {
+        let req = adding.request;
+        if let Some(asked) = adding.torrent? {
+            let (rec, meta) = self.torrent_job(req, &asked, batch)?;
+            self.keep_torrent(rec.id, asked).await;
+            return self.enlist(rec, meta, false, at_once).await;
+        }
         let url = parse_link(&req.url)?;
         let mut meta = JobMeta {
             batch,
@@ -93,6 +100,7 @@ impl Actor {
         if req.dir.is_none() {
             meta.sort_in = sort_in(&self.timetable, downloads);
         }
+        meta.keep_torrent_file = !req.open_torrent;
         let mut rec = JobRecord::new(
             url.as_str(),
             req.dir.unwrap_or_else(|| downloads.to_owned()),
@@ -113,6 +121,17 @@ impl Actor {
         let name = expected_name(&rec, &meta);
         sort(&self.timetable, &meta, &mut rec, &name);
         rec.meta = meta.to_json();
+        self.enlist(rec, meta, replace, at_once).await
+    }
+
+    /// Puts a new job at the end of the list.
+    async fn enlist(
+        &mut self,
+        rec: JobRecord,
+        meta: JobMeta,
+        replace: bool,
+        at_once: bool,
+    ) -> Result<JobId, CoreError> {
         self.store.insert_job(rec.clone()).await?;
 
         let id = rec.id;
@@ -134,6 +153,9 @@ impl Actor {
     /// calls `schedule()` when it is done, not this function: `pause_all`
     /// would otherwise start the next queued job only to pause it.
     pub(super) async fn pause(&mut self, id: JobId) -> Result<(), CoreError> {
+        if self.is_torrent(id) {
+            return self.pause_torrent(id).await;
+        }
         let entry = self.visible_mut(id)?;
         if entry.waits_for_network() {
             self.forget_start_now(id).await;
@@ -166,6 +188,9 @@ impl Actor {
     }
 
     pub(super) async fn resume(&mut self, id: JobId) -> Result<(), CoreError> {
+        if let Some(resumed) = self.resume_torrent(id).await {
+            return resumed;
+        }
         let entry = self.visible_mut(id)?;
         if let Some(run) = entry.run.as_mut().filter(|r| r.pause_requested) {
             // The pause has not come through yet. The download may be past
@@ -201,6 +226,9 @@ impl Actor {
     /// in the queue. What cannot be downloaded is refused where that is
     /// known already, and the job goes on waiting.
     pub(super) async fn choose(&mut self, id: JobId, choice: Choice) -> Result<(), CoreError> {
+        if self.is_torrent(id) {
+            return self.choose_files(id, choice).await;
+        }
         let tools = self.media.tools().clone();
         let entry = self.visible_mut(id)?;
         if !entry.awaits_choice() {
@@ -239,6 +267,9 @@ impl Actor {
                 return Err(CoreError::NotAllowed(
                     "this is a list: choose which of its items to download",
                 ));
+            }
+            Choice::Torrent { .. } => {
+                return Err(CoreError::NotAllowed("this download isn't a torrent"));
             }
             Choice::Selector(text) => {
                 let selector = parse_selector(text.trim())?;
@@ -328,6 +359,9 @@ impl Actor {
     ) -> Result<Removed, CoreError> {
         self.visible_mut(id)?;
         self.row_facts.pictures.forget(id);
+        if self.remove_torrent(id, delete_files) {
+            return Ok(Removed::default());
+        }
         let entry = self.visible_mut(id)?;
         match &mut entry.run {
             None => {}
@@ -369,7 +403,9 @@ impl Actor {
             return removed;
         };
         self.order.retain(|j| *j != id);
-        if let Some(dest) = &entry.rec.dest {
+        if entry.meta.torrent.is_some() {
+            removed.left = self.purge_torrent(&entry, delete_files).await;
+        } else if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
             let is_complete = just_completed || entry.rec.state == JobState::Completed;
             let file = if just_completed {

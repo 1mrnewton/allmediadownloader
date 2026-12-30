@@ -13,8 +13,9 @@ pub enum CoreError {
     Io(String),
     /// The text is no link, or no link the core knows the kind of.
     InvalidUrl(String),
-    /// A link of a kind the app cannot download yet: a torrent, or a file on
-    /// an FTP server. A UI can say which, and need not look at the text.
+    /// A link of a kind the app cannot download yet: a file on an FTP server.
+    /// Or a magnet link where only a page can be read
+    /// ([`crate::CoreHandle::inspect`]). A UI can say which, and need not look at the text.
     UnsupportedLink {
         /// In small letters: `magnet`, `ftp`, `ftps` or `sftp`. More can be
         /// added.
@@ -38,6 +39,8 @@ pub enum CoreError {
     /// it isn't a whole path.
     InvalidFolder(PathBuf),
     NoSuchJob(JobId),
+    /// The list has this torrent already, as this job.
+    SameTorrent(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a
     /// completed download).
     NotAllowed(&'static str),
@@ -80,6 +83,7 @@ impl fmt::Display for CoreError {
                 write!(f, "{} isn't a whole path to a folder", folder.display())
             }
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
+            Self::SameTorrent(_) => f.write_str("this torrent is in the list already"),
             Self::NotAllowed(why) => f.write_str(why),
             Self::SomeRefused {
                 action,

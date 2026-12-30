@@ -1,6 +1,6 @@
 //! What can be set: every setting with its type and its default, in one table.
 
-use std::{ops::RangeInclusive, path::PathBuf};
+use std::{ops::RangeInclusive, path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,14 @@ pub const CONNECTIONS: RangeInclusive<u32> = 1..=32;
 pub const SPEED: RangeInclusive<u32> = 1..=999_999;
 /// The lines that [`Quality::UpTo`] can have.
 pub const LINES: RangeInclusive<u32> = 1..=10_000;
+/// The ports that peers can connect to: those below are the system's.
+pub const PORTS: RangeInclusive<u16> = 1024..=65_535;
+/// How many peers of one torrent are sent data at the same time.
+pub const UPLOAD_SLOTS: RangeInclusive<u32> = 1..=20;
+/// The ratios that a [`RatioLimit`] can have, in tenths.
+pub const RATIO: RangeInclusive<u32> = 1..=1000;
+/// The minutes that a [`TimeLimit`] can have. The most is a year.
+pub const SEED_MINUTES: RangeInclusive<u32> = 1..=525_600;
 /// The most rows that the schedule can have.
 pub const MAX_TIMES: usize = 100;
 /// The most categories there can be.
@@ -136,6 +144,42 @@ impl Limit {
     /// The limit in bytes per second, if it is on. A KB has 1024.
     pub fn bytes_per_second(self) -> Option<u64> {
         self.on.then(|| u64::from(self.kbs) * 1024)
+    }
+}
+
+/// How much a torrent uploads before it stops, compared with its size. The
+/// number stays while it is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RatioLimit {
+    /// Whether it counts.
+    pub on: bool,
+    /// The ratio in tenths, within [`RATIO`]: with 10 as much is uploaded as
+    /// was downloaded.
+    pub tenths: u32,
+}
+
+impl RatioLimit {
+    /// The ratio, if it counts.
+    pub fn ratio(self) -> Option<f64> {
+        self.on.then(|| f64::from(self.tenths) / 10.0)
+    }
+}
+
+/// How long a torrent uploads before it stops. The number stays while it is
+/// off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeLimit {
+    /// Whether it counts.
+    pub on: bool,
+    /// The time, within [`SEED_MINUTES`].
+    pub minutes: u32,
+}
+
+impl TimeLimit {
+    /// The time, if it counts.
+    pub fn time(self) -> Option<Duration> {
+        self.on
+            .then(|| Duration::from_secs(60 * u64::from(self.minutes)))
     }
 }
 
@@ -260,6 +304,19 @@ settings! {
     times: Times(Vec<Slot>) = Vec::new();
     /// The categories in their order, without "Other".
     categories: Categories(Vec<Category>) = categories::standard();
+    /// The port to which the peers of torrents connect, within [`PORTS`].
+    /// `None` until the first torrent: then one is chosen at random and kept.
+    torrent_port: TorrentPort(Option<u16>) = None;
+    /// A torrent stops uploading when this much was uploaded.
+    seed_ratio: SeedRatio(RatioLimit) = RatioLimit { on: true, tenths: 10 };
+    /// A torrent stops uploading after this time.
+    seed_time: SeedTime(TimeLimit) = TimeLimit { on: false, minutes: 60 };
+    /// How many peers of each torrent are sent data at the same time, within
+    /// [`UPLOAD_SLOTS`].
+    upload_slots: UploadSlots(u32) = 4;
+    /// Find the peers of torrents without a tracker too, by the distributed
+    /// hash table (DHT).
+    find_peers: FindPeers(bool) = true;
     /// Look for a new version of the app now and then.
     check_updates: CheckUpdates(bool) = true;
 }

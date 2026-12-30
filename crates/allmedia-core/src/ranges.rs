@@ -82,7 +82,7 @@ pub(crate) fn job_ranges(ranges: impl IntoIterator<Item = RangeProgress>) -> Vec
 /// With a limit for that sum, a run ends only where the gap after it would go
 /// beyond the limit. So `n` runs miss more than `n - 1` times the limit, and
 /// with a 63rd part of all that is missing there can be no 65th run.
-fn close_gaps(ranges: &mut Vec<JobRange>) {
+pub(crate) fn close_gaps(ranges: &mut Vec<JobRange>) {
     let too_many = ranges.len().saturating_sub(MAX_RANGES);
     if too_many == 0 {
         return;

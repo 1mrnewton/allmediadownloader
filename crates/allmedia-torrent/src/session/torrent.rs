@@ -200,7 +200,12 @@ impl Torrent {
             true => vec![Priority::Normal; info.files().len()],
             false => files,
         };
-        let saved = Saved::from_bytes(&resume, info.info_hash()).unwrap_or_default();
+        // Of anything but a state of this torrent the storage makes nothing.
+        let bare = || Saved {
+            storage: resume.clone(),
+            ..Saved::default()
+        };
+        let saved = Saved::from_bytes(&resume, info.info_hash()).unwrap_or_else(bare);
         // The storage and the picker have been able to count them.
         let pieces = info.piece_count() as u32;
         Self {
@@ -451,6 +456,7 @@ impl Torrent {
                 }
             }
             Command::SetSeeding(limit) => self.seed_limit = limit,
+            Command::SetUploadSlots(slots) => self.upload_slots = slots,
             Command::AddPeers(source, peers) => self.crowd.add_peers(source, peers),
             Command::ResumeState(answer) => self.save(answer),
             Command::Peers(answer) => {
@@ -703,6 +709,8 @@ impl Torrent {
         self.crowd.hang_up().await;
         // What has arrived is still written and checked. Nothing new comes.
         self.drain().await;
+        // The last that anybody hears of the pieces.
+        self.publish();
         self.disk.apart(|storage| {
             if let Err(error) = storage.sync() {
                 // The state is still good unless the power fails.

@@ -88,19 +88,24 @@ The core holds all of the user's settings (`allmedia-settings`), saves them and
 tells every listener when one changes. It acts on the speed limit for downloads,
 the number of downloads at once, the connections, the download folder, the
 default quality, the question for the quality, the path to ffmpeg, the schedule,
-the categories and the command after a download.
+the categories, the command after a download, and what is about torrents.
 
 One of these does not count in full at once. To one server the core opens at
 most 16 connections for all downloads together, or as many as `connections`
 said when the core started if that is more. A number above that is reached after
 the next start.
 
+Of those for torrents, the upload limit and the seed limits count at once, but
+for a torrent that has seed limits of its own. The upload slots count for a
+torrent that starts after the change. The port and the search for peers without
+a tracker count from the first torrent that runs, until the core stops: a change
+after that is for the next start.
+
 These are stored, and nothing in the core acts on them:
 
 | Setting | What is missing |
 | --- | --- |
 | `subtitles` | No subtitles are downloaded. |
-| `limit_upload` | Nothing is uploaded, as there are no torrents yet. |
 | `watch_clipboard`, `notify`, `check_updates` | For the desktop app to act on: the core has no clipboard, no notifications and no updates. |
 | `when_done`, `when_all_done` | For the desktop app to act on: the core says when a download, or everything, has finished (`CoreEvent::Finished`, `CoreEvent::AllFinished`). |
 | `theme`, `reduce_motion` | Nothing: they are about the windows of the desktop app, which follows them. |

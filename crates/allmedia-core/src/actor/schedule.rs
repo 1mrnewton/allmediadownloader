@@ -124,6 +124,9 @@ impl Actor {
     }
 
     async fn start(&mut self, id: JobId) {
+        if self.start_torrent(id).await {
+            return;
+        }
         let Some(entry) = self.jobs.get(&id) else {
             return;
         };
@@ -175,6 +178,8 @@ impl Actor {
                 false => Lists::Expand,
             },
             connections: usize::from(entry.rec.connections.max(1)),
+            opens_torrents: !entry.meta.keep_torrent_file
+                && (entry.rec.dest.is_none() || entry.meta.torrent.is_some()),
             sync_every: self.config.save_interval,
             resume,
         };
@@ -334,6 +339,7 @@ impl Actor {
                 self.settle();
                 drop(done);
             }
+            Internal::Torrent(event) => self.torrent_event(event).await,
             Internal::Answered => self.row_facts.network.answered(),
             Internal::Tried(tried) => self.tried(tried).await,
             Internal::Crashed { id, generation } => {
@@ -633,7 +639,7 @@ impl Actor {
 
     /// The places of all jobs but this one. For a job that is to `replace`
     /// what is there, only of those that are going to put a file there.
-    fn dests_of_others(&self, id: JobId, replace: bool) -> Vec<&Path> {
+    pub(super) fn dests_of_others(&self, id: JobId, replace: bool) -> Vec<&Path> {
         self.jobs
             .values()
             .filter(|e| e.rec.id != id)

@@ -58,6 +58,11 @@ pub enum Error {
     NotAFolder(PathBuf),
     /// Something other than a file stands where a file must be.
     NotAFile(PathBuf),
+    /// A file that the torrent has not made is where it has to make one. It is
+    /// left as it is. Only from [`DiskStorage::open_among`].
+    ///
+    /// [`DiskStorage::open_among`]: super::DiskStorage::open_among
+    InTheWay(PathBuf),
     /// Every name the side file can have is taken by something else, which is
     /// left alone.
     NotOurs(PathBuf),
@@ -127,6 +132,11 @@ impl fmt::Display for Error {
             ),
             Self::NotAFolder(path) => write!(f, "\"{}\" is not a folder", path.display()),
             Self::NotAFile(path) => write!(f, "\"{}\" is not a file", path.display()),
+            Self::InTheWay(path) => write!(
+                f,
+                "\"{}\" is there already, and is not from this torrent",
+                path.display()
+            ),
             Self::NotOurs(path) => write!(
                 f,
                 "\"{}\" belongs to something else and is in the way",

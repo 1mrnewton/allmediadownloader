@@ -18,7 +18,7 @@ use allmedia_engine::{
     ResumeState, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
-use allmedia_testkit::{Gate, Server, ServerConfig, serve};
+use allmedia_testkit::{Gate, Page, Server, ServerConfig, serve, serve_pages};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -1027,6 +1027,16 @@ async fn probe_reads_filename_from_content_disposition() {
     assert!(info.ranges);
     assert_eq!(info.total, Some(100));
     assert_eq!(info.etag.as_deref(), Some("\"v1\""));
+}
+
+#[tokio::test]
+async fn probe_tells_the_content_type_as_it_is() {
+    let kind = "application/x-bittorrent; charset=x";
+    let base = serve_pages(vec![Page::new("/get.php", kind, "d1:a1:be")]).await;
+    let source = UrlSource::new(Url::parse(&format!("{base}/get.php")).unwrap());
+    let info = engine().probe(&source).await.unwrap();
+    assert_eq!(info.filename, "get.php");
+    assert_eq!(info.content_type.as_deref(), Some(kind));
 }
 
 #[tokio::test]

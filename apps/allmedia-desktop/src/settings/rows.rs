@@ -271,6 +271,12 @@ impl SettingsView {
             ),
             // Drawn by themselves.
             Row::Scheduled | Row::Times | Row::Categories => FormRow::new("", div()),
+            // In no section yet: see `waiting.rs`.
+            Row::TorrentPort
+            | Row::SeedRatio
+            | Row::SeedTime
+            | Row::UploadSlots
+            | Row::FindPeers => FormRow::new("", div()),
         };
         drawn.error(self.error(row, cx))
     }
