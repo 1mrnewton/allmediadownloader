@@ -352,10 +352,10 @@ impl<P: Counted> File<P> {
                 // The clock was set back since. How long ago the look was,
                 // nobody can tell any more, so all of the pause counts from
                 // now. For the others too: each call of the command line would
-                // begin anew otherwise.
+                // begin anew otherwise. The pause is worked out again, as one
+                // of the others may have been told to leave the server alone.
                 last.look.at = now;
-                last.look = self.keep(last.look).await;
-                self.tell(last.look);
+                *last = self.has_looked(self.keep(last.look).await, pace);
             }
             let since = now.duration_since(last.look.at).unwrap_or_default();
             let left = last.pause.saturating_sub(since);
@@ -921,6 +921,15 @@ mod tests {
         place.wall.goes_on(MINUTE);
         is_not_understood(&app.sites).await;
         assert_eq!(looks(), 2);
+    }
+
+    /// The clock is set back to before the last look of this program, which
+    /// sees it by that.
+    #[tokio::test]
+    async fn what_another_was_told_counts_when_the_clock_is_set_back() {
+        let (place, app, server) = told_to_another("told").await;
+        place.wall.is_set_back(2 * HOUR);
+        leaves_the_server_alone_for_a_day(&place, &app, &server).await;
     }
 
     /// The clock is set back to before what the other one was told, and not to
