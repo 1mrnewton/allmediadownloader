@@ -267,6 +267,7 @@ pub fn new_media(
         http_headers: Headers::new(),
         drm: false,
         is_live: false,
+        left_out: vec![],
     }
 }
 

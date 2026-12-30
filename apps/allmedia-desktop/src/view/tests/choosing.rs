@@ -205,6 +205,7 @@ pub(super) fn media(page: &Url, formats: Vec<Format>) -> MediaInfo {
         http_headers: Headers::default(),
         drm: false,
         is_live: false,
+        left_out: vec![],
     }
 }
 

@@ -693,6 +693,12 @@ pub struct JobDetails {
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
     pub format: Option<String>,
+    /// The other videos on the page that could not be had, and why: the job
+    /// is the only one that is left. On the page of a protected film it can be
+    /// the trailer, so this belongs beside the title. As the page was when it
+    /// was last read. Empty for an item of a list: what is missing there is in
+    /// [`Playlist::left_out`], which was seen when the items were chosen.
+    pub left_out: Vec<LeftOut>,
     /// What kind of failure [`JobState::Failed`] is. Cleared when the job
     /// is tried again.
     pub failure: Option<FailureKind>,

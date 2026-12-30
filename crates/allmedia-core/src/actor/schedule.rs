@@ -406,6 +406,9 @@ impl Actor {
         // The first choice stays for the life of the job; the task was told
         // to take it again, so this is the same format.
         meta.format = facts.format.or(meta.format.take());
+        // As the page is now: one that could not be had last time may be
+        // there again.
+        meta.left_out = facts.left_out;
         let is_new = *meta != before;
         if is_new {
             // The format says what the file will be.

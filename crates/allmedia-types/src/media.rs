@@ -41,6 +41,12 @@ pub struct MediaInfo {
     pub drm: bool,
     #[serde(default)]
     pub is_live: bool,
+    /// Its page has these too, and they could not be had this time. With them
+    /// it would be a list ([`Playlist::left_out`]). Whoever shows or downloads
+    /// the one that is left should say so: on the page of a film under DRM it
+    /// can be the trailer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
 }
 
 impl MediaInfo {
@@ -183,8 +189,8 @@ pub struct Playlist {
     /// they could not be had this time. In the order of the list.
     ///
     /// A web page of any site is a list only while two or more of its videos
-    /// can be had. With one it is that video, as if it were alone: there is
-    /// no list then, and nothing says what became of the others.
+    /// can be had. With one it is that video, and [`MediaInfo::left_out`] says
+    /// what became of the others.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
 }
@@ -197,9 +203,9 @@ impl Playlist {
     }
 }
 
-/// An item of a [`Playlist`] that could not be had. It is still part of the
-/// post or list: a download of it should say what went wrong with it, and not
-/// that it is gone.
+/// An item of a [`Playlist`] that could not be had, or another video on the
+/// page of a [`MediaInfo`]. It is still part of the post, list or page: a
+/// download of it should say what went wrong with it, and not that it is gone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LeftOut {
@@ -413,6 +419,7 @@ mod tests {
             http_headers: Headers::new(),
             drm: false,
             is_live: false,
+            left_out: vec![],
         };
         assert_eq!(info.best_thumbnail().unwrap().url.path(), "/l.jpg");
     }
@@ -439,6 +446,7 @@ mod tests {
             http_headers: Headers::new(),
             drm: false,
             is_live: false,
+            left_out: vec![],
         };
         assert_eq!(info.best_thumbnail().unwrap().url.path(), "/a");
         info.thumbnails = vec![
@@ -468,12 +476,23 @@ mod tests {
             http_headers: Headers::new(),
             drm: false,
             is_live: false,
+            left_out: vec![],
         };
         let json = serde_json::to_string(&info).unwrap();
         assert!(!json.contains("uploader"));
         assert!(!json.contains("thumbnails"));
+        // As it was written before anything was said of the others.
+        assert!(!json.contains("left_out"));
         let back: MediaInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(back, info);
+
+        let film = LeftOut::new("film", 0, LeftOutReason::Protected, "DRM");
+        let trailer = MediaInfo {
+            left_out: vec![film],
+            ..info
+        };
+        let json = serde_json::to_string(&trailer).unwrap();
+        assert_eq!(serde_json::from_str::<MediaInfo>(&json).unwrap(), trailer);
     }
 
     #[test]

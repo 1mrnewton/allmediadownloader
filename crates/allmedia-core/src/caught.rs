@@ -18,7 +18,7 @@ mod way;
 use std::{borrow::Cow, fmt, sync::Arc};
 
 use allmedia_engine::SourceRequest;
-use allmedia_extract::{Extraction, types::PlaylistEntry};
+use allmedia_extract::Extraction;
 use allmedia_net::Url;
 use allmedia_store::JobRecord;
 use serde::{Deserialize, Serialize};
@@ -287,7 +287,7 @@ impl Seen {
             return Ok(found);
         };
         let info = match found {
-            Extraction::Media(info) => item.find(vec![PlaylistEntry::Media(info)], &[]),
+            Extraction::Media(info) => item.find_beside(info),
             Extraction::Playlist(list) => item.find(list.entries, &list.left_out),
             other => return Ok(other),
         };

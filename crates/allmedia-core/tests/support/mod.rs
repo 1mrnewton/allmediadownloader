@@ -335,6 +335,7 @@ pub(crate) fn media(page: &Url, title: &str, formats: Vec<Format>) -> MediaInfo 
         http_headers: Headers::new(),
         drm: false,
         is_live: false,
+        left_out: vec![],
     }
 }
 

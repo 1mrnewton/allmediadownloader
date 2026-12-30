@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use allmedia_extract::types::LeftOut;
 use allmedia_store::JobId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -49,6 +50,10 @@ pub(crate) struct JobMeta {
     /// again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) format: Option<FormatPick>,
+    /// The other videos of its page that could not be had
+    /// ([`crate::JobDetails::left_out`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) left_out: Vec<LeftOut>,
     /// The job's own format selector; without one the app's default counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) selector: Option<String>,
@@ -196,6 +201,7 @@ impl JobMeta {
             thumbnail: field(id, &mut map, "thumbnail"),
             duration_ms: field(id, &mut map, "duration_ms"),
             format: field(id, &mut map, "format"),
+            left_out: field(id, &mut map, "left_out").unwrap_or_default(),
             selector: field(id, &mut map, "selector"),
             failure: field(id, &mut map, "failure"),
             facts,
@@ -255,6 +261,7 @@ fn field<T: DeserializeOwned>(id: JobId, map: &mut Map<String, Value>, name: &st
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use allmedia_extract::types::LeftOutReason;
     use allmedia_torrent::InfoHash;
 
     use super::*;
@@ -280,6 +287,7 @@ mod tests {
                 ids: vec!["720".into()],
                 label: "720p mp4".into(),
             }),
+            left_out: vec![LeftOut::new("a", 1, LeftOutReason::Protected, "no")],
             selector: Some("b[height<=720]".into()),
             failure: Some(FailureKind::FormatGone),
             facts: FailureFacts {
