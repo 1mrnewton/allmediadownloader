@@ -4,11 +4,13 @@
 //! the fixtures' own samples, repeated many times over, written with
 //! Cutlass's writer. The run is stopped from the progress sink once it
 //! reports that a quarter of the work is done, so the stop always lands in
-//! the middle, wherever the machine is fast or slow.
+//! the middle, wherever the machine is fast or slow. That it stops there and
+//! then is seen by how much more it writes, and not by how long it takes.
 
 mod support;
 
 use std::{
+    fs::File,
     future::Future,
     path::{Path, PathBuf},
     pin::pin,
@@ -31,9 +33,11 @@ use support::{
 /// The share of the work after which a run is stopped.
 const STOP_AT: f32 = 0.25;
 
-/// How long a stop may take to come back. A stop is seen between two
-/// samples; this leaves room for a loaded machine.
-const PROMPT: Duration = Duration::from_secs(2);
+/// How much a run may still write after it was stopped. A stop is seen between
+/// two samples, so that is what it has in hand: the 256 KiB that it writes at a
+/// time, and the sample that it is at. What was left to write is many times
+/// more.
+const IN_HAND: u64 = 2 * 256 * 1024;
 
 /// How many times over the fixtures are repeated for the first try, and
 /// how often that is doubled when a run still finishes before it reports
@@ -55,11 +59,24 @@ fn large_merge(name: &str, times: u32) -> (PathBuf, MediaOp) {
     (dir, op)
 }
 
+/// The temporary file that a run in `dir` is writing to, unless it is done
+/// with it. Open, it can still be asked for its length after it was deleted.
+fn temporary(dir: &Path, inputs: &[&str]) -> Option<File> {
+    let mut names = support::listing(dir).into_iter();
+    let name = names.find(|name| name != "out.mp4" && !inputs.contains(&name.as_str()))?;
+    File::open(dir.join(name)).ok()
+}
+
+fn length(file: &File) -> u64 {
+    file.metadata().expect("the length of the file").len()
+}
+
 /// What a sink saw of a run.
 #[derive(Default)]
 struct Seen {
     reports: Vec<f32>,
-    stopped_at: Option<Instant>,
+    /// What had been written when it was stopped.
+    stopped: Option<(File, u64)>,
 }
 
 fn fraction(progress: Progress) -> f32 {
@@ -104,29 +121,33 @@ fn stops_and_leaves(first: u32, inputs: &[&str], make: impl Fn(u32) -> (PathBuf,
             let mut seen = seen.lock().expect("lock");
             let done = fraction(progress);
             seen.reports.push(done);
-            if done >= STOP_AT && seen.stopped_at.is_none() {
-                seen.stopped_at = Some(Instant::now());
+            if done >= STOP_AT
+                && seen.stopped.is_none()
+                && let Some(file) = temporary(&dir, inputs)
+            {
                 cancel.cancel();
+                let written = length(&file);
+                seen.stopped = Some((file, written));
             }
         };
         let result = support::block_on(CutlassBackend::new().run(op, &sink, cancel.clone()));
-        let returned = Instant::now();
         let seen = seen.into_inner().expect("lock");
 
-        let Some(stopped_at) = seen.stopped_at else {
-            // The machine was faster than the reports: try a larger input.
+        let (Err(error), Some((file, written))) = (&result, seen.stopped) else {
+            // The machine was faster than the reports, and all was written
+            // when the stop came: try a larger input.
             assert!(result.is_ok(), "{result:?}");
-            assert!(attempt < TRIES, "no run was slow enough to stop");
+            assert!(attempt < TRIES, "no run could be stopped");
             times *= 2;
             continue;
         };
-        let error = result.expect_err("a stopped run does not succeed");
         assert!(
             matches!(error, MediaError::Cancelled),
             "expected the cancelled error, got {error:?}"
         );
-        let took = returned.duration_since(stopped_at);
-        assert!(took < PROMPT, "the stop took {took:?}");
+        let more = length(&file) - written;
+        assert!(more <= IN_HAND, "{more} bytes more after {written}");
+        drop(file);
         // It was in the middle: a good part done, and not all of it.
         let last = seen.reports.last().copied().expect("a report");
         assert!((STOP_AT..1.0).contains(&last), "stopped at {last}");
@@ -145,16 +166,22 @@ impl Wake for Unpark {
     }
 }
 
-/// Waits until `dir` holds only the two inputs again.
-fn settles(dir: &Path) -> bool {
-    let deadline = Instant::now() + PROMPT;
-    while Instant::now() < deadline {
-        if support::listing(dir) == ["audio.m4a", "video.mp4"] {
+/// Waits until a run that was dropped is over, and says whether it was stopped:
+/// only the two inputs are left. Otherwise all was written before that, and the
+/// output is there too. A minute only ends a hang.
+fn was_stopped(dir: &Path) -> bool {
+    let hangs = Instant::now() + support::PATIENCE;
+    loop {
+        let left = support::listing(dir);
+        if left == ["audio.m4a", "video.mp4"] {
             return true;
         }
+        if left == ["audio.m4a", "out.mp4", "video.mp4"] {
+            return false;
+        }
+        assert!(Instant::now() < hangs, "left behind after 60 s: {left:?}");
         thread::sleep(Duration::from_millis(5));
     }
-    false
 }
 
 #[test]
@@ -162,35 +189,47 @@ fn dropping_the_run_in_the_middle_of_a_merge_leaves_nothing() {
     let mut times = FIRST_TIMES;
     for attempt in 1..=TRIES {
         let (dir, op) = large_merge("drop-merge", times);
+        let inputs = ["audio.m4a", "video.mp4"];
         let latest = Mutex::new(0.0f32);
         let sink = |progress: Progress| *latest.lock().expect("lock") = fraction(progress);
         let backend = CutlassBackend::new();
-        let finished = {
+        let dropped = {
             let waker = Waker::from(Arc::new(Unpark(thread::current())));
             let mut cx = Context::from_waker(&waker);
             let mut run = pin!(backend.run(op, &sink, CancelToken::new()));
             let deadline = Instant::now() + support::PATIENCE;
             loop {
                 if let Poll::Ready(result) = run.as_mut().poll(&mut cx) {
-                    break Some(result);
+                    break Err(result);
                 }
-                if *latest.lock().expect("lock") >= STOP_AT {
-                    // The temporary file is there while the run is.
-                    assert_eq!(support::listing(&dir).len(), 3);
-                    break None;
+                // The temporary file is there while the run is.
+                if *latest.lock().expect("lock") >= STOP_AT
+                    && let Some(file) = temporary(&dir, &inputs)
+                {
+                    break Ok(file);
                 }
                 assert!(Instant::now() < deadline, "the run did not get going");
                 thread::park_timeout(Duration::from_millis(50));
             }
             // The run is dropped here, unfinished.
         };
-        if let Some(result) = finished {
-            assert!(result.is_ok(), "{result:?}");
+        let written = match dropped {
+            Ok(file) => {
+                let written = length(&file);
+                was_stopped(&dir).then_some((file, written))
+            }
+            Err(result) => {
+                assert!(result.is_ok(), "{result:?}");
+                None
+            }
+        };
+        let Some((file, written)) = written else {
             assert!(attempt < TRIES, "no run was slow enough to drop");
             times *= 2;
             continue;
-        }
-        assert!(settles(&dir), "left behind: {:?}", support::listing(&dir));
+        };
+        let more = length(&file) - written;
+        assert!(more <= IN_HAND, "{more} bytes more after {written}");
         return;
     }
 }
