@@ -16,10 +16,14 @@
 //! nearly everywhere, but not in Apple's players. This is known only when the
 //! change comes, and the copy starts over for it.
 //!
+//! Zeros behind a set are filling and no part of it. Some writers leave one or
+//! two in one place and not in the other. They change nothing, so sets are
+//! compared and kept without them.
+//!
 //! It is the same for the pictures of a transport stream, see
 //! [`crate::ts`].
 
-use crate::ts::{Codec, Place};
+use crate::ts::{Codec, Place, without_filling};
 
 /// Bytes of the description before its lists, and where in them the size of a
 /// unit's length stands.
@@ -63,6 +67,8 @@ impl Settings {
                 let (len, after) = rest.split_at_checked(2)?;
                 let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
                 let (unit, after) = after.split_at_checked(len)?;
+                let is_set = SETS.contains(&(head[0] & 0x3F));
+                let unit = if is_set { without_filling(unit) } else { unit };
                 units.push(unit.to_vec());
                 rest = after;
             }
@@ -149,6 +155,7 @@ impl Settings {
 
     /// Sees to it that the description has a set.
     fn learn(&mut self, unit: &[u8]) -> Result<(), Changed> {
+        let unit = without_filling(unit);
         let kind = unit[0] >> 1 & 0x3F;
         let list = self.lists.iter().position(|(of, _)| of & 0x3F == kind);
         let units = list.map_or(&[][..], |list| &self.lists[list].1);
@@ -259,6 +266,36 @@ mod tests {
         let mut wanted = Settings::read(&whole, Place::Description).expect("read");
         wanted.lists.truncate(3);
         assert_eq!(settings.record(), wanted.record());
+    }
+
+    #[test]
+    fn zeros_behind_a_set_are_no_change() {
+        let [vps, sps, pps] = sets();
+        let filled = |unit: &[u8], zeros| [unit, &vec![0; zeros]].concat();
+        // In the description, among the pictures, and more in one of them.
+        for (described, among) in [(0, 1), (1, 0), (2, 1), (3, 3)] {
+            let mut wide = Settings::read(&record(), Place::Description).expect("read");
+            for (kind, units) in &mut wide.lists {
+                if SETS.contains(&(*kind & 0x3F)) {
+                    units[0] = filled(&units[0], described);
+                }
+            }
+            let mut settings = Settings::read(&wide.record(), Place::Description).expect("read");
+            let units = [&vps, &sps, &pps].map(|set| filled(set, among));
+            let mut picture = measured(4, &[&units[0], &units[1], &units[2], PICTURE]);
+            settings.tidy(&mut picture).expect("nothing changes");
+            assert_eq!(picture, measured(4, &[PICTURE]));
+            assert!(!settings.has_grown());
+            let clean = Settings::read(&record(), Place::Description).expect("read");
+            assert_eq!(settings.record(), clean.record());
+        }
+        // One that is added comes without them.
+        let mut bare = record()[..FIXED].to_vec();
+        bare[FIXED - 1] = 0;
+        let mut settings = Settings::read(&bare, Place::Description).expect("read");
+        let mut picture = measured(4, &[&filled(&pps, 2), PICTURE]);
+        settings.tidy(&mut picture).expect("nothing changes");
+        assert_eq!(settings.lists[0].1, [pps]);
     }
 
     #[test]
