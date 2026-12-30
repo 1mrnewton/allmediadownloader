@@ -193,8 +193,8 @@ async fn a_folder_that_was_deleted_before_a_download_stopped_for_another_reason(
             let mut s = Setup::new("lost-folder-early").await;
             let id = s.half_way(path).await;
             s.delete_folder();
-            if by_pause {
-                s.core.pause(id).await.unwrap();
+            // It can have noticed by itself, and failed before the pause.
+            if by_pause && s.core.pause(id).await.is_ok() {
                 wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
             } else {
                 s.links_die();

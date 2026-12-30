@@ -95,7 +95,7 @@ async fn public_video_and_gallery() {
         panic!("expected a playlist");
     };
     assert_eq!(list.entries.len(), 3);
-    let PlaylistEntry::Url { url } = &list.entries[0] else {
+    let PlaylistEntry::Url { url, .. } = &list.entries[0] else {
         panic!("expected a picture");
     };
     cx.get(url, &[]).await.expect("picture");

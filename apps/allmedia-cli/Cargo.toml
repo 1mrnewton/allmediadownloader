@@ -29,6 +29,8 @@ tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# What the folders of the sites look like, read from local pages.
+allmedia-extractors.workspace = true
 allmedia-testkit.workspace = true
 
 # A terminal of the test's own, to see what the tool draws on one. The standard

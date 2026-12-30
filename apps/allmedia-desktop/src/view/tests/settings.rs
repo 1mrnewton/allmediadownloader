@@ -7,7 +7,7 @@ use allmedia_core::{
     Format, FormatKind, Settings,
     settings::{AskQuality, Change, Field, Limit, Quality, Slot, ThemeChoice as Theming, Time},
 };
-use gpui::{KeyUpEvent, Keystroke, Task};
+use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
 use tokio::sync::oneshot;
 
 use super::{
@@ -21,6 +21,7 @@ use crate::{
     settings_window::{self, Setup},
     sheet::FormatSheet,
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
+    title_bar::tests::take_notes,
 };
 
 /// The app: both windows, and what the system would do for them.
@@ -475,10 +476,12 @@ impl Desk<'_> {
         let mut pane = self.open_at(row);
         match row {
             Row::Theme => {
+                let looks = self.screen.cx.update(|_, cx| take_notes(cx));
                 pane.keys("tab right");
                 self.until_set("the theme", |now| now.theme == Theming::Light);
                 let theme = self.screen.cx.update(|_, cx| *cx.global::<Theme>());
                 assert!(theme == Theme::light());
+                assert_eq!(*looks.borrow(), [Some(WindowAppearance::Light)]);
             }
             Row::ReduceMotion => {
                 assert!(!self.screen.cx.update(|_, cx| cx.global::<ReduceMotion>().0));

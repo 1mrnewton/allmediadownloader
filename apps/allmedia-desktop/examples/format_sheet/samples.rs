@@ -336,9 +336,9 @@ fn playlist_partly() -> Offer {
         info.formats.clear();
     }
     // Known by its link alone.
-    list.entries[4] = PlaylistEntry::Url {
-        url: url("https://recordings.archive.conference.example.com/2026/keynotes/closing.html"),
-    };
+    list.entries[4] = PlaylistEntry::link(url(
+        "https://recordings.archive.conference.example.com/2026/keynotes/closing.html",
+    ));
     let whys = [
         LeftOutReason::Protected,
         LeftOutReason::NoAnswer,
@@ -368,7 +368,7 @@ fn files() -> Offer {
         "https://onedrive.live.com/?cid=0123456789ABCDEF&id=0123456789ABCDEF%21s0000000000000002&redeem=aHR0",
         "https://onedrive.live.com/?cid=0123456789ABCDEF&id=0123456789ABCDEF%21s0000000000000003&redeem=aHR0",
     ];
-    let entries = links.map(|link| PlaylistEntry::Url { url: url(link) });
+    let entries = links.map(|link| PlaylistEntry::link(url(link)));
     list.entries = entries.to_vec();
     let answers = Answers {
         presets: &[],

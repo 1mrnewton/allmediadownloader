@@ -215,7 +215,7 @@ async fn links_straight_to_a_manifest() {
 
 #[tokio::test]
 async fn only_a_network_fault_leaves_a_stream_as_it_was_found() {
-    let page = r#"<video src="/gone.m3u8"><source src="/junk.m3u8"><source src="/junk.mpd">
+    let page = r#"<video src="/down.m3u8"><source src="/junk.m3u8"><source src="/junk.mpd">
                   <source src="/broken.mpd"><source src="/master.m3u8"></video>"#;
     let junk = || {
         vec![
@@ -225,11 +225,12 @@ async fn only_a_network_fault_leaves_a_stream_as_it_was_found() {
         ]
     };
     let mut pages = junk();
+    pages.push(Page::new("/down.m3u8", HLS, "").with_status(503));
     pages.push(Page::new("/master.m3u8", HLS, master(""))); // its variants are gone
     let server = site(page, pages).await;
     let info = extract(&cx(), &server, "/watch").await.expect("offered");
     let paths: Vec<_> = info.formats.iter().map(|f| f.url.path()).collect();
-    assert_eq!(paths, ["/high/index.m3u8", "/low/index.m3u8", "/gone.m3u8"]);
+    assert_eq!(paths, ["/high/index.m3u8", "/low/index.m3u8", "/down.m3u8"]);
     assert_eq!(info.formats[2].id, "html-0", "the one the page names first");
 
     // Links straight to what only claims to be a manifest.
@@ -296,7 +297,7 @@ async fn whole(server: &PageServer) -> Playlist {
 fn videos(list: Playlist) -> Vec<MediaInfo> {
     let media = |entry| match entry {
         PlaylistEntry::Media(info) => *info,
-        PlaylistEntry::Url { url } => panic!("expected media, got {url}"),
+        PlaylistEntry::Url { url, .. } => panic!("expected media, got {url}"),
     };
     list.entries.into_iter().map(media).collect()
 }

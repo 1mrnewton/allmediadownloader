@@ -19,16 +19,58 @@ const NO_FTP: &str = "FTP links can’t be downloaded yet.";
 const NOT_ADDED: &str = "The app couldn’t add this link.";
 const DAMAGED_LINK: &str = "This link has a mistake in it. Copy it again.";
 
-/// Why the core did not take a text for a link. It has one error for all of
-/// them, so the way the text begins has to tell.
-pub(crate) fn reason(text: &str) -> &'static str {
-    match known_scheme(text) {
-        "magnet" => NO_MAGNETS,
-        "ftp" | "ftps" | "sftp" => NO_FTP,
-        // It begins as a link does and goes wrong after that.
-        "http" | "https" => DAMAGED_LINK,
-        _ => NOT_A_LINK,
+/// What is wrong with a text that the core did not take for a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    NoLink,
+    Magnet,
+    Ftp,
+    Damaged,
+}
+
+impl Fault {
+    /// The core has one error for all of them, so the way the text begins has
+    /// to tell.
+    fn of(text: &str) -> Self {
+        match known_scheme(text) {
+            "magnet" => Self::Magnet,
+            "ftp" | "ftps" | "sftp" => Self::Ftp,
+            // It begins as a link does and goes wrong after that.
+            "http" | "https" => Self::Damaged,
+            _ => Self::NoLink,
+        }
     }
+
+    /// Of one link, and of several with the same fault.
+    fn said(self) -> &'static str {
+        match self {
+            Self::NoLink => NOT_A_LINK,
+            Self::Magnet => NO_MAGNETS,
+            Self::Ftp => NO_FTP,
+            Self::Damaged => DAMAGED_LINK,
+        }
+    }
+
+    /// Of so many among others, which have another fault.
+    fn said_of_some(self, count: usize) -> String {
+        let one = count == 1;
+        let said = match self {
+            Self::NoLink if one => "isn’t a link",
+            Self::NoLink => "aren’t links",
+            Self::Magnet if one => "is a magnet link, which can’t be downloaded yet",
+            Self::Magnet => "are magnet links, which can’t be downloaded yet",
+            Self::Ftp if one => "is an FTP link, which can’t be downloaded yet",
+            Self::Ftp => "are FTP links, which can’t be downloaded yet",
+            Self::Damaged if one => "has a mistake in it",
+            Self::Damaged => "have a mistake in them",
+        };
+        format!("{} of them {said}.", format::count(count))
+    }
+}
+
+/// Why the core did not take a text for a link.
+pub(crate) fn reason(text: &str) -> &'static str {
+    Fault::of(text).said()
 }
 
 /// Why the core has not added one of several links, for the process it came
@@ -92,8 +134,7 @@ impl Refused {
         })
     }
 
-    /// The same with `left_out` links more that never got here. The reason of
-    /// the others comes first: there is more to say of them.
+    /// The same with `left_out` links more that never got here.
     pub(crate) fn and_left_out(refused: Option<Self>, left_out: usize, of: usize) -> Option<Self> {
         let refused = refused.or_else(|| {
             (left_out > 0).then(|| Self {
@@ -122,22 +163,40 @@ impl Refused {
         self.count() == self.of
     }
 
-    /// Why the first one was not added, if that is for its own fault.
-    pub(crate) fn fault(&self) -> Option<&'static str> {
-        let first = || self.texts.first().map_or(DAMAGED_LINK, |text| reason(text));
-        is_about_the_link(&self.why).then(first)
+    /// The fault that most of the links have, and how many have it. Of two that
+    /// are as frequent it is the one that came first. `None` if the links are
+    /// not to blame.
+    fn most_frequent(&self) -> Option<(Fault, usize)> {
+        if !is_about_the_link(&self.why) {
+            return None;
+        }
+        let of_texts = self.texts.iter().map(|text| (Fault::of(text), 1));
+        let mut faults: Vec<(Fault, usize)> = Vec::new();
+        for (fault, more) in of_texts.chain([(Fault::Damaged, self.left_out)]) {
+            match faults.iter_mut().find(|(known, _)| *known == fault) {
+                Some((_, count)) => *count += more,
+                None => faults.push((fault, more)),
+            }
+        }
+        // Of several with the greatest number this gives the last.
+        faults.into_iter().rev().max_by_key(|(_, count)| *count)
     }
 
-    /// One reason for all of them.
+    /// One reason for all of them, or the most frequent one and how many it
+    /// holds for. What this file has as one sentence is borrowed.
     pub(crate) fn reason(&self) -> Cow<'static, str> {
-        self.fault()
-            .map_or_else(|| Cow::Owned(error_text(&self.why)), Cow::Borrowed)
+        match self.most_frequent() {
+            None => error_text(&self.why).into(),
+            Some((fault, count)) if count == self.count() => fault.said().into(),
+            Some((fault, count)) => fault.said_of_some(count).into(),
+        }
     }
 
-    /// Under the link field, which keeps them. `None` if nothing is wrong with
-    /// what was typed.
+    /// Under the link field, which keeps them: why the first one was not
+    /// added. `None` if nothing is wrong with what was typed.
     pub(crate) fn in_field(&self) -> Option<String> {
-        let fault = self.fault()?;
+        let first = self.texts.first()?;
+        let fault = is_about_the_link(&self.why).then(|| reason(first))?;
         Some(match self.texts.len() {
             1 => fault.to_owned(),
             count => format!("{}. {fault}", not_added(count, count)),
@@ -226,30 +285,23 @@ mod tests {
         );
     }
 
-    /// The reason is that of the first.
     #[test]
     fn refused_links_are_counted_and_not_repeated() {
-        for (texts, of, count, first) in [
+        for (texts, of, count, why) in [
             (&["hunter2"][..], 1, "The link wasn’t added.", NOT_A_LINK),
-            (&["hunter2", FTP], 2, "2 links weren’t added.", NOT_A_LINK),
+            (&["hunter2", "bob"], 2, "2 links weren’t added.", NOT_A_LINK),
             (&[MAGNET], 3, "1 of 3 links wasn’t added.", NO_MAGNETS),
             (&[FTP, FTP], 3, "2 of 3 links weren’t added.", NO_FTP),
             (&[DAMAGED], 1, "The link wasn’t added.", DAMAGED_LINK),
-            (
-                &[DAMAGED, MAGNET, "hunter2"],
-                1204,
-                "3 of 1,204 links weren’t added.",
-                DAMAGED_LINK,
-            ),
         ] {
             let refused = refused(texts, of);
             let toast = refused.toast();
-            assert_eq!(toast, format!("{count} {first}"));
+            assert_eq!(toast, format!("{count} {why}"));
             check(&toast);
             // The field has only these, so it does not count the others.
             let field = match texts.len() {
-                1 => first.to_owned(),
-                n => format!("{n} links weren’t added. {first}"),
+                1 => why.to_owned(),
+                n => format!("{n} links weren’t added. {why}"),
             };
             assert_eq!(refused.in_field(), Some(field));
             for text in [toast, refused.in_field().unwrap()] {
@@ -257,6 +309,73 @@ mod tests {
             }
         }
         assert!(Refused::new(Vec::new(), 3).is_none());
+    }
+
+    #[test]
+    fn of_different_reasons_the_most_frequent_one_is_named() {
+        for (texts, of, count, why) in [
+            (
+                &[MAGNET, "hunter2", MAGNET, "bob", "hunter4"][..],
+                5,
+                "5 links weren’t added.",
+                "3 of them aren’t links.",
+            ),
+            (
+                &["hunter2", DAMAGED, DAMAGED],
+                9,
+                "3 of 9 links weren’t added.",
+                "2 of them have a mistake in them.",
+            ),
+            (
+                &[MAGNET, MAGNET, FTP],
+                3,
+                "3 links weren’t added.",
+                "2 of them are magnet links, which can’t be downloaded yet.",
+            ),
+            (
+                &[MAGNET, FTP, FTP],
+                1204,
+                "3 of 1,204 links weren’t added.",
+                "2 of them are FTP links, which can’t be downloaded yet.",
+            ),
+            // As frequent: the first one.
+            (
+                &["hunter2", FTP],
+                2,
+                "2 links weren’t added.",
+                "1 of them isn’t a link.",
+            ),
+            (
+                &[FTP, "hunter2"],
+                2,
+                "2 links weren’t added.",
+                "1 of them is an FTP link, which can’t be downloaded yet.",
+            ),
+            (
+                &[MAGNET, FTP],
+                2,
+                "2 links weren’t added.",
+                "1 of them is a magnet link, which can’t be downloaded yet.",
+            ),
+            (
+                &[DAMAGED, MAGNET, "hunter2"],
+                3,
+                "3 links weren’t added.",
+                "1 of them has a mistake in it.",
+            ),
+        ] {
+            let refused = refused(texts, of);
+            let toast = refused.toast();
+            assert_eq!(toast, format!("{count} {why}"));
+            check(&toast);
+            assert!(!toast.contains("hunter2") && !toast.contains("bob"));
+            // The field has the links themselves, the first one first.
+            let field = format!("{} links weren’t added. {}", texts.len(), reason(texts[0]));
+            assert_eq!(refused.in_field(), Some(field));
+        }
+        // The longest there will be.
+        let many = [vec![MAGNET; 1200], vec![FTP; 4]].concat();
+        check(&refused(&many, 1205).toast());
     }
 
     #[test]
@@ -283,7 +402,12 @@ mod tests {
         );
         assert_eq!(
             with(&[MAGNET], 1, 3).toast(),
-            format!("2 of 3 links weren’t added. {NO_MAGNETS}")
+            "2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."
+        );
+        // They were damaged, and count with those that are.
+        assert_eq!(
+            with(&[MAGNET, DAMAGED], 2, 4).toast(),
+            "4 links weren’t added. 3 of them have a mistake in them."
         );
         assert!(Refused::and_left_out(None, 0, 3).is_none());
     }
@@ -301,7 +425,7 @@ mod tests {
             "2 links weren’t added. The app is closing, so the list can’t be changed."
         );
         // Nothing is wrong with what the field holds.
-        assert_eq!((refused.fault(), refused.in_field()), (None, None));
+        assert_eq!(refused.in_field(), None);
     }
 
     /// The words of a text: its runs of letters and digits.

@@ -23,7 +23,10 @@ use allmedia_media::{
 };
 use allmedia_media_cutlass::CutlassBackend;
 
-use support::{aac, h264};
+use support::{
+    aac, h264,
+    ts::{self, Pieces},
+};
 
 /// The share of the work after which a run is stopped.
 const STOP_AT: f32 = 0.25;
@@ -66,11 +69,35 @@ fn fraction(progress: Progress) -> f32 {
     }
 }
 
+/// A join of a transport stream, its three pieces `times` over, in a new
+/// folder. The clock starts again with every round.
+fn long_join(name: &str, times: u32) -> (PathBuf, MediaOp) {
+    let dir = support::scratch(name);
+    let three = Pieces::of("h264").write(&dir);
+    let segments = (0..times).flat_map(|_| three.clone()).collect();
+    let op = ts::join(segments, &dir, Container::Mp4);
+    (dir, op)
+}
+
 #[test]
 fn a_cancel_in_the_middle_of_a_merge_stops_it_and_leaves_nothing() {
-    let mut times = FIRST_TIMES;
+    stops_and_leaves(FIRST_TIMES, &["audio.m4a", "video.mp4"], |times| {
+        large_merge("cancel-merge", times)
+    });
+}
+
+#[test]
+fn a_cancel_in_the_middle_of_a_transport_stream_stops_it_and_leaves_nothing() {
+    stops_and_leaves(2000, &["piece-0.ts", "piece-1.ts", "piece-2.ts"], |times| {
+        long_join("cancel-ts", times)
+    });
+}
+
+/// Cancels a run once it is a quarter done. `make` makes one of a size.
+fn stops_and_leaves(first: u32, inputs: &[&str], make: impl Fn(u32) -> (PathBuf, MediaOp)) {
+    let mut times = first;
     for attempt in 1..=TRIES {
-        let (dir, op) = large_merge("cancel-merge", times);
+        let (dir, op) = make(times);
         let cancel = CancelToken::new();
         let seen = Mutex::new(Seen::default());
         let sink = |progress: Progress| {
@@ -104,7 +131,7 @@ fn a_cancel_in_the_middle_of_a_merge_stops_it_and_leaves_nothing() {
         let last = seen.reports.last().copied().expect("a report");
         assert!((STOP_AT..1.0).contains(&last), "stopped at {last}");
         // Neither the output nor the temporary file is left.
-        assert_eq!(support::listing(&dir), ["audio.m4a", "video.mp4"]);
+        assert_eq!(support::listing(&dir), inputs);
         return;
     }
 }

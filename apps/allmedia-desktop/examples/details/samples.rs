@@ -4,11 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     details::{
-        Details, DiskRange, Download, File, LogLine, Peer, Sample as Speed, Several, State,
-        Torrent, Tracker, TrackerStatus,
+        Details, DiskRange, Download, File, LogLine, Peer, Several, State, Torrent, Tracker,
+        TrackerStatus,
     },
     theme::SPEED_SAMPLES_GRAPH,
-    ui::Work,
+    ui::{Sample as Speed, Work},
 };
 
 const KB: u64 = 1024;
@@ -146,7 +146,7 @@ fn speeds(count: usize, of: fn(u64) -> Speed) -> crate::details::Speeds {
 
 fn line(ago: i64, text: &str) -> LogLine {
     LogLine {
-        at: now() - ago * 1000,
+        at: Some(now() - ago * 1000),
         text: text.to_owned().into(),
         is_error: false,
     }

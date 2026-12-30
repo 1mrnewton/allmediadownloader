@@ -45,6 +45,7 @@ mod settings {
     #[path = "../../src/settings/overlay.rs"]
     pub(crate) mod overlay;
 }
+#[allow(dead_code)]
 #[path = "../src/theme.rs"]
 mod theme;
 // The example draws with less of these than the window does.

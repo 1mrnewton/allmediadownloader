@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
-    types::FileInfo,
+    types::{FileInfo, PlaylistEntry},
     util::{name_from_disposition, query_value},
 };
 
@@ -18,6 +18,7 @@ const FOLDER_URL: &str = "https://drive.google.com/embeddedfolderview";
 /// The class of the element around that list, which an empty folder has too.
 const FOLDER_LIST: &str = "flip-entries";
 const FOLDER_ENTRY: &str = "flip-entry";
+const FOLDER_ENTRY_NAME: &str = "flip-entry-title";
 /// What a folder's page ends with, if all of it arrived.
 const FOLDER_END: &str = "</html>";
 const FORM_ID: &str = "download-form";
@@ -366,6 +367,7 @@ fn from_folder_page(page: &str, patches: &PatchSet) -> Result<Contents<Shared>, 
         // The last one may have lost its link, or a part of it.
         entries.pop();
     }
+    let name_class = patches.str(ID, "folder_entry_name", FOLDER_ENTRY_NAME);
     for entry in entries {
         let link = html::tags(entry, "a")
             .first()
@@ -376,7 +378,10 @@ fn from_folder_page(page: &str, patches: &PatchSet) -> Result<Contents<Shared>, 
                 found.cut = true;
                 break;
             }
-            Some(Link::File(_) | Link::Either(_)) => found.files.push(link),
+            Some(Link::File(_) | Link::Either(_)) => {
+                let name = text_of(entry, name_class, "</div>");
+                found.files.push(PlaylistEntry::titled(link, name));
+            }
             Some(Link::Folder(folder)) => found.folders.push(folder),
             None => found.others += 1,
         }
@@ -570,12 +575,22 @@ mod tests {
         let none = PatchSet::new();
         let found = from_folder_page(FOLDER, &none).expect("folder");
         assert_eq!(found.name.as_deref(), Some("Field notes & maps"));
-        let files: Vec<&str> = found.files.iter().map(Url::as_str).collect();
+        let entry = |link: &str, name: &str| {
+            let link = format!("https://drive.google.com/file/d/{link}");
+            PlaylistEntry::titled(url(&link), Some(name.into()))
+        };
         assert_eq!(
-            files,
+            found.files,
             [
-                "https://drive.google.com/file/d/1SampleSampleSampleSampleSample001/view?usp=drive_web",
-                "https://drive.google.com/file/d/1SampleSampleSampleSampleSample002/view?usp=drive_web&resourcekey=0-SampleKey",
+                entry(
+                    "1SampleSampleSampleSampleSample001/view?usp=drive_web",
+                    "notes.txt"
+                ),
+                entry(
+                    "1SampleSampleSampleSampleSample002/view\
+                     ?usp=drive_web&resourcekey=0-SampleKey",
+                    "map <old>.png"
+                ),
             ]
         );
         let folders: Vec<&str> = found.folders.iter().map(|f| f.id.as_str()).collect();
@@ -625,5 +640,16 @@ mod tests {
         patches.set(ID, "folder_entry", "tile-entry".into());
         let found = from_folder_page(&renamed, &patches).expect("patched");
         assert_eq!(found.files.len(), 2);
+        // The names are worth less than the list.
+        let named = |found: &Contents<Shared>| {
+            let files = found.files.iter();
+            files
+                .filter(|file| matches!(file, PlaylistEntry::Url { title: Some(_), .. }))
+                .count()
+        };
+        assert_eq!(named(&found), 0);
+        patches.set(ID, "folder_entry_name", "tile-entry-title".into());
+        let found = from_folder_page(&renamed, &patches).expect("patched");
+        assert_eq!(named(&found), 2);
     }
 }

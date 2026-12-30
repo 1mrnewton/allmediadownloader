@@ -21,11 +21,13 @@ use cutlass_isobmff::{Error, MAX_METADATA_BYTES};
 
 use crate::{fault, files::Pieces, job::Control};
 
-/// The decode time of a track's first sample in a file.
+/// When a track's first sample in a file is decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Head {
     /// The time the file states, in the track's ticks.
     At(i64),
+    /// That, and when the sample is shown.
+    Shown { decode: i64, show: i64 },
     /// None is stated: it follows on from the track's last sample.
     FollowsOn,
 }

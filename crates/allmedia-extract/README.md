@@ -29,7 +29,9 @@ media files behind it.
   Several videos on a page are a playlist with an entry for each. Several
   files of one video are its formats, worst to best: by the sound, sizes and
   codecs the page states for them, or else the first one named is the best.
-  Between equals the selector prefers MP4, wherever it stands. A reply that the
+  Between equals the selector prefers MP4, wherever it stands. The one that
+  would be downloaded is looked at, and when it is gone (404, 410, no such
+  server) the next takes its place. A reply that the
   server marks as an attachment is a file to save, even if it is HTML, and a
   link that ends like a file but brings a page is asked for once more as a
   file.

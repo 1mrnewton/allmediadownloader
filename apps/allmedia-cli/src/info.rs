@@ -316,7 +316,9 @@ fn playlist(url: &Url, list: &Playlist) -> String {
     for (n, entry) in (1..).zip(&list.entries) {
         let (title, link) = match entry {
             PlaylistEntry::Media(m) => (ui::one_line(&m.title), &m.webpage_url),
-            PlaylistEntry::Url { url } => (String::new(), url),
+            PlaylistEntry::Url { url, title, .. } => {
+                (title.as_deref().map(ui::one_line).unwrap_or_default(), url)
+            }
         };
         let link = of_site(link, url);
         let gap = if title.is_empty() { "" } else { "  " };
@@ -377,12 +379,15 @@ fn plain_file(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use std::sync::Arc;
+
     use allmedia_core::{FailureFacts, FailureKind, LeftOut, LeftOutReason};
     use allmedia_extract::{
-        BoxFuture, ExtractError, Extraction, Extractor,
+        BoxFuture, ExtractError, Extraction, Extractor, PatchSet,
         util::{new_format, new_media},
     };
-    use allmedia_testkit::{Page, ServerConfig, serve, serve_pages_logged};
+    use allmedia_net::NetConfig;
+    use allmedia_testkit::{Page, ServerConfig, serve, serve_pages, serve_pages_logged};
 
     use super::*;
 
@@ -661,27 +666,28 @@ site:        test
             webpage_url: url("https://x.test/p"),
             entries: vec![
                 PlaylistEntry::Media(Box::new(titled)),
-                PlaylistEntry::Url {
-                    url: url("https://u:p@x.test/2?page=1"),
-                },
+                PlaylistEntry::link(url("https://u:p@x.test/2?page=1")),
+                PlaylistEntry::titled(
+                    url("https://u:p@x.test/3?key=1"),
+                    Some("Übung 1 &\n\u{1b}[31m2.txt".into()),
+                ),
             ],
             left_out: vec![],
         };
         let given = url("https://x.test/p");
         assert_eq!(
             playlist(&given, &list),
-            "playlist:    p\nsite:        test\nentries:     2\n\n  \
+            "playlist:    p\nsite:        test\nentries:     3\n\n  \
              1  First of two  https://x.test/watch\n  \
-             2  https://x.test/2?page=1\n\n\
+             2  https://x.test/2?page=1\n  \
+             3  Übung 1 & [31m2.txt  https://x.test/3?…\n\n\
              `amd get <link> --items 1,3-5` downloads the ones you name, `--items all` all.\n"
         );
 
         // Each has a line, or nobody could name it.
         list.title = Some("Many".into());
         list.entries = (1..=23)
-            .map(|n| PlaylistEntry::Url {
-                url: url(&format!("https://x.test/{n}")),
-            })
+            .map(|n| PlaylistEntry::link(url(&format!("https://x.test/{n}"))))
             .collect();
         let why = (LeftOutReason::Protected, "DRM");
         list.left_out.push(LeftOut::new("x", 3, why.0, why.1));
@@ -695,6 +701,83 @@ site:        test
         list.entries.clear();
         list.left_out.clear();
         assert!(playlist(&given, &list).ends_with("entries:     0\n\n"));
+    }
+
+    /// The pages are those of the services, trimmed. Their links have an id
+    /// where a file has its name.
+    #[tokio::test]
+    async fn the_files_of_a_shared_folder_have_their_names() {
+        macro_rules! fixture {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../../../crates/allmedia-extractors/tests/fixtures/",
+                    $name
+                ))
+            };
+        }
+        const JSON: &str = "application/json";
+        const HTML: &str = "text/html; charset=utf-8";
+        const TOP: &str = "1SampleSampleSampleSampleSampleTop";
+        const SUB: &str = "1SampleSampleSampleSampleSampleSub";
+        const IN_DRIVE: &str = "/drives/0123456789ABCDEF/items/0123456789ABCDEF!";
+        const ASKED: &str = "children?%24top=1000&%24select=id%2Cname%2Cfile%2Cfolder%2C\
+                             package%2CremoteItem";
+        let base = serve_pages(vec![
+            Page::new(
+                &format!("/folder?id={TOP}"),
+                HTML,
+                fixture!("gdrive-folder.html"),
+            ),
+            Page::new(
+                &format!("/folder?id={SUB}"),
+                HTML,
+                fixture!("gdrive-folder-empty.html"),
+            ),
+            Page::new(
+                "/token",
+                JSON,
+                r#"{"authScheme": "badger", "token": "invented"}"#,
+            ),
+            Page::new(
+                "/shares/u!aHR0cHM6Ly8xZHJ2Lm1zL3UvcyFhYmM/driveItem",
+                JSON,
+                fixture!("onedrive-folder.json"),
+            ),
+            Page::new(
+                &format!("{IN_DRIVE}105/{ASKED}"),
+                JSON,
+                fixture!("onedrive-folder-list.json"),
+            ),
+            Page::new(
+                &format!("{IN_DRIVE}s00000000000000000000000000000001/{ASKED}"),
+                JSON,
+                r#"{"value": []}"#,
+            ),
+        ])
+        .await;
+        let mut patches = PatchSet::new();
+        patches.set("gdrive", "folder_url", format!("{base}/folder").into());
+        patches.set("onedrive", "token_url", format!("{base}/token").into());
+        patches.set("onedrive", "api_base", base.into());
+        let cx = ExtractCx::new(Net::new(&NetConfig::default()).unwrap())
+            .with_patches(Arc::new(patches));
+
+        let registry = allmedia_extractors::registry();
+        let drive = format!("https://drive.google.com/drive/folders/{TOP}");
+        for (link, names) in [
+            (&*drive, ["notes.txt", "map <old>.png"]),
+            ("https://1drv.ms/u/s!abc", ["Übung 1 & 2.txt", "map.txt"]),
+        ] {
+            let found = registry.extract(&cx, &url(link)).await.unwrap();
+            let Extraction::Playlist(list) = found else {
+                panic!("expected a list: {link}");
+            };
+            let text = playlist(&url(link), &list);
+            for (n, name) in (1..).zip(names) {
+                let row = format!("\n  {n}  {name}  https://");
+                assert!(text.contains(&row), "{text}");
+            }
+        }
     }
 
     /// A site that shares a file and a folder. The links to the files have a
@@ -725,7 +808,7 @@ site:        test
                     let file = FileInfo::new("share", "a.zip", file("a"), link.clone());
                     return Ok(Extraction::File(Box::new(file)));
                 }
-                let entries = ["a", "b"].map(|name| PlaylistEntry::Url { url: file(name) });
+                let entries = ["a", "b"].map(|name| PlaylistEntry::link(file(name)));
                 Ok(Extraction::Playlist(Playlist {
                     extractor: "share".into(),
                     id: "folder".into(),

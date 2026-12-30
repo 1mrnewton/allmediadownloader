@@ -143,11 +143,11 @@ end in wrong bytes on disk. This is every refusal of `parse`. Each is a
   then not listed beside it. The same goes for a template with one segment. In
   a longer template such a segment is an error in the list.)
 - **`SegmentTemplate`**: no `media`; a placeholder that is not known, has no
-  partner `$`, or a format other than `%0Nd`; `$RepresentationID$` or
-  `$Bandwidth$` where the representation has none; `$Number$` or `$Time$` in
-  `initialization`; the same link for several segments, or links that differ
-  only after a `#`; `$Time$` with no times, or with a fixed duration and a
-  `presentationTimeOffset`.
+  partner `$`, or a format other than `%0Nd` with 32 digits at most;
+  `$RepresentationID$` or `$Bandwidth$` where the representation has none;
+  `$Number$` or `$Time$` in `initialization`; the same link for several
+  segments, or links that differ only after a `#`; `$Time$` with no times, or
+  with a fixed duration and a `presentationTimeOffset`.
 - **`SegmentTimeline`**: an `S` without `d`; a `t`, `d`, `r` or `n` that is
   not a whole number; a `d` of 0 that repeats; a negative `r` when the next
   `S` has no `t` or does not start later.

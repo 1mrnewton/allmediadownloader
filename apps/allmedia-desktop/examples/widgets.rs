@@ -41,6 +41,7 @@ mod input;
 mod paths;
 #[path = "widgets/scrolling.rs"]
 mod scrolling;
+#[allow(dead_code)]
 #[path = "../src/theme.rs"]
 mod theme;
 // The gallery shows the controls, not everything the window draws with.
@@ -685,8 +686,8 @@ impl Render for Gallery {
                     .child(self.more("corner", Spot::Corner, cx)),
             )
             .children(at_pointer)
-            .child(self.toasts.clone())
             .children(self.dialog.as_ref().map(|(dialog, _)| dialog.clone()))
+            .child(self.toasts.clone())
     }
 }
 

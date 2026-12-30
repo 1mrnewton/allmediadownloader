@@ -11,6 +11,7 @@ mod dialog;
 mod field;
 mod fitted;
 mod focus;
+mod graph;
 mod highlight;
 mod icon;
 mod menu;
@@ -26,7 +27,7 @@ mod toast;
 mod tooltip;
 
 pub(crate) use {
-    badge::{TagKind, count, tag},
+    badge::{TagKind, count, state_dot, tag},
     banner::{Banner, BannerKind},
     bar::{
         BarFill, BarRange, RangeTip, Work, details_bar, details_working_bar, mark_bar, segment_bar,
@@ -36,11 +37,12 @@ pub(crate) use {
     choice::{Check, Checkbox, Segmented, check_box, radio},
     dialog::{Dialog, DialogEvent, DialogText},
     field::{Field, FieldEvent, FieldLook, path_field},
-    fitted::{fitted_line, path_line},
+    fitted::{Fitted, fitted_line, path_line},
     focus::{
         DIALOG, FocusBack, MENU, cycle_focus, focus_keeper, focus_keeper_in, in_menu,
         is_keyboard_nav, is_press, keyboard_root, shows_ring, tab_direction,
     },
+    graph::{GraphScale, Sample, ago_at, place_of, speed_graph},
     highlight::{Typed, named_item, next_item, typed_letter},
     icon::{icon, mark},
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
@@ -50,11 +52,11 @@ pub(crate) use {
     scrollbar::Scrollbar,
     section::section,
     select::{Select, Selected},
-    surface::{floating, panel},
+    surface::{closing_cover, fade_out, floating, panel},
     toast::{Toast, ToastKind, Toasts},
     tooltip::{TooltipExt, cut_text},
 };
 
-// Only the gallery (`examples/widgets.rs`) shows these so far.
+// Only the gallery (`examples/widgets.rs`) shows this so far.
 #[allow(unused_imports)]
-pub(crate) use {badge::state_dot, choice::RadioGroup};
+pub(crate) use choice::RadioGroup;

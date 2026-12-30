@@ -97,7 +97,7 @@ async fn public_video_its_file_and_a_picture_post() {
     assert_eq!(list.id, "861627479294746624");
     assert_eq!(list.entries.len(), 4);
     for entry in &list.entries {
-        let PlaylistEntry::Url { url } = entry else {
+        let PlaylistEntry::Url { url, .. } = entry else {
             panic!("expected a link, got {entry:?}");
         };
         assert_eq!(url.host_str(), Some("pbs.twimg.com"));

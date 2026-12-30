@@ -264,10 +264,9 @@ async fn a_linked_stream_of_only_pictures_or_only_sound_is_taken_as_it_is() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_pair_goes_on_after_a_restart() {
-    // With more, one that is done takes over a piece of what another has
-    // asked for already.
-    let one = |cfg: &mut CoreConfig| cfg.connections = Some(1);
-    let mut s = Setup::new("parts-resume", one).await;
+    // One for the picture, which is held, and one for the sound beside it.
+    let two = |cfg: &mut CoreConfig| cfg.connections = Some(2);
+    let mut s = Setup::new("parts-resume", two).await;
     let id = s.half_way().await;
     s.core.pause(id).await.unwrap();
     let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
@@ -288,17 +287,25 @@ async fn a_paused_pair_goes_on_after_a_restart() {
     s.core.resume(id).await.unwrap();
     s.is_all_there_is(id, &joined()).await;
 
-    // The sound was complete, and of the video only the rest came.
+    // The sound was complete, and nothing was asked for again of what was
+    // there of the video. How it came is not said: the picture has both
+    // connections if the sound was there before it began.
     assert_eq!(s.requests_to(SOUND), sound_before);
-    let had = paused.downloaded - sound as u64;
-    let rest = LONG as u64 - had;
-    assert_eq!(
-        ranges_since(&s.server, from),
-        [format!("bytes={had}-{}", LONG - 1)]
-    );
-    // One byte more: the probe.
+    let had = paused.details.ranges.expect("what is there");
+    let asked = ranges_since(&s.server, from);
+    let first = |range: &String| {
+        let (first, _) = range.strip_prefix("bytes=")?.split_once('-')?;
+        first.parse::<u64>().ok()
+    };
+    assert!(!asked.is_empty());
+    for range in &asked {
+        let first = first(range).unwrap();
+        let is_there = had.iter().any(|h| (h.start..h.end).contains(&first));
+        assert!(!is_there, "{range} of {had:?}");
+    }
+    let rest = LONG as u64 - (paused.downloaded - sound as u64);
     let served = s.server.state.bytes_served_on(VIDEO) - video_before;
-    assert!((rest..=rest + 1).contains(&served), "{served} of {rest}");
+    assert!(served >= rest, "{served} of {rest}");
     s.core.shutdown().await.unwrap();
 }
 
@@ -754,6 +761,41 @@ async fn a_stream_without_a_description_is_what_its_pieces_say() {
     assert_eq!(s.files(), ["Sunset.m4a", "Sunset.mp3"]);
     for name in s.files() {
         assert_eq!(std::fs::read(downloads.join(name)).unwrap(), b"mine");
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transport_stream_becomes_an_mp4_without_ffmpeg() {
+    // Cutlass is all there is.
+    let s = Setup::new("parts-ts", |_| {}).await;
+    let origin = movie(&fixture("ts/h264.mp4"));
+    assert_eq!((origin.video.len(), origin.sound.len()), (1, 1));
+    // Not every site gives its pieces a name that says what they are.
+    for (folder, ext) in [("/named", ".ts"), ("/plain", ""), ("/odd", ".jpg")] {
+        let mut list = "#EXTM3U\n#EXT-X-TARGETDURATION:9\n".to_owned();
+        for n in 0..3 {
+            let path = format!("{folder}/{n}{ext}");
+            let piece = fixture(&format!("ts/h264-{n}.ts"));
+            s.server.add_body(&path, piece, "\"s\"");
+            list += &format!("#EXTINF:1,\n{n}{ext}\n");
+        }
+        let path = format!("{folder}/index.m3u8");
+        let list = list + "#EXT-X-ENDLIST\n";
+        s.server.add_body(&path, list.into(), "\"l\"");
+        let link = s.server.url_for(&path);
+
+        // The bare link, and as the format of a page.
+        let id = s.core.add(AddRequest::new(link.clone())).await.unwrap();
+        let done = s.is_all_there_is(id, &origin).await;
+        assert_eq!(done.name, "index.mp4", "{folder}");
+        s.core.remove(id, true).await.unwrap();
+        s.offer(vec![hls("hls", 720, link)]);
+        let page = format!("{}/watch{folder}", s.server.base);
+        let id = s.core.add(AddRequest::new(page)).await.unwrap();
+        let done = s.is_all_there_is(id, &origin).await;
+        assert_eq!(done.name, "Sunset.mp4", "{folder}");
+        s.core.remove(id, true).await.unwrap();
     }
     s.core.shutdown().await.unwrap();
 }

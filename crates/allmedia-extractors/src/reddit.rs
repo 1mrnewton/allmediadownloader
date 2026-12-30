@@ -11,7 +11,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::streams;
+use crate::{items, streams};
 
 const ID: &str = "reddit";
 
@@ -436,7 +436,7 @@ impl Post {
         let name = title_from_text(&self.title, TITLE_CHARS).unwrap_or_else(|| self.id.clone());
         Extraction::File(Box::new(FileInfo::new(
             ID,
-            format!("{name}.{ext}"),
+            items::picture_name(&name, &self.id, &ext),
             url,
             self.page.clone(),
         )))
@@ -455,7 +455,7 @@ impl Post {
             }));
         }
         match entries.pop() {
-            Some(PlaylistEntry::Url { url }) => Ok(self.picture(url)),
+            Some(PlaylistEntry::Url { url, .. }) => Ok(self.picture(url)),
             Some(PlaylistEntry::Media(info)) => Ok(Extraction::Media(info)),
             None => Err(ExtractError::NoMedia(self.page.clone())),
         }
@@ -651,7 +651,7 @@ fn carousel_pictures(page: &str, patches: &PatchSet) -> Vec<PlaylistEntry> {
                 Url::parse(&format!("{base}/{name}")).ok()
             });
         if let Some(url) = original {
-            let entry = PlaylistEntry::Url { url };
+            let entry = PlaylistEntry::link(url);
             if !out.contains(&entry) {
                 out.push(entry);
             }
@@ -816,7 +816,7 @@ fn item(post: &Post, id: &str, item: &Value, patches: &PatchSet) -> Option<Playl
     ext.and_then(|ext| Url::parse(&format!("{base}/{id}.{ext}")).ok())
         .or_else(|| link(&item["s"]["gif"]))
         .or_else(|| link(&item["s"]["u"]))
-        .map(|url| PlaylistEntry::Url { url })
+        .map(PlaylistEntry::link)
 }
 
 /// The MP4 Reddit made of a linked GIF. Posts linking to a video site have
@@ -1036,7 +1036,7 @@ mod tests {
         };
         assert_eq!(list.id, "1gall01");
         assert_eq!(list.title.as_deref(), Some("Three pictures and a clip"));
-        let picture = |s: &str| PlaylistEntry::Url { url: url(s) };
+        let picture = |s: &str| PlaylistEntry::link(url(s));
         // One picture failed to process and is left out.
         assert_eq!(list.entries.len(), 4);
         assert_eq!(list.entries[0], picture("https://i.redd.it/zpicture1.jpg"));
@@ -1177,10 +1177,7 @@ mod tests {
             "https://i.redd.it/zpicture1.jpg",
             "https://i.redd.it/apicture2.png",
         ];
-        assert_eq!(
-            list.entries,
-            originals.map(|s| PlaylistEntry::Url { url: url(s) })
-        );
+        assert_eq!(list.entries, originals.map(|s| PlaylistEntry::link(url(s))));
     }
 
     /// The embed page of a post without a player that links to `target`.
@@ -1196,6 +1193,11 @@ mod tests {
         assert_eq!(info.formats[0].url.path(), "/vid0example2/HLSPlaylist.m3u8");
 
         let Ok(Extraction::File(file)) = embed(&embed_link("https://i.redd.it/pic0.png")) else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Otter & friends learn to swim.png");
+        let sentence = embed_link("https://i.redd.it/pic0.png").replace("to swim", "to swim.");
+        let Ok(Extraction::File(file)) = embed(&sentence) else {
             panic!("expected a file");
         };
         assert_eq!(file.name, "Otter & friends learn to swim.png");

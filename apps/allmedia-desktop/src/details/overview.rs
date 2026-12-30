@@ -8,18 +8,19 @@ use gpui::{
 
 use super::{
     Details, DetailsEvent, DetailsPane, Download, Several, State,
-    parts::{features_name, nothing, short_line},
+    parts::{link_line, nothing},
     view::FactButton,
     words::{self, NO_VALUE},
 };
 use crate::{
-    format, paths,
+    format,
     theme::{
         BAR_TICK_H, DETAILS_BAR_H, FACT_VALUE_H, FeaturesExt, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16,
-        TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TextExt, Theme, features_data,
+        TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TextExt, Theme, features_data, features_name,
     },
     ui::{
         BarFill, BarRange, IconButton, RangeTip, cut_text, details_bar, details_working_bar, mark,
+        path_line,
     },
 };
 
@@ -74,7 +75,7 @@ impl DetailsPane {
         let state = download.state;
         if state.is_complete() {
             return if self.is_completing() {
-                let id = ("completed", download.id as usize);
+                let id = ("completed", download.id as u64);
                 bar_place(details_bar(id, BarFill::Completed, None, t))
             } else {
                 bar_place(div().h(px(DETAILS_BAR_H + BAR_TICK_H)))
@@ -166,7 +167,7 @@ impl DetailsPane {
         };
         let folder = match &download.folder {
             Some(folder) => with_button(
-                short_line("saved to", paths::shown(folder)),
+                div().min_w_0().child(path_line("saved to", folder)),
                 IconButton::new("open folder", "folder", "Open folder")
                     .small()
                     .focus_handle(&self.folder_button.focus)
@@ -179,7 +180,10 @@ impl DetailsPane {
             plain(None::<SharedString>)
         } else {
             with_button(
-                short_line("link", download.link.clone()).features(features_data()),
+                div()
+                    .min_w_0()
+                    .features(features_data())
+                    .child(link_line("link", download.link.clone())),
                 IconButton::new("copy link", "copy", "Copy link")
                     .small()
                     .focus_handle(&self.link_button.focus)

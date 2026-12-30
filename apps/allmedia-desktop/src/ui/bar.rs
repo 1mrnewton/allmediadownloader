@@ -41,7 +41,6 @@ pub(crate) enum BarFill {
         head: bool,
     },
     /// Every range of the file that is on disk, in any order.
-    #[allow(dead_code)] // For the details pane, and for the rows with it.
     Ranges {
         ranges: Rc<[BarRange]>,
         /// The size of the file.
@@ -52,7 +51,6 @@ pub(crate) enum BarFill {
     /// The same for a torrent, whose pieces come from everywhere at once: a
     /// column of the bar is filled when all that lies under it is there. So
     /// many small pieces do not look like the whole file.
-    #[allow(dead_code)] // As above.
     Pieces {
         ranges: Rc<[BarRange]>,
         total: u64,
@@ -146,12 +144,10 @@ pub(crate) fn segment_bar(id: impl Into<ElementId>, fill: BarFill, t: &Theme) ->
 }
 
 /// Gives the text of the tooltip of a range, by its place in the list.
-#[allow(dead_code)] // For the details pane.
 pub(crate) type RangeTip = Rc<dyn Fn(usize) -> SharedString>;
 
 /// The bar of the details pane, with the scale under it. It fills the width
 /// it is given.
-#[allow(dead_code)] // As above.
 pub(crate) fn details_bar(
     id: impl Into<ElementId>,
     fill: BarFill,
@@ -212,7 +208,6 @@ pub(crate) fn details_bar(
 
 /// The bar of the details pane for work without a number. It is as high as
 /// the other one, and has no scale: there is no size to measure.
-#[allow(dead_code)] // As above.
 pub(crate) fn details_working_bar(stage: &Stage, t: &Theme) -> Div {
     div().w_full().flex_none().pb(px(BAR_TICK_H)).child(
         details_frame()

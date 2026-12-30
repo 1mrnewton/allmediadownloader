@@ -365,7 +365,7 @@ pub(crate) fn list(
 
 /// An entry of a [`list`] that is a link.
 pub(crate) fn link(url: &Url) -> PlaylistEntry {
-    PlaylistEntry::Url { url: url.clone() }
+    PlaylistEntry::link(url.clone())
 }
 
 /// An entry of a [`list`] that comes with its media.

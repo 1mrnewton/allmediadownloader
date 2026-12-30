@@ -49,8 +49,9 @@ pub(crate) trait Folders: Sync {
 pub(crate) struct Contents<F> {
     /// The folder's name, where the list tells it.
     pub name: Option<String>,
-    /// A link to each file that the same extractor takes.
-    pub files: Vec<Url>,
+    /// Each file: a link that the same extractor takes, and the file's name
+    /// where the list tells it.
+    pub files: Vec<PlaylistEntry>,
     pub folders: Vec<F>,
     /// How many things there are that are neither.
     pub others: usize,
@@ -83,7 +84,7 @@ pub(crate) struct Root<'a, F> {
 /// What the walk through a folder found, and what it left out.
 #[derive(Default)]
 struct Found {
-    files: Vec<Url>,
+    files: Vec<PlaylistEntry>,
     /// Files past [`MAX_FILES`] were left out, or folders not opened because
     /// of it.
     full: bool,
@@ -213,11 +214,7 @@ impl Found {
                 _ => format!("{name} ({left_out})"),
             }),
             webpage_url: root.page.clone(),
-            entries: self
-                .files
-                .into_iter()
-                .map(|url| PlaylistEntry::Url { url })
-                .collect(),
+            entries: self.files,
             left_out: vec![],
         }))
     }
@@ -368,15 +365,16 @@ mod tests {
         }
     }
 
-    fn file(folder: &str, n: usize) -> Url {
-        Url::parse(&format!("https://files.example/{folder}/{n}")).expect("url")
+    fn file(folder: &str, n: usize) -> PlaylistEntry {
+        let link = Url::parse(&format!("https://files.example/{folder}/{n}"));
+        PlaylistEntry::link(link.expect("url"))
     }
 
     fn links(list: &Playlist) -> Vec<&str> {
         list.entries
             .iter()
             .map(|entry| match entry {
-                PlaylistEntry::Url { url } => url.path(),
+                PlaylistEntry::Url { url, .. } => url.path(),
                 PlaylistEntry::Media(_) => panic!("expected links"),
             })
             .collect()

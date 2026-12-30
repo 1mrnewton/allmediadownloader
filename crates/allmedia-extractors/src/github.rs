@@ -305,20 +305,27 @@ fn from_release(page: &Url, repo: &str, release: &Value) -> Result<Extraction, E
     if files.len() == 1 {
         return Ok(Extraction::File(Box::new(files.remove(0))));
     }
-    let links = if files.is_empty() {
-        source_archives(page, tag)?
+    let entries = if files.is_empty() {
+        let named = |link| {
+            let name = match classify(&link) {
+                Some(Link::Archive(name)) => Some(name),
+                _ => None,
+            };
+            PlaylistEntry::titled(link, name)
+        };
+        source_archives(page, tag)?.into_iter().map(named).collect()
     } else {
-        files.into_iter().map(|f| f.url).collect()
+        let files = files.into_iter();
+        files
+            .map(|f| PlaylistEntry::titled(f.url, Some(f.name)))
+            .collect()
     };
     Ok(Extraction::Playlist(Playlist {
         extractor: ID.into(),
         id: tag.to_owned(),
         title: Some(release_title(repo, release["name"].as_str(), tag)),
         webpage_url: page.clone(),
-        entries: links
-            .into_iter()
-            .map(|url| PlaylistEntry::Url { url })
-            .collect(),
+        entries,
         left_out: vec![],
     }))
 }
@@ -540,8 +547,11 @@ mod tests {
             .entries
             .iter()
             .map(|e| match e {
-                PlaylistEntry::Url { url } => {
-                    assert!(matches!(classify(url), Some(Link::Archive(_))));
+                PlaylistEntry::Url { url, title, .. } => {
+                    let Some(Link::Archive(name)) = classify(url) else {
+                        panic!("expected an archive: {url}");
+                    };
+                    assert_eq!(title.as_deref(), Some(&*name));
                     url.as_str()
                 }
                 PlaylistEntry::Media(_) => panic!("expected links"),

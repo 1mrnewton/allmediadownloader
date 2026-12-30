@@ -40,7 +40,7 @@ fn it_is_called_cutlass() {
 
 #[test]
 fn it_says_yes_to_what_it_does() {
-    let (mp4, m4a) = (Container::Mp4, Container::M4a);
+    let (mp4, m4a, ts) = (Container::Mp4, Container::M4a, Container::Ts);
     let yes = [
         OpSpec::new(OpKind::Merge, vec![h264(mp4), aac(m4a)], mp4),
         OpSpec::new(
@@ -56,6 +56,14 @@ fn it_says_yes_to_what_it_does() {
         OpSpec::new(OpKind::JoinSegments, vec![h264(mp4), aac(mp4)], mp4),
         OpSpec::new(OpKind::JoinSegments, vec![h264(mp4)], mp4),
         OpSpec::new(OpKind::JoinSegments, vec![aac(mp4)], m4a),
+        OpSpec::new(OpKind::JoinSegments, vec![h264(ts), aac(ts)], mp4),
+        OpSpec::new(
+            OpKind::JoinSegments,
+            vec![video(VideoCodec::Hevc, ts), aac(ts)],
+            mp4,
+        ),
+        OpSpec::new(OpKind::JoinSegments, vec![aac(ts)], m4a),
+        OpSpec::new(OpKind::Remux, vec![h264(ts), aac(ts)], mp4),
         OpSpec::new(OpKind::Remux, vec![h264(mp4), aac(mp4)], mp4),
         OpSpec::new(OpKind::Remux, vec![aac(m4a)], m4a),
         OpSpec::new(OpKind::ExtractAudio, vec![h264(mp4), aac(mp4)], m4a),
@@ -93,10 +101,10 @@ fn it_gives_a_readable_reason_for_what_it_does_not_do() {
     .converting_to(AudioTarget::new(AudioCodec::Mp3).at_kbps(192));
     assert_eq!(reason(&to_mp3), "Can't convert audio to MP3 yet");
 
-    let ts_join = OpSpec::new(OpKind::JoinSegments, vec![h264(ts), aac(ts)], mp4);
-    assert_eq!(reason(&ts_join), "Can't read MPEG-TS yet");
-    let ts_remux = OpSpec::new(OpKind::Remux, vec![h264(ts), aac(ts)], mp4);
-    assert_eq!(reason(&ts_remux), "Can't read MPEG-TS yet");
+    let ts_merge = OpSpec::new(OpKind::Merge, vec![h264(ts), aac(ts)], mp4);
+    assert_eq!(reason(&ts_merge), "Can't merge MPEG-TS files yet");
+    let ts_audio = OpSpec::new(OpKind::ExtractAudio, vec![h264(ts), aac(ts)], m4a);
+    assert_eq!(reason(&ts_audio), "Can't take the audio out of MPEG-TS yet");
 
     let opus_in_mp4 = OpSpec::new(
         OpKind::Merge,

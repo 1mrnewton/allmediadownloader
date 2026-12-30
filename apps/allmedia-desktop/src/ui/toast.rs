@@ -266,7 +266,8 @@ impl ToastQueue {
 
 const FADE: Duration = Duration::from_millis(MS_TOAST_OUT);
 
-/// The stack of toasts in the bottom right corner of the element it is in.
+/// The stack of toasts in the bottom right corner of the element it is in. The
+/// window draws it last: toasts can be read and closed while a dialog is open.
 pub(crate) struct Toasts {
     queue: ToastQueue,
     /// Wakes the queue at its next change.
@@ -466,11 +467,13 @@ pub(crate) fn toast_card(
                 .child(action)
         }))
         .child(
-            on_first_line().child(
-                IconButton::new("close", "close", "Close")
-                    .small()
-                    .on_press(close),
-            ),
+            on_first_line()
+                .debug_selector(|| "toast close".into())
+                .child(
+                    IconButton::new("close", "close", "Close")
+                        .small()
+                        .on_press(close),
+                ),
         )
 }
 

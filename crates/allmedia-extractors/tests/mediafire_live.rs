@@ -53,7 +53,7 @@ async fn public_folder_and_a_missing_one() {
     assert_eq!(list.title.as_deref(), Some("Dynamic Audio Normalizer"));
     // Ten of its own on 2026-12-25, and 24 in two folders.
     assert!(list.entries.len() > 20, "{}", list.entries.len());
-    let Some(PlaylistEntry::Url { url }) = list.entries.last() else {
+    let Some(PlaylistEntry::Url { url, .. }) = list.entries.last() else {
         panic!("expected links: {list:?}");
     };
     let got = registry.extract(&cx, url).await.expect("entry");

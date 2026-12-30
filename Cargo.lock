@@ -90,6 +90,7 @@ dependencies = [
  "allmedia-core",
  "allmedia-engine",
  "allmedia-extract",
+ "allmedia-extractors",
  "allmedia-log",
  "allmedia-net",
  "allmedia-testkit",
@@ -159,6 +160,8 @@ dependencies = [
  "allmedia-testkit",
  "gpui",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "serde_json",
  "tokio",
  "tracing",
@@ -260,7 +263,9 @@ name = "allmedia-media-cutlass"
 version = "0.1.0"
 dependencies = [
  "allmedia-media",
+ "cutlass-codec",
  "cutlass-isobmff",
+ "cutlass-mpegts",
 ]
 
 [[package]]
@@ -1723,6 +1728,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2931af7e13dc045d8e9d26afccc6fa115d64e115c9c84b1166288b46f6782c2"
 
 [[package]]
+name = "cutlass-adts"
+version = "0.9.2"
+source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
+dependencies = [
+ "cutlass-codec",
+ "cutlass-container",
+]
+
+[[package]]
 name = "cutlass-codec"
 version = "0.9.2"
 source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
@@ -1740,6 +1754,16 @@ name = "cutlass-isobmff"
 version = "0.9.2"
 source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
 dependencies = [
+ "cutlass-codec",
+ "cutlass-container",
+]
+
+[[package]]
+name = "cutlass-mpegts"
+version = "0.9.2"
+source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
+dependencies = [
+ "cutlass-adts",
  "cutlass-codec",
  "cutlass-container",
 ]

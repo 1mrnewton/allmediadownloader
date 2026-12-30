@@ -11,6 +11,7 @@
 //! nothing of them.
 
 use std::{
+    borrow::Cow,
     ffi::OsString,
     path::{self, Path},
     sync::{Mutex, PoisonError},
@@ -370,9 +371,9 @@ async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) ->
     let reasons: Vec<_> = reasons.collect();
     let refused = tell_of(refused, left_out, of);
     let waited = match &refused {
-        Some(all) if all.is_all() => match all.fault() {
-            Some(fault) => answer.refuse_with(fault),
-            None => answer.refuse(&all.reason()),
+        Some(all) if all.is_all() => match all.reason() {
+            Cow::Borrowed(sentence) => answer.refuse_with(sentence),
+            Cow::Owned(said) => answer.refuse(&said),
         },
         _ => answer.accept_without(reasons),
     };
@@ -630,7 +631,10 @@ mod tests {
             panic!("taken");
         };
         assert_eq!(reason, Reason::Declined);
-        assert_eq!(message, "FTP links can’t be downloaded yet.");
+        assert_eq!(
+            message,
+            "1 of them is an FTP link, which can’t be downloaded yet."
+        );
         assert_eq!(app.jobs(), []);
 
         // One of two is enough. The good one is there.
@@ -687,7 +691,7 @@ mod tests {
         );
         assert_eq!(
             said(&mut tasks),
-            "2 of 3 links weren’t added. Magnet links can’t be downloaded yet."
+            "2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."
         );
         assert_eq!(app.jobs().len(), 3);
 
@@ -698,11 +702,9 @@ mod tests {
         else {
             panic!("taken");
         };
-        assert_eq!(refusal.message, "Magnet links can’t be downloaded yet.");
-        assert_eq!(
-            said(&mut tasks),
-            "2 links weren’t added. Magnet links can’t be downloaded yet."
-        );
+        let why = "1 of them is a magnet link, which can’t be downloaded yet.";
+        assert_eq!(refusal.message, why);
+        assert_eq!(said(&mut tasks), format!("2 links weren’t added. {why}"));
         assert_eq!(app.jobs().len(), 3);
     }
 
@@ -1012,7 +1014,7 @@ mod tests {
                     assert_eq!(refused.texts(), ["magnet:?xt=urn:btih:abc", "notalink"]);
                     assert_eq!(
                         refused.toast(),
-                        "2 of 3 links weren’t added. Magnet links can’t be downloaded yet."
+                        "2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."
                     );
                 }
                 _ => panic!("the window is not told"),
@@ -1028,8 +1030,7 @@ mod tests {
         let folders = Folders::new("all-bad");
         let (app, mut tasks) = App::serve(claimed(&folders), &folders);
         let links = args(&["notalink", "magnet:?xt=urn:btih:abc"]);
-        let said = "2 links weren’t added. This isn’t a link. \
-                    Links start with http:// or https://";
+        let said = "2 links weren’t added. 1 of them isn’t a link.";
         let start = || take_place(&folders.0.data, &links);
         let told = |tasks: &mut Tasks| match tasks.blocking_recv() {
             Some(WindowTask::Tell(refused)) => assert_eq!(refused.toast(), said),

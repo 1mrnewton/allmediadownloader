@@ -21,7 +21,10 @@ use allmedia_media::{
 };
 use allmedia_media_cutlass::CutlassBackend;
 
-use support::{INIT, Movie, SEGMENTS, Track, aac, fixture, h264, place, read, read_pieces};
+use support::{
+    INIT, Movie, SEGMENTS, Track, aac, fixture, h264, place, read, read_pieces,
+    ts::{self, Pieces},
+};
 
 /// Which track of a fixture an output track should match.
 #[derive(Clone, Copy)]
@@ -126,6 +129,25 @@ fn pieces(dir: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
     Ok((init, segments))
 }
 
+/// Checks that an output is the MP4 a transport stream was cut from.
+fn whole_stream(output: &MediaOutput, name: &str) -> Result<(), String> {
+    support::plain_layout(&output.path, b"isom")?;
+    ts::is_whole(&read(&output.path)?, name);
+    Ok(())
+}
+
+fn transport_stream(name: &str, pieces: &'static str, codec: VideoCodec) -> Case {
+    Case::new(name, move |dir| {
+        Ok(MediaOp::JoinSegments {
+            init: None,
+            segments: Pieces::of(pieces).write(dir),
+            streams: ts::both(codec),
+            out: Output::new(dir.join("out.mp4"), Container::Mp4),
+        })
+    })
+    .check(move |output| whole_stream(output, pieces))
+}
+
 fn cases() -> Vec<Case> {
     let mp4 = Container::Mp4;
     let m4a = Container::M4a;
@@ -216,6 +238,36 @@ fn cases() -> Vec<Case> {
             },
         )
         .check(|output| holds(output, b"M4A ", &[From::Audio("av.frag.mp4")])),
+        transport_stream("join MPEG-TS segments into MP4", "h264", VideoCodec::H264),
+        transport_stream(
+            "join MPEG-TS segments without B-frames into MP4",
+            "plain",
+            VideoCodec::H264,
+        ),
+        transport_stream(
+            "join MPEG-TS segments with HEVC into MP4",
+            "hevc",
+            VideoCodec::Hevc,
+        ),
+        Case::new("join the sound of MPEG-TS segments into M4A", |dir| {
+            Ok(ts::join(Pieces::of("h264").write(dir), dir, Container::M4a))
+        })
+        .check(|output| {
+            support::plain_layout(&output.path, b"M4A ")?;
+            let (got, want) = (read(&output.path)?, ts::origin("h264"));
+            let all = 0..want.audio().samples.len();
+            ts::same_samples(got.audio(), want.audio(), all, "sound");
+            Ok(())
+        }),
+        Case::new("remux an MPEG-TS file into MP4", |dir| {
+            let whole = dir.join("whole.ts");
+            fs::write(&whole, Pieces::of("h264").whole())?;
+            Ok(MediaOp::Remux {
+                input: Input::new(whole, ts::both(VideoCodec::H264)),
+                out: Output::new(dir.join("out.mp4"), Container::Mp4),
+            })
+        })
+        .check(|output| whole_stream(output, "h264")),
         // What the backend does not do. The files are never opened: the
         // harness asks `supports` first and shows the reason in its table.
         Case::new("merge VP9 + Opus into WebM", |dir| {
@@ -242,17 +294,6 @@ fn cases() -> Vec<Case> {
                 convert: Some(AudioTarget::new(AudioCodec::Mp3).at_kbps(192)),
             })
         }),
-        Case::new("join MPEG-TS segments into MP4", move |dir| {
-            let ts = Container::Ts;
-            fs::write(dir.join("seg0.ts"), b"not read")?;
-            fs::write(dir.join("seg1.ts"), b"not read")?;
-            Ok(MediaOp::JoinSegments {
-                init: None,
-                segments: vec![dir.join("seg0.ts"), dir.join("seg1.ts")],
-                streams: vec![h264(ts), aac(ts)],
-                out: Output::new(dir.join("out.mp4"), mp4),
-            })
-        }),
     ]
 }
 
@@ -271,7 +312,6 @@ fn the_backend_passes_the_conformance_harness() {
             "extract audio and convert it to MP3",
             "Can't convert audio to MP3 yet",
         ),
-        ("join MPEG-TS segments into MP4", "Can't read MPEG-TS yet"),
     ];
     for case in &cases {
         let outcome = report
@@ -291,7 +331,7 @@ fn the_backend_passes_the_conformance_harness() {
     }
     assert_eq!(
         cases.len() - refused.len(),
-        10,
-        "ten cases are run for real"
+        15,
+        "fifteen cases are run for real"
     );
 }

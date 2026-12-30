@@ -857,7 +857,7 @@ fn the_files_of_a_onedrive_folder_each_have_a_name(cx: &mut TestAppContext) {
         id: "0123456789ABCDEF!105".into(),
         title: Some("Field notes".into()),
         webpage_url: Url::parse("https://1drv.ms/u/s!abc").unwrap(),
-        entries: ids.map(|id| PlaylistEntry::Url { url: link(id) }).to_vec(),
+        entries: ids.map(|id| PlaylistEntry::link(link(id))).to_vec(),
         left_out: vec![],
     };
     let answers = Answers {

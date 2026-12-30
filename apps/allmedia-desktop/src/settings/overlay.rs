@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::{
     theme::{MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG, ReduceMotion, SP_20, Theme},
-    ui::{DIALOG, FocusBack, panel},
+    ui::{DIALOG, FocusBack, closing_cover, fade_out, panel},
 };
 
 pub(crate) struct Overlay {
@@ -50,18 +50,7 @@ impl Overlay {
             return;
         }
         self.back.give_back(window);
-        if ReduceMotion::is_on(cx) {
-            cx.emit(DismissEvent);
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            let fade = Duration::from_millis(MS_PANEL_OUT);
-            cx.background_executor().timer(fade).await;
-            // The window may be gone by now.
-            let _ = this.update(cx, |_, cx| cx.emit(DismissEvent));
-        })
-        .detach();
-        cx.notify();
+        fade_out(&self.panel, &self.back, window, cx);
     }
 
     /// The panel, to be filled and given its keys.
@@ -96,6 +85,7 @@ impl Overlay {
             let fade = Animation::new(Duration::from_millis(MS_PANEL_OUT)).with_easing(quadratic);
             return scrim
                 .child(panel)
+                .child(closing_cover())
                 .with_animation("out", fade, |all, gone| all.opacity(1. - gone))
                 .into_any_element();
         }
@@ -106,5 +96,102 @@ impl Overlay {
             }))
             .with_animation("in", rise, |all, shown| all.opacity(shown))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Entity, Render, TestAppContext, VisualTestContext, size};
+
+    use super::*;
+    use crate::{
+        testing::double_click,
+        theme::DIALOG_W,
+        ui::{Button, keyboard_root},
+    };
+
+    /// A panel with one button, which closes it.
+    struct Panel {
+        close: FocusHandle,
+        overlay: Overlay,
+    }
+
+    impl EventEmitter<DismissEvent> for Panel {}
+
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::of(cx);
+            let close = Button::new("close", "Close")
+                .focus_handle(&self.close)
+                .on_press(cx.listener(|panel, _, window, cx| panel.overlay.close(window, cx)));
+            let panel = self
+                .overlay
+                .surface(DIALOG_W, &t)
+                .child(div().debug_selector(|| "close".into()).child(close));
+            self.overlay.draw(panel, cx)
+        }
+    }
+
+    /// The control that had the focus before, and the panel over it.
+    struct Host {
+        root: FocusHandle,
+        behind: FocusHandle,
+        panel: Option<Entity<Panel>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            keyboard_root(div().size_full(), &self.root)
+                .child(div().size_full().track_focus(&self.behind))
+                .children(self.panel.clone())
+        }
+    }
+
+    /// Whether there is a panel, and whether what is behind it has the focus.
+    fn state(host: &Entity<Host>, cx: &mut VisualTestContext) -> (bool, bool) {
+        cx.update(|window, cx| {
+            let host = host.read(cx);
+            (host.panel.is_some(), host.behind.is_focused(window))
+        })
+    }
+
+    #[gpui::test]
+    fn a_double_click_and_tab_leave_the_focus_where_it_was(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.set_global(ReduceMotion(false));
+        });
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let behind = cx.focus_handle();
+            window.focus(&behind);
+            let close = cx.focus_handle();
+            let panel = cx.new(|cx| Panel {
+                overlay: Overlay::open(&close, window, cx),
+                close,
+            });
+            cx.subscribe(&panel, |host: &mut Host, _, _: &DismissEvent, cx| {
+                host.panel = None;
+                cx.notify();
+            })
+            .detach();
+            Host {
+                root: cx.focus_handle(),
+                behind,
+                panel: Some(panel),
+            }
+        });
+        cx.simulate_resize(size(px(1120.), px(720.)));
+        assert_eq!(state(&host, cx), (true, false));
+        let at = cx.debug_bounds("close").unwrap().center();
+        double_click(at, cx);
+        // The panel can still be seen.
+        assert_eq!(state(&host, cx), (true, true));
+        // The button in it is the only stop there is.
+        cx.simulate_keystrokes("tab");
+        assert_eq!(state(&host, cx), (true, false));
+        let fade = Duration::from_millis(MS_PANEL_OUT);
+        cx.executor().advance_clock(fade);
+        cx.run_until_parked();
+        assert_eq!(state(&host, cx), (false, true));
     }
 }

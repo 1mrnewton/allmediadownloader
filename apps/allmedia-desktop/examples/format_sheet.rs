@@ -38,6 +38,7 @@ mod samples;
 #[allow(dead_code)] // The app alone joins it with the core.
 #[path = "../src/sheet/mod.rs"]
 mod sheet;
+#[allow(dead_code)]
 #[path = "../src/theme.rs"]
 mod theme;
 // The example draws with less of these than the window does.

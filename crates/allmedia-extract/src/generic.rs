@@ -5,9 +5,11 @@
 //! `players` finds the media elements of a page, `stated` reads what they say
 //! of their files, `videos` decides which links are of the same video, `ids`
 //! what each is known by, and `page` puts names and formats to them. The
-//! requests are made here.
+//! requests are made here, and in `looks` those that ask whether a file is
+//! there.
 
 mod ids;
+mod looks;
 mod page;
 mod players;
 mod stated;
@@ -27,6 +29,7 @@ use crate::{
     },
 };
 
+use looks::Looks;
 use page::Video;
 pub use page::from_page;
 
@@ -209,7 +212,9 @@ fn is_to_save(response: &NetResponse) -> bool {
 }
 
 /// Puts what the manifests of the videos offer in the place of the streams
-/// that stand for them. A video left without formats says why.
+/// that stand for them. A video left without formats says why. One that has
+/// several links is without those that lead nowhere: a stream whose manifest is
+/// not there, and a file that would be downloaded and is not there.
 ///
 /// The best link of a video is read first, so that the limit costs the least.
 ///
@@ -266,12 +271,15 @@ async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Vid
             list.join(more);
         }
     }
-    read.into_iter()
-        .map(|(mut video, list)| {
-            list.put_into(&mut video);
-            video
-        })
-        .collect()
+    let mut looks = Looks::default();
+    let mut videos = Vec::with_capacity(read.len());
+    for (mut video, list) in read {
+        list.put_into(&mut video);
+        let headers = manifest::borrowed(&headers);
+        looks.drop_dead_files(cx, &headers, &mut video).await;
+        videos.push(video);
+    }
+    videos
 }
 
 /// [`read_streams`] for a link straight to a manifest, whose reply is here.
@@ -323,6 +331,8 @@ async fn misnamed_manifest(
 struct Listing {
     /// Best to worst, in the order in which their links are read.
     formats: Vec<Format>,
+    /// Manifests that are not there. For when there is nothing else.
+    dead: Vec<Format>,
     duration_ms: Option<u64>,
     /// A format is not from a live stream, or not known to be.
     any_recorded: bool,
@@ -332,7 +342,8 @@ struct Listing {
 
 impl Listing {
     fn has(&self, url: &Url) -> bool {
-        self.formats.iter().any(|f| f.url == *url)
+        let mut known = self.formats.iter().chain(&self.dead);
+        known.any(|f| f.url == *url)
     }
 
     fn add_file(&mut self, file: Format) {
@@ -349,6 +360,10 @@ impl Listing {
     fn add_stream(&mut self, found: Format, offer: Result<Offer, ExtractError>) {
         let offer = match offer {
             Ok(offer) => offer,
+            Err(error) if looks::is_dead(&error) => {
+                debug!(url = %found.url, %error, "no manifest there");
+                return self.dead.push(found);
+            }
             Err(ExtractError::Net(error)) => {
                 debug!(url = %found.url, %error, "manifest not read");
                 return self.add_unread(found);
@@ -385,11 +400,23 @@ impl Listing {
     fn join(&mut self, other: Self) {
         self.formats.retain(|f| !other.has(&f.url));
         self.formats.extend(other.formats);
+        self.dead.extend(other.dead);
         self.duration_ms = self.duration_ms.or(other.duration_ms);
         self.any_recorded |= other.any_recorded;
         if let Some(error) = other.refusal {
             page::keep_worse(&mut self.refusal, error);
         }
+    }
+
+    /// Offers the manifests that are not there after all, like others that were
+    /// not read, where the list has nothing that could be taken instead.
+    fn keep_dead(&mut self) {
+        let dead = std::mem::take(&mut self.dead);
+        let lost: Vec<Format> = dead
+            .into_iter()
+            .filter(|found| !looks::has_other(&self.formats, found))
+            .collect();
+        lost.into_iter().for_each(|found| self.add_unread(found));
     }
 
     /// The formats, worst to best. Two manifests of a video may use the same
@@ -402,6 +429,7 @@ impl Listing {
     }
 
     fn put_into(mut self, video: &mut Video) {
+        self.keep_dead();
         video.formats = self.take_formats();
         video.duration_ms = self.duration_ms;
         video.is_live = !self.any_recorded;
@@ -410,6 +438,7 @@ impl Listing {
     }
 
     fn into_media(mut self, mut info: MediaInfo) -> Result<MediaInfo, ExtractError> {
+        self.keep_dead();
         if self.formats.is_empty() {
             return Err(match self.refusal {
                 None | Some(ExtractError::NoMedia(_)) => ExtractError::NoMedia(info.webpage_url),
