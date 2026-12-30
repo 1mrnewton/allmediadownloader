@@ -5,8 +5,9 @@
 //! `cargo run -p allmedia-desktop --example details` opens the window. After
 //! `--` come words, so that it can be looked at without a hand on the
 //! keyboard: states from `details/samples.rs`, the tab to show, and keys.
-//! `-- torrent files tab down space` shows the files of a torrent and
-//! presses three keys there. `-- running speed live` goes on for as long as
+//! `-- torrent files tab tab down space` shows the files of a torrent and
+//! presses four keys there: the first Tab goes to the tabs, the second to
+//! the files. `-- running speed live` goes on for as long as
 //! the window is open.
 //!
 //! `ALLMEDIA_THEME=dark` or `light` sets the theme. `ALLMEDIA_WINDOW=min`
