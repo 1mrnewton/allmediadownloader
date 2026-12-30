@@ -124,7 +124,6 @@ pub(crate) struct Several {
 }
 
 /// What a download is doing (§8.3).
-#[allow(dead_code)] // The window has no torrents yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
     #[default]

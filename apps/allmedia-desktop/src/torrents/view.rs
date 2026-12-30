@@ -1,12 +1,17 @@
 //! The sheet on screen: a header and a footer that stay, and between them a
 //! body that scrolls. The frame is that of the format sheet (§5.10).
 
-use std::{ops::Range, path::PathBuf, time::Duration};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AvailableSpace, Context, DismissEvent, Div, Entity,
-    EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle,
-    SharedString, Stateful, Window, div, ease_out_quint, point, prelude::*, px, quadratic, size,
+    Animation, AnimationExt, AnyElement, App, AvailableSpace, ClickEvent, Context, DismissEvent,
+    Div, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render,
+    ScrollHandle, SharedString, Stateful, Window, div, ease_out_quint, point, prelude::*, px,
+    quadratic, size,
 };
 
 use super::{
@@ -42,6 +47,11 @@ const DEEPEST: usize = {
     ((sheet - beside - NAME_MIN_W) / TREE_INDENT) as usize
 };
 
+/// A sheet can open by itself. Until somebody has had the time to see it, what
+/// they press was meant for what stood there before: the second half of a
+/// double click comes no later. The format sheet does the same.
+const UNSEEN: Duration = Duration::from_millis(500);
+
 /// What the user did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TorrentEvent {
@@ -69,7 +79,6 @@ pub(crate) enum Message {
     /// if that is less than is free (others may want the same space), and while
     /// more is ticked than is free. The sheet says the same by itself when it
     /// knows of too little space, so this is for an answer to Download.
-    #[allow(dead_code)] // Until the window starts the download that Download asks for.
     NoSpace(DiskSpace),
     AlreadyListed,
 }
@@ -97,6 +106,8 @@ pub(crate) struct TorrentSheet {
     ticked_then: u64,
     busy: bool,
     closing: bool,
+    /// When it came up.
+    since: Instant,
 
     /// Holds the focus of everything in the sheet.
     panel: FocusHandle,
@@ -130,7 +141,6 @@ impl Focusable for TorrentSheet {
 impl TorrentSheet {
     /// A sheet that takes the focus. The window draws it as the last child of
     /// its root, which it covers, and drops it on [`DismissEvent`].
-    #[allow(dead_code)] // Until the window opens the sheet for a torrent it has read.
     pub(crate) fn new(
         torrent: &Torrent,
         options: Options,
@@ -164,6 +174,7 @@ impl TorrentSheet {
             ticked_then: 0,
             busy: false,
             closing: false,
+            since: Instant::now(),
             panel,
             list,
             order,
@@ -180,7 +191,6 @@ impl TorrentSheet {
 
     /// Says what is wrong, or takes back what was said before. The user can act
     /// again. What the sheet knows of the disk without a message stays.
-    #[allow(dead_code)] // Until the window knows that a torrent is listed, or has no room.
     pub(crate) fn set_message(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
         self.busy = false;
         self.message = message;
@@ -191,7 +201,6 @@ impl TorrentSheet {
         cx.notify();
     }
 
-    #[allow(dead_code)] // Until the window starts the download, and that can fail.
     pub(crate) fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();
@@ -199,7 +208,6 @@ impl TorrentSheet {
 
     /// Another folder to save to, and what is known of its disk. Also for the
     /// same folder when there is more space now, or less.
-    #[allow(dead_code)] // Until the window has the folder that Change… asks for.
     pub(crate) fn set_folder(
         &mut self,
         folder: PathBuf,
@@ -221,6 +229,31 @@ impl TorrentSheet {
             self.show_message(cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Every name in the tree.
+    #[cfg(test)]
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.tree.names()
+    }
+
+    /// It came up at this time.
+    #[cfg(test)]
+    pub(crate) fn came_up(&mut self, at: Instant) {
+        self.since = at;
     }
 
     /// Fades out and gives the focus back.
@@ -253,7 +286,7 @@ impl TorrentSheet {
     }
 
     /// What the message at the top of the body says, if there is one.
-    pub(super) fn message_text(&self) -> Option<String> {
+    pub(crate) fn message_text(&self) -> Option<String> {
         if self.is_listed() {
             return Some(words::LISTED.to_owned());
         }
@@ -282,6 +315,16 @@ impl TorrentSheet {
             }
         });
         cx.notify();
+    }
+
+    fn is_seen(&self) -> bool {
+        self.since.elapsed() >= UNSEEN
+    }
+
+    /// Whether a press of a button of the footer was meant for this sheet.
+    /// They stand where those of the sheet before stood.
+    fn is_meant(&self, click: &ClickEvent) -> bool {
+        self.is_seen() && click.click_count() < 2
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -333,13 +376,15 @@ impl TorrentSheet {
             "enter" => {
                 cx.stop_propagation();
                 // Held down since before the sheet opened, it is no answer.
-                if !event.is_held {
+                if !event.is_held && self.is_seen() {
                     self.act(cx);
                 }
             }
             "escape" => {
                 cx.stop_propagation();
-                self.cancel(window, cx);
+                if !event.is_held && self.is_seen() {
+                    self.cancel(window, cx);
+                }
             }
             _ => {}
         }
@@ -521,7 +566,7 @@ impl TorrentSheet {
 
     /// The ticked files, and whether in order.
     #[cfg(test)]
-    pub(super) fn choice(&self) -> (Vec<usize>, bool) {
+    pub(crate) fn choice(&self) -> (Vec<usize>, bool) {
         (self.tree.selected(), self.in_order)
     }
 
@@ -722,7 +767,11 @@ impl TorrentSheet {
             .size(ButtonSize::Large)
             .min_width(BUTTON_MIN_W)
             .focus_handle(&self.cancel)
-            .on_press(cx.listener(|sheet, _, window, cx| sheet.cancel(window, cx)));
+            .on_press(cx.listener(|sheet, click, window, cx| {
+                if sheet.is_meant(click) {
+                    sheet.cancel(window, cx);
+                }
+            }));
         let primary = Button::new("primary", self.primary_label())
             .kind(ButtonKind::Primary)
             .size(ButtonSize::Large)
@@ -730,7 +779,11 @@ impl TorrentSheet {
             .disabled(!self.is_ready())
             // While it fades out it looks as it was pressed.
             .busy(self.busy && !self.closing)
-            .on_press(cx.listener(|sheet, _, _, cx| sheet.act(cx)));
+            .on_press(cx.listener(|sheet, click, _, cx| {
+                if sheet.is_meant(click) {
+                    sheet.act(cx);
+                }
+            }));
         let buttons = div()
             .flex()
             .flex_none()
@@ -770,7 +823,8 @@ impl TorrentSheet {
         let change = Button::new("change-folder", "Change…")
             .kind(ButtonKind::Quiet)
             .size(ButtonSize::Small)
-            .disabled(self.tree.files() == 0)
+            // One that is in the list has its folder.
+            .disabled(self.tree.files() == 0 || self.is_listed())
             .on_press(cx.listener(|_, _, _, cx| cx.emit(TorrentEvent::ChangeFolder)));
         div()
             .flex()

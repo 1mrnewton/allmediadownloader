@@ -4,9 +4,12 @@
 
 use std::{borrow::Cow, path::PathBuf};
 
-use allmedia_core::CoreError;
+use allmedia_core::{CoreError, TorrentProblem};
 
-use super::model::{Question, looks_like_link};
+use super::{
+    files,
+    model::{Question, looks_like_link},
+};
 use crate::{
     clipboard::{Offered, Shown},
     format, refused,
@@ -45,6 +48,11 @@ pub(super) mod key {
 /// How long a download still waits: `2nd in queue`.
 pub(super) fn queue_place(place: usize) -> String {
     format!("{} in queue", format::ordinal(place))
+}
+
+/// How fast torrents send: `↑ 124 KB/s`.
+pub(super) fn up_speed(bytes_per_sec: u64) -> String {
+    format!("↑ {}", format::speed(bytes_per_sec))
 }
 
 /// What is asked before `count` downloads leave the list, of which `losing`
@@ -86,7 +94,71 @@ pub(super) fn remove_question(
         title,
         body,
         action: "Remove",
-        option: (files > 0).then_some("Also delete the finished files from disk"),
+        option: (files > 0).then_some(ALSO_FILES),
+        is_danger: true,
+    }
+}
+
+const ALSO_FILES: &str = "Also delete the finished files from disk";
+
+/// The same where the `losing` that have not finished are torrents, or some of
+/// them are, and have something on disk. A file of a torrent that is complete
+/// is the user's, and so is what they have put into its folder. The checkbox
+/// is about the others, which are finished, so the text is about these alone.
+pub(super) fn remove_torrents_question(
+    count: usize,
+    only: Option<&str>,
+    losing: usize,
+    files: usize,
+) -> Question {
+    let question = remove_question(count, only, losing, 0, files);
+    let who = question.body.split_once('.').map_or("", |(who, _)| who);
+    let (their, folder) = if losing == 1 {
+        ("Its", "its folder")
+    } else {
+        ("Their", "their folders")
+    };
+    let body = format!(
+        "{who}. {their} incomplete files will be deleted from disk. {their} complete files, and \
+         files you added to {folder}, stay."
+    );
+    Question { body, ..question }
+}
+
+/// What is asked before `count` downloads leave the list that have all
+/// arrived, and of which `sending` still send to others. Nothing is lost
+/// unless the checkbox says so, and the text holds with it and without.
+/// `folders`: there is a torrent with a folder of its own among them.
+pub(super) fn stop_seeding_question(
+    count: usize,
+    only: Option<&str>,
+    sending: usize,
+    folders: bool,
+) -> Question {
+    let question = remove_question(count, only, 0, 0, count);
+    let who = match (only, sending) {
+        (Some(_), _) => "This torrent stops seeding".to_owned(),
+        (None, 1) => "One of them stops seeding".to_owned(),
+        (None, n) if n == count => "They stop seeding".to_owned(),
+        (None, n) => format!("{} of them stop seeding", format::count(n)),
+    };
+    let what = match (only, folders) {
+        (Some(_), true) => {
+            "Its files stay on disk unless you also delete them. Files you added to its folder \
+             always stay."
+        }
+        (Some(_), false) => "Its file stays on disk unless you also delete it.",
+        (None, true) => {
+            "The files stay on disk unless you also delete them. Files you added to their \
+             folders always stay."
+        }
+        (None, false) => "The files stay on disk unless you also delete them.",
+    };
+    let body = format!("{who}. {what}");
+    Question {
+        body,
+        is_danger: false,
+        ..question
     }
 }
 
@@ -109,6 +181,29 @@ pub(super) fn delete_question(count: usize, only: Option<&str>) -> Question {
         body: body.to_owned(),
         action,
         option: None,
+        is_danger: true,
+    }
+}
+
+/// The same if there is a torrent with a folder of its own among them.
+pub(super) fn delete_folders_question(count: usize, only: Option<&str>) -> Question {
+    let question = delete_question(count, only);
+    let (body, action) = match only {
+        Some(_) => (
+            "Its files are deleted from disk, and the download leaves the list. Files you added \
+             to its folder stay. This can’t be undone.",
+            "Delete files",
+        ),
+        None => (
+            "The files are deleted from disk, and the downloads leave the list. Files you added \
+             to their folders stay. This can’t be undone.",
+            question.action,
+        ),
+    };
+    Question {
+        body: body.to_owned(),
+        action,
+        ..question
     }
 }
 
@@ -124,8 +219,7 @@ pub(super) fn files_left(files: &[PathBuf]) -> String {
         let count = format::count(files.len());
         return format!("{count} files were left: they aren’t the ones that were downloaded.");
     };
-    let name = file.file_name().unwrap_or_default().to_string_lossy();
-    let name = format::cut_to(&name, 32);
+    let name = format::cut_to(&files::name_of(file), 32);
     format!("“{name}” was left: it isn’t the file that was downloaded.")
 }
 
@@ -304,6 +398,10 @@ pub(crate) fn error_text(error: &CoreError) -> String {
         }
         CoreError::InvalidFormat(_) => {
             "The app can’t read its quality setting. Open the log for details.".to_owned()
+        }
+        CoreError::SameTorrent(_) => refused::SAME_TORRENT.to_owned(),
+        CoreError::Failed(why) if why.facts.torrent == Some(TorrentProblem::Unreadable) => {
+            refused::UNREADABLE_TORRENT.to_owned()
         }
         CoreError::NoSuchJob(_) => "This download isn’t in the list any more.".to_owned(),
         // The core refuses only pausing and resuming this way: the download
@@ -492,6 +590,48 @@ mod tests {
             let verb = question.action.split(' ').next().unwrap();
             assert!(question.title.starts_with(verb), "{question:?}");
             assert!(question.body.ends_with('.') && !question.body.contains('\''));
+        }
+    }
+
+    #[test]
+    fn a_question_about_torrents_says_what_stays() {
+        let one = remove_torrents_question(1, Some("a"), 1, 0);
+        assert!(one.is_danger);
+        assert!(one.body.contains("Its incomplete files will be deleted"));
+        assert!(one.body.ends_with("files you added to its folder, stay."));
+        // The third is finished, and the box is about its files.
+        let several = remove_torrents_question(3, None, 2, 1);
+        assert!(several.option.is_some());
+        assert_eq!(
+            several.body,
+            "2 of them aren’t finished. Their incomplete files will be deleted from disk. Their \
+             complete files, and files you added to their folders, stay."
+        );
+        let one = remove_torrents_question(3, None, 1, 2);
+        assert!(one.body.starts_with("One of them isn’t finished. Its "));
+        for (only, count, sending, who) in [
+            (Some("a"), 1, 1, "This torrent stops seeding. Its file"),
+            (None, 3, 1, "One of them stops seeding. The files"),
+            (None, 3, 2, "2 of them stop seeding. The files"),
+            (None, 3, 3, "They stop seeding. The files"),
+        ] {
+            for folders in [true, false] {
+                let question = stop_seeding_question(count, only, sending, folders);
+                assert!(!question.is_danger);
+                let body = question.body;
+                assert!(body.starts_with(who), "{body}");
+                // Under it is a box that deletes them.
+                assert_eq!(question.option, Some(ALSO_FILES));
+                assert!(body.contains(" on disk unless you also delete "), "{body}");
+                assert_eq!(body.contains(" Files you added to "), folders, "{body}");
+                assert_eq!(body.ends_with(" always stay."), folders, "{body}");
+            }
+        }
+        for only in [Some("a"), None] {
+            let question = delete_folders_question(only.map_or(2, |_| 1), only);
+            assert!(question.is_danger);
+            assert!(question.body.contains("Files you added to "));
+            assert!(question.body.contains(" stay. This can’t be undone."));
         }
     }
 

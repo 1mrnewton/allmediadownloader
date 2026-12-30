@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use allmedia_core::settings::{AskQuality, Change};
 
-use super::{choosing::open_site, *};
+use super::{choosing::open_site, torrents::open_torrents, *};
 use crate::{
     clipboard::{Shown, tests::watch_the_one_of_tests},
     theme::{SP_8, SP_16},
@@ -185,6 +185,22 @@ fn the_settings_decide_whether_the_quality_is_asked_for(cx: &mut TestAppContext)
         let mut rows = view.list.rows().iter();
         rows.any(|row| row.is_done() && row.job.url == link.as_str())
     });
+}
+
+#[gpui::test]
+fn a_magnet_link_is_offered_by_its_name(cx: &mut TestAppContext) {
+    cx.update(watch_the_one_of_tests);
+    let (mut screen, _site) = open_torrents("copied-magnet", cx);
+    screen.set_watching(true);
+    let hash = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+    let link = format!("magnet:?xt=urn:btih:{hash}&dn=A+film&tr=http://127.0.0.1:9/tok3n");
+    screen.copy_and_wait(&link);
+    screen.place("banner Download the magnet link you copied? A film");
+    screen.press_in_banner(false);
+    screen.until("the torrent", |view| view.list.rows().len() == 1);
+    // However it is written, it is the one in the list.
+    let again = format!("magnet:?dn=Another+name&xt=urn:btih:{hash}");
+    assert!(screen.copies_in_vain(&again));
 }
 
 #[gpui::test]
