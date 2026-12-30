@@ -1033,8 +1033,7 @@ fn several_links_are_added_from_the_clipboard_too(cx: &mut TestAppContext) {
     screen.copy(&copied);
     screen.keys("secondary-shift-v");
     screen.until("the links", |view| view.list.rows().len() == 3);
-    let isnt_a_link = "This isn’t a link. Links start with http:// or https://";
-    let mut said = vec![format!("2 of 5 links weren’t added. {isnt_a_link}")];
+    let mut said = vec!["2 of 5 links weren’t added. 1 of them isn’t a link.".to_owned()];
     assert_eq!(screen.told(), said);
     // What is being typed is left alone.
     assert_eq!((screen.typed().as_str(), screen.refusal()), ("hello", None));
@@ -1042,7 +1041,11 @@ fn several_links_are_added_from_the_clipboard_too(cx: &mut TestAppContext) {
     for (copied, told) in [
         ("two words", "There’s no link on the clipboard.".to_owned()),
         ("", "There’s no link on the clipboard.".to_owned()),
-        ("word", format!("The link wasn’t added. {isnt_a_link}")),
+        (
+            "word",
+            "The link wasn’t added. This isn’t a link. Links start with http:// or https://"
+                .to_owned(),
+        ),
     ] {
         screen.copy(copied);
         screen.keys("secondary-shift-v");
@@ -1184,7 +1187,7 @@ fn links_of_a_second_start_that_are_refused_are_told_in_a_toast(cx: &mut TestApp
     assert!(matches!(second.join().unwrap(), Place::HandedOver));
     assert_eq!(
         screen.told(),
-        ["2 of 3 links weren’t added. Magnet links can’t be downloaded yet."]
+        ["2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."]
     );
     screen.until("the good link", |view| {
         view.list.order(Filter::All).len() == 1
