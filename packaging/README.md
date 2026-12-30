@@ -9,7 +9,7 @@ installer for Windows is written, and not built yet.
 | `macos/package.sh` | Makes the app bundle and the disk image |
 | `macos/test.sh` | Tests that `package.sh` stops where it can't work and lets go of its image, with two small programs in the place of the app |
 | `macos/Info.plist` | What macOS reads about the app |
-| `macos/opens/` | Links and files the app may offer to open, each a part of its own, none in use yet |
+| `macos/opens/` | The links and files the app is offered for, each a part of its own |
 | `macos/icon/` | The icon: two drawings, the PNGs and the `.icns` made from them |
 | `linux/package.sh` | Makes the `.deb` and the AppImage from programs that were built on Linux |
 | `linux/test.py` | Tests all of `linux/` with stand-ins for the programs, on any system |
@@ -69,10 +69,52 @@ Contents/Resources/browser-extension/  the extension, see below
   on Intel it is 10.12), and gpui 0.2.2 compiles its shaders for 10.15.7 (its
   `build.rs`). The script builds for 11.0 and checks that both programs say so.
   They were not tried on a system older than 27.0.
-- **It claims no links and no files.** The app can't take them from the system
-  yet. When it can, the name of the part goes into `OPENS` in `package.sh`.
+- **It can open magnet links, `.torrent` files and its own links**, see
+  [below](#links-and-files). `OPENS` in `package.sh` has the names of the parts
+  of `macos/opens/`; `OPENS= packaging/macos/package.sh` makes a bundle without
+  them.
 - **`LSMultipleInstancesProhibited` is not set.** The app finds a running one
   by itself and hands its links over.
+
+### Links and files
+
+All three systems get the same: `magnet:` links, `.torrent` files, and links
+that begin with `allmedia:`.
+
+**A package offers the app, and never makes it the one that opens them.** What
+opens a magnet link or a torrent now goes on doing so until the user chooses
+another. On macOS the app is an `Alternate` for `.torrent` files, on Linux it
+is in the `MimeType` of its `.desktop` file, and no script calls `xdg-mime`. On
+Windows it is on the lists that Windows chooses from. If nothing else is
+installed for a kind of link, the system may take the app by itself.
+
+How the user chooses it:
+
+- **macOS, `.torrent`:** select a file in the Finder, *File > Get Info*, *Open
+  with*, and then *Change All*
+  ([Apple](https://support.apple.com/guide/mac-help/choose-an-app-to-open-a-file-on-mac-mh35597/mac)).
+- **macOS, links:** we know of no place in the system settings for magnet
+  links. A program can
+  [ask macOS for it](https://developer.apple.com/documentation/appkit/nsworkspace/setdefaultapplication(at:toopenurlswithscheme:completion:)),
+  and the app does not do that yet.
+- **Linux:** in the settings of the desktop, or in a terminal:
+
+  ```sh
+  xdg-mime default io.github._1mrnewton.allmediadownloader.desktop \
+      x-scheme-handler/magnet application/x-bittorrent
+  xdg-mime query default x-scheme-handler/magnet
+  ```
+
+- **Windows:** *Settings > Apps > Default apps*, see
+  [its README](windows/README.md#links-and-files).
+
+**The app's own links** are for web pages and scripts:
+`allmedia:add?url=https%3A%2F%2Fexample.org%2Fa.zip` shows the window with that
+link in its field, and the user decides about the rest. Any page can have such a
+link, so it never starts, changes or removes a download, and it leaves a field
+alone that has text in it. `allmedia:` shows the window. `url` is there once, is
+percent-encoded, and is an `http`, `https` or `magnet` link. Everything else is
+refused in one sentence. `apps/allmedia-desktop/src/open_links` reads them.
 
 ### The extension
 

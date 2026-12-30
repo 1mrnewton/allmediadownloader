@@ -17,9 +17,9 @@ umask 022
 SIGN_IDENTITY=${SIGN_IDENTITY:--}
 
 # What macOS may hand to the app: the names of files in opens/, with spaces
-# between them. Each one is a promise, so it is added when the app keeps it:
-# "magnet torrent" with M6, "amd" with the app's own links.
-OPENS=${OPENS:-}
+# between them. The user chooses which app opens a link or a file; this only
+# puts the app on the list. With OPENS set to nothing it is not on it.
+OPENS=${OPENS-magnet torrent allmedia}
 
 # The oldest macOS it starts on. Rust's own floor for Apple silicon; gpui
 # 0.2.2 builds its shaders for 10.15.7. Not tried on a system that old.
