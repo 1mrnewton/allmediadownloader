@@ -544,6 +544,15 @@ fn clip(name: &str, pictures: &[f64], end: f64, ahead: f64, most: usize, longer:
     clip
 }
 
+/// The same clip, with its sound written as it comes in PES packets that are
+/// all full but the last.
+fn written(name: &str, pictures: &[f64], end: f64, ahead: f64, most: usize, longer: f64) -> Pieces {
+    let mut clip = clip(name, pictures, end, ahead, 1, longer);
+    clip.write_sound(most, ahead);
+    clip.recount(true);
+    clip
+}
+
 /// So many pictures at this pace.
 fn moving(count: u32, pace: f64) -> (Vec<f64>, f64) {
     let pictures = (0..count).map(|at| f64::from(at) / pace).collect();
@@ -611,6 +620,40 @@ fn a_picture_is_cut_where_the_pieces_before_it_end_with_sound() {
 }
 
 #[test]
+fn a_picture_is_cut_wherever_the_sound_happens_to_end_beside_it() {
+    // The sound is written when it is due or earlier, in small PES packets, and
+    // so some pieces end with a picture. Many pictures in the middle of a clip
+    // end when the sound does that was written last.
+    for fixture in ["plain", "h264"] {
+        for (count, pace) in [(78, 25.0), (83, 25.0), (97, 25.0), (88, 30.0), (116, 30.0)] {
+            for most in [1, 3, 6] {
+                for ahead in [0.0, 0.1, 0.5] {
+                    let (pictures, end) = moving(count, pace);
+                    let mut clip = Pieces::paced(fixture, &pictures, end, ahead, 0.7);
+                    clip.write_sound(most, ahead);
+                    clip.recount(true);
+                    // Inside the last picture all of the sound may be there, and
+                    // end with that. Then nothing says that the picture is cut.
+                    let packets = ts::packets_of(clip.0.last().expect("a piece"));
+                    let last = packets
+                        .iter()
+                        .rposition(|packet| pid(packet) == ts::PICTURE && ts::starts(packet))
+                        .expect("a picture");
+                    let mut after = packets[last..].iter();
+                    let is_over = after.all(|packet| pid(packet) != ts::SOUND);
+                    let name = format!("ts-cut-due-{fixture}-{count}-{pace}-{most}-{ahead}");
+                    let parts = parts(&name, &clip);
+                    assert!(
+                        parts.iter().all(|cut| is_over && *cut > last),
+                        "{name}: {parts:?}, the last starts at {last}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn without_sound_a_picture_is_cut_when_its_last_packet_is_full() {
     let mut inside = 0;
     for count in [97, 101, 108, 116] {
@@ -661,7 +704,7 @@ fn the_last_picture_before_a_clip_with_its_own_count_stays() {
         ] {
             for spare in [0, 1, 2, 3, 10] {
                 for ahead in [-0.5, 0.0, 0.5] {
-                    let mut clip = clip(fixture, &pictures, end, ahead, 14, 0.0);
+                    let mut clip = written(fixture, &pictures, end, ahead, 14, 0.0);
                     clip.spare_at_the_end(spare);
                     clip.recount(true);
                     // The next one counts from zero. Or it goes on somewhere,
@@ -688,24 +731,29 @@ fn the_last_picture_before_a_clip_with_its_own_count_stays() {
 
 #[test]
 fn the_last_picture_of_a_clip_of_any_length_stays() {
-    // How the sound is written, and how many of 108 clips may lose the picture.
-    // Those have a short last piece with no sound in it, or none that says
-    // whether the picture is over.
-    for (what, is_held, ahead, longer, most) in [
-        ("held", true, 0.0, 0.0, 7),
-        ("held and longer", true, 0.0, 0.2, 0),
-        ("held and shorter", true, 0.0, -0.2, 46),
-        ("later", false, -0.5, 0.0, 1),
-        ("beside", false, 0.0, 0.0, 7),
-        ("ahead", false, 0.2, 0.0, 13),
+    // How the sound is written, and how many of 108 clips may lose the picture,
+    // by the number of frames in a PES packet. Those are clips where nothing
+    // tells the end from a cut: the sound ends more than half a picture away from
+    // it, which is common at 50 pictures a second, or is no less ahead than usual
+    // and has no short packet at the end. Or the last piece is short and has none.
+    for (what, is_held, ahead, longer, all) in [
+        ("held", true, 0.0, 0.0, [(1, 7), (14, 7)]),
+        ("held and longer", true, 0.0, 0.2, [(1, 0), (14, 0)]),
+        ("held and shorter", true, 0.0, -0.2, [(1, 46), (14, 46)]),
+        ("later", false, -0.5, 0.0, [(1, 0), (14, 0)]),
+        ("beside", false, 0.0, 0.0, [(1, 2), (14, 54)]),
+        ("ahead", false, 0.2, 0.0, [(1, 41), (14, 41)]),
     ] {
-        for frames in [1, 14] {
+        for (frames, most) in all {
             let mut lost = Vec::new();
             for fixture in ["plain", "h264", "hevc"] {
                 for (counts, pace) in [(88..100, 25.0), (88..100, 30.0), (148..160, 50.0)] {
                     for count in counts {
                         let (pictures, end) = moving(count, pace);
-                        let mut clip = clip(fixture, &pictures, end, ahead, frames, longer);
+                        let mut clip = match is_held {
+                            true => clip(fixture, &pictures, end, ahead, frames, longer),
+                            false => written(fixture, &pictures, end, ahead, frames, longer),
+                        };
                         if is_held {
                             clip.hold_sound();
                         }

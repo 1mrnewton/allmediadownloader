@@ -409,6 +409,58 @@ impl Pieces {
         }
     }
 
+    /// Writes the sound in PES packets of `most` frames that say how long they
+    /// are, each as soon as a picture is decoded that comes less than `ahead`
+    /// seconds before it, and what is left behind the last. A new piece starts
+    /// with a picture, so the sound that is due then ends the one before.
+    pub(crate) fn write_sound(&mut self, most: usize, ahead: f64) {
+        let ahead = (ahead * SECOND as f64) as i64;
+        let old = pes_of(&self.whole(), SOUND);
+        let frames: Vec<AacFrame> = old.iter().flat_map(|pes| frames_of(pes)).collect();
+        let mut sound = frames.chunks(most).peekable();
+        let mut count = 0;
+        let mut written = |until: i64| {
+            let mut out = Vec::new();
+            while let Some(some) = sound.next_if(|some| some[0].time < until) {
+                let bytes: Vec<&[u8]> = some.iter().map(|frame| frame.bytes).collect();
+                out.extend(packets(
+                    SOUND,
+                    &pes(0xC0, some[0].time, &bytes.concat()),
+                    &mut count,
+                ));
+            }
+            out
+        };
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        for piece in &self.0 {
+            let mut out = Vec::new();
+            let mut is_first = true;
+            for packet in packets_of(piece)
+                .iter()
+                .filter(|p| pid(p.as_slice()) != SOUND)
+            {
+                if pid(packet) == PICTURE && starts(packet) {
+                    let header = &packet[contents(packet)..];
+                    let at = if header[7] >> 6 == 3 { 14 } else { 9 };
+                    let due = written(timestamp(&header[at..]) + ahead);
+                    match pieces.last_mut().filter(|_| is_first) {
+                        Some(last) => last.extend(due),
+                        None => out.extend(due),
+                    }
+                    is_first = false;
+                }
+                out.extend(packet);
+            }
+            pieces.push(out);
+        }
+        pieces
+            .last_mut()
+            .expect("a piece")
+            .extend(written(i64::MAX));
+        self.0 = pieces;
+        self.state_sound();
+    }
+
     /// Writes each PES packet of sound where the next one starts, and the last
     /// of a piece at its end, as a muxer does that collects sound until a
     /// packet is full and puts what is left behind the pictures of the piece.

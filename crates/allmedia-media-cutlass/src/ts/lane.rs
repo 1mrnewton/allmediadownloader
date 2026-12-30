@@ -17,7 +17,7 @@ use super::{
     sets::Refused,
     sound::Sound,
     tables,
-    times::{Line, Part, Times, Which},
+    times::{Line, Part, Times, USUAL, Which, is_moving},
 };
 
 /// So many scrambled packets are protection and no damage.
@@ -134,6 +134,50 @@ impl Ends {
     }
 }
 
+/// How far the sound that was written reached beyond each picture of a clip when
+/// that started. A writer keeps to its way through a clip, so the least of that
+/// hardly changes, until there is no sound left to write.
+#[derive(Default)]
+struct Leads {
+    /// The file the clip starts in.
+    from: usize,
+    /// That of the last picture, as far as it is known.
+    last: Option<i64>,
+    /// The least of all before the last, and how many those are.
+    least: Option<i64>,
+    count: u32,
+}
+
+impl Leads {
+    /// The number of pictures that show what the least is. It depends on where
+    /// the PES packets of sound end, and those may have a third of a second.
+    const ENOUGH: u32 = 32;
+
+    /// A clip starts in this file. Those before it say nothing of it.
+    fn start(&mut self, file: usize) {
+        if self.from != file {
+            *self = Self {
+                from: file,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn add(&mut self, lead: Option<i64>) {
+        if let Some(last) = std::mem::replace(&mut self.last, lead) {
+            self.least = Some(self.least.map_or(last, |least| least.min(last)));
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    /// Whether the last is less than any before by a good part of a picture,
+    /// which lasts so long: the sound was over by then.
+    fn is_running_out(&self, lasts: i64) -> bool {
+        let both = self.last.zip(self.least);
+        self.count >= Self::ENOUGH && both.is_some_and(|(last, least)| last < least - lasts / 2)
+    }
+}
+
 /// What the streams of a program share.
 #[derive(Default)]
 pub(crate) struct Common {
@@ -143,6 +187,7 @@ pub(crate) struct Common {
     ended: [Option<(usize, bool)>; 2],
     pub(crate) counting: Counting,
     ends: Ends,
+    leads: Leads,
     /// The number of the file that has what is being taken in, which may have
     /// waited until a later one was read. It stays when that is refused.
     pub(crate) taking: Option<usize>,
@@ -164,6 +209,7 @@ impl Common {
     pub(crate) fn next_file(&mut self, file: usize) {
         if self.counting.next_file() {
             self.ends = Ends::default();
+            self.leads.start(file);
         }
         if let Some((last, is_followed)) = self.ended[Which::Picture as usize]
             && last == file
@@ -172,22 +218,43 @@ impl Common {
         }
     }
 
+    /// Takes note of a picture with this time, which starts here.
+    fn starts_picture(&mut self, time: u64, file: usize) {
+        // In front of a clip with a count of its own is the sound of another.
+        let is_new = self.counting.broke;
+        if is_new {
+            self.leads.start(file);
+        }
+        let here = is_new.then_some(file as u64);
+        self.leads.add(self.line.lead(time, here));
+    }
+
     /// Whether the picture that a file ended with is whole, as far as that
     /// shows in the sound of the file. It is when some of that comes after it.
     ///
-    /// Many writers put what they have left of the sound at the end of every
-    /// file. Where all files before this one end with sound, it is cut. Others
-    /// write the sound ahead, and then it has to be over with the picture. And
-    /// no picture may be missing that is shown before it.
+    /// Otherwise the sound has to be over with the picture. That it ends beside
+    /// one that moves may be chance, so something has to show that it ran out:
+    /// it is less ahead than it ever was, or its last PES packet is a short one.
+    /// Many writers put such a rest at the end of every file, though. Where all
+    /// files before this one end with sound, the picture is cut. And no picture
+    /// may be missing that is shown before it.
     fn is_last_picture_whole(&self, lasts: Option<i64>) -> bool {
         let Some((file, is_followed)) = self.ended[Which::Picture as usize] else {
             return true;
         };
         let file = file as u64;
-        is_followed
-            || self.ends.before != Some(false)
-                && self.line.end_together(file, lasts)
-                && !self.line.ends_early(file, lasts)
+        let stands = lasts.unwrap_or(USUAL);
+        let may_end_so = self.ends.before != Some(false);
+        let line = &self.line;
+        let is_over = || match is_moving(stands) {
+            true => {
+                line.end_together(file, stands)
+                    && (self.leads.is_running_out(stands)
+                        || may_end_so && line.ends_with_a_rest(file))
+            }
+            false => may_end_so && line.may_end_with_a_slide(file, stands),
+        };
+        is_followed || is_over() && !line.ends_early(file, lasts)
     }
 }
 
@@ -335,6 +402,9 @@ impl Lane {
         self.quiet = false;
 
         if let Some((time, shown)) = started {
+            if which == Which::Picture {
+                common.starts_picture(time, file);
+            }
             self.times
                 .starts(time, shown, file as u64, &mut common.line);
         }
@@ -543,6 +613,34 @@ mod tests {
         counting.joins(3, 4);
         counting.joins(3, 4);
         assert!(!counting.goes_on());
+    }
+
+    #[test]
+    fn sound_runs_out_when_it_is_less_ahead_than_ever() {
+        let picture = 3600;
+        let leads = |before: u32, last: Option<i64>| {
+            let mut leads = Leads::default();
+            leads.start(3);
+            // Ahead by 0.1 s, and by what is left of a PES packet.
+            for number in 0..before {
+                leads.add(Some(9000 + i64::from(number * picture as u32 % 6269)));
+            }
+            leads.add(last);
+            leads
+        };
+        assert!(leads(40, Some(4000)).is_running_out(picture));
+        assert!(!leads(40, Some(9000)).is_running_out(picture));
+        assert!(!leads(40, Some(8000)).is_running_out(picture));
+        assert!(!leads(40, None).is_running_out(picture));
+        assert!(!leads(20, Some(4000)).is_running_out(picture));
+        // Another clip is written in another way.
+        let mut next = leads(40, Some(9000));
+        next.start(3);
+        next.add(Some(4000));
+        assert!(next.is_running_out(picture));
+        next.start(4);
+        next.add(Some(100));
+        assert!(!next.is_running_out(picture));
     }
 
     #[test]

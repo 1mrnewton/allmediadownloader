@@ -82,7 +82,7 @@ const SECOND: i64 = 90_000;
 const MINUTE: i64 = 60 * SECOND;
 
 /// The distance from one picture to the next while nothing says what it is.
-const USUAL: i64 = 3000;
+pub(crate) const USUAL: i64 = 3000;
 
 /// How many bytes, and PES packets, may wait for a time.
 const WAITING: (usize, usize) = (4 * 1024 * 1024, 1024);
@@ -157,6 +157,8 @@ struct Span {
     second: Option<i64>,
     /// The furthest that two in a row are apart, unless one is missing there.
     step: Option<i64>,
+    /// The closest that two in a row are.
+    least_step: Option<i64>,
     /// How long what has the last of them lasts, once that is known.
     lasts: i64,
     /// The first and the last moment something of it is shown, from the first
@@ -349,7 +351,10 @@ impl Line {
             let step = distance(span.last, time);
             span.second.get_or_insert(step);
             let is_step = (1..=JOINED).contains(&step);
-            span.step = span.step.max(is_step.then_some(step));
+            if is_step {
+                span.step = span.step.max(Some(step));
+                span.least_step = Some(span.least_step.map_or(step, |least| least.min(step)));
+            }
             (span.last, span.lasts) = (time, 0);
             return;
         }
@@ -364,6 +369,7 @@ impl Line {
             most: 0,
             second: None,
             step: None,
+            least_step: None,
             lasts: 0,
             shown: None,
             before: None,
@@ -491,36 +497,69 @@ impl Line {
             .is_some_and(|((last, before), lasts)| last - before > lasts + lasts / 2)
     }
 
-    /// Whether the sound of a file is over with its last picture, which lasts so
-    /// long: the last PES packet of it starts before the picture is over and
-    /// ends after that. And it ends right there, or is shorter than others are,
+    /// Whether the sound of a file ends while its last picture is shown, which
+    /// lasts so long. That goes for one picture only. A file with no sound has
+    /// it in the one before, when it is written ahead.
+    ///
+    /// It says little alone: what is written last ends beside some picture in the
+    /// middle of a file too.
+    pub(crate) fn end_together(&self, file: u64, lasts: i64) -> bool {
+        let sound = self.spans_near(Which::Sound, file)[0];
+        let sound = sound.filter(|sound| sound.lasts > 0);
+        let over = self.over(file, lasts);
+        sound.zip(over).is_some_and(|(sound, over)| {
+            (-lasts / 2..lasts / 2).contains(&distance(over, sound.ends()))
+        })
+    }
+
+    /// Whether the last PES packet of sound in a file is shorter than any that
+    /// another follows in its file. Then it has what was left.
+    pub(crate) fn ends_with_a_rest(&self, file: u64) -> bool {
+        let steps = self.spans[Which::Sound as usize].iter();
+        let least = steps.filter_map(|span| span.least_step).min();
+        let sound = self.span(Which::Sound, file);
+        sound
+            .zip(least)
+            .is_some_and(|(sound, least)| sound.lasts > 0 && sound.lasts + EXACT < least)
+    }
+
+    /// Whether the sound of a file may be over with its last slide, which stands
+    /// so long: the last PES packet of it starts before that is over and ends
+    /// after that. And it ends right there, or is shorter than others are,
     /// because it has what was left. Not all say where they end.
     ///
-    /// Without any sound nothing says that it is. A file with slides may have one
-    /// alone, whose sound is in others. A file with pictures that move and no
-    /// sound has it in the file before, when it is written ahead. That has to end
-    /// right with the last picture, and says nothing of a first one that is alone.
-    pub(crate) fn end_together(&self, file: u64, lasts: Option<i64>) -> bool {
-        let lasts = lasts.unwrap_or(USUAL);
+    /// Without any sound nothing says that it is. A file may have a slide alone,
+    /// whose sound is in others.
+    pub(crate) fn may_end_with_a_slide(&self, file: u64, lasts: i64) -> bool {
         let [Some(sound), _] = self.spans_near(Which::Sound, file) else {
             return false;
         };
-        let Some(picture) = self.span(Which::Picture, file) else {
+        let Some(over) = self.over(file, lasts).filter(|_| sound.file == file) else {
             return true;
         };
-        let shown = picture.shown.map_or(picture.most, |(_, last)| last);
-        let over = moved(picture.first, shown + lasts);
-        let is_beside = distance(over, sound.ends()).abs() <= lasts.max(USUAL);
-        if sound.file != file {
-            return !is_moving(lasts) || is_beside && picture.second.is_some();
-        }
         let most = self.spans[Which::Sound as usize].iter();
         let most = most.filter_map(|span| span.step).max();
         let after = distance(sound.last, over);
+        let is_beside = distance(over, sound.ends()).abs() <= lasts;
         let is_rest = most.is_none_or(|most| sound.lasts + EXACT < most);
         after >= -ROUNDING
             && most.is_none_or(|most| after <= most + EXACT)
             && (sound.lasts == 0 || is_beside || is_rest)
+    }
+
+    /// When the last picture of a file is over, which lasts so long.
+    fn over(&self, file: u64, lasts: i64) -> Option<u64> {
+        let picture = self.span(Which::Picture, file)?;
+        let shown = picture.shown.map_or(picture.most, |(_, last)| last);
+        Some(moved(picture.first, shown + lasts))
+    }
+
+    /// How far the sound that was written so far goes beyond this time of a
+    /// picture, when that is known. `here` is the file it has to be in.
+    pub(crate) fn lead(&self, time: u64, here: Option<u64>) -> Option<i64> {
+        let sound = self.spans[Which::Sound as usize].back()?;
+        let is_it = sound.lasts > 0 && here.is_none_or(|file| file == sound.file);
+        is_it.then(|| distance(time, sound.ends()))
     }
 
     /// Whether a time that one of the streams starts a file with is before its
@@ -1798,7 +1837,7 @@ fn stated(part: &Part<RawPes>) -> Option<u64> {
 }
 
 /// Whether pictures that are so far apart are a film and no slides.
-fn is_moving(apart: i64) -> bool {
+pub(crate) fn is_moving(apart: i64) -> bool {
     apart < SECOND / 2
 }
 
