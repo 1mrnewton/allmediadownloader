@@ -42,16 +42,16 @@ The payload is JSON in an envelope of
 {
   "app": {"from": "0.2.0", "before": "0.4.0"},
   "patches": {
-    "instagram": {"doc_id": "8845758582119845"},
+    "x": {"query_id": "2ICDjqPd81tulZcYrtpTuQ"},
     "gitlab": {"api_base": "https://gitlab.com/api/v4"}
   }
 }
 ```
 
-- `patches`: by the id of the extractor, then by the name of the value. The
-  names of each extractor are in its site note. A file replaces the one before
-  it as a whole; what it leaves out has its default again. `{"patches": {}}`
-  takes everything back.
+- `patches`: by the id of the extractor, then by the name of the value. Both are
+  in the source of the extractor, where it asks for the value. A name that none
+  asks for changes nothing. A file replaces the one before it as a whole; what
+  it leaves out has its default again. `{"patches": {}}` takes everything back.
 - `app`, optional: the first version the file is for, and the first one that is
   too new for it. One of the two is enough. Other versions of the app keep what
   they have. A test version such as `0.4.0-beta.1` counts as `0.4.0`.
