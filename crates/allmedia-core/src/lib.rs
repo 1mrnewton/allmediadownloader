@@ -1086,7 +1086,10 @@ impl CoreHandle {
     /// A file is the same if its server says the same size and the same ETag or
     /// date. Where it says neither, the name has to be the same, and so have
     /// some of the bytes that are on disk already. A media has to have the
-    /// job's format.
+    /// job's format. A stream has no size: it is the same if it isn't known to
+    /// be longer or shorter, and has the pieces that are on disk already, some
+    /// of which are compared. If there are none, it has to come from the very
+    /// page that was opened.
     ///
     /// [`CoreError::NotAllowed`] for a job that needs none, that finds its
     /// links by itself, or whose page nobody knows.
@@ -1095,9 +1098,12 @@ impl CoreHandle {
     }
 
     /// Goes on with a link that the user has for a download whose own has
-    /// expired or is refused. It has to lead to the same file: else this fails
-    /// with [`CoreError::AnotherFile`], and with [`CoreError::Failed`] if it
-    /// leads to nothing. The download is as it was then.
+    /// expired or is refused. It has to lead to the same file, or to the same
+    /// stream, by what [`CoreHandle::wait_for_fresh_link`] says of both: else
+    /// this fails with [`CoreError::AnotherFile`], and with
+    /// [`CoreError::Failed`] if it leads to nothing. The download is as it was
+    /// then. If nothing of it is on disk that could be compared, a link is taken
+    /// that nothing speaks against.
     ///
     /// The headers of the old link go with the new one if it has the same
     /// origin (scheme, host and port).

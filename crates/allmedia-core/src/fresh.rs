@@ -26,15 +26,34 @@
 //!    - a job that has never heard a size has nothing on disk. For it the name
 //!      decides, if that says something, and the address of the page may only
 //!      differ in its query;
-//!    - of a media the format is the same, and of a stream the link up to its
-//!      query as well, or the length if the address of the page differs only in
-//!      its query.
-//! 3. **The one asked last**, of several that a link fits.
+//!    - of a media the format is the same.
+//! 3. **The stream.** A media that comes in parts, such as an HLS or DASH
+//!    stream, has no size and no ETag, and two videos of one site often have
+//!    pieces of the same names. So for these:
+//!    - two lengths that are known and differ are of two videos;
+//!    - what the job has on disk has to be in the stream: all of its pieces are
+//!      listed there, at the same places, and of two of them the server has the
+//!      same bytes ([`allmedia_assemble::Assembler::holds`]). Then neither the
+//!      page nor the link matters. Neither do they help where the bytes differ;
+//!    - a job with nothing on disk, or only what many videos begin with, takes a
+//!      link from the very page that was opened, if the length is the same or
+//!      the link differs only in its query. It can get another video of that
+//!      page then, but a whole one.
+//! 4. **The one asked last**, of several that a link fits.
 //!
 //! What can't be found out in [`LONGEST_LOOK`] fits nothing. Then the link is
-//! an ordinary download, and the jobs go on waiting. While the job runs, the
-//! engine compares every answer with the file it has, and that is the last
-//! word: two files are never mixed.
+//! an ordinary download, and the jobs go on waiting.
+//!
+//! A link that the user pastes has to fit in the same way, but for its page.
+//! With nothing on disk that speaks against it, it is taken.
+//!
+//! ## What keeps two files apart
+//!
+//! Of a job that is a single file, the engine compares every answer with the
+//! file it has while the job runs, and starts over if it is another one. A
+//! stream has no such guard: its pieces are known by their names and by the job
+//! they are for. What is found out here, before the job gets the link, is all
+//! there is.
 
 mod judge;
 
