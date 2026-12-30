@@ -29,13 +29,17 @@ allmedia-core.workspace = true
 allmedia-ipc = { path = "../../crates/allmedia-ipc" }
 # The log file. By path: only the apps use it.
 allmedia-log = { path = "../../crates/allmedia-log" }
+# The icon and its menu that keep the app within reach while its window is
+# closed. By path: only this app has one.
+allmedia-tray = { path = "../../crates/allmedia-tray" }
 gpui = "0.2.2"
 # Cuts the small pictures to their slot. gpui decodes them with it, and
 # takes points in its type only, so this is the version that gpui has.
 image = { version = "0.25", default-features = false }
-# The error type of the receiver `CoreHandle::subscribe` returns, and the
-# small runtime that serves other processes (`allmedia-ipc` needs one).
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+# The error type of the receiver `CoreHandle::subscribe` returns, the small
+# runtime that serves other processes (`allmedia-ipc` needs one), and the
+# signals that end the app from outside.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync"] }
 # The app's own lines in the log.
 tracing.workspace = true
 
