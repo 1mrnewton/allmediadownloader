@@ -11,6 +11,8 @@ use allmedia_stream::{PieceError, StreamError};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{error, warn};
 
+use crate::naming::as_user_sees;
+
 /// What the user reads when a download crashed. The details are in the log.
 pub(crate) const CRASHED: &str = "the app hit an internal error with this download; try again";
 
@@ -99,6 +101,22 @@ impl Failure {
             ..FailureFacts::default()
         };
         Self::new(FailureKind::Disk, message).with(facts)
+    }
+
+    /// The same for a file or a folder of a download that is made of parts.
+    /// A piece of a stream means nothing to the user, so its place is only in
+    /// the log.
+    fn disk_at(path: &Path, source: &io::Error) -> Self {
+        warn!("{}: {source}", path.display());
+        let place = as_user_sees(path).display();
+        let problem = DiskProblem::from(source);
+        let words = match problem {
+            DiskProblem::Full { .. } => format!(
+                "not enough space on the disk that {place} is on; free up some and try again"
+            ),
+            _ => format!("{place}: {source}"),
+        };
+        Self::disk(problem, words)
     }
 
     pub(crate) fn with(self, facts: FailureFacts) -> Self {
@@ -738,7 +756,7 @@ impl From<StreamError> for Failure {
                 facts = piece_facts(cause);
                 piece_kind(cause)
             }
-            StreamError::Io { source, .. } => return Self::disk(source.into(), e.to_string()),
+            StreamError::Io { path, source } => return Self::disk_at(path, source),
             StreamError::Busy { .. } => return Self::disk(DiskProblem::Other, e.to_string()),
             StreamError::NoSegments => FailureKind::NoMedia,
             // Well formed, and more than the app can do yet.
@@ -830,9 +848,10 @@ impl From<AssembleError> for Failure {
             | AssembleError::NotAWorkFolder { .. } => {
                 return Self::disk(DiskProblem::Other, e.to_string());
             }
-            AssembleError::Io { ref source, .. } => {
-                return Self::disk(source.into(), e.to_string());
-            }
+            AssembleError::Io {
+                ref path,
+                ref source,
+            } => return Self::disk_at(path, source),
             AssembleError::Unsupported(_) => FailureKind::Unsupported,
             AssembleError::OutOfStep { .. } => FailureKind::NeedsStreams,
             AssembleError::Invalid(_) => FailureKind::Internal,
@@ -853,8 +872,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use allmedia_extract::Elsewhere;
+    use allmedia_store::JobId;
 
     use super::*;
+    use crate::naming::work_path;
 
     fn url() -> Url {
         Url::parse("https://site.example/watch/1").unwrap()
@@ -1202,6 +1223,45 @@ mod tests {
                 cause: Box::new(MediaError::io(path(), io())),
             };
             assert_eq!(disk(finish.into()), problem);
+        }
+    }
+
+    #[test]
+    fn a_full_disk_is_named_by_the_folder_and_not_by_a_piece() {
+        let folder = Path::new("downloads");
+        let work = work_path(&folder.join("Film.mp4"), JobId::new());
+        let piece = work.join("part-0").join("seg-000003.ts.part");
+        let said = |path: &Path, kind| {
+            let io = || io::Error::from(kind);
+            let stream = Failure::from(StreamError::Io {
+                path: path.to_owned(),
+                source: io(),
+            });
+            let part = Failure::from(AssembleError::Io {
+                path: path.to_owned(),
+                source: io(),
+            });
+            assert_eq!(stream, part);
+            stream
+        };
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            for path in [&piece, &work] {
+                let failure = said(path, kind);
+                assert_eq!(
+                    failure.message,
+                    "not enough space on the disk that downloads is on; free up some and try again"
+                );
+                let full = DiskProblem::Full { room: None };
+                assert_eq!(failure.facts.disk, Some(full));
+            }
+        }
+        let denied = said(&piece, io::ErrorKind::PermissionDenied).message;
+        assert!(denied.starts_with("downloads: "), "{denied}");
+        // A file of the user's own is named, and so is a folder of theirs.
+        for own in ["Film.mp4", ".amd-old/Film.mp4"] {
+            let own = folder.join(own);
+            let failure = said(&own, io::ErrorKind::PermissionDenied);
+            assert!(failure.message.starts_with(own.to_str().unwrap()));
         }
     }
 
