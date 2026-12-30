@@ -348,9 +348,10 @@ refused for it. A refusal is `StreamError::NoRoom`.
 `aes::Aes128` decrypts ordinary HLS encryption (`METHOD=AES-128`): it is a
 `Decryptor` to put into `FetchOptions::decryptor`.
 
-`Decryptor` is the one place where decryption plugs in. It is called once
+`Decryptor` is the one place where decryption plugs in. It is called
 for every encrypted piece, after the piece is complete under its temporary
-name and before the rename, with the key's link, the IV (the key tag's own,
+name and before the rename, first to get the key (`prepare`) and then to
+decrypt (`decrypt`), with the key's link, the IV (the key tag's own,
 or the segment's media sequence number when the tag has none) and the
 sequence number. It replaces the content of the file. The fetch itself never
 asks for a key.

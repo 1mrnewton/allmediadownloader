@@ -131,7 +131,9 @@ impl Partial {
             bytes: 0,
             total: 0,
             file: None,
-            validator: Validator::None,
+            // As older versions know it, which skip a line they can't read and
+            // would go by the one before.
+            validator: Validator::Tag("-".to_owned()),
         }
     }
 
@@ -140,6 +142,7 @@ impl Partial {
         Self {
             bytes,
             total: bytes,
+            validator: Validator::None,
             ..Self::none(identity)
         }
     }
@@ -230,7 +233,7 @@ fn read_line(line: &str) -> Option<(String, Partial)> {
             _ => return None,
         },
     };
-    let is_known = part.validator != Validator::None || part.bytes == 0 || part.is_whole();
+    let is_known = part.validator != Validator::None || part.is_whole();
     (part.bytes <= part.total && is_known).then(|| (name.to_owned(), part))
 }
 
@@ -398,6 +401,10 @@ mod tests {
     fn a_line_that_is_cut_or_makes_no_sense_does_not_count() {
         let whole = "allmedia-stream-parts 1\na.ts 0000000000009f3a 5 900 - tag \"x\"\n";
         assert_eq!(parse(whole).len(), 1);
+        // Nobody could go on with it, unless there is nothing left to ask for.
+        let unnamed = whole.replace("tag \"x\"", "none -");
+        assert!(parse(&unnamed).is_empty());
+        assert_eq!(parse(&unnamed.replace(" 5 ", " 900 ")).len(), 1);
         for cut in "allmedia-stream-parts 1\n".len()..whole.len() {
             assert!(parse(&whole[..cut]).is_empty(), "cut at {cut}");
         }

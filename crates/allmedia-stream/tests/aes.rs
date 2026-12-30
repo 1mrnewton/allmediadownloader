@@ -251,6 +251,7 @@ fn one_key(plain: &[Vec<u8>], first_sequence: u64, iv: Option<[u8; 16]>, key_lin
 fn options(aes: Aes128) -> FetchOptions {
     FetchOptions {
         decryptor: Some(Arc::new(aes)),
+        retry_delay: Duration::from_millis(1),
         ..FetchOptions::default()
     }
 }
@@ -908,10 +909,7 @@ async fn a_passing_fault_of_the_key_server_does_not_end_the_fetch() {
     })
     .await;
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
-    let options = FetchOptions {
-        retry_delay: Duration::from_millis(1),
-        ..options(Aes128::new(support::net(), &request).unwrap())
-    };
+    let options = options(Aes128::new(support::net(), &request).unwrap());
     let folder = support::folder("aes-passing");
     let fetched = fetch(&support::net(), &request, &folder, &options).await;
     assert_plain(&fetched.unwrap(), &plain);
@@ -1012,10 +1010,7 @@ async fn a_passing_fault_of_the_proxy_does_not_end_the_fetch() {
     assert_eq!(fault.proxy_failure(), Some(ProxyFailure::Refused));
     proxy.forget();
 
-    let options = FetchOptions {
-        decryptor: Some(Arc::new(Aes128::new(net.clone(), &request).unwrap())),
-        ..FetchOptions::default()
-    };
+    let options = options(Aes128::new(net.clone(), &request).unwrap());
     let folder = support::folder("aes-proxy");
     let fetched = fetch(&net, &request, &folder, &options).await.unwrap();
     for (path, plain) in fetched.segments.iter().zip(&plain) {
