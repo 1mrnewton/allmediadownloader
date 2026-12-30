@@ -28,6 +28,7 @@ use crate::{
     Failure, FailureKind, JobRange,
     actor::Tried,
     choice::Offer,
+    cookies::Sent,
     failure::{Data, RunFailure, after_a_look},
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
@@ -277,6 +278,8 @@ pub(crate) struct JobTask {
     pub(crate) itx: mpsc::UnboundedSender<Internal>,
     /// The link the user added.
     pub(crate) link: SourceRequest,
+    /// Whose cookies were sent with it.
+    pub(crate) sent: Sent,
     /// How the job chooses its format.
     pub(crate) plan: Plan,
     /// Whether to stop once a media or a list has been found, so that the
@@ -331,7 +334,10 @@ impl JobTask {
 
     async fn run(self) {
         let (id, generation) = (self.id, self.generation);
-        let finish = |result| {
+        let finish = |mut result: Result<Ended, RunFailure>| {
+            if let Err(failed) = &mut result {
+                self.sent.note(&mut failed.failure);
+            }
             let _ = self.itx.send(Internal::Finished {
                 id,
                 generation,

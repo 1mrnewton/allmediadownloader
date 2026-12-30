@@ -90,8 +90,10 @@
 //!
 //! The user can hand over the cookies of one site at a time, from a
 //! `cookies.txt` ([`CoreHandle::read_cookies_file`]) or through the browser
-//! extension ([`CoreHandle::import_cookies`]). The core
-//! never opens a browser's own cookies.
+//! extension ([`CoreHandle::import_cookies`]). They go to that site alone, and
+//! a download that failed for a login ([`FailureKind::SignInNeeded`]) can then
+//! be resumed. If it fails like that again, [`FailureFacts::cookies_sent`] says
+//! that they were sent. The core never opens a browser's own cookies.
 //!
 //! ## Settings
 //!

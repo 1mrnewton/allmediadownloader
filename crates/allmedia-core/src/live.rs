@@ -202,7 +202,9 @@ struct Reader {
 
 impl Reader {
     async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
-        let cx = self.cx.with_link_headers(&link.url, &link.headers);
+        let cx = (self.cx)
+            .with_link_headers(&link.url, &link.headers)
+            .with_hop_headers(link.each_hop.clone());
         self.registry.extract(&cx, &link.url).await
     }
 }

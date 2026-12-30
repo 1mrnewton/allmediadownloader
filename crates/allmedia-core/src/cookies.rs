@@ -6,6 +6,7 @@
 //! store. The jar itself, and how the two are read, is `allmedia-cookies`.
 //!
 //! - `keep`: the jar, and its file beside the database
+//! - `send`: which of them go with a request
 //!
 //! The calls are not commands for the actor. Reading a file and saving one
 //! take as long as the disk does, and downloads go on meanwhile.
@@ -14,6 +15,7 @@
 //! error, no `Debug` text and no line of the log.
 
 mod keep;
+mod send;
 
 use std::{fmt, path::PathBuf, time::SystemTime};
 
@@ -30,6 +32,7 @@ use tokio::sync::oneshot;
 use tracing::info;
 
 pub(crate) use keep::Cookies;
+pub(crate) use send::Sent;
 
 use crate::{CoreError, CoreHandle, live::unix_ms};
 
@@ -141,7 +144,11 @@ impl CookiesFile {
 
 /// # Cookies the user hands over
 ///
-/// For posts that need a login.
+/// For posts that need a login. A site's cookies go to that site alone, with
+/// every request for its pages and its files, and with none of the small
+/// pictures. A change counts for what begins afterwards: a download that runs
+/// goes on as it began, and one that has failed can be
+/// [resumed](CoreHandle::resume).
 ///
 /// The core keeps them beside the database, unless [`CoreConfig::cookies`]
 /// says otherwise.

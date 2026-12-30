@@ -260,6 +260,7 @@ mod tests {
                     refused: true,
                     is_proxy: true,
                 })),
+                cookies_sent: true,
             },
             waits_for_network: true,
             ask: true,

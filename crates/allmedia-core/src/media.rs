@@ -753,7 +753,7 @@ fn is_the_link(info: &MediaInfo) -> bool {
 /// A file a site shares on the page at `link`: its own link, headers and
 /// name.
 fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
-    let mut request = SourceRequest::new(file.url);
+    let mut request = SourceRequest::new(file.url).each_hop(link.each_hop.clone());
     request.headers = file.http_headers.into_iter().collect();
     add_link_headers(&mut request, link);
     let name = file.name.trim();
@@ -775,7 +775,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
 
 /// The request for one format of `info`, the media at `link`.
 fn format_request(info: &MediaInfo, format: &Format, link: &SourceRequest) -> SourceRequest {
-    let mut request = SourceRequest::new(format.url.clone());
+    let mut request = SourceRequest::new(format.url.clone()).each_hop(link.each_hop.clone());
     request.headers = info
         .http_headers
         .iter()
@@ -789,7 +789,7 @@ fn format_request(info: &MediaInfo, format: &Format, link: &SourceRequest) -> So
 /// The same request, for the playlist of a stream. Its credentials go with
 /// the pieces and keys on the playlist's own server, and to no other.
 pub(crate) fn stream_request(request: SourceRequest) -> StreamRequest {
-    let mut stream = StreamRequest::new(request.url);
+    let mut stream = StreamRequest::new(request.url).each_hop(request.each_hop);
     stream.headers = request.headers;
     stream
 }

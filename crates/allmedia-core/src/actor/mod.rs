@@ -102,7 +102,7 @@ use crate::{
     Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
     Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace,
     choice::{Found, Offer},
-    cookies::Cookies,
+    cookies::{Cookies, Sent},
     failure::RunFailure,
     live::Sites,
     media::{Media, link_request, parse_selector},
@@ -711,8 +711,8 @@ impl Actor {
         headers: &[(String, String)],
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
     ) {
-        let link = match jobs::parse_link(url) {
-            Ok(url) => link_request(url, headers),
+        let (link, sent) = match jobs::parse_link(url) {
+            Ok(url) => self.cookies.with(link_request(url, headers)),
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
@@ -720,22 +720,23 @@ impl Actor {
         };
         let (media, engine) = (self.media.clone(), self.engine.clone());
         let selector = media.default_selector();
-        self.look(None, reply, async move {
+        let look = async move {
             let what = media.inspect(&engine, link, &selector).await?;
             Ok(Found {
                 what,
                 was_asked: true,
             })
-        });
+        };
+        self.look(None, reply, sent.noted(look));
     }
 
     /// Answers with what a waiting job offers, from memory if it can.
     fn choices(&mut self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
-        let found = self.waiting(id).and_then(|(link, entry)| {
+        let found = self.waiting(id).and_then(|(link, sent, entry)| {
             let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
-            Ok((link, selector, entry.offer.clone()))
+            Ok((link, sent, selector, entry.offer.clone()))
         });
-        let (link, selector, offer) = match found {
+        let (link, sent, selector, offer) = match found {
             Ok(found) => found,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -743,9 +744,9 @@ impl Actor {
             }
         };
         let (media, engine) = (self.media_to_choose_from(), self.engine.clone());
-        self.look(Some((id, offer.clone())), reply, async move {
-            offer.inspect(&media, &engine, link, &selector).await
-        });
+        let of = Some((id, offer.clone()));
+        let look = async move { offer.inspect(&media, &engine, link, &selector).await };
+        self.look(of, reply, sent.noted(look));
     }
 
     /// The same with a word about each of `qualities` and every format.
@@ -755,12 +756,12 @@ impl Actor {
         qualities: &[Quality],
         reply: oneshot::Sender<Result<Offers, CoreError>>,
     ) {
-        let found = self.waiting(id).and_then(|(link, entry)| {
+        let found = self.waiting(id).and_then(|(link, sent, entry)| {
             let selectors = qualities.iter().map(|q| parse_selector(&selector_for(q)));
             let selectors = selectors.collect::<Result<Vec<_>, _>>()?;
-            Ok((link, selectors, entry.offer.clone()))
+            Ok((link, sent, selectors, entry.offer.clone()))
         });
-        let (link, selectors, offer) = match found {
+        let (link, sent, selectors, offer) = match found {
             Ok(found) => found,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -768,20 +769,21 @@ impl Actor {
             }
         };
         let (media, engine) = (self.media_to_choose_from(), self.engine.clone());
-        self.look(Some((id, offer.clone())), reply, async move {
-            offer.offers(&media, &engine, link, &selectors).await
-        });
+        let of = Some((id, offer.clone()));
+        let look = async move { offer.offers(&media, &engine, link, &selectors).await };
+        self.look(of, reply, sent.noted(look));
     }
 
     /// A job that waits for a choice, and its link.
-    fn waiting(&self, id: JobId) -> Result<(SourceRequest, &Entry), CoreError> {
+    fn waiting(&self, id: JobId) -> Result<(SourceRequest, Sent, &Entry), CoreError> {
         let entry = self.jobs.get(&id).filter(|e| e.removing.is_none());
         let entry = entry.ok_or(CoreError::NoSuchJob(id))?;
         if !entry.awaits_choice() {
             return Err(jobs::NOT_WAITING);
         }
         let url = jobs::parse_link(&entry.rec.url)?;
-        Ok((link_request(url, &entry.rec.headers), entry))
+        let (link, sent) = (self.cookies).with(link_request(url, &entry.rec.headers));
+        Ok((link, sent, entry))
     }
 
     /// With the ffmpeg that may have been installed since the last look: the
