@@ -1,0 +1,148 @@
+//! Whose the partial file is: what a download takes for its own, and what it
+//! does when the file goes away under it.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+use allmedia_engine::{
+    DownloadHandle, DownloadRequest, Engine, Outcome, ResumeState, UrlSource, reserve,
+};
+use allmedia_net::{Net, NetConfig, Url};
+use allmedia_testkit::{ServerConfig, serve};
+
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
+
+fn engine() -> Engine {
+    Engine::new(Net::new(&NetConfig::default()).unwrap())
+}
+
+/// A fresh folder per test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("allmedia-engine-partial-{}-{n}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// The names in the folder, sorted.
+    fn names(&self) -> Vec<String> {
+        let entries = std::fs::read_dir(&self.0).unwrap();
+        let name = |e: std::io::Result<std::fs::DirEntry>| e.unwrap().file_name();
+        let mut names: Vec<_> = entries.map(|e| name(e).into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn request(url: Url, dest: &Path) -> DownloadRequest {
+    let mut r = DownloadRequest::new(Arc::new(UrlSource::new(url)), dest);
+    r.options.connections = 2;
+    r.options.min_split = 64 * KIB as u64;
+    r.options.write_buffer = 32 * KIB;
+    r.options.retry_delay = Duration::from_millis(10);
+    r
+}
+
+/// Waits for `done`, however long it takes on a busy machine.
+async fn until(done: impl Fn() -> bool) {
+    let wait = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limit = Duration::from_secs(120);
+    tokio::time::timeout(limit, wait).await.expect("too long");
+}
+
+async fn paused(handle: DownloadHandle) -> ResumeState {
+    handle.pause();
+    match handle.wait().await.unwrap() {
+        Outcome::Paused(Some(state)) => state,
+        other => panic!("nothing to resume: {other:?}"),
+    }
+}
+
+async fn saved_as(handle: DownloadHandle) -> PathBuf {
+    match handle.wait().await.unwrap() {
+        Outcome::Completed { path, .. } => path,
+        other => panic!("not completed: {other:?}"),
+    }
+}
+
+/// A state without a byte says nothing about what is in the file. So it is
+/// only taken for the download's own if there is nothing in it.
+#[tokio::test]
+async fn before_the_first_byte_a_file_with_data_in_it_is_another_ones() {
+    let len = 8 * MIB;
+    let server = serve(ServerConfig::new(len)).await;
+    let engine = engine();
+    let foreign = allmedia_testkit::body_salted(len, 100);
+    let mostly_empty = {
+        let mut file = vec![0; len];
+        file[len / 2] = 1;
+        file
+    };
+    // What is at the partial path when the download goes on, if it is not
+    // what the download left there.
+    let cases = [
+        (Some(&foreign), true),
+        (Some(&mostly_empty), true),
+        (None, false),
+        (Some(&Vec::new()), false),
+    ];
+    for (n, (there, is_foreign)) in cases.into_iter().enumerate() {
+        let gate = server.hold("/file.bin", 0);
+        let dir = TempDir::new();
+        let part = reserve(dir.path("out.bin.part")).unwrap().keep();
+        let handle = engine.start(request(server.url(), &dir.path("out.bin")));
+        gate.holds(2).await;
+        let state = paused(handle).await;
+        assert_eq!(state.downloaded(), 0);
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), len as u64);
+        if let Some(there) = there {
+            std::fs::write(&part, there).unwrap();
+        }
+
+        let mut again = request(server.url(), &dir.path("out.bin"));
+        again.resume = Some(state);
+        let handle = engine.start(again);
+        until(|| handle.resume_state().is_some()).await;
+        let partial = handle.resume_state().unwrap().partial;
+        assert_eq!(partial.is_some(), is_foreign, "{n}: {partial:?}");
+        gate.open();
+        let path = saved_as(handle).await;
+        assert_eq!(path, dir.path("out.bin"));
+        assert!(std::fs::read(&path).unwrap() == *server.body, "{n}");
+        if is_foreign {
+            assert!(std::fs::read(&part).unwrap() == *there.unwrap(), "{n}");
+            assert_eq!(dir.names(), ["out.bin", "out.bin.part"], "{n}");
+        } else {
+            assert_eq!(dir.names(), ["out.bin"], "{n}");
+        }
+    }
+}

@@ -20,6 +20,13 @@
 //! what is in memory for writing anyway, and the check reads 16 MiB at most,
 //! whatever the size of the file.
 //!
+//! ## Before the first byte
+//!
+//! A state without a byte has no marks. Its file is empty, or has the room
+//! that was reserved for the download and nothing in it. Only such a file is
+//! taken for it ([`KnownBy::NoData`]): what has data in it is somebody
+//! else's, whatever its length.
+//!
 //! ## What that can miss
 //!
 //! The file is divided into [`STRETCHES`] equal parts, and each keeps the
@@ -29,7 +36,8 @@
 //! marked blocks is not noticed. A small file that came fast hardly has such
 //! places; a big one has many. To notice each edit, all that was saved would
 //! have to be read again on every resume, which takes minutes for a big file
-//! on a slow disk.
+//! on a slow disk. For the same reason a file counts as one without data if
+//! there is none in as many places all over it.
 
 use std::{collections::BTreeMap, fs::File, io, path::Path};
 
@@ -127,8 +135,8 @@ pub(crate) enum Found {
     Own,
     /// It can't be gone on with, but there is nothing in it to be careful
     /// with either: it is empty, or was cut short and has its own bytes in
-    /// what is left. Also a file of another length when there are no marks,
-    /// because the state comes from an older version.
+    /// what is left. Also a file of another length when only that says whose
+    /// it is, because the state comes from an older version.
     Spoilt,
     /// Another file, or this one and somebody has changed it.
     Anothers,
@@ -163,8 +171,39 @@ impl Marks {
         self.by_offset.insert(mark.at, mark);
     }
 
-    /// Looks for the file of `total` bytes with these marks at `path`. Blocks.
-    pub(crate) fn look(&self, path: &Path, total: u64) -> io::Result<Found> {
+    /// Whether `file`, which has `len` of `total` bytes, has these marks.
+    fn are_in(&self, file: &File, len: u64, total: u64) -> io::Result<bool> {
+        let mut known = false;
+        for mark in self.by_offset.values() {
+            match mark.end() {
+                Some(end) if end <= len => {}
+                // What it covers was cut off.
+                Some(end) if end <= total => continue,
+                _ => return Ok(false),
+            }
+            if !mark.is_in(file)? {
+                return Ok(false);
+            }
+            known = true;
+        }
+        Ok(known)
+    }
+}
+
+/// How a download knows its partial file again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum KnownBy<'a> {
+    /// By what was written to it. There is at least one mark.
+    Marks(&'a Marks),
+    /// Nothing was written to it.
+    NoData,
+    /// By its length alone, as versions did that made no marks.
+    Length,
+}
+
+impl KnownBy<'_> {
+    /// Looks for the file of `total` bytes at `path`. Blocks.
+    pub(crate) fn look(self, path: &Path, total: u64) -> io::Result<Found> {
         let there = match std::fs::metadata(path) {
             Ok(there) => there,
             Err(e) => {
@@ -174,38 +213,65 @@ impl Marks {
                 };
             }
         };
-        let len = there.len();
         if !there.is_file() {
-            return Ok(match self.is_empty() {
-                true => Found::Spoilt,
-                false => Found::Anothers,
+            return Ok(match self {
+                Self::Length => Found::Spoilt,
+                Self::Marks(_) | Self::NoData => Found::Anothers,
             });
         }
-        if len == 0 {
-            return Ok(Found::Spoilt);
+        // Without opening it, where that says enough.
+        match (self, there.len()) {
+            (_, 0) => Ok(Found::Spoilt),
+            (Self::Length, len) if len == total => Ok(Found::Own),
+            (Self::Length, _) => Ok(Found::Spoilt),
+            (Self::NoData, len) if len != total => Ok(Found::Anothers),
+            _ => self.look_into(&File::open(path)?, total),
         }
-        let mut known = self.is_empty();
-        if !known {
-            let file = File::open(path)?;
-            for mark in self.by_offset.values() {
-                match mark.end() {
-                    Some(end) if end <= len => {}
-                    // What it covers was cut off.
-                    Some(end) if end <= total => continue,
-                    _ => return Ok(Found::Anothers),
-                }
-                if !mark.is_in(&file)? {
-                    return Ok(Found::Anothers);
-                }
-                known = true;
-            }
-        }
-        Ok(match known {
+    }
+
+    /// The same for a file that is open. Blocks.
+    pub(crate) fn look_into(self, file: &File, total: u64) -> io::Result<Found> {
+        let len = file.metadata()?.len();
+        let is_known = match self {
+            _ if len == 0 => return Ok(Found::Spoilt),
+            Self::Marks(marks) => marks.are_in(file, len, total)?,
+            Self::NoData => len == total && has_no_data(file, len)?,
+            Self::Length => true,
+        };
+        Ok(match is_known {
             true if len == total => Found::Own,
             true => Found::Spoilt,
             false => Found::Anothers,
         })
     }
+}
+
+/// Whether there are only zeros in `file`, which has `len` bytes: in all of
+/// it if it is small, or else in [`STRETCHES`] places from the first byte to
+/// the last.
+///
+/// How much room the file takes up on the disk would tell the same without
+/// reading, but not everywhere: some file systems count it only once the
+/// data is on the disk, and others give a file all of its room at once.
+fn has_no_data(file: &File, len: u64) -> io::Result<bool> {
+    let block = BLOCK as u64;
+    let last = len.saturating_sub(block);
+    let step = last.div_ceil(STRETCHES - 1).max(block);
+    let mut data = vec![0; BLOCK.min(len as usize)];
+    for n in 0..STRETCHES {
+        let at = (n * step).min(last);
+        match read_exact_at(file, &mut data, at) {
+            Ok(()) if data.iter().all(|&byte| byte == 0) => {}
+            Ok(()) => return Ok(false),
+            // Cut short since its length was looked at.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        if at == last {
+            break;
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -258,7 +324,7 @@ mod tests {
         let marks = written(&own, 64 * KIB, 512 * KIB);
         let look = |name: &str, content: &[u8]| {
             let file = TempFile::new(name, content);
-            marks.look(&file.0, total).unwrap()
+            KnownBy::Marks(&marks).look(&file.0, total).unwrap()
         };
 
         assert_eq!(look("own", &half), Found::Own);
@@ -272,7 +338,10 @@ mod tests {
         assert_eq!(look("cut-early", &half[..10]), Found::Anothers);
         assert_eq!(look("empty", b""), Found::Spoilt);
         let nowhere = std::env::temp_dir().join("allmedia-engine-marks-nowhere");
-        assert_eq!(marks.look(&nowhere, total).unwrap(), Found::Nothing);
+        let known_by = KnownBy::Marks(&marks);
+        assert_eq!(known_by.look(&nowhere, total).unwrap(), Found::Nothing);
+        let folder = std::env::temp_dir();
+        assert_eq!(known_by.look(&folder, total).unwrap(), Found::Anothers);
 
         // One byte is another, wherever: such a small file is all marked.
         for at in [0, 70 * KIB, 512 * KIB - 1] {
@@ -284,10 +353,45 @@ mod tests {
 
     #[test]
     fn without_marks_the_length_decides() {
-        let marks = Marks::default();
         let file = TempFile::new("no-marks", &content(1, 100));
-        assert_eq!(marks.look(&file.0, 100).unwrap(), Found::Own);
-        assert_eq!(marks.look(&file.0, 101).unwrap(), Found::Spoilt);
+        let look = |total| KnownBy::Length.look(&file.0, total).unwrap();
+        assert_eq!(look(100), Found::Own);
+        assert_eq!(look(101), Found::Spoilt);
+    }
+
+    #[test]
+    fn before_the_first_byte_only_a_file_without_data_is_the_own() {
+        let look = |content: &[u8], total: usize| {
+            let file = TempFile::new("no-data", content);
+            KnownBy::NoData.look(&file.0, total as u64).unwrap()
+        };
+        // From one that is read once to one that is read in some places only.
+        for len in [1, BLOCK, BLOCK + 1, 64 * BLOCK, 64 * BLOCK + 1, 80 * BLOCK] {
+            let mut file = vec![0; len];
+            assert_eq!(look(&file, len), Found::Own, "{len}");
+            assert_eq!(look(&file, len + 1), Found::Anothers, "{len}");
+            for at in [0, len - 1] {
+                file[at] = 1;
+                assert_eq!(look(&file, len), Found::Anothers, "{len}: {at}");
+                file[at] = 0;
+            }
+            assert_eq!(look(&content(1, len), len), Found::Anothers, "{len}");
+        }
+        assert_eq!(look(b"", 100), Found::Spoilt);
+        let look = |path: &Path| KnownBy::NoData.look(path, 100).unwrap();
+        let folder = std::env::temp_dir();
+        assert_eq!(look(&folder), Found::Anothers);
+        assert_eq!(look(&folder.join("allmedia-nowhere")), Found::Nothing);
+
+        // In a small one no byte is passed over.
+        let mut file = vec![0; 3 * BLOCK + 5];
+        for at in (0..file.len()).step_by(BLOCK / 3) {
+            file[at] = 1;
+            let there = TempFile::new("one-byte", &file);
+            let found = KnownBy::NoData.look(&there.0, file.len() as u64);
+            assert_eq!(found.unwrap(), Found::Anothers, "{at}");
+            file[at] = 0;
+        }
     }
 
     #[test]
@@ -325,7 +429,8 @@ mod tests {
         for (at, len) in [(u64::MAX, 9), (0, 0), (0, u32::MAX), (100 * KIB as u64, 1)] {
             let text = format!(r#"[{{"at":{at},"len":{len},"hash":1}}]"#);
             let marks: Marks = serde_json::from_str(&text).unwrap();
-            let found = marks.look(&file.0, own.len() as u64).unwrap();
+            let found = KnownBy::Marks(&marks).look(&file.0, own.len() as u64);
+            let found = found.unwrap();
             assert_eq!(found, Found::Anothers, "{at} {len}");
         }
     }

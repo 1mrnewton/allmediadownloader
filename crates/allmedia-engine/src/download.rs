@@ -23,7 +23,7 @@ use crate::{
     EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
     SegmentTable, Source, SourceRequest,
     file::{PartFile, remove_if_empty, reserve_beside},
-    marks::{Found, Marks},
+    marks::{Found, KnownBy, Marks},
     packed::Encoding,
     probe::{self, Target, content_range_len, content_range_start, content_range_total},
     room,
@@ -166,12 +166,23 @@ impl ResumeState {
     /// there. A copy that was put back is as good as the file itself. Another
     /// file of the same length is not, and neither is this one if somebody
     /// has written to it. That is checked in some places all over the file
-    /// and not everywhere.
+    /// and not everywhere. If the state has no bytes, the file has none
+    /// either, only the room for them.
     ///
     /// A state from an older version knows only the length. Reads a few
     /// megabytes at most, and blocks for that long.
     pub fn is_in(&self, part: &Path) -> io::Result<bool> {
-        Ok(self.marks.look(part, self.total)? == Found::Own)
+        Ok(self.known_by().look(part, self.total)? == Found::Own)
+    }
+
+    fn known_by(&self) -> KnownBy<'_> {
+        if !self.marks.is_empty() {
+            KnownBy::Marks(&self.marks)
+        } else if self.as_sent && self.downloaded() == 0 {
+            KnownBy::NoData
+        } else {
+            KnownBy::Length
+        }
     }
 
     /// The path of the partial file, if `asked` is where it should be.
@@ -876,7 +887,7 @@ impl Partial {
         let info = info.clone();
         let look = move || {
             let mut path = state.part_path(&asked);
-            let found = state.marks.look(&path, state.total)?;
+            let found = state.known_by().look(&path, state.total)?;
             let resumed = match found {
                 Found::Own if state.matches(&info) => Some(state),
                 Found::Own => {
