@@ -12,8 +12,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Ask, Choice, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, FailureKind,
-    Inspection, JobId, JobState, JobView,
+    AddRequest, Ask, Choice, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, DiskProblem,
+    FailureKind, Inspection, JobId, JobState, JobView,
 };
 use allmedia_extract::{
     Url,
@@ -709,6 +709,46 @@ async fn several_periods_become_one_file_in_step() {
     let id = s.add().await;
     let reason = expect_failure(&s.core, id, FailureKind::NeedsStreams).await;
     assert!(reason.contains("several parts"), "{reason}");
+    assert_eq!(s.files(), [""; 0]);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_picture_alone_ends_with_its_periods_too() {
+    let s = Setup::new("dash-periods-alone", |cfg| cfg.format = Some("bv".into())).await;
+    serve_film(&s.server, "/film/again/", "");
+    // The last half second of the first period is still listed, but the second
+    // period has begun by then.
+    let early = twice(None)
+        .replace(r#"start="PT2.0S""#, r#"start="PT1.5S""#)
+        .replace(r#"duration="PT2.0S""#, r#"duration="PT1.5S""#);
+    s.offer("/film/", &early);
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    let made = made(done.dest.as_ref().unwrap());
+    assert_eq!((made.height, made.sound), (Some(720), None));
+    let (start, end) = made.video.unwrap();
+    is_about(end - start, 3500);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_cannot_fit_is_refused_with_what_it_needs() {
+    let s = Setup::new("dash-no-room", |_| {}).await;
+    // Some petabytes, by what the manifest says about the best picture.
+    let rate = format!("bandwidth=\"{}\"", u64::MAX / 1000);
+    let huge = manifest().replace("bandwidth=\"34000\"", &rate);
+    assert_ne!(huge, manifest());
+    s.offer("/film/", &huge);
+    let id = s.add().await;
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    let failed = job(&s.core, id).await;
+    let Some(DiskProblem::Full { room: Some(room) }) = failed.details.facts.disk else {
+        panic!("{:?}", failed.details.facts);
+    };
+    assert!(room.free > 0 && room.needed > room.free, "{room:?}");
+    let asked = s.requests_in("/film/");
+    assert!(asked.iter().all(|(_, times)| *times == 0), "{asked:?}");
     assert_eq!(s.files(), [""; 0]);
     s.core.shutdown().await.unwrap();
 }
