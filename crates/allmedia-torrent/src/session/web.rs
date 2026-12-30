@@ -47,6 +47,10 @@ const LEAST: u64 = 64 * 1024;
 /// however many others of no use there are.
 const SHORT_TURNS: u32 = 3;
 
+/// But not one that sends less than this in that time. What it was asked for
+/// would take it hours, and nobody would get that while it is there.
+const LEAST_FOR_LONGER: u64 = LEAST / 4;
+
 /// A load that has to wait for longer than this for a connection to its host
 /// makes room as well.
 const SOON: Duration = Duration::from_millis(250);
@@ -238,11 +242,29 @@ struct Pace {
     waited: Duration,
     /// The last one was slow, and it was in this load.
     is_slow: bool,
+    /// What came in the last one.
+    last: u64,
+    /// So many of them it has at most for what it is asked for now.
+    most: u32,
     /// So many were slow since it has sent all it was asked for, or was sent
     /// away.
     slow: u32,
     /// So often it was sent away since it has sent all it was asked for.
     sent_away: u32,
+    /// So often of these because of a peer. Web seeds that only take a piece
+    /// from one another raise the other number for as long as they are alone,
+    /// and whoever comes then would have to wait for that.
+    for_peers: u32,
+}
+
+/// Somebody who has nothing to do.
+#[derive(Debug, Clone, Copy)]
+enum Waiting {
+    /// Nobody knows how often it has failed: it can come back as somebody
+    /// else.
+    Peer,
+    /// A web seed that has failed so many times in a row.
+    Seed { failures: u32 },
 }
 
 impl Pace {
@@ -251,26 +273,40 @@ impl Pace {
         self.waited += waited;
         if self.waited >= stretch {
             self.is_slow = self.bytes < LEAST;
+            self.last = self.bytes;
             self.slow = self.slow.saturating_add(u32::from(self.is_slow));
             (self.bytes, self.waited) = (0, Duration::ZERO);
         }
     }
 
-    /// True if it has had its time and has made little of it. Somebody waits
-    /// who has failed so many times in a row.
-    fn is_over(&self, failures: u32) -> bool {
-        let times = self.sent_away.min(failures);
-        let doubled = times.saturating_sub(SHORT_TURNS - 1).min(20);
-        self.is_slow && self.slow >= 1 << doubled
+    /// It is asked for so many bytes.
+    fn begin(&mut self, bytes: u64) {
+        self.is_slow = false;
+        let most = bytes.div_ceil(LEAST_FOR_LONGER);
+        self.most = u32::try_from(most).unwrap_or(u32::MAX);
     }
 
-    fn send_away(&mut self) {
+    /// True if it has had its time and has made little of it.
+    fn is_over(&self, waiting: Waiting) -> bool {
+        let times = match waiting {
+            Waiting::Peer => self.for_peers,
+            Waiting::Seed { failures } => self.sent_away.min(failures),
+        };
+        let doubled = times.saturating_sub(SHORT_TURNS - 1).min(20);
+        let turn = (1 << doubled).min(self.most);
+        self.is_slow && (self.last < LEAST_FOR_LONGER || self.slow >= turn)
+    }
+
+    fn send_away(&mut self, waiting: Waiting) {
         self.slow = 0;
         self.sent_away = self.sent_away.saturating_add(1);
+        if let Waiting::Peer = waiting {
+            self.for_peers = self.for_peers.saturating_add(1);
+        }
     }
 
     fn finish(&mut self) {
-        (self.slow, self.sent_away) = (0, 0);
+        (self.slow, self.sent_away, self.for_peers) = (0, 0, 0);
     }
 }
 
@@ -343,10 +379,9 @@ impl Seed {
 
     /// True if it is asked for something that would come sooner from others who
     /// have nothing to do: it sends next to nothing, or cannot even be reached.
-    /// They have failed so many times in a row.
-    fn is_in_the_way(&self, failures: u32) -> bool {
+    fn is_in_the_way(&self, waiting: Waiting) -> bool {
         matches!(self.state, State::Loading(_))
-            && (self.queued().is_some() || self.pace.is_over(failures))
+            && (self.queued().is_some() || self.pace.is_over(waiting))
     }
 }
 
@@ -594,15 +629,14 @@ impl WebSeeds {
             return orders;
         }
         // Peers come first: what is given back here they are asked for right
-        // after, unless other web seeds have it by then. Of a peer nobody knows
-        // how often it has failed: it can come back as somebody else.
+        // after, unless other web seeds have it by then.
         let keeps_from_peer = |at: &usize| {
             let key = self.seeds[*at].key;
             key.is_some_and(|key| swarm.web_keeps_from_peer(key))
         };
-        let mut in_the_way = self.in_the_way(u32::MAX).into_iter();
+        let mut in_the_way = self.in_the_way(Waiting::Peer).into_iter();
         if let Some(at) = in_the_way.find(keeps_from_peer) {
-            self.send_away(at, swarm, now);
+            self.send_away(at, Waiting::Peer, swarm, now);
             return orders;
         }
 
@@ -620,14 +654,16 @@ impl WebSeeds {
             .collect();
         ready.sort_by_key(|at| (self.seeds[*at].pace.sent_away, self.seeds[*at].asked));
         for at in ready {
-            let failures = self.seeds[at].failures;
+            let waiting = Waiting::Seed {
+                failures: self.seeds[at].failures,
+            };
             let mut has_place = self.count_loading() < MOST_LOADING;
             // As many go as it takes for this one to have something to do.
             while !(has_place && self.begin(at, swarm, &mut new_key, now)) {
-                let Some(other) = self.in_the_way(failures).first().copied() else {
+                let Some(other) = self.in_the_way(waiting).first().copied() else {
                     break;
                 };
-                self.send_away(other, swarm, now);
+                self.send_away(other, waiting, swarm, now);
                 has_place = true;
             }
             orders.extend(self.go_on(at, swarm, true, now));
@@ -635,11 +671,11 @@ impl WebSeeds {
         orders
     }
 
-    /// Those that have to go if somebody has nothing to do who has failed so
-    /// many times in a row. First come those without even a connection.
-    fn in_the_way(&self, failures: u32) -> Vec<usize> {
+    /// Those that have to go because somebody has nothing to do. First come
+    /// those without even a connection.
+    fn in_the_way(&self, waiting: Waiting) -> Vec<usize> {
         let mut all: Vec<usize> = (0..self.seeds.len())
-            .filter(|at| self.seeds[*at].is_in_the_way(failures))
+            .filter(|at| self.seeds[*at].is_in_the_way(waiting))
             .collect();
         all.sort_by_key(|at| self.seeds[*at].queued().is_none());
         all
@@ -647,7 +683,7 @@ impl WebSeeds {
 
     /// Ends the load of one that is [in the way](Self::in_the_way). Others can
     /// begin what it has begun.
-    fn send_away(&mut self, at: usize, swarm: &mut Swarm, now: Duration) {
+    fn send_away(&mut self, at: usize, waiting: Waiting, swarm: &mut Swarm, now: Duration) {
         let seed = &mut self.seeds[at];
         let (Some(key), State::Loading(load)) = (seed.key, &mut seed.state) else {
             return;
@@ -658,7 +694,9 @@ impl WebSeeds {
             seed.state = State::Ready;
             swarm.web_give_back(key);
         } else {
-            seed.pace.send_away();
+            seed.pace.send_away(waiting);
+            // However fast it once was, it is not asked for much at a time.
+            seed.speed = 0;
             swarm.web_too_slow(key, now);
             self.failed(at, Fault::Slow, None, swarm, now);
         }
@@ -695,7 +733,8 @@ impl WebSeeds {
         };
         self.loads += 1;
         seed.asked = Some(now);
-        seed.pace.is_slow = false;
+        let bytes = blocks.iter().map(|block| u64::from(block.length)).sum();
+        seed.pace.begin(bytes);
         seed.state = State::Loading(Load {
             number: self.loads,
             run,

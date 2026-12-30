@@ -29,6 +29,10 @@ enum Server {
     Trickle(u64, Duration),
     /// So many good bytes with every step.
     Steady(u64),
+    /// The same, but of the last 4 KiB only one with every pause.
+    Almost(u64, Duration),
+    /// It cannot be reached before that time. From then on it is good.
+    Down(Duration),
 }
 
 /// One right head, and then a good byte twice a second.
@@ -117,11 +121,11 @@ impl Scene {
     }
 
     /// Somebody joins who says that all is there, and serves us.
-    async fn join(&mut self, is_honest: bool) {
+    fn join(&mut self, is_honest: bool) {
         let number = self.guests.len() as u8 + 1;
         let key = PeerKey(u64::from(number));
         let (packets, end) = mpsc::channel(10_000);
-        let place = self.places.clone().acquire_owned().await;
+        let place = self.places.clone().try_acquire_owned();
         let newcomer = Newcomer {
             address: SocketAddr::from(([10, 0, 0, number], 1)),
             source: PeerSource::Tracker,
@@ -166,6 +170,13 @@ impl Scene {
             }
         }
         if self.now.subsec_millis() == 0 {
+            if self.now.as_secs().is_multiple_of(60) {
+                // Or the connections would be closed.
+                let keys: Vec<PeerKey> = self.guests.iter().map(|guest| guest.key).collect();
+                for key in keys {
+                    self.hear(key, &[Message::KeepAlive]);
+                }
+            }
             self.swarm.tick(self.now);
         }
         // In this order, as the owner of a torrent does it.
@@ -200,11 +211,22 @@ impl Scene {
             let range = &answer.order.part.range;
             let left = range.end - range.start - answer.sent;
             let some = match answer.server {
-                Server::Good => left,
+                Server::Down(until) if self.now < until => {
+                    let what = What::Failed(Fault::Unreachable, None);
+                    let news = News { number, what };
+                    self.seeds.take(news, &mut self.swarm, self.now);
+                    continue;
+                }
+                Server::Good | Server::Down(_) => left,
                 Server::Steady(bytes) => bytes.min(left),
+                Server::Almost(bytes, _) if left > 4 * KIB => bytes.min(left - 4 * KIB),
                 Server::Trickle(first, _) if answer.sent < first => (first - answer.sent).min(left),
-                Server::Trickle(_, pause) if self.now - answer.latest >= pause => 1,
-                Server::Trickle(..) => {
+                Server::Trickle(_, pause) | Server::Almost(_, pause)
+                    if self.now - answer.latest >= pause =>
+                {
+                    1
+                }
+                Server::Trickle(..) | Server::Almost(..) => {
                     self.answers.push(answer);
                     continue;
                 }
@@ -256,6 +278,14 @@ impl Scene {
         }
     }
 
+    /// Lets that much time go by.
+    fn pass(&mut self, time: Duration) {
+        let until = self.now + time;
+        while self.now < until {
+            self.step();
+        }
+    }
+
     /// Goes on until all that is wanted is here, and says when that was.
     fn finish(&mut self, limit: Duration) -> Duration {
         while !self.swarm.is_complete() {
@@ -296,13 +326,81 @@ async fn two_that_trickle_do_not_keep_a_peer_from_the_only_piece() {
     for piece in [64 * KIB, 4 * MIB] {
         for after in [0, 25] {
             let mut scene = Scene::new(piece, &[(piece, true)], &[TRICKLE; 2]);
-            while scene.now < Duration::from_secs(after) {
-                scene.step();
-            }
-            scene.join(true).await;
+            scene.pass(Duration::from_secs(after));
+            scene.join(true);
             scene.finish(bound(2) + MOMENT);
             assert!(scene.guests[0].asks > 0);
         }
+    }
+}
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+#[tokio::test]
+async fn a_peer_that_comes_after_a_long_time_does_not_wait_for_longer() {
+    let quiet = Server::Trickle(0, Duration::from_secs(29));
+    // The last one sends so much that it may keep a piece for longer, but not
+    // from a peer.
+    for (server, piece) in [
+        (TRICKLE, 4 * MIB),
+        (quiet, 4 * MIB),
+        (Server::Steady(150), 64 * MIB),
+    ] {
+        for hours in [1, 6, 48] {
+            let servers = [server, server];
+            let mut scene = Scene::new(piece, &[(piece, true)], &servers);
+            scene.pass(HOUR * hours);
+            assert!(!scene.swarm.is_complete());
+            scene.join(true);
+            scene.finish(HOUR * hours + bound(2) + MOMENT);
+        }
+    }
+}
+
+#[test]
+fn a_web_seed_that_was_away_for_a_long_time_does_not_wait_for_longer() {
+    let quiet = Server::Trickle(0, Duration::from_secs(29));
+    for server in [TRICKLE, quiet] {
+        for hours in [1, 6, 24] {
+            let servers = [server, server, Server::Down(HOUR * hours)];
+            let mut scene = Scene::new(4 * MIB, &[(4 * MIB, true)], &servers);
+            scene.pass(HOUR * hours);
+            // Until then nobody knows that it is back.
+            while let WebSeedState::Resting { .. } = scene.seeds.infos(scene.now)[2].state {
+                scene.step();
+            }
+            assert!(scene.now <= HOUR * (hours + 1));
+            scene.finish(scene.now + bound(2) + MOMENT);
+        }
+    }
+}
+
+/// What the README says of web seeds that send 16 KiB a minute and more, but
+/// less than 64: so long each keeps a megabyte at most, after others have had
+/// it for nothing.
+const LONGEST: Duration = Duration::from_secs(128 * 60);
+
+#[tokio::test]
+async fn the_longer_turns_have_an_end_as_well() {
+    let almost = Server::Almost(150, Duration::from_secs(29));
+    // Peers that never send, one after another.
+    let mut scene = Scene::new(MIB, &[(MIB, true)], &[almost; 2]);
+    for _ in 0..200 {
+        scene.join(false);
+        scene.pass(Duration::from_secs(600));
+    }
+    assert!(!scene.swarm.is_complete());
+    scene.join(true);
+    let since = scene.now;
+    scene.finish(since + LONGEST * 2 + MOMENT);
+
+    // The same with a web seed that fails again and again.
+    for hours in [6, 48] {
+        let servers = [almost, almost, Server::Down(HOUR * hours)];
+        let mut scene = Scene::new(MIB, &[(MIB, true)], &servers);
+        scene.pass(HOUR * hours);
+        assert!(!scene.swarm.is_complete());
+        scene.finish(HOUR * (hours + 1) + LONGEST * 2 + MOMENT);
     }
 }
 
@@ -316,7 +414,7 @@ async fn one_small_file_of_a_large_torrent_is_not_held_up() {
     ] {
         let mut scene = Scene::new(2 * MIB, &files, servers);
         if has_peer {
-            scene.join(true).await;
+            scene.join(true);
         }
         scene.finish(bound(2) + MOMENT);
     }
@@ -340,10 +438,21 @@ async fn however_many_trickle_the_bound_holds() {
             }
             let mut scene = Scene::new(MIB, &[(MIB, true)], &servers);
             if has_peer {
-                scene.join(true).await;
+                scene.join(true);
             }
             scene.finish(bound(slow) + MOMENT);
         }
+    }
+}
+
+#[test]
+fn one_that_begins_with_a_burst_has_a_stretch_more() {
+    let quiet = Duration::from_secs(29);
+    for (slow, burst) in [(31, LEAST - 1), (8, 1020 * KIB)] {
+        let mut servers = vec![Server::Trickle(burst, quiet); slow as usize];
+        servers.push(Server::Good);
+        let mut scene = Scene::new(MIB, &[(MIB, true)], &servers);
+        scene.finish(bound(slow) * 2 + MOMENT);
     }
 }
 
@@ -378,7 +487,7 @@ async fn a_slow_web_seed_is_not_stopped_by_peers_that_never_send() {
     let mut scene = Scene::new(MIB, &[(MIB, true)], &[SLOW]);
     for _ in 0..200 {
         // Each is sent away when it has not answered three times.
-        scene.join(false).await;
+        scene.join(false);
         for _ in 0..240 {
             scene.step();
         }
@@ -403,7 +512,7 @@ async fn nobody_has_nothing_to_do_for_longer_in_a_torrent_of_many_pieces() {
                 let length = piece * KIB * pieces;
                 let mut scene = Scene::new(piece * KIB, &[(length, true)], &servers);
                 if has_peer {
-                    scene.join(true).await;
+                    scene.join(true);
                 }
                 let (mut asks, mut since) = (0, scene.now);
                 while !scene.swarm.is_complete() {

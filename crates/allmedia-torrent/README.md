@@ -184,16 +184,27 @@ Other kinds of address are passed over.
   counts, not that for the speed limit, for the disk or for a free connection to
   its host. A minute can turn out nearly twice as long if the server says
   nothing at its end. So:
-  - `n` web seeds that send next to nothing keep a good one, or a peer, waiting
-    for `n` times two minutes at most, however few pieces are left.
+  - `n` web seeds that send less than 16 KiB a minute keep a good one, or a
+    peer, waiting for `n` times two minutes at most. It makes no difference how
+    few pieces are left, how long the torrent has been there, or whether that
+    web seed could not be reached for days. Once it is back, that is noticed at
+    the end of its rest, within an hour.
+  - That counts from when they become slow. One that begins with 64 KiB or more
+    at once has a minute more for that, so with those it is `n` times four
+    minutes.
   - One that sends 64 KiB a minute and more is not slow. It keeps a request for
     1 MiB for 32 minutes at most, and a longer one, or a longer piece, for so
     much longer.
-  - One that was sent away three times in a row gets twice as long each further
-    time, or one on a very slow line would never get a piece done. A good web
-    seed does not have to wait for that, but peers do, since one that never
-    sends can come back as somebody else, and so do web seeds that fail as
-    often.
+  - One in between, with 16 KiB a minute and more, goes just as soon at first.
+    Once it was sent away three times in a row it gets twice as long each
+    further time, or it would never get a piece done. For peers only the times
+    count when it had to go for one, so they wait longer only after others that
+    did not get the piece done either; for a web seed only as many as it has
+    failed itself. Even then each of the slow ones keeps 1 MiB for 128 minutes
+    at most, and a longer piece for so much longer.
+  - One that sends less than 16 KiB a minute gets no longer turns. If others
+    that are of no use either have nothing to do again and again, it may never
+    get a piece done.
 - **Busy hosts.** The app opens a limited number of connections to each host,
   16 by default, for all it does. A web seed that has to wait for one of them
   gives its place and its pieces back as soon as somebody else has nothing to
