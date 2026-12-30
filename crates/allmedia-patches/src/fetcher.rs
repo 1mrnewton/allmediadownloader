@@ -234,7 +234,9 @@ impl<P: Content> Fetcher<P> {
     /// stays as it is. Without a source or a key this does nothing.
     ///
     /// If another process got a newer file while this one was waiting for its
-    /// reply, the newer one is taken from the cache.
+    /// reply, that one is taken from the cache, provided that this version of
+    /// the app can use it. If it can't, the reply is refused as older than one
+    /// that was seen ([`Refusal::OldSerial`]), as it is from then on.
     pub async fn refresh(&self) -> Result<Refresh<P>, Error> {
         let config = &self.0.config;
         let Some(source) = config.source.clone().filter(|_| !config.keys.is_empty()) else {
@@ -256,9 +258,9 @@ impl<P: Content> Fetcher<P> {
             (Reply::NotModified, Some((bytes, etag))) => (bytes, Some(etag)),
             // `fetch` tells this only if it was given an ETag.
             (Reply::NotModified, None) => return Ok(Refresh::NothingNew),
+            (Reply::NotThere, _) => return Ok(Refresh::NotPublished),
         };
         self.on_disk(move |inner| inner.arrived(bytes, shown(&source), etag, before.newest))
-            (Reply::NotThere, _) => return Ok(Refresh::NotPublished),
             .await?
     }
 
@@ -442,9 +444,9 @@ enum Reply {
     },
     /// Only for a request with an ETag.
     NotModified,
+    NotThere,
 }
 
-    NotThere,
 async fn fetch(net: &Net, source: &Url, known: Option<&HeaderValue>) -> Result<Reply, Error> {
     let mut request = net.get(source.clone());
     if let Some(etag) = known {
@@ -466,11 +468,11 @@ async fn fetch(net: &Net, source: &Url, known: Option<&HeaderValue>) -> Result<R
     if known.is_some() && reply.status() == StatusCode::NOT_MODIFIED {
         return Ok(Reply::NotModified);
     }
-    if let Some(refused) = reply.status_error() {
-        return Err(match reply.retry_after() {
     if [StatusCode::NOT_FOUND, StatusCode::GONE].contains(&reply.status()) {
         return Ok(Reply::NotThere);
     }
+    if let Some(refused) = reply.status_error() {
+        return Err(match reply.retry_after() {
             Some(after) => Error::NotNow { after, refused },
             None => refused.into(),
         });

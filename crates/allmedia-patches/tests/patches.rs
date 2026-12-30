@@ -594,6 +594,44 @@ async fn the_highest_number_stays_when_two_refresh_in_one_process() {
     }
 }
 
+/// Another process brings number 6 while number 5 is on its way to this one.
+/// Whether that is an error depends on what this version can do with 6.
+#[tokio::test]
+async fn a_newer_file_that_came_meanwhile_is_used_if_it_can_be() {
+    let key = test_key();
+    let six = |app: &str| {
+        let payload = r#""patches": {"instagram": {"doc_id": "six"}}"#;
+        sign(&key, 6, &format!("{{{app}{payload}}}"))
+    };
+    for (app, can_be_used) in [("", true), (r#""app": {"from": "0.4.0"}, "#, false)] {
+        let folder = Folder::new("overtaken");
+        let both = Arc::new(Barrier::new(2));
+        let slow = Answer::Together(signed(&key, 5, "five"), both.clone());
+        let slow = Site::new(slow).await;
+        let quick = Site::new(Answer::File(six(app), None)).await;
+        let patches = start(&slow.url, &folder, &[&key]);
+        let mut config = config(Some(&quick.url), &folder, &[&key]);
+        config.app_version = "0.4.0".parse().unwrap();
+        let other = Patches::new(config);
+        let (result, ()) = tokio::join!(patches.refresh(), async {
+            // It has asked by then.
+            while slow.asked().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert!(matches!(other.refresh().await, Ok(Refresh::New(_))));
+            both.wait().await;
+        });
+        if can_be_used {
+            assert!(matches!(result, Ok(Refresh::New(_))), "{result:?}");
+            assert_eq!(doc_id(&patches), "six");
+        } else {
+            let old = Refusal::OldSerial { serial: 5, min: 6 };
+            assert!(matches!(result, Err(Error::Refused(e)) if e == old));
+            assert_eq!(doc_id(&patches), "the default");
+        }
+    }
+}
+
 /// The number of the file the values in use are from, by the values.
 fn doc_serial(patches: &Patches) -> u64 {
     match doc_id(patches).as_str() {
