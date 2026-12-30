@@ -1375,6 +1375,18 @@ mod tests {
                 (job.downloaded, job.details.out_of_reach)
             };
             assert_eq!(left(&actor), (downloaded, out_of_reach), "{case}");
+
+            // A run that doesn't get to the folder has no more to say.
+            let entry = actor.jobs.get_mut(&id).unwrap();
+            entry.rec.state = JobState::Probing;
+            entry.run = Some(Run {
+                generation: u64::MAX,
+                task: idle.abort_handle(),
+                phase: Phase::Probing,
+                pause_requested: false,
+            });
+            actor.finished(id, Err(failure().into())).await;
+            assert_eq!(left(&actor), (downloaded, out_of_reach), "{case}");
         }
         idle.abort();
     }

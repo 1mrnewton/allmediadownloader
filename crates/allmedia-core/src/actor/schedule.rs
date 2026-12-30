@@ -86,7 +86,14 @@ impl Left {
             }
             (_, data) => data == Data::Gone,
         };
-        let data = if is_lost { OnDisk::Gone } else { OnDisk::There };
+        // It was away before the run, which has not got to the folder: that
+        // there is one now says nothing about the disk.
+        let was_away = home.is_none() && entry.out_of_reach().is_some();
+        let data = match is_lost {
+            true if was_away && data == Data::Kept => OnDisk::Away,
+            true => OnDisk::Gone,
+            false => OnDisk::There,
+        };
         left(data, is_ours)
     }
 }

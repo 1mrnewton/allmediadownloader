@@ -347,6 +347,37 @@ async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
     }
 }
 
+/// Another download has made the folder again, or its disk has one also when
+/// it is not connected. A try that ends before it gets there has not found out
+/// more than the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_away_does_not_come_back_as_an_empty_one() {
+    for path in ["/file.bin", "/watch/1"] {
+        let mut s = Setup::new("lost-empty-instead").await;
+        let id = s.half_way(path).await;
+        let had = s.pauses(id).await.downloaded;
+        let_through(&s.server);
+        let away = s.take_folder();
+        s.links_die();
+        for _ in 0..2 {
+            s.core.resume(id).await.unwrap();
+            wait_for_failure(&s.core, id).await;
+            s.is_out_of_reach(id).await;
+            std::fs::create_dir_all(s.downloads()).unwrap();
+        }
+        std::fs::remove_dir(s.downloads()).unwrap();
+        std::fs::rename(&away, s.downloads()).unwrap();
+        s.core.resume(id).await.unwrap();
+        let (failed, _) = wait_for_failure(&s.core, id).await;
+        assert_eq!(failed.downloaded, had, "{path}");
+        assert_eq!(failed.details.out_of_reach, None);
+        s.links_live();
+        s.completes(id).await;
+        assert_eq!(s.files().len(), 1, "{:?}", s.files());
+        s.core.shutdown().await.unwrap();
+    }
+}
+
 /// As with a disk that is not connected: its folder is not there, and nobody
 /// but the system may make one in that place.
 #[cfg(unix)]
@@ -567,6 +598,13 @@ async fn a_disk_that_goes_away_under_its_folder_costs_nothing() {
                 expect_failure(&s.core, id, FailureKind::Disk).await;
             }
             s.is_out_of_reach(id).await;
+
+            // The page can't be read: nothing new about the disk.
+            s.links_die();
+            s.core.resume(id).await.unwrap();
+            wait_for_failure(&s.core, id).await;
+            s.is_out_of_reach(id).await;
+            s.links_live();
 
             let _mounted = Mounted::new(&image, &s.downloads());
             let from = s.server.state.range_log.lock().unwrap().len();
