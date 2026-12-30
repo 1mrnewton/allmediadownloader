@@ -466,7 +466,7 @@ pub(crate) fn real_duration(ms: u64) -> Option<u64> {
     (1..=MAX_DURATION_MS).contains(&ms).then_some(ms)
 }
 
-fn borrowed(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+pub(crate) fn borrowed(headers: &[(String, String)]) -> Vec<(&str, &str)> {
     headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
