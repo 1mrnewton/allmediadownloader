@@ -15,17 +15,33 @@ use allmedia_cookies::{Cookie, CookieJar};
 use allmedia_engine::SourceRequest;
 use allmedia_extract::ExtractError;
 use allmedia_net::{
-    HopHeaders,
+    HopHeaders, Url,
     header::{COOKIE, HeaderMap, HeaderValue},
 };
 
 use super::Cookies;
-use crate::{Failure, FailureKind, failure::server_of};
+use crate::{Failure, FailureKind};
 
-/// The servers that got cookies of the jar in one run of a job, or in one look
-/// at a link. Clones are the same.
+/// Which servers were asked in one run of a job, or in one look at a page, and
+/// which of them got cookies of the jar. Clones are the same.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Sent(Arc<Mutex<HashSet<Box<str>>>>);
+pub(crate) struct Sent(Arc<Mutex<Asked>>);
+
+#[derive(Debug, Default)]
+struct Asked {
+    /// Those that got some, as [`server_of`] names them.
+    got_some: HashSet<Box<str>>,
+    last: Option<Box<str>>,
+}
+
+impl Asked {
+    /// Whether the server that refused had got some. Without a name it is the
+    /// one that was asked last.
+    fn has_given(&self, refused: Option<Box<str>>) -> bool {
+        let server = refused.as_ref().or(self.last.as_ref());
+        server.is_some_and(|server| self.got_some.contains(server))
+    }
+}
 
 impl Cookies {
     /// `link` with the cookies there are now, for every request of the work
@@ -41,7 +57,6 @@ impl Cookies {
         let brings_own = (link.headers.iter())
             .any(|(name, _)| name.trim().eq_ignore_ascii_case(COOKIE.as_str()));
         let own = brings_own.then(|| link.url.origin());
-        let noted = sent.clone();
         let hop = HopHeaders::new(move |url, headers| {
             let is_own = own.as_ref().is_some_and(|own| *own == url.origin());
             if is_own && headers.contains_key(COOKIE) {
@@ -52,53 +67,20 @@ impl Cookies {
             let Some(value) = header(&jar, url, headers) else {
                 return HeaderMap::new();
             };
-            lock(&noted.0).insert(server_of(url));
             HeaderMap::from_iter([(COOKIE, value)])
         });
-        (link.each_hop(hop), sent)
+        (link.each_hop(hop.then(&sent.watch())), sent)
     }
 }
 
-/// The server that a look at a page asked last, once it has asked one. That a
-/// login is needed, an extractor says without a word about who wants it: it
-/// is what it has read last.
-#[derive(Debug, Default)]
-pub(crate) struct Asked(Arc<Mutex<Option<Box<str>>>>);
-
-impl Asked {
-    /// `link` for a look that is watched. Not if no cookies go with it: then
-    /// there is nothing to tell, and its requests are left alone.
-    pub(crate) fn by(&self, link: &SourceRequest) -> SourceRequest {
-        let mut link = link.clone();
-        if !link.each_hop.is_none() {
-            let last = self.0.clone();
-            link.each_hop = link.each_hop.then(&HopHeaders::new(move |url, _| {
-                *lock(&last) = Some(server_of(url));
-                HeaderMap::new()
-            }));
-        }
-        link
-    }
-
-    /// The failure of that look.
-    pub(crate) fn failed(self, error: ExtractError) -> Failure {
-        let mut failure = Failure::from(error);
-        if failure.kind == FailureKind::SignInNeeded {
-            failure.facts.refused_by = lock(&self.0).take();
-        }
-        failure
-    }
-}
-
-/// Nothing that runs under these locks can leave a half behind.
-fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
-    of.lock().unwrap_or_else(PoisonError::into_inner)
+fn server_of(url: &Url) -> Box<str> {
+    url.origin().ascii_serialization().into()
 }
 
 /// The `Cookie` header for `url`, with those cookies that are in `headers`
 /// already: an extractor's own, which win over saved ones of the same name.
 /// `None` if the jar has nothing to add.
-fn header(jar: &CookieJar, url: &allmedia_net::Url, headers: &HeaderMap) -> Option<HeaderValue> {
+fn header(jar: &CookieJar, url: &Url, headers: &HeaderMap) -> Option<HeaderValue> {
     let there: Vec<&[u8]> = (headers.get_all(COOKIE).iter())
         .map(HeaderValue::as_bytes)
         .collect();
@@ -124,13 +106,61 @@ fn header(jar: &CookieJar, url: &allmedia_net::Url, headers: &HeaderMap) -> Opti
 }
 
 impl Sent {
+    /// Gives nothing, and sees where a request goes and what it got from the
+    /// one that is asked before this one.
+    fn watch(&self) -> HopHeaders {
+        let sent = self.clone();
+        HopHeaders::new(move |url, headers| {
+            // Only `header` above makes one like this. Those of a link or of
+            // an extractor are ordinary text.
+            let saved = headers.get(COOKIE).is_some_and(HeaderValue::is_sensitive);
+            let server = server_of(url);
+            let mut asked = sent.asked();
+            if saved {
+                asked.got_some.insert(server.clone());
+            }
+            asked.last = Some(server);
+            HeaderMap::new()
+        })
+    }
+
+    /// `link` for a look of its own, which others that go on at the same time
+    /// are kept apart from. If no cookies go with it, there is nothing to see,
+    /// and its requests are left alone.
+    pub(crate) fn of_look(link: &SourceRequest) -> (SourceRequest, Self) {
+        let sent = Self::default();
+        let mut link = link.clone();
+        if !link.each_hop.is_none() {
+            link.each_hop = link.each_hop.then(&sent.watch());
+        }
+        (link, sent)
+    }
+
+    fn asked(&self) -> MutexGuard<'_, Asked> {
+        // Nothing that runs under this lock can leave a half behind.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The failure of a look, with what it says about the saved cookies. An
+    /// error status is that of a link. Who else wants a login, an extractor
+    /// does not say: it is the server whose answer it has read last.
+    pub(crate) fn failed(&self, error: ExtractError) -> Failure {
+        let refused = error.http_url().map(server_of);
+        let mut failure = Failure::from(error);
+        if asks_for_login(&failure) {
+            failure.facts.cookies_sent = self.asked().has_given(refused);
+            failure.facts.cookies_judged = true;
+        }
+        failure
+    }
+
     /// Adds to a failure that asks for a login whether the server that asks
     /// had got saved cookies. Then they are of no use any more, or their user
     /// may not see this either. Those that another server got say nothing
     /// about that.
     pub(crate) fn note(&self, failure: &mut Failure) {
-        if let Some(server) = failure.facts.refused_by.take() {
-            failure.facts.cookies_sent = lock(&self.0).contains(&server);
+        if !std::mem::take(&mut failure.facts.cookies_judged) && asks_for_login(failure) {
+            failure.facts.cookies_sent = self.asked().has_given(None);
         }
     }
 
@@ -147,10 +177,14 @@ impl Sent {
     }
 }
 
+fn asks_for_login(failure: &Failure) -> bool {
+    failure.kind == FailureKind::SignInNeeded || matches!(failure.facts.status, Some(401 | 403))
+}
+
 #[cfg(test)]
 mod tests {
     use allmedia_cookies::CookieList;
-    use allmedia_net::{Method, Request, Url};
+    use allmedia_net::{Method, Request};
 
     use super::*;
     use crate::{CoreConfig, cookies::CookiesError, media::link_request};
@@ -206,9 +240,9 @@ mod tests {
             assert!(!shown.contains("saved"), "{shown}");
         }
         assert_eq!(sent(&link, "https://elsewhere.example/", &["a=1"]), ["a=1"]);
-        assert!(lock(&noted.0).is_empty());
+        assert!(noted.asked().got_some.is_empty());
         assert_eq!(sent(&link, to, &[]), ["sid=saved; lang=en"]);
-        assert!(lock(&noted.0).contains("https://example.com"));
+        assert!(noted.asked().got_some.contains("https://example.com"));
         assert_eq!(
             sent(&link, to, &["sid=fresh; a=1"]),
             ["sid=fresh; a=1; lang=en"]
@@ -230,6 +264,56 @@ mod tests {
         assert_eq!(sent(&link, "https://example.com/x", &["a=1"]), ["a=1"]);
         // Its own were left behind on the way here.
         assert_eq!(sent(&link, "http://example.com/x", &[]), ["sid=saved"]);
+    }
+
+    #[test]
+    fn only_who_refuses_counts() {
+        let cookies = saved(&[("example.com", "FALSE", "sid", "saved")]);
+        let (run, noted) = cookies.with(link(&[]));
+        let (own, other) = ("https://example.com/a", "https://cdn.example/b");
+        let status = |link: &str| {
+            ExtractError::Net(allmedia_net::NetError::Status {
+                status: allmedia_net::StatusCode::FORBIDDEN,
+                url: Url::parse(link).unwrap(),
+            })
+        };
+        // Links in the order they are asked, the error, and whether it is
+        // about the saved login.
+        for (asked, error, is_about_it) in [
+            (vec![own], ExtractError::LoginRequired, true),
+            (vec![other, own], ExtractError::LoginRequired, true),
+            (vec![own, other], ExtractError::LoginRequired, false),
+            // The link alone says it.
+            (vec![], ExtractError::LoginRequired, false),
+            // An error status has a link, whoever was asked after that.
+            (vec![own, other], status(own), true),
+            (vec![other, own], status(other), false),
+            (vec![own], ExtractError::NotFound, false),
+        ] {
+            let (watched, look) = Sent::of_look(&run);
+            for link in &asked {
+                sent(&watched, link, &[]);
+            }
+            // Meanwhile the run gets pieces of the file.
+            for link in [other, own] {
+                sent(&run, link, &[]);
+                let mut failure = look.failed(match &error {
+                    ExtractError::Net(e) => status(e.url().unwrap().as_str()),
+                    ExtractError::NotFound => ExtractError::NotFound,
+                    _ => ExtractError::LoginRequired,
+                });
+                noted.note(&mut failure);
+                assert_eq!(failure.facts.cookies_sent, is_about_it, "{asked:?} {error}");
+                assert!(!failure.facts.cookies_judged);
+            }
+        }
+        // An extractor's own cookies are not the user's.
+        let (watched, look) = Sent::of_look(&run);
+        sent(&watched, own, &["sid=1"]);
+        let failure = look.failed(ExtractError::LoginRequired);
+        assert!(!failure.facts.cookies_sent);
+        // Nobody watches where there are none.
+        assert!(Sent::of_look(&link(&[])).0.each_hop.is_none());
     }
 
     #[test]

@@ -268,7 +268,7 @@ mod tests {
                 })),
                 cookies_sent: true,
                 // Not kept: it is taken before a failure gets here.
-                refused_by: None,
+                cookies_judged: false,
             },
             waits_for_network: true,
             ask: true,
