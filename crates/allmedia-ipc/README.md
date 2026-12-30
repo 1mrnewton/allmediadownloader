@@ -117,15 +117,26 @@ JSON, at most 1 MiB. One connection carries one request:
 ```text
 client  {"protocol":"allmedia-ipc","version":1}
 app     {"protocol":"allmedia-ipc","version":1,"token":"<that of the note>"}
-client  {"request":"add","links":[{"url":"https://…","page_url":"https://…",
-         "page_title":"…","headers":[{"name":"Referer","value":"…"}],
-         "file_name":"…"}]}
+client  {"request":"add","links":[{"url":"https://…","kind":"caught",
+         "page_url":"https://…","page_title":"…",
+         "headers":[{"name":"Referer","value":"…"}],"file_name":"…"}],
+         "from":{"browser":"edge","version":"0.1.0"}}
 app     {"reply":"accepted"}
 ```
 
 - The other requests are `{"request":"show"}`, which brings the window to the
   front, and `{"request":"ping"}`, which the listener answers without the app.
-- Of a link only `url` is required.
+- Of a link only `url` is required. `kind` says how the browser extension came
+  by it: `caught` while a player of the page loaded it, `chosen` by the user on
+  the page, or a `download` that the browser had begun.
+- Every request can have a `from`: the browser extension that sent it, with the
+  browser it runs in (`chrome`, `edge`, `firefox` or `other`) and its own
+  version, at most 32 digits and dots. The app hears of it as `Event::Heard`,
+  after a ping too. The listener hands it on without waiting: an app that does
+  not keep up misses it, and the client gets its reply all the same. In Rust it
+  goes out with `Client::send_from`.
+- A `kind` or `from` that is not understood counts as left out. It never costs
+  the request.
 - A link that breaks a limit does not spoil the others. The app never sees
   it, and the reply names it by its place in the request, the first being 1,
   without repeating it:
@@ -156,6 +167,7 @@ not known what became of it. With every other error the app did not get it.
 | A file name | 1 KiB |
 | Headers of a link | 64 |
 | A header's name, value | 256 bytes, 32 KiB |
+| The version of the extension | 32 digits and dots |
 | Clients at once | 64; more wait in the system's queue |
 | Time for a greeting and a request | 3 s together, 250 ms when all places are taken |
 | Time for the app to answer | 30 s |
