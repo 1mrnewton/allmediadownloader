@@ -191,8 +191,11 @@ a mark, so where one would be taken for a mark `to_srt` writes `&lt;`, and
 `read_srt` reads that. In the same way it writes the first digit of a line of
 words that would be taken for times.
 
-What is written is read back to the same track, for both formats, but for the
-speakers in SRT.
+What is written is read back to the same track, for both formats, but for two
+things. SRT has no speakers. And `max_cue_bytes` counts a cue as it is written:
+`<` takes one byte in a file that has it bare, and four as `&lt;`. So a cue
+that is thousands of signs long can be written to a file that is refused with
+the limit it was read with, and is read with a higher one.
 
 Pictures as subtitles (PGS, VobSub), CEA-608 inside the pictures, and putting
 a track into an MP4 or MKV file are not here.

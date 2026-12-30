@@ -22,7 +22,9 @@
 //! - [`Joiner`] puts the pieces of a track together, [`Clock`] says what the
 //!   times in them mean, and [`Mp4Track`] is needed for pieces in MP4.
 //! - [`Track::to_webvtt`] and [`Track::to_srt`] write a file. Read again, it
-//!   gives the same track, but for the speakers, which SRT has no place for.
+//!   gives the same track, but for the speakers, which SRT has no place for,
+//!   and as long as no cue is longer than [`Limits::max_cue_bytes`] in the way
+//!   it is written.
 //!
 //! # Files you do not trust
 //!

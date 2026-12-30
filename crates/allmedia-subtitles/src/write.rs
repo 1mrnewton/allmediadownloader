@@ -8,6 +8,11 @@ use crate::srt;
 impl Track {
     /// The track as a WebVTT file. Read again, it gives the same track.
     ///
+    /// Signs that mean something in WebVTT are written as references, which
+    /// are longer. A cue of thousands of them can pass
+    /// [`Limits::max_cue_bytes`](crate::Limits::max_cue_bytes) when it is read
+    /// again, though it did not before.
+    ///
     /// Cues without words or without a time to show them are not written.
     pub fn to_webvtt(&self) -> String {
         let mut out = "WEBVTT\n".to_owned();
@@ -46,7 +51,8 @@ impl Track {
 
     /// The track as an SRT file, with bold, italic and underlined words. Read
     /// again, it gives the same track without the names of the speakers,
-    /// which SRT has no place for.
+    /// which SRT has no place for. For very long cues the same is true as in
+    /// [`to_webvtt`](Self::to_webvtt).
     ///
     /// Cues without words or without a time to show them are not written.
     pub fn to_srt(&self) -> String {

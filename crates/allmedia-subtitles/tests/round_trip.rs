@@ -4,7 +4,9 @@
 
 mod support;
 
-use allmedia_subtitles::{Cue, Span, Style, Text, Track, read_srt, read_webvtt};
+use allmedia_subtitles::{
+    Cue, ErrorKind, Limits, Span, Style, Text, Track, read_srt, read_webvtt, read_webvtt_with,
+};
 use support::{Random, random_track};
 
 #[test]
@@ -69,6 +71,25 @@ fn styled(text: &str, bold: bool, italic: bool, speaker: Option<&str>) -> Span {
         },
         speaker: speaker.map(Into::into),
     }
+}
+
+/// The one thing that is not read back with the limits that everybody gets, as
+/// the README says.
+#[test]
+fn a_cue_that_is_too_long_once_it_is_written() {
+    let bare = format!("WEBVTT\n\n00:00.000 --> 00:01.000\n{}\n", "&".repeat(5000));
+    let track = read_webvtt(&bare).unwrap().track;
+    let written = track.to_webvtt();
+    let limit = Limits::CUE_BYTES;
+    assert_eq!(
+        read_webvtt(&written).unwrap_err().kind,
+        ErrorKind::CueTooLong { limit }
+    );
+    let limits = Limits {
+        max_cue_bytes: 5 * limit,
+        ..Limits::default()
+    };
+    assert_eq!(read_webvtt_with(&written, &limits).unwrap().track, track);
 }
 
 /// Words that begin like the times of a cue whose arrow is damaged.

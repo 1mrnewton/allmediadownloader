@@ -14,7 +14,8 @@ pub struct Limits {
     /// repeated in several pieces, or in several samples of an MP4 file,
     /// counts each time.
     pub max_cues: usize,
-    /// The longest a cue may be as it is written, marks included, in bytes.
+    /// The longest a cue may be as it is written, marks and references
+    /// included, in bytes.
     pub max_cue_bytes: usize,
     /// How deep the tags of a cue, or the elements of a TTML document, may
     /// be nested.
