@@ -88,7 +88,7 @@ fn a_cancel_in_the_middle_of_a_merge_stops_it_and_leaves_nothing() {
 
 #[test]
 fn a_cancel_in_the_middle_of_a_transport_stream_stops_it_and_leaves_nothing() {
-    stops_and_leaves(500, &["piece-0.ts", "piece-1.ts", "piece-2.ts"], |times| {
+    stops_and_leaves(2000, &["piece-0.ts", "piece-1.ts", "piece-2.ts"], |times| {
         long_join("cancel-ts", times)
     });
 }
