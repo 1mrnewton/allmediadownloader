@@ -422,8 +422,18 @@ impl<'a> Sight<'a> {
 ///
 /// That can be wrong in both directions. What somebody has written into such a
 /// piece, or into one that lacks a block or has one of nothing but zeros,
-/// passes for the torrent's. And a piece that a peer has sent damaged passes for theirs,
-/// if the app was cut off before another peer had sent it again.
+/// passes for the torrent's. And these pass for theirs, so that the file stays
+/// and the download does not go on with it:
+///
+/// - A piece that a peer has sent damaged, if the app was cut off before
+///   another peer had sent it again.
+/// - A piece that has come since the state was saved, if the power failed
+///   before the disk had all of it, and what is lost is not whole blocks. The
+///   file can then end in the middle of one, too. The state itself is saved
+///   only when the disk has its pieces.
+/// - A piece that is shared with another unfinished file, if somebody has
+///   changed that one, but not its length, nor anything in a piece of its own.
+///   Nothing says then which of the two it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rest {
     /// Somebody has written to it.
@@ -681,11 +691,19 @@ impl Removal {
     /// any other its bytes decide, and there is one case in which they can't:
     /// the app was cut off, the torrent has not run since, and somebody has
     /// written into the unfinished file itself, but only into pieces that
-    /// lack a block, have one of nothing but zeros, or are shared with another
-    /// file that has changed too. That is taken for what the torrent has left,
-    /// and goes. An edited copy of a film has no such
-    /// piece, and other content that is longer than two pieces has one that
-    /// is full and not right: both stay.
+    /// were not there when the state was last saved and that lack a block, or
+    /// into such as are shared with another file that has changed too. That is
+    /// taken for what the torrent has left, and goes.
+    ///
+    /// A piece lacks a block if one of its blocks of 16 KiB is nothing but
+    /// zeros, or if the file ends where a block begins. So an edited copy
+    /// stays, unless every piece that was edited has a block of zeros, as disk
+    /// images and files with padding do. Other content stays, unless each of
+    /// its pieces lacks one: a file of 64 KiB, for one, goes if the pieces are
+    /// longer than that.
+    ///
+    /// The other way round, a file that nobody has touched can stay too: see
+    /// [`Rest`].
     ///
     /// `cancel` ends the reading of files. Those that nothing can be told
     /// about then stay.

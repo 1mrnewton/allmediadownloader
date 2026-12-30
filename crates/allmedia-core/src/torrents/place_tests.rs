@@ -440,6 +440,81 @@ fn what_is_written_into_a_piece_on_its_way_passes_for_the_torrents() {
     refused(stage.settle(&past, &Told::new()));
 }
 
+/// What `Removal::run` says about blocks of zeros, and about a file that is
+/// shorter than a piece.
+#[test]
+fn what_lacks_a_block_in_each_piece_passes_for_the_torrents() {
+    let piece = 4 * BLOCK;
+    let stage = Stage::of("place-zeros", piece, 3 * piece, 0);
+    let path = stage.path(0);
+    let mut edited = stage.right(0).to_vec();
+    edited[piece + 9] ^= 1;
+    let full = edited.clone();
+    edited[piece + BLOCK..piece + 2 * BLOCK].fill(0);
+    let mut others = vec![7; 3 * piece];
+    others.chunks_mut(piece).for_each(|p| p[..BLOCK].fill(0));
+    let short = vec![7; piece - BLOCK];
+    let has_state = [Stop::Killed, Stop::KilledEarly];
+    for (content, stops, goes) in [
+        (&full, &has_state[..], false),
+        (&edited, &has_state, true),
+        (&others, &has_state[1..], true),
+        (&short, &has_state[1..], true),
+        // The first piece was there when the state was saved.
+        (&others, &has_state[..1], false),
+        (&short, &has_state[..1], false),
+        // It ends in the middle of a block.
+        (&short[1..].to_vec(), &has_state, false),
+    ] {
+        for stop in stops {
+            let past = stage.run(&[0], *stop);
+            fs::write(&path, content).unwrap();
+            assert_eq!(stage.settle(&past, &Told::new()).is_ok(), goes, "{stop:?}");
+            assert_eq!(stage.remove(&past, true).is_none(), goes, "{stop:?}");
+            assert_eq!(path.exists(), !goes);
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// The disk may lack what has come since the state was saved, but not what
+/// the state names: it is saved after that has got there.
+#[test]
+fn what_a_power_failure_has_taken_is_downloaded_again() {
+    let piece = 4 * BLOCK;
+    let stage = Stage::of("place-power", piece, 5 * piece, 0);
+    let path = stage.path(0);
+    let lose = |from: usize, to: usize| {
+        let mut content = fs::read(&path).unwrap();
+        content[from..to].fill(0);
+        fs::write(&path, content).unwrap();
+    };
+    for stop in [Stop::Killed, Stop::KilledEarly] {
+        let past = stage.run_into(&[0, 1, 2], &[(3, 0)], stop);
+        // The last blocks of two pieces, and then the end of the file.
+        lose(piece + BLOCK, 2 * piece);
+        lose(3 * piece - BLOCK, 3 * piece);
+        assert_eq!(stage.settle(&past, &Told::new()).unwrap(), [Origin::Made]);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_len((2 * piece + BLOCK) as u64).unwrap();
+        assert_eq!(stage.settle(&past, &Told::new()).unwrap(), [Origin::Made]);
+        assert_eq!(stage.remove(&past, true), None);
+        assert!(!path.exists());
+
+        // The limit that `Rest` tells of.
+        let past = stage.run(&[0, 1], stop);
+        lose(2 * piece - 4096, 2 * piece);
+        refused(stage.settle(&past, &Told::new()));
+        assert_eq!(stage.remove(&past, true).as_ref(), Some(&path));
+        fs::remove_file(&path).unwrap();
+    }
+    // Of a piece of the state nothing is lost, so somebody has written there.
+    let past = stage.run(&[0, 1], Stop::Killed);
+    lose(BLOCK, piece);
+    refused(stage.settle(&past, &Told::new()));
+    assert_eq!(stage.remove(&past, true).as_ref(), Some(&path));
+}
+
 #[test]
 fn a_file_that_was_complete_once_is_known_after_a_crash() {
     // The first ends with a piece, and the second is not complete.
