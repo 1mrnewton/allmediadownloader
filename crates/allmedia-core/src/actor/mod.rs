@@ -281,7 +281,8 @@ impl Entry {
 
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
     /// without its number of bytes only when the folder was not there
-    /// (`finished`).
+    /// (`finished`). Where nothing was saved the mark tells, unless the job
+    /// has given its name back and so has nothing there.
     fn out_of_reach(&self) -> Option<u64> {
         let has_begun = matches!(
             self.rec.state,
@@ -290,8 +291,10 @@ impl Entry {
         if has_begun || self.rec.downloaded > 0 {
             return None;
         }
-        let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
-        Some(saved.downloaded()).filter(|bytes| *bytes > 0)
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
+        let saved = saved().map(|saved| saved.downloaded());
+        let is_away = self.meta.away && !self.meta.released;
+        (saved.filter(|bytes| *bytes > 0)).or(is_away.then_some(0))
     }
 
     /// It has failed for want of a network, and goes on when that is back.
@@ -1400,6 +1403,56 @@ mod tests {
             actor.finished(id, Err(failure().into())).await;
             assert_eq!(left(&actor), (downloaded, out_of_reach), "{case}");
         }
+        idle.abort();
+    }
+
+    /// Nothing was saved yet, and its partial file is on the disk all the
+    /// same. It must not stay there for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_file_of_no_use_is_known_until_its_disk_is_back() {
+        use crate::{naming::part_path, saved::FileId, torrents::test_dir::TestDir};
+
+        let dir = TestDir::new("away-with-nothing");
+        let dest = dir.join("a.bin");
+        let (part, away) = (part_path(&dest), dir.join("away"));
+        let (mut actor, ids) = actor_with_paused_jobs(1).await;
+        actor.max_active = 0;
+        let id = ids[0];
+        let idle = tokio::spawn(std::future::pending::<()>());
+        let ends = async |actor: &mut Actor, state, phase| {
+            let entry = actor.jobs.get_mut(&id).unwrap();
+            entry.rec.state = state;
+            entry.run = Some(Run {
+                generation: u64::MAX,
+                task: idle.abort_handle(),
+                phase,
+                pause_requested: false,
+            });
+            let failure = Failure::new(FailureKind::Network, "nobody there");
+            actor.finished(id, Err(failure.into())).await;
+            let job = actor.views().remove(0);
+            assert_eq!(job.downloaded, 0);
+            let saved = JobMeta::read(id, actor.jobs[&id].rec.meta.as_deref());
+            assert_eq!(saved, actor.jobs[&id].meta);
+            job.details.out_of_reach
+        };
+
+        std::fs::write(&part, "some").unwrap();
+        let entry = actor.jobs.get_mut(&id).unwrap();
+        entry.rec.dest = Some(dest.clone());
+        entry.meta.part = FileId::at(&part);
+        entry.home = Home::of(&dest).map(Home::elsewhere);
+        std::fs::rename(&part, &away).unwrap();
+        let left = ends(&mut actor, JobState::Downloading, Phase::Starting).await;
+        assert_eq!(left, Some(0));
+        // Tries that don't get to the folder.
+        let left = ends(&mut actor, JobState::Probing, Phase::Probing).await;
+        assert_eq!(left, Some(0));
+        std::fs::rename(&away, &part).unwrap();
+        let left = ends(&mut actor, JobState::Probing, Phase::Probing).await;
+        assert_eq!(left, None);
+        assert!(!part.exists());
         idle.abort();
     }
 

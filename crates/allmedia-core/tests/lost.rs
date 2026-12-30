@@ -289,6 +289,41 @@ async fn a_folder_that_goes_away_in_the_middle_of_a_download_and_comes_back() {
     }
 }
 
+/// The server sends its file only as a whole, so none of it is of use to a
+/// second try. The partial file is there all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_comes_back_with_a_file_of_no_use_has_no_second_one() {
+    let mut s = Setup::new("lost-back-useless").await;
+    s.server.state.ranges.store(false, Ordering::SeqCst);
+    let gate = s.server.hold("/file.bin", 300 * KIB as u64);
+    let id = s.core.add(AddRequest::new(s.server.url())).await.unwrap();
+    gate.holds(1).await;
+    let part = s.downloads().join("file.bin.amdpart");
+    let has_some = || std::fs::metadata(&part).is_ok_and(|file| file.len() > 0);
+    wait_for(&s.core, id, "some of it", |_| has_some()).await;
+    let away = s.take_folder();
+    gate.open();
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    s.links_die();
+    for _ in 0..2 {
+        let failed = job(&s.core, id).await;
+        assert_eq!(failed.downloaded, 0, "{failed:?}");
+        assert_eq!(failed.details.out_of_reach, Some(0), "{failed:?}");
+        s.restart().await;
+        // A try that doesn't get to the folder, and another folder by then.
+        std::fs::create_dir_all(s.downloads()).unwrap();
+        s.core.resume(id).await.unwrap();
+        wait_for_failure(&s.core, id).await;
+    }
+    std::fs::remove_dir(s.downloads()).unwrap();
+    std::fs::rename(&away, s.downloads()).unwrap();
+    s.links_live();
+    assert!(s.completes(id).await == *s.server.body);
+    assert_eq!(s.files(), ["file.bin"]);
+    assert_eq!(job(&s.core, id).await.details.out_of_reach, None);
+    s.core.shutdown().await.unwrap();
+}
+
 /// The same, and the page or the server has something else by then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_that_comes_back_with_a_file_that_is_no_use_any_more() {

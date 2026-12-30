@@ -77,6 +77,9 @@ impl Left {
                 is_own_part(entry.meta.part, saved.as_ref(), &part) && !entry.meta.released
             }
         };
+        // It was away before the run, which has not got to the folder: that
+        // there is one now says nothing about the disk.
+        let was_away = home.is_none() && entry.out_of_reach().is_some();
         let is_lost = match (&saved, data) {
             (_, Data::Useless) => true,
             // One that has no bytes has no use for its file.
@@ -84,11 +87,9 @@ impl Left {
                 let is_file = matches!(saved, Saved::File(_));
                 (is_file && !is_ours) || saved.on_disk(dest, entry.rec.id) != OnDisk::There
             }
-            (_, data) => data == Data::Gone,
+            // But it has to be known until it can be taken away.
+            (_, data) => data == Data::Gone || (was_away && !entry.has_made(&part)),
         };
-        // It was away before the run, which has not got to the folder: that
-        // there is one now says nothing about the disk.
-        let was_away = home.is_none() && entry.out_of_reach().is_some();
         let data = match is_lost {
             true if was_away && data == Data::Kept => OnDisk::Away,
             true => OnDisk::Gone,
@@ -524,6 +525,7 @@ impl Actor {
         entry.replace = place.replace;
         entry.to_release = None;
         entry.meta.released = false;
+        entry.meta.away = false;
         entry.meta.part = FileId::at(&part_path(&place.dest));
         entry.home = Home::of(&place.dest);
         entry.meta.found_name = None;
@@ -806,6 +808,7 @@ impl Actor {
             entry.rec.resume = update.resume;
             entry.read_saved();
             entry.is_estimated |= is_estimated;
+            entry.meta.away = (left.as_ref()).is_some_and(|left| left.data == OnDisk::Away);
             if end == Ok(JobState::Completed) {
                 entry.meta.part = None;
                 entry.meta.file = entry.rec.dest.as_deref().and_then(FileMark::at);

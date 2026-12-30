@@ -712,7 +712,9 @@ pub struct JobDetails {
     pub waits_for_network: bool,
     /// What was saved of the download, in bytes, if the folder it is in was
     /// not there when the last try ended, or its disk was not and has left an
-    /// empty one. [`JobView::downloaded`] is 0 then.
+    /// empty one. [`JobView::downloaded`] is 0 then. 0 here: nothing had been
+    /// saved, and all that is there is a partial file that nobody can use. The
+    /// next try takes its place, so nothing of the job is left lying about.
     ///
     /// Nobody can tell whether the folder was deleted, or is on a disk that
     /// is not connected. If it comes back with what was in it, the next try

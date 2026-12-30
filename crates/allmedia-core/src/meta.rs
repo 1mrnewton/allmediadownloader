@@ -103,6 +103,11 @@ pub(crate) struct JobMeta {
     /// ([`crate::saved::is_own_part`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) released: bool,
+    /// When its last try ended the folder of its file was not there, or its
+    /// disk was not ([`crate::saved::OnDisk::Away`]). Its partial file is in
+    /// there, whether or not anything of it was saved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) away: bool,
     /// The name its file would have if that had not been taken in its folder,
     /// so that the file has another one there. For the job that goes to
     /// another folder ([`crate::CoreHandle::set_folder`]).
@@ -202,6 +207,7 @@ impl JobMeta {
             list_len: field(id, &mut map, "list_len"),
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
+            away: field(id, &mut map, "away").unwrap_or_default(),
             wanted_name: field(id, &mut map, "wanted_name"),
             caught: field(id, &mut map, "caught"),
             part: field(id, &mut map, "part"),
@@ -313,6 +319,7 @@ mod tests {
             list_len: Some(3),
             items: Some(vec![0, 2]),
             released: true,
+            away: true,
             wanted_name: Some("clip.mp4".into()),
             caught: Some(crate::caught::example()),
             part: FileId::at(here),
