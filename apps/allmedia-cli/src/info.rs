@@ -662,7 +662,7 @@ site:        test
             entries: vec![
                 PlaylistEntry::Media(Box::new(titled)),
                 PlaylistEntry::Url {
-                    url: url("https://u:p@x.test/2?n=1"),
+                    url: url("https://u:p@x.test/2?page=1"),
                 },
             ],
             left_out: vec![],
@@ -672,7 +672,7 @@ site:        test
             playlist(&given, &list),
             "playlist:    p\nsite:        test\nentries:     2\n\n  \
              1  First of two  https://x.test/watch\n  \
-             2  https://x.test/2?n=1\n\n\
+             2  https://x.test/2?page=1\n\n\
              `amd get <link> --items 1,3-5` downloads the ones you name, `--items all` all.\n"
         );
 
