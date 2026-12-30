@@ -114,6 +114,7 @@ impl SettingsView {
         let drawn = match row {
             Row::Times => return self.times_table(t, window, cx).into_any_element(),
             Row::Categories => return self.category_table(t, window, cx).into_any_element(),
+            Row::Cookies => return self.cookie_table(t, window, cx).into_any_element(),
             Row::Scheduled => {
                 // It stands over its table and not beside a label.
                 let on = self.values.scheduled;
@@ -270,7 +271,7 @@ impl SettingsView {
                     .on_press(cx.listener(|view, _, window, cx| view.show_licences(window, cx)))]),
             ),
             // Drawn by themselves.
-            Row::Scheduled | Row::Times | Row::Categories => FormRow::new("", div()),
+            Row::Scheduled | Row::Times | Row::Categories | Row::Cookies => FormRow::new("", div()),
             // In no section yet: see `waiting.rs`.
             Row::TorrentPort
             | Row::SeedRatio

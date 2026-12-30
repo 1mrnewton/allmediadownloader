@@ -206,6 +206,9 @@ impl MainView {
             // Whatever was found before.
             self.has_ffmpeg = false;
         }
+        if row.needs_login() {
+            self.logins.seen.has_failed(id);
+        }
         if of_folder && self.folder_watch.is_none() {
             self.watch_folder(cx);
         }

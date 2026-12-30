@@ -210,8 +210,8 @@ mod tests {
             ),
             (
                 "Download",
-                "Pause · Start now · Choose quality… · Open · Show in Finder · \
-                 Copy details · Pause all · Remove from list · Delete file…",
+                "Pause · Start now · Choose quality… · Import cookies… · Open · \
+                 Show in Finder · Copy details · Pause all · Remove from list · Delete file…",
             ),
             (
                 "Window",

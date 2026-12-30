@@ -321,7 +321,7 @@ impl Global for OpenMenus {}
 /// takes the keyboard next calls this before it asks where the focus is, so
 /// that the focus goes back to a control and not to a menu that is gone. The
 /// menu bar of the system opens dialogs without closing a menu of ours.
-pub(super) fn close_open_menu(window: &mut Window, cx: &mut App) {
+pub(crate) fn close_open_menu(window: &mut Window, cx: &mut App) {
     let this = window.window_handle().window_id();
     let open = cx
         .try_global::<OpenMenus>()

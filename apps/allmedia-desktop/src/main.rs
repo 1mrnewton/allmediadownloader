@@ -5,6 +5,7 @@
 
 mod assets;
 mod browsers;
+mod cookies;
 mod crash;
 mod details;
 mod fonts;
@@ -46,6 +47,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::{
+    cookies::Cookies,
     crash::Watch,
     instance::{Claimed, Place, WindowTask},
     paths::Paths,
@@ -272,8 +274,10 @@ fn open_main(
         app_id: Some(APP_ID.into()),
         ..Default::default()
     };
+    // Both windows show them, and either can change them.
+    let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
     let opened = cx.open_window(options, {
-        let core = core.clone();
+        let (core, cookies) = (core.clone(), cookies.clone());
         let downloads = paths.downloads.clone();
         move |window, cx| {
             settings_window::follow_appearance(window, cx);
@@ -282,7 +286,7 @@ fn open_main(
                 quit(last_save.clone(), cx);
                 false
             });
-            cx.new(|cx| MainView::new(core, font, downloads, window, cx))
+            cx.new(|cx| MainView::new(core, font, downloads, cookies, window, cx))
         }
     });
     let window = match opened {
@@ -295,6 +299,7 @@ fn open_main(
     };
     let setup = settings_window::Setup {
         core: core.clone(),
+        cookies,
         font,
         data: paths.data.clone(),
         downloads: paths.downloads.clone(),

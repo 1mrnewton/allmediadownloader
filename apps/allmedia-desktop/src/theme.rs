@@ -590,6 +590,9 @@ pub(crate) const SCHED_COL_DAYS: f32 = 140.;
 pub(crate) const SCHED_COL_LIMIT: f32 = 132.;
 pub(crate) const CAT_COL_NAME: f32 = 120.;
 pub(crate) const CAT_COL_FOLDER: f32 = 160.;
+pub(crate) const COOKIE_COL_FROM: f32 = 120.;
+pub(crate) const COOKIE_COL_ADDED: f32 = 88.;
+pub(crate) const COOKIE_COL_REMOVE: f32 = 68.;
 
 // ---- elevation: (offset y, softness) in px; spread 0; colour from the theme --
 pub(crate) const SHADOW_MENU: (f32, f32) = (4., 12.);

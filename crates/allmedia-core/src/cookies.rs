@@ -98,7 +98,8 @@ impl CookieSite {
     }
 }
 
-/// What is in a `cookies.txt` ([`CoreHandle::read_cookies_file`]).
+/// What is in a `cookies.txt` ([`CoreHandle::read_cookies_file`]), or in what
+/// the extension sent ([`CoreHandle::read_cookies`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CookiesFile {
@@ -175,8 +176,13 @@ impl CoreHandle {
         &self,
         path: impl Into<PathBuf>,
     ) -> Result<CookiesFile, CoreError> {
-        let from = CookiesFrom::File(path.into());
-        self.with_cookies(move |_| CookiesFile::of(&from.read()?, SystemTime::now()))
+        self.read_cookies(CookiesFrom::File(path.into())).await
+    }
+
+    /// The same for either kind of source: what the extension sent is looked
+    /// into before the user is asked about it, too.
+    pub async fn read_cookies(&self, source: CookiesFrom) -> Result<CookiesFile, CoreError> {
+        self.with_cookies(move |_| CookiesFile::of(&source.read()?, SystemTime::now()))
             .await
     }
 
