@@ -109,7 +109,7 @@ impl MainView {
         let banner = match &matter {
             Matter::Folder { folder, whose } => {
                 let (before, after) = words::FOLDER_BLOCKED;
-                let line = path_sentence("text", before, folder, after);
+                let line = path_sentence("text", before, paths::shown(folder), &[after]);
                 let banner = Banner::fitted("folder", matter.kind(), line);
                 banner.button(match whose {
                     Whose::Category(_) => settings("folder-settings", Row::Categories),

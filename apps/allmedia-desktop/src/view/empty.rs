@@ -47,7 +47,8 @@ impl MainView {
     /// not move and has no colour.
     fn no_downloads(&self, frame: Div, t: &Theme) -> Div {
         let (before, after) = self.saved_to();
-        let said = paths::shown(&self.folder);
+        let folder = paths::shown(&self.folder);
+        let said = format!("{before}{folder}{after}");
         frame
             .child(
                 div()
@@ -65,9 +66,9 @@ impl MainView {
                     .px(px(SP_16))
                     .text(TEXT_SM)
                     .text_color(t.text_tertiary)
-                    .debug_selector(move || format!("{before}{said}{after}"))
+                    .debug_selector(move || said)
                     // The line shortens the path if it has no room for it.
-                    .child(path_sentence("files go to", before, &self.folder, after)),
+                    .child(path_sentence("files go to", before, folder, &[after])),
             )
     }
 
