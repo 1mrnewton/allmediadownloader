@@ -76,6 +76,7 @@ impl fmt::Debug for AddRequest {
             .field("filename", &self.filename)
             .field("replace", &self.replace)
             .field("paused", &self.paused)
+            .field("queue", &self.queue)
             .field("format", &self.format)
             .field("ask", &self.ask)
             .field("expand", &self.expand)

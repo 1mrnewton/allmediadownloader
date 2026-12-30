@@ -111,9 +111,9 @@ impl Left {
 }
 
 impl Actor {
-    /// Starts queued jobs, oldest first, while there are free slots. One that
-    /// waits for its time is passed over, and one that the user has started by
-    /// hand needs no slot.
+    /// Starts queued jobs, oldest first, while there are free slots in their
+    /// queues. One that waits for its time is passed over, and one that the user
+    /// has started by hand needs no slot.
     pub(super) async fn schedule(&mut self) {
         if self.shutdown.is_some() {
             return;
@@ -129,21 +129,21 @@ impl Actor {
     }
 
     async fn start_what_is_ready(&mut self) {
-        let mut running = self.jobs.values().filter(|e| e.run.is_some()).count();
+        let mut taken = self.taken_places();
         for id in self.order.clone() {
-            let ready = self.jobs.get(&id).is_some_and(|e| {
+            let ready = self.jobs.get(&id).filter(|e| {
                 e.run.is_none()
                     && e.is_waiting()
-                    && (running < self.max_active || e.meta.start_now)
+                    && self.has_its_turn(e, &taken)
                     && e.scheduled(&self.timetable).is_none()
             });
-            if ready {
+            if let Some(queue) = ready.map(|e| e.rec.queue) {
                 self.start(id).await;
                 // A job that could not even be started has failed and
                 // holds no slot: the next one in line gets it now, not at
                 // whatever happens next.
                 if self.jobs.get(&id).is_some_and(|e| e.run.is_some()) {
-                    running += 1;
+                    *taken.entry(queue).or_default() += 1;
                 }
             }
         }

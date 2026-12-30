@@ -356,6 +356,7 @@ pub(crate) fn children(
         };
         let mut job = JobRecord::new(url, &rec.dir);
         job.created_at = rec.created_at;
+        job.queue = rec.queue;
         job.connections = rec.connections;
         if is_same_origin {
             job.headers.clone_from(&rec.headers);

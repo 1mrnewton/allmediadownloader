@@ -31,7 +31,7 @@ use allmedia_store::{JobId, JobRecord, Store, StoreError};
 use tracing::info;
 
 use super::{
-    Actor, EVENTS_PER_TICK, Entry,
+    Actor, EVENTS_PER_TICK, Entry, Places,
     save::{Part, Unsaved},
     timetable::{expected_name, sort},
     view,
@@ -220,11 +220,9 @@ impl Actor {
             .drain(..EVENTS_PER_TICK.min(self.news.len()))
             .collect();
         // All places in one walk: one for each job would add up.
-        let waiting = self.order.iter().filter(|id| {
-            let entry = self.jobs.get(id);
-            entry.is_some_and(Entry::is_waiting)
-        });
-        let places: HashMap<JobId, usize> = waiting.copied().zip(1..).collect();
+        let mut walk = Places::default();
+        let place = |id: &JobId| Some((*id, walk.next(self.jobs.get(id)?)?));
+        let places: HashMap<JobId, usize> = self.order.iter().filter_map(place).collect();
         for news in next {
             let event = match news {
                 News::Removed(id) => CoreEvent::Removed(id),
@@ -241,6 +239,7 @@ impl Actor {
                     }
                     entry.is_told = true;
                     entry.told_position = places.get(&id).copied();
+                    entry.told_queue = entry.rec.queue;
                     entry.told_scheduled = entry.scheduled(&self.timetable);
                     let view = view(entry, entry.told_position, &self.timetable);
                     match is_new {

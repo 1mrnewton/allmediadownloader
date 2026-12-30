@@ -172,10 +172,13 @@ impl Actor {
 
     /// Where a job would go now if there were a network. `None` for one that
     /// has no need of it: its server is nobody to ask. Such is one that is
-    /// paused, and one that waits in the queue for its time.
+    /// paused, and one that waits in the queue for its time, or in one that is
+    /// stopped.
     fn wanted_server(&self, entry: &Entry) -> Option<String> {
-        let is_next =
-            entry.is_waiting() && entry.run.is_none() && entry.scheduled(&self.timetable).is_none();
+        let is_next = entry.is_waiting()
+            && entry.run.is_none()
+            && entry.scheduled(&self.timetable).is_none()
+            && !self.queues.holds(entry);
         let is_wanted = is_next || entry.waits_for_network();
         if !is_wanted || entry.removing.is_some() {
             return None;
@@ -252,10 +255,11 @@ impl Actor {
                 .is_some_and(|(server, found)| is_same_host(&server, found));
             self.end_wait(id, JobState::Queued).await;
             if let Some(entry) = self.jobs.get_mut(&id) {
-                // When its time comes, it is long ago that the network came
+                // When its time or its queue comes, it is long ago that the network came
                 // back, and says nothing about its server.
                 let waits_for_its_time = entry.scheduled(&self.timetable).is_some();
-                entry.row.was_sent_on = !has_answered && !waits_for_its_time;
+                let waits = waits_for_its_time || self.queues.holds(entry);
+                entry.row.was_sent_on = !has_answered && !waits;
             }
         }
         self.row_facts.pictures.try_again();
