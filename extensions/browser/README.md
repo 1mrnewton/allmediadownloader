@@ -159,7 +159,8 @@ cargo build -p allmedia-desktop -p allmedia-native-host
 Reload pages that were open before.
 
 1. The popup says "Connected" while the app runs, and "Not running" otherwise.
-   "Open All Media Downloader" starts it.
+   "Open All Media Downloader" starts it. After that the file `browsers` in the
+   app's data folder has a line for this browser.
 2. A page with an MP4 in a `<video>`: the button appears in the player's corner
    while the pointer moves over it, goes after two seconds, and a click brings
    the video to the app. The icon shows 1.
