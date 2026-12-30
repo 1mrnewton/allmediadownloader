@@ -495,7 +495,13 @@ fn an_offer_goes_when_its_link_is_dealt_with(cx: &mut TestAppContext) {
     desk.update(|watcher, cx| watcher.pasted_here(&copied, cx));
     assert_eq!(desk.offered(), None);
 
-    // Whatever takes its place on the clipboard, also from this app.
+    // Whatever takes its place on the clipboard, also from this app, and also
+    // before the core has said that the link is new.
+    desk.clipboard.copy("https://a.example/early.zip");
+    desk.update(Watcher::look);
+    desk.update(|watcher, cx| watcher.copied_here("some words", cx));
+    desk.wait(EVERY_HIDDEN);
+    assert_eq!(desk.offered(), None);
     offer(&mut desk);
     desk.update(|watcher, cx| watcher.copied_here("some words", cx));
     assert_eq!(desk.offered(), None);

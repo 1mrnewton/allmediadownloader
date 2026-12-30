@@ -40,7 +40,7 @@ pub(super) use others::{OfSystem, is_out_of_sight};
 #[cfg(target_os = "macos")]
 pub(super) mod macos {
     use gpui::App;
-    use objc2::{MainThreadMarker, runtime::NSObjectProtocol, sel};
+    use objc2::{MainThreadMarker, rc::autoreleasepool, runtime::NSObjectProtocol, sel};
     use objc2_app_kit::{
         NSApplication, NSApplicationOcclusionState, NSPasteboard, NSPasteboardAccessBehavior,
         NSPasteboardType,
@@ -78,9 +78,15 @@ pub(super) mod macos {
         }
     }
 
-    /// The text on a pasteboard. The kinds of what is there come first: a
-    /// picture, a file or a secret is never read.
+    /// The text on a pasteboard. What the system has set up for it is given
+    /// back at once, and not when it next has the time.
     pub(in crate::clipboard) fn text_of(board: &NSPasteboard) -> Found {
+        autoreleasepool(|_| look_into(board))
+    }
+
+    /// The kinds of what is there come first: a picture, a file or a secret is
+    /// never read.
+    fn look_into(board: &NSPasteboard) -> Found {
         let copies = board.changeCount();
         let Some(kinds) = board.types() else {
             return Found::NoText;

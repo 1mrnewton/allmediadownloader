@@ -131,6 +131,42 @@ fn the_cross_dismisses_the_link_for_good(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_banner_is_answered_with_keys_alone(cx: &mut TestAppContext) {
+    let (mut screen, _) = open_watching("copied-keys", cx);
+    screen.keys("secondary-l");
+    // Where Tab stops while there is no banner.
+    let next = |screen: &mut Screen| {
+        screen.keys("tab");
+        screen.focused()
+    };
+    let others: Vec<_> = (0..30).map(|_| next(&mut screen)).collect();
+    let to_banner = |screen: &mut Screen| {
+        for _ in 0..30 {
+            if !others.contains(&next(screen)) {
+                return;
+            }
+        }
+        panic!("Tab does not stop in the banner");
+    };
+    screen.copy_and_wait("https://a.example/a.zip");
+    to_banner(&mut screen);
+    // The button comes first, and then the cross.
+    screen.keys("tab space");
+    assert!(screen.matter().is_none());
+    assert_eq!(screen.read(|view| view.list.rows().len()), 0);
+    // The window takes the focus of a control that is gone in its next frame,
+    // which a window of a test never has.
+    screen.focus_list();
+    let link = screen.server.url_for("/file.zip");
+    screen.server.add_file("/file.zip", 2000, "\"v1\"");
+    screen.copy_and_wait(link.as_str());
+    to_banner(&mut screen);
+    screen.keys("enter");
+    assert!(screen.matter().is_none());
+    screen.until("the download", |view| view.list.rows().len() == 1);
+}
+
+#[gpui::test]
 fn the_settings_decide_whether_the_quality_is_asked_for(cx: &mut TestAppContext) {
     cx.update(watch_the_one_of_tests);
     let (mut screen, _site) = open_site("copied-sheet", cx);
