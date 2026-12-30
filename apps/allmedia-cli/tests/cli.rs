@@ -12,7 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages, serve_pages_logged};
+use allmedia_testkit::{
+    Gate, Page, Server, ServerConfig, serve, serve_pages, serve_pages_logged,
+};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -588,26 +590,36 @@ const FILM: [&str; 11] = [
     "2-5.m4s",
 ];
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stream_has_no_more_connections_than_asked_for() {
-    let (server, link) = dash_page().await;
-    let sandbox = Sandbox::new("dash-connections");
-    let gates = FILM.map(|name| server.hold(&format!("/film/{name}"), 0));
-    let child = sandbox.command(&["get", &link, "-c", "2"]).spawn().unwrap();
-    // What is asked for stands still at the server, so what it holds is what
-    // is open there.
-    for index in 0..gates.len() {
-        let open = || gates[index..].iter().map(|gate| gate.held()).sum::<usize>();
-        let last = gates.len() - index == 1;
+/// Lets a download through `gates`, one after the other, that is to have
+/// `most` connections. What it asks for stands still at the server, so what
+/// that holds is what is open there: always as much as there can be, and
+/// never more.
+async fn let_through(mut gates: Vec<Gate>, most: usize) {
+    while !gates.is_empty() {
         until("requests", || {
-            assert!(open() <= 2, "{}", open());
-            open() == 2 || last && open() == 1
+            let open = gates.iter().map(|gate| gate.held()).sum::<usize>();
+            assert!(open <= most, "{open}");
+            open == most.min(gates.len())
         })
         .await;
-        gates[index].open();
+        let held = gates.iter().position(|gate| gate.held() > 0);
+        gates.remove(held.unwrap()).open();
     }
-    finish(child).ok();
-    assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
+}
+
+/// With one, the picture and the sound take turns.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_has_no_more_connections_than_asked_for() {
+    for connections in ["1", "2", "3"] {
+        let (server, link) = dash_page().await;
+        let sandbox = Sandbox::new(&format!("dash-connections-{connections}"));
+        let gates = FILM.map(|name| server.hold(&format!("/film/{name}"), 0));
+        let args = ["get", &link, "-c", connections];
+        let child = sandbox.command(&args).spawn().unwrap();
+        let_through(gates.into(), connections.parse().unwrap()).await;
+        finish(child).ok();
+        assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -627,20 +639,14 @@ async fn a_playlist_has_no_more_connections_than_asked_for() {
     server.add_body("/v/list.m3u8", list.into_bytes(), "\"list\"");
     let link = server.url_for("/v/list.m3u8").to_string();
 
-    let sandbox = Sandbox::new("hls-connections");
-    let gates: Vec<_> = paths.iter().map(|path| server.hold(path, 0)).collect();
-    let child = sandbox.command(&["get", &link, "-c", "2"]).spawn().unwrap();
-    for index in 0..gates.len() {
-        let open = || gates[index..].iter().map(|gate| gate.held()).sum::<usize>();
-        let last = gates.len() - index == 1;
-        until("requests", || {
-            assert!(open() <= 2, "{}", open());
-            open() == 2 || last && open() == 1
-        })
-        .await;
-        gates[index].open();
+    for connections in ["1", "2"] {
+        let sandbox = Sandbox::new(&format!("hls-connections-{connections}"));
+        let gates = paths.iter().map(|path| server.hold(path, 0)).collect();
+        let args = ["get", &link, "-c", connections];
+        let child = sandbox.command(&args).spawn().unwrap();
+        let_through(gates, connections.parse().unwrap()).await;
+        finish(child).ok();
     }
-    finish(child).ok();
 }
 
 /// A stream of so many pieces that each take up `size`, and its link. Most of

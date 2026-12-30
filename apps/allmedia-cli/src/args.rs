@@ -32,8 +32,10 @@ GET OPTIONS:
         --items <ITEMS>         Which items of a list to download, by their numbers
                                 in `amd info`: 1,3-5 for example, or all. More
                                 than one needs --dir and not --output
-    -c, --connections <N>       Connections per file, 1 to 32 (default 8). Many
-                                servers allow fewer; then fewer are used
+    -c, --connections <N>       Connections at a time, 1 to 32 (default 8). The
+                                picture and the sound of a stream share them, and
+                                with 1 they take turns. Many servers allow fewer;
+                                then fewer are used
     -l, --limit <RATE>          Speed limit, e.g. 500K, 2M, 1.5MB (per second).
                                 As everywhere here, 1K is 1024 bytes
 
