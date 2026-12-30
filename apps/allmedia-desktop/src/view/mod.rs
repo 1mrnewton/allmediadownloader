@@ -4,7 +4,7 @@
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -679,8 +679,17 @@ impl MainView {
     }
 
     fn reveal(&mut self, id: JobId, cx: &mut Context<Self>) {
-        if let Some(file) = self.file_of(id, cx) {
-            cx.reveal_path(&file);
+        if let Some(row) = self.list.get(id)
+            && let Some(file) = row.job.dest.clone()
+        {
+            self.show_in_folder(&file, cx);
+        }
+    }
+
+    /// Shows a file in the system's file manager.
+    fn show_in_folder(&mut self, file: &Path, cx: &mut Context<Self>) {
+        if self.is_there(file, cx) {
+            cx.reveal_path(file);
         }
     }
 
@@ -688,11 +697,15 @@ impl MainView {
     /// the system would do nothing, so the window says so.
     fn file_of(&mut self, id: JobId, cx: &mut Context<Self>) -> Option<PathBuf> {
         let file = self.list.get(id)?.job.dest.clone()?;
-        if file.exists() {
-            return Some(file);
+        self.is_there(&file, cx).then_some(file)
+    }
+
+    fn is_there(&mut self, file: &Path, cx: &mut Context<Self>) -> bool {
+        let is_there = file.exists();
+        if !is_there {
+            self.complain("The file isn’t in its folder any more.", cx);
         }
-        self.complain("The file isn’t in its folder any more.", cx);
-        None
+        is_there
     }
 
     fn copy(&mut self, text: String, said: &'static str, cx: &mut Context<Self>) {

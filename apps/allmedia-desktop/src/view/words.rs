@@ -2,7 +2,7 @@
 //! questions before something is lost, and what did not work. The core's own
 //! text is for the log and is never shown.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::PathBuf};
 
 use allmedia_core::CoreError;
 
@@ -112,6 +112,18 @@ pub(super) fn delete_question(count: usize, only: Option<&str>) -> Question {
 /// Said when several downloads have left the list together.
 pub(super) fn removed(count: usize) -> String {
     format!("Removed {} downloads.", format::count(count))
+}
+
+/// Said when files were to be deleted and are not the ones that were
+/// downloaded: somebody has put others in their place, or changed them.
+pub(super) fn files_left(files: &[PathBuf]) -> String {
+    let [file] = files else {
+        let count = format::count(files.len());
+        return format!("{count} files were left: they aren’t the ones that were downloaded.");
+    };
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let name = format::cut_to(&name, 32);
+    format!("“{name}” was left: it isn’t the file that was downloaded.")
 }
 
 /// The banner over the list while downloads wait for their quality.
@@ -523,6 +535,9 @@ mod tests {
         check(NO_NETWORK);
         check(&disk_low(Some(&"Films ".repeat(20)), 999 << 40));
         check(&removed(3));
+        let file = PathBuf::from("/a").join("a long name ".repeat(9));
+        check(&files_left(&[file.clone()]));
+        check(&files_left(&[file.clone(), file]));
         check(NO_COPIED_LINK);
     }
 

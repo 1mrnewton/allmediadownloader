@@ -459,3 +459,54 @@ fn a_disk_with_room_again_says_so_and_waits_for_the_user(cx: &mut TestAppContext
     screen.click(Box::leak(format!("retry {row}").into_boxed_str()));
     screen.until_state(id, "Done");
 }
+
+// ---- a file that was left -----------------------------------------------------
+
+#[gpui::test]
+fn a_file_that_is_not_the_downloaded_one_is_left_and_told_of(cx: &mut TestAppContext) {
+    let mut screen = open("left", cx);
+    let ids = ["/a.bin", "/b.bin", "/c.bin", "/d.bin"]
+        .map(|path| screen.download(path, 1000, JobState::Completed));
+    let [a, b, c, d] = ids;
+    let file = |name: &str| screen.folders.0.downloads.join(name);
+    let files = ["a.bin", "b.bin", "c.bin", "d.bin"].map(file);
+    for file in &files[..3] {
+        std::fs::remove_file(file).unwrap();
+        std::fs::write(file, "somebody else’s").unwrap();
+    }
+    let remove = |screen: &mut Screen, ids: &[JobId]| {
+        screen
+            .view
+            .update(screen.cx, |view, cx| view.remove(ids, true, cx));
+        screen.until("the rows to go", |view| {
+            ids.iter().all(|id| view.list.get(*id).is_none())
+        });
+    };
+    let says = |screen: &mut Screen, text: &str| {
+        // The answer comes after the news.
+        let end = Instant::now() + PATIENCE;
+        while !screen.told().iter().any(|told| told == text) {
+            assert!(Instant::now() < end, "{text}: {:?}", screen.told());
+            screen.a_while();
+        }
+    };
+    remove(&mut screen, &[a]);
+    says(
+        &mut screen,
+        "“a.bin” was left: it isn’t the file that was downloaded.",
+    );
+    remove(&mut screen, &[b, c]);
+    says(&mut screen, "Removed 2 downloads.");
+    says(
+        &mut screen,
+        "2 files were left: they aren’t the ones that were downloaded.",
+    );
+    // The file that was downloaded goes, and there is nothing to say.
+    remove(&mut screen, &[d]);
+    screen.until("the file to go", |_| !files[3].exists());
+    screen.a_while();
+    assert!(!screen.told().iter().any(|told| told.contains("d.bin")));
+    for file in &files[..3] {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "somebody else’s");
+    }
+}

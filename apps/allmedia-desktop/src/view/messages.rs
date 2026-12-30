@@ -3,6 +3,7 @@
 //! lasts, and a dialog before something is lost.
 
 use std::{
+    cell::RefCell,
     fs, io,
     path::{Path, PathBuf},
     process,
@@ -10,7 +11,7 @@ use std::{
 };
 
 use allmedia_core::{CoreError, FailureKind, JobId};
-use gpui::{Context, DismissEvent, Entity, SharedString, Subscription, Task, Window};
+use gpui::{App, Context, DismissEvent, Entity, SharedString, Subscription, Task, Window};
 use tracing::warn;
 
 use super::{MainView, each, failures, model::Question, words};
@@ -144,21 +145,42 @@ impl MainView {
         };
         let (core, count) = (self.core.clone(), ids.len());
         cx.spawn(async move |this, cx| {
+            let left = RefCell::new(Vec::new());
             let removed = each(ids, "removed", async |id| {
-                core.remove(id, with_file.contains(&id)).await.map(drop)
+                let removed = core.remove(id, with_file.contains(&id)).await?;
+                left.borrow_mut().extend(removed.left);
+                Ok(())
             })
             .await;
-            let _ = this.update(cx, |this, cx| match removed {
-                // One row that goes is seen to go.
-                Ok(()) if count > 1 => this.say(words::removed(count), cx),
-                Ok(()) => {}
-                Err(e) => this.show_error(&e, cx),
+            let _ = this.update(cx, |this, cx| {
+                match removed {
+                    // One row that goes is seen to go.
+                    Ok(()) if count > 1 => this.say(words::removed(count), cx),
+                    Ok(()) => {}
+                    Err(e) => this.show_error(&e, cx),
+                }
+                this.tell_of_left(left.take(), cx);
             });
         })
         .detach();
     }
 
-    // ---- what the banner is about ---------------------------------------------------------
+    /// Says that these files were to be deleted and are still there: they are
+    /// not the ones that were downloaded.
+    fn tell_of_left(&mut self, left: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(first) = left.first().cloned() else {
+            return;
+        };
+        let main = cx.weak_entity();
+        let show = move |_: &mut Window, cx: &mut App| {
+            let _ = main.update(cx, |this, cx| this.show_in_folder(&first, cx));
+        };
+        let toast = Toast::new(ToastKind::Warning, words::files_left(&left));
+        self.toasts
+            .update(cx, |toasts, cx| toasts.show(toast.action("Show", show), cx));
+    }
+
+    // ---- what the banner is about -------------------------------------------
 
     /// Looks into a failure that has just happened: when the folder can't be
     /// written to, the next download will fail as well, and the window says

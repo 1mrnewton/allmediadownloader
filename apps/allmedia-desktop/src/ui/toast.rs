@@ -33,7 +33,6 @@ pub(crate) enum ToastKind {
     Done,
     #[allow(dead_code)] // Drawn as §5.14 has it. No toast of the app only informs yet.
     Info,
-    #[allow(dead_code)] // As above. None warns yet.
     Warning,
     /// Stays until it is closed.
     Error,
