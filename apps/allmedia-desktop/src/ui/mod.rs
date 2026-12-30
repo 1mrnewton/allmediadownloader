@@ -50,7 +50,7 @@ pub(crate) use {
     scrollbar::Scrollbar,
     section::section,
     select::{Select, Selected},
-    surface::{floating, panel},
+    surface::{closing_cover, fade_out, floating, panel},
     toast::{Toast, ToastKind, Toasts},
     tooltip::{TooltipExt, cut_text},
 };

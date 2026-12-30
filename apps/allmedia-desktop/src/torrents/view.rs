@@ -27,8 +27,8 @@ use crate::{
     },
     ui::{
         Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, Scrollbar, check_box,
-        cut_text, cycle_focus, focus_keeper, icon, message, panel, path_line, row, rows, section,
-        shows_ring, tab_direction,
+        closing_cover, cut_text, cycle_focus, fade_out, focus_keeper, icon, message, panel,
+        path_line, row, rows, section, shows_ring, tab_direction,
     },
 };
 
@@ -230,18 +230,7 @@ impl TorrentSheet {
         }
         self.closing = true;
         self.give_back(window, cx);
-        if ReduceMotion::is_on(cx) {
-            cx.emit(DismissEvent);
-            return;
-        }
-        cx.spawn(async move |sheet, cx| {
-            let fade = Duration::from_millis(MS_PANEL_OUT);
-            cx.background_executor().timer(fade).await;
-            // The window may be gone by now.
-            let _ = sheet.update(cx, |_, cx| cx.emit(DismissEvent));
-        })
-        .detach();
-        cx.notify();
+        fade_out(&self.panel, &self.back, window, cx);
     }
 
     // ---- state ------------------------------------------------------------------
@@ -854,11 +843,9 @@ impl Render for TorrentSheet {
         }
         if self.closing {
             let fade = Animation::new(Duration::from_millis(MS_PANEL_OUT)).with_easing(quadratic);
-            // The focus is back where it was, and no press may take it again.
-            let cover = div().absolute().inset_0().occlude();
             return scrim
                 .child(panel)
-                .child(cover)
+                .child(closing_cover())
                 .with_animation("out", fade, |all, gone| all.opacity(1. - gone))
                 .into_any_element();
         }
