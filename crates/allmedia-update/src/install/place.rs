@@ -73,7 +73,7 @@ pub(super) fn swap(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
             }
         }
         Err(e) if is_unknown(&e) => {
-            swap_in_two(path, &new, &old)?;
+            swap_in_two(tools, path, &new, &old)?;
             tools.reached(Step::Swapped);
         }
         Err(e) => return Err(failed(path)(e)),
@@ -89,8 +89,9 @@ pub(super) fn swap(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
 /// For disks that can't exchange two names, such as those of a Mac before
 /// APFS. If the process ends between the two renames, the app is not at its
 /// place. Both versions are complete beside it then, and nothing deletes them.
-fn swap_in_two(path: &Path, new: &Path, old: &Path) -> Result<(), Error> {
+fn swap_in_two(tools: &dyn Tools, path: &Path, new: &Path, old: &Path) -> Result<(), Error> {
     fs::rename(path, old).map_err(failed(path))?;
+    tools.reached(Step::Between);
     fs::rename(new, path).map_err(|e| {
         if let Err(e) = fs::rename(old, path) {
             warn!(path = %old.display(), error = %e, "the app could not be put back");

@@ -255,7 +255,9 @@ attached, and the version before. That one stays until then, as
 One exception: a disk that can't exchange two names. APFS can, HFS+ and network
 drives may not. There it takes two renames. If the second fails, the first is
 undone. If the process ends just between them, there is no app at its place, and
-both versions lie beside it under hidden names.
+both versions lie beside it, whole, as `.<name>.update-old` and
+`.<name>.update-new`. Nothing deletes them then: they are all there is of the
+app.
 
 One app goes with one folder of updates. Two that share an app and not the
 folder do not see each other's locks.

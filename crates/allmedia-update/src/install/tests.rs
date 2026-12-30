@@ -184,8 +184,10 @@ fn copy_all(from: &Path, to: &Path, after_a_file: impl Fn() + Copy) -> io::Resul
     Ok(())
 }
 
+type Content = BTreeMap<PathBuf, Vec<u8>>;
+
 /// Every file below a folder, with its content.
-pub(super) fn content(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn content(folder: &Path) -> Content {
     let mut found = BTreeMap::new();
     for entry in fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
@@ -737,16 +739,20 @@ fn on_windows_the_installer_is_started() {
 const CUT_FOLDER: &str = "ALLMEDIA_UPDATE_TEST_CUT_FOLDER";
 const CUT_AT: &str = "ALLMEDIA_UPDATE_TEST_CUT_AT";
 
-const CUTS: [Cut; 8] = [
+const CUTS: [Cut; 9] = [
     Cut::After(Step::Attached),
     Cut::After(Step::Checked),
     Cut::InCopy,
     Cut::After(Step::Copied),
     Cut::After(Step::Detached),
     Cut::After(Step::CopyChecked),
+    BETWEEN,
     Cut::After(Step::Swapped),
     Cut::After(Step::PutAside),
 ];
+
+/// Only on a disk that can't exchange two names.
+const BETWEEN: Cut = Cut::After(Step::Between);
 
 /// Not a test of its own: the process that is cut off, for the next one.
 #[test]
@@ -791,9 +797,16 @@ fn cut_off(folder: &Path, kind: &str, at: usize) {
 fn a_crash_at_any_step_leaves_a_whole_app() {
     for kind in ["new-disk", "old-disk"] {
         for (at, cut) in CUTS.into_iter().enumerate() {
+            if cut == BETWEEN && kind == "new-disk" {
+                continue;
+            }
             let mac = Mac::new(&format!("cut-{kind}-{at}"));
             let (old, new) = (content(&mac.app()), content(&mac.theirs()));
             cut_off(&mac.0, kind, at);
+            if cut == BETWEEN {
+                both_are_beside_the_place(&mac, &old, &new);
+                continue;
+            }
             let swapped = matches!(cut, Cut::After(Step::Swapped | Step::PutAside));
             let expected = if swapped { &new } else { &old };
             assert!(content(&mac.app()) == *expected, "{kind} {cut:?}");
@@ -809,10 +822,31 @@ fn a_crash_at_any_step_leaves_a_whole_app() {
     }
 }
 
+/// The one moment without an app at its place. Nothing of the two is deleted
+/// then, whatever is done next.
+fn both_are_beside_the_place(mac: &Mac, old: &Content, new: &Content) {
+    let whole = || {
+        let apps = mac.0.join("apps");
+        let [aside, copy] = ["old", "new"].map(|end| format!(".{APP}.update-{end}"));
+        assert_eq!(names(&apps), [copy.as_str(), &aside]);
+        assert!(content(&apps.join(aside)) == *old);
+        assert!(content(&apps.join(copy)) == *new);
+    };
+    whole();
+    tidy(&mac.tools(), &mac.updates(), Some(&mac.app())).unwrap();
+    whole();
+    let error = mac.install(mac.tools()).0.unwrap_err();
+    assert!(matches!(error, InstallError::NotOurs(_)), "{error:?}");
+    whole();
+}
+
 /// Without a start in between, too: the user asks again.
 #[test]
 fn an_install_goes_through_after_one_that_was_cut_off() {
     for (at, cut) in CUTS.into_iter().enumerate() {
+        if cut == BETWEEN {
+            continue;
+        }
         let mac = Mac::new(&format!("again-{at}"));
         let new = content(&mac.theirs());
         cut_off(&mac.0, "new-disk", at);

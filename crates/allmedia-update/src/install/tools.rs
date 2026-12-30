@@ -70,6 +70,9 @@ pub(crate) enum Step {
     Detached,
     /// The copy was found right.
     CopyChecked,
+    /// The old app was moved aside and the new one is not at its place yet.
+    /// Only on a disk that can't exchange two names.
+    Between,
     /// The new app is at its place.
     Swapped,
     /// The old one has the name under which it is deleted later.
