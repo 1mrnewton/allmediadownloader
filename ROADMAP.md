@@ -210,9 +210,9 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 - [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox. The program is built and puts its manifests in place itself, and the app has it do so from "Set up…" in its settings, which also say whether the extension was heard; not yet tried in a real browser
 - [ ] MV3 extension: take over browser downloads, "Download with AMD" menu. Built (`extensions/browser`) and tested with a stand-in for the browser, like everything below that the extension does by itself; not yet tried in a real browser
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15). The settings lead through "Load unpacked", and the packages bring the folder for it; the signed add-on is still to come, so Firefox forgets the extension when it is closed
-- [ ] Link refresh through the browser for expired, session-bound links
-- [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain. The core keeps them and sends each to its own site only, and the window imports a file site by site (both done); the extension's part follows
-- [ ] Opt-in clipboard monitor
+- [x] Link refresh for expired, session-bound links: through the browser, or with another link the user pastes. The download goes on only if the link leads to the same file
+- [x] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain. The core keeps them and sends each to its own site only
+- [x] Opt-in clipboard monitor
 
 **Catch videos playing on a page** (the "Download this video" button, as in IDM; §8)
 - [ ] Extension watches each tab's requests (`webRequest`, observe only) for media files and for HLS (`.m3u8`) / DASH (`.mpd`) manifests, by file extension and MIME type; also reads `<video>` / `<audio>` tags that have a direct `src`
@@ -255,11 +255,14 @@ Written from scratch on tokio (§9). Likely split in two:
 - [x] Magnet metadata from peers (BEP 9)
 - [x] Peer exchange (PEX)
 - [x] Web seeds (BEP 19)
-- [ ] Seed ratio / time limits, port setting, per-torrent speed limits. The core has all but the last; the window shows them next
+- [ ] Seed ratio / time limits, port setting, per-torrent speed limits. The core has all of them; the window shows them next
 - [ ] `magnet:` and `.torrent` handlers
 
 **Done when:** two AMD instances swap a torrent over localhost, and AMD
 downloads a public Linux ISO by magnet alongside a real client (interop test).
+Both have run: two instances swap a torrent in every test run, and on 2026-12-30
+a 235 MB Linux image came by magnet from other programs in the public swarm,
+twice, with the published SHA-256.
 
 **Later:** uTP, UPnP/NAT-PMP, v2/hybrid torrents, encryption, IPv6 DHT.
 
@@ -267,8 +270,8 @@ downloads a public Linux ISO by magnet alongside a real client (interop test).
 
 - [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
 - [x] Settings window; scheduler; categories (rules → folder), each with its section in the window
-- [ ] Post-download actions. The command after a download runs (done); open are showing or opening the file, and sleep or shutdown when everything has finished
-- [ ] Tray / menu bar and notifications. The libraries for all three and for keeping the computer awake are built; the app uses them next
+- [ ] Post-download actions. The command after a download runs (done); still to come are showing or opening the file, and sleep or shutdown when everything has finished
+- [ ] Tray / menu bar and notifications. The app has its tray icon and menu, and goes on when the window is closed (done); notifications and keeping the computer awake follow
 - [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. Scripts build the macOS bundle and `.dmg`, the `.deb` and the AppImage, and the sources of the `.msi` are written, all unsigned. The Linux and Windows ones have not been tried on those systems
 - [ ] Installers register the native host, `magnet:`, `.torrent` and `allmedia:` links
 - [ ] Self-update from GitHub Releases with a signed manifest. The library finds, downloads and checks an update and puts it in place on each system (done, tried with stand-ins on macOS only); the app uses it next
@@ -292,12 +295,13 @@ Each time Cutlass ships something on this list, implement it in
 `allmedia-media-cutlass`, pass the conformance suite, and route it away from
 ffmpeg (§7.6):
 
-- [ ] Raw AAC files (`cutlass-adts`)
+- [x] Raw AAC files (`cutlass-adts`)
 - [ ] Opus (`cutlass-opus`)
-- [ ] MP3 conversion (`cutlass-mp3`, `cutlass-aac`)
-- [ ] WebM / MKV (`cutlass-matroska`)
+- [x] MP3 conversion (`cutlass-mp3`, `cutlass-aac`), from AAC-LC; other sounds still need ffmpeg
+- [x] WebM / MKV (`cutlass-matroska`)
 - [x] HLS with MPEG-TS segments (`cutlass-mpegts`)
 - [ ] MP4 tags and cover art (`ilst` / `covr`)
+- [ ] A copied AAC track starts at the right moment in Apple's players too
 - [ ] Embedded subtitles
 - [ ] Publish Cutlass's format crates to crates.io (needed before `allmedia-media-cutlass` can be published)
 
