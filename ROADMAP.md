@@ -77,6 +77,9 @@ the core from M2, and M6 is independent enough to start any time after M2.
 **Found by the fifth to seventh end-to-end tests** (2026-12-26):
 - [x] A file that a server keeps packed (`Content-Encoding`) is saved whole and as the server has it
 
+**Found by the tests of 2026-12-30:**
+- [ ] A server that says how long to wait is not asked again before that; the download says so and goes on by itself afterwards
+
 ## M2 Core + desktop window ✅
 
 - [x] `allmedia-store`: SQLite on its own thread, WAL, numbered migrations
@@ -106,6 +109,9 @@ both SHA-256 sums matched the official ones.
 
 **Found by the fifth to seventh end-to-end tests** (2026-12-26):
 - [x] Removing a download with its files deletes only the file it made, never one the user put in its place later
+
+**Found by the tests of 2026-12-30:**
+- [ ] A page is read and its choice offered while other downloads fill all places
 
 ## M3 Extractors I 🚧
 
@@ -199,6 +205,7 @@ passes on the running app, in both themes.
 - [x] `allmedia-js`: a JS sandbox for a site's own player code, with limits on time, stack and memory (what it cannot promise is in its README)
 - [ ] YouTube: fast innertube path, plus the full player-JS path and PO tokens. A watch page is read and every refusal is told apart (done). Asking for the video's links is on hold: the site answers with a sign-in demand
 - [x] Sites from M3 that needed merging or streams switched on: X, Bluesky, Reddit, Pinterest and Instagram offer the qualities inside their HLS streams
+- [ ] Subtitles: read, joined from the pieces of a stream, and saved beside the video in the language chosen
 - [x] DRM detected and reported, never bypassed: also inside the stream fetchers and for media files that turn out to be protected
 
 **Done when:** YouTube up to 4K and the HLS/DASH sites download and play,
@@ -302,7 +309,7 @@ ffmpeg (§7.6):
 - [x] HLS with MPEG-TS segments (`cutlass-mpegts`)
 - [ ] MP4 tags and cover art (`ilst` / `covr`)
 - [ ] A copied AAC track starts at the right moment in Apple's players too
-- [ ] Embedded subtitles
+- [ ] Embedded subtitles (saving them beside the video is in [M4](#m4-streams--youtube-))
 - [ ] Publish Cutlass's format crates to crates.io (needed before `allmedia-media-cutlass` can be published)
 
 When nothing routes to ffmpeg any more, delete `allmedia-media-ffmpeg`.
