@@ -163,7 +163,7 @@ async fn pictures_and_picked_attachments() {
         panic!("expected a playlist");
     };
     let [
-        PlaylistEntry::Url { url: picture },
+        PlaylistEntry::Url { url: picture, .. },
         PlaylistEntry::Media(video),
     ] = list.entries.as_slice()
     else {

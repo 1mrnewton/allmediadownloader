@@ -297,7 +297,7 @@ async fn whole(server: &PageServer) -> Playlist {
 fn videos(list: Playlist) -> Vec<MediaInfo> {
     let media = |entry| match entry {
         PlaylistEntry::Media(info) => *info,
-        PlaylistEntry::Url { url } => panic!("expected media, got {url}"),
+        PlaylistEntry::Url { url, .. } => panic!("expected media, got {url}"),
     };
     list.entries.into_iter().map(media).collect()
 }

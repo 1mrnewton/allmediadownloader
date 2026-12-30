@@ -77,7 +77,7 @@ async fn a_public_folder() {
     // One of its own, and those of the folders in it.
     assert_eq!(list.entries.len(), 4);
     assert_eq!(list.title.as_deref(), Some("deep_folder"));
-    let Some(PlaylistEntry::Url { url }) = list.entries.last() else {
+    let Some(PlaylistEntry::Url { url, .. }) = list.entries.last() else {
         panic!("expected links: {list:?}");
     };
     let file = find(&cx, url.as_str()).await;

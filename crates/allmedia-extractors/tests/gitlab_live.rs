@@ -23,7 +23,7 @@ async fn public_release_and_its_files() {
     };
     assert_eq!(list.id, "v1.80.0");
     assert!(list.entries.len() > 5, "{:?}", list.entries);
-    let PlaylistEntry::Url { url } = &list.entries[0] else {
+    let PlaylistEntry::Url { url, .. } = &list.entries[0] else {
         panic!("expected a link");
     };
     let got = registry.extract(&cx, url).await.expect("asset");

@@ -72,7 +72,18 @@ fn links(list: &Playlist) -> Vec<String> {
     list.entries
         .iter()
         .map(|entry| match entry {
-            PlaylistEntry::Url { url } => url.to_string(),
+            PlaylistEntry::Url { url, .. } => url.to_string(),
+            PlaylistEntry::Media(_) => panic!("expected links"),
+        })
+        .collect()
+}
+
+/// What the list calls its files.
+fn names(list: &Playlist) -> Vec<&str> {
+    list.entries
+        .iter()
+        .map(|entry| match entry {
+            PlaylistEntry::Url { title, .. } => title.as_deref().unwrap_or("?"),
             PlaylistEntry::Media(_) => panic!("expected links"),
         })
         .collect()
@@ -201,6 +212,7 @@ async fn a_folder_with_files_and_a_folder() {
             "https://drive.google.com/file/d/1SampleSampleSampleSampleSample003/view",
         ]
     );
+    assert_eq!(names(&found), ["notes.txt", "map <old>.png", "deep.txt"]);
 }
 
 #[tokio::test]

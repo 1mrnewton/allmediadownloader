@@ -323,7 +323,7 @@ fn playlist(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<Playlist, Failur
     let entry = |mut entry: Fields<'_>| {
         let link = entry.link("url")?;
         let read = match (link, entry.object("media")?) {
-            (Some(url), None) => PlaylistEntry::Url { url },
+            (Some(url), None) => PlaylistEntry::link(url),
             (None, Some(item)) => PlaylistEntry::Media(Box::new(media(asked, item)?)),
             _ => return Err(entry.wrong("url", "there alone, nor is `media`")),
         };

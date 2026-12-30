@@ -289,9 +289,7 @@ mod tests {
             id: "1".into(),
             title: None,
             webpage_url: link(0),
-            entries: (0..n)
-                .map(|n| PlaylistEntry::Url { url: link(n) })
-                .collect(),
+            entries: (0..n).map(|n| PlaylistEntry::link(link(n))).collect(),
             left_out: vec![],
         }
     }

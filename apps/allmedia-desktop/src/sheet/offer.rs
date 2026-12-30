@@ -328,7 +328,7 @@ impl Offer {
         left_out.sort_by_key(|gone| gone.index);
         let mut left_out = left_out.into_iter().peekable();
         let links = list.entries.iter().filter_map(|entry| match entry {
-            PlaylistEntry::Url { url } => Some(url),
+            PlaylistEntry::Url { url, .. } => Some(url),
             PlaylistEntry::Media(_) => None,
         });
         let mut titles = links::titles(&links.collect::<Vec<_>>()).into_iter();
@@ -338,7 +338,9 @@ impl Offer {
             }
             let video = match entry {
                 PlaylistEntry::Media(info) => video_offer(info, answers),
-                PlaylistEntry::Url { url } => unread(url, titles.next()),
+                PlaylistEntry::Url { url, title, .. } => {
+                    unread(url, title.as_deref(), titles.next())
+                }
             };
             videos.push(VideoOffer {
                 item: Some(item),
@@ -651,9 +653,11 @@ fn video_offer(info: &MediaInfo, answers: &Answers) -> VideoOffer {
     }
 }
 
-/// An item of a list that was not read yet: its link is all there is to show.
-fn unread(url: &Url, title: Option<links::Title>) -> VideoOffer {
+/// An item of a list that was not read yet: what the list calls it, or else its
+/// link, is all there is to show.
+fn unread(url: &Url, name: Option<&str>, title: Option<links::Title>) -> VideoOffer {
     let (title, link) = title.map(|title| (title.short, title.whole)).unzip();
+    let title = name.and_then(one_line).or(title);
     VideoOffer {
         item: None,
         key: url.to_string(),
@@ -1285,9 +1289,7 @@ mod tests {
 
         // A link that was not read has no uploader, so there is no common one.
         let mut entries = entries;
-        entries.push(PlaylistEntry::Url {
-            url: url("https://www.example.com/watch/2"),
-        });
+        entries.push(PlaylistEntry::link(url("https://www.example.com/watch/2")));
         let offer = Offer::from_playlist(&playlist(entries), &first_format());
         assert_eq!(offer.uploader, None);
         assert_eq!(offer.videos()[3].title, "example.com/…/2");
@@ -1320,7 +1322,7 @@ mod tests {
             assert_eq!(offer.title.unwrap(), title);
             // An item of a list has a shorter title, and the rest of it in
             // the tooltip.
-            let entry = PlaylistEntry::Url { url: url(link) };
+            let entry = PlaylistEntry::link(url(link));
             let offer = Offer::from_playlist(&playlist(vec![entry]), &first_format());
             let [item] = offer.videos() else {
                 panic!("one item");
@@ -1328,6 +1330,28 @@ mod tests {
             let whole = item.link.as_ref().unwrap();
             assert!(title.ends_with(item.title.as_ref()), "{}", item.title);
             assert!(!whole.contains("hunter2"), "{whole}");
+        }
+    }
+
+    /// A file of a shared folder has a link that says nothing to anyone.
+    #[test]
+    fn an_item_has_the_name_that_its_list_gives_it() {
+        const OF_LINK: &str = "drive.example/…/1SampleSample";
+        let link = "https://drive.example/file/d/1SampleSample/view";
+        for (name, title) in [
+            (Some("Holiday\n plan.pdf"), "Holiday plan.pdf"),
+            (Some(" \n"), OF_LINK),
+            (None, OF_LINK),
+        ] {
+            let entry = PlaylistEntry::titled(url(link), name.map(Into::into));
+            let offer = Offer::from_playlist(&playlist(vec![entry]), &first_format());
+            let [item] = offer.videos() else {
+                panic!("one item");
+            };
+            assert_eq!(item.title.as_ref(), title);
+            // The tooltip still says where it is.
+            let whole = item.link.as_ref().unwrap();
+            assert_eq!(whole.as_ref(), "drive.example/file/d/1SampleSample/view");
         }
     }
 

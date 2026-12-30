@@ -324,7 +324,7 @@ pub(crate) fn children(
             ..JobMeta::default()
         };
         let (url, is_same_origin) = match entry {
-            PlaylistEntry::Url { url } => (url.as_str(), Some(url.origin()) == origin),
+            PlaylistEntry::Url { url, .. } => (url.as_str(), Some(url.origin()) == origin),
             PlaylistEntry::Media(info) => {
                 let is_clear = !info.id.is_empty() && with_id[info.id.as_str()] == 1;
                 child.item = Some(Item {
@@ -427,7 +427,7 @@ mod tests {
     }
 
     fn link(text: &str) -> PlaylistEntry {
-        PlaylistEntry::Url { url: url(text) }
+        PlaylistEntry::link(url(text))
     }
 
     fn list(entries: Vec<PlaylistEntry>) -> Playlist {

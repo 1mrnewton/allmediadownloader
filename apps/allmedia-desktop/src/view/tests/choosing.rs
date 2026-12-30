@@ -100,7 +100,7 @@ impl Site {
             let Some(rest) = page.path().strip_prefix("/watch/list") else {
                 return before(page);
             };
-            let entry = |url: &Url| PlaylistEntry::Url { url: url.clone() };
+            let entry = |url: &Url| PlaylistEntry::link(url.clone());
             Ok(Extraction::Playlist(Playlist {
                 extractor: "testsite".into(),
                 id: "list".into(),
@@ -1340,7 +1340,7 @@ fn the_items_of_a_list_stand_where_its_link_did(cx: &mut TestAppContext) {
             "/watch/list" => &outer,
             _ => &inner,
         };
-        let entry = |url: &Url| PlaylistEntry::Url { url: url.clone() };
+        let entry = |url: &Url| PlaylistEntry::link(url.clone());
         Ok(Extraction::Playlist(Playlist {
             extractor: "testsite".into(),
             id: "list".into(),

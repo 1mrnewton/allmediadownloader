@@ -225,7 +225,7 @@ fn is_of_files(list: &Playlist) -> bool {
     !list.entries.is_empty()
         && entries.all(|entry| match entry {
             PlaylistEntry::Media(_) => false,
-            PlaylistEntry::Url { url } => {
+            PlaylistEntry::Url { url, .. } => {
                 knows_site || FileKind::from_name(url.path()) != FileKind::Other
             }
         })
@@ -1110,9 +1110,7 @@ mod tests {
     fn a_list_of_files_has_no_qualities() {
         let of = |extractor: &str, links: &[&str]| {
             let url = |link: &&str| Url::parse(link).unwrap();
-            let entries = links
-                .iter()
-                .map(|link| PlaylistEntry::Url { url: url(link) });
+            let entries = links.iter().map(|link| PlaylistEntry::link(url(link)));
             Playlist {
                 extractor: extractor.into(),
                 entries: entries.collect(),

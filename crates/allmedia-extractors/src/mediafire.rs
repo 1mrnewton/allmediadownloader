@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
-    types::FileInfo,
+    types::{FileInfo, PlaylistEntry},
     util::{self, from_base64, last_segment, query_value, small_number, text},
 };
 use serde_json::Value;
@@ -230,7 +230,8 @@ impl Folders for Api<'_> {
                 let (files, more) = self.content(folder, "files", room).await?;
                 found.cut = more;
                 for file in &files {
-                    found.files.push(entry_link(file)?);
+                    let (link, name) = (entry_link(file)?, text(&file["filename"]));
+                    found.files.push(PlaylistEntry::titled(link, name));
                 }
             }
             if folder.folders {

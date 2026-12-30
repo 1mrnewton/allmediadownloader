@@ -308,10 +308,7 @@ fn from_post(
             id: post_id(post)?,
             title: Some(post.title()),
             webpage_url: page,
-            entries: pictures
-                .into_iter()
-                .map(|url| PlaylistEntry::Url { url })
-                .collect(),
+            entries: pictures.into_iter().map(PlaylistEntry::link).collect(),
             left_out: vec![],
         }))));
     }
@@ -685,7 +682,7 @@ mod tests {
         assert_eq!(list.entries.len(), 2);
         assert!(matches!(
             &list.entries[1],
-            PlaylistEntry::Url { url } if url.path().ends_with("/bafkreipictwo")
+            PlaylistEntry::Url { url, .. } if url.path().ends_with("/bafkreipictwo")
         ));
 
         // A single one is a file.

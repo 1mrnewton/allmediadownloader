@@ -404,7 +404,7 @@ fn hand_back(
     if found.len() > 1 {
         let entries = found.into_iter().map(|found| match found {
             Attachment::Video(info) => PlaylistEntry::Media(info),
-            Attachment::Picture(file) => PlaylistEntry::Url { url: file.url },
+            Attachment::Picture(file) => PlaylistEntry::link(file.url),
         });
         let mut entries: Vec<_> = entries.collect();
         items::tell_apart(&mut entries);
@@ -1406,7 +1406,7 @@ mod tests {
             .entries
             .iter()
             .map(|entry| match entry {
-                PlaylistEntry::Url { url } => url.as_str(),
+                PlaylistEntry::Url { url, .. } => url.as_str(),
                 other => panic!("expected a link, got {other:?}"),
             })
             .collect();
@@ -1439,7 +1439,7 @@ mod tests {
             panic!("expected a playlist");
         };
         let [
-            PlaylistEntry::Url { url: picture },
+            PlaylistEntry::Url { url: picture, .. },
             PlaylistEntry::Media(video),
         ] = list.entries.as_slice()
         else {

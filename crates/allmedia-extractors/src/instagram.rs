@@ -424,7 +424,7 @@ impl<'a> Post<'a> {
                 info.id = items::id(&self.code, slide_id(slide).as_deref(), &info.formats);
                 entries.push(PlaylistEntry::Media(Box::new(info)));
             } else if let Some(url) = picture(slide) {
-                entries.push(PlaylistEntry::Url { url });
+                entries.push(PlaylistEntry::link(url));
             }
         }
         if entries.is_empty() {
@@ -1468,9 +1468,9 @@ mod tests {
 
         // Picture, video, picture, video.
         let [
-            PlaylistEntry::Url { url: first },
+            PlaylistEntry::Url { url: first, .. },
             PlaylistEntry::Media(second),
-            PlaylistEntry::Url { url: third },
+            PlaylistEntry::Url { url: third, .. },
             PlaylistEntry::Media(fourth),
         ] = list.entries.as_slice()
         else {

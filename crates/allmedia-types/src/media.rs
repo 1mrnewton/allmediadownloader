@@ -255,8 +255,30 @@ pub enum LeftOutReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlaylistEntry {
-    Url { url: Url },
+    /// Made with [`PlaylistEntry::link`] or [`PlaylistEntry::titled`].
+    #[non_exhaustive]
+    Url {
+        url: Url,
+        /// What the list calls it, such as the name of a file in a folder.
+        /// What it is called when it is downloaded is not known before its
+        /// link was read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     Media(Box<MediaInfo>),
+}
+
+impl PlaylistEntry {
+    /// A link that the list says nothing else about.
+    pub fn link(url: Url) -> Self {
+        Self::titled(url, None)
+    }
+
+    /// A link with what the list calls it, if it does.
+    pub fn titled(url: Url, title: Option<String>) -> Self {
+        let title = title.filter(|title| !title.trim().is_empty());
+        Self::Url { url, title }
+    }
 }
 
 /// An ordinary file behind a link, such as a shared cloud file or a release
@@ -503,10 +525,26 @@ mod tests {
 
     #[test]
     fn playlist_entry_is_tagged() {
-        let e = PlaylistEntry::Url {
-            url: url("https://example.com/v/2"),
-        };
-        let json = serde_json::to_string(&e).unwrap();
-        assert_eq!(json, r#"{"type":"url","url":"https://example.com/v/2"}"#);
+        let link = || url("https://example.com/v/2");
+        let titled = |title: &str| PlaylistEntry::titled(link(), Some(title.into()));
+        for (entry, want) in [
+            (
+                PlaylistEntry::link(link()),
+                r#"{"type":"url","url":"https://example.com/v/2"}"#,
+            ),
+            (
+                titled("a b.txt"),
+                r#"{"type":"url","url":"https://example.com/v/2","title":"a b.txt"}"#,
+            ),
+            // No name at all.
+            (
+                titled(" "),
+                r#"{"type":"url","url":"https://example.com/v/2"}"#,
+            ),
+        ] {
+            let json = serde_json::to_string(&entry).unwrap();
+            assert_eq!(json, want);
+            assert_eq!(serde_json::from_str::<PlaylistEntry>(want).unwrap(), entry);
+        }
     }
 }

@@ -78,7 +78,7 @@ const SUB: &str = "0123456789ABCDEF!s00000000000000000000000000000001";
 fn children_path(folder: &str) -> String {
     format!(
         "/drives/{DRIVE}/items/{folder}/children?%24top=1000\
-         &%24select=id%2Cfile%2Cfolder%2Cpackage%2CremoteItem"
+         &%24select=id%2Cname%2Cfile%2Cfolder%2Cpackage%2CremoteItem"
     )
 }
 
@@ -112,7 +112,18 @@ fn links(list: &Playlist) -> Vec<String> {
     list.entries
         .iter()
         .map(|entry| match entry {
-            PlaylistEntry::Url { url } => url.to_string(),
+            PlaylistEntry::Url { url, .. } => url.to_string(),
+            PlaylistEntry::Media(_) => panic!("expected links"),
+        })
+        .collect()
+}
+
+/// What the list calls its files.
+fn names(list: &Playlist) -> Vec<&str> {
+    list.entries
+        .iter()
+        .map(|entry| match entry {
+            PlaylistEntry::Url { title, .. } => title.as_deref().unwrap_or("?"),
             PlaylistEntry::Media(_) => panic!("expected links"),
         })
         .collect()
@@ -148,6 +159,8 @@ async fn a_shared_folder_with_files_and_a_folder() {
             entry("7"),
         ]
     );
+    // One without a name is no reason to do without the list.
+    assert_eq!(names(&list), ["Übung 1 & 2.txt", "map.txt", "?"]);
 }
 
 #[tokio::test]

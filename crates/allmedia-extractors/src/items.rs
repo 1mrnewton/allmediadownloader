@@ -85,9 +85,7 @@ mod tests {
             let info = new_media("site", id, "Title", page, vec![format(link)]);
             PlaylistEntry::Media(Box::new(info))
         };
-        let picture = PlaylistEntry::Url {
-            url: format("/p.jpg").url,
-        };
+        let picture = PlaylistEntry::link(format("/p.jpg").url);
         let mut entries = vec![
             video("post-1", "/one.mp4"),
             picture,

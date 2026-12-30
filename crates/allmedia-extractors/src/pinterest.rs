@@ -313,7 +313,7 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
         }),
         _ => {
             let entries = (1..).zip(items).map(|(n, item)| match item {
-                Item::Picture(url) => PlaylistEntry::Url { url },
+                Item::Picture(url) => PlaylistEntry::link(url),
                 Item::Video(video) => {
                     let title = format!("{title} ({n})");
                     PlaylistEntry::Media(Box::new(media(pin, id, title, page.clone(), video)))
@@ -882,7 +882,7 @@ mod tests {
         assert_eq!(list.title.as_deref(), Some("Paper boat"));
         let [
             PlaylistEntry::Media(first),
-            PlaylistEntry::Url { url: picture },
+            PlaylistEntry::Url { url: picture, .. },
             PlaylistEntry::Media(last),
         ] = list.entries.as_slice()
         else {
@@ -926,7 +926,7 @@ mod tests {
         };
         assert!(matches!(
             list.entries.as_slice(),
-            [PlaylistEntry::Media(v), PlaylistEntry::Url { url }]
+            [PlaylistEntry::Media(v), PlaylistEntry::Url { url, .. }]
                 if v.formats.len() == 1 && url.path().starts_with("/736x/")
         ));
     }

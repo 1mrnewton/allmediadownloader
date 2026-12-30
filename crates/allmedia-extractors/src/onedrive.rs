@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url, host_matches,
-    types::FileInfo,
+    types::{FileInfo, PlaylistEntry},
     util::{percent_decode, text},
 };
 use serde_json::{Value, json};
@@ -322,7 +322,7 @@ impl Folders for Visit<'_> {
             link.query_pairs_mut()
                 .append_pair("$top", self.cx.patches().str(ID, "page_size", PAGE_SIZE))
                 // Not the names and addresses of the people behind it.
-                .append_pair("$select", "id,file,folder,package,remoteItem");
+                .append_pair("$select", "id,name,file,folder,package,remoteItem");
             let mut found = Contents::default();
             loop {
                 let reply = self.get(&link).await?;
@@ -339,7 +339,9 @@ impl Folders for Visit<'_> {
                     } else if is("folder") {
                         found.folders.push(id);
                     } else {
-                        found.files.push(self.entry(&id)?);
+                        let link = self.entry(&id)?;
+                        let name = text(&item["name"]);
+                        found.files.push(PlaylistEntry::titled(link, name));
                     }
                 }
                 let Some(next) = next_page(&link, &reply)? else {

@@ -247,7 +247,7 @@ fn has_nothing(looked: &Looked) -> bool {
 /// The place of the only entry of `list` that has exactly `link`.
 fn only_with(list: &Playlist, link: &Url) -> Option<usize> {
     let has_it = |entry: &PlaylistEntry| match entry {
-        PlaylistEntry::Url { url } => url == link,
+        PlaylistEntry::Url { url, .. } => url == link,
         PlaylistEntry::Media(info) => info.formats.iter().any(|format| format.url == *link),
     };
     let mut found = (0..list.entries.len()).filter(|index| has_it(&list.entries[*index]));
