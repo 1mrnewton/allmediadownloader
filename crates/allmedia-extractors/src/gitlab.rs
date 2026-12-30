@@ -414,7 +414,7 @@ fn from_release(page: &Url, project: &str, release: &Value) -> Result<Extraction
                 webpage_url: page.clone(),
                 entries: files
                     .into_iter()
-                    .map(|f| PlaylistEntry::Url { url: f.url })
+                    .map(|f| PlaylistEntry::titled(f.url, Some(f.name)))
                     .collect(),
                 left_out: vec![],
             }))
@@ -737,7 +737,7 @@ mod tests {
             .entries
             .iter()
             .map(|e| match e {
-                PlaylistEntry::Url { url } => url.to_string(),
+                PlaylistEntry::Url { url, .. } => url.to_string(),
                 other => panic!("expected a link: {other:?}"),
             })
             .collect();

@@ -35,6 +35,7 @@ fn release() -> Value {
 }
 
 /// The links of a playlist, each of which must come back to this extractor.
+/// The list calls each by the name of its file, which these links end in.
 fn links(got: Result<Extraction, ExtractError>) -> Vec<String> {
     let Ok(Extraction::Playlist(list)) = got else {
         panic!("expected a playlist: {got:?}");
@@ -46,9 +47,11 @@ fn links(got: Result<Extraction, ExtractError>) -> Vec<String> {
     list.entries
         .iter()
         .map(|e| {
-            let PlaylistEntry::Url { url } = e else {
+            let PlaylistEntry::Url { url, title, .. } = e else {
                 panic!("expected a link: {e:?}");
             };
+            let last = url.path_segments().and_then(|mut parts| parts.next_back());
+            assert_eq!(title.as_deref(), last);
             assert_eq!(registry.site_for(url).map(|e| e.id()), Some("gitlab"));
             url.to_string()
         })

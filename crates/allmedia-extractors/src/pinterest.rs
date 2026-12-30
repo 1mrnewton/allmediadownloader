@@ -307,13 +307,13 @@ fn from_reply(reply: &Value, id: &str) -> Result<Extraction, ExtractError> {
             Item::Video(video) => Extraction::Media(Box::new(media(pin, id, title, page, video))),
             Item::Picture(url) => {
                 let ext = ext_from_url(&url).unwrap_or_else(|| "jpg".into());
-                let name = format!("{title}.{ext}");
+                let name = items::picture_name(&title, id, &ext);
                 Extraction::File(Box::new(FileInfo::new(ID, name, url, page)))
             }
         }),
         _ => {
             let entries = (1..).zip(items).map(|(n, item)| match item {
-                Item::Picture(url) => PlaylistEntry::Url { url },
+                Item::Picture(url) => PlaylistEntry::link(url),
                 Item::Video(video) => {
                     let title = format!("{title} ({n})");
                     PlaylistEntry::Media(Box::new(media(pin, id, title, page.clone(), video)))
@@ -882,7 +882,7 @@ mod tests {
         assert_eq!(list.title.as_deref(), Some("Paper boat"));
         let [
             PlaylistEntry::Media(first),
-            PlaylistEntry::Url { url: picture },
+            PlaylistEntry::Url { url: picture, .. },
             PlaylistEntry::Media(last),
         ] = list.entries.as_slice()
         else {
@@ -926,7 +926,7 @@ mod tests {
         };
         assert!(matches!(
             list.entries.as_slice(),
-            [PlaylistEntry::Media(v), PlaylistEntry::Url { url }]
+            [PlaylistEntry::Media(v), PlaylistEntry::Url { url, .. }]
                 if v.formats.len() == 1 && url.path().starts_with("/736x/")
         ));
     }
@@ -1032,6 +1032,14 @@ mod tests {
             panic!("expected a file");
         };
         assert_eq!(file.name, "Sample Pinner on Pinterest.png");
+
+        for (title, name) in [("A boat, of paper.", "A boat, of paper"), ("...", PIN)] {
+            picture["resource_response"]["data"]["title"] = title.into();
+            let Ok(Extraction::File(file)) = from_reply(&picture, PIN) else {
+                panic!("expected a file");
+            };
+            assert_eq!(file.name, format!("{name}.png"));
+        }
     }
 
     #[test]

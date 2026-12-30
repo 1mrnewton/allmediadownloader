@@ -424,7 +424,7 @@ impl<'a> Post<'a> {
                 info.id = items::id(&self.code, slide_id(slide).as_deref(), &info.formats);
                 entries.push(PlaylistEntry::Media(Box::new(info)));
             } else if let Some(url) = picture(slide) {
-                entries.push(PlaylistEntry::Url { url });
+                entries.push(PlaylistEntry::link(url));
             }
         }
         if entries.is_empty() {
@@ -451,7 +451,7 @@ impl<'a> Post<'a> {
 
     /// A post that is one picture: an ordinary file, named after the post.
     fn file(&self, picture: Url) -> FileInfo {
-        let name = format!("{}.{}", self.title, picture_ext(&picture));
+        let name = items::picture_name(&self.title, &self.code, &picture_ext(&picture));
         let mut file = FileInfo::new(ID, name, picture, self.page.clone());
         file.http_headers.insert("Referer".into(), self.referer());
         file
@@ -1414,6 +1414,15 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_named_after_a_sentence() {
+        let page = PICTURE_PAGE.replace("yellow wall", "yellow wall.");
+        let Extraction::File(file) = read(&page, "CxAmPlE0003").expect("picture") else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.name, "Blue door, yellow wall.jpg");
+    }
+
+    #[test]
     fn a_picture_post_is_a_file() {
         let Extraction::File(file) = read(PICTURE_PAGE, "CxAmPlE0003").expect("picture") else {
             panic!("expected a file");
@@ -1468,9 +1477,9 @@ mod tests {
 
         // Picture, video, picture, video.
         let [
-            PlaylistEntry::Url { url: first },
+            PlaylistEntry::Url { url: first, .. },
             PlaylistEntry::Media(second),
-            PlaylistEntry::Url { url: third },
+            PlaylistEntry::Url { url: third, .. },
             PlaylistEntry::Media(fourth),
         ] = list.entries.as_slice()
         else {

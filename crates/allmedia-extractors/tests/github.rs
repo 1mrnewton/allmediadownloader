@@ -32,7 +32,7 @@ fn links(list: &Playlist) -> Vec<&Url> {
     list.entries
         .iter()
         .map(|e| match e {
-            PlaylistEntry::Url { url } => url,
+            PlaylistEntry::Url { url, .. } => url,
             PlaylistEntry::Media(m) => panic!("expected a link: {m:?}"),
         })
         .collect()
@@ -52,6 +52,13 @@ async fn several_assets_are_a_playlist() {
     assert_eq!(list.extractor, "github");
     assert_eq!(list.id, "16.0.0");
     assert_eq!(list.title.as_deref(), Some("ripgrep 16.0.0"));
+    let PlaylistEntry::Url { title, .. } = &list.entries[0] else {
+        panic!("expected a link: {:?}", list.entries[0]);
+    };
+    assert_eq!(
+        title.as_deref(),
+        Some("ripgrep-16.0.0-aarch64-apple-darwin.tar.gz")
+    );
     let links = links(&list);
     assert_eq!(links.len(), 3);
     assert_eq!(

@@ -100,7 +100,7 @@ impl Site {
             let Some(rest) = page.path().strip_prefix("/watch/list") else {
                 return before(page);
             };
-            let entry = |url: &Url| PlaylistEntry::Url { url: url.clone() };
+            let entry = |url: &Url| PlaylistEntry::link(url.clone());
             Ok(Extraction::Playlist(Playlist {
                 extractor: "testsite".into(),
                 id: "list".into(),
@@ -1353,7 +1353,7 @@ fn the_items_of_a_list_stand_where_its_link_did(cx: &mut TestAppContext) {
             "/watch/list" => &outer,
             _ => &inner,
         };
-        let entry = |url: &Url| PlaylistEntry::Url { url: url.clone() };
+        let entry = |url: &Url| PlaylistEntry::link(url.clone());
         Ok(Extraction::Playlist(Playlist {
             extractor: "testsite".into(),
             id: "list".into(),
@@ -1761,10 +1761,10 @@ fn a_page_with_three_qualities_gives_the_lowest_when_it_is_chosen(cx: &mut TestA
         sources.concat()
     );
     let page = Page::new("/talk.html", "text/html", page);
-    let base = ground.runtime.block_on(serve_pages(vec![page]));
+    let pages = ground.runtime.block_on(serve_pages_logged(vec![page]));
     let config = CoreConfig::new(&ground.folders.0.downloads);
     let mut screen = open_on(ground, config, cx);
-    screen.paste_link(&format!("{base}/talk.html"));
+    screen.paste_link(&format!("{}/talk.html", pages.base));
     let sheet = screen.until_sheet("A talk");
     let id = screen.read(|view| view.list.rows()[0].job.id);
     let name = screen.read(|view| view.list.rows()[0].name().into_owned());
@@ -1779,11 +1779,14 @@ fn a_page_with_three_qualities_gives_the_lowest_when_it_is_chosen(cx: &mut TestA
     screen.keys("enter");
     let [(_, low), others @ ..] = files;
     assert!(screen.file(id) == *low);
-    for (other, _) in others {
-        assert!(
-            screen.server.state.requests_to(&other).is_empty(),
-            "{other}"
-        );
+    // Each time the page is read, the best one is asked whether it is there, for
+    // its first byte. Nothing else is asked of it, and nothing of the other.
+    let reads = pages.requests_to("/talk.html").len();
+    for ((other, _), looks) in others.into_iter().zip([0, reads]) {
+        let asked = screen.server.state.requests_to(&other);
+        assert_eq!(asked.len(), looks, "{other}");
+        let mut ranges = asked.iter().map(|request| request.header("range"));
+        assert!(ranges.all(|range| range == Some("bytes=0-0")), "{other}");
     }
 }
 

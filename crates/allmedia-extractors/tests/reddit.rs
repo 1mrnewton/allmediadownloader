@@ -263,7 +263,8 @@ async fn the_qualities_inside_the_stream() {
         (FormatKind::VideoOnly, Protocol::Hls)
     );
     assert_eq!((best.width, best.height), (Some(1080), Some(1920)));
-    assert_eq!((best.fps, best.tbr_kbps), (Some(30.0), Some(3057)));
+    // The picture alone: the stream states 3057 with the 64 of its sound.
+    assert_eq!((best.fps, best.tbr_kbps), (Some(30.0), Some(2993)));
     assert_eq!(best.vcodec.as_deref(), Some("avc1.4D401F"));
     assert_eq!(best.url.query(), Some("a=one"));
     // Bigger than the best file, so the stream is the choice, with its better

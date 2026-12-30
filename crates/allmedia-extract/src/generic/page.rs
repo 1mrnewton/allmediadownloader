@@ -411,7 +411,7 @@ impl Page {
                 keep_worse(&mut refusal, error);
             } else if let Some(url) = video.embed {
                 // Whichever extractor knows that site takes it.
-                entries.push(PlaylistEntry::Url { url });
+                entries.push(PlaylistEntry::link(url));
             }
         }
         if entries.len() > 1 {
@@ -426,7 +426,7 @@ impl Page {
         }
         match entries.pop() {
             Some(PlaylistEntry::Media(info)) => Ok(Extraction::Media(info)),
-            Some(PlaylistEntry::Url { url }) => Ok(Extraction::Redirect(url)),
+            Some(PlaylistEntry::Url { url, .. }) => Ok(Extraction::Redirect(url)),
             None => Err(match refusal {
                 None | Some(ExtractError::NoMedia(_)) => {
                     ExtractError::NoMedia(self.address.url.clone())
@@ -785,7 +785,7 @@ mod tests {
     fn listed(page: &str) -> Vec<String> {
         let words = |entry: &PlaylistEntry| match entry {
             PlaylistEntry::Media(info) => format!("{}: {}", info.title, paths(info)),
-            PlaylistEntry::Url { url } => url.to_string(),
+            PlaylistEntry::Url { url, .. } => url.to_string(),
         };
         entries_of(page).iter().map(words).collect()
     }

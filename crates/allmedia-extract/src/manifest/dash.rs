@@ -63,6 +63,7 @@ pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
             weight: tbr_kbps.unwrap_or(0),
             // The format's id shows this one's own.
             group: None,
+            is_read: false,
             format: Format {
                 kind,
                 protocol: Protocol::Dash,

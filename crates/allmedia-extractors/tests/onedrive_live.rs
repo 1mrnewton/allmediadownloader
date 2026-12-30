@@ -69,7 +69,7 @@ async fn public_folder_and_one_that_is_gone() {
     assert_eq!(list.title.as_deref(), Some("CVPR2026"));
     // Four on 2026-12-25.
     println!("{} entries", list.entries.len());
-    let Some(PlaylistEntry::Url { url }) = list.entries.first() else {
+    let Some(PlaylistEntry::Url { url, .. }) = list.entries.first() else {
         panic!("expected links: {list:?}");
     };
     let file = file_at(url.as_str()).await;

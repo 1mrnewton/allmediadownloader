@@ -1,12 +1,15 @@
 use std::{error::Error, fmt};
 
-use allmedia_net::NetError;
+use allmedia_net::{NetError, shown};
 use url::Url;
 
 /// Why extraction failed. Messages are written for end users.
 ///
+/// Messages and `Debug` output name links by scheme, host and path only, as
+/// those of [`NetError`] do. What follows can hold a token, and both end up in
+/// logs and bug reports. The fields have the full links.
+///
 /// Hand-written instead of using `thiserror`, like the other crates.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum ExtractError {
     /// No extractor handles this link.
@@ -50,7 +53,6 @@ pub enum ExtractError {
 }
 
 /// See [`ExtractError::Elsewhere`].
-#[derive(Debug)]
 pub struct Elsewhere {
     /// The link the user gave.
     pub link: Url,
@@ -116,12 +118,27 @@ impl ExtractError {
     }
 }
 
+/// A link in a message or in `Debug` output: without what can be secret in it.
+struct Short<'a>(&'a Url);
+
+impl fmt::Display for Short<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&shown(self.0))
+    }
+}
+
+impl fmt::Debug for Short<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 impl fmt::Display for ExtractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unsupported(url) => write!(f, "this link isn't supported: {url}"),
-            Self::NoMedia(url) => write!(f, "no video or audio found on {url}"),
-            Self::PlainFile(url) => write!(f, "{url} is a file, not video or audio"),
+            Self::Unsupported(url) => write!(f, "this link isn't supported: {}", Short(url)),
+            Self::NoMedia(url) => write!(f, "no video or audio found on {}", Short(url)),
+            Self::PlainFile(url) => write!(f, "{} is a file, not video or audio", Short(url)),
             Self::Parse { extractor, what } => write!(
                 f,
                 "{extractor}: unexpected response from the site ({what}); the extractor may need an update"
@@ -140,10 +157,13 @@ impl fmt::Display for ExtractError {
                 f.write_str("the site is limiting requests right now; try again later")
             }
             Self::Refused(why) => write!(f, "the site refused: {why}"),
-            Self::RedirectLoop(url) => write!(f, "too many redirects between sites at {url}"),
+            Self::RedirectLoop(url) => {
+                write!(f, "too many redirects between sites at {}", Short(url))
+            }
             Self::Elsewhere(elsewhere) => {
                 let Elsewhere { link, to, error } = elsewhere.as_ref();
                 let host = to.host_str().filter(|host| link.host_str() != Some(host));
+                let link = Short(link);
                 match (error.reason(), host) {
                     (Self::NoMedia(_), None) => write!(f, "no video or audio found on {link}"),
                     (Self::NoMedia(_), Some(host)) => {
@@ -168,6 +188,42 @@ impl fmt::Display for ExtractError {
     }
 }
 
+impl fmt::Debug for ExtractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut link = |name: &str, url| f.debug_tuple(name).field(&Short(url)).finish();
+        match self {
+            Self::Unsupported(url) => link("Unsupported", url),
+            Self::NoMedia(url) => link("NoMedia", url),
+            Self::PlainFile(url) => link("PlainFile", url),
+            Self::RedirectLoop(url) => link("RedirectLoop", url),
+            Self::Parse { extractor, what } => f
+                .debug_struct("Parse")
+                .field("extractor", extractor)
+                .field("what", what)
+                .finish(),
+            Self::NotSupported(what) => f.debug_tuple("NotSupported").field(what).finish(),
+            Self::LoginRequired => f.write_str("LoginRequired"),
+            Self::NotFound => f.write_str("NotFound"),
+            Self::GeoBlocked => f.write_str("GeoBlocked"),
+            Self::Drm => f.write_str("Drm"),
+            Self::RateLimited => f.write_str("RateLimited"),
+            Self::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+            Self::Elsewhere(elsewhere) => fmt::Debug::fmt(elsewhere, f),
+            Self::Net(e) => f.debug_tuple("Net").field(e).finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Elsewhere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Elsewhere")
+            .field("link", &Short(&self.link))
+            .field("to", &Short(&self.to))
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 impl Error for ExtractError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -189,6 +245,58 @@ mod tests {
     use allmedia_net::StatusCode;
 
     use super::*;
+
+    /// Every variant that holds a link, with secrets in each part of it that
+    /// can have some.
+    #[test]
+    fn no_text_of_an_error_has_a_secret_of_its_link() {
+        let link = || {
+            let link = "https://me:hunter2@site.example/watch/1?token=hunter2&v=7#hunter2";
+            Url::parse(link).expect("url")
+        };
+        let net = |error: NetError| ExtractError::Net(error);
+        let elsewhere = |error: ExtractError| {
+            let there = link().join("//p.example/e?key=hunter2").expect("url");
+            ExtractError::Elsewhere(Box::new(Elsewhere {
+                link: link(),
+                to: there,
+                error,
+            }))
+        };
+        for error in [
+            ExtractError::Unsupported(link()),
+            ExtractError::NoMedia(link()),
+            ExtractError::PlainFile(link()),
+            ExtractError::RedirectLoop(link()),
+            net(NetError::NoHost(link())),
+            net(NetError::Status {
+                status: StatusCode::FORBIDDEN,
+                url: link(),
+            }),
+            net(NetError::BadRedirect { to: link() }),
+            net(NetError::NotHttps { url: link() }),
+            net(NetError::AddressNotAllowed { url: link() }),
+            elsewhere(ExtractError::NoMedia(link())),
+            elsewhere(ExtractError::Unsupported(link())),
+            elsewhere(net(NetError::NoHost(link()))),
+            elsewhere(elsewhere(ExtractError::RedirectLoop(link()))),
+        ] {
+            for text in [
+                error.to_string(),
+                format!("{error:?}"),
+                format!("{error:#?}"),
+            ] {
+                assert!(text.contains("https://site.example/watch/1"), "{text}");
+                assert!(!text.contains("hunter2") && !text.contains('?'), "{text}");
+            }
+        }
+        let debug = format!("{:?}", elsewhere(ExtractError::NoMedia(link())));
+        assert_eq!(
+            debug,
+            "Elsewhere { link: https://site.example/watch/1, to: https://p.example/e, \
+             error: NoMedia(https://site.example/watch/1) }"
+        );
+    }
 
     #[test]
     fn a_failure_elsewhere_names_the_link_first() {

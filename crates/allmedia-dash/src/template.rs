@@ -9,6 +9,11 @@ use crate::room::ALLOCATION;
 /// The longest a 64-bit number is written.
 const MAX_DIGITS: usize = 20;
 
+/// The widest number a template may ask for. The longest there is has
+/// [`MAX_DIGITS`] digits, and real templates ask for 3 to 10. Whatever is
+/// wider is made of zeros, once more for each segment.
+const MAX_WIDTH: usize = 32;
+
 /// Where a template stands, for its errors.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Place {
@@ -44,9 +49,9 @@ enum Part {
 impl Template {
     /// Reads a template for one representation.
     ///
-    /// The longest link it can make is worked out here, before any is made:
-    /// a template may repeat a long id, or ask for a number a million digits
-    /// wide.
+    /// Its number formats are read here and once, however many segments there
+    /// are. The longest link it can make is worked out here as well, before
+    /// any is made: a template may repeat a long id.
     pub(crate) fn new(
         text: &str,
         id: Option<&str>,
@@ -88,8 +93,7 @@ impl Template {
                 None => (inside, None),
             };
             let width = match format {
-                Some(format) => width(format)
-                    .ok_or_else(|| place.invalid("a number format that is not %0Nd"))?,
+                Some(format) => width(format).map_err(|reason| place.invalid(reason))?,
                 None => 0,
             };
             match name {
@@ -175,24 +179,38 @@ fn write_number(to: &mut String, number: u64, width: usize) {
     let _ = write!(to, "{number:0width$}");
 }
 
-/// Reads `%0Nd`. A width that is left out, or is 0, asks for nothing.
-fn width(format: &str) -> Option<usize> {
-    let digits = format.strip_prefix('%')?.strip_suffix('d')?;
+/// Reads `%0Nd`, or says what is wrong with it. A width that is left out, or
+/// is 0, asks for nothing.
+fn width(format: &str) -> Result<usize, &'static str> {
+    #[cfg(test)]
+    tests::WIDTHS_READ.with(|count| count.set(count.get() + 1));
+
+    let digits = format
+        .strip_prefix('%')
+        .and_then(|rest| rest.strip_suffix('d'))
+        // Without the zero the number would be padded with spaces.
+        .filter(|digits| digits.is_empty() || digits.starts_with('0'))
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or("a number format that is not %0Nd")?;
+    let digits = digits.trim_start_matches('0');
     if digits.is_empty() {
-        return Some(0);
+        return Ok(0);
     }
-    // Without the zero the number would be padded with spaces.
-    if !digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    // More digits than a machine word holds is still a width, and far too
-    // long a link.
-    Some(digits.parse().unwrap_or(usize::MAX))
+    // One that does not fit in a machine word is too wide as well.
+    let width = digits.parse().ok().filter(|width| *width <= MAX_WIDTH);
+    width.ok_or("a number format for more than 32 digits")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        /// How many number formats this thread has read.
+        pub(super) static WIDTHS_READ: Cell<usize> = const { Cell::new(0) };
+    }
 
     const PLACE: Place = Place { line: 9 };
 
@@ -292,10 +310,40 @@ mod tests {
     }
 
     #[test]
+    fn a_number_that_would_be_mostly_zeros_is_refused() {
+        let too_wide = Err(PLACE.invalid("a number format for more than 32 digits"));
+        for name in ["Number", "Time", "Bandwidth"] {
+            let text = |digits: &str| format!("${name}%0{digits}d$");
+            assert_eq!(template(&text("32")).unwrap().fill(1, 1).len(), 32);
+            for digits in ["33", "8192", "999999999", "99999999999999999999999"] {
+                assert_eq!(template(&text(digits)), too_wide, "{digits}");
+            }
+            // The zeros in front are no digits of the width.
+            let zeros = "0".repeat(1000) + "5";
+            assert!(template(&text(&zeros)).unwrap().fill(1, 1).len() >= 5);
+        }
+    }
+
+    #[test]
+    fn a_width_is_read_once_for_all_segments() {
+        let text = "<MPD mediaPresentationDuration='PT10000S'><Period><AdaptationSet>\
+            <Representation id='v'><SegmentTemplate media='$Number%05d$.m4s' duration='1'/>\
+            </Representation></AdaptationSet></Period></MPD>";
+        let address = crate::Url::parse("https://cdn.example/a.mpd").unwrap();
+        let before = WIDTHS_READ.get();
+        let manifest = crate::parse(text, &address).unwrap();
+        let track = &manifest.periods[0].adaptation_sets[0].representations[0];
+        let links: Vec<_> = (track.segments().unwrap())
+            .map(|segment| segment.unwrap().url)
+            .collect();
+        assert_eq!(links.len(), 10_000);
+        assert_eq!(links[41].path(), "/00042.m4s");
+        assert_eq!(WIDTHS_READ.get() - before, 1);
+    }
+
+    #[test]
     fn a_link_that_would_be_huge_is_refused_before_it_is_made() {
         let too_long = Err(DashError::LinkTooLong { line: 9 });
-        assert_eq!(template("$Number%0999999999d$"), too_long);
-        assert_eq!(template("$Number%099999999999999999999999d$"), too_long);
         let id = "x".repeat(10_000);
         let text = "$RepresentationID$".repeat(10_000);
         assert_eq!(Template::new(&text, Some(&id), None, PLACE), too_long);

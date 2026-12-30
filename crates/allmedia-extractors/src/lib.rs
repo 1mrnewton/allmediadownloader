@@ -23,6 +23,7 @@ mod reddit;
 mod streaming;
 mod streams;
 mod tiktok;
+mod twitch;
 mod x;
 mod youtube;
 
@@ -40,6 +41,7 @@ pub use pinterest::Pinterest;
 pub use reddit::Reddit;
 pub use streaming::Streaming;
 pub use tiktok::TikTok;
+pub use twitch::Twitch;
 pub use x::X;
 pub use youtube::YouTube;
 
@@ -60,6 +62,7 @@ pub fn registry() -> Registry {
     r.add(Pinterest);
     r.add(Reddit);
     r.add(TikTok);
+    r.add(Twitch);
     r.add(X);
     r.add(YouTube);
     r.set_fallback(Generic);

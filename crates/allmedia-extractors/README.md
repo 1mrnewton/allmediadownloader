@@ -20,6 +20,7 @@ in".
 | Pinterest | `pinterest` | Pins: videos, pictures, stories and carousels; `pin.it` links | Boards, profiles and ideas pages, not yet; links whose id starts with `e1_` |
 | Reddit | `reddit` | Posts: videos, GIFs, pictures, galleries, links to other sites; `v.redd.it` and share links | Listings (communities, users, search), not yet; private, quarantined and banned communities |
 | TikTok | `tiktok` | Videos, short links and embeds | Photo posts, profiles, tags, music pages, searches and live rooms, not yet; private and age-restricted videos |
+| Twitch | `twitch` | Nothing yet | Channels, videos, clips, collections and categories, which are named as such, without a request |
 | X | `x` | Posts: videos, GIFs, pictures, one item of a post, media in a quoted post | Profiles, broadcasts and Spaces, not yet; age-restricted posts |
 | YouTube | `youtube` | Links to videos, Shorts, live streams, playlists, channels and searches are recognised, and a video that can't be watched is answered with the reason | **No downloads yet**, and none of protected videos. Other pages, such as posts and clips, are not recognised |
 | Streaming services | `streaming` | Nothing, on purpose | Services whose films, series and songs are DRM-protected (Netflix, Disney+, Prime Video, also on Amazon's shops, Spotify, Apple Music, TIDAL, Deezer, Amazon Music and others): answered with "DRM-protected", without a request. Podcasts and videos of the music services, not yet |
@@ -31,9 +32,9 @@ describe their media in standard markup.
 ## Shared folders
 
 A shared folder on Google Drive, MediaFire or a personal OneDrive becomes a
-list with the folder's name and a link to each file. A file is only looked at
-when its own turn comes, so one with a password is in the list and refused
-later.
+list with the folder's name, and a link to each file with the file's name. So
+does a release on GitHub or GitLab. A file is only looked at when its own turn
+comes, so one with a password is in the list and refused later.
 
 Files in folders inside come after those of the folder itself, in the same
 list. A list ends at 1000 files, at five folders below the one that was
@@ -53,14 +54,23 @@ A video without sound, or whose sound is a track of its own, has the note "no
 sound", on every site. Sound tracks often share one name: they show the bitrate,
 the codec or the channels that the manifest or its links state, and the name of
 their group where nothing else differs. Nothing is asked for that, and nothing
-is guessed. Where only some tracks of a language state a bitrate, it is in their
-notes: it must not make them look better than one that states none.
+is guessed. A bitrate that the manifest states for a track counts. Where one is
+only read from a name or a link, and another track of the language has none, it is
+in the note: it must not make the track look better than the one without.
+
+The bitrate of a video whose sound is a track of its own is that of the picture.
+A manifest states both together, and a download of the two would count the sound
+twice.
 
 Sites don't always say how big the picture in a file is. The best file is then
 asked itself: a small part of an MP4 tells. These looks take five seconds at
 most for all videos of a post, and none is repeated: the size is a detail. A
 file whose size stays unknown hides no quality, and is not the default beside
 one whose size is known.
+
+The sound of a post on TikTok is a clip that other videos can use. It can be
+shorter than the video, and its note says so. It is never taken for the video's
+own sound, which is in every file.
 
 ## Protected media
 

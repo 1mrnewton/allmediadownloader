@@ -373,6 +373,16 @@ fn templates() {
         of("media='$Number%5d$'"),
         "a number format that is not %0Nd"
     );
+    // Refused as it is read: with the ten thousand segments that follow from
+    // it, there would be nothing left of the memory.
+    for number in ["Number%0999999999d", "Time%099999999999999999999d"] {
+        assert_eq!(
+            of(&format!(
+                "media='${number}$' duration='1' endNumber='10000'"
+            )),
+            "a number format for more than 32 digits"
+        );
+    }
     for name in ["Number", "Time"] {
         assert_eq!(
             of(&format!("media='a' initialization='${name}$'")),

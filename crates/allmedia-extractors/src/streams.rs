@@ -357,12 +357,7 @@ mod tests {
             PlaylistEntry::Media(Box::new(info))
         };
         let mut entries: Vec<_> = names.iter().map(video).collect();
-        entries.insert(
-            1,
-            PlaylistEntry::Url {
-                url: link("/picture.jpg".into()),
-            },
-        );
+        entries.insert(1, PlaylistEntry::link(link("/picture.jpg".into())));
         Extraction::Playlist(Playlist {
             extractor: "site".into(),
             id: "post".into(),
