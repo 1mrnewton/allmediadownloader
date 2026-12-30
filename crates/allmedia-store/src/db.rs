@@ -15,6 +15,7 @@ use tokio::sync::{oneshot, watch};
 use crate::{
     StoreError,
     lock::{Closing, DbLock},
+    private,
 };
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -81,10 +82,14 @@ impl Db {
         let lock = match path {
             Some(path) => {
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(dir)
+                    private::make_folder(dir)
                         .map_err(|e| StoreError::Io(format!("{}: {e}", dir.display())))?;
                 }
-                Some(DbLock::take(path)?)
+                let lock = DbLock::take(path)?;
+                #[cfg(unix)]
+                private::close_files(path)
+                    .map_err(|e| StoreError::Io(format!("{}: {e}", path.display())))?;
+                Some(lock)
             }
             None => None,
         };
