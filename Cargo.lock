@@ -116,6 +116,8 @@ dependencies = [
  "allmedia-engine",
  "allmedia-extract",
  "allmedia-extractors",
+ "allmedia-ipc",
+ "allmedia-log",
  "allmedia-media",
  "allmedia-media-cutlass",
  "allmedia-media-ffmpeg",
@@ -389,6 +391,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
