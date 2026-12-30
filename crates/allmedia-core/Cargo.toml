@@ -46,6 +46,11 @@ tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"
 tracing.workspace = true
 
 [dev-dependencies]
+# What an app has in its data folder beside the core's files: the meeting
+# point of its processes, the log and the crash reports. A test looks at who
+# can read all of it.
+allmedia-ipc = { path = "../allmedia-ipc" }
+allmedia-log = { path = "../allmedia-log" }
 # Signs the files of a test, with a key that is made for it.
 allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
 allmedia-testkit.workspace = true

@@ -114,6 +114,8 @@ dependencies = [
  "allmedia-engine",
  "allmedia-extract",
  "allmedia-extractors",
+ "allmedia-ipc",
+ "allmedia-log",
  "allmedia-media",
  "allmedia-media-cutlass",
  "allmedia-media-ffmpeg",
