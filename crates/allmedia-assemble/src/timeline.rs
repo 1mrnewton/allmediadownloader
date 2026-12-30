@@ -18,12 +18,15 @@
 //! will do for a stream of one period, which starts with picture and sound
 //! together, and not for one of several.
 //!
-//! A manifest of several periods can also list more than a period plays. What
-//! lies past the cut is no part of the stream, and in one file it would push
-//! aside what comes after it. Segments that begin there are left out. That is
-//! often the end of a sound, which has a few samples more than the picture
-//! needs. When a segment begins before the cut and runs on past it, the
-//! stream is refused.
+//! A manifest can also list more than a period plays. What lies past the cut is
+//! no part of the stream, and in one file it would push aside what comes after
+//! it. Segments that begin there are left out. That is often the end of a
+//! sound, which has a few samples more than the picture needs. When a segment
+//! begins before the cut and runs on past it, the stream is refused.
+//!
+//! After the last period nothing comes, and its end is only what the manifest
+//! says it is. Segments that begin after it are left out as well, and one that
+//! runs on past it stays whole.
 //!
 //! A track that is saved alone has nothing to be out of step with. Its pieces
 //! are left to a media backend, and it is never refused; but what lies past a
@@ -309,14 +312,21 @@ impl<'a> Times<'a> {
         // Whether the period has begun before its end. One that has not is on
         // another clock than the manifest says, and nothing can be told of it.
         let mut has_begun = false;
+        // Where the last period ends, in the whole stream.
+        let mut end = None;
         for (number, segment) in pieces.segments.iter().enumerate() {
             while let Some(period) = periods.next_if(|period| period.first <= number) {
                 shift = period.shift;
                 has_begun = false;
+                end = None;
+                if periods.peek().is_none() {
+                    let first = first_moment(segment, &times.tracks)?;
+                    end = end_of_last(period, first);
+                }
             }
             let found = fragments(segment, &mut times.tracks)?;
             is_known &= shift.is_some() && !found.is_empty();
-            let cut = (periods.peek().and_then(|next| next.start))
+            let cut = (periods.peek().map_or(end, |next| next.start))
                 .zip(shift)
                 .map(|(cut, shift)| cut - shift - ROUNDED);
             let is_past = |fragment: &Fragment| {
@@ -382,6 +392,25 @@ impl<'a> Times<'a> {
         }
         Ok(true)
     }
+}
+
+/// The earliest time in a segment, in seconds of its own clock.
+fn first_moment(segment: &Path, tracks: &HashMap<u32, Track>) -> io::Result<Option<f64>> {
+    let found = fragments(segment, &mut tracks.clone())?;
+    let times = found.iter().filter_map(Fragment::seconds);
+    Ok(times.reduce(f64::min))
+}
+
+/// Where the last period of a stream ends, in the whole of it. `first` is when
+/// its first segment begins, on the clock of the segments.
+///
+/// It is easy to forget in a manifest that the clock of the segments doesn't
+/// start at zero. They all seem to come late then, and the last ones after the
+/// end. The period plays as long as it says all the same.
+fn end_of_last(period: &Period, first: Option<f64>) -> Option<f64> {
+    let (start, end) = period.start.zip(period.end)?;
+    let late = first? + period.shift? - start;
+    Some(if late > CLOSE { end + late } else { end })
 }
 
 /// What the description of a track says.
@@ -796,6 +825,7 @@ mod tests {
                             first: *first,
                             start: Some(*start),
                             shift: Some(*shift),
+                            end: None,
                         })
                         .collect(),
                     bytes,
@@ -1090,6 +1120,57 @@ mod tests {
             let laid = lay_out(vec![as_it_is.clone()], |_| true).expect("nothing to refuse");
             assert_eq!(laid, [as_it_is], "{name}");
         }
+    }
+
+    #[test]
+    fn segments_past_the_end_of_the_last_period_are_left_out_too() {
+        let home = Home::new("past-the-last");
+        // It lasts for so many seconds, on a clock that is moved by `shift`.
+        let track = |name: &str, starts: &[u64], shift, end| {
+            let segments: Vec<_> = (starts.iter())
+                .map(|start| segment(1, *start, true))
+                .collect();
+            let input = if name == "v" { picture() } else { sound() };
+            let init = Some(init(1, 1000));
+            let mut part = home.track(name, input, (init, &segments), &[(0, 0.0, shift)]);
+            if let Ready::Stream { pieces, .. } = &mut part {
+                pieces.periods[0].end = end;
+            }
+            part
+        };
+        let every_second = |from: u64, count: u64| -> Vec<u64> {
+            (from..from + count).map(|second| second * 1000).collect()
+        };
+        for (starts, shift, end, stay, name) in [
+            (every_second(0, 11), 0.0, Some(10.0), 10, "one more"),
+            (every_second(0, 13), 0.0, Some(10.0), 10, "three more"),
+            (every_second(7, 11), -7.0, Some(10.0), 10, "another clock"),
+            (every_second(0, 10), 0.0, Some(10.0), 10, "none more"),
+            (every_second(0, 10), 0.0, Some(9.5), 10, "the last runs on"),
+            (every_second(0, 11), 0.0, None, 11, "an end nobody told"),
+            // The manifest forgot to say what the clock starts with.
+            (every_second(5, 10), 0.0, Some(10.0), 10, "a clock untold"),
+            (
+                every_second(5, 11),
+                0.0,
+                Some(10.0),
+                10,
+                "that, and one more",
+            ),
+            (every_second(50, 11), 0.0, Some(10.0), 10, "after the end"),
+            (every_second(0, 3), 0.0, Some(0.0), 3, "no length at all"),
+        ] {
+            let whole = track("v", &starts, shift, end);
+            let laid = lay_out(vec![whole], |_| true).expect("nothing to refuse");
+            let pieces = laid[0].pieces().expect("left to a backend");
+            assert_eq!(pieces.segments.len(), stay, "{name}");
+        }
+        // And with a sound beside it.
+        let video = track("v", &every_second(0, 11), 0.0, Some(10.0));
+        let audio = track("a", &[0, 3000, 6000, 9000, 10_005], 0.0, Some(10.0));
+        let laid = lay_out(vec![video, audio], |_| true).expect("in step");
+        assert_eq!(times(&laid[0]), every_second(0, 10));
+        assert_eq!(times(&laid[1]), [0, 3000, 6000, 9000]);
     }
 
     #[test]

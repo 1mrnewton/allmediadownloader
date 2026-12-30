@@ -13,8 +13,8 @@ use allmedia_net::Net;
 use tokio::{fs::File, io::AsyncReadExt, sync::mpsc, task::JoinSet, time::MissedTickBehavior};
 
 use crate::{
-    Cancel, Connections, Decryptor, Limits, NoRoom, Progress, ProgressFn, Room, Sizes, StreamError,
-    StreamRequest, Taken, Throttle,
+    Cancel, Connections, Decryptor, Limits, NoRoom, PieceId, Progress, ProgressFn, Room, Sizes,
+    StreamError, StreamRequest, Taken, Throttle,
     aside::aside,
     container::{self, Container},
     disk::{Disk, DiskIdle},
@@ -46,9 +46,15 @@ pub struct FetchOptions {
     /// for one, that for the playlist included. Without it, only `parallel`
     /// counts.
     pub connections: Option<Connections>,
-    /// How many more times a piece is asked for after a try failed. The
-    /// default is 3, which makes four tries. This is on top of the client's
-    /// own retries of a request that never got an answer.
+    /// How many more times a piece is asked for after a try failed. Only
+    /// failures in a row count: a try that brought more of the piece than
+    /// there was begins anew. The default is 6, and with the waits of
+    /// [`retry_delay`](Self::retry_delay) a server may be away for a quarter of
+    /// a minute. This is on top of the client's own retries of a request that
+    /// never got an answer, and of the time those take.
+    ///
+    /// A server that is there and has no such piece (404, or an answer without
+    /// a byte) is asked again three times at most.
     pub piece_retries: u32,
     /// How often what has arrived of a piece that takes long is synced to the
     /// disk and noted, so that the next fetch goes on from there if the
@@ -74,8 +80,8 @@ pub struct FetchOptions {
     /// Asked whether the stream fits on the disk.
     pub room: Option<Arc<dyn Room>>,
     /// What the master playlist says about the stream, in bits per second.
-    /// The size is estimated from it until something is measured. A DASH
-    /// manifest says it by itself.
+    /// The average is better than the peak. The disk is asked for room by it
+    /// before anything is measured. A DASH manifest says it by itself.
     pub bandwidth: Option<u64>,
     /// Decrypts streams under ordinary AES-128 encryption. Without one,
     /// such a stream is refused.
@@ -87,7 +93,7 @@ impl Default for FetchOptions {
         Self {
             parallel: 6,
             connections: None,
-            piece_retries: 3,
+            piece_retries: 6,
             sync_every: Duration::from_secs(2),
             retry_delay: Duration::from_millis(250),
             folder_wait: Duration::from_secs(10),
@@ -150,6 +156,10 @@ pub struct PeriodTimes {
     /// What to add to a time in its segments to get the time in the whole
     /// stream, in seconds. `None` as for `start`.
     pub shift: Option<f64>,
+    /// When the period ends in the whole stream, in seconds, when the
+    /// manifest says. Its list can go on for longer: segments that begin after
+    /// this are fetched like all others, and are no part of what plays.
+    pub end: Option<f64>,
 }
 
 /// A stream's pieces on disk, in playback order.
@@ -196,8 +206,8 @@ pub struct Fetched {
 /// what there is of the others, if the server sends parts of files and says
 /// by what a file can be known again (a strong `ETag` or a `Last-Modified`):
 /// the next fetch asks for the rest of those alone. A fetch that ends before
-/// its first segment is complete, and with less than half a mebibyte of others,
-/// leaves nothing: it removes its own files again, and the folder too if it was
+/// its first segment is complete, and with less than 64 KiB of others,
+/// leaves nothing, unless it went on from an earlier one: it removes its own files again, and the folder too if it was
 /// the one to create it. [`Cancel`] names the two exceptions.
 ///
 /// # Errors
@@ -591,7 +601,14 @@ async fn put_away(
     let parts = std::mem::take(&mut *job.parts());
     let bytes: u64 = parts.values().map(|part| part.bytes).sum();
     let job = Arc::clone(job);
-    let is_worth_it = bytes >= WORTH_KEEPING || has_segment;
+    // One that is all there still has to be decrypted, and that is all.
+    let is_whole = |(index, part): (&usize, &Partial)| {
+        part.is_whole() && matches!(job.pieces[*index].id, PieceId::Segment(_))
+    };
+    // Whoever goes on in small steps gets there too.
+    let is_step = job.goes_on && bytes > 0;
+    let is_worth_it =
+        bytes >= WORTH_KEEPING || is_step || has_segment || parts.iter().any(is_whole);
     let complete: Vec<usize> = (0..sizes.len()).filter(|i| sizes[*i].is_some()).collect();
     let kept = disk.run(move || {
         let list = (parts.iter())
@@ -803,7 +820,9 @@ impl Report<'_> {
             pieces_done: self.done,
             pieces_total: self.total,
             bytes,
-            kept: self.kept + listed,
+            // A piece that starts over gives its bytes back a moment before
+            // its line is taken off the list.
+            kept: (self.kept + listed).min(bytes),
             total: estimate.total.map(|total| total.max(bytes)),
             estimated: estimate.estimated,
             active: job.active.load(Ordering::SeqCst),
@@ -823,4 +842,53 @@ async fn read_head(path: &Path) -> io::Result<Vec<u8>> {
         .read_to_end(&mut head)
         .await?;
     Ok(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use allmedia_net::NetConfig;
+    use url::Url;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn what_is_kept_is_never_more_than_what_there_is() {
+        let net = Net::new(&NetConfig::default()).expect("a client");
+        let link = Url::parse("https://media.example/index.m3u8").expect("a url");
+        let sender = Sender::new(&net, &StreamRequest::new(link)).expect("a valid request");
+        let begun = Partial {
+            bytes: 900,
+            total: 1000,
+            ..Partial::none(7)
+        };
+        let start = Start {
+            pieces: Vec::new(),
+            todo: Vec::new(),
+            complete: 100,
+            parts: HashMap::from([(1, begun)]),
+            sizes: Sizes::new([], None),
+            last_may_be_missing: false,
+        };
+        let job = Job::new(sender, PathBuf::new(), &FetchOptions::default(), start);
+        let seen: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
+        let function = ProgressFn::new({
+            let seen = Arc::clone(&seen);
+            move |now| seen.lock().expect("lock").push((now.bytes, now.kept))
+        });
+        let mut report = Report {
+            function: Some(&function),
+            total: 2,
+            done: 1,
+            kept: 100,
+            is_over: false,
+            last: None,
+        };
+        report.send(&job);
+        // It starts over, and its line is still on the list.
+        job.bytes.fetch_sub(900, Ordering::SeqCst);
+        report.send(&job);
+        assert_eq!(*seen.lock().expect("lock"), [(1000, 1000), (100, 100)]);
+    }
 }

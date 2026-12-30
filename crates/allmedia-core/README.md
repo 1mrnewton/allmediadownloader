@@ -12,20 +12,26 @@ files: newer values for the extractors' constants
 ([`allmedia-patches`](../allmedia-patches/README.md)) and extractors as scripts
 ([`allmedia-scripts`](../allmedia-scripts/README.md)).
 
-**No app gives any yet, so nothing is fetched and no folder is made.** The
-project has no key and no address. Once it has, they go into one place,
-`BUILT_IN` in [`src/live.rs`](src/live.rs), and each app sets
-`config.live_fixes = LiveFixes::built_in(&data_folder)`. The cache is then
-`live-fixes` in the data folder, for the window and the command line alike.
+**Both apps have it switched on, but nothing is fetched yet and no folder is
+made:** the project has no key and no address. Once it has, they go into one
+place, `BUILT_IN` in [`src/live.rs`](src/live.rs), and nothing else is to be
+done ([how](../../apps/allmedia-sign/README.md)). The cache is then `live-fixes`
+in the data folder, for the window and the command line alike.
 
 - **At the start** the files in the cache count at once, without the network.
-- **A look for newer ones** follows in the background, and another every 6 to 7
-  hours. After a look that failed the pause is 5 minutes, and twice as long each
-  time after that, up to those 6 to 7 hours. `Retry-After` is kept to, for up to
-  a week.
+- **A look for newer ones** happens in the background every 6 to 7 hours. After
+  a look that failed the pause is 5 minutes, and twice as long each time after
+  that, up to those 6 to 7 hours. `Retry-After` is kept to, for up to a week.
+- **When the last look was** is kept beside the cache, with what the server said.
+  So a restart is no reason to look, and neither is another program with the
+  same folder. If the clock is set back, the pause counts from then on.
+- **Each of the two files** has looks and pauses of its own. One that is slow
+  holds up nothing, and one that is not published (404 or 410) is no failure:
+  what is in the cache of it stays in use.
 - **A page that isn't understood** ("the site may have changed") makes the core
-  look at once, if the last look is 5 minutes old. If there is something new,
-  that link is tried once more. The page waits 10 seconds for this at most.
+  look at once, if the last look is 5 minutes old and the server doesn't want to
+  be left alone. As soon as one of the files is new, that link is tried again.
+  The page waits 10 seconds for this at most.
 - **Values and scripts change together**, for pages that are read from then on.
   One that is being read keeps what it began with.
 - **The log** has a line for each file that is accepted, with its kind, number

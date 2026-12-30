@@ -20,7 +20,20 @@ pub(crate) fn part_path(dest: &Path) -> PathBuf {
 /// made of several. It is named after the job, so a download that is renamed
 /// or numbered can never get another's.
 pub(crate) fn work_path(dest: &Path, id: JobId) -> PathBuf {
-    dest.with_file_name(format!(".amd-{id}"))
+    dest.with_file_name(format!("{WORK}{id}"))
+}
+
+const WORK: &str = ".amd-";
+
+/// `path` in words for the user, who knows nothing of a [`work_path`]: for all
+/// that is in one, the folder that the download itself goes to.
+pub(crate) fn as_user_sees(path: &Path) -> &Path {
+    let is_work = |path: &&Path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let id = name.and_then(|name| name.strip_prefix(WORK));
+        id.is_some_and(|id| id.parse::<JobId>().is_ok())
+    };
+    (path.ancestors().find(is_work).and_then(Path::parent)).unwrap_or(path)
 }
 
 /// Where a download's file goes. The name is the download's own: its partial

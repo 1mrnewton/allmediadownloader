@@ -353,7 +353,7 @@ async fn a_range_that_stops_short_is_asked_again_and_then_fails() {
             result,
             Err(StreamError::Piece {
                 piece: PieceId::Segment(1),
-                tries: 4,
+                tries: 7,
                 cause: PieceError::Short {
                     expected: 1000,
                     received: 500

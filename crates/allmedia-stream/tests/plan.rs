@@ -216,6 +216,7 @@ async fn what_is_not_a_playlist_and_what_is_refused_end_in_their_own_errors() {
             Err(StreamError::Expired {
                 piece: None,
                 status: seen,
+                ..
             }) => assert_eq!(seen, status),
             other => panic!("expected an expired link, got {other:?}"),
         }
