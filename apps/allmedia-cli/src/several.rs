@@ -547,9 +547,9 @@ impl<'a, 'f> Several<'a, 'f> {
         let has_begun = rows.iter().any(Row::has_begun);
         let mut waiting = Vec::new();
         let mut keep = false;
-        // Partial files of no use, in a folder that was away. The next run
-        // looks for them.
-        let has_files = rows.iter().any(|row| failure::may_have_some(&row.job));
+        // Their files are in a folder that was away, if only partial ones of
+        // no use. The next run looks for them.
+        let has_files = (rows.iter()).any(|row| row.job.details.out_of_reach.is_some());
         for row in &rows {
             let item = row.item;
             if row.job.state.is_terminal() {
