@@ -39,6 +39,7 @@ mod input;
 mod paths;
 #[path = "details/samples.rs"]
 mod samples;
+#[allow(dead_code)]
 #[path = "../src/theme.rs"]
 mod theme;
 #[allow(dead_code, unused_imports)]

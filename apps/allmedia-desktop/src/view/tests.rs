@@ -1034,8 +1034,7 @@ fn several_links_are_added_from_the_clipboard_too(cx: &mut TestAppContext) {
     screen.copy(&copied);
     screen.keys("secondary-shift-v");
     screen.until("the links", |view| view.list.rows().len() == 3);
-    let isnt_a_link = "This isn’t a link. Links start with http:// or https://";
-    let mut said = vec![format!("2 of 5 links weren’t added. {isnt_a_link}")];
+    let mut said = vec!["2 of 5 links weren’t added. 1 of them isn’t a link.".to_owned()];
     assert_eq!(screen.told(), said);
     // What is being typed is left alone.
     assert_eq!((screen.typed().as_str(), screen.refusal()), ("hello", None));
@@ -1043,7 +1042,11 @@ fn several_links_are_added_from_the_clipboard_too(cx: &mut TestAppContext) {
     for (copied, told) in [
         ("two words", "There’s no link on the clipboard.".to_owned()),
         ("", "There’s no link on the clipboard.".to_owned()),
-        ("word", format!("The link wasn’t added. {isnt_a_link}")),
+        (
+            "word",
+            "The link wasn’t added. This isn’t a link. Links start with http:// or https://"
+                .to_owned(),
+        ),
     ] {
         screen.copy(copied);
         screen.keys("secondary-shift-v");
@@ -1185,7 +1188,7 @@ fn links_of_a_second_start_that_are_refused_are_told_in_a_toast(cx: &mut TestApp
     assert!(matches!(second.join().unwrap(), Place::HandedOver));
     assert_eq!(
         screen.told(),
-        ["2 of 3 links weren’t added. Magnet links can’t be downloaded yet."]
+        ["2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."]
     );
     screen.until("the good link", |view| {
         view.list.order(Filter::All).len() == 1
@@ -1354,6 +1357,58 @@ fn the_ring_is_on_all_after_a_link_was_added_under_another_filter(cx: &mut TestA
 }
 
 // ---- toasts and the banner ---------------------------------------------------
+
+impl Screen<'_> {
+    /// Has two toasts come and closes one of them. What is open takes no press
+    /// that is meant for them, and keeps the focus.
+    fn close_a_toast_over_this(&mut self) {
+        let focused = self.focused().expect("what is open has the focus");
+        self.view.update(self.cx, |view, cx| {
+            view.complain("The first.", cx);
+            view.complain("The second.", cx);
+        });
+        self.cx.run_until_parked();
+        assert_eq!(self.told(), ["The first.", "The second."]);
+        self.click("toast close");
+        assert_eq!(self.told().len(), 1, "one of them is closed");
+        assert_eq!(self.focused().as_ref(), Some(&focused));
+        // Nor does it go to a press beside the button.
+        let beside = self.place("toast close").center() - point(px(60.), px(0.));
+        self.cx.simulate_click(beside, Modifiers::default());
+        assert_eq!(self.focused().as_ref(), Some(&focused));
+        assert_eq!(self.told().len(), 1);
+    }
+}
+
+#[gpui::test]
+fn a_toast_can_be_closed_while_a_dialog_is_open(cx: &mut TestAppContext) {
+    let mut screen = open("toast-dialog", cx);
+    let id = screen.show("a.bin", JobState::Paused);
+    screen.select(&[id]);
+    screen.focus_list();
+    screen.keys("backspace");
+    assert_eq!(screen.asks().as_deref(), Some("Remove “a.bin”?"));
+    screen.close_a_toast_over_this();
+    // Tab goes round in the dialog, past the other toast.
+    let focused = screen.focused();
+    screen.keys("tab");
+    assert_ne!(screen.focused(), focused);
+    screen.keys("tab");
+    assert_eq!(screen.focused(), focused);
+    screen.keys("escape");
+    assert_eq!(screen.asks(), None);
+    assert!(screen.list_has_focus());
+    assert_eq!(screen.told().len(), 1, "the other one stays");
+}
+
+#[gpui::test]
+fn a_toast_can_be_closed_while_a_crash_is_reported(cx: &mut TestAppContext) {
+    let mut screen = open("toast-crash", cx);
+    screen.offer_report("x");
+    screen.close_a_toast_over_this();
+    screen.keys("escape");
+    assert!(!screen.offers_report() && screen.field_has_focus());
+}
 
 #[gpui::test]
 fn a_folder_that_cannot_be_written_to_has_a_banner_until_it_can(cx: &mut TestAppContext) {

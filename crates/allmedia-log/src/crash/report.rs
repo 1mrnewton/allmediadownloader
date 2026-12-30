@@ -263,25 +263,32 @@ impl Report {
     /// too long for that, the middle of the backtrace is left out, and older
     /// lines of the log. The text says so and asks for the file.
     pub fn issue_url(&self, repository: &str) -> String {
+        self.issue_url_as_shown(repository, &self.text)
+    }
+
+    /// The same with the text the user was shown, where an app has changed it
+    /// for that: it may write a character that nobody sees by its number. So
+    /// what is posted is what was read.
+    pub fn issue_url_as_shown(&self, repository: &str, shown: &str) -> String {
         // By then it has been seen.
         let path = self.seen_path();
         let file = path.as_deref().unwrap_or(&self.path).file_name();
         let file = file.unwrap_or_default().to_string_lossy();
         let what = if self.ended_the_app { "Crash" } else { "Panic" };
-        let title = format!("{what}: {}", self.title());
-        link::new_issue(repository, &title, &self.text, &file, link::MAX_LINK)
+        let title = format!("{what}: {}", title(shown));
+        link::new_issue(repository, &title, shown, &file, link::MAX_LINK)
     }
+}
 
-    /// The first line of the message, cut to a title's length.
-    fn title(&self) -> String {
-        let message = self.text.split_once(MESSAGE).map_or("", |(_, m)| m);
-        let line = message.lines().next().unwrap_or("");
-        let mut title: String = line.chars().take(TITLE).collect();
-        if title.len() < line.len() {
-            title.push('…');
-        }
-        title
+/// The first line of a report's message, cut to a title's length.
+fn title(report: &str) -> String {
+    let message = report.split_once(MESSAGE).map_or("", |(_, m)| m);
+    let line = message.lines().next().unwrap_or("");
+    let mut title: String = line.chars().take(TITLE).collect();
+    if title.len() < line.len() {
+        title.push('…');
     }
+    title
 }
 
 #[cfg(test)]
@@ -504,6 +511,19 @@ mod tests {
         );
         let (title, _) = read(&"é".repeat(100));
         assert_eq!(title, format!("Crash: {}…", "é".repeat(TITLE)));
+    }
+
+    #[test]
+    fn the_issue_can_have_the_text_that_was_shown() {
+        let folder = Folder::new("issue-shown");
+        fs::write(path(folder.path(), RUN, 1), facts("a\u{ad}b")).unwrap();
+        let report = unseen(folder.path()).remove(0);
+        let shown = report.text().replace('\u{ad}', "(ad)");
+        let link = report.issue_url_as_shown("ama/app", &shown);
+        let link = url::Url::parse(&link).unwrap();
+        let pairs: Vec<_> = link.query_pairs().into_owned().collect();
+        assert_eq!(pairs[0].1, "Crash: a(ad)b");
+        assert_eq!(pairs[1].1, format!("```text\n{}\n```\n", shown.trim_end()));
     }
 
     #[test]

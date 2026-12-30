@@ -85,11 +85,14 @@ impl CrashDialog {
     }
 
     fn open_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // While the panel fades out, a second click still gets here.
+        // While the panel fades out, Tab and Return still get here.
         if self.overlay.is_closing() {
             return;
         }
-        (self.open_link)(&self.report.issue_url(REPOSITORY), cx);
+        // With the text that is in the box, where every character can be seen.
+        let shown = self.text.read(cx).text();
+        let link = self.report.issue_url_as_shown(REPOSITORY, shown);
+        (self.open_link)(&link, cx);
         self.overlay.close(window, cx);
     }
 

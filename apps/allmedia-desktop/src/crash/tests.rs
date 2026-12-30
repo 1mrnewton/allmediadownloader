@@ -2,8 +2,9 @@
 //! keys and a mouse in a window that is never on screen. How a start and the
 //! main window go about it is tested with the main window.
 
-use std::{cell::RefCell, fs, path::Path, rc::Rc};
+use std::{cell::RefCell, fs, path::Path, rc::Rc, time::Duration};
 
+use allmedia_core::Url;
 use gpui::{
     ClipboardItem, Context, DismissEvent, FocusHandle, KeyDownEvent, Keystroke, Modifiers,
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, TestAppContext,
@@ -13,8 +14,8 @@ use gpui::{
 use super::{text_box::TextBox, *};
 use crate::{
     REPOSITORY,
-    testing::Folders,
-    theme::{KeyboardNav, REPORT_BOX_H, ReduceMotion, SHEET_W, TEXT_SM, Theme},
+    testing::{Folders, double_click},
+    theme::{KeyboardNav, MS_PANEL_OUT, REPORT_BOX_H, ReduceMotion, SHEET_W, TEXT_SM, Theme},
     ui::keyboard_root,
 };
 
@@ -115,13 +116,23 @@ struct Harness<'a> {
     folders: Folders,
 }
 
-/// The dialog over a window, with a report of this message.
+/// The dialog over a window, with a report of this message. It comes and goes
+/// at once.
 fn open<'a>(name: &str, message: &str, cx: &'a mut TestAppContext) -> Harness<'a> {
+    open_with(name, message, ReduceMotion(true), cx)
+}
+
+fn open_with<'a>(
+    name: &str,
+    message: &str,
+    motion: ReduceMotion,
+    cx: &'a mut TestAppContext,
+) -> Harness<'a> {
     let folders = Folders::new(name);
     leave_report(&folders.0.data, 1, "yes", message);
     cx.update(|cx| {
         cx.set_global(Theme::dark());
-        cx.set_global(ReduceMotion(true));
+        cx.set_global(motion);
         cx.set_global(KeyboardNav::default());
     });
     let (window, cx) = cx.add_window_view(|window, cx| {
@@ -185,6 +196,12 @@ impl Harness<'_> {
     fn click(&mut self, name: &'static str) {
         let at = self.cx.debug_bounds(name).unwrap().center();
         self.cx.simulate_click(at, Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    fn wait_for_the_fade(&mut self) {
+        let fade = Duration::from_millis(MS_PANEL_OUT);
+        self.cx.executor().advance_clock(fade);
         self.cx.run_until_parked();
     }
 
@@ -325,13 +342,21 @@ fn dont_send_closes_and_sends_nothing(cx: &mut TestAppContext) {
 fn return_opens_the_issue_once(cx: &mut TestAppContext) {
     let long = format!("{} end", "a \u{1f600} long & strange message ".repeat(400));
     let mut open = open("crash-return", &long, cx);
-    // Held down since before the dialog came up, it answers nothing.
-    let keystroke = Keystroke::parse("enter").unwrap();
-    open.cx.simulate_event(KeyDownEvent {
-        keystroke,
-        is_held: true,
-    });
-    assert!(open.is_open() && open.links().is_empty());
+    // Held down since before the dialog came up, it answers nothing: neither
+    // on the button that would take it, nor in the report, which leaves it to
+    // the dialog.
+    for stop in [3, 0] {
+        assert_eq!(open.focused(), Some(stop));
+        let keystroke = Keystroke::parse("enter").unwrap();
+        open.cx.simulate_event(KeyDownEvent {
+            keystroke,
+            is_held: true,
+        });
+        assert!(open.is_open() && open.links().is_empty(), "{stop}");
+        open.keys("tab");
+    }
+    open.keys("shift-tab shift-tab");
+    assert_eq!(open.focused(), Some(3));
 
     open.keys("enter");
     assert!(!open.is_open());
@@ -347,16 +372,30 @@ fn return_opens_the_issue_once(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_double_click_opens_one_issue(cx: &mut TestAppContext) {
-    // With the way out drawn, the button is there for the second click.
-    let mut open = open("crash-double", "x", cx);
-    open.cx.update(|_, cx| cx.set_global(ReduceMotion(false)));
+    let mut open = open_with("crash-double", "x", ReduceMotion(false), cx);
     let at = open.cx.debug_bounds("issue").unwrap().center();
-    for clicks in [1, 2] {
-        open.press(at, clicks, Modifiers::default());
-        open.let_go(at);
-    }
+    double_click(at, open.cx);
+    assert_eq!(open.links().len(), 1);
+    // The panel can still be seen, and its buttons with it.
+    assert!(open.is_open() && open.field_has_focus());
+    // Tab leads into it once more, and there Return is for the same button.
+    open.keys("tab");
+    assert_eq!(open.focused(), Some(0));
     open.keys("enter");
     assert_eq!(open.links().len(), 1);
+    open.wait_for_the_fade();
+    assert!(!open.is_open() && open.field_has_focus());
+}
+
+#[gpui::test]
+fn a_double_click_on_dont_send_gives_the_focus_back(cx: &mut TestAppContext) {
+    let mut open = open_with("crash-double-keep", "x", ReduceMotion(false), cx);
+    let at = open.cx.debug_bounds("keep").unwrap().center();
+    double_click(at, open.cx);
+    assert!(open.is_open() && open.field_has_focus());
+    open.wait_for_the_fade();
+    assert!(!open.is_open() && open.field_has_focus());
+    assert!(open.links().is_empty());
 }
 
 #[gpui::test]
@@ -388,6 +427,44 @@ fn copy_report_copies_all_of_it(cx: &mut TestAppContext) {
     assert_eq!(*open.copied.borrow(), 1);
     // It is no answer.
     assert!(open.is_open());
+}
+
+#[gpui::test]
+fn what_nobody_can_see_is_there_by_its_number(cx: &mut TestAppContext) {
+    let hidden: Vec<char> = [
+        '\u{ad}'..='\u{ad}',
+        '\u{34f}'..='\u{34f}',
+        '\u{180e}'..='\u{180e}',
+        '\u{2060}'..='\u{206f}',
+        '\u{fff9}'..='\u{fffb}',
+        '\u{e0000}'..='\u{e0001}',
+        '\u{e0041}'..='\u{e0041}',
+        '\u{e007f}'..='\u{e007f}',
+        // Those it knew before.
+        '\u{200b}'..='\u{200b}',
+        '\u{202e}'..='\u{202e}',
+        '\u{feff}'..='\u{feff}',
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let message: String = hidden.iter().map(|c| format!("[{c}]")).collect();
+    let numbers: String = hidden
+        .iter()
+        .map(|c| format!("[{}]", c.escape_unicode()))
+        .collect();
+    let mut open = open("crash-hidden", &message, cx);
+    let text = open.text();
+    assert!(text.contains(&format!("Message: {numbers}\n")), "{text}");
+
+    open.keys("enter");
+    let links = open.links();
+    let link = Url::parse(&links[0]).unwrap();
+    let (_, body) = link.query_pairs().find(|(name, _)| name == "body").unwrap();
+    assert!(body.contains(&numbers), "{body}");
+    // Neither in it nor in the title.
+    let mut filled = link.query_pairs();
+    assert!(!filled.any(|(_, value)| value.contains(hidden.as_slice())));
 }
 
 #[gpui::test]

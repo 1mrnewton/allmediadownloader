@@ -202,6 +202,7 @@ fn has_context(window: &Window, name: &str) -> bool {
 }
 
 /// What had the focus before a menu or a dialog took it, and gets it back.
+#[derive(Clone)]
 pub(crate) struct FocusBack(Option<FocusHandle>);
 
 impl FocusBack {
@@ -217,17 +218,20 @@ impl FocusBack {
 
     /// Gives the focus to `to` instead, and what had it at first is still
     /// what gets it back: one panel has taken the place of another.
-    pub(super) fn pass_on(&mut self, to: &FocusHandle, window: &mut Window) -> Self {
+    pub(super) fn pass_on(&self, to: &FocusHandle, window: &mut Window) -> Self {
         window.prevent_default();
         window.focus(to);
-        Self(self.0.take())
+        self.clone()
     }
 
     /// Gives the focus back. The caller has made sure that it is still there
     /// to be given: when it has gone somewhere else, it stays there.
-    pub(crate) fn give_back(&mut self, window: &mut Window) {
-        match self.0.take() {
-            Some(back) => window.focus(&back),
+    ///
+    /// A panel does this when it closes, and once more when it is gone if a
+    /// press or Tab has given it the focus in between.
+    pub(crate) fn give_back(&self, window: &mut Window) {
+        match &self.0 {
+            Some(back) => window.focus(back),
             None => window.blur(),
         }
     }

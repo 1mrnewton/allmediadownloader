@@ -4,6 +4,8 @@
 
 use std::{collections::HashMap, fmt::Write, ops::Range};
 
+use crate::format;
+
 /// A row has no more bytes than this, however narrow they are. What is wide
 /// enough to be seen fills a row long before.
 const MAX_ROW: usize = 1024;
@@ -27,7 +29,7 @@ pub(super) fn readable(text: &str) -> String {
             '\n' => out.push(c),
             '\r' => out.push('\n'),
             '\t' => out.push_str("    "),
-            c if is_hidden(c) => {
+            c if is_unseen(c) => {
                 // Writing into a string does not fail.
                 let _ = write!(out, "{}", c.escape_unicode());
             }
@@ -37,13 +39,11 @@ pub(super) fn readable(text: &str) -> String {
     out
 }
 
-fn is_hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{feff}'
-        )
-        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
+/// Control characters, what ends a line without being a line break here, and a
+/// character that no font draws because it has no meaning yet. The others are
+/// those that the names of files lose.
+fn is_unseen(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{2065}') || format::is_hidden(c)
 }
 
 /// How wide each character is. Every one is looked up once.

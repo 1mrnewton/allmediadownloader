@@ -2,8 +2,8 @@
 //!
 //! A [`Dialog`] is a view of its own. [`Dialog::open`] moves the focus into
 //! it. It emits a [`DialogEvent`] with the answer at once and [`DismissEvent`]
-//! when it has faded out and is to be dropped. The window draws it as the last
-//! child of its root, which it covers.
+//! when it has faded out and is to be dropped. The window draws it over all of
+//! its root, and only its toasts over it.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -18,7 +18,7 @@ use super::{
     choice::Checkbox,
     focus::{DIALOG, FocusBack, cycle_focus, focus_keeper, tab_direction},
     menu::close_open_menu,
-    surface::panel,
+    surface::{closing_cover, fade_out, panel},
     tooltip::{cut_text, whole_text},
 };
 use crate::theme::{
@@ -193,18 +193,7 @@ impl Dialog {
         self.answered = true;
         self.give_back(window, cx);
         cx.emit(answer);
-        if ReduceMotion::is_on(cx) {
-            cx.emit(DismissEvent);
-            return;
-        }
-        cx.spawn(async move |dialog, cx| {
-            let fade = Duration::from_millis(MS_PANEL_OUT);
-            cx.background_executor().timer(fade).await;
-            // The window may be gone by now.
-            let _ = dialog.update(cx, |_, cx| cx.emit(DismissEvent));
-        })
-        .detach();
-        cx.notify();
+        fade_out(&self.panel, &self.back, window, cx);
     }
 
     /// Return and Escape belong to the dialog, wherever the focus is in it.
@@ -247,26 +236,32 @@ impl Render for Dialog {
         } else {
             ButtonKind::Primary
         };
+        // For the tests, which look for them by name.
+        let named = |name: &'static str, button: Button| {
+            div().debug_selector(move || name.into()).child(button)
+        };
         let buttons = div()
             .flex()
             .justify_end()
             .gap(px(SP_8))
             .mt(px(SP_20))
-            .child(
+            .child(named(
+                "dialog cancel",
                 Button::new("cancel", "Cancel")
                     .size(ButtonSize::Large)
                     .min_width(BUTTON_MIN_W)
                     .focus_handle(&self.cancel)
                     .on_press(cx.listener(|dialog, _, window, cx| dialog.cancel(window, cx))),
-            )
-            .child(
+            ))
+            .child(named(
+                "dialog action",
                 Button::new("action", self.text.action.clone())
                     .kind(kind)
                     .size(ButtonSize::Large)
                     .min_width(BUTTON_MIN_W)
                     .focus_handle(&self.action)
                     .on_press(cx.listener(Self::on_action)),
-            );
+            ));
         let option =
             self.option.as_ref().map(|(label, on)| {
                 div().flex().mt(px(SP_16)).child(
@@ -326,6 +321,7 @@ impl Render for Dialog {
         } else if self.answered {
             scrim
                 .child(panel)
+                .child(closing_cover())
                 .with_animation(
                     "out",
                     Animation::new(Duration::from_millis(MS_PANEL_OUT)).with_easing(quadratic),
@@ -342,5 +338,125 @@ impl Render for Dialog {
                 .with_animation("in", rise, |all, shown| all.opacity(shown))
                 .into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext, size};
+
+    use super::*;
+    use crate::{testing::double_click, ui::keyboard_root};
+
+    /// A window with a control that had the focus before the dialog.
+    struct Host {
+        root: FocusHandle,
+        behind: FocusHandle,
+        dialog: Option<Entity<Dialog>>,
+        answers: Vec<DialogEvent>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            keyboard_root(div().size_full(), &self.root)
+                .child(div().size_full().track_focus(&self.behind))
+                .children(self.dialog.clone())
+        }
+    }
+
+    /// Opens a dialog that is drawn with its way in and out.
+    fn open(cx: &mut TestAppContext) -> (Entity<Host>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.set_global(ReduceMotion(false));
+        });
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let behind = cx.focus_handle().tab_stop(true);
+            window.focus(&behind);
+            Host {
+                root: cx.focus_handle(),
+                behind,
+                dialog: None,
+                answers: Vec::new(),
+            }
+        });
+        cx.simulate_resize(size(px(1120.), px(720.)));
+        host.update_in(cx, |host, window, cx| {
+            let text = DialogText {
+                title: "Remove 3 downloads?".into(),
+                body: "They leave the list.".into(),
+                action: "Remove".into(),
+            };
+            let dialog = Dialog::open(text, false, window, cx);
+            cx.subscribe(&dialog, |host, _, answer: &DialogEvent, _| {
+                host.answers.push(*answer);
+            })
+            .detach();
+            cx.subscribe(&dialog, |host, _, _: &DismissEvent, cx| {
+                host.dialog = None;
+                cx.notify();
+            })
+            .detach();
+            host.dialog = Some(dialog);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (host, cx)
+    }
+
+    fn is_behind_focused(host: &Entity<Host>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| host.read(cx).behind.is_focused(window))
+    }
+
+    fn wait_for_the_fade(cx: &mut VisualTestContext) {
+        cx.executor()
+            .advance_clock(Duration::from_millis(MS_PANEL_OUT));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_double_click_answers_once_and_the_focus_goes_back(cx: &mut TestAppContext) {
+        for (button, answer) in [
+            ("dialog cancel", DialogEvent::Cancelled),
+            ("dialog action", DialogEvent::Confirmed { option: false }),
+        ] {
+            let (host, cx) = open(cx);
+            assert!(!is_behind_focused(&host, cx));
+            let at = cx.debug_bounds(button).unwrap().center();
+            double_click(at, cx);
+            // The dialog can still be seen.
+            assert!(host.read_with(cx, |host, _| host.dialog.is_some()));
+            assert!(is_behind_focused(&host, cx), "{button}");
+            wait_for_the_fade(cx);
+            assert!(host.read_with(cx, |host, _| host.dialog.is_none()));
+            assert!(is_behind_focused(&host, cx), "{button}");
+            let answers = host.read_with(cx, |host, _| host.answers.clone());
+            assert_eq!(answers, [answer]);
+        }
+    }
+
+    #[gpui::test]
+    fn a_dialog_on_its_way_out_does_not_keep_the_focus_that_tab_gives_it(cx: &mut TestAppContext) {
+        let (host, cx) = open(cx);
+        cx.simulate_keystrokes("escape");
+        assert!(is_behind_focused(&host, cx));
+        cx.simulate_keystrokes("tab");
+        assert!(!is_behind_focused(&host, cx));
+        // Nor is it asked again.
+        cx.simulate_keystrokes("enter");
+        let answers = host.read_with(cx, |host, _| host.answers.clone());
+        assert_eq!(answers, [DialogEvent::Cancelled]);
+        wait_for_the_fade(cx);
+        assert!(is_behind_focused(&host, cx));
+    }
+
+    #[gpui::test]
+    fn a_focus_that_has_gone_elsewhere_stays_there(cx: &mut TestAppContext) {
+        let (host, cx) = open(cx);
+        cx.simulate_keystrokes("escape");
+        let root = host.read_with(cx, |host, _| host.root.clone());
+        cx.update(|window, _| window.focus(&root));
+        wait_for_the_fade(cx);
+        assert!(cx.update(|window, _| root.is_focused(window)));
     }
 }

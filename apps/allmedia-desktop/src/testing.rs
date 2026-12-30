@@ -8,6 +8,7 @@ use std::{
 };
 
 use allmedia_core::{CoreHandle, JobView};
+use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, VisualTestContext};
 
 use crate::{
     paths::{Paths, SaveFolder},
@@ -88,5 +89,24 @@ pub(crate) fn wait_until(what: &str, holds: impl Fn() -> bool) {
     while !holds() {
         assert!(Instant::now() < until, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Clicks twice at a place, as a double click. The window is drawn after each
+/// step, so the second click meets what the first one has left there.
+pub(crate) fn double_click(at: Point<Pixels>, cx: &mut VisualTestContext) {
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            click_count,
+            ..MouseDownEvent::default()
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: at,
+            button: MouseButton::Left,
+            click_count,
+            ..MouseUpEvent::default()
+        });
     }
 }

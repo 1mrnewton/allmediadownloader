@@ -799,11 +799,12 @@ impl Render for MainView {
             .child(self.motion.clone())
             .children(self.render_details(window, cx))
             .children(self.render_link_message(&t, cx))
-            .child(self.toasts.clone())
             .children(self.render_row_menu())
             .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
             .children(self.choosing.sheet())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
+            // Over the scrims of these. A menu is over them wherever it is.
+            .child(self.toasts.clone())
     }
 }
 

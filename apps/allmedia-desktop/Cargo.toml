@@ -55,5 +55,11 @@ gpui = { version = "0.2.2", features = ["test-support"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = ">=0.2.186, <0.2.190"
 
+# The colours of the title bar and of the system's panels when a theme is
+# forced, which gpui 0.2.2 has no call for. It brings all of these itself.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSResponder"] }
+
 [lints]
 workspace = true

@@ -17,18 +17,18 @@ use super::{
     words,
 };
 use crate::{
-    format, paths,
+    format,
     theme::{
         BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
-        FILE_COL_SIZE, FeaturesExt, ICON, MS_PANEL_IN, MS_PANEL_OUT, NAME_MIN_W, OneLine,
-        PANEL_RISE, R_LG, ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12,
-        SP_16, TABLE_ROW_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme,
-        features_data, features_name,
+        FILE_COL_SIZE, FeaturesExt, ICON, MS_PANEL_IN, MS_PANEL_OUT, NAME_MIN_W, PANEL_RISE, R_LG,
+        ReduceMotion, SHEET_TOP, SHEET_W, SHEET_WINDOW_MARGIN, SP_8, SP_12, SP_16, TABLE_ROW_H,
+        TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TREE_INDENT, TextExt, Theme, features_data,
+        features_name,
     },
     ui::{
-        Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, Scrollbar, TooltipExt,
-        check_box, cut_text, cycle_focus, focus_keeper, icon, message, panel, row, rows, section,
-        shows_ring, tab_direction,
+        Button, ButtonKind, ButtonSize, Checkbox, DIALOG, FocusBack, Scrollbar, check_box,
+        closing_cover, cut_text, cycle_focus, fade_out, focus_keeper, icon, message, panel,
+        path_line, row, rows, section, shows_ring, tab_direction,
     },
 };
 
@@ -207,13 +207,17 @@ impl TorrentSheet {
         cx: &mut Context<Self>,
     ) {
         let is_new = self.folder != folder;
+        let told = self.message_text();
         self.folder = folder;
         self.space = space;
         if matches!(self.message, Some(Message::NoSpace(_))) {
             // That was about the disk before.
             self.message = None;
         }
-        if is_new && self.message_text().is_some() {
+        // What stood there before is no reason to take the rows away from
+        // under the eyes of the user.
+        let message = self.message_text();
+        if is_new && message.is_some() && message != told {
             self.show_message(cx);
         }
         cx.notify();
@@ -226,18 +230,7 @@ impl TorrentSheet {
         }
         self.closing = true;
         self.give_back(window, cx);
-        if ReduceMotion::is_on(cx) {
-            cx.emit(DismissEvent);
-            return;
-        }
-        cx.spawn(async move |sheet, cx| {
-            let fade = Duration::from_millis(MS_PANEL_OUT);
-            cx.background_executor().timer(fade).await;
-            // The window may be gone by now.
-            let _ = sheet.update(cx, |_, cx| cx.emit(DismissEvent));
-        })
-        .detach();
-        cx.notify();
+        fade_out(&self.panel, &self.back, window, cx);
     }
 
     // ---- state ------------------------------------------------------------------
@@ -774,20 +767,6 @@ impl TorrentSheet {
     }
 
     fn save_to(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let whole = paths::shown(&self.folder);
-        let short = format::middle(&whole);
-        // The tooltip has all of a path that was shortened, by us or by the
-        // edge of its box.
-        let folder = if short == whole {
-            cut_text("folder", whole, 1)
-        } else {
-            div()
-                .id("folder")
-                .min_w_0()
-                .one_line()
-                .child(short)
-                .tip(whole)
-        };
         let change = Button::new("change-folder", "Change…")
             .kind(ButtonKind::Quiet)
             .size(ButtonSize::Small)
@@ -807,10 +786,13 @@ impl TorrentSheet {
                     .child("Save to"),
             )
             .child(
-                folder
+                div()
+                    .debug_selector(|| "folder".into())
+                    .min_w_0()
                     .text(TEXT_MD)
                     .text_color(t.text_secondary)
-                    .features(features_data()),
+                    .features(features_data())
+                    .child(path_line("folder", &self.folder)),
             )
             .child(div().debug_selector(|| "change".into()).child(change))
     }
@@ -861,11 +843,9 @@ impl Render for TorrentSheet {
         }
         if self.closing {
             let fade = Animation::new(Duration::from_millis(MS_PANEL_OUT)).with_easing(quadratic);
-            // The focus is back where it was, and no press may take it again.
-            let cover = div().absolute().inset_0().occlude();
             return scrim
                 .child(panel)
-                .child(cover)
+                .child(closing_cover())
                 .with_animation("out", fade, |all, gone| all.opacity(1. - gone))
                 .into_any_element();
         }

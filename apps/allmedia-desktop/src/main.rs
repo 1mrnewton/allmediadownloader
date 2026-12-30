@@ -21,6 +21,7 @@ mod startup;
 #[cfg(test)]
 mod testing;
 mod theme;
+mod title_bar;
 mod torrents;
 mod ui;
 mod view;
@@ -85,7 +86,10 @@ fn main() {
     };
     Application::new()
         .with_assets(assets::Assets)
-        .run(move |cx: &mut App| start.open(&paths, cx));
+        .run(move |cx: &mut App| {
+            cx.set_global(title_bar::SystemLook::new());
+            start.open(&paths, cx);
+        });
 }
 
 /// A start of the app, before there is a window.

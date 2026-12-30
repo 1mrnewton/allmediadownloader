@@ -542,6 +542,17 @@ fn a_sheet_waits_until_the_report_of_a_crash_is_closed(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_toast_can_be_closed_while_a_sheet_is_open(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_site("toast-sheet", cx);
+    screen.paste("talk");
+    screen.until_sheet("talk");
+    screen.close_a_toast_over_this();
+    assert!(screen.read(|view| view.choosing.is_open()));
+    screen.keys("escape");
+    screen.until("the sheet to go", |view| !view.choosing.is_open());
+}
+
+#[gpui::test]
 fn no_sheet_opens_under_the_users_hands(cx: &mut TestAppContext) {
     let (mut screen, site) = open_site("choose-busy", cx);
     // The next link is being typed as the page arrives.

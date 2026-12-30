@@ -223,7 +223,8 @@ that was marked keeps its file, so `path` still leads there.
   in their place. What still does not fit, a long message or an endless line,
   ends with `…`, and so does a row of more than 8 backticks. A line below the
   report asks for the file, by its name. Where the numbers come from is in
-  `src/crash/link.rs`.
+  `src/crash/link.rs`. `issue_url_as_shown` does the same with a text that the
+  app has changed to show it.
 
 ### What can be in a report
 
