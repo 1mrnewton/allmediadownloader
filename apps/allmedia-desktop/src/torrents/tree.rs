@@ -73,6 +73,14 @@ struct Found<'a> {
 impl Tree {
     /// All files are ticked. Several stand in one folder with the name of the
     /// torrent, one stands alone.
+    #[cfg(test)]
+    pub(super) fn names(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .map(|node| node.name.to_string())
+            .collect()
+    }
+
     pub(super) fn new(torrent: &Torrent) -> Self {
         let found = find(torrent);
         let all_open = torrent.files.len() <= OPEN_UP_TO;

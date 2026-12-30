@@ -6,9 +6,10 @@ use std::{
     fs,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
+    path::Path,
 };
 
-use allmedia_core::{Change, TorrentFile, settings::RatioLimit};
+use allmedia_core::{Change, DiskLook, LookAtDisk, TorrentFile, settings::RatioLimit};
 use allmedia_torrent::{InfoHash, Metainfo, bencode::Item};
 
 use super::{choosing::Site, *};
@@ -86,7 +87,7 @@ impl Torrent {
     }
 
     /// Which of its files are in `folder`, byte for byte.
-    fn found_in(&self, folder: &std::path::Path) -> Vec<usize> {
+    fn found_in(&self, folder: &Path) -> Vec<usize> {
         let mut found = Vec::new();
         for (at, (path, content)) in self.files.iter().enumerate() {
             if let Ok(bytes) = fs::read(folder.join(path)) {
@@ -581,4 +582,95 @@ fn a_link_to_a_torrent_that_is_there_leads_to_its_row(cx: &mut TestAppContext) {
     let button = format!("show {name}");
     screen.click(Box::leak(button.into_boxed_str()));
     assert_eq!(screen.selected(), [id]);
+}
+
+#[gpui::test]
+fn another_folder_is_measured_and_forgotten_with_the_sheet(cx: &mut TestAppContext) {
+    let ground = Ground::new("torrent-folder");
+    let site = Site::new(&ground.server);
+    let mut config = site.config(&ground);
+    stay_here(&mut config);
+    // The disk of the other folder has nothing left.
+    config.watch.disk = LookAtDisk::new(|folder: &Path| {
+        let is_full = folder.ends_with("full");
+        Ok(DiskLook {
+            id: if is_full { "stick" } else { "disk" }.to_owned(),
+            name: Some(if is_full { "Stick" } else { "Macintosh HD" }.to_owned()),
+            free: if is_full { 4096 } else { 1 << 40 },
+        })
+    });
+    let mut screen = open_on(ground, config, cx);
+    screen.until("the empty list", |view| {
+        view.list.area(Filter::All) == Area::NoDownloads
+    });
+    let other = screen.folders.0.data.join("full");
+    fs::create_dir_all(&other).unwrap();
+    let picked = other.clone();
+    screen.view.update(screen.cx, |view, _| {
+        view.pick_path = Rc::new(move |_, _, _| Task::ready(Some(picked.clone())));
+    });
+    let torrent = Torrent::three("moved");
+    let file = write(&screen, "moved.torrent", &torrent.bytes());
+    screen.write_link("https://exam");
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    screen.until_state(id, "Choose files");
+    let folder = |screen: &mut Screen| {
+        let core = screen.read_core();
+        let jobs = wait_for(core.list(), PATIENCE).unwrap().unwrap();
+        jobs[0].details.folder.clone()
+    };
+    let before = folder(&mut screen);
+    screen.click("choose moved");
+    let sheet = screen.until_files();
+    screen.click("change");
+    screen.until("what the other disk has", |view| {
+        let sheet = view.choosing.torrent_sheet();
+        sheet.is_some()
+            && view
+                .conditions
+                .disk_of(&other)
+                .is_some_and(|disk| disk.free == 4096)
+    });
+    let end = Instant::now() + PATIENCE;
+    let said = loop {
+        let said = sheet.read_with(screen.cx, |sheet, _| sheet.message_text());
+        if let Some(said) = said {
+            break said;
+        }
+        assert!(Instant::now() < end, "nothing is said of the disk");
+        screen.a_while();
+    };
+    assert!(said.starts_with("Not enough space on Stick"), "{said}");
+    assert_eq!(folder(&mut screen).as_deref(), Some(&*other));
+    // The torrent goes on waiting, for the folder it had.
+    screen.keys("escape");
+    screen.until_closed();
+    let end = Instant::now() + PATIENCE;
+    while folder(&mut screen) != before {
+        assert!(Instant::now() < end, "the folder is still the other one");
+        screen.a_while();
+    }
+    assert_eq!(screen.state(id), Some("Choose files"));
+}
+
+#[gpui::test]
+fn a_sheet_neutralises_the_names_of_strangers(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-strangers", cx);
+    let name = "a\u{202e}gpj\u{200b}.exe";
+    let torrent = Torrent::new(name, &[("b\u{202e}4pm\u{200b}.scr", 100), ("c.txt", 100)]);
+    let file = write(&screen, "x.torrent", &torrent.bytes());
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    let sheet = screen.until_files();
+    let row = screen.read(|view| view.list.get(id).unwrap().name().into_owned());
+    let mut shown = sheet.read_with(screen.cx, |sheet, _| sheet.names());
+    shown.extend([row, screen.title_of(&sheet)]);
+    assert!(
+        shown.iter().any(|name| name.contains("4pm.scr")),
+        "{shown:?}"
+    );
+    for name in shown {
+        assert!(!name.chars().any(crate::format::is_hidden), "{name:?}");
+    }
 }

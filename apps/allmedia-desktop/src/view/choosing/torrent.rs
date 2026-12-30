@@ -8,7 +8,7 @@ use gpui::{Context, DismissEvent, Entity, Subscription, Task, Window, prelude::*
 use tracing::warn;
 
 use super::{
-    super::{needs, words},
+    super::{needs, questions::NotTaken, words},
     MainView, Opened, keys,
 };
 use crate::{
@@ -25,6 +25,8 @@ pub(super) struct OpenTorrent {
     /// nothing to choose.
     is_listed: bool,
     pub(super) sheet: Entity<TorrentSheet>,
+    /// The folder it had when the sheet opened.
+    before: PathBuf,
     /// What the core calls each file of the sheet.
     files: Vec<usize>,
     /// The core's answer to what was pressed.
@@ -80,7 +82,7 @@ impl MainView {
         let folder = self.folder_of(&[id]);
         let options = Options {
             space: self.space_in(&folder),
-            folder,
+            folder: folder.clone(),
         };
         let sheet = cx.new(|cx| TorrentSheet::new(&torrent, options, window, cx));
         if is_listed {
@@ -110,6 +112,7 @@ impl MainView {
             id,
             is_listed,
             sheet,
+            before: folder,
             files,
             answer: None,
             picking: None,
@@ -141,11 +144,20 @@ impl MainView {
                 self.show_row(id, window, cx);
             }
             TorrentEvent::Cancel => {
-                let is_listed = self.choosing.torrent.as_ref().is_some_and(|o| o.is_listed);
-                if !is_listed {
-                    let not_taken = self.choosing.questions.cancel();
-                    self.put_away(not_taken, cx);
+                let Some(open) = &self.choosing.torrent else {
+                    return;
+                };
+                if open.is_listed {
+                    return;
                 }
+                let not_taken = self.choosing.questions.cancel();
+                // One that goes on waiting has the folder it had.
+                if not_taken == NotTaken::KeepWaiting && open.sheet.read(cx).folder() != open.before
+                {
+                    let (id, before) = (open.id, open.before.clone());
+                    self.run(cx, async move |core| core.set_folder(id, before).await);
+                }
+                self.put_away(not_taken, cx);
             }
             TorrentEvent::ChangeFolder => self.pick_for_torrent(window, cx),
         }

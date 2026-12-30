@@ -244,6 +244,12 @@ impl TorrentSheet {
         &self.title
     }
 
+    /// Every name in the tree.
+    #[cfg(test)]
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.tree.names()
+    }
+
     /// It came up at this time.
     #[cfg(test)]
     pub(crate) fn came_up(&mut self, at: Instant) {
