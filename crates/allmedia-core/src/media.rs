@@ -17,6 +17,7 @@ use allmedia_stream::{
 
 use crate::{
     CoreError, Failure, FailureKind, FormatPick, caught,
+    cookies::Sent,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
     live::Sites,
@@ -311,7 +312,8 @@ impl Media {
     /// can be made a file. Without that the answer is the hopeful one: for a
     /// look that only asks what there is, or where the links are now.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
-        let looked = match self.extract(link).await {
+        let (watched, sent) = Sent::of_look(link);
+        let looked = match self.extract(&watched).await {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
                     // A post can lose items until a single one is left.
@@ -352,7 +354,7 @@ impl Media {
                 let refused = matches!(e.reason(), ExtractError::Net(e) if e.is_link_expired());
                 return Looked {
                     refused,
-                    ..Failure::from(e).into()
+                    ..sent.failed(e).into()
                 };
             }
         };
@@ -526,7 +528,8 @@ impl Media {
 
     /// The same without a word about the formats of a media.
     pub(crate) async fn look(&self, engine: &Engine, link: SourceRequest) -> Result<Look, Failure> {
-        let found = match (self.extract(&link).await, &self.caught) {
+        let (watched, sent) = Sent::of_look(&link);
+        let found = match (self.extract(&watched).await, &self.caught) {
             (Ok(found), Some(caught)) => Ok(caught.item_of(found)?),
             (found, _) => found,
         };
@@ -536,8 +539,13 @@ impl Media {
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
             Err(ExtractError::PlainFile(_)) => {
-                let probe = engine.probe(&UrlSource(link)).await;
-                let probe = probe.map_err(after_a_look)?;
+                let probe = engine.probe(&UrlSource(watched)).await;
+                let probe = probe.map_err(|e| {
+                    let were_refused = sent.were_refused(&e);
+                    let mut failure = after_a_look(e);
+                    failure.facts.cookies_sent = were_refused;
+                    failure
+                })?;
                 Ok(Inspection::Plain {
                     name: probe.filename,
                     size: probe.total,
@@ -545,7 +553,7 @@ impl Media {
                     url: probe.url,
                 })
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(sent.failed(e)),
         };
         found.map(Look::Other)
     }
@@ -813,7 +821,7 @@ fn is_the_link(info: &MediaInfo) -> bool {
 /// A file a site shares on the page at `link`: its own link, headers and
 /// name.
 fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
-    let mut request = SourceRequest::new(file.url);
+    let mut request = SourceRequest::new(file.url).each_hop(link.each_hop.clone());
     request.headers = file.http_headers.into_iter().collect();
     add_link_headers(&mut request, link);
     let name = file.name.trim();
@@ -835,7 +843,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
 
 /// The request for one format of `info`, the media at `link`.
 fn format_request(info: &MediaInfo, format: &Format, link: &SourceRequest) -> SourceRequest {
-    let mut request = SourceRequest::new(format.url.clone());
+    let mut request = SourceRequest::new(format.url.clone()).each_hop(link.each_hop.clone());
     request.headers = info
         .http_headers
         .iter()
@@ -849,7 +857,7 @@ fn format_request(info: &MediaInfo, format: &Format, link: &SourceRequest) -> So
 /// The same request, for the playlist of a stream. Its credentials go with
 /// the pieces and keys on the playlist's own server, and to no other.
 pub(crate) fn stream_request(request: SourceRequest) -> StreamRequest {
-    let mut stream = StreamRequest::new(request.url);
+    let mut stream = StreamRequest::new(request.url).each_hop(request.each_hop);
     stream.headers = request.headers;
     stream
 }

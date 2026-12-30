@@ -4,6 +4,32 @@ use std::path::Path;
 
 use crate::{Cookie, Error, Place, Reason, Refused, browser, cookies_txt, domain, file};
 
+/// What cookies were read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Source {
+    /// A `cookies.txt` that the user picked.
+    CookiesTxt,
+    /// What the browser extension sent.
+    Extension,
+}
+
+impl Source {
+    const ALL: [Self; 2] = [Self::CookiesTxt, Self::Extension];
+
+    /// Its name in a saved jar.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::CookiesTxt => "cookies.txt",
+            Self::Extension => "extension",
+        }
+    }
+
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.name() == name)
+    }
+}
+
 /// The cookies read from a `cookies.txt` or from what the browser extension
 /// sent.
 ///
@@ -14,6 +40,7 @@ pub struct CookieList {
     cookies: Vec<Cookie>,
     refused: Vec<Refused>,
     refused_count: usize,
+    source: Option<Source>,
 }
 
 impl CookieList {
@@ -38,7 +65,7 @@ impl CookieList {
     /// something else altogether gives a list with nothing but those.
     pub fn from_cookies_txt(bytes: &[u8]) -> Result<Self, Error> {
         Self::check_size(bytes)?;
-        cookies_txt::read(bytes)
+        Ok(cookies_txt::read(bytes)?.from(Source::CookiesTxt))
     }
 
     /// Reads a `cookies.txt` the user picked. No more than
@@ -46,7 +73,7 @@ impl CookieList {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`], and those of
+    /// [`Error::Io`], [`Error::NotAFile`], and those of
     /// [`from_cookies_txt`](Self::from_cookies_txt).
     pub fn open_cookies_txt(path: &Path) -> Result<Self, Error> {
         Self::from_cookies_txt(&file::read(path, Self::MAX_BYTES)?)
@@ -63,7 +90,12 @@ impl CookieList {
     /// give it, is no error: see [`refused`](Self::refused).
     pub fn from_browser_json(bytes: &[u8]) -> Result<Self, Error> {
         Self::check_size(bytes)?;
-        browser::read(bytes)
+        Ok(browser::read(bytes)?.from(Source::Extension))
+    }
+
+    fn from(self, source: Source) -> Self {
+        let source = Some(source);
+        Self { source, ..self }
     }
 
     fn check_size(bytes: &[u8]) -> Result<(), Error> {
@@ -84,6 +116,12 @@ impl CookieList {
                 }
             }
         }
+    }
+
+    /// What the list was read from. `None` for the empty one of
+    /// [`Default`].
+    pub fn source(&self) -> Option<Source> {
+        self.source
     }
 
     /// The cookies of every site, in the order they were in.

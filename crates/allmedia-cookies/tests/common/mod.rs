@@ -21,14 +21,18 @@ pub(crate) fn url(link: &str) -> Url {
     Url::parse(link).unwrap()
 }
 
-/// The cookies in lines of a `cookies.txt`, written with spaces for tabs.
-/// None may be refused.
-pub(crate) fn cookies(lines: &str) -> Vec<Cookie> {
+/// The text of a `cookies.txt`, from lines written with spaces for tabs.
+pub(crate) fn cookies_txt(lines: &str) -> String {
     let lines: Vec<String> = lines
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join("\t"))
         .collect();
-    let list = CookieList::from_cookies_txt(lines.join("\n").as_bytes()).unwrap();
+    lines.join("\n")
+}
+
+/// The cookies in such lines. None may be refused.
+pub(crate) fn cookies(lines: &str) -> Vec<Cookie> {
+    let list = CookieList::from_cookies_txt(cookies_txt(lines).as_bytes()).unwrap();
     assert_eq!(list.refused(), []);
     list.cookies().to_vec()
 }

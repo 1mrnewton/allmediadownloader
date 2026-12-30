@@ -11,24 +11,34 @@ use std::{
 
 use crate::Error;
 
-/// The content of a file, if it is no longer than `limit`.
+/// The content of an ordinary file, if it is no longer than `limit`.
 pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
+    // Before it is opened: that alone waits, for a named pipe, until somebody
+    // writes to it. And after it, for it can be another one by then.
+    is_ordinary(&fs::metadata(path)?)?;
+    let file = File::open(path)?;
+    is_ordinary(&file.metadata()?)?;
     let mut bytes = Vec::new();
     // What is read counts, not the size the file system gives: that can
     // change, and some files have none.
     let one_more = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    File::open(path)?.take(one_more).read_to_end(&mut bytes)?;
+    file.take(one_more).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(Error::TooLarge { limit });
     }
     Ok(bytes)
 }
 
+fn is_ordinary(about: &fs::Metadata) -> Result<(), Error> {
+    about.is_file().then_some(()).ok_or(Error::NotAFile)
+}
+
 /// Puts `bytes` at `path`, whole or not at all. Any number of threads and
 /// processes may do so at once: each writes a file of its own, and the one
 /// that is put in place last stays.
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    remove_leftovers(path, since_1970());
+    let now = since_1970();
+    remove_leftovers(path, |created| is_left_behind(created, now));
     Fresh::beside(path, bytes)?.put_in_place(path)
 }
 
@@ -114,9 +124,16 @@ impl Drop for Fresh {
     }
 }
 
-/// Removes what a crash left of earlier files beside `path`. There are
-/// cookies in it, maybe of a site the user has removed since.
-fn remove_leftovers(path: &Path, now: Duration) {
+/// Removes every new file beside `path`, also one that somebody writes at
+/// this moment.
+pub(crate) fn remove_all_leftovers(path: &Path) {
+    remove_leftovers(path, |_| true);
+}
+
+/// Removes what a crash left of earlier files beside `path`: those for whose
+/// time `is_old` is true. There are cookies in it, maybe of a site the user
+/// has removed since.
+fn remove_leftovers(path: &Path, is_old: impl Fn(Duration) -> bool) {
     let (Some(name), Some(folder)) = (path.file_name(), path.parent()) else {
         return;
     };
@@ -129,16 +146,16 @@ fn remove_leftovers(path: &Path, now: Duration) {
         return;
     };
     for entry in entries.flatten() {
-        if is_leftover(&entry.file_name(), name, now) {
+        if created(&entry.file_name(), name).is_some_and(&is_old) {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-/// Whether `file` is a new file for `name` that nobody writes any more.
-fn is_leftover(file: &OsStr, name: &OsStr, now: Duration) -> bool {
+/// Whether nobody writes a new file of this time any more.
+fn is_left_behind(created: Duration, now: Duration) -> bool {
     // One from the future was written before the clock was set back.
-    created(file, name).is_some_and(|created| now.abs_diff(created) > LEFT_BEHIND)
+    now.abs_diff(created) > LEFT_BEHIND
 }
 
 /// The time in the name [`Fresh::create`] gave to a file for `name`. `None`
@@ -210,11 +227,18 @@ mod tests {
 
         // Later, nobody is.
         let created = created(beside.file_name().unwrap(), OsStr::new("jar")).unwrap();
-        remove_leftovers(&path, created + LEFT_BEHIND);
+        remove_leftovers(&path, |time| is_left_behind(time, created + LEFT_BEHIND));
         assert!(beside.exists());
-        remove_leftovers(&path, created + LEFT_BEHIND + Duration::from_nanos(1));
+        let later = created + LEFT_BEHIND + Duration::from_nanos(1);
+        remove_leftovers(&path, |time| is_left_behind(time, later));
         assert_eq!(folder.files(), ["jar"]);
         assert_eq!(fs::read(&path).unwrap(), b"newer");
+
+        // Whoever is alone there need not wait.
+        std::mem::forget(Fresh::beside(&path, b"newest").unwrap());
+        fs::write(folder.0.join("jar.new"), b"of another").unwrap();
+        remove_all_leftovers(&path);
+        assert_eq!(folder.files(), ["jar", "jar.new"]);
     }
 
     #[cfg(unix)]
@@ -283,7 +307,8 @@ mod tests {
         let path = folder.0.join("jar");
         write(&path, b"old").unwrap();
         let (_, first) = Fresh::create(&path, since_1970).unwrap();
-        remove_leftovers(&path, since_1970() + 2 * LEFT_BEHIND);
+        let later = since_1970() + 2 * LEFT_BEHIND;
+        remove_leftovers(&path, |time| is_left_behind(time, later));
         assert_eq!(folder.files(), ["jar"]);
         let (_, second) = Fresh::create(&path, since_1970).unwrap();
         assert!(first.put_in_place(&path).is_err());
@@ -295,7 +320,10 @@ mod tests {
     #[test]
     fn only_our_own_leftovers_are_removed() {
         let now = since_1970();
-        let leftover = |file: &str| is_leftover(OsStr::new(file), OsStr::new("jar"), now);
+        let leftover = |file: &str| {
+            created(OsStr::new(file), OsStr::new("jar"))
+                .is_some_and(|created| is_left_behind(created, now))
+        };
         let from = |time: Duration| format!("jar.123-{}.new", time.as_nanos());
         let minute = Duration::from_secs(60);
         assert!(leftover("jar.123-0.new"));
@@ -354,5 +382,22 @@ mod tests {
         fs::write(&path, b"12345").unwrap();
         assert_eq!(read(&path, 5).unwrap(), b"12345");
         assert!(matches!(read(&path, 4), Err(Error::TooLarge { limit: 4 })));
+    }
+
+    /// The pipe has no writer, so a test that opens it does not end.
+    #[test]
+    fn only_an_ordinary_file_is_read() {
+        let folder = Folder::new("ordinary");
+        assert!(matches!(read(&folder.0, 5), Err(Error::NotAFile)));
+        #[cfg(unix)]
+        {
+            let pipe = folder.0.join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            let link = folder.0.join("link");
+            std::os::unix::fs::symlink(&pipe, &link).unwrap();
+            assert!(matches!(read(&pipe, 5), Err(Error::NotAFile)));
+            assert!(matches!(read(&link, 5), Err(Error::NotAFile)));
+        }
     }
 }

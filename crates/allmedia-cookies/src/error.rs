@@ -12,6 +12,9 @@ use std::{fmt, io};
 pub enum Error {
     /// The file could not be read or written.
     Io(io::Error),
+    /// There is something else in the place of the file: a folder, or a named
+    /// pipe, which would have its reader wait for ever.
+    NotAFile,
     /// The input is larger than cookies ever are.
     TooLarge {
         /// The most that is read, in bytes.
@@ -33,6 +36,8 @@ pub enum Error {
     /// The text does not name one site: it is no host name, or one that many
     /// sites share, such as `com` or `co.uk`.
     NotASite,
+    /// There is no cookie of the site that was named.
+    NothingForSite,
     /// A saved jar cannot be read.
     Damaged,
     /// The jar was saved by a newer version, in a form this one does not
@@ -47,6 +52,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(f, "the cookies file can't be used: {error}"),
+            Self::NotAFile => f.write_str("this is not an ordinary file"),
             Self::TooLarge { limit } => write!(
                 f,
                 "too large for a file of cookies: more than {} MB",
@@ -58,6 +64,7 @@ impl fmt::Display for Error {
                 "not a list of cookies in JSON (line {line}, column {column})"
             ),
             Self::NotASite => f.write_str("this is not the name of one site"),
+            Self::NothingForSite => f.write_str("there are no cookies of this site in it"),
             Self::Damaged => f.write_str("the saved cookies can't be read"),
             Self::Newer { version } => write!(
                 f,

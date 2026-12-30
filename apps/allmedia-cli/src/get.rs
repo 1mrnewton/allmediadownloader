@@ -101,6 +101,8 @@ impl Command {
         config.speed_limit = Some(self.limit());
         // Nobody sees one here.
         config.pictures = false;
+        // It takes none, and its database is in the folder of the download.
+        config.cookies = false;
         // A command that can't do its work says so and ends.
         config.wait_for_network = false;
         // The command says where the file goes, and when.

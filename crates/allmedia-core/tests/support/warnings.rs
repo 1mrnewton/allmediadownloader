@@ -14,7 +14,7 @@ use tracing::{
     subscriber::DefaultGuard,
 };
 
-/// Keeps every warning as one line of `field=value` pairs.
+/// Keeps every warning, or more, as one line of `field=value` pairs.
 #[derive(Clone)]
 pub(crate) struct Warnings {
     lines: Arc<Mutex<Vec<String>>>,
@@ -35,6 +35,14 @@ impl Warnings {
         let warnings = Self::down_to(Level::INFO);
         let guard = tracing::subscriber::set_default(warnings.clone());
         (warnings, guard)
+    }
+
+    /// Everything any thread writes from now on, with what the spans are
+    /// about, as somebody with `RUST_LOG=trace` would see it.
+    pub(crate) fn everything() -> Self {
+        let all = Self::down_to(Level::TRACE);
+        tracing::subscriber::set_global_default(all.clone()).unwrap();
+        all
     }
 
     fn down_to(lowest: Level) -> Self {
@@ -71,7 +79,12 @@ impl Subscriber for Warnings {
         self.lines.lock().unwrap().push(line.0);
     }
 
-    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+    fn new_span(&self, attributes: &span::Attributes<'_>) -> span::Id {
+        if self.lowest == Level::TRACE {
+            let mut line = Line(String::new());
+            attributes.record(&mut line);
+            self.lines.lock().unwrap().push(line.0);
+        }
         span::Id::from_u64(1)
     }
     fn record(&self, _: &span::Id, _: &span::Record<'_>) {}

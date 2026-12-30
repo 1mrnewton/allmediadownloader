@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_cookies::{CookieJar, Error};
+use allmedia_cookies::{CookieJar, Error, Source};
 use common::{NOW, at, cookies, header, jar, now};
 
 /// A folder of the test's own, gone when the test is over.
@@ -108,6 +108,26 @@ fn the_form_stays() {
 
     let empty = r#"{"version":1,"cookies":[]}"#;
     assert_eq!(CookieJar::new().to_bytes(), empty.as_bytes());
+}
+
+#[test]
+fn where_cookies_came_from_is_saved() {
+    let form = |source: &str| {
+        format!(
+            r#"{{"version":1,"cookies":[{{"name":"n","value":"v","domain":"example.com","host_only":true,"path":"/","secure":false,"http_only":false,"added":1,"source":"{source}"}}]}}"#
+        )
+    };
+    for (name, source) in [
+        ("cookies.txt", Source::CookiesTxt),
+        ("extension", Source::Extension),
+    ] {
+        let jar = CookieJar::from_bytes(form(name).as_bytes()).unwrap();
+        assert_eq!(jar.sites()[0].source, Some(source));
+        assert_eq!(jar.to_bytes(), form(name).as_bytes());
+    }
+    // One of a newer version.
+    let jar = CookieJar::from_bytes(form("a phone").as_bytes()).unwrap();
+    assert_eq!(jar.sites()[0].source, None);
 }
 
 #[test]
@@ -278,9 +298,11 @@ fn a_process_killed_while_it_saves_leaves_a_whole_jar() {
     }
     // It was hit between the first byte and the rename at least once.
     assert!(left_behind > 0);
-    folder.an_hour_passes();
-    one.save(&path).unwrap();
+    // At a start nobody has to wait for that.
+    let jar = fs::read(&path).unwrap();
+    CookieJar::remove_leftovers(&path);
     assert_eq!(folder.files(), ["cookies.json"]);
+    assert_eq!(fs::read(&path).unwrap(), jar);
 }
 
 /// Nobody is told to try again, nobody's cookies are mixed with another's,

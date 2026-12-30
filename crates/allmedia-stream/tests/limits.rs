@@ -7,6 +7,10 @@ mod support;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
+use allmedia_net::{
+    HopHeaders,
+    header::{COOKIE, HeaderMap},
+};
 use allmedia_stream::{
     FetchOptions, Fetched, Limits, PieceError, PieceId, Plan, StreamError, StreamRequest, fetch,
     plan,
@@ -674,7 +678,12 @@ async fn a_piece_that_comes_back_over_another_host_comes_without_the_headers() {
     let folder = support::folder("there-and-back");
     let request = StreamRequest::new(home.url("/v/index.m3u8"))
         .header("X-Mine", "own-1")
-        .header("Referer", "https://own-2.example/watch");
+        .header("Referer", "https://own-2.example/watch")
+        // These are made for each link, also after a redirect.
+        .each_hop(HopHeaders::new(|url, _| {
+            let here = format!("{}{}", url.port().unwrap(), url.path());
+            HeaderMap::from_iter([(COOKIE, here.parse().unwrap())])
+        }));
     let fetched = fetch(&support::net(), &request, &folder, &FetchOptions::default())
         .await
         .unwrap();
@@ -690,6 +699,11 @@ async fn a_piece_that_comes_back_over_another_host_comes_without_the_headers() {
     for request in home.requests() {
         let mine = (request.path() != "/v/seg-0.ts").then_some("own-1");
         assert_eq!(request.header("x-mine"), mine, "{}", request.target);
+    }
+    for request in home.requests().iter().chain(&other) {
+        let (_, port) = request.header("host").unwrap().split_once(':').unwrap();
+        let here = format!("{port}{}", request.path());
+        assert_eq!(request.header("cookie"), Some(here.as_str()));
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
