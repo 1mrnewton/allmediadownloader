@@ -1153,6 +1153,37 @@ fn packets_that_share_a_block_get_a_time_each() {
     }
 }
 
+/// Packets that do not even say themselves how long they are, behind a time
+/// that is far out. What is guessed for each adds up.
+#[test]
+fn packets_that_share_a_block_far_out_are_damage() {
+    let dir = support::scratch("webm-far-out");
+    let mut segment = Segment::fixture("webm/opus.webm");
+    let first = read(&webm("opus.webm"))[0].blocks[0].bytes.clone();
+    let mut block = vec![0x81, 0, 0, 0x80];
+    block.extend(first);
+    // Ten packets of one byte each.
+    let mut lace = vec![0x81, 0, 0, 0x84, 9];
+    lace.extend([0xFF; 10]);
+    segment.parts.retain(|(id, _)| *id != ids::CLUSTER);
+    for (time, block) in [(0, block), ((1 << 61) / 1_000_000, lace)] {
+        let mut cluster = Vec::new();
+        put_uint(&mut cluster, ids::TIMESTAMP, time);
+        put_bytes(&mut cluster, ids::SIMPLE_BLOCK, &block);
+        segment.parts.push((ids::CLUSTER, cluster));
+    }
+    segment.change_tracks(without_a_usual_length);
+    let (path, out) = (dir.join("in.webm"), dir.join("out"));
+    fs::write(&path, segment.whole()).expect("write");
+    let error = run(remux(&path, vec![opus()], &out, Container::WebM));
+    let error = error.expect_err("taken");
+    assert!(
+        matches!(error, MediaError::InputUnreadable { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("out of all bounds"), "{error}");
+}
+
 mod ffmpeg {
     //! What ffmpeg and ffprobe make of the outputs, and outputs made from
     //! what ffmpeg's encoders write.

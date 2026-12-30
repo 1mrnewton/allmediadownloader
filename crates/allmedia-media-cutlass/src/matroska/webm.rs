@@ -572,7 +572,10 @@ impl Copied {
         let at = match (time.presentation(), self.last) {
             (Some(at), _) => exact(at)?,
             // The later packets of a lace, where nobody says how long each is.
-            (None, Some((last, lasted))) if self.codec == Copyable::Opus => last + lasted,
+            (None, Some((last, lasted))) if self.codec == Copyable::Opus => last
+                .checked_add(lasted)
+                .filter(|at| *at <= LATEST)
+                .ok_or_else(|| damaged_times(path))?,
             (None, _) => {
                 return Err(MediaError::unfit(
                     path,
