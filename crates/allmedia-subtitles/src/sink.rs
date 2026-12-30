@@ -36,9 +36,10 @@ impl Limits {
     /// elements around them.
     pub const DEPTH: usize = 64;
 
-    /// 64 MiB. A film's subtitles take less than one. Without this bound a
-    /// text full of short marks grows to twenty times its length.
-    pub const MEMORY: usize = 64 * 1024 * 1024;
+    /// 128 MiB. A film's subtitles take one, and 200 000 cues of forty
+    /// letters 110. Without this bound a text full of short marks would grow
+    /// to twenty times its length.
+    pub const MEMORY: usize = 128 * 1024 * 1024;
 }
 
 impl Default for Limits {
@@ -152,9 +153,10 @@ impl Sink {
     /// Adds a cue. One without words is nothing to show, and no damage; one
     /// that is never on the screen, or later than any time, is left out.
     pub(crate) fn add(&mut self, cue: Found, at: At) -> Result<(), Error> {
-        /// What is kept of a cue beside its text, while it is read and while
-        /// pieces are joined. More than is needed: lists grow by doubling.
-        const CUE: usize = 256;
+        /// What is kept of a cue beside its text while pieces are joined, in
+        /// lists that have room for twice as many. A file of its own needs
+        /// less.
+        const CUE: usize = 400;
         if cue.text.is_empty() {
             return Ok(());
         }

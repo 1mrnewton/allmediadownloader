@@ -107,12 +107,11 @@ impl Text {
     pub(crate) fn memory(&self) -> usize {
         // The least an allocation takes, so what a text of one letter does.
         const ALLOCATION: usize = 16;
-        let words: usize = self
-            .spans
+        // A text that grew has room for up to twice its length.
+        self.spans
             .iter()
-            .map(|span| size_of::<Span>() + ALLOCATION + span.text.len())
-            .sum();
-        words * 2
+            .map(|span| size_of::<Span>() + ALLOCATION + 2 * span.text.len())
+            .sum()
     }
 }
 
@@ -219,7 +218,9 @@ impl TextBuilder {
         }
     }
 
-    pub(crate) fn finish(self) -> Text {
+    pub(crate) fn finish(mut self) -> Text {
+        // Most have one span, and the list has room for four.
+        self.spans.shrink_to_fit();
         Text { spans: self.spans }
     }
 }
