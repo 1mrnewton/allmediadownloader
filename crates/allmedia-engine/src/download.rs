@@ -470,11 +470,24 @@ impl DownloadControl {
     /// received, and closes its partial file. What is at
     /// [`DownloadOptions::part_path`] stays there, with anything in it, and is
     /// the caller's to delete. A partial file that the download had to make
-    /// beside that one ([`ResumeState::partial`]) it deletes itself.
+    /// beside that one it deletes itself, once it has begun to write there. One
+    /// that an earlier run has made ([`ResumeState::partial`]) can still be
+    /// there after a cancel that came before that.
     ///
-    /// One thing can't be called back: a write or a sync that the system is in
-    /// the middle of. It has the file open until it is done, which on a disk
-    /// on the network can keep the folder from being deleted.
+    /// One thing can't be called back: what the system is in the middle of, be
+    /// it a write, a sync, or a look at the file as the download begins. It has
+    /// the file open until it is done, which on a disk on the network can keep
+    /// the folder from being deleted.
+    ///
+    /// The file is locked for that long too. So a new download at the same path
+    /// can end with [`EngineError::PartialInUse`] for a moment after this one
+    /// has ended, and on a slow disk for longer. Begin it at another path, or
+    /// try again a little later. A [`pause`](Self::pause) gives the lock back
+    /// before it ends.
+    ///
+    /// Of what a download does with the disk as it begins, only making the
+    /// partial file is waited for: made later, it could bring back a folder
+    /// that is deleted by then.
     ///
     /// If the download was complete and just getting its name, it ends with
     /// [`Outcome::Completed`] all the same.

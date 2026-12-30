@@ -41,8 +41,9 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   file while it writes. A second one for the same path, in the same program or
   another, changes nothing in it and ends with `EngineError::PartialInUse`, so
   that you can choose another name. The lock ends with the process, and is given
-  back before the last sync of a pause. A file system without locks doesn't stop
-  a download. Not on Windows: a lock keeps everybody from reading the file
+  back before the last sync of a pause. After `cancel()` the path can be in use
+  for a moment longer (see [Stopping for good](#stopping-for-good)). A file
+  system without locks doesn't stop a download. Not on Windows: a lock keeps everybody from reading the file
   there, so only `reserve` keeps downloads apart.
 - **A partial file that goes away is noticed early**: every two seconds or so
   (`DownloadOptions::sync_every`) a download looks whether its file is still
@@ -155,11 +156,23 @@ let _ = std::fs::remove_file(part_path);
   after it changes nothing.
 - The file at `part_path` is closed and stays, for the caller to delete, also if
   it was reserved. A partial file that the download had to make beside that one
-  it deletes itself.
-- A write or a sync that the system is in the middle of can't be called back. The
-  system has the file open until it is done. On macOS and Linux that doesn't
-  keep a file or folder on a local disk from being deleted; on a network disk it
-  can.
+  it deletes itself, once it has begun to write there. One that an earlier run
+  has made (`ResumeState::partial`) can still be there if the cancel came before
+  that. Delete that one too if you have such a state and `ResumeState::is_in`
+  says that the file is the download's.
+- What the system is in the middle of can't be called back, be it a write, a
+  sync, or a look at the file as the download begins. The system has the file
+  open until it is done. On macOS and Linux that doesn't keep a file or folder on
+  a local disk from being deleted; on a network disk it can.
+- For that long the file is also locked. **A new download at the same path can
+  end with `EngineError::PartialInUse` for a moment after `wait()` has returned**,
+  and on a slow disk for longer. Begin it at another path, or try again a little
+  later. Where the old file was deleted first, as above, the new download makes
+  one of its own and is not held up. Windows has no such lock. A `pause()` gives
+  it back before it ends.
+- Of what a download does with the disk as it begins, `cancel()` waits only for
+  making the partial file. Made later, it could bring back a folder that you have
+  deleted.
 
 ## Servers that answer oddly
 
