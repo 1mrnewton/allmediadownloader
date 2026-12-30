@@ -10,7 +10,7 @@ use std::{
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
     DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, Progress, RangeProgress,
-    Segment, Source, SourceRequest, UrlSource,
+    ResumeState, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
@@ -600,7 +600,7 @@ impl JobTask {
         request.options.replace = replace;
         request.options.check = is_media.then(|| FileCheck::new(not_protected));
         request.resume = match &self.resume {
-            Some(Saved::File(state)) => Some(state.clone()),
+            Some(Saved::File(state)) => kept_in(part_path(&dest), state.clone()).await,
             Some(Saved::Parts(_)) | None => None,
         };
         request.probe = Some(probe);
@@ -823,6 +823,22 @@ impl JobTask {
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
+}
+
+/// The state to go on from, unless `part` doesn't hold what it says any more.
+/// The place is the job's by now, so a file somebody has written to is made
+/// anew where it is. The engine by itself would leave it and make another,
+/// which only its state would know of.
+async fn kept_in(part: PathBuf, state: ResumeState) -> Option<ResumeState> {
+    let look = move || {
+        // The engine says what is wrong with a file that can't be read.
+        let is_there = state.is_in(&part).unwrap_or(true);
+        if !is_there {
+            warn!(path = %part.display(), "the partial file is not as it was left; starting over");
+        }
+        is_there.then_some(state)
+    };
+    tokio::task::spawn_blocking(look).await.ok().flatten()
 }
 
 /// Looks at a video or audio that is a file as it came, for a page need not
