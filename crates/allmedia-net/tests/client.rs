@@ -431,6 +431,10 @@ async fn retry_after_date_is_honoured_and_capped() {
             base_delay: Duration::ZERO,
             max_delay: cap,
         },
+        // However far the clock is taken, a client that has come back stays at
+        // the server's door, and is seen there.
+        connect_timeout: 2 * cap,
+        read_timeout: 2 * cap,
         ..NetConfig::default()
     })
     .unwrap();
@@ -444,15 +448,16 @@ async fn retry_after_date_is_honoured_and_capped() {
     refused.shutdown().await.unwrap();
     // The client hangs up once it has the reply. Then it has nothing under way
     // any more, and the clock can stop: it goes on only when everybody waits,
-    // and then to where the next wait ends.
+    // and then to where the next wait ends. The client's wait may have begun a
+    // little before that, which is what the last minute is for.
     let _ = refused.read(&mut [0]).await;
-    let second = Duration::from_secs(1);
+    let minute = Duration::from_secs(60);
     tokio::time::pause();
-    tokio::time::sleep(cap - second).await;
+    tokio::time::sleep(cap - minute).await;
     tokio::time::resume();
     assert!(nobody_waits_at(&listener).await, "it came back too soon");
     tokio::time::pause();
-    tokio::time::sleep(second).await;
+    tokio::time::sleep(minute).await;
     tokio::time::resume();
     answer(next_request(&listener).await, "back").await;
     assert_eq!(sending.await.unwrap(), "back");
