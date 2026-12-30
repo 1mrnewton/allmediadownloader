@@ -348,7 +348,8 @@ impl Inner {
         })
     }
 
-    /// What the newest manifest offers, if it is the one in the folder.
+    /// What the newest manifest offers, if it is the one in the folder. The
+    /// caller holds the lock on the manifest.
     fn offered(&self) -> Option<Release> {
         if self.is_off() {
             return None;
@@ -395,7 +396,15 @@ impl Inner {
     }
 
     fn ready(&self) -> Result<Option<Ready>, Error> {
-        let Some(release) = self.offered() else {
+        if self.is_off() || !self.folder.path().exists() {
+            return Ok(None);
+        }
+        // As in `still_offers`, but not for longer than it takes to read two
+        // small files.
+        let hold = self.folder.hold_manifest()?;
+        let offered = self.offered();
+        drop(hold);
+        let Some(release) = offered else {
             return Ok(None);
         };
         let path = self.folder.download(release.version(), &release.package);

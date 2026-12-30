@@ -454,6 +454,31 @@ async fn a_manifest_that_arrives_at_the_end_costs_no_download() {
     assert!(lost.is_empty(), "{} of {TRIES}: {lost:?}", lost.len());
 }
 
+/// The same moment, held open: another process has noted the number of a newer
+/// manifest and not written the manifest yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_file_is_found_while_a_manifest_is_written() {
+    let site = Site::new("writing", LEN).await;
+    let got = site.download().await.unwrap();
+    // What the other process is about to leave in the folder.
+    site.publishes(2, "0.2.0");
+    let theirs = support::Folder::new("writing-theirs");
+    let config = support::config(&theirs.0, &site.url(), &site.key);
+    available(Updates::new(config).check().await);
+
+    let lock = fs::File::open(site.folder.file("manifest.lock")).unwrap();
+    lock.lock().unwrap();
+    fs::copy(theirs.file("seen.json"), site.folder.file("seen.json")).unwrap();
+    let app = site.app();
+    let ready = tokio::spawn(async move { app.ready().await });
+    // Only a `ready` that does not wait can be affected by this.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let manifest = "manifest.signed";
+    fs::copy(theirs.file(manifest), site.folder.file(manifest)).unwrap();
+    lock.unlock().unwrap();
+    assert_eq!(ready.await.unwrap().unwrap(), Some(got));
+}
+
 /// What a caller has from `ready` may be kept while the user is asked.
 #[tokio::test]
 async fn a_ready_file_holds_nothing_back() {
