@@ -207,9 +207,9 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 ## M5 Browser 🚧
 
 - [x] `allmedia-ipc`: single instance; a second launch forwards its links to the running app
-- [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox. The program is built and puts its manifests in place itself; the app and the installers call it next
+- [ ] `allmedia-native-host` + manifests for Chrome, Edge, Firefox. The program is built and puts its manifests in place itself, and the app has it do so from "Set up…" in its settings, which also say whether the extension was heard; not yet tried in a real browser
 - [ ] MV3 extension: take over browser downloads, "Download with AMD" menu. Built (`extensions/browser`) and tested with a stand-in for the browser, like everything below that the extension does by itself; not yet tried in a real browser
-- [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
+- [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15). The settings lead through "Load unpacked", and the packages bring the folder for it; the signed add-on is still to come, so Firefox forgets the extension when it is closed
 - [ ] Link refresh through the browser for expired, session-bound links
 - [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain. The core keeps them and sends each to its own site only, and the window imports a file site by site (both done); the extension's part follows
 - [ ] Opt-in clipboard monitor
