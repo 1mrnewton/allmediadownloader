@@ -262,6 +262,65 @@ async fn two_that_have_a_part_each_give_each_other_the_rest() {
     right.shutdown().await.unwrap();
 }
 
+/// The bytes of the pieces that are on the disk whole and right. This looks at
+/// the files and not at what a core says of them.
+fn on_disk(torrent: &Torrent, folder: &Path) -> u64 {
+    let (mut found, mut right) = (Vec::new(), Vec::new());
+    for (path, content) in &torrent.files {
+        let mut bytes = std::fs::read(folder.join(path)).unwrap_or_default();
+        bytes.truncate(content.len());
+        found.extend(bytes.iter().copied().map(Some));
+        found.resize(right.len() + content.len(), None);
+        right.extend(content.iter().copied().map(Some));
+    }
+    let pieces = found.chunks(PIECE).zip(right.chunks(PIECE));
+    let whole = pieces.filter(|(found, right)| found == right);
+    whole.map(|(found, _)| found.len() as u64).sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_is_closed_in_the_middle_fetches_no_piece_again() {
+    let dir = temp_dir("swap-restart");
+    let tracker = Swarm::new().await;
+    let names = [("a", 900_001), ("b", 65_537), ("c", 1_300_003)];
+    let torrent = Torrent::new("Closed", &names, &[&tracker.link]);
+    let first = tracker.seeder(&dir, &torrent).await;
+    let mut config = torrent_config(&dir.join("second"));
+    config.speed_limit = Some(128 * KIB as u64);
+    let mut id = None;
+    let mut had = 0;
+    // Closed twice while it runs, as an app is that somebody quits. It goes on
+    // by itself when it is opened.
+    for _ in 0..2 {
+        let core = Core::spawn(config.clone()).await.unwrap();
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let request = AddRequest::torrent(torrent.bytes());
+                *id.insert(core.add(request).await.unwrap())
+            }
+        };
+        let more = had + 3 * PIECE as u64;
+        let further = |j: &JobView| j.state == JobState::Downloading && j.downloaded >= more;
+        wait_for(&core, id, "more of it", further).await;
+        core.shutdown().await.unwrap();
+        let now = on_disk(&torrent, &config.download_dir);
+        assert!(now >= more && now < torrent.length(), "{now} after {had}");
+        had = now;
+    }
+    let id = id.unwrap();
+    let before = first.uploaded().await;
+
+    config.speed_limit = None;
+    let core = Core::spawn(config.clone()).await.unwrap();
+    completed(&core, id).await;
+    assert_eq!(torrent.found_in(&config.download_dir), [0, 1, 2]);
+    core.shutdown().await.unwrap();
+    let sent = first.uploaded().await - before;
+    assert_eq!(sent, torrent.length() - had, "with {had} on the disk");
+    first.core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_was_left_out_reaches_the_next_one_when_it_is_taken_later() {
     let dir = temp_dir("swap-later");
