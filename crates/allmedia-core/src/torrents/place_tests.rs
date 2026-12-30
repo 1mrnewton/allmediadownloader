@@ -10,12 +10,15 @@ use allmedia_torrent::{Metainfo, bencode::Item, storage::DiskStorage};
 use super::*;
 use crate::torrents::test_dir::TestDir;
 
-const PIECE: usize = 16 * 1024;
+const BLOCK: usize = 16 * 1024;
+const PIECE: usize = BLOCK;
 static NEVER: AtomicBool = AtomicBool::new(false);
 
 struct Stage {
     dir: TestDir,
     info: Info,
+    /// The length of a piece.
+    piece: usize,
     content: Vec<u8>,
     /// The length of the first file. What is left is the second's, if there
     /// is one.
@@ -35,10 +38,14 @@ enum Stop {
 impl Stage {
     /// One file, or two in a folder, with bytes of which none is zero.
     fn new(name: &str, first: usize, second: usize) -> Self {
+        Self::of(name, PIECE, first, second)
+    }
+
+    fn of(name: &str, piece: usize, first: usize, second: usize) -> Self {
         let content: Vec<u8> = (0..first + second)
             .map(|at| (at * 7 / 5 % 251) as u8 + 1)
             .collect();
-        let hashes = content.chunks(PIECE).map(InfoHash::of);
+        let hashes = content.chunks(piece).map(InfoHash::of);
         let hashes: Vec<u8> = hashes.flat_map(|hash| *hash.as_bytes()).collect();
         let file = |name: &str, length: usize| {
             Item::dict([
@@ -53,7 +60,7 @@ impl Stage {
         let info = Item::dict([
             files,
             ("name", Item::from("t")),
-            ("piece length", Item::from(PIECE as i64)),
+            ("piece length", Item::from(piece as i64)),
             ("pieces", Item::from(hashes)),
         ]);
         let bytes = [&b"d4:info"[..], &info.encode(), b"e"].concat();
@@ -61,6 +68,7 @@ impl Stage {
         Self {
             dir: TestDir::new(name),
             info,
+            piece,
             content,
             first,
         }
@@ -77,6 +85,13 @@ impl Stage {
 
     /// Has these pieces downloaded, and gives what is known afterwards.
     fn run(&self, pieces: &[usize], stop: Stop) -> Past {
+        self.run_into(pieces, &[], stop)
+    }
+
+    /// The same, and these blocks have come of others, each given by its
+    /// piece and its number in that. No state was saved after them, unless
+    /// the end is a clean one.
+    fn run_into(&self, pieces: &[usize], blocks: &[(usize, usize)], stop: Stop) -> Past {
         let proofs = Arc::new(Mutex::new(Proofs::new()));
         let owners = Owners::new([], {
             let proofs = proofs.clone();
@@ -86,19 +101,30 @@ impl Stage {
         });
         let storage = DiskStorage::open_among(&*self.dir, &self.info, Selection::all(), owners);
         let storage = storage.unwrap();
-        let mut saved = Vec::new();
-        for (at, piece) in pieces.iter().enumerate() {
-            let bytes = self.content.chunks(PIECE).nth(*piece).unwrap();
+        let write = |piece: usize, at: usize| {
+            let bytes = self.content.chunks(self.piece).nth(piece).unwrap();
+            let bytes = bytes.chunks(BLOCK).nth(at).unwrap();
             let block = Block {
-                index: *piece as u32,
-                begin: 0,
+                index: piece as u32,
+                begin: (at * BLOCK) as u32,
                 length: bytes.len() as u32,
             };
             storage.write_block(block, bytes).unwrap();
-            assert!(storage.verify(block.index).unwrap());
-            if stop == Stop::Clean || stop == Stop::Killed && at == 0 {
+        };
+        let mut saved = Vec::new();
+        for (at, piece) in pieces.iter().enumerate() {
+            let size = storage.layout().piece_size(*piece as u32).unwrap();
+            (0..(size as usize).div_ceil(BLOCK)).for_each(|at| write(*piece, at));
+            assert!(storage.verify(*piece as u32).unwrap());
+            if stop == Stop::Killed && at == 0 {
                 saved = storage.save_state().unwrap();
             }
+        }
+        for (piece, at) in blocks {
+            write(*piece, *at);
+        }
+        if stop == Stop::Clean {
+            saved = storage.save_state().unwrap();
         }
         drop(storage);
         let proofs = proofs.lock().unwrap().clone();
@@ -220,23 +246,99 @@ fn an_unfinished_file_is_gone_on_with_whatever_ended_the_run() {
 
 #[test]
 fn what_was_written_into_an_unfinished_file_is_the_users() {
-    let stage = Stage::new("place-written", 90_000, 0);
-    let path = stage.path(0);
-    let mut edited = stage.right(0).to_vec();
-    edited[3 * PIECE + 9] ^= 1;
-    for (stop, content) in [
-        (Stop::Clean, &edited[..]),
-        (Stop::Clean, b"mine"),
-        (Stop::Killed, b"mine"),
-    ] {
-        let past = stage.run(&[0, 2, 5], stop);
-        fs::write(&path, content).unwrap();
-        let refused = refused(stage.settle(&past, &now_at(&path)));
-        assert!(refused.contains("there is a file"), "{refused}");
-        assert_eq!(stage.remove(&past, true).as_ref(), Some(&path));
-        assert_eq!(fs::read(&path).unwrap(), content);
-        fs::remove_file(&path).unwrap();
+    // Of one block each, and of four.
+    for (name, piece) in [("place-written", BLOCK), ("place-written-4", 4 * BLOCK)] {
+        let length = 5 * piece + 9_000;
+        let stage = Stage::of(name, piece, length, 0);
+        let path = stage.path(0);
+        // In a piece that is missing, in one that is there and in one that is
+        // on its way.
+        let edited = [3, 0, 1].map(|at| {
+            let mut edited = stage.right(0).to_vec();
+            edited[at * piece + 9] ^= 1;
+            edited
+        });
+        let others = [length, length / 2, 2 * length, 4].map(|length| vec![7; length]);
+        let tagged = [stage.right(0), b"TAG"].concat();
+        let blocks: &[(usize, usize)] = match piece {
+            BLOCK => &[],
+            _ => &[(1, 0), (1, 2), (4, 3)],
+        };
+        for stop in STOPS {
+            for content in edited.iter().chain(&others).chain([&tagged]) {
+                let past = stage.run_into(&[0, 2, 5], blocks, stop);
+                fs::write(&path, content).unwrap();
+                let refused = refused(stage.settle(&past, &now_at(&path)));
+                assert!(refused.contains("there is a file"), "{refused}");
+                assert_eq!(stage.remove(&past, false), None);
+                assert_eq!(stage.remove(&past, true).as_ref(), Some(&path));
+                let length = content.len();
+                assert!(fs::read(&path).unwrap() == *content, "{stop:?} {length}");
+                fs::remove_file(&path).unwrap();
+            }
+        }
     }
+}
+
+#[test]
+fn an_unfinished_file_is_gone_on_with_also_in_the_middle_of_a_piece() {
+    // The second file begins in the last block of piece 1.
+    let first = 8 * BLOCK - 100;
+    let stage = Stage::of("place-on-its-way", 4 * BLOCK, first, 9 * BLOCK);
+    let made = [Origin::Made, Origin::Made];
+    for stop in STOPS {
+        for blocks in [
+            &[(1, 0), (2, 1)][..],
+            &[(1, 0), (1, 1), (1, 2), (3, 0)],
+            &[(1, 3)],
+            &[(1, 3), (1, 1), (4, 0)],
+        ] {
+            for all in [false, true] {
+                let past = stage.run_into(&[0], blocks, stop);
+                let now = stage.settle(&past, &Told::new()).unwrap();
+                for (now, was) in now.iter().zip(&made) {
+                    let is_there = *now != Origin::Unknown;
+                    assert!(!is_there || now == was, "{stop:?} {blocks:?}");
+                }
+                assert_eq!(now[0], Origin::Made);
+                assert_eq!(stage.remove(&past, all), None);
+                assert!(!stage.dir.join("t").exists(), "{stop:?} {blocks:?} {all}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_that_has_come_to_its_end_before_a_crash_is_no_partial_one() {
+    // The last piece was written, and nobody had looked at it yet.
+    let stage = Stage::of("place-all-there", 4 * BLOCK, 7 * BLOCK, 0);
+    let path = stage.path(0);
+    for stop in [Stop::Killed, Stop::KilledEarly] {
+        let past = stage.run_into(&[0], &[(1, 0), (1, 1), (1, 2)], stop);
+        assert_eq!(past.origins.of(0), Origin::Made);
+        assert_eq!(stage.settle(&past, &Told::new()).unwrap(), [Origin::Made]);
+        assert_eq!(stage.remove(&past, false), None);
+        assert_eq!(fs::read(&path).unwrap(), stage.right(0));
+        assert_eq!(stage.remove(&past, true), None);
+        assert!(!path.exists());
+    }
+}
+
+/// The limit that `Removal::run` tells of.
+#[test]
+fn what_is_written_into_a_piece_on_its_way_passes_for_the_torrents() {
+    let stage = Stage::of("place-limit", 4 * BLOCK, 90_000, 0);
+    let path = stage.path(0);
+    let past = stage.run_into(&[], &[(0, 0), (0, 2)], Stop::KilledEarly);
+    let mut content = fs::read(&path).unwrap();
+    content[9] ^= 1;
+    fs::write(&path, &content).unwrap();
+    assert_eq!(stage.settle(&past, &Told::new()).unwrap(), [Origin::Made]);
+    // With all of its blocks there, it is seen.
+    content[BLOCK..2 * BLOCK].fill(7);
+    content.resize(4 * BLOCK, 7);
+    fs::write(&path, &content).unwrap();
+    refused(stage.settle(&past, &Told::new()));
 }
 
 #[test]

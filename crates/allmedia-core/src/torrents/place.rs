@@ -11,7 +11,7 @@ use std::{
 
 use allmedia_torrent::{
     Info, InfoHash,
-    peer::{Bitfield, Block},
+    peer::{BLOCK_SIZE, Bitfield, Block},
     storage::{DiskStorage, Error, Layout, Note, Owner, Owners, Selection, Storage},
 };
 use tracing::warn;
@@ -236,7 +236,8 @@ impl<'a> Sight<'a> {
     }
 
     /// Whether `found` is a file that the torrent has made and not finished,
-    /// with nothing in it from anybody else, as far as that can be told.
+    /// with nothing in it from anybody else, as far as that can be told: see
+    /// [`Rest`].
     fn is_unfinished(&self, file: usize, found: &Metadata) -> Result<bool, Error> {
         let Past { saved, is_last, .. } = self.past;
         if !self.past.proofs.contains_key(&file) {
@@ -245,11 +246,58 @@ impl<'a> Sight<'a> {
         if self.is_other(file, found) {
             return Ok(false);
         }
-        if *is_last && self.changed.is_some() {
-            return Ok(self.is_as_saved(file) || self.storage.still_has(saved, file, self.cancel)?);
+        if self.is_as_saved(file) {
+            return Ok(true);
         }
-        // The torrent has written to it since, so not all can be compared.
-        self.storage.has_some_of(saved, file, self.cancel)
+        if *is_last && self.changed.is_some() {
+            return self.storage.still_has(saved, file, self.cancel);
+        }
+        // The torrent has written to it since.
+        Ok(self.rest(file, found)? != Rest::Theirs)
+    }
+
+    /// Looks at all of a file that the torrent has made, by its proof, and
+    /// that was not finished when the app was cut off.
+    fn rest(&self, file: usize, found: &Metadata) -> Result<Rest, Error> {
+        let layout = self.storage.layout();
+        if found.len() > layout.file_length(file) {
+            return Ok(Rest::Theirs);
+        }
+        let had = self.storage.had(&self.past.saved);
+        let mut rest = Rest::Whole;
+        for piece in layout.pieces_of(file) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            if self.storage.verify(piece)? {
+                continue;
+            }
+            let was_there = had.as_ref().is_some_and(|had| had.get(piece));
+            if was_there
+                || ends_in_a_block(layout, piece, file, found.len())
+                || !self.storage.lacks_a_block(piece)?
+            {
+                return Ok(Rest::Theirs);
+            }
+            rest = Rest::Part;
+        }
+        Ok(rest)
+    }
+
+    /// Whether `found` is a file that the torrent has made and that was never
+    /// complete, as the torrent has left it. `in_part` are those of which the
+    /// saved state says so.
+    fn is_useless(&self, file: usize, found: &Metadata, in_part: &[usize]) -> Result<bool, Error> {
+        if self.is_other(file, found) {
+            return Ok(false);
+        }
+        if self.past.is_last {
+            return Ok(in_part.contains(&file));
+        }
+        if !self.past.proofs.contains_key(&file) {
+            return Ok(false);
+        }
+        Ok(in_part.contains(&file) || self.rest(file, found)? == Rest::Part)
     }
 
     /// Whether `found`, at `path`, is a file that the torrent has finished,
@@ -273,6 +321,39 @@ impl<'a> Sight<'a> {
     fn is_right(&self, file: usize, path: &Path) -> Result<bool, Failure> {
         is_right(path, file, self.info, self.storage, self.cancel)
     }
+}
+
+/// What an unfinished file of the torrent is after a crash. Nobody knows what
+/// was written to it last, so its bytes have to say.
+///
+/// The torrent has only right pieces there, and those that are on their way:
+/// they still lack a block. A block is written at once, so the file never ends
+/// in the middle of one. If a piece is anything else, somebody has written to
+/// the file. So it is if a piece is not right that was there when the state
+/// was saved.
+///
+/// That can be wrong in both directions. What somebody has written into a
+/// piece that lacks a block, or has a block of nothing but zeros, passes for
+/// the torrent's. And a piece that a peer has sent damaged passes for theirs,
+/// if the app was cut off before another peer had sent it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    /// Somebody has written to it.
+    Theirs,
+    /// A piece of it is missing.
+    Part,
+    /// Every piece is there. Only the note of that is not.
+    Whole,
+}
+
+/// Whether a file of this length ends in the middle of a block of `piece`,
+/// and before its own end.
+fn ends_in_a_block(layout: &Layout, piece: u32, file: usize, length: u64) -> bool {
+    let mut spans = layout.spans(piece, 0..u64::MAX);
+    spans.any(|span| {
+        let is_in = span.file == file && span.range.start < length && length < span.range.end;
+        is_in && !(span.at.start + length - span.range.start).is_multiple_of(BLOCK_SIZE.into())
+    })
 }
 
 /// What becomes of a file that the torrent has downloaded, and that somebody
@@ -508,6 +589,15 @@ impl Removal {
     /// complete once, and every other that is not just as the torrent has left
     /// it. If all was to go, the first that stays is the result.
     ///
+    /// A file whose size and time are as they were counts as unchanged. For
+    /// any other its bytes decide, and there is one case in which they can't:
+    /// the app was cut off, the torrent has not run since, and somebody has
+    /// written into the unfinished file itself, but only into pieces that
+    /// lack a block, or have one of nothing but zeros. That is taken for what
+    /// the torrent has left, and goes. An edited copy of a film has no such
+    /// piece, and other content that is longer than two pieces has one that
+    /// is full and not right: both stay.
+    ///
     /// `cancel` ends the reading of files. Those that nothing can be told
     /// about then stay.
     pub(crate) fn run(self, cancel: &AtomicBool) -> Option<PathBuf> {
@@ -559,9 +649,9 @@ impl Removal {
     /// The files to delete, but for the side file.
     fn own(&self, storage: &DiskStorage, cancel: &AtomicBool) -> Result<Vec<usize>, Error> {
         let sight = Sight::new(storage, &self.info, &self.past, cancel)?;
-        let in_part = match self.past.is_last && !self.all {
-            true => storage.left_in_part(&self.past.saved)?,
-            false => Vec::new(),
+        let in_part = match self.all {
+            true => Vec::new(),
+            false => storage.left_in_part(&self.past.saved)?,
         };
         let is_own = |file: &usize| {
             let path = self.info.safe_path(*file).map(|path| self.root.join(path));
@@ -571,7 +661,7 @@ impl Removal {
             };
             match self.past.origins.of(*file) {
                 Origin::Made if self.all => sight.is_unfinished(*file, &found).unwrap_or(false),
-                Origin::Made => in_part.contains(file) && !sight.is_other(*file, &found),
+                Origin::Made => sight.is_useless(*file, &found, &in_part).unwrap_or(false),
                 Origin::Whole if self.all => sight.is_whole(*file, &found, &path).unwrap_or(false),
                 Origin::Whole | Origin::Found | Origin::Unknown => false,
             }
