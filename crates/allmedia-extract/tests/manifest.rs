@@ -584,6 +584,10 @@ fn a_dub_or_a_comment_with_a_variant_of_its_own_is_not_the_default() {
         ]
         .concat()
     };
+    // The same with no default, and the low main track is no variant.
+    let not_all_stated = comments("AUTOSELECT=YES", "AUTOSELECT=YES")
+        .replace("DEFAULT=YES", "DEFAULT=NO")
+        .replace(&alone(64_000, "lo", "lo"), "");
     for (text, sound, video) in [
         (every_default(english, spanish), "out_1", "v360"),
         // The main track doesn't say its language.
@@ -592,6 +596,7 @@ fn a_dub_or_a_comment_with_a_variant_of_its_own_is_not_the_default() {
         (comments("AUTOSELECT=YES", "AUTOSELECT=NO"), "hi", "v1080"),
         // Only their order tells the two apart.
         (comments("AUTOSELECT=YES", "AUTOSELECT=YES"), "hi", "v1080"),
+        (not_all_stated, "hi", "v1080"),
     ] {
         let want = (sound.to_owned(), format!("{video} + {sound}"));
         assert_eq!(defaults(&format!("#EXTM3U\n{text}")), want, "{text}");

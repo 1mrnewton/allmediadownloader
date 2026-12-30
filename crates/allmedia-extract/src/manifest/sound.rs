@@ -270,12 +270,15 @@ fn keep_the_main_of(sounds: &mut [Candidate], places: &[usize], has_nameless: bo
     let is_stated = |sound: &Candidate| sound.format.tbr_kbps.is_some() && stays(sound);
     let is_measured = has_nameless || these().any(is_stated);
     let mut rates = these().filter(is_like_main).map(|s| s.format.tbr_kbps);
-    // Nothing to compare with if one of them doesn't say.
-    let highest = if is_measured {
-        rates.flatten().max()
-    } else {
-        rates.try_fold(0, |most, rate| Some(most.max(rate?)))
-    };
+    let highest = rates
+        .try_fold(0, |most, rate| Some(most.max(rate?)))
+        // One of them doesn't say. Then there is nothing to compare with, or
+        // only the main tracks of the groups that do: a comment that is as
+        // much recommended must not be the measure of itself.
+        .or_else(|| {
+            let mains = these().filter(|s| is_measured && is_like_main(s) && is_a_main(s));
+            mains.filter_map(|sound| sound.format.tbr_kbps).max()
+        });
     let moved: Vec<usize> = places
         .iter()
         .filter(|at| sounds[**at].format.tbr_kbps > highest && !stays(&sounds[**at]))
