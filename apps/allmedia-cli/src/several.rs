@@ -158,7 +158,7 @@ impl<'a, 'f> Several<'a, 'f> {
             return Ok(None);
         }
         let same_headers = note.options.headers == options.headers;
-        let items = items_of(&note.rows, &jobs);
+        let items = items_of(&note.rows, note.count, &jobs);
         // What came of an item that was itself a list belongs together: to
         // get one of its files again, the whole of it has to be chosen again.
         let mut gone = HashSet::new();
@@ -229,12 +229,6 @@ impl<'a, 'f> Several<'a, 'f> {
         if let Err(e) = self.command.dest.check_free() {
             return Ok(Some(self.end(Err(Stop::failed(e)))));
         }
-        // If this run ends before the choice is made, the job for the list
-        // stays in the database. The next run must not take it for an item
-        // that the note names and that has no job any more.
-        if let Err(e) = self.save() {
-            return Ok(Some(self.end(Err(e))));
-        }
         let mut request = self.command.request();
         request.ask = Ask::Always;
         let root = self.session.core.add(request).await?;
@@ -273,6 +267,11 @@ impl<'a, 'f> Several<'a, 'f> {
             return self.refuse(root, why).await;
         }
         self.counted(count).await?;
+        // If this run ends before it can write down which jobs come of the
+        // choice, the next one goes by their places in a list of this length.
+        if let Err(e) = self.save() {
+            return Ok(Some(self.end(Err(e))));
+        }
         let missing = self.missing().unwrap_or_default();
         let choice = Choice::Items {
             items: missing.iter().map(|item| item - 1).collect(),
@@ -288,7 +287,7 @@ impl<'a, 'f> Several<'a, 'f> {
         let known: HashSet<JobId> = self.rows.iter().map(|row| row.job.id).collect();
         let mut jobs = self.session.core.list().await?;
         jobs.retain(|job| job.id != root && !known.contains(&job.id));
-        let items = first_items_of(&missing, count, &jobs);
+        let items = items_of(&[], count, &jobs);
         let new = items.into_iter().zip(jobs);
         self.rows
             .extend(new.filter_map(|(item, job)| Some(Row::new(item?, job))));
@@ -405,7 +404,7 @@ impl<'a, 'f> Several<'a, 'f> {
     async fn sync(&mut self) -> Answer<()> {
         let jobs = self.session.core.list().await?;
         let old: Vec<_> = self.rows.iter().map(|row| (row.item, row.job.id)).collect();
-        let items = items_of(&old, &jobs);
+        let items = items_of(&old, self.count, &jobs);
         let rows = std::mem::take(&mut self.rows).into_iter();
         let mut rows: HashMap<JobId, Row> = rows.map(|row| (row.job.id, row)).collect();
         for (job, item) in jobs.into_iter().zip(items) {
@@ -422,8 +421,8 @@ impl<'a, 'f> Several<'a, 'f> {
             }
         }
         if !self.rows.iter().map(|row| (row.item, row.job.id)).eq(old) {
-            // The next run can do without: it takes what it doesn't know for
-            // a part of the item that was in this place.
+            // The next run can do without: the core tells it of which items
+            // they are.
             let _ = self.save();
         }
         Ok(())
@@ -821,62 +820,26 @@ impl Note {
     }
 }
 
-/// The item of each of `jobs`, which are in the core's order. `known`: what
-/// is known of them so far, in the same order. `None`: it is of no item.
+/// The item of each of `jobs` in the user's list of `count`. `known`: the jobs
+/// whose items are known. `None`: it is of no item, as the job for the list
+/// itself.
 ///
-/// A job that isn't known came in the place of one that is gone: of an item
-/// that is a list itself.
-fn items_of(known: &[(usize, JobId)], jobs: &[JobView]) -> Vec<Option<usize>> {
-    let place = |job: &JobView| known.iter().position(|(_, id)| *id == job.id);
-    let items: Vec<_> = known.iter().map(|(item, _)| *item).collect();
-    fill(&items, jobs, &jobs.iter().map(place).collect::<Vec<_>>())
-}
-
-/// The item of each of `jobs`, which the core has just made of the items
-/// `chosen` from a list of `count`. One of them may have turned out to be a
-/// list by now.
-fn first_items_of(chosen: &[usize], count: usize, jobs: &[JobView]) -> Vec<Option<usize>> {
-    let place = |job: &JobView| {
+/// The core tells at which place of that list a job began, however many lists
+/// further down it is from.
+fn items_of(known: &[(usize, JobId)], count: usize, jobs: &[JobView]) -> Vec<Option<usize>> {
+    let known: HashMap<JobId, usize> = known.iter().map(|(item, id)| (*id, *item)).collect();
+    let item = |job: &JobView| {
+        if let Some(item) = known.get(&job.id) {
+            return Some(*item);
+        }
         let place = job.details.playlist.as_ref()?;
-        let item = place.index + 1;
-        (place.count == count).then_some(())?;
-        chosen.iter().position(|chosen| *chosen == item)
-    };
-    let places = match jobs.len() == chosen.len() {
-        true => vec![None; jobs.len()],
-        false => jobs.iter().map(place).collect(),
-    };
-    fill(chosen, jobs, &places)
-}
-
-/// `places`: which of `items` a job belongs to, where that is known. The jobs
-/// between two of those share what is between them in `items`.
-fn fill(items: &[usize], jobs: &[JobView], places: &[Option<usize>]) -> Vec<Option<usize>> {
-    let mut out = Vec::with_capacity(jobs.len());
-    // The first of the items that nothing has been found for.
-    let mut from = 0;
-    while out.len() < jobs.len() {
-        let at = out.len();
-        if let Some(place) = places[at] {
-            out.push(items.get(place).copied());
-            from = place + 1;
-            continue;
+        match count {
+            // It may have been no list when it was chosen, and be one now.
+            1 => Some(1),
+            _ => Some(place.path.first()? + 1),
         }
-        let rest = &places[at..];
-        let len = rest.iter().take_while(|place| place.is_none()).count();
-        let to = rest.get(len).copied().flatten().unwrap_or(items.len());
-        let open = items.get(from..to).unwrap_or_default();
-        let index = |job: &JobView| job.details.playlist.as_ref().map(|place| place.index);
-        let mut n = 0;
-        for (i, job) in jobs[at..at + len].iter().enumerate() {
-            // One job for each, or the next list begins.
-            if i > 0 && (len == open.len() || index(job) <= index(&jobs[at + i - 1])) {
-                n = (n + 1).min(open.len().saturating_sub(1));
-            }
-            out.push(open.get(n).copied());
-        }
-    }
-    out
+    };
+    jobs.iter().map(item).collect()
 }
 
 #[cfg(test)]
@@ -887,12 +850,17 @@ mod tests {
 
     use super::*;
 
-    /// A job for the item with this index in a list of `count`.
-    fn job(index: usize, count: usize) -> JobView {
-        let mut place = PlaylistPlace::default();
-        (place.index, place.count) = (index, count);
+    /// A job for what is at this place: in the user's list, in the list that
+    /// is there, and so on.
+    fn job(path: &[usize]) -> JobView {
         let mut details = JobDetails::default();
-        details.playlist = Some(place);
+        if let Some(index) = path.last() {
+            let mut place = PlaylistPlace::default();
+            (place.path, place.index) = (path.to_owned(), *index);
+            // Of no use: every list here has as many.
+            place.count = 3;
+            details.playlist = Some(place);
+        }
         JobView {
             id: JobId::new(),
             url: String::new(),
@@ -907,47 +875,36 @@ mod tests {
     }
 
     #[test]
-    fn the_first_jobs_are_the_chosen_items_in_their_order() {
-        let jobs = [job(1, 5), job(3, 5), job(4, 5)];
-        let of = |jobs: &[JobView]| first_items_of(&[2, 4, 5], 5, jobs);
-        assert_eq!(of(&jobs), [Some(2), Some(4), Some(5)]);
-        // The second was a list of three, and that was seen at once.
-        let [first, _, last] = jobs;
-        let jobs = [first, job(0, 3), job(1, 3), job(2, 3), last];
-        assert_eq!(of(&jobs), [Some(2), Some(4), Some(4), Some(4), Some(5)]);
+    fn the_first_jobs_are_the_chosen_items() {
+        let jobs = [job(&[1]), job(&[3]), job(&[4])];
+        assert_eq!(items_of(&[], 5, &jobs), [2, 4, 5].map(Some));
+        // The second was a list, and that was seen at once. It has as many
+        // items as the one it is in.
+        let jobs = [job(&[1, 0]), job(&[1, 1]), job(&[1, 2]), job(&[2])];
+        assert_eq!(items_of(&[], 3, &jobs), [2, 2, 2, 3].map(Some));
     }
 
     #[test]
     fn what_comes_of_an_item_counts_as_that_item() {
-        let jobs: Vec<_> = [(0, 9), (1, 9), (2, 9), (3, 9)]
-            .map(|(i, n)| job(i, n))
-            .into();
-        let known: Vec<_> = [1, 2, 3, 4]
-            .into_iter()
-            .zip(jobs.iter().map(|j| j.id))
-            .collect();
-        assert_eq!(items_of(&known, &jobs), [1, 2, 3, 4].map(Some));
-        let [one, _, _, four] = <[JobView; 4]>::try_from(jobs).unwrap();
-        // Two lists in a row, in the places of the second and the third.
-        let jobs = [
-            one,
-            job(0, 2),
-            job(1, 2),
-            job(0, 3),
-            job(1, 3),
-            job(2, 3),
-            four,
-        ];
-        assert_eq!(items_of(&known, &jobs), [1, 2, 2, 3, 3, 3, 4].map(Some));
-        // One each.
-        let [one, a, _, b, .., four] = jobs;
-        let jobs = [one, a, b, four, job(0, 1)];
-        // The last one came from nowhere, and nobody has asked for it.
+        let jobs = [job(&[0]), job(&[1]), job(&[2])];
+        let known = [(1, jobs[0].id), (2, jobs[1].id), (3, jobs[2].id)];
+        assert_eq!(items_of(&known, 3, &jobs), [1, 2, 3].map(Some));
+        let [one, ..] = jobs;
+        // The job for a list is of no item.
+        let jobs = [one, job(&[]), job(&[1, 2, 0]), job(&[1, 2, 1]), job(&[2])];
         assert_eq!(
-            items_of(&known, &jobs),
-            [Some(1), Some(2), Some(3), Some(4), None]
+            items_of(&known, 3, &jobs),
+            [Some(1), None, Some(2), Some(2), Some(3)]
         );
-        assert_eq!(items_of(&[], &jobs), [None; 5]);
+    }
+
+    #[test]
+    fn what_was_no_list_is_one_item_also_when_it_becomes_one() {
+        let alone = job(&[]);
+        let known = [(1, alone.id)];
+        assert_eq!(items_of(&known, 1, &[alone]), [Some(1)]);
+        let jobs = [job(&[0]), job(&[1]), job(&[])];
+        assert_eq!(items_of(&known, 1, &jobs), [Some(1), Some(1), None]);
     }
 
     #[test]

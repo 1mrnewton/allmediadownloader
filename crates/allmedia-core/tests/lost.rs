@@ -8,8 +8,8 @@ mod support;
 use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, DiskProblem, FailureFacts, FailureKind,
-    JobId, JobState, JobView,
+    AddRequest, Core, CoreConfig, CoreHandle, DiskProblem, FailureFacts, FailureKind, JobId,
+    JobState, JobView,
 };
 use allmedia_extract::ExtractError;
 use allmedia_testkit::{Server, ServerConfig, serve};
@@ -513,6 +513,8 @@ async fn a_real_disk_that_is_pulled_out_leaves_no_holes() {
         process::{Command, Stdio},
         time::Duration,
     };
+
+    use allmedia_core::CoreEvent;
 
     const LEN: usize = 24 * 1024 * KIB;
     const HELD: u64 = 6 * 1024 * KIB as u64;

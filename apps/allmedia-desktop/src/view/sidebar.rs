@@ -110,7 +110,8 @@ impl MainView {
         // Two counts carry colour: they are the two answers people look for.
         let (count_text, count_color) = match filter {
             Filter::Active => (TEXT_SM_STRONG, t.accent_text),
-            Filter::NeedsAttention => (TEXT_SM_STRONG, t.state_failed),
+            Filter::NeedsAttention if counts.failed > 0 => (TEXT_SM_STRONG, t.state_failed),
+            Filter::NeedsAttention => (TEXT_SM_STRONG, t.state_warning),
             _ if selected => (TEXT_SM, t.text_secondary),
             _ => (TEXT_SM, t.text_tertiary),
         };

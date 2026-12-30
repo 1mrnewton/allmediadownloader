@@ -638,13 +638,20 @@ async fn a_finish_that_could_not_read_a_part_keeps_all_of_them() {
     s.core.shutdown().await.unwrap();
 }
 
+/// A whole video with a name that Cutlass does not copy.
+fn dolby() -> Vec<u8> {
+    let mut video = fixture("hevc.mp4");
+    let entry = video.windows(4).position(|name| name == b"hvc1").unwrap();
+    video[entry..entry + 4].copy_from_slice(b"dvh1");
+    video
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn parts_that_only_cannot_be_copied_are_kept() {
-    // Its video is stored turned on its side.
-    let s = Setup::new("parts-turned", |_| {}).await;
+    // Its video is Dolby Vision.
+    let s = Setup::new("parts-dolby", |_| {}).await;
     s.offer_pair(200 * KIB);
-    s.server
-        .add_body(VIDEO, fixture("rotated.mp4"), "\"turned\"");
+    s.server.add_body(VIDEO, dolby(), "\"dolby\"");
     let id = s.add().await;
     expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
     assert_eq!(s.files(), [format!(".amd-{id}")]);
@@ -693,9 +700,8 @@ async fn a_wrong_guess_is_put_right_with_the_real_ffmpeg() {
         assert_eq!((made.video.len(), made.sound.len()), (1, 1), "{codec}");
         s.core.remove(id, true).await.unwrap();
     }
-    // The picture turned on its side.
-    s.server
-        .add_body(VIDEO, fixture("rotated.mp4"), "\"turned\"");
+    // The picture is Dolby Vision, by its name.
+    s.server.add_body(VIDEO, dolby(), "\"dolby\"");
     let id = s.add().await;
     s.completes(id).await;
     s.core.shutdown().await.unwrap();
@@ -1013,10 +1019,10 @@ async fn a_part_one_backend_calls_damaged_is_left_to_the_next() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_only_ffmpeg_can_join_is_passed_over_without_it() {
-    let s = Setup::new("parts-vp9", |_| {}).await;
+    let s = Setup::new("parts-theora", |_| {}).await;
     s.offer_pair(20 * KIB);
-    let webm = |mut format: Format, codec: &str| {
-        format.ext = "webm".into();
+    let ogg = |mut format: Format, codec: &str| {
+        format.ext = "ogg".into();
         if format.vcodec.is_some() {
             format.vcodec = Some(codec.into());
         } else {
@@ -1024,20 +1030,20 @@ async fn what_only_ffmpeg_can_join_is_passed_over_without_it() {
         }
         format
     };
-    let vp9 = webm(h264("vp9", 2160, s.server.url_for("/v.webm")), "vp9");
-    let opus = webm(aac("opus", s.server.url_for("/a.webm")), "opus");
+    let theora = ogg(h264("theora", 2160, s.server.url_for("/v.ogg")), "theora");
+    let vorbis = ogg(aac("vorbis", s.server.url_for("/a.ogg")), "vorbis");
     let mut offered = s.formats.lock().unwrap().clone();
-    offered.extend([vp9.clone(), opus.clone()]);
+    offered.extend([theora.clone(), vorbis.clone()]);
     s.offer(offered);
     let id = s.add().await;
     let done = s.is_all_there_is(id, &joined()).await;
     assert_eq!(done.details.format.as_deref(), Some("1080p mp4"));
 
-    s.offer(vec![vp9, opus]);
+    s.offer(vec![theora, vorbis]);
     let id = s.add().await;
     let reason = expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
     assert!(reason.contains("ffmpeg"), "{reason}");
-    assert_eq!(s.requests_to("/v.webm") + s.requests_to("/a.webm"), 0);
+    assert_eq!(s.requests_to("/v.ogg") + s.requests_to("/a.ogg"), 0);
     s.core.shutdown().await.unwrap();
 }
 

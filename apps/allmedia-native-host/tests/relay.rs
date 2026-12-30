@@ -13,8 +13,8 @@ use std::{
 };
 
 use allmedia_ipc::{
-    Claim, Client, Endpoint, Event, Header, Link, Listener, MAX_FILE_NAME, MAX_TITLE, Reply,
-    Request, claim,
+    Browser, Claim, Client, Endpoint, Event, Extension, Header, Link, LinkKind, Listener,
+    MAX_FILE_NAME, MAX_TITLE, Reply, Request, claim,
 };
 use serde_json::{Value, json};
 use support::{Folder, Host, LIMIT, add, assert_failed};
@@ -109,28 +109,41 @@ fn accept_all(mut listener: Listener) -> mpsc::UnboundedReceiver<Request> {
     requests
 }
 
-/// What the extension writes, letter for letter: for a stream and a file that
-/// were caught, a download of the browser, a link from the menu, and a
-/// download that the browser has no name for yet. The app's tests take the
+/// What the extension writes, letter for letter, for a link of each kind. Its
+/// own code writes the file (`bun run messages` in `extensions/browser`), and
+/// one of its tests fails when the file is behind. The app's tests take the
 /// same links on, into its core.
 const FROM_EXTENSION: &str = include_str!("from-extension.json");
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_extension_writes_arrives_as_it_is() {
     let folder = Folder::new();
-    let mut requests = accept_all(folder.listen().await);
+    let mut listener = folder.listen().await;
     let mut host = Host::start(&folder);
     let messages: Vec<Value> = serde_json::from_str(FROM_EXTENSION).unwrap();
-    assert_eq!(messages.len(), 5);
+    let mut kinds = Vec::new();
     for message in messages {
-        assert_eq!(host.ask(&message), json!({"id": message["id"], "ok": true}));
-        let Some(Request::Add { links }) = requests.recv().await else {
+        host.send(&message);
+        let Some(Event::Heard(from)) = listener.next().await else {
+            panic!("it does not say who sent it");
+        };
+        let sent = &message["from"];
+        assert_eq!(sent["browser"], from.browser().name());
+        assert_eq!(sent["version"], from.version());
+        let Some(Event::Request {
+            request: Request::Add { links },
+            answer,
+        }) = listener.next().await
+        else {
             panic!("no links");
         };
+        answer.accept();
+        assert_eq!(host.answer(), json!({"id": message["id"], "ok": true}));
         let fields = |link: &Link| {
             let header = |h: &Header| json!({"name": h.name, "value": h.value});
             json!({
                 "url": link.url,
+                "kind": link.kind,
                 "page_url": link.page_url,
                 "page_title": link.page_title,
                 "file_name": link.file_name,
@@ -144,8 +157,146 @@ async fn what_the_extension_writes_arrives_as_it_is() {
             sent.entry(name).or_insert(Value::Null);
         }
         assert_eq!(json!(links.iter().map(fields).collect::<Vec<_>>()), sent);
+        kinds.extend(links.iter().map(|link| link.kind.unwrap()));
+    }
+    for kind in [LinkKind::Caught, LinkKind::Chosen, LinkKind::Download] {
+        assert!(kinds.contains(&kind), "none is {kind:?}");
     }
     assert_eq!(host.finish(), "");
+}
+
+/// Messages as the first builds of the extension wrote them, and of ones that
+/// say what this program does not know.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_said_or_not_understood_costs_nothing() {
+    let folder = Folder::new();
+    let mut listener = folder.listen().await;
+    let mut host = Host::start(&folder);
+    let long = format!(
+        r#","from":{{"browser":"edge","version":"{}"}}"#,
+        "1".repeat(33)
+    );
+    let edge = Extension::new(Browser::Edge, "0.1.0");
+    for (kind, from, expected, sender) in [
+        ("", "", None, None),
+        (r#","kind":"dreamt""#, "", None, None),
+        (r#","kind":["caught"]"#, r#","from":"edge""#, None, None),
+        (r#","kind":null"#, r#","from":null"#, None, None),
+        (
+            r#","kind":"chosen""#,
+            r#","from":{"browser":"mosaic","version":"1"}"#,
+            Some(LinkKind::Chosen),
+            None,
+        ),
+        (r#","kind":"caught""#, &long, Some(LinkKind::Caught), None),
+        (
+            r#","kind":7"#,
+            r#","from":{"browser":"edge","version":"0.1.0","new":1}"#,
+            None,
+            edge,
+        ),
+    ] {
+        host.send_text(&format!(
+            r#"{{"v":1,"id":3,"type":"add","links":[{{"url":"https://a.example/f"{kind}}}]{from}}}"#
+        ));
+        let mut heard = None;
+        let links = loop {
+            match listener.next().await {
+                Some(Event::Heard(from)) => heard = Some(from),
+                Some(Event::Request {
+                    request: Request::Add { links },
+                    answer,
+                }) => {
+                    answer.accept();
+                    break links;
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(host.answer(), json!({"id": 3, "ok": true}), "{kind}{from}");
+        let mut link = Link::new("https://a.example/f");
+        link.kind = expected;
+        assert_eq!(links, [link], "{kind}");
+        assert_eq!(heard, sender, "{from}");
+        // The same goes for the messages without links.
+        for (message, answer) in [
+            (r#"{"v":1,"id":4,"type":"ping""#, pong(4, true)),
+            (
+                r#"{"v":1,"id":4,"type":"show""#,
+                json!({"id": 4, "ok": true}),
+            ),
+        ] {
+            host.send_text(&format!("{message}{from}}}"));
+            let mut heard = None;
+            while heard.is_none() && sender.is_some() || message.contains("show") {
+                match listener.next().await {
+                    Some(Event::Heard(from)) => heard = Some(from),
+                    Some(Event::Request { answer, .. }) => {
+                        answer.accept();
+                        break;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(heard, sender, "{message}{from}");
+            assert_eq!(host.answer(), answer, "{message}{from}");
+        }
+    }
+    assert_eq!(host.finish(), "");
+}
+
+/// The app has taken the others, so sending all of them again would add those
+/// twice. The extension has to hear which one is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_links_that_were_left_out_are_in_the_answer() {
+    let folder = Folder::new();
+    let mut listener = folder.listen().await;
+    let app = tokio::spawn(async move {
+        let mut got = Vec::new();
+        for refused in [vec![], vec![(0, "Magnet links can’t be downloaded yet.")]] {
+            let Some(Event::Request {
+                request: Request::Add { links },
+                answer,
+            }) = listener.next().await
+            else {
+                panic!("no links");
+            };
+            got.push(links.into_iter().map(|link| link.url).collect::<Vec<_>>());
+            answer.accept_without(refused);
+        }
+        (listener, got)
+    });
+    let mut host = Host::start(&folder);
+    let add = |id: i64, urls: [&str; 3]| {
+        let links = urls.map(|url| json!({"url": url, "kind": "download"}));
+        json!({"v": 1, "id": id, "type": "add", "links": links})
+    };
+    // One that never reaches the app, and one that the app does not take.
+    let broken = "https://a.example/s3cr3t\n";
+    let answer = host.ask(&add(
+        1,
+        ["https://a.example/1", broken, "https://a.example/3"],
+    ));
+    let left_out = json!([{"number": 2, "message": "a link is not valid"}]);
+    assert_eq!(answer, json!({"id": 1, "ok": true, "left_out": left_out}));
+    let magnet = "magnet:?xt=urn:btih:s3cr3t";
+    let answer = host.ask(&add(2, [broken, magnet, "https://a.example/3"]));
+    let left_out = json!([
+        {"number": 1, "message": "a link is not valid"},
+        {"number": 2, "message": "Magnet links can’t be downloaded yet."},
+    ]);
+    assert_eq!(answer, json!({"id": 2, "ok": true, "left_out": left_out}));
+    let (listener, got) = app.await.unwrap();
+    listener.close().await;
+    assert_eq!(
+        got,
+        [
+            ["https://a.example/1", "https://a.example/3"],
+            [magnet, "https://a.example/3"]
+        ]
+    );
+    // The log says how many, and nothing about them.
+    assert_eq!(host.finish().lines().count(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

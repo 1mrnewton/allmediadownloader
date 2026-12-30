@@ -226,11 +226,16 @@ fn section(
     let time = |seconds: f64| Duration::try_from_secs_f64(seconds).ok();
     let mut duration = seconds.and_then(time).or(known).unwrap_or_default();
     let mut last = last.and_then(time).unwrap_or_default();
+    let before_last = duration.saturating_sub(last);
+    // Some may lie past the end of the period, and those don't play.
+    let start = |segment: Option<&Segment>| segment.and_then(|segment| segment.start);
+    let goes_past = (start(segments.first()).zip(start(segments.last())))
+        .zip(period)
+        .is_some_and(|((first, last), end)| first < end && end <= last);
     // One duration for all segments is as a rule too long for the last one:
     // it ends where the period does.
-    let before_last = duration.saturating_sub(last);
     if let Some(known) = known
-        && before_last < known
+        && (goes_past || before_last < known)
         && known < duration
     {
         duration = known;
@@ -402,6 +407,10 @@ pub(super) fn layout(
             first: start,
             start: section.start,
             shift: section.start.map(|start| start - section.offset),
+            end: section
+                .start
+                .zip(section.seconds())
+                .map(|(at, more)| at + more),
         });
         duration = duration.saturating_add(section.duration);
         for (segment, index) in section.segments.into_iter().zip(start..) {

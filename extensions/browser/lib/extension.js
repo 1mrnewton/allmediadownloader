@@ -18,9 +18,9 @@ const REQUESTS = { ...WEB, types: ["media", "xmlhttprequest", "object", "main_fr
 const MAX_EARLY = 10;
 const CAUGHT_TYPES = new Set(["media", "xmlhttprequest", "object"]);
 
-export function start(api) {
+export function start(api, navigator) {
   const book = new HeaderBook();
-  const host = new Host(api);
+  const host = new Host(api, navigator);
   const settings = new Settings(api);
   const store = new Store(api);
   const sender = new Sender({ api, host, store, settings, book, changed });
@@ -167,6 +167,12 @@ export function start(api) {
     // Not in line with the tabs: the app may take its time to start.
     Promise.all([settings.ready, store.ready]).then(() => sender.download(item));
   });
+
+  // Whenever the browser starts, and when the extension is new in it, the app
+  // hears that it is there. The popup does the same. A ping starts no app.
+  const greet = () => void host.ping();
+  api.runtime.onStartup.addListener(greet);
+  api.runtime.onInstalled.addListener(greet);
 
   // The menu
 

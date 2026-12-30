@@ -5,7 +5,8 @@ mod support;
 use std::time::Duration;
 
 use allmedia_ipc::{
-    Client, Error, Event, Header, LeftOut, Link, Problem, Reason, Refusal, Reply, Request,
+    Browser, Client, Error, Event, Extension, Header, LeftOut, Link, LinkKind, MAX_CLIENTS,
+    Problem, Reason, Refusal, Reply, Request,
 };
 use support::{Folder, LIMIT, accept_all, primary, secondary, send};
 
@@ -20,6 +21,7 @@ async fn the_second_one_hands_its_links_to_the_first() {
     link.page_title = Some("A \"title\"\nwith ünusual text".into());
     link.headers = vec![Header::new("Referer", "https://page.example/")];
     link.file_name = Some("v.mp4".into());
+    link.kind = Some(LinkKind::Chosen);
     let request = Request::Add {
         links: vec![link, Link::new("magnet:?xt=urn:btih:a")],
     };
@@ -33,6 +35,69 @@ async fn the_second_one_hands_its_links_to_the_first() {
     };
     let (received, reply) = tokio::join!(app, send(&client, &request));
     assert_eq!(received, request);
+    assert_eq!(reply, Reply::Accepted);
+}
+
+#[tokio::test]
+async fn the_app_hears_which_extension_sent_a_request() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+    let edge = Extension::new(Browser::Edge, "0.1.0").unwrap();
+    let firefox = Extension::new(Browser::Firefox, "0.2").unwrap();
+    // The app is busy, and a ping is answered all the same.
+    for from in [&edge, &firefox] {
+        let reply = client.send_from(Some(from), &Request::Ping, LIMIT).await;
+        assert_eq!(reply.unwrap(), Reply::Accepted);
+    }
+    for expected in [&edge, &firefox] {
+        match listener.next().await {
+            Some(Event::Heard(from)) => assert_eq!(&from, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+    let app = async {
+        let Some(Event::Heard(from)) = listener.next().await else {
+            panic!("nobody is named");
+        };
+        let Some(Event::Request { request, answer }) = listener.next().await else {
+            panic!("no request came");
+        };
+        assert!(answer.accept());
+        (from, request)
+    };
+    let request = Request::add(["a"]);
+    let (received, reply) = tokio::join!(app, client.send_from(Some(&edge), &request, LIMIT));
+    assert_eq!(received, (edge, request));
+    assert_eq!(reply.unwrap(), Reply::Accepted);
+}
+
+#[tokio::test]
+async fn an_app_that_takes_no_note_of_pings_does_not_hold_them_up() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+    let from = Extension::new(Browser::Chrome, "0.1.0").unwrap();
+    for _ in 0..MAX_CLIENTS + 5 {
+        let reply = client.send_from(Some(&from), &Request::Ping, LIMIT).await;
+        assert_eq!(reply.unwrap(), Reply::Accepted);
+    }
+    // Those that found no room are gone, and a request still arrives.
+    let app = async {
+        let mut heard = 0;
+        loop {
+            match listener.next().await {
+                Some(Event::Heard(_)) => heard += 1,
+                Some(Event::Request { answer, .. }) => {
+                    assert!(answer.accept());
+                    return heard;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let (heard, reply) = tokio::join!(app, send(&client, &Request::Show));
+    assert_eq!(heard, MAX_CLIENTS);
     assert_eq!(reply, Reply::Accepted);
 }
 

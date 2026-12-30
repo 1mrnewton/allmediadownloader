@@ -86,6 +86,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.idna]
 opt-level = 3
+# Decoding and encoding sound.
+[profile.dev.package.cutlass-aac]
+opt-level = 3
+[profile.dev.package.cutlass-mp3]
+opt-level = 3
 
 # The same for crates of ours, with every check of a debug build.
 [profile.dev.package.allmedia-torrent]

@@ -25,6 +25,7 @@ actions!(
         // The link field.
         FocusLink,
         AddFromClipboard,
+        OpenTorrentFile,
         LeaveLinkField,
         FocusList,
         // The list.
@@ -46,6 +47,7 @@ actions!(
         CopyDetails,
         DeleteFiles,
         ChooseQuality,
+        ImportCookies,
         OpenRowMenu,
         TogglePauseAll,
         // The details pane.
@@ -154,6 +156,7 @@ fn bindings() -> Vec<KeyBinding> {
     let mut all = vec![
         KeyBinding::new("secondary-l", FocusLink, window),
         KeyBinding::new("secondary-shift-v", AddFromClipboard, window),
+        KeyBinding::new("secondary-o", OpenTorrentFile, window),
         // The field has its own binding for this; here it is for a link
         // pasted while the list has the focus.
         KeyBinding::new("secondary-v", input::Paste, window),
@@ -239,7 +242,8 @@ impl<E: InteractiveElement> TabPlaceExt for E {}
 impl MainView {
     /// What works anywhere in the window. While a menu or a dialog has the
     /// keyboard, only what is about the window itself is left: the menu bar
-    /// of the system can still be reached with the mouse.
+    /// of the system can still be reached with the mouse. Files can be dropped
+    /// then too: they wait their turn, as links do that come from outside.
     pub(super) fn window_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
         // Closing the window quits, after saving, until there is a tray to
         // stay in.
@@ -250,10 +254,12 @@ impl MainView {
             .on_action(|_: &MinimiseWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen());
+        let root = Self::takes_files(root, cx);
         if self.row_menu.is_some()
             || self.asking.is_some()
             || self.crashed.is_some()
             || self.choosing.is_open()
+            || self.asks_for_cookies(cx)
         {
             return root;
         }
@@ -266,6 +272,9 @@ impl MainView {
         }))
         .on_action(cx.listener(|this, _: &AddFromClipboard, _, cx| {
             this.add_from_clipboard(cx);
+        }))
+        .on_action(cx.listener(|this, _: &OpenTorrentFile, _, cx| {
+            this.open_torrent_files(cx);
         }))
         // The field takes this itself while it has the focus.
         .on_action(cx.listener(|this, paste: &input::Paste, window, cx| {
@@ -316,6 +325,9 @@ impl MainView {
         })
         .when(allows(Command::ChooseQuality), |root| {
             root.on_action(runs::<ChooseQuality>(Command::ChooseQuality, cx))
+        })
+        .when(allows(Command::ImportCookies), |root| {
+            root.on_action(runs::<ImportCookies>(Command::ImportCookies, cx))
         })
     }
 
@@ -415,6 +427,28 @@ impl MainView {
         {
             self.keyboard_on(id, gpui::ScrollStrategy::Center, cx);
         }
+    }
+
+    /// Selects this row, and nothing else, and brings it into view, whatever
+    /// the filter was. The keyboard goes there.
+    pub(super) fn show_row(
+        &mut self,
+        id: allmedia_core::JobId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.order().contains(&id) {
+            self.set_filter(Filter::All, cx);
+        }
+        let Some(at) = self.order().iter().position(|&other| other == id) else {
+            let gone = allmedia_core::CoreError::NoSuchJob(id);
+            self.complain(super::error_text(&gone), cx);
+            return;
+        };
+        self.selection.select(id);
+        window.focus(&self.list_focus);
+        self.scroll_to(at, gpui::ScrollStrategy::Center, cx);
+        cx.notify();
     }
 
     fn step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {

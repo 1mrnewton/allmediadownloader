@@ -87,7 +87,11 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.asking.is_some() || self.crashed.is_some() || self.choosing.is_open() {
+        if self.asking.is_some()
+            || self.crashed.is_some()
+            || self.choosing.is_open()
+            || self.asks_for_cookies(cx)
+        {
             return;
         }
         if !self.selection.contains(id) {

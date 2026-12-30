@@ -19,6 +19,7 @@ use super::{
     commands::Command,
     keys::{self, LeaveDetails, TabPlace, TabPlaceExt},
     model::{Row, State},
+    needs::Surroundings,
     row::bar_range,
 };
 use crate::{
@@ -194,7 +195,7 @@ impl MainView {
             DetailsEvent::CopyLog => self.copy_log(&selected, cx),
             // The pane keeps both.
             DetailsEvent::TabChanged(_) | DetailsEvent::HeightChanged(_) => {}
-            // The core has no download with files to choose from yet.
+            // The tabs of a torrent are still to come.
             DetailsEvent::TickFile { .. } => {}
         }
     }
@@ -234,7 +235,7 @@ impl MainView {
         match rows[..] {
             [] => Details::Nothing,
             [row] => {
-                let mut download = download_of(row, &self.folder_name);
+                let mut download = download_of(row, &self.surroundings());
                 download.speeds.limit = self.list.speed_limit();
                 Details::One(Box::new(download))
             }
@@ -244,8 +245,8 @@ impl MainView {
 }
 
 /// What the window knows of a download. The core says nothing of the files of
-/// a list: each is a download of its own. `folder` is that of new downloads.
-fn download_of(row: &Row, folder: &str) -> Download {
+/// a list: each is a download of its own.
+fn download_of(row: &Row, around: &Surroundings) -> Download {
     let (job, details) = (&row.job, &row.job.details);
     let ranges = row.ranges().map(|(ranges, _)| {
         let on_disk = ranges.iter().map(bar_range).map(|range| DiskRange {
@@ -264,7 +265,7 @@ fn download_of(row: &Row, folder: &str) -> Download {
         id: job.id.as_uuid().as_u128(),
         name: row.name().into_owned().into(),
         state: shown(row.state()),
-        message: row.failure_message(folder).map(Into::into),
+        message: row.failure_message(around).map(Into::into),
         connections: row.connections.into(),
         done: job.downloaded,
         total: job.total,
@@ -293,12 +294,19 @@ fn shown(state: State) -> Shown {
     match state {
         State::Queued => Shown::Queued,
         State::FindingMedia => Shown::FindingMedia,
-        State::ChooseQuality => Shown::Choosing,
+        State::GettingDetails => Shown::GettingDetails,
+        State::ChooseQuality | State::ChooseFiles => Shown::Choosing,
+        State::Checking => Shown::Checking,
+        State::Seeding => Shown::Seeding,
         State::Downloading => Shown::Downloading,
         State::Paused => Shown::Paused,
         State::Finishing => Shown::Finishing,
         State::Done => Shown::Done,
         State::Failed => Shown::Failed,
+        State::Scheduled => Shown::Scheduled,
+        State::NeedsFfmpeg => Shown::NeedsFfmpeg,
+        State::NoNetwork => Shown::NoNetwork,
+        State::DiskFull => Shown::DiskFull,
     }
 }
 

@@ -4,6 +4,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod assets;
+mod browsers;
+mod clipboard;
+mod cookies;
 mod crash;
 mod details;
 mod fonts;
@@ -34,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{Core, CoreConfig, CoreHandle, Settings};
+use allmedia_core::{Core, CoreConfig, CoreHandle, LiveFixes, Settings};
 use allmedia_ipc::{Endpoint, Link};
 use allmedia_log::crash::Report;
 use gpui::{
@@ -45,6 +48,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::{
+    cookies::Cookies,
     crash::Watch,
     instance::{Claimed, Place, WindowTask},
     paths::Paths,
@@ -88,6 +92,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             cx.set_global(title_bar::SystemLook::new());
+            cx.set_global(clipboard::Clipboard::of_system());
             start.open(&paths, cx);
         });
 }
@@ -202,10 +207,7 @@ impl Started {
 fn start_core(paths: &Paths) -> Result<CoreHandle, Failure> {
     let until = Instant::now() + LIST_WAIT;
     loop {
-        let mut config = CoreConfig::new(&paths.downloads.system);
-        config.save_to.clone_from(&paths.downloads.given);
-        config.database = Some(paths.data.join("downloads.sqlite3"));
-        match Core::start(config) {
+        match Core::start(core_config(paths)) {
             Err(e) if e.is_in_use() && Instant::now() < until => {
                 thread::sleep(Duration::from_millis(50));
             }
@@ -217,6 +219,14 @@ fn start_core(paths: &Paths) -> Result<CoreHandle, Failure> {
             }
         }
     }
+}
+
+fn core_config(paths: &Paths) -> CoreConfig {
+    let mut config = CoreConfig::new(&paths.downloads.system);
+    config.save_to.clone_from(&paths.downloads.given);
+    config.database = Some(paths.data.join("downloads.sqlite3"));
+    config.live_fixes = LiveFixes::built_in(&paths.data);
+    config
 }
 
 /// Opens the main window, adds the links the app was started with, and
@@ -266,8 +276,10 @@ fn open_main(
         app_id: Some(APP_ID.into()),
         ..Default::default()
     };
+    // Both windows show them, and either can change them.
+    let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
     let opened = cx.open_window(options, {
-        let core = core.clone();
+        let (core, cookies) = (core.clone(), cookies.clone());
         let downloads = paths.downloads.clone();
         move |window, cx| {
             settings_window::follow_appearance(window, cx);
@@ -276,7 +288,7 @@ fn open_main(
                 quit(last_save.clone(), cx);
                 false
             });
-            cx.new(|cx| MainView::new(core, font, downloads, window, cx))
+            cx.new(|cx| MainView::new(core, font, downloads, cookies, window, cx))
         }
     });
     let window = match opened {
@@ -289,6 +301,7 @@ fn open_main(
     };
     let setup = settings_window::Setup {
         core: core.clone(),
+        cookies,
         font,
         data: paths.data.clone(),
         downloads: paths.downloads.clone(),
@@ -394,4 +407,64 @@ fn quit(last_save: Arc<LastSave>, cx: &mut App) {
             .detach();
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_core::{LiveSources, PublicKey};
+    use allmedia_testkit::{ServerConfig, serve};
+    use tokio::runtime::Runtime;
+
+    use super::*;
+    use crate::{
+        quit::wait_for,
+        testing::{Folders, PATIENCE, wait_until},
+    };
+
+    /// The whole difference between the app now and with a key and an address
+    /// built in.
+    #[test]
+    fn live_fixes_are_fetched_as_soon_as_there_is_a_key() {
+        const FILES: [&str; 2] = ["/patches.signed", "/scripts.signed"];
+        // The public key of the first test in RFC 8032: nobody's.
+        let key: PublicKey = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            .parse()
+            .unwrap();
+        let server_runtime = Runtime::new().unwrap();
+        let server = server_runtime.block_on(serve(ServerConfig::new(1)));
+        let sources = || LiveSources {
+            patches: Some(server.url_for(FILES[0])),
+            scripts: Some(server.url_for(FILES[1])),
+        };
+        let asked = || FILES.map(|file| server.state.requests_to(file).len());
+        let folders = Folders::new("live");
+        let paths = folders.0.paths();
+        let stop = |core: &CoreHandle| {
+            wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
+        };
+
+        let folder = paths.data.join("live-fixes");
+        for keys in [None, Some(Vec::new())] {
+            let start = || start_core(&paths).unwrap();
+            let core = match keys {
+                Some(keys) => LiveFixes::with_stand_in(keys, sources(), start),
+                None => start(),
+            };
+            wait_for(core.inspect(server.url().as_str()), PATIENCE)
+                .unwrap()
+                .unwrap();
+            stop(&core);
+            assert_eq!(asked(), [0, 0], "there is no key");
+            assert!(!folder.exists());
+        }
+
+        let config = LiveFixes::with_stand_in(vec![key], sources(), || core_config(&paths));
+        let live = config.live_fixes.expect("it is switched on");
+        assert_eq!(live.folder, folder);
+        let core = LiveFixes::with_stand_in(vec![key], sources(), || start_core(&paths).unwrap());
+        wait_until("both looks", || core.live_fixes().looked_at.is_some());
+        stop(&core);
+        assert_eq!(asked(), [1, 1]);
+        assert!(folder.is_dir());
+    }
 }

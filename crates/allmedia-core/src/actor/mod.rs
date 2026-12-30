@@ -75,6 +75,7 @@ mod timetable;
 #[path = "../torrents/actor.rs"]
 mod torrents;
 
+pub(crate) use jobs::parse_link;
 pub(crate) use save::Tried;
 
 use std::{

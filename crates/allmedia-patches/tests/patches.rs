@@ -4,11 +4,17 @@
 
 mod support;
 
-use std::{env, fs, process::Command, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    process::Command,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use allmedia_extract::ExtractCx;
 use allmedia_net::Url;
-use allmedia_patches::{Error, Patches, Refresh, Refusal};
+use allmedia_patches::{Error, Look, Patches, Refresh, Refusal};
 use allmedia_signed::{Kind, MAX_LEN};
 use support::{Answer, Folder, Site, config, doc_id, sign, signed, start, test_key};
 use tokio::sync::Barrier;
@@ -129,9 +135,9 @@ async fn whatever_goes_wrong_leaves_the_values_and_the_cache_alone() {
             matches!(e, Error::Refused(Refusal::NotSigned))
         }),
         (
-            "404",
-            Answer::Status("404 Not Found"),
-            |e| matches!(e, Error::Net(e) if e.status().is_some_and(|s| s == 404)),
+            "403",
+            Answer::Status("403 Forbidden"),
+            |e| matches!(e, Error::Net(e) if e.status().is_some_and(|s| s == 403)),
         ),
         (
             "503",
@@ -179,6 +185,29 @@ async fn whatever_goes_wrong_leaves_the_values_and_the_cache_alone() {
     site.publishes(&new);
     assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
     assert_eq!(doc_id(&patches), "six");
+}
+
+/// Of the two kinds of files, there may be only one.
+#[tokio::test]
+async fn a_file_that_is_not_there_is_no_error() {
+    let (key, folder) = (test_key(), Folder::new("not-there"));
+    let site = Site::new(Answer::Status("404 Not Found")).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    assert_eq!(patches.refresh().await.unwrap(), Refresh::NotPublished);
+    assert!(!folder.0.exists());
+
+    site.answers(Answer::File(signed(&key, 1, "one"), Some("\"v1\"")));
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    let before = folder.content();
+    for gone in ["404 Not Found", "410 Gone"] {
+        site.answers(Answer::Status(gone));
+        assert_eq!(patches.refresh().await.unwrap(), Refresh::NotPublished);
+        assert_eq!(doc_id(&patches), "one", "{gone}");
+        assert_eq!(folder.content(), before, "{gone}");
+    }
+    let restarted = start(&nowhere(), &folder, &[&key]);
+    restarted.load_cached().unwrap();
+    assert_eq!(doc_id(&restarted), "one");
 }
 
 #[tokio::test]
@@ -484,6 +513,93 @@ async fn refreshes_at_the_same_time_take_turns() {
     assert_eq!(names, [folder.note(), folder.signed()], "nothing left over");
 }
 
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn look(at: SystemTime, failures: u32, leave_alone: Duration) -> Look {
+    Look {
+        at,
+        is_over: true,
+        failures,
+        leave_alone,
+    }
+}
+
+/// A command of a second often ends while the cache is being written.
+#[tokio::test]
+async fn what_a_program_has_left_half_written_is_cleared() {
+    let (key, folder) = (test_key(), Folder::new("left-behind"));
+    let patches = start(&nowhere(), &folder, &[&key]);
+    patches
+        .keep_look(look(UNIX_EPOCH + DAY, 0, Duration::ZERO))
+        .await
+        .unwrap();
+    let written = folder.content();
+    let half = |name: &str| fs::write(folder.0.join(name), "{").unwrap();
+    half("patches.1-0.new");
+    half("patches.seen.1-1.new");
+    patches
+        .keep_look(look(UNIX_EPOCH + DAY, 0, Duration::ZERO))
+        .await
+        .unwrap();
+    assert_eq!(folder.content(), written);
+
+    // The lock on the other kind is another one, so somebody may be writing.
+    half("scripts.1-0.new");
+    patches
+        .keep_look(look(UNIX_EPOCH + DAY, 0, Duration::ZERO))
+        .await
+        .unwrap();
+    assert_eq!(folder.content().len(), written.len() + 1);
+}
+
+#[tokio::test]
+async fn the_last_look_is_known_after_a_restart() {
+    let (key, folder) = (test_key(), Folder::new("look"));
+    let site = Site::new(Answer::Busy("86400")).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    assert_eq!(patches.last_look().await, None);
+    let at = UNIX_EPOCH + 20_000 * DAY;
+    let first = look(at, 2, DAY);
+    patches.keep_look(first).await.unwrap();
+    // The query of a link is not kept, and makes no other source of it.
+    let mut same = site.url.clone();
+    same.set_query(Some("token=hunter2"));
+    let restarted = start(&same, &folder, &[&key]);
+    assert_eq!(restarted.last_look().await, Some(first));
+
+    // What another program was told in the meantime is not forgotten.
+    let later = look(at + DAY / 4, 0, Duration::ZERO);
+    let kept = Look {
+        leave_alone: DAY * 3 / 4,
+        ..later
+    };
+    assert_eq!(restarted.keep_look(later).await.unwrap(), kept);
+    assert_eq!(patches.last_look().await, Some(kept));
+    let (path, text) = folder.content().pop().unwrap();
+    assert!(path.ends_with("patches.looked.json"), "{path:?}");
+    assert!(!String::from_utf8(text).unwrap().contains("hunter2"));
+
+    // Another server has said nothing yet.
+    let moved = start(&nowhere(), &folder, &[&key]);
+    assert_eq!(moved.last_look().await, None);
+    moved.keep_look(later).await.unwrap();
+    assert_eq!(moved.last_look().await, Some(later));
+    assert_eq!(patches.last_look().await, None);
+
+    for damaged in ["", "{", "[]", r#"{"at": 5}"#, r#"{"at": -1}"#] {
+        fs::write(&path, damaged).unwrap();
+        assert_eq!(patches.last_look().await, None, "{damaged}");
+    }
+    patches.keep_look(first).await.unwrap();
+    assert_eq!(patches.last_look().await, Some(first));
+
+    let no_source = Patches::new(config(None, &folder, &[&key]));
+    no_source.keep_look(later).await.unwrap();
+    assert_eq!(no_source.last_look().await, None);
+    assert_eq!(patches.last_look().await, Some(first));
+    assert_eq!(site.asked(), [], "none of this asks the server");
+}
+
 const FOLDER: &str = "ALLMEDIA_PATCHES_TEST_FOLDER";
 const SOURCE: &str = "ALLMEDIA_PATCHES_TEST_SOURCE";
 const KEY: &str = "ALLMEDIA_PATCHES_TEST_KEY";
@@ -505,6 +621,62 @@ async fn refresh_as_another_process() {
         Ok(Refresh::New(file)) => println!("uses {}", file.serial()),
         other => println!("got {other:?}"),
     }
+}
+
+const ROUNDS: &str = "ALLMEDIA_PATCHES_TEST_ROUNDS";
+
+/// Not a test of its own: one of the other processes of the next one. The time
+/// of each look it keeps tells the number that belongs to it.
+#[tokio::test]
+async fn keep_looks_as_another_process() {
+    let (Ok(folder), Ok(rounds)) = (env::var(FOLDER), env::var(ROUNDS)) else {
+        return;
+    };
+    let unused = Folder::new("unused-look");
+    let mut config = config(Some(&nowhere()), &unused, &[]);
+    config.folder = folder.into();
+    let patches = Patches::new(config);
+    for round in 0..rounds.parse().unwrap() {
+        // Notes of different lengths, so that a mixture of two is none.
+        let number = 7_u32.pow(round % 11);
+        let at = UNIX_EPOCH + 20_000 * DAY + Duration::from_millis(number.into());
+        let look = look(at, number, Duration::ZERO);
+        patches.keep_look(look).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_half_written_note_is_read_while_two_processes_write() {
+    let folder = Folder::new("half-written");
+    let patches = start(&nowhere(), &folder, &[]);
+    let begin = UNIX_EPOCH + 20_000 * DAY;
+    let wanted = 9000 * DAY;
+    patches.keep_look(look(begin, 0, wanted)).await.unwrap();
+    let write = || {
+        let mut process = Command::new(env::current_exe().unwrap());
+        process
+            .args(["--exact", "keep_looks_as_another_process"])
+            .env(FOLDER, &folder.0)
+            .env(ROUNDS, "300");
+        tokio::task::spawn_blocking(move || process.output().unwrap())
+    };
+    let writers = [write(), write()];
+    let mut seen = BTreeSet::new();
+    while !writers.iter().all(|writer| writer.is_finished()) {
+        let look = patches.last_look().await.expect("a whole note");
+        let since = look.at.duration_since(begin).unwrap();
+        assert_eq!(since.as_millis(), u128::from(look.failures));
+        // The times go up by three days and back again, and what is wanted
+        // gets shorter with each way up. It never gets lost.
+        assert!(look.leave_alone > wanted / 2, "{look:?}");
+        seen.insert(look.failures);
+    }
+    for writer in writers {
+        let output = writer.await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert!(seen.len() > 1, "it read while they wrote");
+    assert_eq!(folder.content().len(), 1, "nothing left over");
 }
 
 /// Two processes get number 5 and number 6 at the same moment. Whoever is
@@ -568,6 +740,44 @@ async fn the_highest_number_stays_when_two_refresh_in_one_process() {
         assert_eq!(restarted.serial(), Some(6));
         assert_eq!(folder.content().len(), 2, "nothing left over");
         fs::remove_dir_all(&folder.0).unwrap();
+    }
+}
+
+/// Another process brings number 6 while number 5 is on its way to this one.
+/// Whether that is an error depends on what this version can do with 6.
+#[tokio::test]
+async fn a_newer_file_that_came_meanwhile_is_used_if_it_can_be() {
+    let key = test_key();
+    let six = |app: &str| {
+        let payload = r#""patches": {"instagram": {"doc_id": "six"}}"#;
+        sign(&key, 6, &format!("{{{app}{payload}}}"))
+    };
+    for (app, can_be_used) in [("", true), (r#""app": {"from": "0.4.0"}, "#, false)] {
+        let folder = Folder::new("overtaken");
+        let both = Arc::new(Barrier::new(2));
+        let slow = Answer::Together(signed(&key, 5, "five"), both.clone());
+        let slow = Site::new(slow).await;
+        let quick = Site::new(Answer::File(six(app), None)).await;
+        let patches = start(&slow.url, &folder, &[&key]);
+        let mut config = config(Some(&quick.url), &folder, &[&key]);
+        config.app_version = "0.4.0".parse().unwrap();
+        let other = Patches::new(config);
+        let (result, ()) = tokio::join!(patches.refresh(), async {
+            // It has asked by then.
+            while slow.asked().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert!(matches!(other.refresh().await, Ok(Refresh::New(_))));
+            both.wait().await;
+        });
+        if can_be_used {
+            assert!(matches!(result, Ok(Refresh::New(_))), "{result:?}");
+            assert_eq!(doc_id(&patches), "six");
+        } else {
+            let old = Refusal::OldSerial { serial: 5, min: 6 };
+            assert!(matches!(result, Err(Error::Refused(e)) if e == old));
+            assert_eq!(doc_id(&patches), "the default");
+        }
     }
 }
 

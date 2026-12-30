@@ -104,6 +104,10 @@ impl Extractor for YouTube {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(classify(url), Some(Link::List))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,

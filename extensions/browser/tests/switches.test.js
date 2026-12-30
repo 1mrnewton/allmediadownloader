@@ -152,7 +152,7 @@ describe("the menu", () => {
     const browser = await on();
     await browser.choose(1, { linkUrl: "https://files.test/a.zip", mediaType: "image", srcUrl: "https://files.test/a.png" });
     await browser.choose(1, { mediaType: "image", srcUrl: "https://files.test/a.png" });
-    const page = { page_url: "https://www.site.test/watch", page_title: "The film", headers: [] };
+    const page = { kind: "chosen", page_url: "https://www.site.test/watch", page_title: "The film", headers: [] };
     expect(browser.messages("add").map((message) => message.links)).toEqual([
       [{ url: "https://files.test/a.zip", ...page }],
       [{ url: "https://files.test/a.png", ...page }],
@@ -167,7 +167,7 @@ describe("the menu", () => {
     page.player("video", "blob:https://site.test/1");
     await browser.request(1, "https://cdn.test/v/master.m3u8", { ...HLS, send: { Cookie: "a=1" } });
     await browser.choose(1, { mediaType: "video", srcUrl: "blob:https://site.test/1" });
-    expect(browser.messages("add")[0].links[0]).toMatchObject({ url: "https://cdn.test/v/master.m3u8" });
+    expect(browser.messages("add")[0].links[0]).toMatchObject({ url: "https://cdn.test/v/master.m3u8", kind: "caught" });
     expect(browser.messages("add")[0].links[0].headers).toContainEqual({ name: "Cookie", value: "a=1" });
   });
 
@@ -187,7 +187,7 @@ describe("the menu", () => {
     const browser = await on();
     await browser.popup(1, { type: "set", name: "catchVideos", on: false });
     await browser.choose(1, { mediaType: "video", srcUrl: "https://cdn.test/a.mp4" });
-    expect(browser.messages("add")[0].links[0].url).toBe("https://cdn.test/a.mp4");
+    expect(browser.messages("add")[0].links[0]).toMatchObject({ url: "https://cdn.test/a.mp4", kind: "chosen" });
   });
 
   test("has nothing to do with addresses that are not of the web", async () => {

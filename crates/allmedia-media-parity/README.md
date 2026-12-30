@@ -18,7 +18,7 @@ merge H.264 + AAC into MP4                                pass     pass    same
 merge fragmented H.264 + AAC, in French, into MP4         pass     pass    same
 merge CMAF H.264 + AAC into MP4                           pass     known   known
 merge HEVC + AAC into MP4                                 pass     pass    same
-merge HEVC named hev1 + AAC into MP4                      known    pass    known
+merge HEVC named hev1 + AAC into MP4                      pass     pass    same
 merge AV1 + AAC into MP4                                  pass     pass    same
 merge H.264 + AAC that start late and apart into MP4      pass     known   known
 join HLS pieces (fMP4) into MP4                           pass     pass    same
@@ -29,25 +29,49 @@ join DASH pieces (picture) into MP4                       pass     pass    same
 join DASH pieces (sound) into M4A                         pass     pass    same
 remux fragmented MP4 into MP4                             pass     pass    same
 remux MP4 into MP4                                        pass     pass    same
-remux MP4 whose pixels are not square into MP4            known    pass    known
-remux MP4 whose picture is turned into MP4                known    pass    known
+remux MP4 whose pixels are not square into MP4            pass     pass    same
+remux MP4 whose pixels are a little wide into MP4         pass     pass    same
+remux MP4 whose picture is turned into MP4                pass     pass    same
+remux MP4 whose picture is mirrored into MP4              pass     pass    same
+remux MP4 whose picture is mirrored and turned into MP4   pass     pass    same
 remux MP4 with a title into MP4                           known    pass    known
 remux fragmented M4A into M4A                             pass     pass    same
 extract AAC from MP4 into M4A                             pass     pass    same
 extract AAC from fragmented MP4 into M4A                  pass     pass    same
-extract AAC from MP4 into raw AAC                         -        pass    -
-convert AAC from MP4 into MP3                             -        pass    -
+extract AAC from MP4 into raw AAC                         pass     pass    same
+convert AAC from MP4 into MP3                             pass     pass    same
 extract Opus from WebM into Ogg                           -        pass    -
 merge H.264 + Opus into MP4                               -        pass    -
-merge VP9 + Opus into WebM                                -        pass    -
-merge VP9 + Opus into MKV                                 -        pass    -
-merge AV1 + Opus into WebM                                -        pass    -
+merge VP9 + Opus into WebM                                pass     pass    same
+merge VP9 + Opus into MKV                                 pass     pass    same
+merge AV1 + Opus into WebM                                pass     pass    same
 join HLS pieces (MPEG-TS) into MP4                        pass     pass    same
 join HLS pieces (MPEG-TS), the sound alone, into M4A      pass     pass    same
 write tags and a cover into MP4                           -        pass    -
 write tags and a cover into M4A                           -        pass    -
 merge H.264 + AAC + WebVTT into MP4                       -        pass    -
 merge VP9 + Opus + SRT into MKV                           -        pass    -
+merge VP8 + Vorbis into WebM                              pass     pass    same
+merge AV1 from WebM + Opus into WebM                      pass     pass    same
+merge VP9 in HDR that is turned + Opus into WebM          pass     pass    same
+merge H.264 + Opus into MKV                               pass     pass    same
+merge HEVC + Opus, in French, into MKV                    pass     known   known
+merge VP9 + AAC into MKV                                  pass     known   known
+remux WebM into MKV                                       pass     pass    same
+remux VP9 in HDR10 into MKV                               pass     pass    same
+remux VP9 that is see-through into MKV                    pass     pass    same
+remux MKV into WebM                                       pass     pass    same
+remux MKV with H.264 + AAC into MKV                       pass     pass    same
+remux MP4 into MKV                                        pass     known   known
+remux MP4 whose picture is turned into MKV                pass     known   known
+remux MP4 whose picture is mirrored and turned into MKV   pass     known   known
+remux MP4 whose pixels are not square into MKV            pass     known   known
+extract Opus from WebM into WebM                          pass     pass    same
+extract AAC from MKV into MKV                             pass     pass    same
+join WebM pieces (picture) into WebM                      pass     pass    same
+join WebM pieces (picture) with one missing into WebM     pass     pass    same
+join WebM pieces (sound) into WebM                        pass     pass    same
+join WebM pieces whose clock starts again into WebM       pass     known   known
 ```
 
 - `pass`: the output is what its inputs say it should be.
@@ -67,8 +91,8 @@ date, and passes.
 - the number of tracks, their order, codecs and languages, and the four letters
   an MP4 has for each codec
 - what the decoder is told before the first sample, by its hash
-- the size of the picture, how it is turned, the shape of its pixels, its
-  colours, the rate and the channels of the sound
+- the size of the picture, the whole matrix that turns or mirrors it, the shape
+  of its pixels, its colours, the rate and the channels of the sound
 - the number of samples, the MD5 of each, and which of them playing can begin
   at
 - when each sample is shown, and which are decoded and not shown
@@ -80,7 +104,8 @@ date, and passes.
 
 Times may be 2 ms apart, because an edit list counts in thousandths of a second
 and each writer rounds in its own way. Sound that was encoded again is compared
-by codec and length alone.
+by codec and length alone, and by how it sounds in a test of its own, see
+[Sound](#sound).
 
 Samples that come out of MPEG-TS or raw AAC may be wrapped in two ways, and the
 decoder settings repeated in them may be left in or taken out. What is compared
@@ -88,6 +113,24 @@ there is the media inside.
 
 `ffprobe` comes from the same project as ffmpeg, so a mistake the two share
 does not show. One is known, and the job "merge CMAF H.264" goes around it.
+
+## Sound
+
+`src/audio.rs` and `tests/audio.rs` hold sound against sound, with ffmpeg as
+the decoder. A file on which it gives a warning fails.
+
+- **Raw AAC** has the frames of its input, by size and MD5, from an MP4, a
+  fragmented MP4, an MPEG-TS and a raw file.
+- **MP3** is decoded and held against the decoded AAC it was made of, mono and
+  stereo at 44.1 and 48 kHz, with the bitrate left open and with 192 kbit/s. It
+  is as long within one frame (1152 samples), and not one sample earlier or
+  later. The error lies at least 25 dB below the sound with tones and a little
+  noise, and 5 dB with noise alone; and nowhere is it more than 3 dB worse than
+  what ffmpeg's encoder does with the same. Seen with ffmpeg 8.1.1: 33 to 39 dB
+  (ffmpeg 29 to 34), and 6 to 12 dB with noise (ffmpeg 4 to 12).
+- **What Cutlass refuses on looking at the file** (5.1 for MP3, AAC Main,
+  HE-AAC) leaves no file and is then done by ffmpeg. HE-AAC is made with Apple's
+  encoder and left out where there is none.
 
 ## What may differ
 
@@ -111,7 +154,7 @@ What it names is something about the output, or words of the error when the
 backend says that it does the job and then fails in it. The mark covers what it
 names and nothing else, and it fails the test on the day the backend gets it
 right, so it cannot outlive its reason. The marks are in
-[`src/jobs.rs`](src/jobs.rs).
+[`src/jobs.rs`](src/jobs.rs) and [`src/webm.rs`](src/webm.rs).
 
 A mark on ffmpeg is about the release it was seen in, 8.1.1, and not about code
 of this repository. When another release gets it right, that is printed under
@@ -119,13 +162,12 @@ the table and the test passes.
 
 | Job | Wrong in | What happens |
 | --- | --- | --- |
-| merge HEVC named `hev1` | Cutlass | It keeps the name, and Apple's players do not open the file. |
-| remux a picture whose pixels are not square | Cutlass | The shape of the pixels is lost, and the picture is stretched. |
-| remux a picture that is stored on its side | Cutlass | It says that it does this, and fails when it has opened the file. |
-| remux a file with a title | Cutlass | The title is lost. |
+| remux a file with a title | Cutlass | The title is lost: its writer has no place for text. |
 | merge a picture in CMAF fragments | ffmpeg | The picture comes a frame or more late. |
 | merge tracks that start late and apart | ffmpeg | The first packet of sound, some 20 ms, is not heard. |
-| join fMP4 pieces whose clock starts again | ffmpeg | All that follows is squeezed into an instant. |
+| join fMP4 or WebM pieces whose clock starts again | ffmpeg | All that follows is squeezed into an instant. |
+| put HEVC into MKV | ffmpeg | The mark is taken off that says the parameter sets in the header are all there are. The sets are the same. |
+| put AAC from an MP4 into MKV | ffmpeg | The silence that the encoder began with, 23 ms, is heard, and the picture waits for it. |
 
 ## Without ffmpeg
 
@@ -147,7 +189,8 @@ that ffmpeg makes from them or from its own test pictures and tones. All of it
 is made under `target/tmp` and removed when the test is over. A test that fails
 leaves its files there and says where; the next run clears them.
 
-To add a job, add it to the list in [`src/jobs.rs`](src/jobs.rs). A file that
+To add a job, add it to the list in [`src/jobs.rs`](src/jobs.rs), or to the one
+in [`src/webm.rs`](src/webm.rs) when it is about WebM or Matroska. A file that
 has to be made for it gets its recipe in [`src/sources.rs`](src/sources.rs).
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).

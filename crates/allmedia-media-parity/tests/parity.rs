@@ -43,7 +43,7 @@ fn both_backends_make_the_same_of_the_same_inputs() {
     // A job whose files this ffmpeg can't make is not run, and says so.
     let skipped = parity.skipped.len();
     assert!(
-        same + skipped >= 14,
+        same + skipped >= 20,
         "{same} jobs with the same output from both, {skipped} not run"
     );
 

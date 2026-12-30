@@ -7,13 +7,16 @@ use allmedia_media::{AudioCodec, Container, MediaError, StreamDesc, StreamKind, 
 use cutlass_isobmff::{CodecId, Demux as _, Error, IsoBmff, MediaKind, Packet, Stream};
 
 use crate::{
+    entry::Look,
     fault,
     files::Pieces,
     heads::{self, Head},
-    input::{self, Found, Input, Opened, Samples, Step, Stop, Take},
+    hevc::{Changed, Settings},
+    input::{self, Found, Input, Known, Opened, Samples, Step, Stop, Take},
     job::Control,
     language,
     timing::Cut,
+    ts::Codec,
 };
 
 /// An MP4 input while it is read.
@@ -23,6 +26,8 @@ struct Mp4<'a> {
     /// The ids of the tracks that are copied, in the order they are named
     /// in the output.
     ids: Vec<u32>,
+    /// The parameter sets of those that are HEVC.
+    settings: Vec<Option<Settings>>,
     /// The number of the file the samples come from at present.
     file: usize,
     /// How many files have been looked at for the times they start with.
@@ -40,7 +45,7 @@ impl Samples for Mp4<'_> {
             if control.stopped() {
                 return Err(MediaError::Cancelled.into());
             }
-            let packet = match self.demux.read_packet(&mut self.pieces) {
+            let mut packet = match self.demux.read_packet(&mut self.pieces) {
                 Ok(Some(packet)) => packet,
                 Ok(None) => {
                     // It may have stopped before the end.
@@ -61,6 +66,11 @@ impl Samples for Mp4<'_> {
                 _ => None,
             };
             let track = self.ids.iter().position(|id| *id == packet.track_id);
+            if let Some(settings) = track.and_then(|track| self.settings[track].as_mut()) {
+                settings
+                    .tidy(&mut packet.payload)
+                    .map_err(|Changed| Stop::SetsChange)?;
+            }
             match (heads, track) {
                 (Some(heads), _) => {
                     self.waiting = track.map(|track| (track, packet));
@@ -78,6 +88,13 @@ impl Samples for Mp4<'_> {
 
     fn path(&self) -> &Path {
         self.pieces.path(self.file).unwrap_or(Path::new(""))
+    }
+
+    fn settings(&self) -> Vec<Option<Vec<u8>>> {
+        let settings = self.settings.iter();
+        settings
+            .map(|settings| Some(settings.as_ref().filter(|s| s.has_grown())?.record()))
+            .collect()
     }
 }
 
@@ -98,6 +115,7 @@ impl Mp4<'_> {
 pub(crate) fn open<'a>(
     mut pieces: Pieces<'a>,
     input: &Input,
+    known: Known,
     control: &Control,
 ) -> Result<Opened<'a>, MediaError> {
     heads::pass_over_scrap(&mut pieces);
@@ -134,8 +152,10 @@ pub(crate) fn open<'a>(
         return Err(MediaError::protected(&path, mark));
     }
 
+    let movie = heads::movie(&mut pieces, control)?;
     let mut ids = Vec::new();
     let mut tracks = Vec::new();
+    let mut all_settings = Vec::new();
     let mut seen = [0usize; 2];
     for stream in demux.streams() {
         let kind = match stream.params.kind {
@@ -153,21 +173,36 @@ pub(crate) fn open<'a>(
             Take::FirstAudio => continue,
         }
         let codec = copyable(stream).map_err(&unfit)?;
-        if stream.display != Default::default() {
-            return Err(unfit(
-                "its video is stored turned on its side, and the turn can't be carried over yet"
-                    .into(),
-            ));
-        }
+        let look = match stream.params.kind {
+            MediaKind::Video(video) => {
+                let stored = (video.width, video.height);
+                Look::read(&movie, stream.params.track_id, stored)
+                    .map_err(|reason| unfit(reason.into()))?
+            }
+            _ => None,
+        };
         // The operation's own word on the track's language comes first,
         // then the file's.
         let language = input::said_language(input, kind, ordinal)
             .or_else(|| language::tag(stream.params.language));
         let mut wrote = StreamDesc::new(codec);
         wrote.language = language;
+        let mut params = stream.params.clone();
+        let settings = match params.codec {
+            CodecId::Hevc => {
+                let settings = Settings::read(&params.extradata, known.place).ok_or_else(|| {
+                    unfit("the settings a player needs to decode its video are damaged".into())
+                })?;
+                params.sample_entry = Codec::Hevc.entry(known.place);
+                params.extradata = settings.record();
+                Some(settings)
+            }
+            _ => None,
+        };
         ids.push(stream.params.track_id);
+        all_settings.push(settings);
         tracks.push(Found {
-            params: stream.params.clone(),
+            params,
             edits: stream
                 .edits
                 .iter()
@@ -177,6 +212,8 @@ pub(crate) fn open<'a>(
                     rate: edit.media_rate,
                 })
                 .collect(),
+            gapless: stream.gapless,
+            look,
             wrote,
         });
     }
@@ -190,6 +227,7 @@ pub(crate) fn open<'a>(
             pieces,
             demux,
             ids,
+            settings: all_settings,
             file: 0,
             looked_at: 0,
             waiting: None,

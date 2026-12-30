@@ -19,7 +19,7 @@ const SAYS_NOTHING: [&str; 3] = ["file", "view", "download"];
 
 /// What may be shown of a link: not its login, nor what comes after its `?` or
 /// `#`. They may be a key, and not for everybody's eyes.
-pub(super) fn bare(link: &Url) -> String {
+pub(crate) fn bare(link: &Url) -> String {
     let mut link = link.clone();
     // These fail for a link that can't have a login.
     let _ = link.set_username("");
@@ -37,11 +37,46 @@ pub(super) fn bare(link: &Url) -> String {
     parts.collect::<Vec<_>>().join("/")
 }
 
-/// The same for a text that may be a link. `None` when nothing is left of it
+/// The same for a text that may be a link: any other is shown as it is, and a
+/// `#` or an `@` in it is no more than that. `None` when nothing is left of it
 /// that can be read.
-pub(super) fn bare_text(text: &str) -> Option<SharedString> {
-    let end = text.find(['?', '#']).unwrap_or(text.len());
-    plain(&without_logins(&text[..end]))
+pub(crate) fn bare_text(text: &str) -> Option<SharedString> {
+    let Some(link) = as_link(text) else {
+        return plain(text);
+    };
+    let end = link.find(['?', '#']).unwrap_or(link.len());
+    plain(&without_logins(&link[..end]))
+}
+
+/// The text if it is a link, also one that was encoded once more on its way
+/// into another.
+fn as_link(text: &str) -> Option<Cow<'_, str>> {
+    const DEEPEST: usize = 3;
+    let mut text = Cow::Borrowed(text);
+    for _ in 0..DEEPEST {
+        if is_link(&text) {
+            return Some(text);
+        }
+        text = Cow::Owned(decoded(&text).filter(|inner| *inner != text)?);
+    }
+    None
+}
+
+/// Whether this is a link, with its scheme or without, or has what only a link
+/// has and nobody is to see: a login, or a query of its own.
+fn is_link(text: &str) -> bool {
+    let has_login = |word: &str| {
+        let login = word.split_once('@').map(|(login, _)| login);
+        login.is_some_and(|login| login.contains(':'))
+    };
+    let has_query = |word: &str| {
+        let query = word.split_once('?').map(|(_, query)| query);
+        query.is_some_and(|query| query.contains('='))
+    };
+    let mut words = text.split_whitespace();
+    text.contains("://")
+        || text.starts_with('/')
+        || words.any(|word| has_login(word) || has_query(word))
 }
 
 /// A link without the login of another one in its path:
@@ -269,6 +304,18 @@ mod tests {
             }
         }
 
+        // A title in it is not cut as a link would be.
+        let titles = ["Track%20%231", "Track%20%232", "Sun"];
+        let links = titles.map(|title| format!("https://a.example/song?t={title}&sid=hunter2"));
+        assert_eq!(
+            short(&links.each_ref().map(String::as_str)),
+            [
+                "a.example/song?t=Track #1",
+                "a.example/song?t=Track #2",
+                "a.example/song?t=Sun"
+            ]
+        );
+
         // Only those that need it show it, and a file still has its name.
         assert_eq!(
             shown(&[
@@ -421,6 +468,39 @@ mod tests {
             ("magnet:?xt=urn:btih:hunter2", "magnet:"),
         ] {
             assert_eq!(bare(&Url::parse(link).unwrap()), bare_link);
+        }
+    }
+
+    #[test]
+    fn only_a_link_is_cut_as_one() {
+        for (text, shown) in [
+            ("Track #1", "Track #1"),
+            ("Who? Me", "Who? Me"),
+            ("ama@home", "ama@home"),
+            ("1:2", "1:2"),
+            ("100%", "100%"),
+            ("100%25", "100%25"),
+            // With a scheme, without one, and a path on the same site.
+            (
+                "https://bob:hunter2@a.example/1?key=hunter2",
+                "https://a.example/1",
+            ),
+            ("//bob:hunter2@a.example/1#hunter2", "//a.example/1"),
+            ("/watch?key=hunter2", "/watch"),
+            // Of no scheme, and with what only a link has.
+            ("bob:hunter2@a.example/1", "a.example/1"),
+            ("play.php?key=hunter2", "play.php"),
+            // Encoded as often as it was handed on.
+            (
+                "https%3A%2F%2Fbob%3Ahunter2%40a.example%2F1%3Fkey%3Dhunter2",
+                "https://a.example/1",
+            ),
+            (
+                "https%253A%252F%252Fa.example%252F1%253Fkey%253Dhunter2",
+                "https://a.example/1",
+            ),
+        ] {
+            assert_eq!(bare_text(text), Some(shown.into()), "{text}");
         }
     }
 

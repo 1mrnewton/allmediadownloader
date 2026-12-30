@@ -1,7 +1,12 @@
 //! The sheet as a person uses it: with keys and a mouse, in a window that is
 //! never on screen.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
@@ -73,6 +78,7 @@ fn open_with(torrent: Torrent, space: Option<DiskSpace>, cx: &mut TestAppContext
     let events = Rc::new(RefCell::new(Vec::new()));
     let sheet = cx.update(|window, cx| {
         let sheet = cx.new(|cx| TorrentSheet::new(&torrent, options, window, cx));
+        sheet.update(cx, |sheet, _| sheet.came_up(long_ago()));
         let heard = events.clone();
         cx.subscribe(&sheet, move |_, event: &TorrentEvent, _| {
             heard.borrow_mut().push(event.clone());
@@ -91,6 +97,12 @@ fn open_with(torrent: Torrent, space: Option<DiskSpace>, cx: &mut TestAppContext
         sheet,
         events,
     }
+}
+
+/// Somebody has had the time to see a sheet that came up then.
+fn long_ago() -> Instant {
+    let ago = Instant::now().checked_sub(Duration::from_secs(5));
+    ago.expect("the clock is older than that")
 }
 
 impl Harness<'_> {
@@ -247,6 +259,19 @@ fn return_downloads_what_is_ticked_once(cx: &mut TestAppContext) {
     };
     // The second press finds the button busy.
     assert_eq!(sheet.events(), [wanted]);
+}
+
+#[gpui::test]
+fn a_key_that_was_meant_for_what_was_there_before_does_nothing(cx: &mut TestAppContext) {
+    let mut t = open(nested(), cx);
+    // Up for no time at all, by a clock that runs ahead of the test.
+    let later = Instant::now() + Duration::from_secs(600);
+    t.sheet.update(t.cx, |sheet, _| sheet.came_up(later));
+    t.keys("enter escape");
+    assert!(t.events.borrow().is_empty());
+    t.sheet.update(t.cx, |sheet, _| sheet.came_up(long_ago()));
+    t.keys("enter");
+    assert_eq!(t.events.borrow().len(), 1);
 }
 
 #[gpui::test]
@@ -582,7 +607,13 @@ fn a_torrent_in_the_list_is_shown_there(cx: &mut TestAppContext) {
         sheet.sheet.read_with(sheet.cx, label)
     };
     assert_eq!(label(&mut sheet), "Download");
+    sheet.click("change");
+    assert_eq!(sheet.events(), [TorrentEvent::ChangeFolder]);
     sheet.update(|sheet, cx| sheet.set_message(Some(Message::AlreadyListed), cx));
+    sheet.cx.run_until_parked();
+    // It is where it is.
+    sheet.click("change");
+    assert_eq!(sheet.events(), []);
     let message = "This torrent is already in the list.";
     assert_eq!(sheet.message().as_deref(), Some(message));
     assert_eq!(label(&mut sheet), "Show it");

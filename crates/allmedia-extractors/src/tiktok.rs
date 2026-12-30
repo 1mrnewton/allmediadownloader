@@ -123,6 +123,10 @@ impl Extractor for TikTok {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(classify(url), Some(Link::NoVideo(_)))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,

@@ -157,7 +157,10 @@ dependencies = [
  "allmedia-ipc",
  "allmedia-log",
  "allmedia-testkit",
+ "allmedia-torrent",
+ "embed-resource",
  "gpui",
+ "image",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -262,8 +265,16 @@ name = "allmedia-media-cutlass"
 version = "0.1.0"
 dependencies = [
  "allmedia-media",
+ "cutlass-aac",
+ "cutlass-adts",
  "cutlass-codec",
+ "cutlass-container",
+ "cutlass-decode",
+ "cutlass-encode",
  "cutlass-isobmff",
+ "cutlass-matroska",
+ "cutlass-mp3",
+ "cutlass-mp3-container",
  "cutlass-mpegts",
 ]
 
@@ -288,9 +299,11 @@ name = "allmedia-native-host"
 version = "0.1.0"
 dependencies = [
  "allmedia-ipc",
+ "embed-resource",
  "serde",
  "serde_json",
  "tokio",
+ "windows-registry 0.5.3",
 ]
 
 [[package]]
@@ -472,6 +485,7 @@ dependencies = [
  "allmedia-signed",
  "allmedia-testkit",
  "ring",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tokio",
@@ -1727,6 +1741,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2931af7e13dc045d8e9d26afccc6fa115d64e115c9c84b1166288b46f6782c2"
 
 [[package]]
+name = "cutlass-aac"
+version = "0.9.2"
+source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
+dependencies = [
+ "cutlass-decode",
+ "cutlass-encode",
+]
+
+[[package]]
 name = "cutlass-adts"
 version = "0.9.2"
 source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
@@ -1749,7 +1772,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "cutlass-decode"
+version = "0.9.2"
+source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
+dependencies = [
+ "cutlass-codec",
+]
+
+[[package]]
+name = "cutlass-encode"
+version = "0.9.2"
+source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
+dependencies = [
+ "cutlass-codec",
+]
+
+[[package]]
 name = "cutlass-isobmff"
+version = "0.9.2"
+source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
+dependencies = [
+ "cutlass-codec",
+ "cutlass-container",
+]
+
+[[package]]
+name = "cutlass-matroska"
+version = "0.9.2"
+source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
+dependencies = [
+ "cutlass-codec",
+ "cutlass-container",
+]
+
+[[package]]
+name = "cutlass-mp3"
+version = "0.9.2"
+source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
+dependencies = [
+ "cutlass-decode",
+ "cutlass-encode",
+]
+
+[[package]]
+name = "cutlass-mp3-container"
 version = "0.9.2"
 source = "git+https://github.com/1mrnewton/cutlass?rev=2be38c521417c8ac7b59197fe3bfc467929f6f02#2be38c521417c8ac7b59197fe3bfc467929f6f02"
 dependencies = [

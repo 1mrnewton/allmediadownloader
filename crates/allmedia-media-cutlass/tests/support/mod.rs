@@ -9,7 +9,10 @@
 #![allow(dead_code)] // each test file uses its own part
 
 pub(crate) mod ffmpeg;
+pub(crate) mod memory;
+pub(crate) mod sound;
 pub(crate) mod ts;
+pub(crate) mod webm;
 
 use std::{
     fs,
@@ -17,7 +20,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     pin::pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll, Wake, Waker},
     thread::{self, Thread},
     time::{Duration, Instant},
@@ -65,6 +68,26 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 /// Runs an operation on the backend, with no progress shown and no cancel.
 pub(crate) fn run(op: MediaOp) -> Result<MediaOutput, MediaError> {
     block_on(CutlassBackend::new().run(op, &NoProgress, CancelToken::new()))
+}
+
+/// The same for work that may take longer than [`PATIENCE`] on a machine that
+/// has other things to do. It counts as hung when it gets no further for that
+/// long.
+pub(crate) fn run_long(op: MediaOp) -> Result<MediaOutput, MediaError> {
+    let moved = Mutex::new(Instant::now());
+    let sink = |_| *moved.lock().expect("lock") = Instant::now();
+    let backend = CutlassBackend::new();
+    let mut run = pin!(backend.run(op, &sink, CancelToken::new()));
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(output) = run.as_mut().poll(&mut cx) {
+            return output;
+        }
+        let still = moved.lock().expect("lock").elapsed();
+        assert!(still < PATIENCE, "the run got no further");
+        thread::park_timeout(PATIENCE - still);
+    }
 }
 
 /// An empty folder under the build's own temporary folder, made new for
@@ -179,6 +202,11 @@ impl Track {
             .iter()
             .find_map(|edit| edit.media_time)
             .unwrap_or(0)
+    }
+
+    /// What is decoded before the first of it is shown, in seconds.
+    pub(crate) fn media_start_seconds(&self) -> f64 {
+        self.media_start() as f64 / f64::from(self.timescale)
     }
 
     /// The moment each sample is shown, in seconds from the start of the

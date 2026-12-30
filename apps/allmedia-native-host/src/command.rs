@@ -6,8 +6,12 @@ use std::{
     path::{self, PathBuf},
 };
 
+#[cfg(not(windows))]
+use crate::manifest::Found;
+#[cfg(windows)]
+use crate::windows::{self, Folder, Registry, User};
 use crate::{
-    manifest::{self, Browser, Found},
+    manifest::{self, Browser},
     paths,
 };
 
@@ -20,7 +24,7 @@ Browsers start this program to hand links to All Media Downloader.
 
 <browser> is chrome, edge, chromium or firefox.
 --host-path is the program the browser starts; without it, this one.
---root is a folder to use in place of your home folder.
+--root is a folder to use in place of your home folder, and of the registry.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,32 +69,15 @@ pub(crate) fn run(
     let browser = options.browser.ok_or("--browser is missing")?;
     match command {
         Command::Help | Command::Manifest => options.manifest(browser),
-        Command::Install | Command::Uninstall if cfg!(windows) => Err(format!(
-            "on Windows this is up to the installer: write the output of `manifest` to a file \
-             and its path to the default value of the key {}",
-            browser.registry_key()
-        )),
         Command::Install => {
             let text = options.manifest(browser)?;
             let host = options.host()?;
             if !host.is_file() {
                 return Err(format!("there is no program at {}", host.display()));
             }
-            let place = options.place(browser)?;
-            manifest::install(&place, &text)
-                .map_err(|e| format!("couldn't write {}: {e}", place.display()))?;
-            Ok(format!("Wrote {}\n", place.display()))
+            options.install(browser, &text)
         }
-        Command::Uninstall => {
-            let place = options.place(browser)?;
-            let shown = place.display();
-            match manifest::uninstall(&place) {
-                Ok(Found::Removed) => Ok(format!("Removed {shown}\n")),
-                Ok(Found::Nothing) => Ok(format!("There is no {shown}\n")),
-                Ok(Found::Other) => Err(format!("{shown} is not of this program; left as it is")),
-                Err(e) => Err(format!("couldn't remove {shown}: {e}")),
-            }
-        }
+        Command::Uninstall => options.uninstall(browser),
     }
 }
 
@@ -131,12 +118,71 @@ impl Options {
     /// Absolute, as macOS and Linux want it.
     fn host(&self) -> Result<PathBuf, String> {
         let host = self.host.clone().map_or_else(env::current_exe, Ok);
-        host.and_then(path::absolute)
-            .map_err(|e| format!("couldn't find the path of the host: {e}"))
+        let host = host
+            .and_then(path::absolute)
+            .map_err(|e| format!("couldn't find the path of the host: {e}"))?;
+        #[cfg(windows)]
+        if let Some(host) = host.to_str() {
+            return Ok(windows::plain(host).into());
+        }
+        Ok(host)
     }
+}
 
+const NO_HOME: &str = "there is no home folder; use --root";
+
+#[cfg(not(windows))]
+impl Options {
     fn place(&self, browser: Browser) -> Result<PathBuf, String> {
         let home = self.root.clone().or_else(paths::home);
-        Ok(browser.place(&home.ok_or("there is no home folder; use --root")?))
+        Ok(browser.place(&home.ok_or(NO_HOME)?))
+    }
+
+    fn install(&self, browser: Browser, text: &str) -> Result<String, String> {
+        let place = self.place(browser)?;
+        manifest::install(&place, text)
+            .map_err(|e| format!("couldn't write {}: {e}", place.display()))?;
+        Ok(format!("Wrote {}\n", place.display()))
+    }
+
+    fn uninstall(&self, browser: Browser) -> Result<String, String> {
+        let place = self.place(browser)?;
+        let shown = place.display();
+        match manifest::uninstall(&place) {
+            Ok(Found::Removed) => Ok(format!("Removed {shown}\n")),
+            Ok(Found::Nothing) => Ok(format!("There is no {shown}\n")),
+            Ok(Found::Other) => Err(format!("{shown} is not of this program; left as it is")),
+            Err(e) => Err(format!("couldn't remove {shown}: {e}")),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Options {
+    /// The registry, and where the manifest for `browser` belongs.
+    fn places(&self, browser: Browser) -> Result<(Box<dyn Registry>, PathBuf), String> {
+        let (registry, local): (Box<dyn Registry>, _) = match &self.root {
+            Some(root) => {
+                let root = path::absolute(root).map_err(|e| format!("--root: {e}"))?;
+                let local = paths::local_data(&root);
+                (Box::new(Folder(root)), local)
+            }
+            None => {
+                let local = paths::var("LOCALAPPDATA")
+                    .or_else(|| paths::home().map(|home| paths::local_data(&home)));
+                (Box::new(User), local.ok_or(NO_HOME)?)
+            }
+        };
+        Ok((registry, windows::place(&local, browser)))
+    }
+
+    fn install(&self, browser: Browser, text: &str) -> Result<String, String> {
+        let (registry, place) = self.places(browser)?;
+        windows::install(&*registry, &browser.registry_key(), &place, text)
+    }
+
+    fn uninstall(&self, browser: Browser) -> Result<String, String> {
+        let (registry, place) = self.places(browser)?;
+        windows::uninstall(&*registry, &browser.registry_key(), &place)
     }
 }

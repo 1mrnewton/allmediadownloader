@@ -34,6 +34,7 @@ mod samples;
 #[allow(dead_code)]
 #[path = "../src/theme.rs"]
 mod theme;
+#[allow(dead_code, unused_imports)] // The window uses more of it.
 #[path = "../src/torrents/mod.rs"]
 mod torrents;
 // The example draws with less of these than the window does.

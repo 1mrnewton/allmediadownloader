@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs::{self, File, TryLockError},
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process,
@@ -74,9 +74,9 @@ impl Folder {
         &self.0
     }
 
-    /// Makes the folder if there is none.
+    /// Makes the folder if there is none, for its owner only.
     pub(crate) fn create(&self) -> Result<(), Error> {
-        fs::create_dir_all(&self.0).map_err(failed(&self.0))
+        make_folder(&self.0).map_err(failed(&self.0))
     }
 
     /// Waits for the right to change the manifest and the note. Nobody has
@@ -112,7 +112,7 @@ impl Folder {
         let path = self.0.join(name);
         let mut options = File::options();
         options.create(true).truncate(false).write(true);
-        match options.open(&path) {
+        match for_owner_only(&mut options).open(&path) {
             Ok(file) => Ok((path, file)),
             Err(e) => Err(failed(&path)(e)),
         }
@@ -166,7 +166,9 @@ impl Folder {
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let new = with_end(path, &format!(".{}-{count}{NEW}", process::id()));
         let write = || {
-            let mut file = File::create(&new)?;
+            let mut options = File::options();
+            options.write(true).create(true).truncate(true);
+            let mut file = for_owner_only(&mut options).open(&new)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
@@ -218,6 +220,29 @@ impl Folder {
         }
         Ok(())
     }
+}
+
+/// Makes `folder` if there is none. On Unix nobody but its owner can look into
+/// it, as with the rest of the app's data; on Windows it has the rights of the
+/// user's profile. The folders above it are made as the system makes them.
+fn make_folder(folder: &Path) -> io::Result<()> {
+    if let Some(above) = folder.parent() {
+        fs::create_dir_all(above)?;
+    }
+    let builder = &mut DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    match builder.create(folder) {
+        Err(_) if folder.is_dir() => Ok(()),
+        made => made,
+    }
+}
+
+/// Whatever these options make, only its owner can read and write.
+pub(crate) fn for_owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options
 }
 
 /// Whether the file at `path` is the one `package` describes. `None` if there

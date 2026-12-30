@@ -3,7 +3,7 @@
 //! travel. So no more of it is shown than it takes, and nothing that may be
 //! one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use allmedia_core::Url;
 use gpui::SharedString;
@@ -16,14 +16,20 @@ const MOST: usize = 32;
 /// Parts of the names of those that may be a key, or the signature of a link.
 /// "redeem" is OneDrive's: the link that opens the whole folder. "hdnts" and
 /// its like are signatures as well.
-const SAYS_KEY: [&str; 15] = [
-    "auth", "cred", "hash", "hdn", "hmac", "jwt", "key", "pass", "policy", "pwd", "redeem",
-    "secret", "sess", "sig", "token",
+const SAYS_KEY: [&str; 17] = [
+    "auth", "cred", "hash", "hdn", "hmac", "jwt", "key", "md5", "pass", "policy", "pwd", "redeem",
+    "secret", "sess", "sig", "ticket", "token",
 ];
+
+/// Whole names of the same kind, which as a part say nothing: "sid" is a
+/// session, and "side" is a side.
+const IS_KEY: [&str; 1] = ["sid"];
 
 struct Param {
     /// Empty for what has a value alone.
     name: String,
+    /// How many of this name stand before it: "?id=1&id=2" has two.
+    nth: usize,
     /// What each of the links has there, in their order.
     values: Vec<Option<SharedString>>,
 }
@@ -71,6 +77,7 @@ pub(super) fn telling(links: &[&Url]) -> Vec<String> {
 fn params(links: &[&Url]) -> Vec<Param> {
     let mut params: Vec<Param> = Vec::new();
     for (at, link) in links.iter().enumerate() {
+        let mut before: HashMap<String, usize> = HashMap::new();
         for (name, value) in link.query_pairs().take(MOST) {
             if may_be_a_key(&name) {
                 continue;
@@ -81,21 +88,21 @@ fn params(links: &[&Url]) -> Vec<Param> {
             } else {
                 (name, value)
             };
-            let place = params.iter().position(|param| param.name == *name);
-            let place = place.unwrap_or(params.len());
+            let count = before.entry(name.clone().into_owned()).or_default();
+            let nth = std::mem::replace(count, *count + 1);
+            let is_it = |param: &Param| param.nth == nth && param.name == *name;
+            let place = params.iter().position(is_it).unwrap_or(params.len());
             if place == MOST {
                 continue;
             }
             if place == params.len() {
                 params.push(Param {
                     name: name.into_owned(),
+                    nth,
                     values: vec![None; links.len()],
                 });
             }
-            let shown = &mut params[place].values[at];
-            if shown.is_none() {
-                *shown = bare_text(&value);
-            }
+            params[place].values[at] = bare_text(&value);
         }
     }
     params.retain(|param| param.name.is_empty() || plain(&param.name).is_some());
@@ -104,7 +111,7 @@ fn params(links: &[&Url]) -> Vec<Param> {
 
 fn may_be_a_key(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    SAYS_KEY.iter().any(|says| name.contains(says))
+    SAYS_KEY.iter().any(|says| name.contains(says)) || IS_KEY.contains(&&*name)
 }
 
 #[cfg(test)]
@@ -175,9 +182,30 @@ mod tests {
                 ],
                 ["", ""],
             ),
+            // The same name twice: each counts for itself.
+            (
+                [
+                    "https://a.example/?id=7&id=1",
+                    "https://a.example/?id=7&id=2",
+                ],
+                ["?id=1", "?id=2"],
+            ),
+            (
+                ["https://a.example/?7&1", "https://a.example/?7&2"],
+                ["?1", "?2"],
+            ),
         ] {
             assert_eq!(told(&links), parts);
         }
+        // What is no link is not cut as one.
+        assert_eq!(
+            told(&[
+                "https://a.example/?t=Track%20%231",
+                "https://a.example/?t=Track%20%232",
+                "https://a.example/?t=Sun",
+            ]),
+            ["?t=Track #1", "?t=Track #2", "?t=Sun"]
+        );
         // No single one is enough here.
         let links = ["disc=1&n=1", "disc=1&n=2", "disc=2&n=1", "disc=2&n=2"];
         let links = links.map(|query| format!("https://a.example/?by=ama&{query}"));
@@ -200,10 +228,18 @@ mod tests {
             "password",
             "PHPSESSID",
             "redeem",
+            "md5",
+            "ticket",
+            "sid",
+            "SID",
         ] {
             let links = ["1", "2"].map(|n| format!("https://a.example/?{name}=hunter{n}"));
             assert_eq!(told(&links.each_ref().map(String::as_str)), ["", ""]);
         }
+        assert_eq!(
+            told(&["https://a.example/?side=a", "https://a.example/?side=b"]),
+            ["?side=a", "?side=b"]
+        );
         // A player that is given a link.
         let video = |name: &str, key: &str| {
             format!(

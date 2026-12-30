@@ -35,6 +35,7 @@ mod claim;
 mod client;
 mod endpoint;
 mod error;
+mod extension;
 mod frame;
 mod link;
 mod listener;
@@ -48,10 +49,11 @@ pub use claim::{Claim, claim};
 pub use client::Client;
 pub use endpoint::Endpoint;
 pub use error::{ClientError, Error, FolderProblem};
+pub use extension::{Browser, Extension, MAX_VERSION};
 pub use frame::MAX_FRAME;
 pub use listener::{Answer, Event, Listener, MAX_CLIENTS};
 pub use message::{LeftOut, Reason, Refusal, Reply, VERSION};
 pub use request::{
-    Header, Link, MAX_FILE_NAME, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_HEADERS, MAX_LINKS,
-    MAX_TITLE, MAX_URL, Problem, Request,
+    Header, Link, LinkKind, MAX_FILE_NAME, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_HEADERS,
+    MAX_LINKS, MAX_TITLE, MAX_URL, Problem, Request,
 };

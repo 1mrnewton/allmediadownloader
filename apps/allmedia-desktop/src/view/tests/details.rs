@@ -3,7 +3,7 @@
 
 use allmedia_core::JobRange;
 
-use super::*;
+use super::{super::needs::tests::only, *};
 use crate::{
     details::{Details, DetailsPane, Download, State as Shown, Tab},
     theme::{DETAILS_H, MS_SPEED_SAMPLE, SIDEBAR_W, STATUS_BAR_H},
@@ -83,7 +83,10 @@ impl Screen<'_> {
             assert_eq!(shown.time_left, row.eta);
             assert_eq!(shown.added, Some(row.job.created_at));
             assert_eq!(shown.link, allmedia_log::bare_link(&row.job.url));
-            assert_eq!(shown.message, row.failure_message("").map(Into::into));
+            assert_eq!(
+                shown.message,
+                row.failure_message(&only("")).map(Into::into)
+            );
             assert!(row.history.log().eq(shown.log.iter()));
         });
     }

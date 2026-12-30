@@ -3,7 +3,7 @@
 A framework for media extractors: code that turns a link to a page into the
 media files behind it.
 
-- **`Extractor`**: the contract a site implements (`id`, `matches`, `extract`).
+- **`Extractor`**: the contract a site implements (`id`, `matches`, `refuses`, `extract`).
   **`Registry`** routes a link to the right extractor and follows hand-offs
   between sites (an embedded player, a short link), with loop protection.
 - **`Selector`**: picks formats with a small selector language. Pure logic,

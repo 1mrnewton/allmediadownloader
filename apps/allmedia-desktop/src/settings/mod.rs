@@ -9,6 +9,7 @@
 //! `cargo run -p allmedia-desktop --example settings` shows it.
 
 mod category_table;
+mod cookie_table;
 mod dialog;
 pub(crate) mod ffmpeg;
 mod licences;

@@ -1,14 +1,14 @@
 //! Videos that don't exist, as the core would describe them.
 
-use std::sync::Arc;
+use std::{fs, path::Path, sync::Arc};
 
 use allmedia_core::{
     Author, Format, FormatKind, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry,
     Protocol, Subtitle, Url,
 };
-use gpui::{Context, Image, ImageFormat};
+use gpui::Context;
 
-use crate::sheet::{Answers, FormatSheet, Message, Offer, Picture, Preset, Reason, Size, Take};
+use crate::sheet::{Answers, FormatSheet, Message, Offer, Preset, Reason, Size, Take};
 
 /// A state of the sheet to look at.
 pub(crate) struct Sample {
@@ -477,7 +477,7 @@ fn url(link: &str) -> Url {
 
 /// Hills under an evening sky, twice the size of the thumbnail and a little
 /// taller, so that it has to be cut to its shape.
-fn picture() -> Picture {
+fn picture() -> Arc<Path> {
     const WIDTH: u32 = 192;
     const HEIGHT: u32 = 144;
     const HEADER: u32 = 54;
@@ -515,5 +515,8 @@ fn picture() -> Picture {
             bmp.extend(pixel);
         }
     }
-    Picture::Bytes(Arc::new(Image::from_bytes(ImageFormat::Bmp, bmp)))
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let file = target.join("format_sheet.bmp");
+    fs::write(&file, bmp).expect("the target folder is there: this was built in it");
+    file.into()
 }

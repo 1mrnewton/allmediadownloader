@@ -33,6 +33,7 @@ use cutlass_isobmff::{
 use crate::{
     NAME,
     clock::{Clock, StartsAgain},
+    entry::{self, Look},
     fault,
     files::{Scratch, Sink, Watch, WriteFault},
     input::{self, Found, Input, Known, Opened, Samples, Step, Stop},
@@ -65,6 +66,7 @@ struct Track {
     /// The track as the input describes it.
     params: StreamParams,
     edits: Vec<Cut>,
+    look: Option<Look>,
     /// What the output is told about the track.
     wrote: StreamDesc,
     /// The decode time of the first sample: the one the input gave it, less
@@ -87,6 +89,7 @@ impl Track {
             timescale: found.params.timescale.get(),
             params: found.params,
             edits: found.edits,
+            look: found.look,
             wrote: found.wrote,
             first_decode: None,
             clock: 0,
@@ -416,13 +419,17 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
     }
 
     let sink = mux.finish_into().map_err(|e| write_failed(&e))?;
-    let file = sink.into_file().map_err(|error| {
+    let mut file = sink.into_file().map_err(|error| {
         if control.stopped() {
             MediaError::Cancelled
         } else {
             MediaError::io(&job.out.path, error)
         }
     })?;
+    let looks: Vec<(u32, &Look)> = tracks(&readings)
+        .filter_map(|track| Some((track.to, track.look.as_ref()?)))
+        .collect();
+    entry::write(&mut file, &looks).map_err(|error| MediaError::io(&job.out.path, error))?;
     drop(file);
     let streams: Vec<StreamDesc> = tracks(&readings)
         .map(|track| track.wrote.clone().in_container(job.out.container))
@@ -464,6 +471,8 @@ mod tests {
         let mut track = Track::new(Found {
             params: StreamParams::video(CodecId::H264, Timescale(1000), 64, 48),
             edits: vec![],
+            gapless: None,
+            look: None,
             wrote: StreamDesc::video(VideoCodec::H264),
         });
         track.to = 1;

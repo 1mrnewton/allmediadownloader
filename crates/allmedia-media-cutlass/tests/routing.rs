@@ -68,6 +68,17 @@ fn it_says_yes_to_what_it_does() {
         OpSpec::new(OpKind::Remux, vec![aac(m4a)], m4a),
         OpSpec::new(OpKind::ExtractAudio, vec![h264(mp4), aac(mp4)], m4a),
         OpSpec::new(OpKind::ExtractAudio, vec![aac(m4a)], m4a),
+        OpSpec::new(
+            OpKind::ExtractAudio,
+            vec![h264(mp4), aac(mp4)],
+            Container::Aac,
+        ),
+        OpSpec::new(
+            OpKind::ExtractAudio,
+            vec![h264(mp4), aac(mp4)],
+            Container::Mp3,
+        )
+        .converting_to(AudioTarget::new(AudioCodec::Mp3).at_kbps(192)),
     ];
     for spec in yes {
         assert_eq!(
@@ -89,17 +100,17 @@ fn it_gives_a_readable_reason_for_what_it_does_not_do() {
     let vp9_opus = OpSpec::new(
         OpKind::Merge,
         vec![video(VideoCodec::Vp9, webm), audio(AudioCodec::Opus, webm)],
-        webm,
+        mp4,
     );
-    assert_eq!(reason(&vp9_opus), "Can't write WebM yet");
+    assert_eq!(reason(&vp9_opus), "Can't put WebM into an MP4 yet");
 
-    let to_mp3 = OpSpec::new(
+    let to_opus = OpSpec::new(
         OpKind::ExtractAudio,
         vec![h264(mp4), aac(mp4)],
-        Container::Mp3,
+        Container::Ogg,
     )
-    .converting_to(AudioTarget::new(AudioCodec::Mp3).at_kbps(192));
-    assert_eq!(reason(&to_mp3), "Can't convert audio to MP3 yet");
+    .converting_to(AudioTarget::new(AudioCodec::Opus).at_kbps(128));
+    assert_eq!(reason(&to_opus), "Can't convert audio to Opus yet");
 
     let ts_merge = OpSpec::new(OpKind::Merge, vec![h264(ts), aac(ts)], mp4);
     assert_eq!(reason(&ts_merge), "Can't merge MPEG-TS files yet");
@@ -147,12 +158,12 @@ fn a_router_with_only_this_backend_plans_the_mp4_merge_on_it() {
             video(VideoCodec::Vp9, Container::WebM),
             audio(AudioCodec::Opus, Container::WebM),
         ],
-        Container::WebM,
+        Container::Mp4,
     );
-    let refused = router.plan(&webm).err().expect("WebM is refused");
+    let refused = router.plan(&webm).err().expect("it is refused");
     assert_eq!(refused.refusals.len(), 1);
     assert_eq!(refused.refusals[0].backend, "cutlass");
-    assert_eq!(refused.refusals[0].reason, "Can't write WebM yet");
+    assert_eq!(refused.refusals[0].reason, "Can't put WebM into an MP4 yet");
 }
 
 #[test]
@@ -198,17 +209,17 @@ fn asked_directly_for_what_it_refuses_it_refuses_again() {
             dir.join("in.webm"),
             vec![video(VideoCodec::Vp9, webm), audio(AudioCodec::Opus, webm)],
         ),
-        out: Output::new(dir.join("out.webm"), webm),
+        out: Output::new(dir.join("out.mp4"), Container::Mp4),
     };
     let error = support::run(remux).expect_err("refused");
     let MediaError::Unsupported(refused) = &error else {
         panic!("expected a refusal, got {error:?}");
     };
     assert_eq!(refused.backends, ["cutlass"]);
-    assert_eq!(refused.refusals[0].reason, "Can't write WebM yet");
+    assert_eq!(refused.refusals[0].reason, "Can't put WebM into an MP4 yet");
     assert_eq!(
         error.to_string(),
-        "the cutlass backend can't remux VP9 (WebM) + Opus (WebM) into WebM: Can't write WebM yet"
+        "the cutlass backend can't remux VP9 (WebM) + Opus (WebM) into MP4: Can't put WebM into an MP4 yet"
     );
 
     let tag = MediaOp::Tag {

@@ -154,7 +154,9 @@ impl PartFile {
     /// Closes the file and leaves it where it is, with everything that was
     /// written to it on disk.
     pub(crate) async fn keep(mut self) -> io::Result<()> {
-        self.close().await?;
+        if self.file.is_some() {
+            self.close().await?;
+        }
         self.stays = true;
         Ok(())
     }
