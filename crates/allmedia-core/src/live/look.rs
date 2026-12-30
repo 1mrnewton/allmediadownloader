@@ -1,10 +1,14 @@
 //! Looking for newer signed files: at the start, every few hours after that,
 //! and when a page isn't understood.
 //!
-//! One task does all of it ([`keep_fresh`]), so there is one look at a time,
-//! and nobody who stops waiting for a look stops the look.
+//! Each of the two files has looks of its own, with their own pauses: they may
+//! be on different servers, and one that is slow or missing is no reason to
+//! keep the other from being used. One task does all of it ([`keep_fresh`]).
+//! So there is one look at a time for each file, and nobody who stops waiting
+//! for a look stops the look.
 
 use std::{
+    convert::Infallible,
     hash::{BuildHasher, RandomState},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -12,15 +16,17 @@ use std::{
 
 use allmedia_extract::{ExtractCx, Registry};
 use allmedia_net::{Net, NetConfig, NetError, RetryPolicy};
-use allmedia_patches::{Config, Content, Error, Patches, Payload, Published, Refresh, Version};
-use allmedia_scripts::{Limits, Payload as ScriptsPayload, ScriptFetcher, Scripts, with_scripts};
+use allmedia_patches::{
+    Config, Content, Error, Fetcher, Patches, Payload, Published, Refresh, Version,
+};
+use allmedia_scripts::{Limits, Payload as ScriptsPayload, Scripts, with_scripts};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
-    time::{sleep, timeout},
+    sync::{mpsc, watch},
+    time::sleep,
 };
 use tracing::{debug, info, warn};
 
-use super::{LastLook, LiveFixes, Reader, Shared, lock};
+use super::{LiveFixes, Reader, Shared, lock};
 use crate::source::raised;
 
 /// The pause after the first look that fails. It doubles with each one after
@@ -30,34 +36,58 @@ const FIRST_PAUSE: Duration = Duration::from_secs(5 * 60);
 /// No pause is longer, whatever a server or the app's own setting says.
 const LONGEST_PAUSE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// How long a page that isn't understood waits for a look. It has failed
-/// already; a server that says nothing should not keep that from the user.
+/// How long a page that isn't understood waits for something new. It has
+/// failed already; a server that says nothing should not keep that from the
+/// user.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The longest single sleep. The clock on the wall goes on while the computer
 /// sleeps, but timers don't, so it is looked at now and then.
 const GLANCE: Duration = Duration::from_secs(10 * 60);
 
-/// Somebody waits for a look. Its end is the answer.
-type Ask = oneshot::Sender<()>;
+/// Somebody waits for a look. Nothing is ever sent: the end of the look drops
+/// it, and that is the answer.
+type Ask = mpsc::Sender<Infallible>;
 
 /// The signed files, and what they repair.
 pub(super) struct Fixes {
-    patches: Patches,
-    scripts: ScriptFetcher,
+    patches: File<Payload>,
+    scripts: File<ScriptsPayload>,
     app: Version,
     /// The built-in extractors. A file of scripts replaces the one before it,
     /// so it is always put in front of these.
     base: Registry,
     /// Without any values.
     cx: ExtractCx,
-    look_every: Duration,
-    look_again_after: Duration,
-    patience: Duration,
+    pace: Pace,
+    pub(super) patience: Duration,
+}
+
+/// How often to look.
+struct Pace {
+    /// [`LiveFixes::look_every`]
+    every: Duration,
+    /// [`LiveFixes::look_again_after`]
+    again_after: Duration,
+}
+
+/// One of the signed files, and the looks for a newer one.
+struct File<P> {
+    fetcher: Fetcher<P>,
+    /// Whether there is a source and a key.
+    can_look: bool,
     ask: mpsc::UnboundedSender<Ask>,
     /// Until [`keep_fresh`] takes it. Gone from the start if there is nowhere
     /// to look.
     asked: Mutex<Option<mpsc::UnboundedReceiver<Ask>>>,
+    /// `None` until the first look is over.
+    last_look: Mutex<Option<LastLook>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LastLook {
+    pub(super) at: SystemTime,
+    pub(super) failed: bool,
 }
 
 /// How a look went.
@@ -92,33 +122,30 @@ impl Fixes {
             config.keys.clone_from(&live.keys);
             config
         };
-        let sources = &live.sources;
-        let can_look =
-            !live.keys.is_empty() && (sources.patches.is_some() || sources.scripts.is_some());
-        let (ask, asked) = mpsc::unbounded_channel();
         Ok(Self {
-            patches: Patches::new(config(&sources.patches)),
-            scripts: ScriptFetcher::new(config(&sources.scripts)),
+            patches: File::new(config(&live.sources.patches)),
+            scripts: File::new(config(&live.sources.scripts)),
             app,
             base: base.clone(),
             cx: cx.clone(),
-            look_every: live.look_every,
-            look_again_after: live.look_again_after,
+            pace: Pace {
+                every: live.look_every,
+                again_after: live.look_again_after,
+            },
             patience: PATIENCE,
-            ask,
-            asked: Mutex::new(can_look.then_some(asked)),
         })
     }
 
     /// Takes into use what an earlier run left. Makes no request.
     pub(super) fn load_cached(&self) {
-        cached(self.patches.load_cached());
-        cached(self.scripts.load_cached());
+        cached(self.patches.fetcher.load_cached());
+        cached(self.scripts.fetcher.load_cached());
     }
 
     /// What to read pages with, by the files in use.
     pub(super) fn reader(&self) -> Reader {
-        let (patches, scripts) = (self.patches.current(), self.scripts.current());
+        let patches: &Patches = &self.patches.fetcher;
+        let scripts = self.scripts.fetcher.current();
         let registry = match &scripts {
             Some(file) => {
                 let scripts = Scripts::from(&**file);
@@ -127,83 +154,107 @@ impl Fixes {
             None => self.base.clone(),
         };
         Reader {
-            cx: self.cx.clone().with_patches(self.patches.values()),
+            cx: self.cx.clone().with_patches(patches.values()),
             registry,
-            patches: patches.map(|file| file.serial()),
+            patches: patches.serial(),
             scripts: scripts.map(|file| file.serial()),
         }
     }
 
-    /// Waits for a look, but not for long. If the last one was a moment ago,
-    /// or the server wants to be left alone, that is over at once.
-    pub(super) async fn look_now(&self) {
-        let (ask, answer) = oneshot::channel();
-        if self.ask.send(ask).is_ok() {
-            let _ = timeout(self.patience, answer).await;
-        }
+    /// Asks for a look at each of the files. What is returned ends when both
+    /// are over. If the last look was a moment ago, or the server wants to be
+    /// left alone, that is at once.
+    pub(super) fn look_now(&self) -> mpsc::Receiver<Infallible> {
+        let (ask, answer) = mpsc::channel(1);
+        // An error means that nobody looks there, and drops it.
+        let _ = self.patches.ask.send(ask.clone());
+        let _ = self.scripts.ask.send(ask);
+        answer
     }
 
-    async fn look(&self) -> Outcome {
-        let (patches, scripts) = tokio::join!(self.patches.refresh(), self.scripts.refresh());
-        judge(patches).and(judge(scripts))
-    }
-}
-
-impl Outcome {
-    fn and(self, other: Self) -> Self {
-        Self {
-            is_new: self.is_new || other.is_new,
-            failed: self.failed || other.failed,
-            leave_alone: self.leave_alone.max(other.leave_alone),
-        }
+    /// `None` until each of the files there is a source for was looked for.
+    /// The time is that of the look that is longer ago.
+    pub(super) fn last_look(&self) -> Option<LastLook> {
+        let (patches, scripts) = (&self.patches, &self.scripts);
+        let looks = [
+            patches.can_look.then(|| *lock(&patches.last_look)),
+            scripts.can_look.then(|| *lock(&scripts.last_look)),
+        ];
+        let looks: Option<Vec<LastLook>> = looks.into_iter().flatten().collect();
+        let looks = looks?;
+        Some(LastLook {
+            at: looks.iter().map(|look| look.at).min()?,
+            failed: looks.iter().any(|look| look.failed),
+        })
     }
 }
 
 /// Looks for newer files until `closing` is raised, in a task of its own.
 pub(super) fn keep_fresh(shared: &Arc<Shared>, mut closing: watch::Receiver<bool>) {
-    let Some(fixes) = &shared.fixes else {
+    if shared.fixes.is_none() {
         return;
-    };
-    let Some(asked) = lock(&fixes.asked).take() else {
-        return;
-    };
+    }
     let shared = shared.clone();
     tokio::spawn(async move {
+        let Some(fixes) = &shared.fixes else {
+            return;
+        };
         // What is left half done by the end of a look is as if it had not
         // begun.
         tokio::select! {
             () = raised(&mut closing) => {}
-            () = look_again_and_again(&shared, asked) => {}
+            // In one task, so that each takes over with what the other has.
+            _ = async {
+                tokio::join!(
+                    fixes.patches.look_again_and_again(&shared, fixes),
+                    fixes.scripts.look_again_and_again(&shared, fixes),
+                )
+            } => {}
         }
     });
 }
 
-async fn look_again_and_again(shared: &Shared, mut asked: mpsc::UnboundedReceiver<Ask>) {
-    let Some(fixes) = &shared.fixes else {
-        return;
-    };
-    let mut failures = 0;
-    let mut ask = None;
-    loop {
-        let look = fixes.look().await;
-        if look.is_new {
-            shared.take_over(fixes);
+impl<P: Counted> File<P> {
+    fn new(config: Config) -> Self {
+        let can_look = config.source.is_some() && !config.keys.is_empty();
+        let (ask, asked) = mpsc::unbounded_channel();
+        Self {
+            fetcher: Fetcher::new(config),
+            can_look,
+            ask,
+            asked: Mutex::new(can_look.then_some(asked)),
+            last_look: Mutex::default(),
         }
-        failures = if look.failed { failures + 1 } else { 0 };
-        let now = SystemTime::now();
-        *lock(&shared.last_look) = LastLook {
-            at: Some(now),
-            failed: look.failed,
-        };
-        // This look is for everybody who has asked by now.
-        drop(ask);
-        while asked.try_recv().is_ok() {}
+    }
 
-        let pause = pause(failures, look.leave_alone, fixes.look_every, luck());
-        debug!(failures, ?pause, "the next look for newer signed files");
-        let leave_alone = look.leave_alone.unwrap_or_default();
-        let not_before = now + fixes.look_again_after.max(leave_alone).min(LONGEST_PAUSE);
-        ask = until(now + pause, not_before, &mut asked).await;
+    async fn look_again_and_again(&self, shared: &Shared, fixes: &Fixes) {
+        let Some(mut asked) = lock(&self.asked).take() else {
+            return;
+        };
+        let mut failures = 0;
+        let mut ask = None;
+        loop {
+            let look = judge(self.fetcher.refresh().await);
+            if look.is_new {
+                // Whatever becomes of the other file.
+                shared.take_over(fixes);
+            }
+            failures = if look.failed { failures + 1 } else { 0 };
+            let now = SystemTime::now();
+            *lock(&self.last_look) = Some(LastLook {
+                at: now,
+                failed: look.failed,
+            });
+            // This look is for everybody who has asked by now.
+            drop(ask);
+            while asked.try_recv().is_ok() {}
+
+            let pause = pause(failures, look.leave_alone, fixes.pace.every, luck());
+            debug!(kind = %P::KIND, failures, ?pause, "the next look for a newer signed file");
+            let leave_alone = look.leave_alone.unwrap_or_default();
+            let not_before = now + fixes.pace.again_after.max(leave_alone).min(LONGEST_PAUSE);
+            ask = until(now + pause, not_before, &mut asked).await;
+        }
     }
 }
 
@@ -373,23 +424,21 @@ mod tests {
     async fn who_asks_too_soon_is_answered_and_who_asks_later_makes_it_look() {
         let (tx, mut asked) = mpsc::unbounded_channel();
         let ask = || {
-            let (ask, answer) = oneshot::channel::<()>();
+            let (ask, answer) = mpsc::channel(1);
             tx.send(ask).unwrap();
             answer
         };
         let later = SystemTime::now() + HOUR;
-        let (first, second) = (ask(), ask());
+        let (mut first, mut second) = (ask(), ask());
         tokio::select! {
             _ = until(later, later, &mut asked) => panic!("it is not time yet"),
-            answers = async { (first.await, second.await) } => {
-                assert!(answers.0.is_err() && answers.1.is_err());
-            }
+            _ = async { (first.recv().await, second.recv().await) } => {}
         }
 
         let mut answer = ask();
         let ask = until(later, SystemTime::UNIX_EPOCH, &mut asked).await;
         assert!(ask.is_some());
-        assert!(answer.try_recv() == Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(answer.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         let ask = until(SystemTime::now(), later, &mut asked).await;
         assert!(ask.is_none(), "it is time");
     }

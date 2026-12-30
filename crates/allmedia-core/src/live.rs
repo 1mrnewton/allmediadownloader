@@ -13,6 +13,7 @@ mod look;
 use std::{
     fmt,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -21,7 +22,7 @@ use allmedia_engine::SourceRequest;
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, Registry};
 use allmedia_net::{NetConfig, NetError, Url, shown};
 pub use allmedia_scripts::PublicKey;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::sleep};
 use tracing::info;
 
 use look::Fixes;
@@ -177,16 +178,9 @@ pub struct LiveStatus {
 pub(crate) struct Sites(Arc<Shared>);
 
 struct Shared {
-    /// What counts from now on.
-    current: Mutex<Arc<Reader>>,
+    /// What counts from now on. Whoever waits for something new watches it.
+    current: watch::Sender<Arc<Reader>>,
     fixes: Option<Fixes>,
-    last_look: Mutex<LastLook>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct LastLook {
-    at: Option<SystemTime>,
-    failed: bool,
 }
 
 /// The extractors and their values. Never changed, only replaced as a whole.
@@ -244,9 +238,8 @@ impl Sites {
             scripts: None,
         };
         Self(Arc::new(Shared {
-            current: Mutex::new(Arc::new(reader)),
+            current: watch::Sender::new(Arc::new(reader)),
             fixes,
-            last_look: Mutex::default(),
         }))
     }
 
@@ -258,24 +251,35 @@ impl Sites {
 
     /// What is behind `link`, asked with the headers that came with it. If the
     /// site seems to have changed, newer files are looked for, and with
-    /// something new the link is tried once more.
+    /// something new the link is tried once more: with each of the two files,
+    /// as one can come long before the other.
     pub(crate) async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
-        let first = self.0.current();
-        let result = first.extract(link).await;
+        let mut current = self.0.current.subscribe();
+        let mut used = current.borrow_and_update().clone();
+        let mut result = used.extract(link).await;
         let Some(fixes) = &self.0.fixes else {
             return result;
         };
-        if !result.as_ref().is_err_and(has_changed) {
-            return result;
+        let mut patience = pin!(sleep(fixes.patience));
+        let mut look = None;
+        while result.as_ref().is_err_and(has_changed) {
+            let now = current.borrow_and_update().clone();
+            if !Arc::ptr_eq(&used, &now) {
+                info!(url = shown(&link.url), "trying the page again, repaired");
+                result = now.extract(link).await;
+                used = now;
+                continue;
+            }
+            let look = look.get_or_insert_with(|| fixes.look_now());
+            tokio::select! {
+                // What a look has brought is in use before it is over.
+                biased;
+                _ = current.changed() => {}
+                _ = look.recv() => return result,
+                () = &mut patience => return result,
+            }
         }
-        fixes.look_now().await;
-        // They may also have come while the page was read.
-        let now = self.0.current();
-        if Arc::ptr_eq(&first, &now) {
-            return result;
-        }
-        info!(url = shown(&link.url), "trying the page again, repaired");
-        now.extract(link).await
+        result
     }
 
     /// For another request to `link`, with the headers that came with it.
@@ -290,25 +294,25 @@ impl Sites {
 
     pub(crate) fn status(&self) -> LiveStatus {
         let current = self.0.current();
-        let last = *lock(&self.0.last_look);
+        let last = self.0.fixes.as_ref().and_then(Fixes::last_look);
         LiveStatus {
             patches: current.patches,
             scripts: current.scripts,
-            looked_at: last.at.map(unix_ms),
-            look_failed: last.failed,
+            looked_at: last.map(|last| unix_ms(last.at)),
+            look_failed: last.is_some_and(|last| last.failed),
         }
     }
 }
 
 impl Shared {
     fn current(&self) -> Arc<Reader> {
-        lock(&self.current).clone()
+        self.current.borrow().clone()
     }
 
     /// What `fixes` has by now is used by everybody who begins from here on.
+    /// Never called twice at the same time.
     fn take_over(&self, fixes: &Fixes) {
-        let reader = Arc::new(fixes.reader());
-        *lock(&self.current) = reader;
+        self.current.send_replace(Arc::new(fixes.reader()));
     }
 }
 

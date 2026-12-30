@@ -123,11 +123,18 @@ fn publish_patches(server: &Server, key: &SigningKey, number: u64, payload: &Val
     publish(server, PATCHES, file.unwrap());
 }
 
+/// For [`publish_script`]: a script for links of another site.
+const NO_USE: &str = "";
+
 fn publish_script(server: &Server, key: &SigningKey, number: u64, source: &str) {
+    let (host, source) = match source {
+        NO_USE => ("other.example", "function step() { return {}; }"),
+        source => ("127.0.0.1", source),
+    };
     let payload = json!({"scripts": [{
         "id": ID,
-        "links": ["127.0.0.1"],
-        "requests": ["127.0.0.1"],
+        "links": [host],
+        "requests": [host],
         "source": source,
     }]});
     let file = key.sign(Kind::Scripts, number, payload.to_string().as_bytes());
@@ -518,6 +525,67 @@ async fn without_live_fixes_nothing_is_asked_or_written() {
     let made = std::fs::read_dir(&*dir).unwrap();
     let made: Vec<_> = made.map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(made, ["downloads"]);
+}
+
+/// The other file is held for the whole test, so whatever waited for it would
+/// never go on. A page waits ten seconds for a look and then gives up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_has_come_is_used_while_the_other_is_held() {
+    let (server, key, extractor) = (site().await, test_key(), Changing::default());
+    publish_patches(&server, &key, 1, &json!({"patches": {}}));
+    publish_script(&server, &key, 1, NO_USE);
+    let dir = temp_dir("live-one-held");
+    let live = live(&server, &key, &dir);
+    let core = Core::spawn(with_live(&dir, &extractor, live)).await;
+    let core = core.unwrap();
+    first_look(&core).await;
+
+    api_moves_to(&server, 2);
+    publish_patches(&server, &key, 2, &version("2"));
+    let gate = server.hold(SCRIPTS, 0);
+    assert!(is_understood(&core, &page_of(&server)).await);
+    assert_eq!(gate.held(), 1);
+    assert_eq!(in_use(&core), (Some(2), Some(1)));
+    gate.open();
+
+    // The other way round.
+    let gate = server.hold(PATCHES, 0);
+    publish_script(&server, &key, 2, NO_USE);
+    api_moves_to(&server, 3);
+    let page = page_of(&server);
+    tokio::select! {
+        _ = core.inspect(&page) => panic!("the values that repair it are held"),
+        () = wait_until("the script", || in_use(&core) == (Some(2), Some(2))) => {}
+    }
+    assert_eq!(gate.held(), 1);
+    core.shutdown().await.unwrap();
+}
+
+/// The first of the two files doesn't help. The page is tried with it, and
+/// waits on for the other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_waits_for_the_second_file_if_the_first_does_not_help() {
+    let (server, key, extractor) = (site().await, test_key(), Changing::default());
+    let dir = temp_dir("live-both");
+    let live = live(&server, &key, &dir);
+    let core = Core::spawn(with_live(&dir, &extractor, live)).await;
+    let core = core.unwrap();
+    first_look(&core).await;
+
+    api_moves_to(&server, 2);
+    publish_script(&server, &key, 1, NO_USE);
+    publish_patches(&server, &key, 1, &version("2"));
+    let gate = server.hold(PATCHES, 0);
+    let page = page_of(&server);
+    let (is_understood, ()) = tokio::join!(is_understood(&core, &page), async {
+        let tried = || extractor.extractions() == 2;
+        wait_until("another try with the script", tried).await;
+        gate.open();
+    });
+    assert!(is_understood);
+    assert_eq!(extractor.extractions(), 3);
+    assert_eq!(in_use(&core), (Some(1), Some(1)));
+    core.shutdown().await.unwrap();
 }
 
 /// The answers are held for the whole test, so whatever waited for them would
