@@ -171,6 +171,12 @@ async fn the_app() {
             }
             fs::set_permissions(&torrents, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // When the state of the torrent was saved last.
+        let saved = |id| {
+            let state = fs::metadata(torrents.join(format!("{id}.resume")));
+            state.and_then(|state| state.modified()).ok()
+        };
+        let before = kept.and_then(saved);
         let core = Core::spawn(cfg.clone()).await.unwrap();
         let mut request = AddRequest::new(format!("{}{page}", server.base));
         request.headers = vec![("Cookie".into(), "sid=s3cr3t".into())];
@@ -188,6 +194,9 @@ async fn the_app() {
             }
         };
         completed(&core, id).await;
+        // That follows when the disk has the files, and then nothing more is
+        // written.
+        wait_until("the state of the torrent", || saved(id) > before).await;
         for kind in ["torrent", "resume", "made"] {
             assert!(torrents.join(format!("{id}.{kind}")).exists(), "{kind}");
         }
