@@ -248,6 +248,7 @@ fn file_as_ready(path: &Path, version: &str) -> Ready {
             url: "https://files.example/app".parse().unwrap(),
             size,
             sha256,
+            min_os: None,
         },
     }
 }

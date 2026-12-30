@@ -7,7 +7,7 @@ use serde::{
 };
 use serde_json::Value;
 
-use crate::{Sha256, System, Version, link::is_this_machine};
+use crate::{OsVersion, Sha256, System, Version, link::is_this_machine};
 
 /// The longest address, in bytes.
 const MAX_LINK: usize = 2048;
@@ -17,7 +17,7 @@ const MAX_SIZE: u64 = 4 << 30;
 
 /// The fields of a manifest and of an entry for a system.
 const FIELDS: [&str; 5] = ["version", "date", "notes", "direct_from", "files"];
-const FILE_FIELDS: [&str; 3] = ["url", "size", "sha256"];
+const FILE_FIELDS: [&str; 4] = ["url", "size", "sha256", "min_os"];
 
 /// What the newest version is, and where its files are: the payload of a
 /// signed file of the kind `update`.
@@ -59,9 +59,18 @@ pub struct Package {
     pub url: Url,
     pub size: u64,
     pub sha256: Sha256,
+    /// The lowest version of the system that it runs on.
+    pub min_os: Option<OsVersion>,
 }
 
 impl Package {
+    /// Whether both are one file at one address. What else is said of it can
+    /// be another thing.
+    pub(crate) fn is_same_file(&self, other: &Self) -> bool {
+        let file = |package: &Self| (package.url.clone(), package.size, package.sha256);
+        file(self) == file(other)
+    }
+
     /// Whether both have one address and are not the same file. Then at least
     /// one of them can't be there.
     fn clashes_with(&self, other: &Self) -> bool {
@@ -86,8 +95,9 @@ impl Manifest {
         raw.check()
     }
 
-    /// Like [`Manifest::parse`], but also refuses what that leaves out. For
-    /// whoever makes a manifest: there, an unknown name is a misspelled one.
+    /// Like [`Manifest::parse`], but also refuses what that leaves out, and a
+    /// `min_os` that no app could compare. For whoever makes a manifest: there,
+    /// an unknown name is a misspelled one.
     pub fn parse_strict(json: &[u8]) -> Result<Self, BadManifest> {
         let manifest = Self::parse(json)?;
         let value: Value = serde_json::from_slice(json).map_err(|e| BadManifest(e.to_string()))?;
@@ -106,6 +116,14 @@ impl Manifest {
         only(files, &System::ALL.map(System::name))?;
         for file in files.as_object().into_iter().flat_map(|o| o.values()) {
             only(file, &FILE_FIELDS)?;
+        }
+        for (system, package) in &manifest.files {
+            if package.min_os.is_some() && !system.tells_version() {
+                return bad(format_args!(
+                    "`min_os` is there for {system}, whose version the app can't tell: \
+                     it would offer the file to nobody"
+                ));
+            }
         }
         Ok(manifest)
     }
@@ -130,6 +148,7 @@ impl fmt::Debug for Package {
             .field("url", &shown(&self.url))
             .field("size", &self.size)
             .field("sha256", &self.sha256)
+            .field("min_os", &self.min_os)
             .finish()
     }
 }
@@ -161,6 +180,8 @@ struct RawPackage {
     url: String,
     size: u64,
     sha256: String,
+    #[serde(default, deserialize_with = "present")]
+    min_os: Option<String>,
 }
 
 impl Raw {
@@ -198,10 +219,16 @@ impl Raw {
                     "`sha256` for {system} is not 64 hexadecimal digits"
                 ));
             };
+            let min_os = match raw.min_os.map(|text| text.parse()) {
+                None => None,
+                Some(Ok(version)) => Some(version),
+                Some(Err(e)) => return bad(format_args!("`min_os` for {system} is {e}")),
+            };
             let package = Package {
                 url,
                 size: raw.size,
                 sha256,
+                min_os,
             };
             // Packages built in a folder for each system often have one name.
             if let Some((other, _)) = files.iter().find(|(_, other)| other.clashes_with(&package)) {
@@ -433,6 +460,16 @@ mod tests {
                 "/files/windows-x86_64/sha256",
                 vec![json!("null"), json!(""), json!(&SUM[1..])],
             ),
+            (
+                "/files/macos-aarch64/min_os",
+                vec![
+                    json!(null),
+                    json!(""),
+                    json!(13),
+                    json!("13.x"),
+                    json!("macOS 13"),
+                ],
+            ),
         ] {
             for value in values {
                 let error = parse(&with(place, value.clone())).err();
@@ -506,6 +543,28 @@ mod tests {
             let name = place.rsplit('/').next().unwrap();
             assert!(error.to_string().contains(name), "{error}");
         }
+    }
+
+    #[test]
+    fn the_lowest_system_may_be_there() {
+        let min_os = |json: &Value, system| parse(json).unwrap().files[&system].min_os;
+        assert_eq!(min_os(&manifest(), System::MacosAarch64), None);
+        let json = with("/files/macos-aarch64/min_os", json!("13.3"));
+        assert_eq!(min_os(&json, System::MacosAarch64), "13.3".parse().ok());
+        assert_eq!(min_os(&json, System::WindowsX86_64), None);
+        let strict = |json: &Value| Manifest::parse_strict(json.to_string().as_bytes());
+        assert_eq!(strict(&json), parse(&json));
+
+        // A later version may be able to tell that of Windows, and this one
+        // has to understand its manifest. But it is not signed here.
+        let json = with("/files/windows-x86_64/min_os", json!("10.0.19045"));
+        let expected = "10.0.19045".parse().ok();
+        assert_eq!(min_os(&json, System::WindowsX86_64), expected);
+        let error = strict(&json).unwrap_err().to_string();
+        assert!(
+            error.contains("min_os") && error.contains("windows"),
+            "{error}"
+        );
     }
 
     #[test]

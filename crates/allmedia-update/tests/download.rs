@@ -419,6 +419,9 @@ async fn a_newer_manifest_during_a_download_decides() {
             site.manifest("0.2.0").replace("2026-12-25", "2026-12-26"),
             true,
         ),
+        // The file needs a certain system, and that is there, or not.
+        (12, site.manifest_with(r#""min_os": "13.3""#), true),
+        (14, site.manifest_with(r#""min_os": "99""#), false),
     ] {
         let first = if serial == 5 { 5 } else { serial - 1 };
         site.publishes(first, "0.2.0");
@@ -433,7 +436,10 @@ async fn a_newer_manifest_during_a_download_decides() {
         let result = download.await.unwrap();
         let ready = ready_after_a_restart(&site).await;
         if offered {
-            assert_eq!(ready, Some(result.unwrap()));
+            let ready = ready.unwrap();
+            assert_eq!(ready.path, result.unwrap().path, "{serial}");
+            // Or the next download would be done before it began.
+            fs::remove_file(ready.path).unwrap();
         } else {
             assert!(matches!(result, Err(Error::Replaced)), "{result:?}");
             assert_eq!(ready, None);

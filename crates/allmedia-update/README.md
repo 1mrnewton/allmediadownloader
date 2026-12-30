@@ -28,8 +28,11 @@ match updates.check().await? {
         let stop = std::future::pending(); // or a future that ends on "Cancel"
         updates.download(&release, progress, stop).await?;
     }
-    Check::TooOld(news) | Check::NotForThisSystem(news) => {
+    Check::TooOld(news) => {
         println!("{} is out, to install by hand: {}", news.version, news.notes);
+    }
+    Check::NotForThisSystem(news, why) => {
+        println!("{} is out, but not for this system: {why}", news.version);
     }
     Check::UpToDate | Check::Off => {}
 }
@@ -58,7 +61,8 @@ signs it.
     "macos-aarch64": {
       "url": "https://files.example/0.2.0/app.dmg",
       "size": 31457280,
-      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "min_os": "13.3"
     }
   }
 }
@@ -72,6 +76,12 @@ signs it.
   Older ones are told that there is a new version, and to install it by hand.
 - `files`: by system: `macos-aarch64`, `macos-x86_64`, `windows-x86_64`,
   `linux-x86_64`, `linux-aarch64`. Leave out what there is no file for.
+- `min_os`, optional, for each file: the lowest version of the system that it
+  runs on, one to four numbers. For a Mac that is the `LSMinimumSystemVersion` of
+  the app. On an older system the version is not offered, and
+  `Check::NotForThisSystem` says why. Only a Mac tells its version in a way that
+  needs no other crate, in a file. A file for Windows or Linux with this field
+  would be offered to nobody, so `allmedia-sign` does not sign one.
 
 **What is strict.** Everything above has to be there and right, for every system
 in the list and not only the one that asks. A name that comes twice, `null`, a
@@ -83,8 +93,10 @@ a file, and an entry for an unknown system, whatever is in it. So a later
 manifest can say more, and the versions that are out there still find their
 update. It follows that a new field can never be a condition: old versions
 would not know that they have to check it. A condition needs a manifest that
-they refuse or a file they are not given. `allmedia-sign` does not sign unknown
-names, because there they are misspelled ones.
+they refuse or a file they are not given. (`direct_from` and `min_os` are
+conditions, and every app that looks for updates knows both: they came before
+the first one did.) `allmedia-sign` does not sign unknown names, because there
+they are misspelled ones.
 
 ## What is checked
 
@@ -96,7 +108,8 @@ A release is offered only if all of this holds.
 3. Its serial number is not lower than the highest one seen. The number of a
    genuine manifest counts from the moment its signature was found right, also
    if this version can't read the rest.
-4. Its version is higher than the one that runs.
+4. Its version is higher than the one that runs, and there is a file that runs
+   on this system.
 
 A file is ready only if it has the size and the SHA-256 of that manifest.
 `ready` reads all of it and checks again each time, against the signed manifest

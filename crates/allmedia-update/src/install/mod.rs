@@ -5,7 +5,7 @@
 //! from then on the new one. What a process that was cut off leaves over is
 //! beside it, and [`Updates::clean_after`] removes it.
 
-mod bundle;
+pub(crate) mod bundle;
 mod error;
 pub(crate) mod image;
 mod place;

@@ -10,7 +10,7 @@ use std::{fs, future::pending};
 use allmedia_net::{Net, NetConfig, Url};
 use allmedia_signed::PublicKey;
 use allmedia_testkit::{ServerConfig, body, body_salted, serve};
-use allmedia_update::{Check, Config, System, Updates};
+use allmedia_update::{Check, Config, System, Unfit, Updates};
 use support::Folder;
 
 const NOTES: &str = "--notes https://files.example/0.2.0.html";
@@ -72,7 +72,10 @@ async fn a_manifest_for_two_files_is_signed_and_the_app_takes_it() {
     }
     let linux = app(&folder, &source, key, System::LinuxX86_64);
     let check = linux.check().await.unwrap();
-    assert!(matches!(check, Check::NotForThisSystem(_)), "{check:?}");
+    assert!(
+        matches!(check, Check::NotForThisSystem(_, Unfit::NoFile)),
+        "{check:?}"
+    );
 }
 
 #[test]
