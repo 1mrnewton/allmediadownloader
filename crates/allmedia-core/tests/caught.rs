@@ -347,6 +347,64 @@ async fn the_answer_of_the_youtube_extractor_is_final() {
     s.core.shutdown().await.unwrap();
 }
 
+/// All requests go to a server of this test, which stands in for a proxy. So
+/// none leaves this machine, whoever a link is for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_youtube_that_no_extractor_knows_is_no_way_around_it() {
+    let mut s = Setup::of("caught-final-host", "youtube").await;
+    s.cfg.net.proxy = Some(s.server.url_for("/"));
+    s.restart().await;
+    let add = async |link: &str, on: &str, wants_link| {
+        let mut request = caught(link, on);
+        request.page.as_mut().unwrap().wants_link = wants_link;
+        s.add(request).await
+    };
+    let stream = "http://r1.googlevideo.com/videoplayback";
+    for (link, on) in [
+        (stream, "https://www.youtube.com/"),
+        (stream, "https://www.youtube.com/clip/7"),
+        (stream, "https://m.youtube.com/"),
+        (stream, "https://music.youtube.com/library"),
+        (stream, "https://www.youtube-nocookie.com/"),
+        ("http://googlevideo.com/videoplayback", "http://youtube.com"),
+        (
+            "http://www.youtube.com/videoplayback",
+            "https://www.youtube.com/",
+        ),
+    ] {
+        for wants_link in [false, true] {
+            let id = add(link, on, wants_link).await;
+            expect_failure(&s.core, id, FailureKind::Unsupported).await;
+        }
+    }
+    assert_eq!(s.server.state.request_log.lock().unwrap().len(), 0);
+
+    // A file from elsewhere, one's own video, and another site.
+    for (link, on) in [
+        (
+            "http://files.example/videoplayback",
+            "https://www.youtube.com/",
+        ),
+        (stream, "https://studio.youtube.com/"),
+        (stream, "https://notyoutube.com/"),
+        (
+            "http://notgooglevideo.com/videoplayback",
+            "https://www.youtube.com/",
+        ),
+    ] {
+        // A proxy is asked for the whole link.
+        s.server.add_body(link, s.body(4), "\"4\"");
+        let before = s.requests_to(link);
+        for wants_link in [false, true] {
+            let id = add(link, on, wants_link).await;
+            assert!(read(&s.completes(id).await) == s.body(4), "{link} {on}");
+        }
+        assert!(s.requests_to(link) > before);
+    }
+    assert_eq!(s.site.extractions(), 0);
+    s.core.shutdown().await.unwrap();
+}
+
 /// Reads the pages under `/watch/`. The text of one is the link to its video,
 /// or nothing.
 struct Reader;

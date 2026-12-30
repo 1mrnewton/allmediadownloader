@@ -47,7 +47,8 @@ pub struct CaughtPage {
     /// was about to save, and not what a player on the page was seen to load.
     /// The page is not read then, whatever its site.
     ///
-    /// Not on YouTube: there the extractor's answer is the only one.
+    /// Not with YouTube's own media: there the extractor's answer is the only
+    /// one.
     pub wants_link: bool,
 }
 

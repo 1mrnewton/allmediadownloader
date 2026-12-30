@@ -19,9 +19,45 @@ use crate::{
     task::{Internal, JobTask},
 };
 
-/// Extractors whose answer is the only one: what a player of theirs was seen
+/// A site whose extractor has the only answer: what a player there was seen
 /// to load is no way around it.
-const FINAL: &[&str] = &["youtube"];
+struct Final {
+    extractor: &'static str,
+    /// Where it has players, without a leading `www.`. On its other pages,
+    /// which the extractor does not know, it holds as well.
+    pages: &'static [&'static str],
+    /// The domain that its players load from.
+    media: &'static str,
+}
+
+const FINAL: &[Final] = &[Final {
+    extractor: "youtube",
+    // Not `studio.`, where people download the videos that are their own.
+    pages: &[
+        "youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtube-nocookie.com",
+    ],
+    media: "googlevideo.com",
+}];
+
+impl Final {
+    /// Whether `link` was caught on `page` and is the site's own. Its pages
+    /// have links to everywhere else, too: a file that somebody downloads
+    /// from there has nothing to do with its videos.
+    fn has(&self, page: &Url, link: &Url) -> bool {
+        let is_page = |url: &Url| {
+            let host = url.host_str().unwrap_or_default();
+            self.pages.contains(&host.trim_start_matches("www."))
+        };
+        let is_media = || {
+            let sub = link.host_str().and_then(|h| h.strip_suffix(self.media));
+            sub.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        };
+        is_page(page) && (is_page(link) || is_media())
+    }
+}
 
 /// How the page of a caught link is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +66,9 @@ enum Reading {
     First,
     /// What it says holds.
     Only,
+    /// Not at all, because no extractor knows it, and the caught link is no
+    /// way either.
+    Neither,
 }
 
 impl JobTask {
@@ -58,6 +97,9 @@ impl JobTask {
     async fn look_at_page(&mut self, caught: &Caught, read: bool) -> Option<Looked> {
         let page = caught.page_request(&self.link)?;
         let reading = caught.reading(&page.url, &self.link.url, self.media.sites())?;
+        if reading == Reading::Neither {
+            return Some(Failure::from(ExtractError::Unsupported(page.url)).into());
+        }
         let mut looked = self.media.resolve(&page, &self.plan, read).await;
         if is_no_page(&looked) {
             looked = Failure::from(ExtractError::NoMedia(page.url.clone())).into();
@@ -119,8 +161,11 @@ impl Caught {
         if page == link || is_page {
             return None;
         }
-        let site = sites.site_of(page)?;
-        match FINAL.contains(&site) {
+        let Some(site) = sites.site_of(page) else {
+            let is_final = FINAL.iter().any(|site| site.has(page, link));
+            return is_final.then_some(Reading::Neither);
+        };
+        match FINAL.iter().any(|one| one.extractor == site) {
             true => Some(Reading::Only),
             false => (!self.wants_link && !is_other_file(link)).then_some(Reading::First),
         }
