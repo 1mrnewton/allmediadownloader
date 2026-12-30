@@ -56,6 +56,7 @@ router.run(op, &NoProgress, CancelToken::new()).await?;
 
 Without ffmpeg there is still a backend. It answers "Needs ffmpeg" to
 everything, and a router passes that on.
+`would_support` tells which operations it would take with one.
 
 ## Which ffmpeg
 

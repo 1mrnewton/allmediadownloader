@@ -64,8 +64,7 @@ impl Encoders {
         }
     }
 
-    /// Everything there, for tests of other parts.
-    #[cfg(test)]
+    /// Everything there, as in the builds that are offered for download.
     pub(crate) fn all() -> Self {
         Self {
             mp3: true,
