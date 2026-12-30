@@ -243,6 +243,7 @@ pub(crate) fn open<'a>(
         tracks.push(Found {
             params,
             edits: Vec::new(),
+            look: None,
             wrote,
         });
     }

@@ -69,6 +69,7 @@
 
 mod clock;
 mod copy;
+mod entry;
 mod fault;
 mod files;
 mod heads;

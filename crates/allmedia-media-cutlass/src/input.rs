@@ -12,6 +12,7 @@ use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use cutlass_isobmff::{Packet, StreamParams};
 
 use crate::{
+    entry::Look,
     files::{Pieces, Watch},
     heads::Head,
     job::Control,
@@ -46,6 +47,8 @@ pub(crate) struct Found {
     /// Everything the input says about it. The number is the input's own.
     pub(crate) params: StreamParams,
     pub(crate) edits: Vec<Cut>,
+    /// How its picture is shown, if that is not as it is stored.
+    pub(crate) look: Option<Look>,
     /// What the output is told about the track.
     pub(crate) wrote: StreamDesc,
 }

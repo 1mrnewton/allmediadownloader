@@ -7,6 +7,7 @@ use allmedia_media::{AudioCodec, Container, MediaError, StreamDesc, StreamKind, 
 use cutlass_isobmff::{CodecId, Demux as _, Error, IsoBmff, MediaKind, Packet, Stream};
 
 use crate::{
+    entry::Look,
     fault,
     files::Pieces,
     heads::{self, Head},
@@ -134,6 +135,7 @@ pub(crate) fn open<'a>(
         return Err(MediaError::protected(&path, mark));
     }
 
+    let movie = heads::movie(&mut pieces, control)?;
     let mut ids = Vec::new();
     let mut tracks = Vec::new();
     let mut seen = [0usize; 2];
@@ -153,12 +155,14 @@ pub(crate) fn open<'a>(
             Take::FirstAudio => continue,
         }
         let codec = copyable(stream).map_err(&unfit)?;
-        if stream.display != Default::default() {
-            return Err(unfit(
-                "its video is stored turned on its side, and the turn can't be carried over yet"
-                    .into(),
-            ));
-        }
+        let look = match stream.params.kind {
+            MediaKind::Video(video) => {
+                let stored = (video.width, video.height);
+                Look::read(&movie, stream.params.track_id, stored)
+                    .map_err(|reason| unfit(reason.into()))?
+            }
+            _ => None,
+        };
         // The operation's own word on the track's language comes first,
         // then the file's.
         let language = input::said_language(input, kind, ordinal)
@@ -177,6 +181,7 @@ pub(crate) fn open<'a>(
                     rate: edit.media_rate,
                 })
                 .collect(),
+            look,
             wrote,
         });
     }

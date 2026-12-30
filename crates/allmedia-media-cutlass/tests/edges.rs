@@ -666,16 +666,9 @@ fn protected_media_is_recognised_and_refused() {
 }
 
 #[test]
-fn a_picture_stored_turned_is_not_copied_upright() {
+fn the_sound_of_a_turned_picture_is_taken_out_as_it_is() {
     let dir = support::scratch("turned");
     let input = place("rotated.mp4", &dir).expect("place");
-    let error = support::run(remux(input.clone(), dir.join("out.mp4"))).expect_err("turned");
-    let (path, reason) = unfit(&error);
-    assert_eq!(path, input);
-    assert!(reason.contains("turned on its side"), "{reason}");
-    assert_eq!(listing(&dir), ["rotated.mp4"]);
-
-    // Its sound has no side to turn on.
     let extract = MediaOp::ExtractAudio {
         input: Input::new(input, vec![h264(MP4), aac(MP4)]),
         out: Output::new(dir.join("out.m4a"), M4A),
