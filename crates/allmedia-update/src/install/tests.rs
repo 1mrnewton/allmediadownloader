@@ -28,7 +28,7 @@ enum Cut {
 
 /// An image is a folder whose content is copied to where it is attached, and
 /// the signature of an app is a file in it: `whole` or `broken`, and the team.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct StandIn {
     image: PathBuf,
     /// The disk can't exchange two names.
@@ -38,7 +38,17 @@ struct StandIn {
     bad_copy: bool,
     /// The first try to detach fails.
     in_use: AtomicBool,
+    /// What happens at a step, besides.
+    at: Option<At>,
     log: Mutex<Vec<Vec<OsString>>>,
+}
+
+type At = (Step, Box<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for StandIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandIn").finish_non_exhaustive()
+    }
 }
 
 impl StandIn {
@@ -138,6 +148,9 @@ impl Tools for StandIn {
     }
 
     fn reached(&self, step: Step) {
+        if let Some((_, happens)) = self.at.as_ref().filter(|(at, _)| *at == step) {
+            happens();
+        }
         if self.cut == Some(Cut::After(step)) {
             end_here();
         }
@@ -410,6 +423,50 @@ fn what_is_not_the_next_version_of_this_app_is_refused() {
         assert!(expected(&error), "{name}: {error:?}");
         assert!(!error.to_string().is_empty());
         mac.is_untouched();
+    }
+}
+
+/// The user put a newer one there by hand, and an older one still runs.
+#[test]
+fn a_newer_app_at_the_place_stays() {
+    let is_refused = |mac: &Mac, tools: StandIn| {
+        let (result, tools) = mac.install(tools);
+        let error = result.unwrap_err();
+        let InstallError::NewerInstalled { found, installed } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            [found, installed].map(ToString::to_string),
+            ["0.2.0", "0.9.0"]
+        );
+        assert_eq!(names(&mac.0.join("apps")), [APP]);
+        let program = fs::read(mac.app().join("Contents/MacOS/run")).unwrap();
+        assert_eq!(program, b"program 0.9.0");
+        tools
+    };
+    // Before the update came, and then nothing is attached either.
+    let mac = Mac::new("newer-there");
+    make_app(&mac.app(), ID, "0.9.0", Some("whole not set"));
+    let tools = is_refused(&mac, mac.tools());
+    assert!(tools.log.lock().unwrap().is_empty());
+
+    // While it is put in place.
+    let mac = Mac::new("newer-comes");
+    let app = mac.app();
+    let comes = move || make_app(&app, ID, "0.9.0", Some("whole not set"));
+    let tools = StandIn {
+        at: Some((Step::Detached, Box::new(comes))),
+        ..mac.tools()
+    };
+    is_refused(&mac, tools);
+
+    // One between the two is replaced, and so is the same one: it can be a
+    // test version, which has the number of its release.
+    for version in ["0.1.5", "0.2.0"] {
+        let mac = Mac::new(&format!("there-{version}"));
+        make_app(&mac.app(), ID, version, Some("whole not set"));
+        let _ = mac.install(mac.tools()).0.unwrap();
+        assert!(content(&mac.app()) == content(&mac.theirs()));
     }
 }
 

@@ -161,6 +161,7 @@ impl Install {
     ) -> Result<PathBuf, InstallError> {
         let tools = &*self.tools;
         let ours = About::read(app)?;
+        self.is_no_step_back(&ours)?;
         let team = bundle::team_of(tools, app)?;
         let new = place::new_beside(app);
         let work = || {
@@ -179,12 +180,29 @@ impl Install {
             let about = self.check(&new, &ours, team.as_deref())?;
             place::sync_all(&new).map_err(failed(&new))?;
             tools.reached(Step::CopyChecked);
+            // All this took some seconds, in which the user can have put
+            // another app there.
+            self.is_no_step_back(&About::read(app)?)?;
             place::swap(tools, app)?;
             Ok(about.program(app))
         };
         work().inspect_err(|_| {
             let _ = place::remove(&new);
         })
+    }
+
+    /// Whether the app at the place, `ours`, is no newer than the update. It
+    /// need not be the version that is running: the user can have put a newer
+    /// one there and not started it yet.
+    fn is_no_step_back(&self, ours: &About) -> Result<(), InstallError> {
+        // As in `check`: one with the same number can be a test version of it.
+        match ours.version > self.ready.version.without_pre() {
+            true => Err(InstallError::NewerInstalled {
+                found: self.ready.version.clone(),
+                installed: ours.version.clone(),
+            }),
+            false => Ok(()),
+        }
     }
 
     /// Whether the app at `path` is the one to take the place of `ours`.

@@ -27,6 +27,9 @@ pub enum InstallError {
     Changed,
     /// It is not newer than what is running.
     NotNewer { found: Version, running: Version },
+    /// The app at its place is newer than the update: the user put it there
+    /// while an older one is running. It only has to be started.
+    NewerInstalled { found: Version, installed: Version },
     /// It is newer, and not the version the manifest spoke of.
     OtherVersion { found: Version, expected: Version },
     /// There is no app in the disk image.
@@ -69,6 +72,10 @@ impl fmt::Display for InstallError {
             Self::NotNewer { found, running } => {
                 write!(f, "the update is version {found}, and {running} is running")
             }
+            Self::NewerInstalled { found, installed } => write!(
+                f,
+                "the update is version {found}, and the newer {installed} is installed already"
+            ),
             Self::OtherVersion { found, expected } => {
                 write!(f, "the update is version {found} and should be {expected}")
             }

@@ -207,6 +207,13 @@ async fn started(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
 `carry_out` takes a few seconds and reads the file once more. If it fails, the
 old app is at its place, whole, and what was begun is removed.
 
+On a Mac the app at the place need not be the one that runs: somebody can put a
+newer one there by hand and not start it yet. Then `carry_out` fails with
+`NewerInstalled` and leaves it there; all it takes is a restart of the app. One
+with the same number as the update is replaced, because it can be a test version
+of it: an app's own list can't say `-beta.1`. An AppImage doesn't tell its version
+without being run, and on Windows this is up to the installer.
+
 - **macOS** (`.dmg`): `hdiutil` attaches the image read-only and unseen. There
   has to be one app at its top, with the bundle identifier of the running app
   and the version of the manifest (without its `-beta.1`, which Apple does not
