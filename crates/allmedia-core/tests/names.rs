@@ -156,6 +156,36 @@ async fn a_title_gives_a_name_with_one_ending() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_title_with_named_characters_is_read_as_a_browser_reads_it() {
+    let clip = r#"<video src="/clip.mp4"></video>"#;
+    let titled = |title: &str| format!("<title>{title}</title>{clip}");
+    let base = serve_pages(vec![
+        Page::new(
+            "/named",
+            "text/html",
+            titled("M&uuml;nchen &ndash; it&rsquo;s here&hellip;"),
+        ),
+        Page::new("/numbered", "text/html", titled("Day 1 &#150; Day 2")),
+        Page::new("/clip.mp4", "video/mp4", "video"),
+    ])
+    .await;
+    let dir = temp_dir("names-characters");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    for (path, title) in [
+        ("/named", "München – it’s here…"),
+        ("/numbered", "Day 1 – Day 2"),
+    ] {
+        let request = AddRequest::new(format!("{base}{path}"));
+        let id = core.add(request).await.unwrap();
+        let job = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        assert_eq!(job.name, format!("{title}.mp4"));
+        assert_eq!(job.details.title.as_deref(), Some(title));
+        assert!(job.dest.unwrap().is_file());
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_apps_that_want_one_name_get_two() {
     let server = serve(ServerConfig::new(KIB)).await;
     let links = ["/a/clip.bin", "/b/clip.bin"];

@@ -5,7 +5,9 @@
 //! tags in pages that are mostly machine-generated, and a tolerant scanner
 //! does that in a few hundred lines without a dependency.
 
-use std::borrow::Cow;
+mod entities;
+
+pub use entities::unescape;
 
 /// One start tag: lowercase attribute names, decoded values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,57 +222,6 @@ fn scripts_where(html: &str, wanted: impl Fn(&Tag) -> bool) -> Vec<String> {
     out
 }
 
-/// Longest character reference looked at, from `&` to `;`, in bytes.
-const MAX_REFERENCE: usize = 12;
-
-/// Decodes HTML character references (`&amp;`, `&#39;`, `&#x2F;`, ...).
-/// Unknown named references are left as they are.
-pub fn unescape(s: &str) -> Cow<'_, str> {
-    if !s.contains('&') {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        rest = &rest[amp..];
-        // Search bytes, not text: the window may end inside a character.
-        let window = &rest.as_bytes()[..rest.len().min(MAX_REFERENCE)];
-        let Some(semi) = window.iter().position(|b| *b == b';') else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let entity = &rest[1..semi];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "nbsp" => Some('\u{a0}'),
-            _ => entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,57 +333,13 @@ mod tests {
         assert_eq!(start_tag("<video", 6), (Tag { attrs: vec![] }, 6));
     }
 
+    /// A link in an attribute keeps its parameters, whatever they are called.
     #[test]
-    fn entities() {
-        assert_eq!(unescape("a &lt;b&gt; &#39;c&#x27; &#47;"), "a <b> 'c' /");
-        assert_eq!(unescape("AT&T &unknown; & ;"), "AT&T &unknown; & ;");
-        assert!(matches!(unescape("plain"), Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn ampersand_near_multibyte_text() {
-        assert_eq!(unescape("Rock & roll 🌅"), "Rock & roll 🌅");
-        // The character starts at every distance from the '&', so it also
-        // straddles the end of the search window.
-        for offset in 1..=14 {
-            for c in ["é", "€", "🌅"] {
-                let s = format!("&{}{c}; tail", "x".repeat(offset - 1));
-                assert_eq!(unescape(&s), s, "offset {offset}");
-            }
-        }
-        assert_eq!(unescape("é&amp;🌅&#x1F305;"), "é&🌅🌅");
-    }
-
-    #[test]
-    fn unescape_never_panics() {
-        const PARTS: [&str; 14] = [
-            "&",
-            ";",
-            "#",
-            "x",
-            "amp",
-            "&#",
-            "&lt;",
-            "9999999999",
-            "D800",
-            " ",
-            "é",
-            "€",
-            "🌅",
-            "\u{301}",
-        ];
-        // A fixed xorshift sequence: the same strings on every run.
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        for _ in 0..5_000 {
-            let mut s = String::new();
-            for _ in 0..12 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                s.push_str(PARTS[(state >> 32) as usize % PARTS.len()]);
-            }
-            let _ = unescape(&s);
-        }
+    fn names_in_attributes() {
+        let page = r#"<a href="/v?a=1&copy=2&reg2=3&lt" title='M&uuml;nchen &copy 2024'>"#;
+        let link = &tags(page, "a")[0];
+        assert_eq!(link.attr("href"), Some("/v?a=1&copy=2&reg2=3<"));
+        assert_eq!(link.attr("title"), Some("München © 2024"));
     }
 
     #[test]
