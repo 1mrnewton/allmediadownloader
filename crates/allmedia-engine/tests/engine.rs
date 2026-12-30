@@ -14,8 +14,8 @@ use std::{
 };
 
 use allmedia_engine::{
-    BoxFuture, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, RateLimiter,
-    ResumeState, Segment, Source, SourceRequest, UrlSource,
+    BoxFuture, DownloadOptions, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo,
+    RateLimiter, ResumeState, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy, Url};
 use allmedia_testkit::{Gate, Page, Server, ServerConfig, serve, serve_pages};
@@ -359,6 +359,147 @@ async fn resume_with_a_truncated_part_file_starts_over() {
 
     assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
     assert_file(&dest, &server.body);
+}
+
+/// Two downloads of the same length whose partial files have each other's
+/// names: two disks that were swapped, or somebody who tidied up.
+#[tokio::test]
+async fn partial_files_that_changed_places_never_make_a_mixed_file() {
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let other = server.add_file("/other.bin", 4 * MIB, "\"other\"");
+    let gates = [hold(&server), server.hold("/other.bin", HELD_AT)];
+    let dir = TempDir::new("swapped");
+    let (a, b) = (dir.path("a.bin"), dir.path("b.bin"));
+    let engine = engine();
+    let files = [
+        (server.url(), &a, &*server.body),
+        (server.url_for("/other.bin"), &b, &*other),
+    ];
+    let mut states = Vec::new();
+    for (url, dest, _) in &files {
+        let handle = engine.start(request(url.clone(), dest));
+        wait_for_bytes(&handle, 512 * KIB as u64).await;
+        handle.pause();
+        let Outcome::Paused(Some(state)) = handle.wait().await.unwrap() else {
+            panic!("expected a resumable pause");
+        };
+        assert!(state.is_in(&part_path(dest)).unwrap());
+        states.push(state);
+    }
+    let between = dir.path("between");
+    std::fs::rename(part_path(&a), &between).unwrap();
+    std::fs::rename(part_path(&b), part_path(&a)).unwrap();
+    std::fs::rename(&between, part_path(&b)).unwrap();
+    let foreign = [&a, &b].map(|dest| std::fs::read(part_path(dest)).unwrap());
+
+    // The first resume is paused as well: the next one finds the new partial
+    // file, and not the foreign one, and goes on with it.
+    for ((url, dest, _), state) in files.iter().zip(&mut states) {
+        assert!(!state.is_in(&part_path(dest)).unwrap());
+        let mut again = request(url.clone(), dest);
+        again.resume = Some(state.clone());
+        let handle = engine.start(again);
+        wait_for_bytes(&handle, 512 * KIB as u64).await;
+        handle.pause();
+        let Outcome::Paused(Some(paused)) = handle.wait().await.unwrap() else {
+            panic!("expected a resumable pause");
+        };
+        let name = dest.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(paused.partial, Some(format!("{name}.bin (1).part")));
+        *state = serde_json::from_str(&serde_json::to_string(&paused).unwrap()).unwrap();
+    }
+    server.cut_connections();
+    gates.iter().for_each(Gate::open);
+    for (((url, dest, content), state), foreign) in files.iter().zip(states).zip(&foreign) {
+        let first_run = server.state.range_log.lock().unwrap().len();
+        let mut again = request(url.clone(), dest);
+        again.resume = Some(state.clone());
+        engine.start(again).wait().await.unwrap();
+
+        assert_file(dest, content);
+        let ranges = server.state.range_log.lock().unwrap()[first_run..].to_vec();
+        assert_continued(&ranges, &state.segments);
+        assert_file(&part_path(dest), foreign);
+    }
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 4);
+}
+
+#[tokio::test]
+async fn a_partial_file_put_back_from_a_copy_is_gone_on_with() {
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let gate = hold(&server);
+    let dir = TempDir::new("copied-back");
+    let dest = dir.path("out.bin");
+    let engine = engine();
+    let state = pause_after(&engine, &server, &dest, 512 * KIB as u64).await;
+
+    let copy = dir.path("backup");
+    std::fs::copy(part_path(&dest), &copy).unwrap();
+    std::fs::remove_file(part_path(&dest)).unwrap();
+    std::fs::copy(&copy, part_path(&dest)).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    end_first_run(&server, &gate);
+    let first_run = server.state.range_log.lock().unwrap().len();
+    let mut req = request(server.url(), &dest);
+    req.resume = Some(state.clone());
+    engine.start(req).wait().await.unwrap();
+
+    assert_file(&dest, &server.body);
+    let ranges = server.state.range_log.lock().unwrap()[first_run..].to_vec();
+    assert_continued(&ranges, &state.segments);
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn a_partial_file_that_was_edited_is_left_alone() {
+    // Also where the server has no ranges any more, so that there would be
+    // nothing to go on with anyway.
+    for ranges in [true, false] {
+        let server = serve(ServerConfig::new(4 * MIB)).await;
+        let gate = hold(&server);
+        let dir = TempDir::new("edited");
+        let dest = dir.path("out.bin");
+        let engine = engine();
+        let state = pause_after(&engine, &server, &dest, 512 * KIB as u64).await;
+
+        // The end of what the first connection has written.
+        let segment = state.segments[0];
+        let mut edited = std::fs::read(part_path(&dest)).unwrap();
+        edited[segment.cursor() as usize - 100..][..50].fill(b'x');
+        std::fs::write(part_path(&dest), &edited).unwrap();
+        end_first_run(&server, &gate);
+        server.state.ranges.store(ranges, Ordering::SeqCst);
+        let mut req = request(server.url(), &dest);
+        req.resume = Some(state);
+        engine.start(req).wait().await.unwrap();
+
+        assert_file(&dest, &server.body);
+        assert_file(&part_path(&dest), &edited);
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+}
+
+/// As the version before the marks wrote it.
+#[tokio::test]
+async fn a_state_from_an_older_version_is_gone_on_with() {
+    let server = serve(ServerConfig::new(MIB)).await;
+    let dir = TempDir::new("older");
+    let dest = dir.path("out.bin");
+    let mut part = server.body.to_vec();
+    part[300_000..].fill(0);
+    std::fs::write(part_path(&dest), &part).unwrap();
+    let state = format!(
+        r#"{{"total":{MIB},"etag":"\"v1\"","last_modified":null,
+            "segments":[{{"start":0,"end":{},"downloaded":300000}}]}}"#,
+        MIB - 1
+    );
+    let mut req = request(server.url(), &dest);
+    req.resume = Some(serde_json::from_str(&state).unwrap());
+    let saved = req.resume.clone().unwrap().segments;
+    engine().start(req).wait().await.unwrap();
+
+    assert_file(&dest, &server.body);
+    assert_continued(&server.state.range_log.lock().unwrap(), &saved);
 }
 
 #[tokio::test]
@@ -1013,6 +1154,42 @@ async fn missing_file_is_an_error() {
         .unwrap_err();
     // The test server answers unknown paths with 403.
     assert!(matches!(err, EngineError::Net(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn an_answer_without_a_file_is_a_failure_and_an_empty_file_is_none() {
+    let page = |path: &str, status| Page::new(path, "text/plain", "").with_status(status);
+    let pages = vec![page("/204", 204), page("/205", 205), page("/200", 200)];
+    let base = serve_pages(pages).await;
+    let link = |path: &str| Url::parse(&format!("{base}{path}")).unwrap();
+    let dir = TempDir::new("no-content");
+    // What the link gave when it was looked at is no promise.
+    let empty = engine().probe(&UrlSource::new(link("/200"))).await.unwrap();
+    assert_eq!(empty.total, Some(0));
+    for (path, words) in [("/204", "204 No Content"), ("/205", "205 Reset Content")] {
+        for probe in [None, Some(&empty)] {
+            let mut request = request(link(path), &dir.path("out.bin"));
+            request.probe = probe.cloned().map(|mut info: ProbeInfo| {
+                info.url = link(path);
+                info
+            });
+            let error = engine().start(request).wait().await.unwrap_err();
+            assert!(matches!(error, EngineError::NoContent(_)), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                format!("the server has no file at this link (it answered {words})")
+            );
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        }
+    }
+
+    let dest = dir.path("empty.bin");
+    engine()
+        .start(request(link("/200"), &dest))
+        .wait()
+        .await
+        .unwrap();
+    assert_file(&dest, b"");
 }
 
 #[tokio::test]

@@ -267,19 +267,19 @@ impl Saved {
     /// Parts have a folder of their own, and their partial file only keeps
     /// the name: one with something in it is another download's.
     ///
-    /// The engine gives a single file its full length at once, and that is
-    /// what tells: one of another length can't be gone on with, whoever made
-    /// it. One of the same length may still be another's ([`is_own_part`]).
+    /// Of a single file the engine tells, by its length and by some of what
+    /// is in it ([`ResumeState::is_in`]). That reads a few megabytes at most.
+    /// A record from before it could do that knows only the length.
     pub(crate) fn is_not_at(&self, part: &Path) -> bool {
         let Self::File(state) = self else {
             return !is_empty_file(part);
         };
-        match std::fs::metadata(part) {
-            // No bytes are claimed, so there is nothing it could lack.
-            Ok(_) if state.downloaded() == 0 => false,
-            Ok(found) => !found.is_file() || found.len() != state.total,
-            Err(e) => e.kind() == ErrorKind::NotFound,
+        // No bytes are claimed, so there is nothing it could lack.
+        if state.downloaded() == 0 {
+            return matches!(std::fs::metadata(part), Err(e) if e.kind() == ErrorKind::NotFound);
         }
+        // A disk that doesn't answer has the file, as far as can be told.
+        !state.is_in(part).unwrap_or(true)
     }
 
     /// The size of the whole download, if this says so for certain.

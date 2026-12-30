@@ -1,7 +1,7 @@
 //! Finding what to download behind a link: the extractors, and the formats
 //! the job takes from what they offer.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
@@ -14,6 +14,7 @@ use allmedia_stream::{
     Limits, StreamError, StreamRequest,
     dash::{DashManifest, DashPlan},
 };
+use tracing::debug;
 
 use crate::{
     CoreError, Failure, FailureKind, FormatPick, caught,
@@ -26,6 +27,14 @@ use crate::{
     tools::{Kit, PartShape, Tools},
     torrents::TorrentInfo,
 };
+
+/// How long to wait before a job's link that was turned away is looked at
+/// again. A link that is dead costs four requests and three and a half seconds.
+const LOOK_WAITS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
 
 /// What is behind a link, as [`crate::CoreHandle::inspect`] found it.
 #[derive(Debug, Clone, PartialEq)]
@@ -266,6 +275,35 @@ impl Media {
         found
     }
 
+    /// As [`Media::extract`], for a job. A link of no known site that is turned
+    /// away with a `403` is asked again a few times, as the engine does with a
+    /// file: it may lead to a server that allows a single connection and still
+    /// counts the one that was closed when the job was paused. Then this look
+    /// is the first to ask, and one refusal must not be the end.
+    ///
+    /// Not where somebody waits to see what is behind a link, and not for the
+    /// known sites: a look there takes several requests, and they refuse for
+    /// other reasons.
+    async fn extract_patiently(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
+        let is_known = self.sites.site_of(&link.url).is_some();
+        for wait in LOOK_WAITS {
+            let found = self.extract(link).await;
+            let forbidden = match &found {
+                Err(e) => matches!(
+                    e.reason(),
+                    ExtractError::Net(e) if e.status() == Some(StatusCode::FORBIDDEN)
+                ),
+                Ok(_) => false,
+            };
+            if is_known || !forbidden {
+                return found;
+            }
+            debug!(?wait, "refused at first sight; looking again");
+            tokio::time::sleep(wait).await;
+        }
+        self.extract(link).await
+    }
+
     /// Filenames for a file, the best first: the one from its `title`, if it
     /// has that, and the one its server gives.
     pub(crate) fn names(&self, title: Option<String>, servers: &str) -> Vec<String> {
@@ -313,7 +351,7 @@ impl Media {
     /// look that only asks what there is, or where the links are now.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
         let (watched, sent) = Sent::of_look(link);
-        let looked = match self.extract(&watched).await {
+        let looked = match self.extract_patiently(&watched).await {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
                     // A post can lose items until a single one is left.

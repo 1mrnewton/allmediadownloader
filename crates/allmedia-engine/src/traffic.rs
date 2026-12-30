@@ -10,8 +10,17 @@
 //! connection sends them, and the others wait for what it finds: this is a
 //! [`Trial`]. The first bytes that arrive end it. A fresh link starts with
 //! one, so a link that is dead costs two requests and not two per connection.
+//!
+//! Other servers don't answer a connection too many at all: they hang up. So
+//! does a bad line, by chance. A single failure doesn't tell which it was, so
+//! nothing is decided. Those that got no answer while another connection gets
+//! data take a [`Rest`], and then one of them looks whether there is room. If
+//! there is, it was chance, and all of them come back. If not, the next one
+//! looks after twice the time.
 
-use tokio::sync::watch;
+use std::time::Duration;
+
+use tokio::{sync::watch, time::Instant};
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Link {
@@ -33,6 +42,37 @@ struct State {
     capped: bool,
     /// On while it is open whether the server gives anything at all.
     trial: Option<Trial>,
+    /// On while connections stay away that got no answer.
+    rest: Option<Rest>,
+    /// The one worker that goes on asking when no request gets an answer. The
+    /// others rest: a server that allows one connection would only let them
+    /// get in each other's way.
+    lead: Option<usize>,
+}
+
+/// Connections that got no answer stay away for a while.
+#[derive(Debug, Clone, Copy)]
+struct Rest {
+    /// The most connections that received data at the same time while it was
+    /// on. One more is a sign that there is room.
+    open: u16,
+    /// How often no answer came, counting only the first of those that asked
+    /// at the same time.
+    times: u32,
+    /// The time between two looks, and when the next one is.
+    wait: Duration,
+    until: Instant,
+    /// The one that looks now.
+    scout: Option<usize>,
+}
+
+/// What a connection does that got no answer ([`Traffic::unanswered`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    /// Leave its range to others and come back later ([`Traffic::rested`]).
+    Rest,
+    /// Nobody else is there. Ask again.
+    GoOn,
 }
 
 /// One connection finds out whether requests are answered; the others hold
@@ -65,6 +105,10 @@ impl State {
             self.links.resize(at + 1, Link::default());
         }
         &mut self.links[at]
+    }
+
+    fn receiving(&self) -> u16 {
+        self.links.iter().map(|link| link.receiving).sum()
     }
 }
 
@@ -119,10 +163,12 @@ impl Traffic {
     /// but wait for its [`turn`](Self::turn).
     pub(crate) fn ask(&self, generation: u64, worker: usize) -> Option<Connection<'_>> {
         let mut asked = None;
+        let mut during_rest = false;
         self.0.send_if_modified(|state| {
             if state.trial.is_some_and(|t| t.holder != Some(worker)) {
                 return false;
             }
+            during_rest = state.rest.is_some();
             let link = state.link_mut(generation);
             link.asking += 1;
             asked = Some(link.delivered - u64::from(link.receiving));
@@ -133,6 +179,8 @@ impl Traffic {
             generation,
             gone_before,
             receiving: false,
+            worker,
+            during_rest,
         })
     }
 
@@ -170,16 +218,103 @@ impl Traffic {
         mine
     }
 
-    /// `worker` sends no more requests for now. If it had a trial, somebody
-    /// else goes on with it.
+    /// `worker` sends no more requests for now. If it had a trial, or was to
+    /// look whether there is room, somebody else goes on with it.
     pub(crate) fn let_go(&self, worker: usize) {
-        self.0.send_if_modified(|state| match &mut state.trial {
-            Some(trial) if trial.holder == Some(worker) => {
-                trial.holder = None;
-                true
+        self.0.send_if_modified(|state| {
+            let trial = state.trial.as_mut().map(|trial| &mut trial.holder);
+            let scout = state.rest.as_mut().map(|rest| &mut rest.scout);
+            let mut had_one = false;
+            for held in [trial, scout, Some(&mut state.lead)].into_iter().flatten() {
+                had_one |= held.take_if(|holder| *holder == worker).is_some();
             }
-            _ => false,
+            had_one
         });
+    }
+
+    /// `worker` sent a request and got nothing: the connection was refused,
+    /// broke off, or stayed silent. `wait` says how long a rest is after so
+    /// many failures.
+    ///
+    /// While it is open whether another request gets something, it waits.
+    pub(crate) async fn unanswered(
+        &self,
+        worker: usize,
+        wait: impl Fn(u32) -> Duration,
+    ) -> Unanswered {
+        self.settled(|state| {
+            let asking = state.links.iter().any(|link| link.asking > 0);
+            let theirs = state.lead.is_some_and(|lead| lead != worker);
+            (theirs || !asking || state.receiving() > 0).then_some(())
+        })
+        .await;
+        let mut next = Unanswered::Rest;
+        self.0.send_modify(|state| {
+            let receiving = state.receiving();
+            if receiving == 0 && *state.lead.get_or_insert(worker) == worker {
+                next = Unanswered::GoOn;
+                return;
+            }
+            state.lead.take_if(|lead| *lead == worker);
+            match &mut state.rest {
+                None => {
+                    state.rest = Some(Rest {
+                        open: receiving,
+                        times: 1,
+                        wait: wait(1),
+                        until: Instant::now() + wait(1),
+                        scout: None,
+                    });
+                }
+                Some(rest) if rest.scout == Some(worker) => {
+                    rest.scout = None;
+                    rest.times = rest.times.saturating_add(1);
+                    rest.wait = wait(rest.times);
+                    rest.until = Instant::now() + rest.wait;
+                }
+                // One of those that asked at the same time as the first, or
+                // one that lost its place to the one that looked.
+                Some(_) => {}
+            }
+        });
+        next
+    }
+
+    /// Waits until `worker`, which was told to [`Unanswered::Rest`], may ask
+    /// again: because there is room, or to look whether there is.
+    pub(crate) async fn rested(&self, worker: usize) {
+        let mut changes = self.0.subscribe();
+        loop {
+            let mut wake = None;
+            let mut rested = false;
+            self.0.send_if_modified(|state| {
+                let Some(rest) = &mut state.rest else {
+                    rested = true;
+                    return false;
+                };
+                if rest.scout.is_some() {
+                    return false;
+                }
+                if rest.until > Instant::now() {
+                    wake = Some(rest.until);
+                    return false;
+                }
+                rest.scout = Some(worker);
+                rested = true;
+                true
+            });
+            if rested {
+                return;
+            }
+            // What changed since the subscription, or since the last round,
+            // ends the wait at once. It fails for nobody: the sender is in
+            // `self`.
+            let changed = changes.changed();
+            let _ = match wake {
+                Some(until) => tokio::time::timeout_at(until, changed).await,
+                None => Ok(changed.await),
+            };
+        }
     }
 
     /// `worker` was refused by the link of this generation, and the verdict
@@ -223,6 +358,7 @@ impl Traffic {
     pub(crate) fn refreshed(&self, worker: usize, generation: u64) {
         self.0.send_modify(|state| {
             state.capped = false;
+            state.rest = None;
             let trial = state.trial.get_or_insert(Trial {
                 holder: None,
                 repeats: 0,
@@ -235,7 +371,7 @@ impl Traffic {
 
     /// Connections that are open and have received data.
     pub(crate) fn receiving(&self) -> u16 {
-        self.0.borrow().links.iter().map(|l| l.receiving).sum()
+        self.0.borrow().receiving()
     }
 
     /// Whether any connection receives data, whatever its link. While that
@@ -299,6 +435,9 @@ pub(crate) struct Connection<'a> {
     generation: u64,
     gone_before: u64,
     receiving: bool,
+    worker: usize,
+    /// Asked while others stayed away.
+    during_rest: bool,
 }
 
 impl Connection<'_> {
@@ -321,6 +460,24 @@ impl Connection<'_> {
             {
                 // Refused, and let in a moment later: it was a cap.
                 state.capped = true;
+            }
+            state.lead = None;
+            let receiving = state.receiving();
+            let Some(rest) = &mut state.rest else {
+                return;
+            };
+            if !self.during_rest || rest.open == 0 {
+                // It asked together with those that got nothing, or it is the
+                // first that got something at all. Neither says that there is
+                // room for more.
+                rest.open = rest.open.max(receiving);
+                rest.scout.take_if(|scout| *scout == self.worker);
+            } else if receiving > rest.open {
+                state.rest = None;
+            } else if rest.scout == Some(self.worker) {
+                // It took the place of one that has just ended.
+                rest.scout = None;
+                rest.until = Instant::now() + rest.wait;
             }
         });
     }
@@ -518,5 +675,125 @@ mod tests {
         assert_eq!(now(traffic.others_receive()), None);
         drop(asking);
         assert_eq!(now(traffic.others_receive()), Some(false));
+    }
+
+    const HOUR: fn(u32) -> Duration = |_| Duration::from_secs(3600);
+    const AT_ONCE: fn(u32) -> Duration = |_| Duration::ZERO;
+
+    /// `workers` ask at the same time, and `open` of them get something.
+    fn hung_up<'a>(
+        traffic: &'a Traffic,
+        workers: std::ops::Range<usize>,
+        open: usize,
+        wait: fn(u32) -> Duration,
+    ) -> Vec<Connection<'a>> {
+        let first = workers.start;
+        let mut asked: Vec<_> = workers
+            .map(|worker| traffic.ask(0, worker).expect("no trial is on"))
+            .collect();
+        let refused = asked.split_off(open);
+        for connection in &mut asked {
+            connection.received();
+        }
+        let count = refused.len();
+        drop(refused);
+        for worker in (first + open..).take(count) {
+            assert_eq!(
+                now(traffic.unanswered(worker, wait)),
+                Some(Unanswered::Rest)
+            );
+        }
+        asked
+    }
+
+    // The wait needs a clock.
+    #[tokio::test]
+    async fn those_without_an_answer_rest_while_another_receives() {
+        let traffic = Traffic::default();
+        let _open = hung_up(&traffic, 0..8, 1, HOUR);
+        assert_eq!(now(traffic.rested(1)), None);
+    }
+
+    #[test]
+    fn it_is_left_open_while_another_waits_for_its_answer() {
+        let traffic = Traffic::default();
+        let mut first = traffic.ask(0, 0).unwrap();
+        drop(traffic.ask(0, 1));
+        assert_eq!(now(traffic.unanswered(1, HOUR)), None);
+        first.received();
+        assert_eq!(now(traffic.unanswered(1, HOUR)), Some(Unanswered::Rest));
+    }
+
+    // The wait needs a clock.
+    #[tokio::test]
+    async fn when_nobody_gets_an_answer_one_goes_on() {
+        let traffic = Traffic::default();
+        for _ in 0..2 {
+            assert_eq!(now(traffic.unanswered(3, HOUR)), Some(Unanswered::GoOn));
+            assert_eq!(now(traffic.unanswered(4, HOUR)), Some(Unanswered::Rest));
+        }
+        // It is as good as gone, and somebody has to.
+        traffic.let_go(3);
+        assert_eq!(now(traffic.unanswered(4, HOUR)), Some(Unanswered::GoOn));
+        // That it gets something says nothing about a second one.
+        traffic.ask(0, 4).unwrap().received();
+        assert_eq!(now(traffic.rested(3)), None);
+    }
+
+    #[test]
+    fn one_looks_and_the_others_come_back_when_there_is_room() {
+        let traffic = Traffic::default();
+        let _open = hung_up(&traffic, 0..8, 6, AT_ONCE);
+        assert_eq!(now(traffic.rested(6)), Some(()));
+        assert_eq!(now(traffic.rested(7)), None, "one at a time");
+        let mut scout = traffic.ask(0, 6).unwrap();
+        assert_eq!(now(traffic.rested(7)), None);
+        scout.received();
+        assert_eq!(now(traffic.rested(7)), Some(()));
+    }
+
+    #[test]
+    fn a_place_that_was_only_taken_over_is_no_room() {
+        let traffic = Traffic::default();
+        let mut open = hung_up(&traffic, 0..8, 3, AT_ONCE);
+        assert_eq!(now(traffic.rested(3)), Some(()));
+        open.pop();
+        let mut scout = traffic.ask(0, 3).unwrap();
+        scout.received();
+        assert!(traffic.0.borrow().rest.is_some());
+        // The next look is another one's.
+        assert_eq!(now(traffic.rested(4)), Some(()));
+    }
+
+    #[test]
+    fn the_looks_become_rarer() {
+        let traffic = Traffic::default();
+        let _open = hung_up(&traffic, 0..3, 1, AT_ONCE);
+        let waits = std::cell::RefCell::new(Vec::new());
+        for scout in [1, 2, 1] {
+            assert_eq!(now(traffic.rested(scout)), Some(()));
+            drop(traffic.ask(0, scout));
+            let wait = |times| {
+                waits.borrow_mut().push(times);
+                Duration::ZERO
+            };
+            assert_eq!(now(traffic.unanswered(scout, wait)), Some(Unanswered::Rest));
+        }
+        assert_eq!(*waits.borrow(), [2, 3, 4]);
+        // One that leaves with the right to look hands it on.
+        assert_eq!(now(traffic.rested(1)), Some(()));
+        assert_eq!(now(traffic.rested(2)), None);
+        traffic.let_go(1);
+        assert_eq!(now(traffic.rested(2)), Some(()));
+    }
+
+    // The wait needs a clock.
+    #[tokio::test]
+    async fn a_fresh_link_ends_the_rest() {
+        let traffic = Traffic::default();
+        let _open = hung_up(&traffic, 0..3, 1, HOUR);
+        assert_eq!(now(traffic.rested(1)), None);
+        traffic.refreshed(0, 1);
+        assert_eq!(now(traffic.rested(1)), Some(()));
     }
 }

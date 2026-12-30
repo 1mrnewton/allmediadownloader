@@ -7,7 +7,11 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   stay busy to the end.
 - **Resume across restarts**: `ResumeState` is plain serde data. If the file
   changed on the server (size, ETag, Last-Modified), or the partial file is
-  gone or cut short, it starts over instead of producing a corrupt file. It
+  gone or cut short, it starts over instead of producing a corrupt file. The
+  state knows the partial file by what is in it (`Marks`): if the bytes at its
+  path are another download's, or were edited, that file is left alone and the
+  download starts over in a new one beside it. A copy that is put back is gone
+  on with. An edit of a few bytes between the marked blocks is not noticed. It
   also starts over when nothing but the size could tell (see
   [Servers that answer oddly](#servers-that-answer-oddly)).
 - **Link refresh**: implement `Source::refresh` and an expired signed URL
@@ -48,15 +52,23 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   its packing a `Content-Encoding`. A file that the server packs by itself,
   though it was asked not to, is saved packed under a name that says so
   (`table.csv.gz`, see `ProbeInfo::packed`), so that its size, its ranges and a
-  resume are always about the same bytes. From a server that packs each range
+  resume are always about the same bytes. A state of a version before that,
+  which doesn't say so of its bytes, starts over. From a server that packs each range
   by itself, the file is downloaded without ranges.
+- **No file is no empty file**: a `204` or `205` is
+  `EngineError::NoContent`, and nothing is saved. A `200` without a byte is an
+  empty file.
+- **Cookies set on the way** go back to the server that set them, with the
+  first request and with those for each range. They are in memory only, for as
+  long as the download runs (`allmedia_net::HopCookies`).
 - **Safe file names**: `sanitize_filename` gives a name that works on every
   OS, at most 240 bytes, with its extension kept (`.tar.gz`, `.tar.xz`,
   `.tar.zst` and `.tar.bz2` whole). `ProbeInfo::filename` without an extension
   gets the one of the `Content-Type`, for a few types that say what the file
   is, such as `video/mp4`; never for `application/octet-stream` or `text/html`.
 - **Adapts to connection caps**: when a server answers extra connections with
-  429, 503 or 403, it carries on with fewer instead of failing.
+  429, 503 or 403, or hangs up on them, it carries on with fewer instead of
+  failing.
 - **Checks for room on the disk** as soon as the size is known, before the
   partial file is made. `EngineError::DiskFull` holds the bytes needed and the
   bytes free, also when the disk fills up in mid-download. A resume needs room
@@ -69,7 +81,8 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   even part soon after: the others close connections they hold beyond theirs
   at their next chunk, or within a quarter second when none arrives, and
   those ranges stay open to their remaining connections. When a download
-  ends, the others grow back. With more downloads than connections they take
+  ends, the others grow back. The number can be changed while downloads run
+  (`HostLimiter::set_max_per_host`). With more downloads than connections they take
   turns of about two seconds: one that starts then waits until a turn ends,
   and the download that has been without a connection longest goes first. A
   download that cannot resume keeps its connection.
@@ -125,6 +138,16 @@ No global state, no AMD-specific types. Needs a tokio runtime and
   gets at least one repeat too, after 0.5, 1 and 2 seconds. A dead link with
   eight connections takes 11 requests and 3.5 seconds. Three fresh links that
   are all dead add two requests each and another 3.5 seconds.
+- **No answer to a connection too many**: it is refused, reset or left in
+  silence. A bad line does the same by chance, so nothing is decided from it.
+  While another connection gets data, the one without an answer leaves its range
+  to the others and rests. After half a second (`retry_delay`) one of those that
+  rest looks whether there is room. If then more connections are at work than
+  before, all come back. If it gets no answer either, the next look is after
+  twice the time, up to 16 seconds. When no connection gets an answer, one goes
+  on asking and the others rest. 8 MiB from a local server that allows one
+  connection and resets the others took 8.8 seconds before this and take 2.6
+  now, as long as with a single connection (2.5).
 - **403, 429 or 503 to the first request.** The probe is repeated after 0.5, 1
   and 2 seconds as well: four requests in 3.5 seconds, then the error. For a
   403 the engine does that. For 429 and 503 `allmedia-net` does, as

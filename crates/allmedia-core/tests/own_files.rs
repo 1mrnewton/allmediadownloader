@@ -223,6 +223,74 @@ async fn a_partial_file_of_another_length_is_written_anew_under_its_name() {
     }
 }
 
+/// Partial files have the full length from the start, so two downloads of
+/// one length have files that only differ in what is in them.
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_files_that_changed_places_make_no_mixed_file() {
+    let s = Setup::new("own-swapped", LONG).await;
+    let mut downloads = Vec::new();
+    hold_back(&s.server);
+    for name in ["one.bin", "two.bin"] {
+        let content = match name {
+            "one.bin" => s.server.body.to_vec(),
+            _ => s.server.body.iter().rev().copied().collect(),
+        };
+        let path = format!("/{name}");
+        let body = s.server.add_body(&path, content, &format!("\"{name}\""));
+        let id = s.add(&path).await;
+        wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+        s.core.pause(id).await.unwrap();
+        wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+        downloads.push((id, name, body));
+    }
+    let_through(&s.server);
+    let [one, two, between] =
+        ["one.bin.amdpart", "two.bin.amdpart", "between"].map(|name| s.path(name));
+    std::fs::rename(&one, &between).unwrap();
+    std::fs::rename(&two, &one).unwrap();
+    std::fs::rename(&between, &two).unwrap();
+    let foreign = [&one, &two].map(|part| std::fs::read(part).unwrap());
+
+    for (id, name, body) in &downloads {
+        s.core.resume(*id).await.unwrap();
+        let dest = s.completes(*id).await.dest.unwrap();
+        assert!(std::fs::read(dest).unwrap() == **body, "{name}");
+    }
+    let names = [
+        "one (1).bin",
+        "one.bin.amdpart",
+        "two (1).bin",
+        "two.bin.amdpart",
+    ];
+    assert_eq!(s.files(), names);
+    for (part, was) in [&one, &two].into_iter().zip(foreign) {
+        assert!(std::fs::read(part).unwrap() == was, "{part:?}");
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+/// It is still the job's, but not what the job has written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_file_that_was_edited_is_written_anew_under_its_name() {
+    let s = Setup::new("own-edited", LONG).await;
+    hold_back(&s.server);
+    let id = s.add("/file.bin").await;
+    wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+    s.core.pause(id).await.unwrap();
+    let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+    let_through(&s.server);
+    let part = s.path("file.bin.amdpart");
+    let mut edited = std::fs::read(&part).unwrap();
+    edited[paused.downloaded as usize - 1] ^= 1;
+    std::fs::write(&part, edited).unwrap();
+
+    s.core.resume(id).await.unwrap();
+    assert_eq!(s.completes(id).await.name, "file.bin");
+    assert!(std::fs::read(s.path("file.bin")).unwrap() == *s.server.body);
+    assert_eq!(s.files(), ["file.bin"]);
+    s.core.shutdown().await.unwrap();
+}
+
 /// The app and the command line have a database each and can have one folder.
 /// Two partial files of one link are alike in name and length.
 #[tokio::test(flavor = "multi_thread")]

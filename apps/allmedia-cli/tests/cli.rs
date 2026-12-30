@@ -736,6 +736,19 @@ async fn destinations_that_cannot_work_fail_before_anything_is_written() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_link_without_a_file_is_a_failure_with_its_own_words() {
+    let base = serve_pages(vec![
+        Page::new("/a.zip", "application/zip", "").with_status(204),
+    ])
+    .await;
+    let sandbox = Sandbox::new("no-content");
+    sandbox
+        .run(&["get", &format!("{base}/a.zip")])
+        .fails_with("the server has no file at this link (it answered 204 No Content)");
+    assert!(sandbox.files("").is_empty(), "{:?}", sandbox.files(""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_name_that_is_too_long_is_refused_before_any_request() {
     let server = serve(ServerConfig::new(KIB)).await;
     let sandbox = Sandbox::new("long-name");
@@ -2252,7 +2265,26 @@ async fn a_file_the_server_packs_gets_its_ending_after_an_exact_name() {
     }
     assert_eq!(std::fs::read(&out).unwrap(), b"mine");
 
+    // The longest name a disk takes has no room for the ending.
+    let sandbox = Sandbox::new("packed-long");
+    for length in [253, 255] {
+        let stem = "n".repeat(length - 4);
+        let out = sandbox.path(&format!("out/{stem}.csv"));
+        let ran = sandbox
+            .run(&["get", link.as_str(), "-o", out.to_str().unwrap()])
+            .ok();
+        assert!(ran.err.contains(PACKED), "{}", ran.err);
+        let [name] = &sandbox.files("out")[..] else {
+            panic!("{:?}", sandbox.files("out"));
+        };
+        assert_eq!(*name, format!("{}.csv.gz", &stem[..248]));
+        let saved = sandbox.path("out").join(name);
+        assert_eq!(std::fs::read(&saved).unwrap(), *server.body);
+        std::fs::remove_file(saved).unwrap();
+    }
+
     // A name that says it already is kept.
+    let sandbox = Sandbox::new("packed-already");
     let out = sandbox.path("out/u.csv.gz");
     let ran = sandbox
         .run(&["get", link.as_str(), "-o", out.to_str().unwrap()])

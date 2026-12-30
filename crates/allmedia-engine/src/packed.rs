@@ -27,9 +27,12 @@
 //! for one byte and sees it by the length of the answer, whatever name the
 //! packing has. The file is then downloaded without ranges.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
-use crate::sanitize_filename;
+use crate::{probe::shorten_to, sanitize_filename};
 
 /// How a server has packed a file on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +166,8 @@ impl Packing {
     }
 
     /// Where a file packed this way is saved: `dest`, whose name gets the
-    /// extension if it has none that says it.
+    /// extension if it has none that says it. A name that is as long as a disk
+    /// takes makes room for it at the end of its stem.
     pub fn dest(self, dest: &Path) -> PathBuf {
         let Some(name) = dest.file_name() else {
             return dest.to_owned();
@@ -171,14 +175,45 @@ impl Packing {
         if self.is_in_name(&name.to_string_lossy()) {
             return dest.to_owned();
         }
-        let mut name = name.to_owned();
-        name.push(self.extension());
-        dest.with_file_name(name)
+        let ext = self.extension();
+        if length(name) + ext.len() <= LONGEST_NAME {
+            let mut name = name.to_owned();
+            name.push(ext);
+            return dest.with_file_name(name);
+        }
+        dest.with_file_name(
+            self.added_to(&name.to_string_lossy(), LONGEST_NAME, |name| {
+                length(OsStr::new(name))
+            }),
+        )
+    }
+
+    /// `name` with the extension of the packing after its own, at most `max`
+    /// long as `length` counts it. What is cut is the stem: `table.csv` stays
+    /// one in `tab.csv.gz`.
+    pub(crate) fn added_to(self, name: &str, max: usize, length: impl Fn(&str) -> usize) -> String {
+        let ext = self.extension();
+        format!("{}{ext}", shorten_to(name, max - ext.len(), length))
+    }
+}
+
+/// The longest name of a file that disks take, by [`length`].
+const LONGEST_NAME: usize = 255;
+
+/// The length of a name as the systems count it: in bytes, or on macOS and
+/// Windows in units of UTF-16.
+fn length(name: &OsStr) -> usize {
+    if cfg!(any(windows, target_os = "macos")) {
+        name.to_string_lossy().encode_utf16().count()
+    } else {
+        name.len()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -243,6 +278,29 @@ mod tests {
             ("/d/a", "/d/a.gz"),
         ] {
             assert_eq!(Packing::Gzip.dest(Path::new(dest)), Path::new(saved));
+        }
+    }
+
+    #[test]
+    fn the_longest_name_makes_room_for_the_extension() {
+        for letter in ["a", "\u{00e9}"] {
+            let count = |text: &str| length(OsStr::new(text));
+            let name = |total: usize| {
+                let stem = (total - ".csv".len()) / count(letter);
+                format!("{}.csv", letter.repeat(stem))
+            };
+            for total in [252, 253, 254, 255] {
+                let asked = Path::new("/d").join(name(total));
+                let saved = Packing::Gzip.dest(&asked);
+                assert_eq!(saved.parent(), Some(Path::new("/d")));
+                let saved_name = saved.file_name().unwrap();
+                let text = saved_name.to_str().unwrap();
+                assert!(length(saved_name) <= 255, "{total}: {}", length(saved_name));
+                assert!(length(saved_name) > 253, "cut more than needed");
+                assert!(text.starts_with(&letter.repeat(100)), "{text}");
+                assert!(text.ends_with(&format!("{letter}.csv.gz")), "{text}");
+                assert_eq!(Packing::added(&asked, &saved), Some(Packing::Gzip));
+            }
         }
     }
 

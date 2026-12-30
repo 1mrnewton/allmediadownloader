@@ -75,6 +75,7 @@
 mod download;
 mod error;
 mod file;
+mod marks;
 mod packed;
 mod probe;
 mod progress;
@@ -91,6 +92,7 @@ pub use download::{
 };
 pub use error::{EngineError, ReserveError};
 pub use file::{Reservation, reserve};
+pub use marks::Marks;
 pub use packed::Packing;
 pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};
 pub use progress::{Progress, SpeedMeter};

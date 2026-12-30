@@ -5,7 +5,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bytes::Bytes;
@@ -65,12 +65,16 @@ impl Net {
         })
     }
 
-    /// A client for building requests.
+    /// The client below, for building a request that [`Net::get`] and
+    /// [`Net::request`] can't.
     ///
-    /// One that is also sent with it, and not with [`Net::send`], goes out
-    /// without a host slot, over connections that no other request uses, and is
-    /// not retried. A `Referer` it carries then
-    /// also goes to other sites it is redirected to.
+    /// Don't send with it. That goes around the rules here: no host slot, no
+    /// cookies on the way, the failure of a proxy looks like the site's, and a
+    /// redirect to another site takes along the `Referer` and the headers that
+    /// [`SendOptions::for_origin`] would leave behind. Who wants a request to go
+    /// out once has [`SendOptions::once`], who wants the body of a refusal
+    /// [`Net::send_any_with`], and who follows redirects by themselves
+    /// [`Net::send_once`].
     pub fn client(&self) -> &Client {
         &self.client
     }
@@ -119,6 +123,9 @@ impl Net {
     /// names with [`SendOptions::for_origin`] in [`Net::send_with`]. All
     /// other headers go along. Within the same origin nothing is left behind,
     /// and no `Referer` is added in either case.
+    ///
+    /// A cookie that a redirect sets goes along to the next link if that is on
+    /// the same origin. See [`SendOptions::keep_cookies`] for more than that.
     ///
     /// [`is_credential`]: crate::is_credential
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
@@ -195,7 +202,10 @@ impl Net {
                     Some(reply.response.headers().clone())
                 }
                 Err(err) => {
-                    if next.is_none() || !RetryPolicy::repeats_after_error(&method, &err) {
+                    if next.is_none()
+                        || options.no_reconnect
+                        || !RetryPolicy::repeats_after_error(&method, &err)
+                    {
                         return Err(err);
                     }
                     warn!(url = %ShortUrl(&url), error = %err, attempt, "retryable transport error");
@@ -271,6 +281,7 @@ impl Net {
         followed: &mut usize,
     ) -> Result<Followed, NetError> {
         let mut left_origin = false;
+        let cookies = options.cookies.clone().unwrap_or_default();
         loop {
             let mut link = request.url().clone();
             if options.https_only && link.scheme() != "https" {
@@ -283,6 +294,7 @@ impl Net {
             remove_login(request.url_mut());
             // After the copy for the next link was made, so they stay here.
             options.each_hop.add_to(&mut request);
+            cookies.add_to(&mut request, SystemTime::now());
             let response = self.exchange(request, options.kind, *followed).await?;
             if let Some(err) = self.proxy_login_error(&response) {
                 return Err(err);
@@ -297,6 +309,7 @@ impl Net {
             let Some(to) = to else {
                 return Ok(reply);
             };
+            cookies.learn(&reply.link, reply.response.headers(), SystemTime::now());
             if !matches!(to.scheme(), "http" | "https") {
                 return Err(NetError::BadRedirect { to });
             }

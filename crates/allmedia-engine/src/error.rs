@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use allmedia_net::{NetError, ProxyFailure};
+use allmedia_net::{NetError, ProxyFailure, StatusCode};
 
 use crate::probe::without_login;
 
@@ -39,6 +39,10 @@ pub enum EngineError {
     /// The server broke the HTTP range contract (wrong `Content-Range`, a 200
     /// to a range request mid-download, a body shorter than promised, ...).
     Protocol(String),
+    /// The server has no file at this link and says so: `204 No Content` or
+    /// `205 Reset Content`. An empty file is something else, and is saved
+    /// like any other.
+    NoContent(StatusCode),
     /// The link stopped working (401/403/410) and the source couldn't give a
     /// fresh one, or three fresh ones didn't work either.
     LinkExpired,
@@ -56,6 +60,14 @@ pub enum EngineError {
 impl EngineError {
     pub(crate) fn protocol(msg: impl Into<String>) -> Self {
         Self::Protocol(msg.into())
+    }
+
+    /// [`EngineError::NoContent`], if `status` says that.
+    pub(crate) fn no_content(status: StatusCode) -> Result<(), Self> {
+        match status {
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT => Err(Self::NoContent(status)),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn file_changed(what: impl Into<String>) -> Self {
@@ -96,7 +108,7 @@ impl EngineError {
             self,
             Self::Net(e) if matches!(
                 e.status(),
-                Some(allmedia_net::StatusCode::TOO_MANY_REQUESTS | allmedia_net::StatusCode::SERVICE_UNAVAILABLE)
+                Some(StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE)
             )
         )
     }
@@ -114,6 +126,7 @@ impl EngineError {
             // Asking again can't bring the old file back.
             Self::Io(_)
             | Self::DiskFull { .. }
+            | Self::NoContent(_)
             | Self::LinkExpired
             | Self::FileChanged(_)
             | Self::Rejected(_) => false,
@@ -159,6 +172,12 @@ impl fmt::Display for EngineError {
                 size(*free)
             ),
             Self::Protocol(msg) => write!(f, "server error: {msg}"),
+            Self::NoContent(status) => {
+                write!(
+                    f,
+                    "the server has no file at this link (it answered {status})"
+                )
+            }
             Self::LinkExpired => f.write_str("the download link expired and couldn't be refreshed"),
             Self::FileChanged(what) => {
                 write!(

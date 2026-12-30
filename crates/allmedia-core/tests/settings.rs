@@ -289,11 +289,9 @@ async fn a_download_gets_as_many_connections_as_can_be_set() {
     // Those that are held are not given up and made again: that would count
     // them twice.
     cfg.net.read_timeout = Duration::from_secs(3600);
-    let core = Core::spawn(cfg.clone()).await.unwrap();
-    core.change_setting(Change::Connections(32)).await.unwrap();
-    core.shutdown().await.unwrap();
-
+    // At once, and without a restart.
     let core = Core::spawn(cfg).await.unwrap();
+    core.change_setting(Change::Connections(32)).await.unwrap();
     let gate = server.hold("/file.bin", 0);
     core.add(AddRequest::new(server.url())).await.unwrap();
     wait_until("all of them", || gate.held() >= 32).await;

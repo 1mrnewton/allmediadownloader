@@ -208,6 +208,21 @@ pub fn reserve(part_path: impl Into<PathBuf>) -> Result<Reservation, ReserveErro
     }
 }
 
+/// Claims the first free numbered name after `path`, where another file is
+/// that is to stay as it is ([`reserve`]). Blocks.
+pub(crate) fn reserve_beside(path: &Path) -> io::Result<PathBuf> {
+    // The new name is kept as text, so what isn't text in it is given up.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut n = 1;
+    loop {
+        match reserve(path.with_file_name(numbered(&name, n))) {
+            Ok(reservation) => return Ok(reservation.keep()),
+            Err(ReserveError::Taken) => n += 1,
+            Err(ReserveError::Io(e)) => return Err(e),
+        }
+    }
+}
+
 /// The path of a partial file, claimed with [`reserve`]. Dropping it frees
 /// the path again, by deleting the empty file; [`Reservation::keep`] leaves
 /// the file for the download.
@@ -306,7 +321,7 @@ fn is_taken(e: &io::Error, path: &Path) -> bool {
 
 /// Takes back a file made with [`create_new`]. One that has content by now
 /// is somebody's data, however it got there, and stays.
-fn remove_if_empty(path: &Path) {
+pub(crate) fn remove_if_empty(path: &Path) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         let _ = std::fs::remove_file(path);
     }
@@ -331,6 +346,29 @@ fn numbered(name: &str, n: u32) -> String {
 fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(buf, offset)
+}
+
+#[cfg(unix)]
+pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
