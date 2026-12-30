@@ -28,6 +28,11 @@ const MOST_CHANNELS: u8 = 7;
 /// The most bytes in a frame: thirteen bits with those of the header.
 const MOST_BYTES: usize = (1 << 13) - 1 - 7;
 
+/// Readers know such a file by frames that follow each other, having nothing
+/// else to go by. ffmpeg opens most files of one or two of them as something
+/// else or not at all, and is sure from the third on.
+const FEWEST: usize = 3;
+
 /// So many bytes are put together before they are written.
 const BATCH: usize = 32 * 1024;
 
@@ -53,6 +58,11 @@ pub(super) fn look(sound: &Sound<'_>, first: &[Frame]) -> Result<AudioConfig, Me
     };
     if first.is_empty() {
         return Err(sound.unfit("it holds no sound"));
+    }
+    if first.len() < FEWEST {
+        return Err(
+            sound.unfit("it holds too little sound for a raw AAC file, which takes three frames")
+        );
     }
     if !first.iter().any(is_sound) {
         return Err(sound.unreadable("its sound is damaged: none of its first frames is AAC"));
