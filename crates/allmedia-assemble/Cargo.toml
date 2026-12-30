@@ -25,6 +25,8 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+# With disks that are slow when a test wants them to be.
+allmedia-engine = { workspace = true, features = ["slow-disk"] }
 allmedia-testkit.workspace = true
 
 [lints]

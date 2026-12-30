@@ -674,8 +674,9 @@ impl AddRequest {
 pub struct JobView {
     pub id: JobId,
     pub url: String,
-    /// Filename if known, otherwise the title of the video, otherwise
-    /// something readable from the URL.
+    /// Filename if known, otherwise the title of the video, otherwise what the
+    /// list it is an item of calls it, otherwise something readable from the
+    /// URL.
     pub name: String,
     pub dest: Option<PathBuf>,
     pub state: JobState,
@@ -962,6 +963,7 @@ pub(crate) enum Command {
         Vec<(JobId, Choice)>,
         oneshot::Sender<Result<GoesTo, CoreError>>,
     ),
+    GiveUp(JobId, Box<Failure>, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
     WaitsForFolder(JobId, oneshot::Sender<Result<bool, CoreError>>),
     Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
@@ -1438,6 +1440,20 @@ impl CoreHandle {
     /// says that the file is of another kind than the page did, that counts.
     pub async fn goes_to(&self, choices: Vec<(JobId, Choice)>) -> Result<GoesTo, CoreError> {
         self.ask(|r| Command::GoesTo(choices, r)).await?
+    }
+
+    /// Ends the wait of a job that waits for a choice nobody can make: the
+    /// page has nothing that could be downloaded, or the link leads to
+    /// something else by now. The job becomes [`JobState::Failed`] with the
+    /// words, the kind and the facts of `why`, which can be those that
+    /// [`CoreHandle::choose`] refused a choice with. It stays so after a
+    /// restart, and is like any other that has failed:
+    /// [`CoreHandle::resume`] has the page read again, and the job asks again.
+    ///
+    /// Not needed where [`CoreHandle::choices`] fails: the job has failed
+    /// then. [`CoreError::NotAllowed`] for a job that doesn't wait.
+    pub async fn give_up(&self, id: JobId, why: Failure) -> Result<(), CoreError> {
+        self.ask(|r| Command::GiveUp(id, Box::new(why), r)).await?
     }
 
     /// Has the file of a job go to another folder, which is made if it is not

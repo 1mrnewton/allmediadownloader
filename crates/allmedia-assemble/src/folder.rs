@@ -54,6 +54,21 @@ impl WorkFolder {
     /// Takes the folder, creating it when it is missing. Waits a few seconds
     /// for an earlier run to leave it, or to remove it.
     pub(crate) async fn claim(path: &Path) -> Result<Self, AssembleError> {
+        let claimed = Self::claim_unless(path, std::future::pending()).await?;
+        // Never: nothing stops it.
+        claimed.ok_or_else(|| AssembleError::Busy {
+            work: path.to_owned(),
+        })
+    }
+
+    /// The same, but `None` if the wait is ended by `stopped`. What it does with
+    /// the disk is waited for all the same: a folder that is made later would
+    /// turn up when nobody has a use for it any more.
+    pub(crate) async fn claim_unless(
+        path: &Path,
+        stopped: impl Future<Output = ()>,
+    ) -> Result<Option<Self>, AssembleError> {
+        tokio::pin!(stopped);
         let give_up = Instant::now() + LONGEST_WAIT;
         let mut vanishing_since = None;
         loop {
@@ -62,7 +77,7 @@ impl WorkFolder {
                 .await
                 .map_err(|error| AssembleError::io(path, error))?;
             match taken {
-                Ok(Some(folder)) => return Ok(folder),
+                Ok(Some(folder)) => return Ok(Some(folder)),
                 Ok(None) => vanishing_since = None,
                 Err(error)
                     if may_pass(&error)
@@ -75,7 +90,10 @@ impl WorkFolder {
                     work: path.to_owned(),
                 });
             }
-            tokio::time::sleep(LOOK_AGAIN).await;
+            tokio::select! {
+                () = &mut stopped => return Ok(None),
+                () = tokio::time::sleep(LOOK_AGAIN) => {}
+            }
         }
     }
 

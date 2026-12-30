@@ -32,7 +32,8 @@
 //!    for commands) and, during shutdown, by `check_shutdown()`.
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
 //!    download has started it runs in tasks of its own; stop it through its
-//!    control.
+//!    control. That of a removed job is stopped with `cancel`, which waits
+//!    for no disk.
 //! 6. Once `rec.dest` is set it stays, and no other job may take it. It
 //!    changes only when something that is not the job's turns up there
 //!    before the job's own file is complete (`other_dest`, `reserve_place`
@@ -42,10 +43,18 @@
 //!    What keeps the name from other processes is the partial file: it is
 //!    there from the moment the name is chosen, also for a download made of
 //!    parts, and no run goes without it. `meta.part` tells it from every
-//!    other file, whatever its length (`Entry::owns`): one that is damaged,
-//!    or that parts take the place of, is emptied and used again. A job that
-//!    stops with nothing in it gives the name back (`release`); its partial
-//!    file is then not the job's to touch until the name is reserved again.
+//!    other file, whatever its length (`Entry::may_use`): one that is damaged,
+//!    or that parts take the place of, is emptied and used again, and so is a
+//!    copy of it (`meta.part_was`). Another download's is never written to or
+//!    deleted, also if it has all that the job is known by: it can lack some of
+//!    the rest. The job takes another name then. Nothing is read here to find
+//!    that out: a run looks into the file before it asks for its place
+//!    (`Kept`), and until then one of the right size that is not known to be
+//!    another passes for the job's. A job that stops with nothing in it gives
+//!    the name back (`release`); its partial file is then not the job's to
+//!    touch until the name is reserved again.
+//!    With the name go the folders that were made for the job's category
+//!    (`meta.made_folders`), as they do with a removed job, if they are empty.
 //!    While its folder is not there, or another one is in its place
 //!    (`Entry::is_elsewhere`), everything stays as it is, for the folder may
 //!    come back. No run starts over then (`Entry::waits_for_folder`): it
@@ -59,8 +68,9 @@
 //!    each progress tick.
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
 //!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait, or
-//!    `cannot_offer` when its page can't be read again; whatever resumes
-//!    jobs leaves it alone.
+//!    `fail_waiting` when its page can't be read again (`cannot_offer`) or has
+//!    nothing that can be chosen (`give_up`); whatever resumes jobs leaves it
+//!    alone.
 //! 10. Jobs that took the place of another, or came by the hundred, are
 //!     told to the UIs little by little (`announce_news`). Until its
 //!     `Added` was sent (`is_told`), a job sends no other event but
@@ -104,6 +114,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use expand::News;
+use jobs::REMOVAL;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
 use timetable::{known_name, sort_at_start};
@@ -120,11 +131,11 @@ use crate::{
     live::Sites,
     media::{Media, link_request, parse_selector},
     meta::JobMeta,
-    naming::{name_from_url, part_path},
+    naming::{is_empty_file, name_from_url, part_path},
     preferences::{Preferences, selector_for},
     ranges::{held, share},
     row_facts::{OfJob, RowFacts},
-    saved::{Home, HomeId, OnDisk, Saved, is_other_part, is_own_part},
+    saved::{Home, HomeId, Kept, Look, OnDisk, Saved, is_other_part, is_own_part},
     source::raised,
     task::{Internal, RunControl},
     timetable::{Scheduled, Timetable},
@@ -275,17 +286,59 @@ impl Entry {
         }
     }
 
-    /// Whether a file at `part`, where the partial file of this job goes, is
-    /// the job's own. If not, it is another download's.
-    fn owns(&self, part: &Path) -> bool {
-        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
-        !self.meta.released && is_own_part(self.meta.part, saved().as_ref(), part)
+    fn saved(&self) -> Option<Saved> {
+        Saved::read(self.rec.resume.as_deref()?).ok()
+    }
+
+    /// Whether a run may write to the partial file at `dest`, where this job
+    /// has had its own. If not, it takes another name. `kept` is what the run
+    /// has found in the file.
+    fn may_use(&self, dest: &Path, kept: Option<Kept>) -> bool {
+        let part = part_path(dest);
+        if self.meta.released {
+            return false;
+        }
+        let has_it = kept.is_some_and(|kept| self.has_kept(&part, kept));
+        if !is_other_part(self.meta.part, &part) {
+            let is_known = self.meta.part.is_some();
+            return is_known
+                || match self.saved() {
+                    Some(Saved::File(state)) if state.downloaded() > 0 => has_it,
+                    saved => is_own_part(None, saved.as_ref(), &part, Look::Size),
+                };
+        }
+        // In a folder that was put back from a copy an empty one is the copy of
+        // the job's own. In the same one it keeps the name for somebody.
+        let is_new_home = || HomeId::is_gone(self.meta.home, dest) != Some(false);
+        has_it || (is_empty_file(&part) && is_new_home())
+    }
+
+    /// Whether the file at `part`, where a run has found `kept`, has all that
+    /// was saved.
+    fn has_kept(&self, part: &Path, kept: Kept) -> bool {
+        kept.is_at(part) && self.may_have_kept(part)
+    }
+
+    /// Whether what was saved can be in the file at `part`. It is not in one that
+    /// is known to be another, whatever that has: a second download of the link
+    /// has the same data, but not everywhere, and what it lacks need not be where
+    /// one looks. Only a copy of the job's own has all of it.
+    fn may_have_kept(&self, part: &Path) -> bool {
+        let is_copy = || (self.meta.part_was).is_some_and(|was| was.is_copied_to(part));
+        !is_other_part(self.meta.part, part) || is_copy()
     }
 
     /// Whether the file at `part` may go with this job. One that is only like
     /// its own may not.
-    fn may_delete(&self, part: &Path) -> bool {
-        self.owns(part) && !is_other_part(self.meta.part, part)
+    async fn may_delete(&self, part: &Path) -> bool {
+        if self.meta.part.is_some() || self.meta.released {
+            return self.has_made(part);
+        }
+        // From before it was saved which file it is.
+        let (saved, part) = (self.saved(), part.to_owned());
+        let look = move || is_own_part(None, saved.as_ref(), &part, Look::Content);
+        let looked = tokio::time::timeout(REMOVAL, tokio::task::spawn_blocking(look)).await;
+        matches!(looked, Ok(Ok(true)))
     }
 
     /// Whether the file at `part` is the very one that was made for this job.
@@ -300,14 +353,24 @@ impl Entry {
     ///
     /// In a folder that is still the same, somebody has deleted the file, or
     /// its disk has lost it. Then there is nothing to wait for.
-    fn is_elsewhere(&self, dest: &Path) -> bool {
+    ///
+    /// `kept` is what a run has found there. Without one, a file of the right
+    /// size passes for the job's, if it is not known to be another.
+    fn is_elsewhere(&self, dest: &Path, kept: Option<Kept>) -> bool {
         let was_away = self.out_of_reach().is_some();
         if !was_away && (self.rec.downloaded == 0 || self.has_its_disk(dest) != Some(false)) {
             return false;
         }
         let has_data = || {
-            let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
-            let is_there = saved.on_disk(dest, self.rec.id) == OnDisk::There;
+            let saved = self.saved()?;
+            let part = part_path(dest);
+            let is_there = match kept {
+                Some(kept) => self.has_kept(&part, kept),
+                None => {
+                    (matches!(saved, Saved::Parts(_)) || self.may_have_kept(&part))
+                        && saved.on_disk(dest, self.rec.id, Look::Size) == OnDisk::There
+                }
+            };
             Some(saved.downloaded() > 0 && is_there)
         };
         HomeId::is_gone(self.meta.home, dest).unwrap_or(was_away)
@@ -327,9 +390,9 @@ impl Entry {
     ///
     /// A disk that is there can have lost a folder that was new when it was
     /// pulled out. If nothing was saved, that is no reason to wait.
-    fn waits_for_folder(&self, dest: &Path) -> bool {
+    fn waits_for_folder(&self, dest: &Path, kept: Option<Kept>) -> bool {
         let had_some = self.out_of_reach() > Some(0);
-        self.is_elsewhere(dest) && (had_some || self.has_its_disk(dest) == Some(false))
+        self.is_elsewhere(dest, kept) && (had_some || self.has_its_disk(dest) == Some(false))
     }
 
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
@@ -706,6 +769,9 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Command::GoesTo(choices, reply) => self.goes_to(choices, reply),
+            Command::GiveUp(id, why, reply) => {
+                let _ = reply.send(self.give_up(id, *why).await);
+            }
             Command::SetFolder(id, folder, reply) => {
                 let _ = reply.send(self.set_folder(id, folder).await);
             }
@@ -713,7 +779,7 @@ impl Actor {
                 let waits = |entry: &mut Entry| {
                     let dest = entry.rec.dest.as_deref();
                     entry.rec.state != JobState::Completed
-                        && dest.is_some_and(|dest| entry.waits_for_folder(dest))
+                        && dest.is_some_and(|dest| entry.waits_for_folder(dest, None))
                 };
                 let _ = reply.send(self.visible_mut(id).map(waits));
             }
@@ -1167,7 +1233,10 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
         // The title goes through the rules for filenames, as the link does:
         // a UI may treat a name as a path or print it to a terminal.
         name: (known_name(rec, meta).map(str::to_owned))
-            .or_else(|| meta.title.as_deref().map(sanitize_filename))
+            .or_else(|| {
+                let title = meta.title.as_ref().or(meta.title_in_list.as_ref());
+                title.map(|title| sanitize_filename(title))
+            })
             .filter(|name| !name.is_empty())
             .or_else(|| caught::row_name(rec, meta))
             .unwrap_or_else(|| name_from_url(&rec.url)),

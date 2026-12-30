@@ -4,7 +4,6 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::OsStr,
     fmt,
-    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -182,6 +181,11 @@ impl AssemblyHandle {
         self.control.pause();
     }
 
+    /// See [`AssemblyControl::cancel`].
+    pub fn cancel(&self) {
+        self.control.cancel();
+    }
+
     /// See [`AssemblyControl::resume_record`].
     pub fn resume_record(&self) -> ResumeRecord {
         self.control.resume_record()
@@ -252,15 +256,17 @@ impl AssemblyControl {
     pub fn pause(&self) {
         self.shared.pause();
     }
-}
 
-/// Runs `work`, unless a pause comes first. Only for work that may be
-/// dropped at any moment.
-async fn unless_paused<T>(shared: &Shared, work: impl Future<Output = T>) -> Option<T> {
-    tokio::select! {
-        biased;
-        () = shared.paused() => None,
-        done = work => Some(done),
+    /// The same for an assembly that is given up: nothing of it has to be
+    /// kept. It doesn't wait for a slow disk to take what was received, and
+    /// also ends that wait for one that was paused. What is in the work folder
+    /// is of no use then, whatever the record says: remove it with
+    /// [`discard`](crate::discard) once the assembly has ended.
+    ///
+    /// If the file was just getting its place, the assembly ends with
+    /// [`Outcome::Completed`] all the same.
+    pub fn cancel(&self) {
+        self.shared.drop_all();
     }
 }
 
@@ -286,10 +292,15 @@ async fn run(
     assembler.check(&assembly)?;
     let paused = || Ok(Outcome::Paused(shared.record()));
 
-    let claimed = unless_paused(&shared, WorkFolder::claim(&assembly.work)).await;
-    let Some(folder) = claimed.transpose()? else {
+    let claimed = WorkFolder::claim_unless(&assembly.work, shared.paused()).await?;
+    let Some(folder) = claimed else {
         return paused();
     };
+    if shared.is_paused() {
+        // It was made just now, if there is nothing in it.
+        let _ = blocking(move || folder.remove_if_empty()).await;
+        return paused();
+    }
     let shapes: Vec<String> = assembly.parts.iter().map(Part::shape).collect();
     let connections = assembly.options.connections.map(Connections::new);
     let roles = (assembly.parts.iter().enumerate()).map(|(index, part)| PartId::of(index, part));

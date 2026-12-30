@@ -14,7 +14,7 @@ use crate::{
     media::{Download, Facts, Media, Part, Plan},
     meta::{FormatPick, JobMeta},
     naming::{name_from_path, part_path, work_path},
-    saved::{OnDisk, Saved},
+    saved::{self, OnDisk, Saved},
     source::PageLinks,
     task,
 };
@@ -257,7 +257,8 @@ impl Wanted {
         };
         if let Some(saved) = self.saved.clone().filter(|saved| saved.downloaded() > 0) {
             let (place, id) = (dest.clone(), self.id);
-            let on_disk = tokio::task::spawn_blocking(move || saved.on_disk(&place, id)).await;
+            let look = move || saved.on_disk(&place, id, saved::Look::Content);
+            let on_disk = tokio::task::spawn_blocking(look).await;
             // They can come back with their disk.
             if matches!(on_disk, Ok(OnDisk::Away) | Err(_)) {
                 let folder = dest.parent().unwrap_or(dest).display();
