@@ -29,6 +29,7 @@ pub(crate) struct Fitted {
     /// are, and what can stand after it.
     around: (usize, Vec<&'static str>),
     best: Box<dyn Fn(Fits) -> String>,
+    has_tip: bool,
     line: Option<ShapedLine>,
     tip: Option<AnyElement>,
 }
@@ -47,6 +48,7 @@ pub(crate) fn fitted_line(
         longest: longest.into(),
         around: (0, Vec::new()),
         best: Box::new(best),
+        has_tip: true,
         line: None,
         tip: None,
     }
@@ -104,7 +106,7 @@ fn with_its_name(whole: &str) -> Vec<String> {
 
 /// A path as everywhere in the app, and where that is too long only its last
 /// two parts, or its last. The end of a path says the most.
-pub(crate) fn short_path(whole: &str, fits: impl Fn(&str) -> bool) -> String {
+fn short_path(whole: &str, fits: impl Fn(&str) -> bool) -> String {
     let ways = with_its_name(whole);
     if let Some(way) = ways.iter().find(|way| fits(way)) {
         return way.clone();
@@ -180,6 +182,12 @@ pub(super) fn text_width(text: &SharedString, window: &Window) -> Pixels {
 }
 
 impl Fitted {
+    /// For a line in something that has the tooltip for it.
+    pub(crate) fn without_tip(mut self) -> Self {
+        self.has_tip = false;
+        self
+    }
+
     fn shape(&self, text: SharedString, window: &Window) -> ShapedLine {
         let (before, ends) = &self.around;
         let end = ends.iter().find(|end| text.ends_with(**end));
@@ -251,7 +259,9 @@ impl Element for Fitted {
                 .id(self.id)
                 .debug_selector(|| format!("{}: {text}", self.id))
                 .size_full()
-                .tip_in(window.text_style().font_features, self.whole.clone())
+                .when(self.has_tip, |line| {
+                    line.tip_in(window.text_style().font_features, self.whole.clone())
+                })
                 .into_any_element();
             tip.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
             self.tip = Some(tip);

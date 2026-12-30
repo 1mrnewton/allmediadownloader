@@ -606,7 +606,6 @@ pub(super) fn in_words(why: &Failure, link: &str) -> String {
     let place = failures::Place {
         folder: "the download folder",
         is_kept: false,
-        is_whole: false,
         room: &Room::told(&why.facts),
     };
     let host = format::host(link);

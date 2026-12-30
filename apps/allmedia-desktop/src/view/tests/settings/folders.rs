@@ -4,7 +4,11 @@
 use allmedia_core::{Format, FormatKind, settings::Category};
 
 use super::{super::choosing::format, *};
-use crate::sheet::{Choice, FormatSheet, Preset};
+use crate::{
+    sheet::{Choice, FormatSheet, Preset},
+    theme::WINDOW_MIN,
+    view::model::SEPARATOR,
+};
 
 /// A site with a video, and its sound alone.
 fn site_with_sound(ground: &Ground) -> Site {
@@ -131,6 +135,11 @@ fn short(folder: &std::path::Path) -> String {
     crate::format::middle(&paths::shown(folder))
 }
 
+/// The name of the line of a row that says this, with its path shortened.
+fn of_hint(said: &str) -> String {
+    format!("hint: {SEPARATOR}{said}")
+}
+
 impl Desk<'_> {
     /// Whether this stands somewhere, or did. gpui does not forget a name.
     fn has_said(&mut self, name: String) -> bool {
@@ -241,7 +250,7 @@ fn a_categorys_folder_that_cannot_be_written_to_is_named_everywhere(cx: &mut Tes
     let sentence = |folder: &str| format!("Can’t write to {folder}.");
     desk.tells(format!("text: {}", sentence(&short)), &sentence(&whole));
     let of_row = |folder: &str| format!("{} Choose another folder in Settings.", sentence(folder));
-    desk.tells(format!("hint {}", of_row(&short)), &of_row(&whole));
+    desk.tells(of_hint(&of_row(&short)), &of_row(&whole));
     // The details: where it is saved to, and the message.
     desk.screen.select(&[id]);
     desk.screen.keys("secondary-i");
@@ -452,10 +461,43 @@ fn a_path_that_is_too_long_reads_the_same_everywhere(cx: &mut TestAppContext) {
     let sentence = |folder: &str| format!("Can’t write to {folder}.");
     desk.tells(format!("text: {}", sentence(&short)), &sentence(&whole));
     let of_row = |folder: &str| format!("{} Choose another folder in Settings.", sentence(folder));
-    desk.tells(format!("hint {}", of_row(&short)), &of_row(&whole));
+    desk.tells(of_hint(&of_row(&short)), &of_row(&whole));
     desk.screen.select(&[id]);
     desk.screen.keys("secondary-i");
     desk.tells(format!("saved to: {short}"), &whole);
+    close_folder(&folder, 0o755);
+}
+
+/// Where a row has no room for what to do, it says at least which folder it
+/// is, as the banner over it.
+#[cfg(unix)]
+#[gpui::test]
+fn the_smallest_window_names_the_folder_in_the_row_too(cx: &mut TestAppContext) {
+    let ground = Ground::new("folders-small");
+    let config = config(&ground);
+    let folder = ground
+        .folders
+        .0
+        .data
+        .join("Media archive of the whole family/Conference recordings from Accra/Documents");
+    let mut desk = start(ground, config, cx);
+    desk.change(Change::SaveTo(Some(folder.clone())));
+    desk.change(Change::Categories(vec![]));
+    desk.screen
+        .until("the folder", |view| view.folder == folder);
+    close_folder(&folder, 0o555);
+    let id = desk.add("/first.bin", 3000);
+    desk.until_failed(id);
+    desk.until_blocked(Some(&folder));
+    let whole = format!(
+        "Can’t write to {}. Choose another folder in Settings.",
+        paths::shown(&folder)
+    );
+    let (width, height) = WINDOW_MIN;
+    desk.screen.cx.simulate_resize(size(px(width), px(height)));
+    let said = "Can’t write to …/Documents.";
+    assert!(desk.has_said(format!("text: {said}")));
+    desk.tells(of_hint(said), &whole);
     close_folder(&folder, 0o755);
 }
 
