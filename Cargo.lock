@@ -88,6 +88,7 @@ name = "allmedia-cli"
 version = "0.1.0"
 dependencies = [
  "allmedia-core",
+ "allmedia-engine",
  "allmedia-extract",
  "allmedia-log",
  "allmedia-net",

@@ -24,7 +24,7 @@ use crate::{
     kind,
     link::without_login,
     stop::{Stop, interrupts},
-    ui::{self, Screen},
+    ui::{self, Screen, Size},
     wait::Look,
 };
 
@@ -263,11 +263,11 @@ fn in_columns(rows: &[[String; 6]]) -> impl Iterator<Item = String> {
         })
 }
 
-/// The size; `~` marks one worked out from the bitrate and the duration.
+/// The size, or what it is about: worked out from the bitrate and the duration.
 fn size(f: &Format, duration_ms: Option<u64>) -> String {
     match (f.filesize, f.estimated_size(duration_ms)) {
-        (Some(exact), _) => ui::bytes(exact),
-        (None, Some(guess)) => format!("~{}", ui::bytes(guess)),
+        (Some(exact), _) => Size::Exact(exact).to_string(),
+        (None, Some(guess)) => Size::About(guess).to_string(),
         (None, None) => "?".to_owned(),
     }
 }
@@ -566,7 +566,7 @@ site:        test
 
   id                                 ext         resolution  proto     size  note
   hls-audio-en-original-high-128000  m4a         audio only  hls          ?  mp4a.40.2, 128 kbit/s, en, English, original
-  opus                               webm        audio only  http   1.5 KiB  ak, Opus, 96 kbit/s, stereo
+  opus                               webm        audio only  http   1.50 KB  ak, Opus, 96 kbit/s, stereo
 * silent                             mp4         3840x2160   http         ?  no sound, HD
   gif                                mp4         ?           http         ?  No sound
   é4                                 a-long-one  720p        http       1 B
@@ -627,13 +627,13 @@ site:        test
     }
 
     #[test]
-    fn only_estimates_carry_a_tilde() {
+    fn only_estimates_are_about_so_much() {
         let mut f = new_format("a", url("https://x.test/a.mp4"), "mp4");
         assert_eq!(size(&f, Some(60_000)), "?");
         f.tbr_kbps = Some(1000);
-        assert_eq!(size(&f, Some(60_000)), "~7.2 MiB");
+        assert_eq!(size(&f, Some(60_000)), "about 7.15 MB");
         f.filesize = Some(1536);
-        assert_eq!(size(&f, Some(60_000)), "1.5 KiB");
+        assert_eq!(size(&f, Some(60_000)), "1.50 KB");
     }
 
     #[test]
@@ -695,7 +695,7 @@ site:        test
         let text = plain_file(&asked, "a.zip", Some(2048), None, true, &same);
         assert_eq!(
             text,
-            "name:        a.zip\nsize:        2.0 KiB (2048 bytes)\n\
+            "name:        a.zip\nsize:        2.00 KB (2048 bytes)\n\
              resumable:   yes (multi-connection)\n"
         );
         let moved = url("https://v:q@cdn.x.test/a.zip?key=2");

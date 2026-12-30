@@ -28,7 +28,7 @@ use crate::{
     session::{Answer, Front, Next, Session},
     several::Several,
     stop::{Stop, interrupts},
-    ui::{self, Screen},
+    ui::{self, Screen, Size},
     wait::{Look, Meter},
 };
 
@@ -330,7 +330,8 @@ impl Run<'_, '_> {
             // It went away in the middle of the download, and what was
             // downloaded with it.
             _ if left == Left::Nothing && self.had_folder && !self.dest.folder().is_dir() => {
-                self.session.say(folder_is_gone(self.dest.folder()));
+                let gone = folder_is_gone(self.dest.folder());
+                self.session.say(format_args!("Stopped. {gone}"));
             }
             Some(why) if left == Left::There || was_running => self.session.say(format_args!(
                 "Stopped at {}, but the progress couldn't be saved: {why}. \
@@ -414,7 +415,7 @@ impl Run<'_, '_> {
 /// engine used the saved part, so if it isn't, this says only what is known.
 pub(crate) fn downloading(job: &JobView, dest: &Dest, saved: Option<(u64, bool)>) -> String {
     let path = dest.shown(core_path(job)).display();
-    let total = job.total.map_or("size unknown".into(), ui::bytes);
+    let total = Size::of(job);
     match saved {
         None => format!("downloading {path} ({total})"),
         Some((saved, false)) => {
@@ -449,12 +450,12 @@ pub(crate) fn no_sound(job: &JobView, asked: Option<&str>) -> Option<String> {
     ))
 }
 
-/// What to say after Ctrl-C when the folder went away in the middle of the
-/// download, and all that was downloaded with it.
+/// What to say when the folder went away in the middle of the download, and
+/// there is nothing in it that the next run could use.
 pub(crate) fn folder_is_gone(folder: &Path) -> String {
     format!(
-        "Stopped. The folder {} is gone, so nothing could be kept, and the same command starts \
-         over. If the folder is on a disk that is not connected, connect that first.",
+        "The folder {} is gone, and nothing could be kept, so the same command starts over. \
+         If the folder was on a disk, connect that first; if it was deleted, make it again.",
         folder.display()
     )
 }
@@ -486,7 +487,7 @@ pub(crate) fn is_finished(job: &JobView) -> bool {
 }
 
 pub(crate) fn of_total(job: &JobView) -> String {
-    ui::of_total(failure::saved(job), job.total)
+    ui::of_total(failure::saved(job), Size::of(job))
 }
 
 #[cfg(test)]

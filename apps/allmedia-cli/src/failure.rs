@@ -12,9 +12,14 @@ use std::{
     path::Path,
 };
 
-use allmedia_core::{CoreError, FailureKind, JobState, JobView};
+use allmedia_core::{CoreError, DiskFull, DiskProblem, FailureKind, JobState, JobView};
+use allmedia_engine::free_space;
 
-use crate::{paths, stop::Stop, ui};
+use crate::{
+    paths,
+    stop::Stop,
+    ui::{self, Size},
+};
 
 /// What to say about a failure, and whether the next run can use what is
 /// there.
@@ -58,14 +63,17 @@ pub(crate) fn saved(job: &JobView) -> u64 {
     }
 }
 
+/// What to do when a folder with something in it is gone.
+pub(crate) const COMES_BACK: &str = "Connect its disk again, or put the folder back";
+
 /// What becomes of the saved part of `job` when it is [`Left::Away`]. Goes
 /// behind words that name the folder.
 pub(crate) fn away(job: &JobView, unsaved: Option<&str>) -> String {
-    let saved = ui::of_total(saved(job), job.total);
+    let saved = ui::of_total(saved(job), Size::of(job));
     match unsaved {
         None => format!(
-            "The saved part ({saved}) was in it. If the folder comes back, \
-             the same command goes on from there."
+            "The saved part ({saved}) was in it. {COMES_BACK}, and the same command goes on \
+             from there."
         ),
         Some(why) => format!(
             "The saved part ({saved}) was in it, and the progress couldn't be saved: {why}. \
@@ -118,11 +126,15 @@ pub(crate) fn explain(
     }
     let left = Left::of(job, folder);
     let shown = folder.display();
-    if kind == Some(FailureKind::Disk) && had_data && !folder.is_dir() {
+    // The core gives a job its place when the folder is there, or was made.
+    let was_there = job.dest.is_some();
+    if kind == Some(FailureKind::Disk) && was_there && !folder.is_dir() {
         let next = match left {
             Left::Away => away(job, unsaved),
             // Nothing that was downloaded could be used again, wherever the
-            // folder is: a server without ranges, say.
+            // folder is: a server without ranges, say. The record stays all
+            // the same. It names the partial file, which the next run takes
+            // away.
             _ => "What was downloaded went with it, so the same command starts over. \
                   If the folder is on a disk that is not connected, connect that first."
                 .into(),
@@ -130,7 +142,7 @@ pub(crate) fn explain(
         return failed(format!("the folder {shown} is gone"), Some(next), true);
     }
     let why = match kind {
-        Some(FailureKind::Disk) => disk(reason, folder),
+        Some(FailureKind::Disk) => disk(job, reason, folder),
         _ => reason.to_owned(),
     };
     if kind == Some(FailureKind::FileChanged) {
@@ -151,7 +163,7 @@ pub(crate) fn explain(
             return failed(why, next, false);
         }
     }
-    let kept = ui::of_total(saved(job), job.total);
+    let kept = ui::of_total(saved(job), Size::of(job));
     let mut next = match (unsaved, kind) {
         (Some(why), _) => {
             format!("The progress ({kept}) couldn't be saved: {why}. The next run may start over.")
@@ -245,15 +257,29 @@ pub(crate) fn plain(words: &str) -> String {
     }
 }
 
-/// Why a file couldn't be written into `folder`, which it names. `reason` is
-/// often no more than "Permission denied".
-fn disk(reason: &str, folder: &Path) -> String {
-    let reason = plain(reason);
-    // About the disk as a whole, and it says what to do.
-    if reason.starts_with("not enough space") || reason.starts_with("the disk ") {
-        return with_our_units(&reason);
-    }
+/// Why the file of `job` couldn't be written into `folder`, which this names.
+/// `reason` can name a file that is inside of it for as long as the download
+/// runs, and is often no more than "Permission denied".
+fn disk(job: &JobView, reason: &str, folder: &Path) -> String {
     let shown = folder.display();
+    if let Some(DiskProblem::Full { room }) = job.details.facts.disk {
+        let Some(room) = room.or_else(|| room_for(job, folder)) else {
+            return format!("the disk with {shown} is full; free up some space and try again");
+        };
+        let free = ui::at_most(room.free);
+        return match room.missing() {
+            0 => format!(
+                "the disk with {shown} was full for a moment; {free} are free now, so try again"
+            ),
+            missing => format!(
+                "not enough space on the disk with {shown}: {} needed, {free} free; \
+                 free up {} and try again",
+                ui::at_least(room.needed),
+                ui::at_least(missing)
+            ),
+        };
+    }
+    let reason = plain(reason);
     match trouble(folder) {
         Some(why) => why,
         None if reason.contains(&*folder.to_string_lossy()) => reason,
@@ -261,19 +287,25 @@ fn disk(reason: &str, folder: &Path) -> String {
     }
 }
 
-/// The core counts in units of 1024 too, and writes `KB` for what
-/// [`ui::bytes`] writes as `KiB`. One message must not have both.
-fn with_our_units(words: &str) -> String {
-    let word = |word: &str| {
-        let unit = word.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
-        match unit {
-            "KB" | "MB" | "GB" | "TB" | "PB" | "EB" => {
-                format!("{}iB{}", &unit[..1], &word[unit.len()..])
-            }
-            _ => word.to_owned(),
-        }
+/// How much room the rest of `job` needs in `folder` and has there, for a
+/// disk that got full in the middle of a download: then nobody has counted.
+/// `None`: its size is not known.
+fn room_for(job: &JobView, folder: &Path) -> Option<DiskFull> {
+    /// As much as the core leaves free.
+    const SPARE: u64 = 8 << 20;
+
+    let whole = match Size::of(job) {
+        Size::Unknown => return None,
+        Size::Exact(size) => size,
+        // A stream is there twice at the end: its pieces, and the file that
+        // is made of them.
+        Size::About(size) => size.saturating_mul(2),
     };
-    words.split(' ').map(word).collect::<Vec<_>>().join(" ")
+    let rest = whole.saturating_sub(saved(job));
+    Some(DiskFull {
+        needed: rest.saturating_add(SPARE),
+        free: free_space(folder).ok()?,
+    })
 }
 
 /// What keeps files out of `folder`, if trying shows it. A folder that isn't
@@ -359,7 +391,8 @@ mod tests {
             for (unsaved, end) in [
                 (
                     None,
-                    ". If the folder comes back, the same command goes on from there.",
+                    ". Connect its disk again, or put the folder back, and the same command \
+                     goes on from there.",
                 ),
                 (
                     Some("no room"),
@@ -369,7 +402,7 @@ mod tests {
                 let failed = explain(&away_job(kind), "x", true, folder, unsaved);
                 assert!(failed.keep, "{kind:?}");
                 let next = failed.stop.words().unwrap().next.clone().unwrap();
-                let part = "The saved part (1.0 KiB of 4.0 KiB) was in it";
+                let part = "The saved part (1.00 KB of 4.00 KB) was in it";
                 assert_eq!(next, format!("{start}{part}{end}"));
             }
         }
@@ -437,25 +470,54 @@ mod tests {
     }
 
     #[test]
-    fn a_lack_of_room_is_said_as_it_is() {
-        // The units are the ones that this tool writes everywhere.
-        for (words, want) in [
+    fn a_full_disk_is_told_with_the_folder_and_how_much_to_free() {
+        const MB: u64 = KIB * KIB;
+
+        let folder = Path::new("/no/such/folder");
+        // It names a piece that nobody has heard of.
+        let reason = "couldn't write /no/such/folder/.amd-1/0/7.part: No space left on device";
+        let mut job = away_job(FailureKind::Disk);
+        for (needed, free, want) in [
             (
-                "not enough space on the disk: 4.6 TB needed, 1.0 GB free; \
-                 free up 4.6 TB and try again",
-                "not enough space on the disk: 4.6 TiB needed, 1.0 GiB free; \
-                 free up 4.6 TiB and try again",
+                4 << 50,
+                300 * MB,
+                "not enough space on the disk with /no/such/folder: 4096 TB needed, \
+                 300 MB free; free up 4096 TB and try again",
+            ),
+            // Enough is freed by whoever goes by this.
+            (
+                2 * MB + 1,
+                MB - 1,
+                "not enough space on the disk with /no/such/folder: 2.01 MB needed, \
+                 1023 KB free; free up 1.01 MB and try again",
             ),
             (
-                "the disk was full for a moment; 9.0 MB are free now, so try again",
-                "the disk was full for a moment; 9.0 MiB are free now, so try again",
-            ),
-            (
-                "not enough space on the disk: 1.5 KB needed, 7 B free",
-                "not enough space on the disk: 1.5 KiB needed, 7 B free",
+                MB,
+                9 * MB,
+                "the disk with /no/such/folder was full for a moment; 9.00 MB are free now, \
+                 so try again",
             ),
         ] {
-            assert_eq!(disk(words, Path::new("/x")), want);
+            let room = Some(DiskFull { needed, free });
+            job.details.facts.disk = Some(DiskProblem::Full { room });
+            assert_eq!(disk(&job, reason, folder), want);
         }
+
+        // The write failed, and nobody had counted.
+        job.details.facts.disk = Some(DiskProblem::Full { room: None });
+        job.total = None;
+        assert_eq!(
+            disk(&job, reason, folder),
+            "the disk with /no/such/folder is full; free up some space and try again"
+        );
+        // More than any disk has. The nearest folder there is counts.
+        job.total = Some((4 << 50) - 8 * MB + KIB);
+        let words = disk(&job, reason, folder);
+        let start = "not enough space on the disk with /no/such/folder: 4096 TB needed, ";
+        assert!(words.starts_with(start), "{words}");
+        // A stream needs it twice.
+        job.details.site = Some("generic".into());
+        let words = disk(&job, reason, folder);
+        assert!(words.contains(": 8192 TB needed, "), "{words}");
     }
 }

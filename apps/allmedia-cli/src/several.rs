@@ -23,7 +23,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     dest::{Dest, options_key},
-    failure::{self, Failed, Left},
+    failure::{self, COMES_BACK, Failed, Left},
     get::{Command, End, downloading, folder_is_gone, no_sound, of_total, started_over},
     items::Items,
     log,
@@ -69,7 +69,13 @@ impl Row {
     /// Something was written for it, in this run or an earlier one. The
     /// folder to save into was there then.
     fn has_begun(&self) -> bool {
-        self.told || self.had_data || self.job.state == JobState::Completed
+        self.told || self.had_data || self.job.dest.is_some()
+    }
+
+    /// There is something of it that the next run can use, or was when
+    /// `folder` could last be seen.
+    fn has_some(&self, folder: &Path) -> bool {
+        self.job.state == JobState::Completed || Left::of(&self.job, folder) != Left::Nothing
     }
 }
 
@@ -555,10 +561,11 @@ impl<'a, 'f> Several<'a, 'f> {
         }
         let folder = self.command.dest.folder();
         let is_folder_gone = has_begun && !folder.is_dir();
+        let has_some = rows.iter().any(|row| row.has_some(folder));
         let shown = folder.display();
         let next = match self.session.unsaved() {
             _ if !keep && !has_begun => "Cancelled before anything was downloaded.".to_owned(),
-            _ if !keep && is_folder_gone => folder_is_gone(folder),
+            _ if is_folder_gone && !has_some => format!("Stopped. {}", folder_is_gone(folder)),
             _ if !keep => "Stopped. Nothing could be kept, so the next run starts over.".to_owned(),
             Some(why) => {
                 let gone = match is_folder_gone {
@@ -619,8 +626,10 @@ impl<'a, 'f> Several<'a, 'f> {
         } else if !is_useless {
             let folder = self.command.dest.folder();
             let was_there = rows.iter().any(Row::has_begun);
+            let has_some = rows.iter().any(|row| row.has_some(folder));
             stop = stop.with_next(match was_there && !folder.is_dir() {
-                true => folder_may_come_back(folder),
+                true if has_some => folder_may_come_back(folder),
+                true => folder_is_gone(folder),
                 false => "The same command tries again what failed, and only that.".to_owned(),
             });
         }
@@ -742,10 +751,10 @@ fn is_gone(file: &Path) -> bool {
 }
 
 /// What to say when the folder went away, and files that are complete, or
-/// enough of one, with it.
+/// enough of one, with it. Without any see [`folder_is_gone`].
 fn folder_may_come_back(folder: &Path) -> String {
     format!(
-        "The folder {} is gone. If it comes back, the same command goes on with what is in it.",
+        "The folder {} is gone. {COMES_BACK}, and the same command goes on with what is in it.",
         folder.display()
     )
 }

@@ -798,11 +798,15 @@ async fn a_file_that_does_not_fit_is_told_in_one_kind_of_unit() {
     server.state.announced_len.store(4 << 50, Ordering::SeqCst);
     let sandbox = Sandbox::new("no-room");
     let ran = sandbox.run(&["get", server.url().as_str()]);
-    let err = ran.fails_with("not enough space on the disk: 4.").err;
-    assert!(err.contains(" PiB needed, "), "{err}");
-    let decimal = |word: &str| ["KB", "MB", "GB", "TB", "PB"].contains(&word);
-    let mut words = err.split(|c: char| !c.is_ascii_alphanumeric());
-    assert!(!words.any(decimal), "{err}");
+    let folder = sandbox.path("out");
+    let why = format!(
+        "error: not enough space on the disk with {}: 4097 TB needed, ",
+        folder.display()
+    );
+    let err = ran.fails_with(&why).err;
+    assert!(err.contains("; free up 40"), "{err}");
+    // Such as `KiB`.
+    assert!(!err.contains("iB"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -997,7 +1001,7 @@ async fn info_lists_every_quality_of_a_stream() {
     let marked: Vec<_> = marked.filter_map(|line| line.split(' ').nth(1)).collect();
     assert_eq!(marked, ["hls-1080p-5000", "hls-audio-en"]);
     assert!(
-        ran.out.contains("~4.8 MiB"),
+        ran.out.contains("about 4.77 MB"),
         "5 Mbit/s for 8 s: {}",
         ran.out
     );
@@ -1014,7 +1018,7 @@ async fn info_on_a_plain_file() {
     let ran = sandbox.run(&["info", server.url().as_str()]).ok();
     for line in [
         "name:        report v2.zip",
-        "size:        1.5 KiB (1536 bytes)",
+        "size:        1.50 KB (1536 bytes)",
         "resumable:   yes (multi-connection)",
     ] {
         assert!(ran.out.contains(line), "{line:?} in {}", ran.out);
@@ -1262,7 +1266,7 @@ async fn info_works_without_a_log() {
     let sandbox = Sandbox::new("no-log");
     let look = || {
         let ran = sandbox.run(&["info", server.url().as_str()]).ok();
-        assert!(ran.out.contains("1.5 KiB (1536 bytes)"), "{}", ran.out);
+        assert!(ran.out.contains("1.50 KB (1536 bytes)"), "{}", ran.out);
         let lines: Vec<&str> = ran.err.lines().collect();
         assert_eq!(lines.len(), 2, "{}", ran.err);
         assert!(lines[0].starts_with("warning: "), "{}", ran.err);
@@ -1967,7 +1971,7 @@ mod waiting {
             "Pausing… ",
             "Item 1: saved ",
             "Item 3: saved ",
-            "Item 4: stopped at 1.0 MiB of 2.0 MiB",
+            "Item 4: stopped at 1.00 MB of 2.00 MB",
             "Paused. Run the same command again to go on from here.",
         ];
         assert_eq!(lines.len(), starts.len(), "{lines:#?}");
@@ -2006,8 +2010,8 @@ mod waiting {
             if on_terminal {
                 assert!(stalls.is_empty(), "{lines:?}");
             } else {
-                // Such as `  1.7%  1.1 MiB / 64.0 MiB  server …`.
-                assert!(stalls[0].contains(" / 64.0 MiB  "), "{lines:?}");
+                // Such as `  1.7%  1.10 MB / 64.0 MB  server …`.
+                assert!(stalls[0].contains(" / 64.0 MB  "), "{lines:?}");
                 assert!(stalls[0].ends_with(" s ago, still trying"), "{lines:?}");
                 assert!(!stalls[0].contains(" 0 B/s"), "{lines:?}");
             }
@@ -2151,7 +2155,8 @@ mod midway {
             .fails_with(&format!("error: the folder {} is gone\n", out.display()));
         assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
         // It may be on a disk that was pulled out: nobody can tell.
-        let next = " was in it. If the folder comes back, the same command goes on from there.\n";
+        let next = " was in it. Connect its disk again, or put the folder back, and the same command \
+                    goes on from there.\n";
         assert!(ran.err.ends_with(next), "{}", ran.err);
         assert!(!goes_on(&sandbox, &server));
     }
@@ -2214,8 +2219,7 @@ mod midway {
         valid("/file.bin");
         let ran = get(&sandbox, &server, fail).await.fails_with("");
         assert!(ran.err.contains("\nThe progress ("), "{}", ran.err);
-        let end =
-            format!(" of 16.0 MiB) couldn't be saved: {full}. The next run may start over.\n");
+        let end = format!(" of 16.0 MB) couldn't be saved: {full}. The next run may start over.\n");
         assert!(ran.err.ends_with(&end), "{}", ran.err);
         assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
     }
@@ -2242,11 +2246,7 @@ async fn a_file_the_server_packs_gets_its_ending_after_an_exact_name() {
         assert!(ran.err.contains(PACKED), "{}", ran.err);
         assert_eq!(sandbox.files("out"), names);
         let new = names[1];
-        assert!(
-            ran.err.contains(&format!("{new} (20.0 KiB)")),
-            "{}",
-            ran.err
-        );
+        assert!(ran.err.contains(&format!("{new} (20.0 KB)")), "{}", ran.err);
         let saved = std::fs::read(sandbox.path("out").join(new)).unwrap();
         assert_eq!(saved, *server.body);
     }
@@ -2320,7 +2320,7 @@ mod interrupted {
 
         let from = server.state.range_log.lock().unwrap().len();
         let ran = sandbox.run(&args).ok();
-        assert!(ran.err.contains("(8.0 MiB; "), "{}", ran.err);
+        assert!(ran.err.contains("(8.00 MB; "), "{}", ran.err);
         assert!(ran.err.contains(" saved by the last run)"), "{}", ran.err);
         assert!(!ran.err.contains("starting over"), "{}", ran.err);
         let asked = range_starts(&server, from);
@@ -2415,9 +2415,11 @@ mod interrupted {
                 .err
                 .split_once(&format!("Item {item}: stopped at "))
                 .unwrap();
-            let (_, end) = end.split_once(" of 4.0 MiB\n").unwrap();
+            // The record of a file that is away doesn't say that it is no stream.
+            let (_, end) = end.split_once(" of about 4.00 MB\n").unwrap();
             let next = format!(
-                "Not begun: {not_begun}\nStopped. The folder {shown} is gone. If it comes back, "
+                "Not begun: {not_begun}\nStopped. The folder {shown} is gone. \
+                 Connect its disk again, "
             );
             assert!(end.starts_with(&next), "{}", ran.err);
         };
@@ -2529,27 +2531,61 @@ mod interrupted {
         }
         let shown = folder.to_str().unwrap();
         let args = ["get", &link, "--items", "1-3", "-c", "1", "-d", shown];
-        let gate = media.hold("/clip-2.mp4", MIB as u64);
-        let child = sandbox.command(&args).spawn().unwrap();
-        gate.holds(1).await;
         let away = sandbox.path("away");
-        std::fs::rename(&folder, &away).unwrap();
-        rights(0o555);
-        gate.open();
-        let ran = finish(child).fails_with("error: 3 of 3 items failed: 1-3\n");
-        let end = format!(
-            "\nThe folder {shown} is gone. If it comes back, the same command goes on with \
-             what is in it.\n"
+        // Runs the command, and the folder goes away during this item.
+        let words = sandbox.path("words");
+        let run = async |item: usize| {
+            let gate = media.hold(&format!("/clip-{item}.mp4"), MIB as u64);
+            let mut command = sandbox.command(&args);
+            command.stderr(std::fs::File::create(&words).unwrap());
+            let child = command.spawn().unwrap();
+            let read = || std::fs::read_to_string(&words).unwrap();
+            gate.holds(1).await;
+            let begins = format!("Item {item}: downloading ");
+            until(&begins, || read().contains(&begins)).await;
+            std::fs::rename(&folder, &away).unwrap();
+            rights(0o555);
+            gate.open();
+            let mut ran = finish(child);
+            ran.err = read();
+            std::fs::remove_file(&words).unwrap();
+            rights(0o755);
+            ran.fails_with("error: 3 of 3 items failed: 1-3\n")
+        };
+        let goes_on = format!(
+            "\nThe folder {shown} is gone. Connect its disk again, or put the folder back, and \
+             the same command goes on with what is in it.\n"
         );
-        assert!(ran.err.ends_with(&end), "{}", ran.err);
+        let starts_over = format!(
+            "\nThe folder {shown} is gone, and nothing could be kept, so the same command starts \
+             over. If the folder was on a disk, connect that first; if it was deleted, make it \
+             again.\n"
+        );
+        let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4")).len();
 
-        rights(0o755);
+        // The first item, and of that the server sends no parts: whatever
+        // there is in the folder is of no use.
+        media.state.ranges.store(false, Ordering::SeqCst);
+        let ran = run(1).await;
+        assert!(ran.err.ends_with(&starts_over), "{}", ran.err);
+        assert!(!ran.err.contains("kept)"), "{}", ran.err);
         std::fs::rename(&away, &folder).unwrap();
-        let asked = || media.state.requests_to("/clip-1.mp4").len();
-        let before = asked();
+
+        // Now it sends them, so there is something to go on with.
+        media.state.ranges.store(true, Ordering::SeqCst);
+        let ran = run(1).await;
+        assert!(ran.err.ends_with(&goes_on), "{}", ran.err);
+        std::fs::rename(&away, &folder).unwrap();
+        assert_eq!(sandbox.files("disk/clips").len(), 1);
+
+        let ran = run(2).await;
+        assert!(ran.err.ends_with(&goes_on), "{}", ran.err);
+        std::fs::rename(&away, &folder).unwrap();
+        let before = asked(1);
         let ran = sandbox.run(&args).ok();
         assert_saved(&ran.err, &bodies, &[1, 2, 3]);
-        assert_eq!(asked(), before);
+        assert_eq!(asked(1), before);
+        assert_eq!(sandbox.files("").len(), 3, "{:?}", sandbox.files(""));
     }
 
     /// For a moment the page has other things than the items that the last run
@@ -2771,7 +2807,7 @@ mod interrupted {
             .stopped();
         assert!(ran.err.contains("\nStopped at "), "{}", ran.err);
         let end = format!(
-            " of 16.0 MiB, but the progress couldn't be saved: {full}. \
+            " of 16.0 MB, but the progress couldn't be saved: {full}. \
              The next run may start over.\n"
         );
         assert!(ran.err.ends_with(&end), "{}", ran.err);
@@ -2862,7 +2898,7 @@ mod interrupted {
             assert!(Path::new(&options).exists());
             assert!(!database.exists());
             let saved = ran.err.split_once("Saved ").unwrap().1;
-            let (saved, _) = saved.split_once(" (4.0 MiB)").unwrap();
+            let (saved, _) = saved.split_once(" (4.00 MB)").unwrap();
             assert!(std::fs::read(saved).unwrap() == *server.body);
             std::fs::remove_dir_all(sandbox.path("out")).unwrap();
         }
@@ -3125,8 +3161,8 @@ mod interrupted {
         let is_kept = |ran: &Ran, before: &str| {
             let (_, words) = ran.err.split_once(before).expect(&ran.err);
             assert!(words.starts_with("The saved part ("), "{}", ran.err);
-            let next = " of 4.0 MiB) was in it. If the folder comes back, \
-                        the same command goes on from there.\n";
+            let next = " of 4.00 MB) was in it. Connect its disk again, or put the folder back, \
+                        and the same command goes on from there.\n";
             assert!(words.ends_with(next), "{}", ran.err);
             assert_eq!(sandbox.databases().len(), 1);
         };

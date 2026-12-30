@@ -16,6 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 allmedia-core.workspace = true
+# For the room on a disk that got full in the middle of a download.
+allmedia-engine.workspace = true
 # For its `Selector`: a bad `-f` is refused before anything is written. And
 # with `allmedia-net` for the type of a file, which the core doesn't tell.
 allmedia-extract.workspace = true

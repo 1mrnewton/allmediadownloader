@@ -64,7 +64,7 @@ EXIT CODES:
     130    Stopped with Ctrl-C, so not everything is complete
 
 What happened, and why a download failed, is in the log file. It holds no
-logins, no header values and no queries of links. At 1 MiB it is renamed to
+logins, no header values and no queries of links. At 1 MB it is renamed to
 amd.log.1 and a new one starts; if several commands do that at the same
 moment, all that was in it can be lost. ALLMEDIA_LOG sets how much is written:
 error, warn, info (the default) or debug.";
