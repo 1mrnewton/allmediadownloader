@@ -146,3 +146,53 @@ async fn before_the_first_byte_a_file_with_data_in_it_is_another_ones() {
         }
     }
 }
+
+/// Two states as they were saved on 30 December 2026: of a file of 1 MiB and
+/// 17 bytes, before its first byte and with 96 KiB in each half.
+#[tokio::test]
+async fn states_saved_before_partial_files_were_locked_are_gone_on_with() {
+    const LEN: usize = MIB + 17;
+    const NO_BYTES: &str = r#"{"total":1048593,"etag":"\"v1\"","last_modified":null,"segments":[
+        {"start":0,"end":524296,"downloaded":0},
+        {"start":524297,"end":1048592,"downloaded":0}],"as_sent":true}"#;
+    const SOME_BYTES: &str = r#"{"total":1048593,"etag":"\"v1\"","last_modified":null,"segments":[
+        {"start":0,"end":524296,"downloaded":98304},
+        {"start":524297,"end":1048592,"downloaded":98304}],"as_sent":true,"marks":[
+        {"at":0,"len":40812,"hash":16767390096539891687},
+        {"at":40812,"len":32768,"hash":14454396086556219725},
+        {"at":73580,"len":24724,"hash":12689708278722066234},
+        {"at":524297,"len":40806,"hash":566491240272857411},
+        {"at":565103,"len":32768,"hash":580462289811041992},
+        {"at":597871,"len":24730,"hash":1239958310633011773}]}"#;
+
+    for (text, asked) in [
+        (NO_BYTES, ["bytes=0-524296", "bytes=524297-1048592"]),
+        (SOME_BYTES, ["bytes=622601-1048592", "bytes=98304-524296"]),
+    ] {
+        let server = serve(ServerConfig::new(LEN)).await;
+        let state: ResumeState = serde_json::from_str(text).unwrap();
+        let mut partial = vec![0; LEN];
+        for segment in &state.segments {
+            let start = segment.start as usize;
+            let there = start..start + segment.downloaded as usize;
+            partial[there.clone()].copy_from_slice(&server.body[there]);
+        }
+        let dir = TempDir::new();
+        std::fs::write(dir.path("out.bin.part"), &partial).unwrap();
+        // So that neither takes over a part of the other's range.
+        let gate = server.hold("/file.bin", 0);
+
+        let mut r = request(server.url(), &dir.path("out.bin"));
+        r.resume = Some(state);
+        let handle = engine().start(r);
+        gate.holds(2).await;
+        // Sorted as text.
+        let mut ranges = server.state.range_log.lock().unwrap().clone();
+        ranges.sort();
+        assert_eq!(ranges, [&["bytes=0-0"], &asked[..]].concat());
+        gate.open();
+        let path = saved_as(handle).await;
+        assert!(std::fs::read(&path).unwrap() == *server.body);
+        assert_eq!(dir.names(), ["out.bin"], "in place");
+    }
+}
