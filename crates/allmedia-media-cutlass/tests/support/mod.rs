@@ -9,6 +9,7 @@
 #![allow(dead_code)] // each test file uses its own part
 
 pub(crate) mod ffmpeg;
+pub(crate) mod memory;
 pub(crate) mod ts;
 pub(crate) mod webm;
 

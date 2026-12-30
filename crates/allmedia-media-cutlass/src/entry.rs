@@ -49,6 +49,15 @@ pub(crate) struct Look {
 }
 
 impl Look {
+    #[cfg(test)]
+    pub(crate) fn of(matrix: [i32; 9], size: Option<[u32; 2]>, boxes: Vec<u8>) -> Self {
+        Self {
+            matrix,
+            size,
+            boxes,
+        }
+    }
+
     /// Reads it for the track with this id, whose pictures are stored in this
     /// size. `movie` is the contents of a `moov`. `None` when the picture is
     /// shown as it is stored. Or why it can't be carried over.
