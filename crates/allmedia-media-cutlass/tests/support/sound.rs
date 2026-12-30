@@ -5,7 +5,7 @@ use std::{f64::consts::TAU, fs, path::Path};
 
 use allmedia_media::{AudioCodec, Container, StreamDesc};
 use cutlass_aac::{AacDecoder, AacEncoder};
-use cutlass_decode::{ChannelLayout, CodecId, CodecParams, Decoder as _, Output, Pcm};
+use cutlass_decode::{ChannelLayout, CodecError, CodecId, CodecParams, Decoder as _, Output, Pcm};
 use cutlass_encode::{AudioInput, Encoder as _, SideData};
 use cutlass_isobmff::{
     CodecId as Named, Edit, FileBrand, IsoBmffMux, Mux as _, MuxOptions, Packet, SampleFormat,
@@ -122,6 +122,19 @@ impl Aac {
         sound.drain(..self.delay * self.channels);
         sound.truncate(self.samples * self.channels);
         sound
+    }
+
+    /// Whether a frame seems to hold something that the decoder does not do.
+    pub(crate) fn asks_for_more(&self, frame: usize) -> bool {
+        let mut params = CodecParams::audio(CodecId::Aac, self.rate, layout(self.channels));
+        params.extra = self.settings(2);
+        let mut decoder = AacDecoder::open(&params).expect("a decoder");
+        let frame = self.frames[frame].clone();
+        let packet = cutlass_decode::Packet::audio(frame, 0, FRAME as i64, self.rate);
+        matches!(
+            decoder.push_packet(&packet),
+            Err(CodecError::Unsupported { .. })
+        )
     }
 
     fn rate_index(&self) -> u8 {

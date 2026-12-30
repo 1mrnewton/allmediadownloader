@@ -416,8 +416,12 @@ does with every such answer.
 | Frames of 960 samples, as in digital radio | refused | taken; no file of the kind was tried |
 | Fewer than three frames | refused: ffmpeg does not open most such files | taken |
 
-HE-AAC that starts only after the first 16 frames is met in the middle of the
-work. The run ends with the same error then, and the temporary file is removed.
+What the frames alone show counts when enough of them do, because a damaged
+frame reads like anything, HE-AAC among it: eight in a row, more than half of
+the first 16, or, at the end, at least three and more than one in eight of all.
+So HE-AAC that starts only after the first 16 frames is met in the middle of
+the work. The run ends with the same error then, and the temporary file is
+removed.
 
 **The bitrate** is the nearest that MP3 has to the one asked for, and constant.
 Below 32 kHz MP3 ends at 160 kbit/s. With none asked for it varies, with quality
@@ -441,7 +445,8 @@ lost, is filled with silence in MP3. A longer one is closed up. Raw AAC has no
 times, so every one is closed up.
 
 **Damage.** In MP3 a frame that can't be decoded becomes silence of the same
-length, and what follows keeps its time. When more than half of all frames are
+length, and what follows keeps its time. A frame that holds something the decoder
+doesn't do is taken for damaged as well while there are few of them. When more than half of all frames are
 like that, or all of the first 16, the input is refused. In raw AAC frames are
 copied unread, damaged or not, once one of the first 16 is good; players do with
 them what they do with the input. A raw file as an input may start in the middle

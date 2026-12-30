@@ -20,7 +20,9 @@
 //!
 //! A frame that can't be decoded becomes silence of the same length, into
 //! which the frame before it fades. When more than half of them are like that
-//! it is refused.
+//! it is refused. That goes for a frame with something in it that the decoder
+//! does not do as well, until there are enough of them to say that the sound is
+//! of such a kind ([`Foreign`]).
 
 use std::{
     io::{Seek as _, SeekFrom, Write as _},
@@ -40,6 +42,7 @@ use cutlass_mp3_container::{CodecId, CodecParams, Mp3Mux, Mux as _, id3v2_tag_by
 
 use super::{
     Failed, Writer, adts,
+    foreign::Foreign,
     sound::{Frame, Sound, params, unsupported},
 };
 use crate::{
@@ -96,18 +99,34 @@ pub(super) fn look(sound: &Sound<'_>, first: &[Frame]) -> Result<AudioConfig, Me
     let mut decoder = decoder(&settings).map_err(|words| MediaError::backend(NAME, words))?;
     let mut last = None;
     let mut decoded = false;
+    let mut foreign = Foreign::default();
     for frame in first {
-        match decoder.push_packet(&adts::packet(frame.data.clone(), &settings)) {
+        let result = decoder.push_packet(&adts::packet(frame.data.clone(), &settings));
+        foreign.saw(asks_for(&result));
+        if let Some(what) = foreign.in_a_row() {
+            return Err(sound.unfit(unsupported(what)));
+        }
+        match result {
             Ok(_) => decoded = true,
-            Err(CodecError::Unsupported { what }) => return Err(sound.unfit(unsupported(what))),
             Err(error) => last = Some(error),
         }
+    }
+    if let Some(what) = foreign.mostly() {
+        return Err(sound.unfit(unsupported(what)));
     }
     match last {
         Some(error) if !decoded => Err(sound.unreadable(format!(
             "its sound is damaged: none of its first frames can be decoded ({error})"
         ))),
         _ => Ok(settings),
+    }
+}
+
+/// What a frame has in it that the decoder does not do, or seems to have.
+fn asks_for(result: &Result<Vec<f32>, CodecError>) -> Option<&'static str> {
+    match result {
+        Err(CodecError::Unsupported { what }) => Some(what),
+        _ => None,
     }
 }
 
@@ -202,6 +221,7 @@ pub(super) struct Converter {
     held: Option<Held>,
     frames: u64,
     damaged: u64,
+    foreign: Foreign,
 }
 
 impl Converter {
@@ -263,6 +283,7 @@ impl Converter {
             held: None,
             frames: 0,
             damaged: 0,
+            foreign: Foreign::default(),
         })
     }
 
@@ -368,11 +389,13 @@ impl Writer for Converter {
         }
         self.frames += 1;
         let packet = adts::packet(frame.data, &self.settings);
-        let sound = match self.decoder.push_packet(&packet) {
+        let result = self.decoder.push_packet(&packet);
+        self.foreign.saw(asks_for(&result));
+        if let Some(what) = self.foreign.in_a_row() {
+            return Err(Failed::Unfit(unsupported(what)));
+        }
+        let sound = match result {
             Ok(sound) if sound.iter().all(|sample| sample.is_finite()) => sound,
-            Err(CodecError::Unsupported { what }) => {
-                return Err(Failed::Unfit(unsupported(what)));
-            }
             _ => {
                 self.damaged += 1;
                 self.silence()
@@ -392,6 +415,9 @@ impl Writer for Converter {
             let lasts = self.samples(i64::from(held.lasts));
             let lasts = if lasts == 0 { whole } else { lasts.min(whole) };
             self.encode(held.sound, lasts)?;
+        }
+        if let Some(what) = self.foreign.often() {
+            return Err(Failed::Unfit(unsupported(what)));
         }
         if self.damaged * 2 > self.frames {
             return Err(Failed::Damaged(format!(

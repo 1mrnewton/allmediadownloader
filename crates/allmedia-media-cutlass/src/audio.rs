@@ -9,6 +9,7 @@
 //!   AAC file, and says what its settings are.
 //! - [`adts`] writes its frames into a raw AAC file. Nothing is decoded.
 //! - [`convert`] decodes them and writes MP3.
+//! - [`foreign`] tells damaged frames from frames of a kind not taken.
 //! - [`mp3`] copies a file that is MP3 already.
 //! - [`raw`] reads raw AAC files, for the above and for the copy into M4A.
 //!
@@ -24,6 +25,7 @@
 
 mod adts;
 mod convert;
+mod foreign;
 mod mp3;
 pub(crate) mod raw;
 mod sound;

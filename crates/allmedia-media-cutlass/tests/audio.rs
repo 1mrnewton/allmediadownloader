@@ -22,7 +22,7 @@ use allmedia_media_cutlass::CutlassBackend;
 
 use support::{
     aac, block_on, fixture, h264, listing, mentions, place, read, run, scratch,
-    sound::{Aac, FRAME, Mp3, below, mp3, tones, unframed},
+    sound::{Aac, Dice, FRAME, Mp3, below, mp3, tones, unframed},
 };
 
 /// The kind of AAC that nearly all of it is.
@@ -575,6 +575,67 @@ fn what_raw_aac_has_no_word_for_may_still_become_mp3() {
     assert!(reason.contains("three frames"), "{reason}");
     let heard = Mp3::read(&run(to(Container::Mp3)).expect("converted").path);
     assert_eq!(heard.samples(), 2 * FRAME);
+}
+
+/// Noise reads like anything, HE-AAC and channels to mix in among it.
+#[test]
+fn one_frame_of_noise_is_silence_and_not_another_kind_of_aac() {
+    let dir = scratch("audio-noise");
+    let file = dir.join("in.aac");
+    let to_mp3 = || extract(file.clone(), vec![aac(Container::Aac)], Container::Mp3);
+    let whole = Aac::tones(44_100, 2, 1.0);
+    let frames = whole.frames.len();
+    fs::write(&file, whole.raw()).expect("write");
+    let good = Mp3::read(&run(to_mp3()).expect("converted").path);
+
+    // Among those that are looked at first, and behind them.
+    for (from, to) in [(0, 16), (20, frames - 1)] {
+        let mut taken_for_another = 0;
+        for seed in 1..=150u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut sound = whole.clone();
+            let at = from + dice.below(to - from);
+            let half = sound.frames[at].len() / 2;
+            sound.frames[at][..half].fill_with(|| dice.roll().to_le_bytes()[3]);
+            taken_for_another += usize::from(sound.asks_for_more(at));
+            fs::write(&file, sound.raw()).expect("write");
+            let done = run(to_mp3());
+            let done = done.unwrap_or_else(|error| panic!("seed {seed}, frame {at}: {error}"));
+            let heard = Mp3::read(&done.path);
+            assert_eq!(heard.samples(), good.samples(), "seed {seed}, frame {at}");
+            // What is far enough from it is as it was.
+            let (before, after) = (at.saturating_sub(4), at + 5);
+            for (from, to) in [(0, before), (after, frames)] {
+                let part = |mp3: &Mp3| mp3.sound[from * FRAME * 2..to * FRAME * 2].to_vec();
+                if to > from + 1 {
+                    let below = below(&part(&good), &part(&heard));
+                    assert!(below > QUIET, "seed {seed}, frame {at}: {below:.1}");
+                }
+            }
+        }
+        println!("{from} to {to}: {taken_for_another} of 150 ask for what is not there");
+        assert!(taken_for_another > 30, "{taken_for_another}");
+    }
+}
+
+#[test]
+fn he_aac_with_damage_in_it_is_still_refused() {
+    let dir = scratch("audio-noise-sbr");
+    let file = dir.join("in.m4a");
+    // From the start, and later on.
+    for from in [0, 30] {
+        let mut sound = Aac::tones(24_000, 1, 4.0);
+        for (at, frame) in sound.frames.iter_mut().enumerate().skip(from) {
+            *frame = match at % 6 {
+                5 => vec![0xFF; 40],
+                _ => with_sbr(frame),
+            };
+        }
+        sound.m4a(sound.settings(LC), true, &file);
+        let op = extract(file.clone(), vec![aac(Container::M4a)], Container::Mp3);
+        let reason = refused(op, &dir);
+        assert!(reason.contains("HE-AAC"), "{reason}");
+    }
 }
 
 #[test]
