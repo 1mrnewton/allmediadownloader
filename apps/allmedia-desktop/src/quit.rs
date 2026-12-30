@@ -122,7 +122,10 @@ pub(crate) fn wait_for<T>(future: impl Future<Output = T>, wait: Duration) -> Op
 mod tests {
     use std::{
         fs,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
     };
 
     use allmedia_core::{AddRequest, Core, CoreConfig, CoreEvent, JobState, Registry};
@@ -137,12 +140,26 @@ mod tests {
     };
 
     const MIB: usize = 1024 * 1024;
-    /// An answer that needed no waiting, on a busy machine.
-    const AT_ONCE: Duration = Duration::from_millis(500);
+    /// Longer than any test lasts.
+    const AN_HOUR: Duration = Duration::from_secs(60 * 60);
 
-    fn timed(run: impl FnOnce() -> bool) -> (bool, Duration) {
-        let start = Instant::now();
-        (run(), start.elapsed())
+    /// The answer of [`LastSave::run`], and the save itself for the next way
+    /// out. On a thread of its own, so that a save that waits for ever fails
+    /// the test instead of holding it up.
+    fn run(last_save: LastSave) -> (bool, LastSave) {
+        let (answer, answered) = mpsc::channel();
+        thread::spawn(move || answer.send((last_save.run(), last_save)));
+        // Twice the most that a save is given here, but for the hour.
+        answered
+            .recv_timeout(2 * PATIENCE)
+            .expect("the way out still waits for the core")
+    }
+
+    /// The way out that follows another one. It has an hour for the core, so
+    /// that it answers at all shows that it did not wait.
+    fn run_again(last_save: LastSave) -> bool {
+        let wait = AN_HOUR;
+        run(LastSave { wait, ..last_save }).0
     }
 
     /// The bytes a `Range` header such as `bytes=100-199` asks for.
@@ -194,12 +211,10 @@ mod tests {
         };
 
         // Our own quit, then the system's hook.
-        let last_save = LastSave::new(core.clone(), QUIT_WAIT);
-        assert!(last_save.run());
-        let (stopped, took) = timed(|| last_save.run());
+        let (stopped, last_save) = run(LastSave::new(core.clone(), PATIENCE));
         assert!(stopped);
-        assert!(took < AT_ONCE, "{took:?}");
-        drop((core, last_save));
+        assert!(run_again(last_save));
+        drop(core);
 
         // The app starts again.
         server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
@@ -229,7 +244,7 @@ mod tests {
             .map(|range| asked(range))
             .collect();
         assert_eq!(covered(ranges.clone()), LEN - kept, "{ranges:?}");
-        assert!(LastSave::new(core, QUIT_WAIT).run());
+        assert!(LastSave::new(core, PATIENCE).run());
     }
 
     /// Stands in for a core that hangs: it holds on to the thread it is
@@ -286,21 +301,20 @@ mod tests {
             holding.load(Ordering::SeqCst) == 2
         });
 
-        let last_save = LastSave::new(core, WAIT);
-        let (stopped, took) = timed(|| last_save.run());
+        // Nobody has let go of the core, so any answer means giving up on it.
+        let started = Instant::now();
+        let (stopped, last_save) = run(LastSave::new(core, WAIT));
         assert!(!stopped);
-        assert!((WAIT..5 * WAIT).contains(&took), "{took:?}");
+        assert!(started.elapsed() >= WAIT, "the core did not get its time");
         // The system's hook that follows does not wait all over again.
-        let (stopped, took) = timed(|| last_save.run());
-        assert!(!stopped);
-        assert!(took < AT_ONCE, "{took:?}");
+        assert!(!run_again(last_save));
         let_go.store(true, Ordering::SeqCst);
     }
 
     #[test]
     fn two_ways_out_at_once_share_one_save() {
         let folders = Folders::new("twice");
-        let last_save = LastSave::new(start_core(&folders.0.paths()).unwrap(), QUIT_WAIT);
+        let last_save = LastSave::new(start_core(&folders.0.paths()).unwrap(), PATIENCE);
         // The core stops for the first of them. The other must not take a
         // core that is gone for a loss.
         thread::scope(|scope| {
@@ -336,7 +350,7 @@ mod tests {
             only_job(&core).state == JobState::Completed
         });
 
-        assert!(LastSave::new(core.clone(), QUIT_WAIT).run());
+        assert!(LastSave::new(core.clone(), PATIENCE).run());
         assert!(matches!(
             wait_for(core.shutdown(), PATIENCE),
             Some(Err(CoreError::Shutdown))
