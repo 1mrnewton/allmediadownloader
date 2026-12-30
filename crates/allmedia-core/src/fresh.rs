@@ -26,8 +26,9 @@
 //!    - a job that has never heard a size has nothing on disk. For it the name
 //!      decides, if that says something, and the address of the page may only
 //!      differ in its query;
-//!    - of a media the format is the same, and of a stream the length or the
-//!      link up to its query as well.
+//!    - of a media the format is the same, and of a stream the link up to its
+//!      query as well, or the length if the address of the page differs only in
+//!      its query.
 //! 3. **The one asked last**, of several that a link fits.
 //!
 //! What can't be found out in [`LONGEST_LOOK`] fits nothing. Then the link is

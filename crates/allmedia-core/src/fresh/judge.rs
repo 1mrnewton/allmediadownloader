@@ -224,8 +224,11 @@ impl Wanted {
         self.format.is_some() && self.format == facts.format
     }
 
+    /// Whether a media of this length is the job's. Other videos of the site can
+    /// be as long, but hardly one on the job's own page.
     fn is_long(&self, duration_ms: Option<u64>) -> bool {
         let both = self.duration_ms.zip(duration_ms);
+        let both = both.filter(|_| self.near != Some(Near::Host));
         both.is_some_and(|(ours, theirs)| ours.abs_diff(theirs) <= SAME_LENGTH_MS)
     }
 

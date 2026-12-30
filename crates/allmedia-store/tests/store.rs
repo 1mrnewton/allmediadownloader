@@ -338,3 +338,22 @@ async fn another_folder_takes_the_place_of_a_destination() {
     let got = store.get_job(id).await.unwrap().unwrap();
     assert_eq!((got.dir, got.dest, got.filename), (third, None, name));
 }
+
+#[tokio::test]
+async fn another_link_takes_the_place_of_the_old_one_with_its_headers() {
+    let store = Store::in_memory().unwrap();
+    let mut job = JobRecord::new("https://a.test/file?sig=1", "/dl");
+    job.headers = vec![("Cookie".into(), "a=1".into())];
+    let id = job.id;
+    store.insert_job(job.clone()).await.unwrap();
+    let link = "https://a.test/file?sig=2".to_owned();
+    let headers = vec![("Cookie".to_owned(), "a=2".to_owned())];
+    store
+        .set_link(id, link.clone(), headers.clone())
+        .await
+        .unwrap();
+    let got = store.get_job(id).await.unwrap().unwrap();
+    (job.url, job.headers) = (link, headers);
+    job.updated_at = got.updated_at;
+    assert_eq!(got, job);
+}
