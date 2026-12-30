@@ -71,7 +71,6 @@ impl Banner {
     }
 
     /// Makes it one that can be closed.
-    #[allow(dead_code)] // Drawn as §5.14 has it. No banner can be dismissed yet.
     pub(crate) fn on_close(
         mut self,
         close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,

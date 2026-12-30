@@ -22,9 +22,10 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
 
 use crate::{
+    clipboard::{Offered, Watcher},
     crash::{self, CrashDialog, CrashEvent, OpenLink},
     format::Day,
-    input::{Submit, TextInput},
+    input::{Clip, Submit, TextInput},
     instance::add_each,
     paths::{self, SaveFolder},
     refused::Refused,
@@ -99,6 +100,9 @@ pub(crate) struct MainView {
     /// The text of the field that the core is taking as a link. The field is
     /// as good as empty while it holds this.
     adding: Option<String>,
+    /// Watches for copied links if the user wants it, and what it offers.
+    copied: Entity<Watcher>,
+    offered: Option<Offered>,
     list: Downloads,
     filter: Filter,
     /// The filter the keyboard is on, while the filters have it.
@@ -153,8 +157,8 @@ pub(crate) struct MainView {
     _sampler: Task<()>,
     /// Enter in the link field, the field's edits, the window coming to the
     /// front or leaving it, and the keyboard leaving the filters and arriving
-    /// at the list; and any change of this view.
-    _subscriptions: [Subscription; 7],
+    /// at the list; copied links; and any change of this view.
+    _subscriptions: [Subscription; 9],
 }
 
 /// A text in the link field that the core did not take.
@@ -195,6 +199,7 @@ impl MainView {
             cx.new(|cx| TextInput::new("Paste a link", cx).tab_index(TabPlace::LinkField.index()));
         let (nav_focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
         let pictures = Pictures::new(SLOT, cx);
+        let copied = cx.new(|_| Watcher::new(core.clone()));
         let subscriptions = [
             // One has come.
             cx.observe(&pictures, |_, _, cx| cx.notify()),
@@ -208,8 +213,23 @@ impl MainView {
                 }
                 cx.notify();
             }),
+            cx.subscribe(&input, |this, _, clip: &Clip, cx| {
+                this.copied.update(cx, |copied, cx| match clip {
+                    Clip::Copied(text) => copied.copied_here(text, cx),
+                    Clip::Pasted(text) => copied.pasted_here(text, cx),
+                });
+            }),
+            cx.observe(&copied, |this, copied, cx| {
+                this.offered = copied.read(cx).offered();
+                cx.notify();
+            }),
             // The selection marker is neutral while another window is in front.
-            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.copied.update(cx, Watcher::look);
+                }
+                cx.notify();
+            }),
             // gpui tells of the focus while it draws, and does not draw what
             // changes then. So the filters are made ready for the next time
             // when they are left, and the list waits for the end of the
@@ -276,6 +296,8 @@ impl MainView {
             input,
             not_a_link: None,
             adding: None,
+            copied,
+            offered: None,
             list: Downloads::default(),
             filter: Filter::All,
             nav_at: Filter::All,
@@ -402,6 +424,8 @@ impl MainView {
                 // the time of the list, and there is nothing to ask about it.
                 if job.details.playlist.is_none() {
                     self.note_added(job);
+                    self.copied
+                        .update(cx, |copied, cx| copied.added(&job.url, cx));
                 }
                 Some(job.id)
             }
@@ -454,6 +478,8 @@ impl MainView {
             // They offer what the default was then.
             self.choosing.forget_found();
         }
+        self.copied
+            .update(cx, |copied, cx| copied.follow(&self.settings, cx));
         let folder = self.downloads.folder(&self.settings);
         if self.folder != folder {
             self.folder = folder.to_owned();
@@ -529,6 +555,13 @@ impl MainView {
             self.add_links(&copied, false, cx);
         } else {
             self.complain(words::NO_COPIED_LINK, cx);
+        }
+    }
+
+    /// Adds what the banner offers, as a link from outside.
+    fn add_copied(&mut self, cx: &mut Context<Self>) {
+        if let Some(links) = self.copied.update(cx, Watcher::take) {
+            self.add_links(&links, false, cx);
         }
     }
 
@@ -721,6 +754,8 @@ impl MainView {
 
     fn copy(&mut self, text: String, said: &'static str, cx: &mut Context<Self>) {
         if !text.is_empty() {
+            self.copied
+                .update(cx, |copied, cx| copied.copied_here(&text, cx));
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.say(said, cx);
         }

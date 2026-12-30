@@ -5,6 +5,7 @@
 
 mod assets;
 mod browsers;
+mod clipboard;
 mod crash;
 mod details;
 mod fonts;
@@ -89,6 +90,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             cx.set_global(title_bar::SystemLook::new());
+            cx.set_global(clipboard::Clipboard::of_system());
             start.open(&paths, cx);
         });
 }

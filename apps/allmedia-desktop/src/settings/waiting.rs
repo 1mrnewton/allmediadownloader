@@ -9,7 +9,6 @@ pub(crate) const WAITING: &[(Row, &str)] = &[
     (Row::Density, "compact rows in the download list"),
     (Row::OnClose, "the tray, for the app to stay in"),
     (Row::Notify, "the system's notifications"),
-    (Row::WatchClipboard, "the clipboard monitor"),
     (Row::WhenDone, "the app acting on a finished file"),
     (Row::WhenAllDone, "the question before the computer sleeps"),
     (Row::LimitUpload, "torrents: nothing else is uploaded"),
