@@ -36,6 +36,15 @@ pub trait Extractor: Send + Sync {
     /// Whether this extractor handles `url`. Must be cheap: no I/O.
     fn matches(&self, url: &Url) -> bool;
 
+    /// Whether [`Extractor::extract`] is sure to find nothing at `url`, which
+    /// this extractor handles: it only has a good reason to give, such as that
+    /// profiles are not supported or that a service is protected. A UI offers
+    /// no download of such a link by itself. As cheap as
+    /// [`Extractor::matches`]: no I/O.
+    fn refuses(&self, _url: &Url) -> bool {
+        false
+    }
+
     /// Finds the media at `url`.
     fn extract<'a>(
         &'a self,

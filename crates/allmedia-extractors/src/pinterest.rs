@@ -193,6 +193,13 @@ impl Extractor for Pinterest {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(
+            classify(url),
+            Some(Link::Veiled | Link::Profile | Link::Board | Link::Ideas)
+        )
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,
