@@ -213,6 +213,10 @@ pub trait Decryptor: Send + Sync + fmt::Debug {
     /// fetch is stopped while it waits, the piece stays in the folder, and is
     /// not downloaded again for want of a key.
     ///
+    /// Other pieces are downloaded while this waits, so it can be asked for
+    /// some of them before it has an answer for the first. What it asks of a
+    /// server comes on top of the requests of the fetch.
+    ///
     /// The default gets nothing, and leaves it all to `decrypt`.
     ///
     /// # Errors
