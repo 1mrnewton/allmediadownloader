@@ -204,6 +204,27 @@ pub struct EncryptedPiece<'a> {
 ///
 /// [`StreamError::Drm`]: crate::StreamError::Drm
 pub trait Decryptor: Send + Sync + fmt::Debug {
+    /// Gets what [`decrypt`](Self::decrypt) needs beside the piece: its key.
+    /// Called right before that, and the file at `piece.path` is not to be
+    /// touched yet.
+    ///
+    /// The piece is still what the server sent then. If this fails, or the
+    /// fetch is stopped while it waits, the piece stays in the folder, and is
+    /// not downloaded again for want of a key.
+    ///
+    /// The default gets nothing, and leaves it all to `decrypt`.
+    ///
+    /// # Errors
+    ///
+    /// As those of [`decrypt`](Self::decrypt).
+    fn prepare<'a>(
+        &'a self,
+        piece: EncryptedPiece<'a>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        let _ = piece;
+        Box::pin(async { Ok(()) })
+    }
+
     /// Replaces the content of `piece.path` with the decrypted bytes.
     ///
     /// The future is dropped when the fetch is stopped. Work it has handed
@@ -212,7 +233,9 @@ pub trait Decryptor: Send + Sync + fmt::Debug {
     ///
     /// # Errors
     ///
-    /// Any error fails the fetch, naming the piece.
+    /// Any error fails the fetch, naming the piece. One that
+    /// [`Aes128`](crate::aes::Aes128) calls a passing fault of the key's
+    /// server is first tried again like that of a piece.
     fn decrypt<'a>(
         &'a self,
         piece: EncryptedPiece<'a>,

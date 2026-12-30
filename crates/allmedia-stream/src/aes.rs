@@ -15,7 +15,6 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use allmedia_hls::{AesKey, Decrypter, KeyError, Padding};
@@ -34,17 +33,6 @@ const MOST_KEY_BYTES: usize = 1024;
 /// The most keys held at a time. A stream that changes its key goes through
 /// them in order, so only the last few are ever needed again.
 const MOST_KEYS: usize = 64;
-/// How many times a key is asked for when the connection breaks, or the
-/// server or the proxy is in trouble. A key that does not come ends the whole
-/// fetch, and the fetch itself does not ask a second time.
-///
-/// Each of these is a request to the client, which sends it again by itself
-/// when it may (`NetConfig::retry`): with its default of four attempts a
-/// server that answers 503 is asked twelve times in all.
-const KEY_TRIES: u32 = 3;
-/// The wait before the second try. It doubles for the next.
-const KEY_RETRY_DELAY: Duration = Duration::from_millis(250);
-
 /// How much of a piece is decrypted at a time.
 const CHUNK: usize = 256 * 1024;
 /// The length of an AES block: every encrypted piece is a multiple of it.
@@ -139,6 +127,17 @@ impl fmt::Debug for Aes128 {
 }
 
 impl Decryptor for Aes128 {
+    fn prepare<'a>(
+        &'a self,
+        piece: EncryptedPiece<'a>,
+    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+        Box::pin(async move {
+            // It is held from here on.
+            self.keys.get(piece.key_uri).await?;
+            Ok(())
+        })
+    }
+
     fn decrypt<'a>(
         &'a self,
         piece: EncryptedPiece<'a>,
@@ -305,32 +304,20 @@ impl Keys {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Asks the server for the key, again if it looks like a passing fault.
+    /// Asks the server for the key.
     async fn fetch(&self, link: &Url) -> Result<AesKey, Aes128Error> {
-        let mut tries = 1;
-        loop {
-            // Built like the request for a segment: the same headers, and
-            // only those for every host to another one.
-            let request = self.sender.piece(link, None);
-            let error = match self.sender.send(request).await {
-                Ok(response) => match read_key(response).await {
-                    Ok(key) => return Ok(key),
-                    Err(error) => error,
-                },
-                Err(error) => refused(error),
-            };
-            if tries == KEY_TRIES || !error.may_pass() {
-                return Err(error);
-            }
-            tokio::time::sleep(KEY_RETRY_DELAY * 2u32.pow(tries - 1)).await;
-            tries += 1;
-        }
+        // Built like the request for a segment: the same headers, and only
+        // those for every host to another one.
+        let request = self.sender.piece(link, None);
+        let response = self.sender.send(request).await.map_err(refused)?;
+        read_key(response).await
     }
 }
 
 impl Aes128Error {
-    /// True for a fault that asking for the key again can cure.
-    fn may_pass(&self) -> bool {
+    /// True for a fault that asking for the key again can cure. The fetch
+    /// does that, as often as it asks for a piece.
+    pub(crate) fn may_pass(&self) -> bool {
         match self {
             Self::KeyTransport(error) => may_pass(error),
             Self::KeyStatus { status } => {
@@ -751,7 +738,7 @@ mod tests {
                         std::thread::yield_now();
                     }
                     // Time for a drop that does not wait to come back.
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                     fs::rename(&work.plain_path, &work.path)?;
                     files.plain_exists = false;
                     Ok(())

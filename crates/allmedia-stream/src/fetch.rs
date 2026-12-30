@@ -13,8 +13,8 @@ use allmedia_net::Net;
 use tokio::{fs::File, io::AsyncReadExt, sync::mpsc, task::JoinSet, time::MissedTickBehavior};
 
 use crate::{
-    Cancel, Connections, Decryptor, Limits, NoRoom, Progress, ProgressFn, Room, Sizes, StreamError,
-    StreamRequest, Taken, Throttle,
+    Cancel, Connections, Decryptor, Limits, NoRoom, PieceId, Progress, ProgressFn, Room, Sizes,
+    StreamError, StreamRequest, Taken, Throttle,
     aside::aside,
     container::{self, Container},
     disk::{Disk, DiskIdle},
@@ -591,7 +591,11 @@ async fn put_away(
     let parts = std::mem::take(&mut *job.parts());
     let bytes: u64 = parts.values().map(|part| part.bytes).sum();
     let job = Arc::clone(job);
-    let is_worth_it = bytes >= WORTH_KEEPING || has_segment;
+    // One that is all there still has to be decrypted, and that is all.
+    let is_whole = |(index, part): (&usize, &Partial)| {
+        part.is_whole() && matches!(job.pieces[*index].id, PieceId::Segment(_))
+    };
+    let is_worth_it = bytes >= WORTH_KEEPING || has_segment || parts.iter().any(is_whole);
     let complete: Vec<usize> = (0..sizes.len()).filter(|i| sizes[*i].is_some()).collect();
     let kept = disk.run(move || {
         let list = (parts.iter())

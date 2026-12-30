@@ -253,8 +253,11 @@ is another one by now, or the server sends all of it after all, the piece
 starts over, and that costs no retry. Some servers don't know `If-Range`, so
 the answer itself has to bear out that the file is the same: by its size, and by
 the same `ETag` or date. Only the date may be missing if the size is right. Of an encrypted piece the encrypted bytes
-are kept, and all of it is decrypted at the end; one that is stopped while it
-is being decrypted starts over. While a fetch runs, what has come of a piece
+are kept, and all of it is decrypted at the end, once its key is there. If the
+key does not come, or the fetch is stopped while it waits for it, the whole
+encrypted piece stays, whatever the server says about its files, and the next
+fetch asks for the key alone. A piece that is stopped while it is being
+decrypted starts over. While a fetch runs, what has come of a piece
 that takes long is synced and noted there too, every `FetchOptions::sync_every`
 (two seconds): a process that is killed loses no more than that.
 
@@ -291,7 +294,7 @@ is missing.
 |---|---|
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
 | Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | The whole piece is asked for again, `piece_retries` times (3 by default), waiting 250 ms, then twice as long each time |
-| A key does not come: no answer, a proxy that fails, 408, 429, 5xx | `aes::Aes128` asks three times, waiting 250 ms, then 500. Any other answer, and a proxy that wants a login, is final |
+| A key does not come: no answer, a proxy that fails, 408, 429, 5xx | It is asked for again as often as a piece is, and the piece waits on the disk. Any other answer, and a proxy that wants a login, is final |
 | The index of a DASH file still missing after the same retries | The file is fetched whole, or `StreamError::Index`: see [DASH](#dash) |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
 | 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |

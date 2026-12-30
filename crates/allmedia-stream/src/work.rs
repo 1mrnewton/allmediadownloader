@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    error::Error,
     fs as blocking, io,
     path::PathBuf,
     sync::{
@@ -21,6 +22,7 @@ use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
     Cancel, EncryptedPiece, FetchOptions, PieceError, Sizes, StreamError,
+    aes::Aes128Error,
     answer::{Expected, Failure, expect, is_web_page, refused, transport, with_retries},
     disk::{Disk, PartFile},
     parts::{self, Partial, part_name},
@@ -182,6 +184,24 @@ impl Job {
         taken_back.map_err(|error| self.list_failed(error))
     }
 
+    /// Leaves a piece as it is on disk: all there, and still encrypted.
+    async fn keep_whole(
+        self: &Arc<Self>,
+        index: usize,
+        file: PartFile,
+        counted: Counted<'_>,
+        disk: &Disk,
+    ) {
+        if file.keep().await.is_ok() {
+            let identity = self.pieces[index].identity;
+            let whole = Partial::whole(identity, counted.hand_over());
+            self.parts().insert(index, whole.clone());
+            // For a process that is killed before the key comes. Without this
+            // line the piece is brought again then, and no more.
+            let _ = self.list(index, whole, disk).await;
+        }
+    }
+
     fn list_failed(&self, error: io::Error) -> Failure {
         let path = self.folder.join(parts::FILE_NAME);
         Failure::Stop(StreamError::io(&path, error))
@@ -290,9 +310,9 @@ async fn try_piece(
     let answer = loop {
         let part = job.parts().get(&index).cloned();
         if let Some(part) = &part
-            && part.bytes == part.total
+            && part.is_whole()
         {
-            // It was stopped after its last byte.
+            // It was stopped after its last byte, or its key did not come.
             let reopened = PartFile::reopen(path.clone(), part.bytes, disk).await;
             let file = reopened.map_err(failed)?;
             job.parts().remove(&index);
@@ -349,6 +369,14 @@ async fn try_piece(
             failure,
             Failure::Retry(_) | Failure::Stop(StreamError::Cancelled)
         );
+        // Stopped between the last byte and the end of the answer.
+        let is_whole = expected
+            .exact
+            .is_some_and(|exact| counted.bytes > 0 && counted.bytes == from + exact);
+        let part = match is_whole {
+            true => Some(Partial::whole(job.pieces[index].identity, counted.bytes)),
+            false => part,
+        };
         if is_cut
             && let Some(mut part) = part
             && counted.bytes > 0
@@ -505,7 +533,8 @@ async fn receive(
 }
 
 /// Decrypts a piece that is all there, if it has to be, and gives it its
-/// name.
+/// name. Up to the moment in which its bytes begin to change, a failure or a
+/// stop leaves all of it for another try.
 async fn finish(
     job: &Arc<Job>,
     index: usize,
@@ -523,19 +552,32 @@ async fn finish(
 
     let mut size = counted.bytes;
     if let (Some(key), Some(decryptor)) = (&piece.key, &job.options.decryptor) {
-        // The file holds either kind of bytes from here on.
-        let taken_back = job.take_back(index, disk).await;
-        taken_back.map_err(|error| job.list_failed(error))?;
         let encrypted = EncryptedPiece {
             piece: piece.id,
-            path: file.path(),
+            path: &path,
             key_uri: &key.uri,
             iv: key.iv,
             sequence: key.sequence,
         };
-        job.until_halt(decryptor.decrypt(encrypted))
-            .await?
-            .map_err(|error| Failure::Final(PieceError::Decrypt(error)))?;
+        let prepared = job.until_halt(decryptor.prepare(encrypted.clone())).await;
+        if let Err(failure) = prepared.and_then(|key| key.map_err(not_decrypted)) {
+            job.keep_whole(index, file, counted, disk).await;
+            return Err(failure);
+        }
+        // The file holds either kind of bytes once the decryptor has begun.
+        let taken_back = job.take_back(index, disk).await;
+        taken_back.map_err(|error| job.list_failed(error))?;
+        let mut has_begun = false;
+        let decrypted = job.until_halt(async {
+            has_begun = true;
+            decryptor.decrypt(encrypted).await
+        });
+        let decrypted = decrypted.await;
+        if !has_begun {
+            job.keep_whole(index, file, counted, disk).await;
+            return Err(Failure::Stop(StreamError::Cancelled));
+        }
+        decrypted?.map_err(not_decrypted)?;
         let there = tokio::fs::metadata(file.path()).await;
         size = there.map_err(failed)?.len();
     }
@@ -558,6 +600,17 @@ async fn finish(
     file.rename(job.folder.join(&piece.name), settle)
         .await
         .map_err(failed)
+}
+
+/// A key that did not come for a reason that may pass is asked for again.
+fn not_decrypted(error: Box<dyn Error + Send + Sync>) -> Failure {
+    let may_pass = (error.downcast_ref::<Aes128Error>()).is_some_and(Aes128Error::may_pass);
+    let cause = PieceError::Decrypt(error);
+    if may_pass {
+        Failure::Retry(cause)
+    } else {
+        Failure::Final(cause)
+    }
 }
 
 /// One more piece that is being brought, for as long as this lives.

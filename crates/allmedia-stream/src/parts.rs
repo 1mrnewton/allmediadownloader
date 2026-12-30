@@ -11,9 +11,10 @@
 //!
 //! What is kept is what the server sent. A piece under AES-128 is decrypted
 //! only when all of it is there, so its beginning is kept encrypted and goes
-//! on like any other. The one moment that is lost is that of the decrypting:
-//! a piece that is stopped there starts again, because its file may hold
-//! either kind of bytes by then.
+//! on like any other. All of it is kept too when its key does not come, and
+//! then nobody has to know the file again. The one moment that is lost is that
+//! of the decrypting: a piece that is stopped there starts again, because its
+//! file may hold either kind of bytes by then.
 //!
 //! A small text file lists them:
 //!
@@ -24,7 +25,8 @@
 //!
 //! The fields are the piece's file name, its identity, the bytes that are
 //! there, the bytes it has, those of the file it is in (`-` when nobody
-//! said), and what the server said the file is known by. The list is written
+//! said), and what the server said the file is known by: `tag`, `date`, or
+//! `none` for a piece that is all there. The list is written
 //! when a fetch ends without a result. While one runs, a line is added now and
 //! then for every piece that takes long, after the bytes it speaks of were
 //! synced: that is what a process that is killed leaves. The last line about a
@@ -61,6 +63,8 @@ pub(crate) enum Validator {
     Tag(String),
     /// A `Last-Modified`.
     Date(String),
+    /// Nothing. Only a piece that is all there can do without.
+    None,
 }
 
 impl Validator {
@@ -74,6 +78,7 @@ impl Validator {
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Tag(text) | Self::Date(text) => text,
+            Self::None => "-",
         }
     }
 
@@ -90,6 +95,7 @@ impl Validator {
             Self::Date(ours) => {
                 text(response, LAST_MODIFIED).map_or(is_same_size, |theirs| theirs == ours)
             }
+            Self::None => false,
         }
     }
 }
@@ -125,8 +131,21 @@ impl Partial {
             bytes: 0,
             total: 0,
             file: None,
-            validator: Validator::Tag("-".to_owned()),
+            validator: Validator::None,
         }
+    }
+
+    /// For a piece of which all `bytes` are there.
+    pub(crate) fn whole(identity: u64, bytes: u64) -> Self {
+        Self {
+            bytes,
+            total: bytes,
+            ..Self::none(identity)
+        }
+    }
+
+    pub(crate) fn is_whole(&self) -> bool {
+        self.bytes == self.total
     }
 
     /// What to note about a piece whose answer has just begun, if its
@@ -207,10 +226,12 @@ fn read_line(line: &str) -> Option<(String, Partial)> {
         validator: match (fields.next()?, fields.next()?) {
             ("tag", text) => Validator::Tag(text.to_owned()),
             ("date", text) => Validator::Date(text.to_owned()),
+            ("none", _) => Validator::None,
             _ => return None,
         },
     };
-    (part.bytes <= part.total).then(|| (name.to_owned(), part))
+    let is_known = part.validator != Validator::None || part.bytes == 0 || part.is_whole();
+    (part.bytes <= part.total && is_known).then(|| (name.to_owned(), part))
 }
 
 /// The list is only ever about files in its own folder.
@@ -230,6 +251,7 @@ fn line(name: &str, part: &Partial) -> String {
     let kind = match part.validator {
         Validator::Tag(_) => "tag",
         Validator::Date(_) => "date",
+        Validator::None => "none",
     };
     format!(
         "{name} {:016x} {} {} {file} {kind} {}\n",
