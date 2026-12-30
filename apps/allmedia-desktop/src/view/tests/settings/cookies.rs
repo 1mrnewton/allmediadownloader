@@ -91,7 +91,7 @@ impl Pane {
 
 #[gpui::test]
 fn one_site_of_three_is_taken_and_is_there_after_a_restart(cx: &mut TestAppContext) {
-    let mut desk = begin(Ground::new("ck-table"), cx);
+    let mut desk = begin(Ground::new("set-ck-table"), cx);
     let mut pane = desk.open_at(Row::Cookies);
     desk.until("the empty table", |pane| pane.has_no_cookies());
     assert!(pane.cx.debug_bounds("no cookies").is_some());
@@ -129,7 +129,7 @@ fn one_site_of_three_is_taken_and_is_there_after_a_restart(cx: &mut TestAppConte
 
 #[gpui::test]
 fn what_is_removed_is_not_sent_any_more(cx: &mut TestAppContext) {
-    let mut desk = begin(Ground::new("ck-gone"), cx);
+    let mut desk = begin(Ground::new("set-ck-gone"), cx);
     let mut pane = desk.open_at(Row::Cookies);
     for host in ["127.0.0.1", "one.example", "two.example"] {
         desk.import(&mut pane, host);
@@ -170,7 +170,7 @@ fn what_is_removed_is_not_sent_any_more(cx: &mut TestAppContext) {
 /// all sections.
 #[gpui::test]
 fn tab_goes_down_the_table_to_the_button(cx: &mut TestAppContext) {
-    let mut desk = begin(Ground::new("ck-tab"), cx);
+    let mut desk = begin(Ground::new("set-ck-tab"), cx);
     let mut pane = desk.open_at(Row::Cookies);
     for host in ["one.example", "two.example"] {
         desk.import(&mut pane, host);
@@ -201,7 +201,7 @@ fn tab_goes_down_the_table_to_the_button(cx: &mut TestAppContext) {
 fn a_site_that_can_not_be_removed_comes_back(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut desk = begin(Ground::new("ck-stays"), cx);
+    let mut desk = begin(Ground::new("set-ck-stays"), cx);
     let mut pane = desk.open_at(Row::Cookies);
     desk.import(&mut pane, "one.example");
     let data = desk.data();
@@ -222,7 +222,7 @@ fn a_site_that_can_not_be_removed_comes_back(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_file_of_no_use_says_so_under_the_table(cx: &mut TestAppContext) {
-    let mut desk = begin(Ground::new("ck-refused"), cx);
+    let mut desk = begin(Ground::new("set-ck-refused"), cx);
     let mut pane = desk.open_at(Row::Cookies);
     let data = desk.data();
     let large = data.join("large.txt");
@@ -264,7 +264,7 @@ fn a_file_of_no_use_says_so_under_the_table(cx: &mut TestAppContext) {
 /// needs it, until it is removed.
 #[gpui::test]
 fn a_failed_row_follows_what_is_done_in_the_settings(cx: &mut TestAppContext) {
-    let mut desk = begin(Ground::new("ck-both"), cx);
+    let mut desk = begin(Ground::new("set-ck-both"), cx);
     let id = desk.screen.show_needing("post.mp4");
     let has_new = |desk: &mut Desk| {
         desk.screen.read(|view| {
