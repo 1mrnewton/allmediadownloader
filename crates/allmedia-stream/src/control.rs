@@ -72,9 +72,10 @@ impl fmt::Debug for ProgressFn {
 /// also in the middle of a piece. Every complete piece stays in the folder
 /// and in the state file, so the next fetch into that folder carries on. So
 /// does the beginning of a piece, if the server can send the rest of it alone.
-/// If no segment is complete and there is less than half a mebibyte of such
-/// beginnings, the fetch removes what it made, and the folder is free for another one. With two
-/// exceptions it is then as it was before:
+/// If no segment is complete, there is less than 64 KiB of such beginnings and
+/// the fetch did not go on from an earlier one, it removes what it made, and
+/// the folder is free for another one. With two exceptions it is then as it was
+/// before:
 ///
 /// - Of several fetches that start on a missing folder at the same moment and
 ///   are all cancelled, the empty folder may stay.

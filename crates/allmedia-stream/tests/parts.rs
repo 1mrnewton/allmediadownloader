@@ -545,3 +545,46 @@ async fn a_fetch_that_has_next_to_nothing_leaves_nothing() {
     assert_eq!(kept(&folder).unwrap(), Kept::default());
     std::fs::remove_dir_all(&place).unwrap();
 }
+
+/// Each run brings 40 KiB of each of the three pieces, as at a slow limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_short_runs_lose_nothing() {
+    const STEP: usize = 40 * 1024;
+    let folder = support::folder("short-runs");
+    let share = Arc::new(AtomicUsize::new(STEP));
+    let server = server(Kind::Tagged, playlist(""), &share, 0).await;
+    for run in 1..=10 {
+        let want = (run * STEP * COUNT) as u64;
+        let last = stopped_at(&server, &folder, want).await;
+        assert_eq!((last.bytes, last.kept), (want, want), "run {run}");
+    }
+    let sent = pieces_asked(&server).len() * STEP;
+    server.forget();
+    share.store(0, Ordering::SeqCst);
+    let made = read(&whole(&server, &folder).await);
+    assert!(made == (0..COUNT).map(segment).collect::<Vec<_>>());
+    let rest = pieces_asked(&server);
+    let rest = rest.iter().map(|request| match request.range() {
+        Some((from, to)) => to + 1 - from,
+        None => SIZE,
+    });
+    // No byte came twice.
+    assert_eq!(sent + rest.sum::<usize>(), SIZE * COUNT);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A killed process notes less than a stopped one would keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_that_goes_on_keeps_the_smallest_step() {
+    let folder = support::folder("small-step");
+    let copy = support::folder("small-step-copy");
+    let share = Arc::new(AtomicUsize::new(6000));
+    let server = server(Kind::Tagged, playlist(""), &share, 0).await;
+    killed_after(&server, &folder, 1, &copy).await;
+    let noted = kept(&copy).unwrap().bytes;
+    assert!(noted > 0 && noted <= 18_000, "{noted}");
+    let last = stopped_at(&server, &copy, noted + 3 * 6000).await;
+    assert_eq!(last.kept, noted + 3 * 6000);
+    std::fs::remove_dir_all(&folder).ok();
+    std::fs::remove_dir_all(&copy).unwrap();
+}

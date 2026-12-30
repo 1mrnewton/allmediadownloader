@@ -196,8 +196,8 @@ pub struct Fetched {
 /// what there is of the others, if the server sends parts of files and says
 /// by what a file can be known again (a strong `ETag` or a `Last-Modified`):
 /// the next fetch asks for the rest of those alone. A fetch that ends before
-/// its first segment is complete, and with less than half a mebibyte of others,
-/// leaves nothing: it removes its own files again, and the folder too if it was
+/// its first segment is complete, and with less than 64 KiB of others,
+/// leaves nothing, unless it went on from an earlier one: it removes its own files again, and the folder too if it was
 /// the one to create it. [`Cancel`] names the two exceptions.
 ///
 /// # Errors
@@ -595,7 +595,10 @@ async fn put_away(
     let is_whole = |(index, part): (&usize, &Partial)| {
         part.is_whole() && matches!(job.pieces[*index].id, PieceId::Segment(_))
     };
-    let is_worth_it = bytes >= WORTH_KEEPING || has_segment || parts.iter().any(is_whole);
+    // Whoever goes on in small steps gets there too.
+    let is_step = job.goes_on && bytes > 0;
+    let is_worth_it =
+        bytes >= WORTH_KEEPING || is_step || has_segment || parts.iter().any(is_whole);
     let complete: Vec<usize> = (0..sizes.len()).filter(|i| sizes[*i].is_some()).collect();
     let kept = disk.run(move || {
         let list = (parts.iter())

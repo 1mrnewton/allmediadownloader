@@ -74,6 +74,8 @@ pub(crate) struct Job {
     listed: Mutex<HashMap<usize, u64>>,
     /// Held while the list is written.
     list: Mutex<()>,
+    /// Whether it began with something of an earlier one.
+    pub(crate) goes_on: bool,
     pub(crate) options: FetchOptions,
     pub(crate) last_may_be_missing: bool,
 }
@@ -103,6 +105,7 @@ impl Job {
         let listed = start.parts.iter().map(|(index, part)| (*index, part.bytes));
         let listed = listed.collect();
         Self {
+            goes_on: !start.parts.is_empty(),
             sender,
             folder,
             pieces: start.pieces,

@@ -266,8 +266,9 @@ instance.
 
 A fetch that ends with next to nothing, whether it was cancelled, dropped or
 failed, leaves nothing. That is one without a complete segment (an
-initialization section alone does not count) and with less than 512 KiB of
-beginnings. It removes its files again, and every folder it
+initialization section alone does not count), with less than 64 KiB of
+beginnings, and which did not go on from the beginnings of an earlier one: at a
+slow limit, many short runs still get to the end. It removes its files again, and every folder it
 created. A folder that was there before stays. There are two exceptions:
 
 - When several fetches start on a missing folder at the same moment and none

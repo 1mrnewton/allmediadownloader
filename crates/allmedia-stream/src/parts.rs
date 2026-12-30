@@ -53,8 +53,8 @@ const HEADER: &str = "allmedia-stream-parts 1";
 
 /// Without one complete piece, a folder with less than this is not kept: a
 /// user who gives up in the first moment gets a clean folder, and one who goes
-/// on loses a few seconds.
-pub(crate) const WORTH_KEEPING: u64 = 512 * 1024;
+/// on loses a moment.
+pub(crate) const WORTH_KEEPING: u64 = 64 * 1024;
 
 /// What a file on a server can be known again by.
 #[derive(Debug, Clone, PartialEq, Eq)]
