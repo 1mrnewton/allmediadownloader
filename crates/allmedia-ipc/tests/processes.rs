@@ -9,11 +9,12 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, ChildStderr, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use allmedia_ipc::{Claim, Endpoint, Event, Reply, Request, claim};
+use allmedia_ipc::{Claim, Endpoint, Error, Event, Reply, Request, claim};
 use support::{Folder, LIMIT, primary, secondary, send};
+use tokio::time::{Instant, pause, resume};
 
 const ROLE: &str = "IPC_TEST_ROLE";
 const DATA: &str = "IPC_TEST_DATA";
@@ -195,10 +196,17 @@ async fn after_a_crash_the_next_one_is_the_app_at_once() {
     first.child.wait().unwrap();
     #[cfg(unix)]
     assert!(folder.socket().exists(), "a crash cleans nothing up");
+    // The answer comes once the system has let go of what the process held.
+    let nobody = client.send(&Request::Ping, LIMIT).await;
+    assert!(matches!(nobody, Err(Error::NotRunning)), "{nobody:?}");
 
+    // A stopped clock moves only when somebody waits for a time, and then by
+    // the whole of it. So it shows any wait, however fast the machine is.
+    pause();
     let started = Instant::now();
     let _listener = primary(&endpoint).await;
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    resume();
     // And it is there for others.
     assert_eq!(send(&client, &Request::Ping).await, Reply::Accepted);
 }

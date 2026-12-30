@@ -24,7 +24,9 @@ tokio = { workspace = true, features = ["io-util", "net", "rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+# `test-util` stops the runtime's clock, so that a test about who waits for
+# what does not depend on how fast the machine is.
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true
