@@ -372,3 +372,44 @@ fn a_wrong_bit_in_the_first_sound_of_a_clip_moves_none_of_its_pictures() {
         None
     });
 }
+
+/// Puts a clip whose first picture is shown at 2 s, as the fixtures' is, to
+/// where the clock says `clock` then.
+fn starts_at(pieces: &mut Pieces, clock: f64) {
+    let by = ((clock - 2.0) * ts::SECOND as f64).round() as i64;
+    pieces.retime(|_, time| time + by);
+}
+
+#[test]
+fn pictures_at_any_times_stay_with_sound_in_long_packets() {
+    let cases: Vec<u64> = (0..800).collect();
+    none_wrong(&cases, |number| {
+        let mut random = Random(0xA5A5_1234_9E37 ^ (number + 1) << 21);
+        let fixture = FIXTURES[*number as usize % 3];
+        let count = 1 + random.next(2);
+        let clips: Vec<Clip> = (0..count)
+            .map(|_| {
+                let mut at = 0.0;
+                let pictures = (0..8 + random.next(30)).map(|_| {
+                    let now = at;
+                    // Moving, or a still.
+                    let most = random.one_of(&[0.001, 0.001, 0.001, 3.0, 12.0, 30.0]);
+                    at += 0.04 + random.seconds(most);
+                    now
+                });
+                let pictures: Vec<f64> = pictures.collect();
+                let end = at + random.seconds(1.0);
+                let ahead = random.one_of(&[0.0, 0.0, 0.5, 6.0]);
+                let long = random.one_of(&[2.0, 6.0, f64::MAX]);
+                let is_early = random.next(2) == 0;
+                let mut whole = Pieces::led(fixture, &pictures, end, ahead, long, is_early);
+                let packed = random.one_of(&[8, 60, 200, usize::MAX]);
+                whole.pack_sound(packed, |_| true);
+                starts_at(&mut whole, 1.4 + random.seconds(4000.0));
+                Clip::whole(whole)
+            })
+            .collect();
+        let name = format!("any-times-{number}");
+        Some(format!("{name}: {}", wrong(&name, &clips)?))
+    });
+}

@@ -210,6 +210,7 @@ impl Span {
     fn link(&self, next: &Span) -> Link {
         let step = distance(self.last, next.first);
         let most = self.step.map_or(JOINED, |step| 2 * step + ROUNDING);
+        // One PES packet may have the sound of a minute.
         let most = most.max(self.lasts + ROUNDING);
         match step {
             _ if step < -ROUNDING => Link::Back,
@@ -939,7 +940,9 @@ impl Times {
 
     /// Whether the first picture of a clock comes long after the sound of its
     /// file starts, and one bit makes it start with that. What is shown from
-    /// there on is that picture in any case.
+    /// there on is that picture in any case. Where there is no second sound, it
+    /// may be the first that is wrong, and then the next pictures come at their
+    /// pace after this one.
     fn starts_late(&self, around: &Around, line: &Line) -> bool {
         let sign = &around.sign;
         let is_first = self.at.is_none() || around.is_new_file;
@@ -967,7 +970,9 @@ impl Times {
         let sign = &around.sign;
         let show = sign.show.filter(|_| self.may_be_new(around, line))?;
         let sound = line.span(Which::Sound, sign.file)?;
-        // It is no measure when it is wrong itself.
+        // It is no measure when it is wrong itself. As long as there is no second
+        // one to say so, the time the picture is decoded at has to be nearer to
+        // it, where there is such a time.
         let is_told = sound.second.is_some()
             || show == around.time
             || sign.is_off(sound.first) < sign.is_off(show);
