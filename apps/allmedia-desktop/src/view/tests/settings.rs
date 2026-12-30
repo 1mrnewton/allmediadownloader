@@ -1,7 +1,7 @@
 //! The settings window in the app: over a real core, with the main window
 //! beside it, and again after the app has been started anew.
 
-use std::{cell::RefCell, fs, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, fs, rc::Rc, sync::Arc};
 
 use allmedia_core::{
     GoesTo, Settings,
@@ -34,7 +34,11 @@ struct Desk<'a> {
     picks: Rc<RefCell<Option<PathBuf>>>,
     /// What was opened with the system.
     opened: Rc<RefCell<Vec<PathBuf>>>,
+    held: Held,
 }
+
+/// The folders whose next look ends only when the test says so.
+type Held = Rc<RefCell<HashMap<PathBuf, oneshot::Receiver<()>>>>;
 
 /// The settings window.
 struct Pane {
@@ -58,6 +62,7 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
     });
     let picks: Rc<RefCell<Option<PathBuf>>> = Rc::default();
     let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let held = Held::default();
     let pick_path: PickPath = Rc::new({
         let picks = picks.clone();
         move |_, _, _| Task::ready(picks.take())
@@ -83,6 +88,20 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
             let opened = opened.clone();
             move |path, _| opened.borrow_mut().push(path.to_owned())
         }),
+        try_folder: Rc::new({
+            let held = held.clone();
+            let look = settings_window::try_folder();
+            move |folder, cx| {
+                let gate = held.borrow_mut().remove(&folder);
+                let look = look(folder, cx);
+                cx.spawn(async move |_| {
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                    look.await
+                })
+            }
+        }),
     };
     let now = wait(screen.core().settings()).unwrap();
     screen.cx.update(|window, cx| {
@@ -98,6 +117,7 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
         screen,
         picks,
         opened,
+        held,
     }
 }
 
@@ -1042,7 +1062,8 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     let sentence = says(&mut desk, first);
     let own = "/downloads. Choose another folder in Settings.";
     assert!(sentence.starts_with("Can’t write to ") && sentence.ends_with(own));
-    desk.screen.until("the banner", |view| view.folder_blocked);
+    desk.screen
+        .until("the banner", |view| view.folder_blocked);
     desk.screen.cx.run_until_parked();
 
     // One that is no better, and the banner is about that one at once.

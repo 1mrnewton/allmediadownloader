@@ -123,3 +123,79 @@ fn a_shared_sheet_says_that_its_files_are_sorted(cx: &mut TestAppContext) {
     desk.screen.until_goes_to(&sheet, &both);
     desk.screen.place("save to");
 }
+
+impl Desk<'_> {
+    /// Chooses it in the settings, where the button has the focus.
+    fn pick(&mut self, folder: &std::path::Path) {
+        self.picks.replace(Some(folder.to_owned()));
+        self.pane().expect("the settings window").keys("enter");
+        assert!(self.picks.borrow().is_none(), "nobody has asked");
+    }
+}
+
+// ---- two folders, one after the other ---------------------------------------------
+
+#[gpui::test]
+fn of_two_folders_chosen_quickly_the_second_counts(cx: &mut TestAppContext) {
+    let ground = Ground::new("folders-quick");
+    let config = config(&ground);
+    let [one, two] = ["one", "two"].map(|name| ground.folders.0.data.join(name));
+    let mut desk = start(ground, config, cx);
+    let (open, gate) = oneshot::channel();
+    desk.held.borrow_mut().insert(one.clone(), gate);
+    desk.open_at(Row::SaveTo).keys("tab");
+    desk.pick(&one);
+    desk.pick(&two);
+    let end = Instant::now() + PATIENCE;
+    while desk.settings().save_to.as_ref() != Some(&two) {
+        assert!(Instant::now() < end, "timed out waiting for the second");
+        desk.screen.a_while();
+    }
+    // The look at the first still goes on, and has no answer.
+    desk.screen.a_while();
+    assert_eq!(desk.pane().unwrap().values(), None);
+
+    open.send(()).unwrap();
+    desk.until_set("both answers", |now| now.save_to.as_ref() == Some(&two));
+    desk.screen.a_while();
+    assert_eq!(desk.settings().save_to.as_ref(), Some(&two));
+    let pane = desk.pane().unwrap();
+    assert_eq!(pane.values().unwrap().save_to.as_ref(), Some(&two));
+    assert_eq!(pane.error(Row::SaveTo), None);
+    assert_eq!(desk.screen.read(|view| view.folder.clone()), two);
+}
+
+/// The first is no better for having been looked at longer: nothing is said
+/// about a folder that nobody wants any more. If the second is no good, the
+/// first still counts.
+#[cfg(unix)]
+#[gpui::test]
+fn an_older_choice_of_a_folder_is_answered_quietly(cx: &mut TestAppContext) {
+    let ground = Ground::new("folders-late");
+    let config = config(&ground);
+    let [shut, good, other] = ["shut", "good", "other"].map(|it| ground.folders.0.data.join(it));
+    close_folder(&shut, 0o555);
+    let mut desk = start(ground, config, cx);
+    desk.open_at(Row::SaveTo).keys("tab");
+    let (open, gate) = oneshot::channel();
+    desk.held.borrow_mut().insert(shut.clone(), gate);
+    desk.pick(&shut);
+    desk.pick(&good);
+    let end = Instant::now() + PATIENCE;
+    while desk.settings().save_to.as_ref() != Some(&good) {
+        assert!(Instant::now() < end, "timed out waiting for the second");
+        desk.screen.a_while();
+    }
+    open.send(()).unwrap();
+    desk.until_set("both answers", |now| now.save_to.as_ref() == Some(&good));
+    assert_eq!(desk.pane().unwrap().error(Row::SaveTo), None);
+
+    let (open, gate) = oneshot::channel();
+    desk.held.borrow_mut().insert(other.clone(), gate);
+    desk.pick(&other);
+    desk.pick(&shut);
+    desk.screen.a_while();
+    open.send(()).unwrap();
+    desk.until_set("the first", |now| now.save_to.as_ref() == Some(&other));
+    close_folder(&shut, 0o755);
+}
