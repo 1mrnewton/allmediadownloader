@@ -27,14 +27,16 @@ pub(crate) use self::{
 };
 use crate::{refused::Refused, settings::Row, settings_window, view::MainView};
 
+/// Shows a file in its folder.
+type Reveal = dyn Fn(&Path, &mut App);
+
 /// What this needs of the app.
 pub(crate) struct Setup {
     /// The data folder.
     pub(crate) data: PathBuf,
     /// The one way out, which saves.
     pub(crate) quit: Rc<dyn Fn(&mut App)>,
-    /// Shows a file in its folder.
-    pub(crate) reveal: Rc<dyn Fn(&Path, &mut App)>,
+    pub(crate) reveal: Rc<Reveal>,
     pub(crate) system: System,
 }
 

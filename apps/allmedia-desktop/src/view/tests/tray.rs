@@ -580,6 +580,44 @@ fn quitting_without_a_window_saves(cx: &mut TestAppContext) {
     app.ends_right("/a.bin", id);
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn a_signal_quits_with_a_question_open(cx: &mut TestAppContext) {
+    let mut app = kept("tray-signal", DOCK, cx);
+    a_signal_quits(&mut app, |_| {});
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_signal_quits_without_a_window(cx: &mut TestAppContext) {
+    let mut app = kept("tray-unseen", DOCK, cx);
+    a_signal_quits(&mut app, |screen| {
+        screen.close();
+        assert!(screen.is_hidden());
+    });
+}
+
+#[cfg(unix)]
+fn a_signal_quits(app: &mut Kept, before: impl FnOnce(&mut Screen)) {
+    use crate::quit::Signal;
+    let (told, signals) = unbounded_channel();
+    let last_save = app.last_save.clone();
+    let screen = &mut app.desk.screen;
+    screen.app(|cx| crate::quit_on_signals(signals, Some(last_save), cx));
+    let id = screen.download("/a.bin", LEN, JobState::Downloading);
+    screen.select(&[id]);
+    screen.focus_list();
+    screen.keys("backspace");
+    assert!(screen.asks().is_some());
+    before(screen);
+    assert!(!app.has_quit());
+    // Two, as from somebody who is in a hurry.
+    told.send(Signal::Terminate).unwrap();
+    told.send(Signal::Interrupt).unwrap();
+    app.desk.screen.cx.run_until_parked();
+    assert!(app.has_quit() && app.last_save.run());
+}
+
 // ---- other processes --------------------------------------------------------
 
 #[gpui::test]
