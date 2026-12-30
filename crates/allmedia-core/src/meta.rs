@@ -125,6 +125,10 @@ pub(crate) struct JobMeta {
     /// again whatever its length.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) part: Option<FileId>,
+    /// That file as the last run left it, by which a copy of it is known. `None`
+    /// while a run writes to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) part_was: Option<FileMark>,
     /// The folder that file was made in. Where its disk is not connected there
     /// can be another one ([`crate::saved::OnDisk::Away`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,6 +228,7 @@ impl JobMeta {
             wanted_name: field(id, &mut map, "wanted_name"),
             caught: field(id, &mut map, "caught"),
             part: field(id, &mut map, "part"),
+            part_was: field(id, &mut map, "part_was"),
             home: field(id, &mut map, "home"),
             file: field(id, &mut map, "file"),
             found_name: field(id, &mut map, "found_name"),
@@ -339,6 +344,7 @@ mod tests {
             wanted_name: Some("clip.mp4".into()),
             caught: Some(crate::caught::example()),
             part: FileId::at(here),
+            part_was: FileMark::at(here),
             home: HomeId::of(here),
             file: FileMark::at(here),
             found_name: Some("clip (HD).mp4".into()),

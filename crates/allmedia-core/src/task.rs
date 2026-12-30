@@ -9,8 +9,8 @@ use std::{
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, ProbeInfo, Progress,
-    RangeProgress, SameFile, Segment, Source, SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, Progress, RangeProgress,
+    Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
@@ -170,8 +170,6 @@ pub(crate) struct Given {
     /// What was saved is in the partial file there: the run goes on with it,
     /// and has nothing if it doesn't.
     pub(crate) goes_on: bool,
-    /// Nobody else is known to use that file.
-    pub(crate) is_own: bool,
 }
 
 /// How a run ended that didn't fail.
@@ -555,19 +553,10 @@ impl JobTask {
         answer.await.ok()?
     }
 
-    /// Looks at the partial file of an earlier run. `now` is what the server
-    /// says of the file; `None` if it is not to be gone on with anyway.
-    async fn kept(&self, now: Option<&ProbeInfo>) -> Option<Kept> {
+    /// Looks at the partial file of an earlier run.
+    async fn kept(&self) -> Option<Kept> {
         let (saved, part) = (self.resume.clone()?, part_path(self.dest.as_deref()?));
-        // As the engine decides it. From a server that sends no ranges, or not
-        // any more, it gets the whole file again.
-        let can_go_on = match (&saved, now) {
-            (Saved::File(state), Some(now)) => {
-                now.segmentable() && state.is_of(now) != SameFile::No
-            }
-            _ => false,
-        };
-        let look = move || Kept::look(&saved, &part, can_go_on);
+        let look = move || Kept::look(&saved, &part);
         tokio::task::spawn_blocking(look).await.ok().flatten()
     }
 
@@ -646,7 +635,7 @@ impl JobTask {
             return Ok(None);
         }
         let names = self.media.names(name, &probe.filename);
-        let kept = self.kept(Some(&probe)).await;
+        let kept = self.kept().await;
         let given = self.destination(names, probe.total, false, kept).await;
         let Some(mut given) = given else {
             return Ok(None);
@@ -680,7 +669,7 @@ impl JobTask {
             let stopped = || Ok(Some(Ended::Paused(resume.clone().map(Saved::File))));
             // An earlier run of the job itself can still have it, while a slow
             // disk is busy with it. That is worth a little patience.
-            if given.goes_on && given.is_own && tries_left > 0 {
+            if given.goes_on && tries_left > 0 {
                 tries_left -= 1;
                 let is_stopped = ends.wait_for(|is_stopped| *is_stopped);
                 if tokio::time::timeout(IN_USE_PAUSE, is_stopped).await.is_ok() {
@@ -699,7 +688,6 @@ impl JobTask {
             given = Given {
                 place,
                 goes_on: false,
-                is_own: true,
             };
         };
         match ended {
@@ -754,7 +742,7 @@ impl JobTask {
         name: String,
         again: Option<Plan>,
     ) -> Result<Option<Ended>, RunFailure> {
-        let kept = self.kept(None).await;
+        let kept = self.kept().await;
         let given = self.destination(vec![name], None, true, kept).await;
         let Some(Place { dest, replace }) = given.map(|given| given.place) else {
             return Ok(None);

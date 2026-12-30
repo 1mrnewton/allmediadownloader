@@ -122,6 +122,15 @@ impl FileMark {
     pub(crate) fn is(self, other: Self) -> bool {
         self.id.is(other.id) && self.len == other.len && self.modified == other.modified
     }
+
+    /// Whether this other file is a copy of it that has kept the time, as those
+    /// have that come from a backup or go to another disk. A file that somebody
+    /// has written on their own has a time of its own.
+    pub(crate) fn is_copied_to(self, path: &Path) -> bool {
+        let copy = Self::at(path);
+        let is_alike = |copy: Self| self.len == copy.len && self.modified == copy.modified;
+        self.modified.is_some() && copy.is_some_and(is_alike)
+    }
 }
 
 fn nanos(time: SystemTime) -> Option<u64> {
@@ -178,17 +187,14 @@ pub(crate) enum Look {
 pub(crate) struct Kept {
     /// The file that was looked at.
     file: FileId,
-    /// It has the bytes that were saved.
+    /// It has the bytes that were saved, as far as [`Look::Content`] can tell.
     is_in: bool,
-    /// The server still has the file that those are of, and sends the rest of
-    /// it alone.
-    can_go_on: bool,
 }
 
 impl Kept {
     /// Looks at the file at `part`. Blocks. `None` if there is none, or
     /// nothing of one file was saved.
-    pub(crate) fn look(saved: &Saved, part: &Path, can_go_on: bool) -> Option<Self> {
+    pub(crate) fn look(saved: &Saved, part: &Path) -> Option<Self> {
         if !matches!(saved, Saved::File(state) if state.downloaded() > 0) {
             return None;
         }
@@ -196,7 +202,6 @@ impl Kept {
         Some(Self {
             file,
             is_in: !saved.is_not_at(part, Look::Content),
-            can_go_on,
         })
     }
 
@@ -204,11 +209,6 @@ impl Kept {
     /// the bytes.
     pub(crate) fn is_at(self, part: &Path) -> bool {
         self.is_in && self.file.is_at(part)
-    }
-
-    /// Whether a run would go on from it, and not start over.
-    pub(crate) fn can_go_on(self) -> bool {
-        self.can_go_on
     }
 }
 
@@ -218,9 +218,10 @@ impl Kept {
 ///
 /// If it is not known to be the same file, what is in it tells. It is for
 /// jobs from before the id was saved, and for a folder that was copied: then
-/// it is another file with the same data. That is enough to go on from it,
-/// but not to delete it ([`is_other_part`]): another download of the same
-/// link has made a file just like it.
+/// it is another file with the same data. That is not enough to write to one
+/// that is known to be another, or to delete it ([`is_other_part`]): another
+/// download of the same link has made a file just like it, and only some of
+/// what is in it is looked at. What that one has not loaded yet can be between.
 pub(crate) fn is_own_part(
     id: Option<FileId>,
     saved: Option<&Saved>,

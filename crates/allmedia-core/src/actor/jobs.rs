@@ -355,6 +355,7 @@ impl Actor {
             entry.meta.released = false;
             entry.meta.wanted_name = None;
             entry.meta.part = None;
+            entry.meta.part_was = None;
             entry.meta.home = None;
         }
         let had_parts = old.is_some() && entry.rec.resume.take().is_some();
@@ -514,6 +515,7 @@ impl Actor {
                 remove_if_empty(&part_path(&dest));
             }
             entry.meta.part = None;
+            entry.meta.part_was = None;
             entry.meta.home = None;
             entry.rec.total = Some(bytes);
             entry.rec.downloaded = bytes;

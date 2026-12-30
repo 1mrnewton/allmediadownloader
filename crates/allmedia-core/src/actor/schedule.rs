@@ -308,7 +308,7 @@ impl Actor {
                 if is_known && self.was_answered(id) {
                     self.has_answered(id);
                 }
-                let given = (self.assign_dest(id, generation, total, names, kept, has_parts)).await;
+                let given = self.assign_dest(id, generation, total, names, kept).await;
                 if given.is_some() {
                     self.drop_other_form(id, has_parts).await;
                 }
@@ -524,7 +524,6 @@ impl Actor {
         total: Option<u64>,
         names: Vec<String>,
         kept: Option<Kept>,
-        has_parts: bool,
     ) -> Option<Given> {
         if self.shutdown.is_some() {
             return None;
@@ -546,7 +545,7 @@ impl Actor {
             return None;
         }
         let entry = self.jobs.get(&id)?;
-        let reserved = self.reserve_place(entry, names, kept, has_parts);
+        let reserved = self.reserve_place(entry, names, kept);
         let (wanted, given, made) = match reserved {
             Ok(reserved) => reserved,
             Err(failure) => {
@@ -566,11 +565,8 @@ impl Actor {
         entry.to_release = None;
         entry.meta.released = false;
         entry.meta.away = false;
-        // One that is another download's never passes for the job's, not even
-        // once the job has written to it: so it is never deleted.
-        if given.is_own {
-            entry.meta.part = FileId::at(&part_path(&place.dest));
-        }
+        entry.meta.part = FileId::at(&part_path(&place.dest));
+        entry.meta.part_was = None;
         entry.meta.home = HomeId::of(&place.dest);
         entry.home = Home::of(&place.dest);
         entry.meta.found_name = None;
@@ -642,7 +638,6 @@ impl Actor {
         entry: &Entry,
         names: Vec<String>,
         kept: Option<Kept>,
-        has_parts: bool,
     ) -> Result<(PathBuf, Given, Vec<MadeFolder>), Failure> {
         let rec = &entry.rec;
         // Before anything is made there.
@@ -668,25 +663,18 @@ impl Actor {
             made = MadeFolder::of(missing.unwrap_or_default());
         }
         let others = self.dests_of_others(rec.id, entry.replace);
-        let mut is_anothers = false;
         let (wanted, place) = match &rec.dest {
             // Resuming: keep the file we started. It is there, or was
             // deleted, or was given back to be made again.
             Some(dest) => {
-                let part = part_path(dest);
-                let may_use = entry.may_use(dest, kept, has_parts);
+                let may_use = entry.may_use(dest, kept);
                 let place = match reserve_again(dest) {
                     // Another download has got the name in the meantime.
                     Ok(false) if !may_use => next_dest(dest, &others),
-                    Ok(is_new) => {
-                        is_anothers = !is_new
-                            && is_other_part(entry.meta.part, &part)
-                            && !is_empty_file(&part);
-                        Ok(Place {
-                            dest: dest.clone(),
-                            replace: entry.replace,
-                        })
-                    }
+                    Ok(_) => Ok(Place {
+                        dest: dest.clone(),
+                        replace: entry.replace,
+                    }),
                     Err(e) => Err(e),
                 };
                 (dest.clone(), place)
@@ -703,7 +691,6 @@ impl Actor {
                 let part = part_path(&place.dest);
                 let given = Given {
                     goes_on: is_there && kept.is_some_and(|kept| kept.is_at(&part)),
-                    is_own: !is_anothers,
                     place,
                 };
                 Ok((wanted, given, made))
@@ -896,6 +883,10 @@ impl Actor {
                 downloaded: entry.rec.downloaded,
                 resume: entry.rec.resume.clone(),
             });
+            let part = entry.rec.dest.as_deref().map(part_path);
+            if let Some(part) = part.filter(|part| entry.has_made(part)) {
+                entry.meta.part_was = FileMark::at(&part);
+            }
             let left = (end != Ok(JobState::Completed))
                 .then(|| Left::after(entry, update.resume.as_deref(), data, home.as_ref()));
             // Nobody may be told that there is something to go on from when
@@ -919,6 +910,7 @@ impl Actor {
             entry.meta.away = (left.as_ref()).is_some_and(|left| left.data == OnDisk::Away);
             if end == Ok(JobState::Completed) {
                 entry.meta.part = None;
+                entry.meta.part_was = None;
                 entry.meta.home = None;
                 entry.meta.file = entry.rec.dest.as_deref().and_then(FileMark::at);
             }

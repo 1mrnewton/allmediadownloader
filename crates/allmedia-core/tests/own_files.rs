@@ -407,6 +407,66 @@ impl Two {
     }
 }
 
+/// The other program loads the file in three places at once, and has less of
+/// the first than this one had. What this one knows its file by is there all the
+/// same, so it must not go on with that one, and leave out what is missing. Nor
+/// may it if the whole folder was deleted, and the other one has made it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_another_program_lacks_is_never_missing_from_a_finished_file() {
+    const LEN: usize = 32 * MIB as usize;
+    const FIRST: u64 = 11 * MIB;
+    // The second range begins a little before `FIRST`, and between the two is
+    // nothing.
+    const EACH: u64 = 10_816 * KIB as u64;
+    for is_folder_lost in [true, false] {
+        for is_first_first in [true, false] {
+            let case = format!("folder: {is_folder_lost}, this one first: {is_first_first}");
+            let s = Setup::new("two-holes", KIB).await;
+            let body = s.server.add_file("/big.bin", LEN, "\"big\"");
+            let part = s.path("big.bin.amdpart");
+            let gate = s.server.hold("/big.bin", FIRST);
+            let first = s.add("/big.bin").await;
+            wait_for(&s.core, first, "some of it", |j| j.downloaded == FIRST).await;
+            s.core.pause(first).await.unwrap();
+            wait_for(&s.core, first, "pause", is(JobState::Paused)).await;
+            if is_folder_lost {
+                std::fs::remove_dir_all(s.dir.join("downloads")).unwrap();
+            } else {
+                std::fs::remove_file(&part).unwrap();
+            }
+
+            let next = s.server.hold("/big.bin", EACH);
+            gate.open();
+            let mut cfg = s.cfg.clone();
+            cfg.database = Some(s.dir.join("other.sqlite3"));
+            cfg.connections = Some(3);
+            let other = Core::spawn(cfg).await.unwrap();
+            let link = s.server.url_for("/big.bin");
+            let second = other.add(AddRequest::new(link)).await.unwrap();
+            wait_for(&other, second, "its share", |j| j.downloaded == 3 * EACH).await;
+            other.pause(second).await.unwrap();
+            wait_for(&other, second, "pause", is(JobState::Paused)).await;
+            next.open();
+
+            let mut both = [(&s.core, first, "big (1).bin"), (&other, second, "big.bin")];
+            if !is_first_first {
+                both.reverse();
+            }
+            for (core, id, name) in both {
+                core.resume(id).await.unwrap();
+                let done = wait_for(core, id, "completion", is(JobState::Completed)).await;
+                let made = std::fs::read(done.dest.unwrap()).unwrap();
+                let wrong = made.iter().zip(body.iter()).filter(|(a, b)| a != b);
+                assert_eq!((made.len(), wrong.count()), (LEN, 0), "{case}: {name}");
+                assert_eq!(done.name, name, "{case}");
+            }
+            assert_eq!(s.files(), ["big (1).bin", "big.bin"], "{case}");
+            other.shutdown().await.unwrap();
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_writes_to_the_partial_file_that_another_program_writes_to() {
     for end in ["is removed", "completes first", "completes last"] {
@@ -446,112 +506,122 @@ async fn nobody_writes_to_the_partial_file_that_another_program_writes_to() {
     }
 }
 
-/// It has all that the first one lost, so that one goes on with it. It stays
-/// the other's all the same.
+/// It has all that the first one had, but nobody can be sure of that. So that
+/// one begins anew under a name of its own, whatever else has happened.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_partial_file_of_another_program_is_never_deleted_or_emptied() {
+async fn the_partial_file_of_another_program_is_left_alone() {
     for end in [
         "is removed",
         "a restart",
         "completes",
         "has changed",
         "comes without ranges",
-        "both run",
-        "its maker is removed",
+        "the other is removed",
     ] {
         let mut two = Two::new("two-paused").await;
         two.pause_other().await;
         let part = two.s.path("sh1.bin.amdpart");
-        if end == "has changed" {
-            // The rest of what the first one has is of no use.
-            let was = std::fs::read(&part).unwrap();
-            two.body = two.s.server.add_file("/sh1.bin", LONG, "\"new\"");
-            two.gate.open();
-            two.s.core.resume(two.first).await.unwrap();
-            two.first_ends_right().await;
-            assert_eq!(two.s.files(), ["sh1 (1).bin", "sh1.bin.amdpart"]);
-            assert!(std::fs::read(&part).unwrap() == was);
-            two.shutdown().await;
-            continue;
-        }
-        if end == "comes without ranges" {
-            // Nothing can go on now, and one that begins anew needs a file of
-            // its own.
-            let was = std::fs::read(&part).unwrap();
-            two.s.server.state.ranges.store(false, Ordering::SeqCst);
-            two.s.core.resume(two.first).await.unwrap();
-            // What it has can't be gone on with, so the list says nothing of
-            // it.
-            let own = two.s.path("sh1 (1).bin.amdpart");
-            let begins = || std::fs::metadata(&own).is_ok_and(|found| found.len() > 0);
-            wait_until("it writes to a file of its own", begins).await;
-            assert!(std::fs::read(&part).unwrap() == was);
-            two.pause_first().await;
-            assert!(std::fs::read(&part).unwrap() == was);
-            two.s.server.state.ranges.store(true, Ordering::SeqCst);
-            two.gate.open();
-            two.other.resume(two.second).await.unwrap();
-            assert_eq!(two.other_ends_right().await, two.s.path("sh1.bin"));
-            two.s.core.resume(two.first).await.unwrap();
-            two.first_ends_right().await;
-            assert_eq!(two.s.files(), ["sh1 (1).bin", "sh1.bin"]);
-            two.shutdown().await;
-            continue;
+        let was = std::fs::read(&part).unwrap();
+        let is_as_it_was = || std::fs::read(&part).unwrap() == was;
+        match end {
+            "has changed" => two.body = two.s.server.add_file("/sh1.bin", LONG, "\"new\""),
+            "comes without ranges" => two.s.server.state.ranges.store(false, Ordering::SeqCst),
+            _ => {}
         }
         two.s.core.resume(two.first).await.unwrap();
-        let goes_on = |j: &JobView| j.state == JobState::Downloading && j.downloaded > MIB;
-        wait_for(&two.s.core, two.first, "more of it", goes_on).await;
-        assert_eq!(two.s.files(), ["sh1.bin.amdpart"]);
-        if matches!(end, "both run" | "its maker is removed") {
-            // The other one waits a little, and then begins anew.
-            two.other.resume(two.second).await.unwrap();
-            let begins = |j: &JobView| j.name == "sh1 (1).bin" && j.downloaded > 0;
-            wait_for(&two.other, two.second, "another name", begins).await;
-            if end == "its maker is removed" {
-                // It has given the file up, whoever is at work on it now.
+        // Without ranges the list says nothing of what there is.
+        let own = two.s.path("sh1 (1).bin.amdpart");
+        let begins = || std::fs::metadata(&own).is_ok_and(|found| found.len() > 0);
+        wait_until("it writes to a file of its own", begins).await;
+        assert!(is_as_it_was(), "{end}");
+
+        let mut left = vec!["sh1 (1).bin", "sh1.bin"];
+        match end {
+            "is removed" | "a restart" => {
                 two.pause_first().await;
-                let was = std::fs::read(&part).unwrap();
-                two.other.remove(two.second, true).await.unwrap();
-                let is_alone = || two.s.files() == ["sh1.bin.amdpart"];
-                wait_until("only the first one's file is left", is_alone).await;
-                assert!(std::fs::read(&part).unwrap() == was);
-                two.s.core.resume(two.first).await.unwrap();
-                wait_for(&two.s.core, two.first, "more of it", goes_on).await;
+                if end == "a restart" {
+                    two.s.restart(&[]).await;
+                }
+                two.s.core.remove(two.first, true).await.unwrap();
+                assert_eq!(two.s.files(), ["sh1.bin.amdpart"], "{end}");
+                assert!(is_as_it_was(), "{end}");
                 two.gate.open();
-                assert_eq!(two.first_ends_right().await, two.s.path("sh1.bin"));
-                assert_eq!(two.s.files(), ["sh1.bin"]);
+                left = vec!["sh1.bin"];
+            }
+            "the other is removed" => {
+                two.other.remove(two.second, true).await.unwrap();
+                assert_eq!(two.s.files(), ["sh1 (1).bin.amdpart"]);
+                two.gate.open();
+                two.first_ends_right().await;
+                assert_eq!(two.s.files(), ["sh1 (1).bin"]);
                 two.shutdown().await;
                 continue;
             }
-            two.gate.open();
-            two.first_ends_right().await;
-            two.other_ends_right().await;
-            assert_eq!(two.s.files(), ["sh1 (1).bin", "sh1.bin"]);
-            two.shutdown().await;
-            continue;
+            _ => {
+                two.gate.open();
+                two.first_ends_right().await;
+                assert!(is_as_it_was(), "{end}");
+                two.s.server.state.ranges.store(true, Ordering::SeqCst);
+            }
         }
-        if end == "completes" {
-            two.gate.open();
-            two.first_ends_right().await;
-            two.other.resume(two.second).await.unwrap();
-            let dest = two.other_ends_right().await;
-            assert_eq!(dest, two.s.path("sh1 (1).bin"));
-            assert_eq!(two.s.files(), ["sh1 (1).bin", "sh1.bin"]);
-            two.shutdown().await;
-            continue;
-        }
-        two.pause_first().await;
-        if end == "a restart" {
-            two.s.restart(&[]).await;
-        }
-        two.s.core.remove(two.first, true).await.unwrap();
-        assert_eq!(two.s.files(), ["sh1.bin.amdpart"]);
-        assert_eq!(std::fs::metadata(&part).unwrap().len(), LONG as u64);
-        two.gate.open();
         two.other.resume(two.second).await.unwrap();
-        two.other_ends_right().await;
-        assert_eq!(two.s.files(), ["sh1.bin"]);
+        assert_eq!(two.other_ends_right().await, two.s.path("sh1.bin"));
+        assert_eq!(two.s.files(), left, "{end}");
         two.shutdown().await;
+    }
+}
+
+/// A folder that comes from a backup, or was moved to another disk. A copy that
+/// has not kept the time can't be told from the file of another program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_the_partial_file_is_gone_on_with_if_it_has_kept_the_time() {
+    for (has_time, is_removed) in [(true, false), (true, true), (false, false)] {
+        let mut s = Setup::new("own-copied", LONG).await;
+        let gate = s.server.hold("/file.bin", MIB);
+        let id = s.add("/file.bin").await;
+        wait_for(&s.core, id, "some of it", |j| j.downloaded == MIB).await;
+        s.core.pause(id).await.unwrap();
+        wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+        gate.open();
+        s.core.shutdown().await.unwrap();
+        let (downloads, old) = (s.dir.join("downloads"), s.dir.join("old"));
+        std::fs::rename(&downloads, &old).unwrap();
+        std::fs::create_dir(&downloads).unwrap();
+        let (from, to) = (old.join("file.bin.amdpart"), s.path("file.bin.amdpart"));
+        // `std::fs::copy` can keep the day it was made, as few others do.
+        std::fs::write(&to, std::fs::read(&from).unwrap()).unwrap();
+        if has_time {
+            let time = std::fs::metadata(&from).unwrap().modified().unwrap();
+            let copy = std::fs::File::options().write(true).open(&to).unwrap();
+            copy.set_modified(time).unwrap();
+        }
+        s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+
+        let next = s.server.hold("/file.bin", MIB);
+        let before = s.server.state.range_log.lock().unwrap().len();
+        s.core.resume(id).await.unwrap();
+        next.holds(1).await;
+        if is_removed {
+            // From here on it is the job's own.
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            s.core.remove(id, true).await.unwrap();
+            assert_eq!(s.files(), [""; 0]);
+            s.core.shutdown().await.unwrap();
+            continue;
+        }
+        next.open();
+        let done = s.completes(id).await;
+        assert!(std::fs::read(done.dest.unwrap()).unwrap() == *s.server.body);
+        let asked = ranges_since(&s.server, before);
+        let begins_anew = asked.iter().any(|range| range_start(range) == 0);
+        assert_eq!(begins_anew, !has_time, "{asked:?}");
+        let left: &[&str] = match has_time {
+            true => &["file.bin"],
+            false => &["file (1).bin", "file.bin.amdpart"],
+        };
+        assert_eq!(s.files(), left);
+        s.core.shutdown().await.unwrap();
     }
 }
 
