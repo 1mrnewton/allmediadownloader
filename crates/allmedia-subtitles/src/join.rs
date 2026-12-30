@@ -1,7 +1,7 @@
 //! Joining the pieces of a segmented track.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use crate::Subtitles;
 use crate::error::{At, Error, Place};
@@ -60,7 +60,8 @@ pub enum Clock {
 /// pieces writes a cue that is on the screen at a cut into both pieces,
 /// whole or in two parts. Both become one cue again: cues with the same words
 /// in different pieces are one if they overlap or touch. Two such cues in
-/// one piece stay two.
+/// one piece, or in one sample of an MP4 file, stay two, also when both are
+/// repeated in the next.
 ///
 /// ```
 /// use allmedia_subtitles::{Clock, Joiner};
@@ -358,7 +359,6 @@ impl Joiner {
             cue: usize,
             start: i64,
             end: i64,
-            last_part: usize,
             /// The one before it with the same words.
             before: Option<usize>,
         }
@@ -374,6 +374,9 @@ impl Joiner {
 
         let mut runs: Vec<Run> = Vec::new();
         let mut latest: HashMap<&Text, usize> = HashMap::new();
+        // The runs and the parts that have given a cue to them. A second cue
+        // of the same part is another one.
+        let mut given: HashSet<(usize, usize)> = HashSet::new();
         for index in order {
             let cue = &cues[index];
             let (start, end) = cue.times;
@@ -402,7 +405,7 @@ impl Joiner {
                 sink.step(1);
                 let run = &runs[candidate];
                 next = run.before;
-                if run.last_part == cue.part || start > run.end + ROUNDING {
+                if start > run.end + ROUNDING || given.contains(&(candidate, cue.part)) {
                     continue;
                 }
                 let is_same = start - run.start <= ROUNDING && (end - run.end).abs() <= ROUNDING;
@@ -412,22 +415,22 @@ impl Joiner {
                 }
                 goes_on.get_or_insert(candidate);
             }
-            if let Some(run) = goes_on {
-                let run = &mut runs[run];
-                run.last_part = cue.part;
+            if let Some(number) = goes_on {
+                given.insert((number, cue.part));
+                let run = &mut runs[number];
                 run.end = run.end.max(end);
                 continue;
             }
+            given.insert((runs.len(), cue.part));
             entry.insert_entry(runs.len());
             runs.push(Run {
                 cue: index,
                 start,
                 end,
-                last_part: cue.part,
                 before,
             });
         }
-        drop(latest);
+        drop((latest, given));
 
         let mut before_start = 0;
         let mut track = Track::default();

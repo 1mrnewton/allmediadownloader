@@ -340,6 +340,37 @@ fn ten_dash_pieces_of_text() {
     }
 }
 
+/// A few words that are said again and again, overlapping or without a pause,
+/// and every cue is repeated whole in each piece it is on the screen in.
+#[test]
+fn the_same_words_all_the_time() {
+    let mut random = Random(0x5eed_000c);
+    for number in 0..300 {
+        let mut cues = Vec::new();
+        let mut start = 0;
+        for _ in 0..30 {
+            let length = 1000 + random.next() % 9000;
+            cues.push(Cue {
+                start,
+                end: start + length,
+                text: Text::plain(random.pick(&["a", "b"])),
+            });
+            // Far enough apart not to be taken for the same.
+            start += *random.pick(&[length, length / 2, length + 500]);
+        }
+        let track = Track { cues };
+        let mut joiner = Joiner::new(Clock::Stream { first_picture: 0 });
+        let mut from = 0;
+        while from < start + LENGTH {
+            let range = (from, from + LENGTH);
+            let piece = webvtt_piece(&track, range, Cut::Repeated, "", |time| time);
+            joiner.push_webvtt(&piece, from).unwrap();
+            from += LENGTH;
+        }
+        assert_eq!(show(&joiner.finish().track), show(&track), "track {number}");
+    }
+}
+
 /// Which clock it is, is for the many cues to say and not for a single one.
 #[test]
 fn odd_cues_do_not_decide_about_the_clock() {
@@ -546,6 +577,32 @@ fn what_is_one_cue() {
                 "00:08.000 --> 00:12.000\na\n",
             ],
             vec!["7000-8000 a", "8000-12000 a"],
+        ),
+        (
+            "two that overlap, both repeated",
+            vec![
+                "00:04.000 --> 00:11.000\na\n\n00:06.000 --> 00:12.000\na\n",
+                "00:04.000 --> 00:11.000\na\n\n00:06.000 --> 00:12.000\na\n",
+            ],
+            vec!["4000-11000 a", "6000-12000 a"],
+        ),
+        (
+            "one after the other, both repeated twice",
+            vec![
+                "00:01.000 --> 00:02.000\na\n\n00:02.000 --> 00:03.000\na\n",
+                "00:01.000 --> 00:02.000\na\n\n00:02.000 --> 00:03.000\na\n",
+                "00:01.000 --> 00:02.000\na\n\n00:02.000 --> 00:03.000\na\n",
+            ],
+            vec!["1000-2000 a", "2000-3000 a"],
+        ),
+        (
+            "two that overlap in the middle one of three pieces",
+            vec![
+                "00:04.000 --> 00:25.000\na\n",
+                "00:04.000 --> 00:25.000\na\n\n00:12.000 --> 00:26.000\na\n",
+                "00:04.000 --> 00:25.000\na\n\n00:12.000 --> 00:26.000\na\n",
+            ],
+            vec!["4000-25000 a", "12000-26000 a"],
         ),
         (
             "all of the last piece repeated",

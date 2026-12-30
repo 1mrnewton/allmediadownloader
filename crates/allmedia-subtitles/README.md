@@ -121,7 +121,8 @@ pieces on their own.
 | `StreamOrPiece` | are one of the last two. A DASH manifest does not say which, so the cues decide, all together: read the wrong way, most are not on the screen while their piece is |
 
 Two cues are one when they have the same words with the same marks, are in
-different pieces, or different samples of one, and overlap or touch. Two
+different pieces, or different samples of one, and overlap or touch. Two such
+cues in one piece stay two, also when both are repeated in the next. Two
 milliseconds between them are taken for rounding. So a line that is said twice
 without a pause, exactly at a cut, becomes one longer cue: nothing in the
 pieces tells the two apart.
