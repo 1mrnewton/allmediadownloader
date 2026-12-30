@@ -28,7 +28,7 @@ use cutlass_matroska::{
 
 use support::{
     aac, fixture, h264,
-    webm::{Segment, Track, piece, read},
+    webm::{Segment, Track, discards, piece, read},
 };
 
 const MS: i64 = 1_000_000;
@@ -830,15 +830,7 @@ fn the_operations_word_on_a_language_counts() {
 fn a_length_nobody_states_is_not_made_up() {
     let dir = support::scratch("webm-lengths");
     let mut segment = Segment::fixture("webm/vp9.webm");
-    segment.change_tracks(|entry| {
-        let mut without = Vec::new();
-        for part in Children::new(entry).flatten() {
-            if part.id != ids::DEFAULT_DURATION {
-                put_bytes(&mut without, part.id, part.data);
-            }
-        }
-        *entry = without;
-    });
+    segment.change_tracks(without_a_usual_length);
     let path = dir.join("in.webm");
     fs::write(&path, segment.whole()).expect("write");
     let out = dir.join("out.webm");
@@ -846,6 +838,71 @@ fn a_length_nobody_states_is_not_made_up() {
     let (got, want) = (read(&out), read(&path));
     assert!(want[0].blocks.iter().any(|block| block.lasts.is_none()));
     same_blocks(&got[0], &want[0], 0);
+}
+
+/// A file with these packets of the one track that a fixture has, at these
+/// milliseconds. No block says how long it lasts, and the last says how much of
+/// it is not to be heard.
+fn silent_at_the_end(name: &str, times: &[i16], silent: i64) -> Segment {
+    let mut segment = Segment::fixture(&format!("webm/{name}"));
+    let packets = read(&webm(name))[0].blocks.clone();
+    assert_eq!(packets.len(), times.len());
+    let mut cluster = Vec::new();
+    put_uint(&mut cluster, ids::TIMESTAMP, 0);
+    for (number, (packet, at)) in packets.iter().zip(times).enumerate() {
+        let is_last = number + 1 == packets.len();
+        let mut block = vec![0x81];
+        block.extend(at.to_be_bytes());
+        block.push(if is_last { 0 } else { 0x80 });
+        block.extend(&packet.bytes);
+        if is_last {
+            let mut group = Vec::new();
+            put_bytes(&mut group, ids::BLOCK, &block);
+            put_bytes(&mut group, ids::DISCARD_PADDING, &silent.to_be_bytes());
+            put_master(&mut cluster, ids::BLOCK_GROUP, &group);
+        } else {
+            put_bytes(&mut cluster, ids::SIMPLE_BLOCK, &block);
+        }
+    }
+    segment.parts.retain(|(id, _)| *id != ids::CLUSTER);
+    segment.parts.push((ids::CLUSTER, cluster));
+    segment.change_tracks(without_a_usual_length);
+    segment
+}
+
+fn without_a_usual_length(entry: &mut Vec<u8>) {
+    let mut without = Vec::new();
+    for part in Children::new(entry).flatten() {
+        if part.id != ids::DEFAULT_DURATION {
+            put_bytes(&mut without, part.id, part.data);
+        }
+    }
+    *entry = without;
+}
+
+/// Packets of Vorbis are of two lengths, and none says of which.
+fn uneven_vorbis() -> Segment {
+    let blocks = &read(&webm("vorbis.webm"))[0].blocks;
+    let times = blocks.iter().map(|block| block.at / MS);
+    let second = blocks[1].at / MS;
+    let times = times.map(|at| (at - second + 3).max(0));
+    let times: Vec<_> = times.map(|at| i16::try_from(at).expect("small")).collect();
+    // 720 samples.
+    silent_at_the_end("vorbis.webm", &times, 15 * MS)
+}
+
+#[test]
+fn what_is_silent_at_the_end_of_vorbis_is_taken_off_its_last_packet() {
+    let dir = support::scratch("webm-vorbis-end");
+    let (path, out) = (dir.join("in.webm"), dir.join("out"));
+    fs::write(&path, uneven_vorbis().indexed()).expect("write");
+    let want = discards(&path);
+    assert_eq!(want.iter().flatten().count(), 1);
+    for container in [Container::WebM, Container::Mkv] {
+        run(remux(&path, vec![vorbis()], &out, container)).expect("remuxed");
+        assert_eq!(discards(&out), want);
+        same_blocks(&read(&out)[0], &read(&path)[0], 0);
+    }
 }
 
 /// What a recorder writes that does not know how long it will go on: a segment

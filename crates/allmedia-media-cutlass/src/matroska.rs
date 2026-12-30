@@ -96,7 +96,8 @@ struct Block {
     additions: Vec<BlockAddition>,
     bytes: Vec<u8>,
     /// For the last block of a track: how many samples of it are not to be
-    /// heard, if that is only known now.
+    /// heard. It lasts as long as they do at least, or Cutlass takes the rest of
+    /// them off the blocks before it.
     padding: Option<u64>,
 }
 
@@ -120,8 +121,6 @@ trait Blocks {
 /// A track of an input that goes into the output.
 struct Track {
     params: StreamParams,
-    /// How many samples at its end are not to be heard, if that is known.
-    padding: Option<u64>,
     /// What the output says about it in the end.
     elements: Elements,
     /// Whether its blocks may be stored in another order than they are shown.
@@ -384,10 +383,6 @@ impl<'a> Writer<'a> {
         let id = self
             .mux
             .add_stream(stream)
-            .map_err(|error| self.failed(&error, self.out))?;
-        let trim = Trim::new(None, track.padding);
-        self.mux
-            .set_trim(id, trim)
             .map_err(|error| self.failed(&error, self.out))?;
         self.lanes.push(Lane {
             id,

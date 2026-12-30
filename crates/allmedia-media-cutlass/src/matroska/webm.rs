@@ -53,6 +53,9 @@ const TICK: i64 = NS / CLOCK as i64;
 /// a clock that starts again.
 const LONGEST_REORDER: i64 = 5 * NS;
 
+/// Samples of Opus per second, whatever it was made from.
+const OPUS_RATE: u32 = 48_000;
+
 /// How much of a piece is read to see when each of its tracks starts.
 const LOOK_AHEAD: usize = 4 << 20;
 
@@ -64,6 +67,8 @@ struct Copied {
     /// The number it has in the input.
     number: u32,
     codec: Copyable,
+    /// Samples per second of sound.
+    rate: u32,
     /// What of its last packet of sound is not to be heard, in samples.
     padding: u64,
     /// How long a block lasts that does not say so itself, if that is stated.
@@ -72,6 +77,8 @@ struct Copied {
     latest: Option<i64>,
     /// When the last block starts and how long it lasts.
     last: Option<(i64, i64)>,
+    /// The last block of sound, kept back to see if there is another.
+    held: Option<Block>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +282,10 @@ pub(super) fn open<'a>(
         webm.tracks.push(Copied {
             number: stream.id().get(),
             codec: copied,
+            rate: match copied {
+                Copyable::Opus => OPUS_RATE,
+                _ => stream.params().sample_rate().unwrap_or(0),
+            },
             // The padding is found by the index, and a piece has none of its
             // own: what it may have is that of the file it was cut from.
             padding: match webm.in_pieces {
@@ -284,12 +295,12 @@ pub(super) fn open<'a>(
             usual: entry.default_duration.and_then(|ns| i64::try_from(ns).ok()),
             latest: None,
             last: None,
+            held: None,
         });
         let mut wrote = StreamDesc::new(codec);
         wrote.language = language;
         tracks.push(Track {
             params: stream.params().clone(),
-            padding: stream.trim().trailing_padding().filter(|_| !webm.in_pieces),
             elements,
             is_reordered: copied == Copyable::Reordered,
             wrote,
@@ -326,13 +337,24 @@ impl Blocks for Webm<'_> {
             };
             if let Some(next) = next {
                 self.watch.count(size(next.packet.bytes()));
-                return Ok(Some(self.placed(next)?));
+                let block = self.placed(next)?;
+                let copied = &mut self.tracks[block.track];
+                if !matches!(copied.codec, Copyable::Opus | Copyable::Sound) {
+                    return Ok(Some(block));
+                }
+                match copied.held.replace(block) {
+                    Some(ready) => return Ok(Some(ready)),
+                    None => continue,
+                }
             }
-            self.piece = None;
+            if self.piece.take().is_some() {
+                self.tracks.iter_mut().for_each(Copied::cut);
+            }
+            if self.file + 1 >= self.paths.len() {
+                let mut held = self.tracks.iter_mut().filter_map(|track| track.held.take());
+                return Ok(held.next());
+            }
             self.file += 1;
-            if self.file >= self.paths.len() {
-                return Ok(None);
-            }
             self.piece = Some(self.open_piece(self.file)?);
             self.look_ahead()?;
         }
@@ -493,8 +515,7 @@ impl Copied {
     /// When a block is shown and how long it lasts, in nanoseconds.
     ///
     /// A packet of Opus says how long it is, so a length that the container
-    /// rounded is not used, unless it is one that leaves out the end of the
-    /// sound.
+    /// rounded is not used, unless it is one that leaves out some of the sound.
     fn timed(&mut self, track: usize, packet: Packet, path: &Path) -> Result<Timed, MediaError> {
         let scale = i128::from(packet.timescale().ticks_per_second().max(1));
         let exact = |ticks: i64| {
@@ -516,15 +537,9 @@ impl Copied {
         }
         if self.codec == Copyable::Opus {
             let samples = opus_packet_samples(packet.bytes()).map(i64::from);
-            let whole = samples.map(|samples| samples * NS / 48_000);
+            let whole = samples.map(|samples| samples * NS / i64::from(OPUS_RATE));
             lasts = match (lasts, whole) {
                 (Some(stated), Some(whole)) if (stated - whole).abs() < tick => Some(whole),
-                (Some(stated), Some(whole)) if stated < whole => {
-                    let padding = i64::try_from(self.padding).unwrap_or(0);
-                    let played = whole - padding.saturating_mul(NS) / 48_000;
-                    let is_near = padding > 0 && (played - stated).abs() <= tick;
-                    Some(if is_near { played } else { stated })
-                }
                 (stated, whole) => stated.or(whole),
             };
         }
@@ -549,6 +564,38 @@ impl Copied {
             at,
             lasts,
         })
+    }
+
+    /// Takes off the block that is held what of it is not to be heard, now that
+    /// it is known to be the last.
+    ///
+    /// Opus goes by how long its packets are. Of another codec Cutlass is told
+    /// the whole length. Where nobody knows it, that is how far the block lies
+    /// behind the one before it, and it is never less than what is taken off.
+    ///
+    /// More than a block can have is damage, and players take no notice of it.
+    fn cut(&mut self) {
+        let can_be = 1..=2 * u64::from(self.rate);
+        let is_cut = can_be.contains(&self.padding);
+        let Some(block) = self.held.as_mut().filter(|_| is_cut) else {
+            return;
+        };
+        let time = |samples: u64| {
+            let time = u128::from(samples) * u128::from(NS.unsigned_abs());
+            i64::try_from(time / u128::from(self.rate.max(1))).unwrap_or(i64::MAX)
+        };
+        if self.codec == Copyable::Opus {
+            let whole = opus_packet_samples(&block.bytes).map(u64::from);
+            let Some(whole) = whole.filter(|whole| *whole >= self.padding) else {
+                return;
+            };
+            block.lasts = Some(time(whole) - time(self.padding));
+        } else {
+            let lasts = block.lasts.or(self.last.map(|(_, lasts)| lasts));
+            let least = time(self.padding).saturating_add(1);
+            block.lasts = Some(lasts.unwrap_or(0).max(least));
+        }
+        block.padding = Some(self.padding);
     }
 }
 

@@ -195,7 +195,6 @@ pub(super) fn open<'a>(
         shown.push(times);
         tracks.push(Track {
             params: described,
-            padding: None,
             elements,
             is_reordered: !is_sound,
             wrote: found.wrote.clone(),

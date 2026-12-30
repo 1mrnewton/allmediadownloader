@@ -6,7 +6,7 @@ use std::{fs, io::Cursor, path::Path};
 use cutlass_container::Demux as _;
 use cutlass_matroska::{
     MatroskaDemux,
-    ebml::{self, Children, Size, put_bytes, put_id, put_master, put_uint},
+    ebml::{self, Children, Size, put_bytes, put_id, put_master, put_uint, put_uint8},
     ids,
     meta::TrackEntry,
 };
@@ -175,6 +175,59 @@ impl Segment {
         put_master(&mut out, ids::SEGMENT, &inside);
         out
     }
+
+    /// The whole file, with an index in front that leads to its last cluster.
+    pub(crate) fn indexed(&self) -> Vec<u8> {
+        let (mut front, mut media, mut last) = (Vec::new(), Vec::new(), 0);
+        for (id, contents) in &self.parts {
+            match *id {
+                ids::INFO | ids::TRACKS => put_bytes(&mut front, *id, contents),
+                ids::CLUSTER => {
+                    last = media.len();
+                    put_bytes(&mut media, *id, contents);
+                }
+                _ => {}
+            }
+        }
+        // It is as long wherever it leads to.
+        let cues = |to: usize| {
+            let (mut place, mut point) = (Vec::new(), Vec::new());
+            put_uint(&mut place, ids::CUE_TRACK, 1);
+            let to = u64::try_from(to).expect("small");
+            put_uint8(&mut place, ids::CUE_CLUSTER_POSITION, to);
+            put_uint(&mut point, ids::CUE_TIME, 0);
+            put_master(&mut point, ids::CUE_TRACK_POSITIONS, &place);
+            let (mut points, mut cues) = (Vec::new(), Vec::new());
+            put_master(&mut points, ids::CUE_POINT, &point);
+            put_master(&mut cues, ids::CUES, &points);
+            cues
+        };
+        let cues = cues(front.len() + cues(0).len() + last);
+        let mut out = self.head.clone();
+        put_master(&mut out, ids::SEGMENT, &[front, cues, media].concat());
+        out
+    }
+}
+
+/// What each block of a file says of its end: how much of it is not to be
+/// heard, in nanoseconds.
+pub(crate) fn discards(path: &Path) -> Vec<Option<i64>> {
+    let segment = Segment::of(&fs::read(path).expect("read the file"));
+    let mut all = Vec::new();
+    for cluster in segment.clusters() {
+        for part in Children::new(cluster).flatten() {
+            match part.id {
+                ids::SIMPLE_BLOCK => all.push(None),
+                ids::BLOCK_GROUP => {
+                    let mut parts = Children::new(part.data).flatten();
+                    let found = parts.find(|part| part.id == ids::DISCARD_PADDING);
+                    all.push(found.map(|part| ebml::int(part.id, part.data).expect("a number")));
+                }
+                _ => {}
+            }
+        }
+    }
+    all
 }
 
 /// A cluster as a piece of a stream, with its time moved by so many
