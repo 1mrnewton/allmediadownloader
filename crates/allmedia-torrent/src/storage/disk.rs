@@ -417,6 +417,56 @@ impl DiskStorage {
         Ok(had_none)
     }
 
+    /// The pieces that were there when a state was [saved](Self::save_state),
+    /// whatever has become of the files since. `None` if the bytes are no
+    /// state of this torrent.
+    pub fn had(&self, saved: &[u8]) -> Option<Bitfield> {
+        let layout = self.pieces.layout();
+        let (_, known, had) = Saved::from_bytes(saved, self.info_hash, layout)?;
+        let mut pieces = Bitfield::none(layout.piece_count());
+        for piece in known.iter().filter(|piece| had.get(*piece)) {
+            pieces.set(piece);
+        }
+        Some(pieces)
+    }
+
+    /// Whether a block of this piece has not come: all of its bytes are
+    /// zeros, which is what a file has where nobody has written, or a file
+    /// ends before it. In a piece that is not right that tells one that is
+    /// still being downloaded from one that is damaged, unless a block of it
+    /// is nothing but zeros.
+    pub fn lacks_a_block(&self, piece: u32) -> Result<bool, Error> {
+        let block = u64::from(BLOCK_SIZE);
+        let size = self.layout().piece_size(piece).unwrap_or(0);
+        let mut buffer = [0; BLOCK_SIZE as usize];
+        for start in (0..size).step_by(BLOCK_SIZE as usize) {
+            let (mut has_place, mut has_any) = (false, false);
+            let spans = self.layout().spans(piece, start..start + block);
+            for span in spans.filter(|span| !span.is_empty()) {
+                has_place = true;
+                let bytes = &mut buffer[span.at.start as usize..span.at.end as usize];
+                let at = At {
+                    file: span.file,
+                    offset: span.range.start,
+                    piece,
+                    in_piece: start + span.at.start,
+                };
+                if self.files.read(at, bytes)? {
+                    has_any |= bytes.iter().any(|byte| *byte != 0);
+                } else if self.files.has(at, 1)? {
+                    // It ends in the middle of this.
+                    has_any = true;
+                } else {
+                    return Ok(true);
+                }
+            }
+            if has_place && !has_any {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a block of this piece lacks all of its bytes in this file:
     /// they are zeros, or the file ends before.
     fn has_gap(&self, piece: u32, file: usize) -> Result<bool, Error> {

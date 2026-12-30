@@ -11,6 +11,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
+use allmedia_torrent::peer::Block;
 use allmedia_torrent::storage::{DiskStorage, Error, Note, Owner, Owners, Selection, Storage};
 use support::{Folder, Torrent, check};
 
@@ -359,4 +360,62 @@ fn a_file_that_was_written_over_is_told_from_the_one_that_was_left() {
         // Nothing was known of the file, or nothing at all.
         assert!(storage.has_some_of(b"", 2, &never).unwrap());
     }
+}
+
+#[test]
+fn a_piece_that_is_on_its_way_lacks_a_block() {
+    // Of four blocks each. The last of the first piece is that of both files.
+    let block = 16 * KIB;
+    let files = [("a", 3 * block + 9), ("b", 5 * block)];
+    let torrent = Torrent::new("t", 4 * block, &files);
+    let content = torrent.files.concat();
+    let folder = Folder::new();
+    let storage = || DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap();
+    let write = |piece: usize, at: usize| {
+        let start = (4 * piece + at) * block;
+        let bytes = &content[start..content.len().min(start + block)];
+        let block = Block {
+            index: piece as u32,
+            begin: (at * block) as u32,
+            length: bytes.len() as u32,
+        };
+        storage().write_block(block, bytes).unwrap();
+    };
+    let lacks = |piece: u32| storage().lacks_a_block(piece).unwrap();
+    assert!(lacks(0) && lacks(1));
+    // A hole in the first file, and nothing at all of the second.
+    write(0, 2);
+    write(0, 0);
+    assert!(lacks(0));
+    write(0, 1);
+    assert!(lacks(0));
+    write(0, 3);
+    assert!(!lacks(0) && lacks(1));
+
+    // Cut in the middle of a block is not the same as before it.
+    let path = |name: &str| folder.root().join("t").join(name);
+    let whole = fs::read(path("a")).unwrap();
+    fs::write(path("a"), &whole[..3 * block + 8]).unwrap();
+    assert!(!lacks(0));
+    fs::write(path("a"), &whole[..3 * block]).unwrap();
+    assert!(lacks(0));
+    // A few zeros are what a file can have.
+    let mut zeros = whole.clone();
+    zeros[3 * block..].fill(0);
+    fs::write(path("a"), &zeros).unwrap();
+    assert!(!lacks(0));
+    zeros[block..2 * block].fill(0);
+    fs::write(path("a"), &zeros).unwrap();
+    assert!(lacks(0));
+
+    // What was there then, whatever is now.
+    fs::write(path("a"), &whole).unwrap();
+    write(1, 0);
+    let before = storage();
+    assert!(before.verify(0).unwrap() && !before.verify(1).unwrap());
+    let state = before.save_state().unwrap();
+    fs::remove_file(path("a")).unwrap();
+    let had = storage().had(&state).unwrap();
+    assert!(had.get(0) && !had.get(1));
+    assert_eq!(storage().had(b""), None);
 }
