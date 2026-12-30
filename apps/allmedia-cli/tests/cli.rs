@@ -2937,16 +2937,20 @@ mod interrupted {
         assert_private(&sandbox, &aside);
 
         let (media, list, _) = five_clips(4 * MIB).await;
-        let _gate = media.hold("/clip-2.mp4", MIB as u64);
+        let gate = media.hold("/clip-2.mp4", MIB as u64);
         let sandbox = Sandbox::new("private-items");
-        for _ in 0..2 {
+        for run in 1..=2 {
             let args = ["get", &list, "--items", "2-3", "-c", "1"];
             let child = sandbox.command(&args).spawn().unwrap();
-            until("a note that is private", || {
-                let mut found = Vec::new();
-                rights(&sandbox.path("data"), &mut found);
-                let mut notes = found.iter().filter(|(name, _)| name.ends_with(".items"));
-                notes.any(|(_, mode)| *mode == 0o600)
+            // Of a run that has saved nothing yet, nothing is kept.
+            gate.holds(run).await;
+            until("some of the clip on the disk", || {
+                let files = sandbox.files("out");
+                let part = files.iter().find(|file| file.ends_with(".amdpart"));
+                part.is_some_and(|part| {
+                    let part = std::fs::read(sandbox.path("out").join(part)).unwrap();
+                    part.iter().any(|byte| *byte != 0)
+                })
             })
             .await;
             interrupt(&child);
