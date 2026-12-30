@@ -105,6 +105,18 @@ pub(crate) fn read(text: &str) -> Wish {
     }
 }
 
+/// Of a command line with one of our own links on it, only that link.
+///
+/// Windows starts the program with the link between quotes. A page that writes
+/// a quote into one could end it there and put a link behind it that would be
+/// added at once, which our own links must never do.
+pub(crate) fn alone_if_own(mut args: Vec<String>) -> Vec<String> {
+    match args.iter().position(|arg| after_scheme(arg, OWN).is_some()) {
+        Some(own) => vec![args.swap_remove(own)],
+        None => args,
+    }
+}
+
 /// The text of a command line argument, as another process can use it too: the
 /// path of a torrent file with its folder in front, because the running app
 /// has another working folder than the terminal it was typed in.

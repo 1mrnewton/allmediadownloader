@@ -179,6 +179,20 @@ fn a_torrent_file_is_found_by_its_path_and_by_its_link() {
     }
 }
 
+/// What Windows makes of `allmedia:add" "https://a.example/f.exe`.
+#[test]
+fn nothing_gets_in_behind_an_own_link() {
+    let web = "https://a.example/f.exe";
+    let alone = |args: &[&str]| alone_if_own(args.iter().map(ToString::to_string).collect());
+    let offering = own(web);
+    for own in ["allmedia:add", "ALLMEDIA:", "allmedia:remove?1", &offering] {
+        assert_eq!(alone(&[own, web, MAGNET]), [own]);
+        assert_eq!(alone(&[web, own, "allmedia:"]), [own]);
+    }
+    assert_eq!(alone(&[web, MAGNET]), [web, MAGNET]);
+    assert!(alone(&[]).is_empty());
+}
+
 #[test]
 fn only_the_path_of_a_torrent_gets_its_folder() {
     let here = std::env::current_dir().unwrap();

@@ -34,7 +34,7 @@ use tracing::{info, warn};
 
 use crate::{
     browsers::Browsers,
-    open_links::{Wish, from_anywhere, read},
+    open_links::{Wish, alone_if_own, from_anywhere, read},
     quit::wait_for,
     refused::{Refused, why},
     startup::{Cause, Failure},
@@ -67,9 +67,13 @@ pub(crate) enum Place {
 
 /// The links of a command line, as another process can use them too.
 pub(crate) fn links(args: impl IntoIterator<Item = OsString>) -> Vec<Link> {
-    args.into_iter()
+    let args = args
+        .into_iter()
         .map(|arg| arg.to_string_lossy().trim().to_owned())
         .filter(|arg| !arg.is_empty())
+        .collect();
+    alone_if_own(args)
+        .into_iter()
         .map(|arg| Link::new(from_anywhere(arg)))
         .collect()
 }
@@ -765,6 +769,14 @@ mod tests {
         assert_eq!(urls(args(&around.each_ref().map(String::as_str))), typed);
         // A second start with nothing but these is one without links.
         assert_eq!(args(&["", " "]), []);
+    }
+
+    #[test]
+    fn an_own_link_is_handed_over_alone() {
+        let own = "allmedia:add";
+        let other = "https://a.example/f.exe";
+        assert_eq!(urls(args(&[own, other])), [own]);
+        assert_eq!(urls(args(&[" ", other, " ALLMEDIA: "])), ["ALLMEDIA:"]);
     }
 
     #[test]
