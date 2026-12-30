@@ -47,7 +47,7 @@ Nothing is encrypted. Programs that run as the same user can read all of it.
 |---|---|
 | `InUse` | Another store has it. It is free again when that one is closed |
 | `NotADatabase` | Something else has its name, or its start is damaged |
-| `Damaged` | A part of it is missing or makes no sense |
+| `Damaged` | A part of it is missing or makes no sense, or it lacks our tables or columns |
 | `TooNew` | A newer version of the app made it, and can still use it |
 | `Io` | The folder or a file can't be made |
 | `Sqlite` | Anything else that SQLite says |
