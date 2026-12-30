@@ -157,6 +157,7 @@ dependencies = [
  "allmedia-ipc",
  "allmedia-log",
  "allmedia-testkit",
+ "embed-resource",
  "gpui",
  "libc",
  "objc2",
