@@ -4,6 +4,7 @@ mod error;
 mod model;
 mod scan;
 mod sink;
+mod webvtt;
 
 pub use error::{At, Error, ErrorKind, Place};
 pub use model::{Cue, Span, Style, Text, Track};
@@ -24,6 +25,27 @@ pub struct Subtitles {
     /// How many cues of a joined track are over before the first picture. They
     /// are not in the track, and nothing is wrong with them.
     pub before_start: usize,
+}
+
+/// Reads a WebVTT file with the default [`Limits`].
+///
+/// An `X-TIMESTAMP-MAP` in it is passed over: it only means something for a
+/// piece of a track, which goes to a joiner.
+///
+/// # Errors
+///
+/// When the text does not begin with `WEBVTT`, or a limit is passed.
+pub fn read_webvtt(text: &str) -> Result<Subtitles, Error> {
+    read_webvtt_with(text, &Limits::default())
+}
+
+/// [`read_webvtt`] with limits of the caller's choosing.
+///
+/// # Errors
+///
+/// As [`read_webvtt`].
+pub fn read_webvtt_with(text: &str, limits: &Limits) -> Result<Subtitles, Error> {
+    read(limits, |sink| webvtt::read(text, sink).map(|_| ()))
 }
 
 fn read(
