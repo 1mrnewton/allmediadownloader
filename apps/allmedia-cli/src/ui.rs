@@ -58,10 +58,14 @@ pub(crate) enum Size {
 }
 
 impl Size {
-    /// The size of `job`, which is not running, or at its start.
+    /// The size of `job`, which is not running, or at its start. What is made
+    /// of parts has no size then but the one that the page says.
     pub(crate) fn of(job: &JobView) -> Self {
         let is_guess = job.details.total_is_estimate && job.state != JobState::Completed;
-        Self::new(job.total, is_guess)
+        match (job.total, job.details.expected_size) {
+            (None, Some(size)) => Self::new(Some(size.bytes), size.is_estimate),
+            (total, _) => Self::new(total, is_guess),
+        }
     }
 
     /// There are ranges for what there is of a file, and none for a stream.

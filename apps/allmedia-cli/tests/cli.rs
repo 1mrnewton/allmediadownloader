@@ -12,9 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_testkit::{
-    Gate, Page, Server, ServerConfig, serve, serve_pages, serve_pages_logged,
-};
+use allmedia_testkit::{Gate, Page, Server, ServerConfig, serve, serve_pages, serve_pages_logged};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -523,6 +521,43 @@ async fn a_dash_stream_becomes_one_file_in_the_quality_asked_for() {
     }
 }
 
+/// Changes the manifest of the stream on [`dash_page`].
+fn change_manifest(server: &Server, change: impl Fn(&str) -> String) {
+    let folder = "../../crates/allmedia-core/tests/fixtures/dash/film.mpd";
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(folder);
+    let manifest = change(&std::fs::read_to_string(path).unwrap());
+    let tag = format!("\"{}\"", manifest.len());
+    server.add_body("/film/film.mpd", manifest.into_bytes(), &tag);
+}
+
+/// The size is in the first line, before anything has been downloaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_and_its_sound_have_one_size_from_the_start() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-size");
+    let file = sandbox.path("out/Bars.mp4");
+    // What the manifest says of the picture and of the sound.
+    let (picture, sound) = (r#"bandwidth="34000""#, r#"bandwidth="32000""#);
+    let is = |of: &'static str, bytes: u32| (of, format!("{of} FBContentLength=\"{bytes}\""));
+    let picture_is = is(picture, 3 << 20);
+    let sound_is = is(sound, 1 << 20);
+    for (known, size) in [
+        // Both by the 34 and the 32 kbit/s that two seconds have.
+        (vec![], "about 16.1 KB"),
+        (vec![&picture_is], "about 3.01 MB"),
+        (vec![&picture_is, &sound_is], "4.00 MB"),
+    ] {
+        change_manifest(&server, |manifest| {
+            let say = |text: String, (from, to): &&(&str, String)| text.replace(from, to);
+            known.iter().fold(manifest.to_owned(), say)
+        });
+        let ran = sandbox.run(&["get", &link]).ok();
+        let begin = format!("Downloading {} ({size})\n", file.display());
+        assert!(ran.err.contains(&begin), "{size}: {}", ran.err);
+        std::fs::remove_file(&file).unwrap();
+    }
+}
+
 /// Runs `amd get` for the link of [`dash_page`] until everything but the last
 /// piece of the picture is there and that is saved, and kills it.
 async fn kill_part_way(server: &Server, link: &str, sandbox: &Sandbox) {
@@ -750,13 +785,11 @@ async fn a_killed_download_that_is_protected_now_leaves_nothing() {
     kill_part_way(&server, &link, &sandbox).await;
     assert!(!sandbox.files("out").is_empty());
 
-    let folder = "../../crates/allmedia-core/tests/fixtures/dash/film.mpd";
-    let manifest =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(folder)).unwrap();
     let mark =
         r#"<ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>"#;
-    let manifest = manifest.replace("<Representation ", &format!("{mark}<Representation "));
-    server.add_body("/film/film.mpd", manifest.into_bytes(), "\"drm\"");
+    change_manifest(&server, |manifest| {
+        manifest.replace("<Representation ", &format!("{mark}<Representation "))
+    });
     let ran = sandbox.run(&["get", &link]).fails_with("DRM");
     assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
     assert_eq!(sandbox.files("out"), [""; 0]);

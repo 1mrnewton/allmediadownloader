@@ -388,7 +388,7 @@ impl JobTask {
             && let Some(facts) = &mut facts
         {
             // What the selector would take is not the user's choice.
-            facts.format = None;
+            (facts.format, facts.size) = (None, None);
         }
         // An ordinary file has nothing to tell, and its link is all there
         // is. What was found on a page can be found there again when the

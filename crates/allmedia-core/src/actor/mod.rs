@@ -109,8 +109,9 @@ use timetable::{expected_name, known_name, sort};
 use torrents::Torrents;
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
-    Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace, TorrentProblem, caught,
+    Command, CoreConfig, CoreError, CoreEvent, DiskProblem, ExpectedSize, Failure, FailureFacts,
+    FailureKind, Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace, TorrentProblem,
+    caught,
     choice::{Found, Offer},
     cookies::Cookies,
     failure::RunFailure,
@@ -146,6 +147,8 @@ struct Entry {
     /// from there too.
     is_estimated: bool,
     to_write: Option<u64>,
+    /// See [`JobDetails::expected_size`].
+    expected_size: Option<ExpectedSize>,
     /// What there is to choose, while the job waits for that choice.
     offer: Offer,
     /// How its torrent was doing a moment ago, if it runs.
@@ -191,6 +194,7 @@ impl Entry {
             ranges: None,
             is_estimated: false,
             to_write: None,
+            expected_size: None,
             offer: Offer::default(),
             torrent: None,
             run: None,
@@ -1196,6 +1200,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
             fresh_link: offer_of_link(rec, meta, &entry.fresh),
             ranges: entry.ranges(),
             total_is_estimate: entry.is_estimated,
+            expected_size: entry.expected_size,
             to_write: entry.to_write.filter(|_| rec.state != JobState::Completed),
             queue_position,
             awaiting_choice: entry.awaits_choice(),

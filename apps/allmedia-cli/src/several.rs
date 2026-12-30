@@ -936,10 +936,13 @@ impl Note {
             headers: first.next()?.to_owned(),
         };
         let count = first.next()?.parse().ok()?;
-        let asked = first.next().zip(first.next()).map(|(download, items)| Asked {
-            download: download.to_owned(),
-            items: items.to_owned(),
-        });
+        let asked = first
+            .next()
+            .zip(first.next())
+            .map(|(download, items)| Asked {
+                download: download.to_owned(),
+                items: items.to_owned(),
+            });
         let row = |line: &str| {
             let (item, job) = line.split_once(' ')?;
             Some((item.parse().ok()?, job.parse().ok()?))
