@@ -511,6 +511,102 @@ fn a_rate_that_the_playlist_states_for_a_track_counts() {
     assert_eq!(defaults(&text), ("high".into(), "v1080 + high".into()));
 }
 
+/// A dub or a comment has no better claim to be the default for a rate that a
+/// variant of its own states, also where nothing recommends it less than the
+/// main track.
+#[test]
+fn a_dub_or_a_comment_with_a_variant_of_its_own_is_not_the_default() {
+    let track = |group: &str, name: &str, attributes: &str, link: &str| {
+        format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{group}\",NAME=\"{name}\",\
+             {attributes},URI=\"{link}\"\n"
+        )
+    };
+    let video = |height: u32, group: &str| {
+        format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={height}0000,RESOLUTION=640x{height},\
+             CODECS=\"avc1.64001e,mp4a.40.2\",AUDIO=\"{group}\"\nv{height}\n"
+        )
+    };
+    let alone = |rate: u32, group: &str, link: &str| {
+        format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={rate},CODECS=\"mp4a.40.2\",\
+             AUDIO=\"{group}\"\n{link}\n"
+        )
+    };
+
+    // What ffmpeg 8.1.1 writes for one video and two languages: each track is
+    // the default, and each is a variant too.
+    let every_default = |main: &str, other: &str| {
+        [
+            track(
+                "group_aud",
+                "audio_1",
+                &format!("DEFAULT=YES{main}"),
+                "out_1",
+            ),
+            track(
+                "group_aud",
+                "audio_2",
+                &format!("DEFAULT=YES{other}"),
+                "out_2",
+            ),
+            video(360, "group_aud"),
+            alone(142_131, "group_aud", "out_1"),
+            alone(157_034, "group_aud", "out_2"),
+        ]
+        .concat()
+    };
+    let (english, spanish) = (",LANGUAGE=\"eng\"", ",LANGUAGE=\"spa\"");
+    // No track is the default.
+    let no_default = [
+        track("a", "English", "LANGUAGE=\"en\"", "en"),
+        track("a", "Spanish", "LANGUAGE=\"es\"", "es"),
+        video(720, "a"),
+        alone(128_000, "a", "en"),
+        alone(192_000, "a", "es"),
+    ];
+    // Two groups with a comment in each, and only the low one is the default.
+    let comments = |of_main: &str, of_comment: &str| {
+        let main = |default: &str| format!("LANGUAGE=\"en\",DEFAULT={default},{of_main}");
+        let comment = format!("LANGUAGE=\"en\",{of_comment}");
+        [
+            track("lo", "English", &main("YES"), "lo"),
+            track("lo", "Comment", &comment, "lo-c"),
+            track("hi", "English", &main("NO"), "hi"),
+            track("hi", "Comment", &comment, "hi-c"),
+            video(720, "lo"),
+            video(1080, "hi"),
+            alone(64_000, "lo", "lo"),
+            alone(64_300, "lo", "lo-c"),
+            alone(160_000, "hi", "hi"),
+            alone(161_200, "hi", "hi-c"),
+        ]
+        .concat()
+    };
+    for (text, sound, video) in [
+        (every_default(english, spanish), "out_1", "v360"),
+        // The main track doesn't say its language.
+        (every_default("", spanish), "out_1", "v360"),
+        (no_default.concat(), "en", "v720"),
+        (comments("AUTOSELECT=YES", "AUTOSELECT=NO"), "hi", "v1080"),
+        // Only their order tells the two apart.
+        (comments("AUTOSELECT=YES", "AUTOSELECT=YES"), "hi", "v1080"),
+    ] {
+        let want = (sound.to_owned(), format!("{video} + {sound}"));
+        assert_eq!(defaults(&format!("#EXTM3U\n{text}")), want, "{text}");
+    }
+
+    // Whoever asks for the dub gets it, and its rate is in the note.
+    let formats = hls(&format!("#EXTM3U\n{}", every_default(english, spanish)));
+    let dub = Selector::parse("ba[language=spa]").expect("selector");
+    let Some(Selection::Single(dub)) = dub.select(&formats, None) else {
+        panic!("no dub");
+    };
+    assert_eq!(dub.url.path(), "/show/out_2");
+    assert_eq!(dub.note.as_deref(), Some("audio_2, 157 kbit/s"));
+}
+
 /// The lines that matter of six public example playlists: two from Unified
 /// Streaming, three from Apple, one of Shaka Packager. Checked against the
 /// whole ones on 2026-12-30.

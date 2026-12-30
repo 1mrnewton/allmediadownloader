@@ -5,7 +5,7 @@
 //! written around it says so, and a track of which nothing is stated keeps
 //! its fields empty.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use allmedia_types::{Format, FormatKind};
 use url::Url;
@@ -215,10 +215,12 @@ fn words(text: &str) -> Vec<(usize, &str)> {
 ///   nothing: that one may well be the better of the two.
 ///
 /// A rate that the playlist itself states, by a variant that is this track
-/// alone, stays: only that of a dub or a comment moves. A track that states
-/// nothing loses against it whatever the others say, and then keeps none of
-/// them from stating theirs. The same goes for a variant that is sound and no
-/// track of the list (`has_nameless`), which states its rate too.
+/// alone, stays for the main track of each group: only that of a dub or a
+/// comment moves, however much they are recommended. Some packagers make every
+/// track the default. A track that states nothing loses against a rate that
+/// stays whatever the others say, and then keeps none of them from stating
+/// theirs. The same goes for a variant that is sound and no track of the list
+/// (`has_nameless`), which states its rate too.
 ///
 /// All of this holds among the tracks of each language as well, which can be
 /// asked for.
@@ -245,15 +247,26 @@ fn keep_the_main_of(sounds: &mut [Candidate], places: &[usize], has_nameless: bo
     let is_like_main = |sound: &&Candidate| {
         sound.preference == main.preference && sound.format.language == main.format.language
     };
-    // Another language, or a track beside the main one in one group: the tracks
-    // of a group are different things, and not one thing in several qualities.
-    let main_groups: HashSet<_> = these().filter(is_like_main).map(|s| &s.group).collect();
-    let is_other = |sound: &Candidate| {
+    let is_dub = |sound: &Candidate| {
         let languages = (&sound.format.language, &main.format.language);
-        let is_dub = matches!(languages, (Some(its), Some(main)) if its != main);
-        sound.preference < main.preference && (is_dub || main_groups.contains(&sound.group))
+        matches!(languages, (Some(its), Some(main)) if its != main)
     };
-    let stays = |sound: &Candidate| !sound.is_read && !is_other(sound);
+    // The tracks of a group are different things, and not one thing in several
+    // qualities: those are in groups of their own. So each group has one main
+    // track, and what is beside it is a dub or a comment, also where nothing
+    // but the order says which is which.
+    let mut mains: HashMap<_, &Candidate> = HashMap::new();
+    for sound in these().filter(|sound| !is_dub(sound)) {
+        let first = mains.entry(&sound.group).or_insert(sound);
+        if sound.preference > first.preference {
+            *first = sound;
+        }
+    }
+    let is_a_main = |sound: &Candidate| {
+        let of_group = mains.get(&sound.group);
+        of_group.is_some_and(|main| std::ptr::eq(*main, sound))
+    };
+    let stays = |sound: &Candidate| !sound.is_read && is_a_main(sound);
     let is_stated = |sound: &Candidate| sound.format.tbr_kbps.is_some() && stays(sound);
     let is_measured = has_nameless || these().any(is_stated);
     let mut rates = these().filter(is_like_main).map(|s| s.format.tbr_kbps);
