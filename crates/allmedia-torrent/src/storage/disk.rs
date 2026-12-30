@@ -78,7 +78,8 @@ struct Disk {
     /// By file, relative to the download folder. `None` for padding.
     paths: Vec<Option<PathBuf>>,
     lengths: Vec<u64>,
-    /// How often each was opened to be read.
+    /// How often each was opened to be read: see
+    /// [`times_opened`](DiskStorage::times_opened).
     opened: Vec<AtomicU32>,
     /// `None` for a torrent of nothing but padding.
     parts: Option<Parts>,
@@ -188,9 +189,11 @@ impl DiskStorage {
         Some(self.files.folder.root.full(path))
     }
 
-    /// How often a file was opened to be read, or looked for in vain. Only so
-    /// many are open at once, so with thousands of them in one piece this
+    /// How often a file was opened to be read, or looked for in vain. For tests
+    /// only, those of other crates among them, or it would not be here. Only so
+    /// many files are open at once, so with thousands of them in one piece this
     /// shows whether somebody goes over all of them again and again.
+    #[doc(hidden)]
     pub fn times_opened(&self, file: usize) -> u32 {
         let opened = self.files.opened.get(file);
         opened.map_or(0, |opened| opened.load(Ordering::Relaxed))
