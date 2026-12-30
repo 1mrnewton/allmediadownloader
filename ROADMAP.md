@@ -143,7 +143,7 @@ projects are used only as a reference for how a site works.
 - [x] Add flow: a "Finding media" row appears at once, then a format sheet (presets first, full list on demand)
 - [x] Remember the chosen format per job, so a resume can't switch formats if the site's list changes
 - [x] File names from the media's title
-- [ ] Titles and thumbnails in the list. The core remembers both (done); the list shows them next
+- [ ] Titles and thumbnails in the list. The core keeps the titles and fetches the pictures (done); the list shows the pictures next
 - [x] Playlists / folders expand into one job per entry. Which entries are wanted is chosen in one sheet in the app, and with `amd get --items`
 - [x] A page with several videos offers each of them, not one video in several qualities, and downloads each
 - [x] Pages in other encodings than UTF-8 give readable titles
@@ -179,7 +179,7 @@ and the details pane, settings and tray (M7) are built to the same design.
 - [x] Rows can be selected and have a menu; removing asks first when it deletes data, in every case
 - [ ] Keyboard: every action reachable, the shortcuts, the macOS menu bar. The list, the sidebar, the toolbar, the dialogs and the menu bar work; the sheets follow
 - [x] Closing the window, quitting and a failed start behave as designed
-- [ ] The core supplies what the rows show. Source host, chosen format, queue position, times, error kinds and the ranges on disk are there (done); open are the free disk space and "no network" for the app as a whole
+- [x] The core supplies what the rows show: source host, chosen format, queue position, times, error kinds, the ranges on disk, the free disk space and "no network" for the app as a whole
 
 **Done when:** the reviewer's checklist at the end of the design system
 passes on the running app, in both themes.
