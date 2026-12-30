@@ -46,6 +46,8 @@ allmedia-core = { workspace = true, features = ["stand-in"] }
 allmedia-extract.workspace = true
 # A server to download from while the app quits.
 allmedia-testkit.workspace = true
+# Makes the torrents that the window is tested with.
+allmedia-torrent = { path = "../../crates/allmedia-torrent" }
 # Reads the messages of the browser's extension.
 serde_json.workspace = true
 # Windows that are never on screen, with a keyboard and a mouse for the tests

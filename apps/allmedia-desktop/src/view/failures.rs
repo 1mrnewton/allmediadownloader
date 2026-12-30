@@ -5,13 +5,20 @@
 //! That text is for the log and for "Copy details", and nothing here gets to
 //! see it.
 
-use allmedia_core::{DiskProblem, FailureFacts, FailureKind, Url};
+use allmedia_core::{DiskProblem, FailureFacts, FailureKind, TorrentProblem, Url};
 
 use super::needs::Room;
-use crate::ui::short_path;
+use crate::{
+    refused::{SAME_TORRENT, UNREADABLE_TORRENT},
+    ui::short_path,
+};
 
 /// Said when there is nothing better to say.
 pub(super) const UNKNOWN: &str = "Couldn’t finish this download. Open the log for details.";
+
+/// Not a failure: the torrent goes on without its trackers.
+pub(super) const TRACKERS_REFUSED: &str =
+    "The trackers refused this torrent. Peers are still looked for without them.";
 
 /// A message fits a failed row at the window's default size.
 const LONGEST: usize = 100;
@@ -38,6 +45,9 @@ pub(super) fn sentence(
     place: Place<'_>,
 ) -> String {
     use FailureKind as K;
+    if let Some(sentence) = facts.torrent.and_then(of_torrent) {
+        return sentence.to_owned();
+    }
     let who = host.map_or_else(|| "The server".to_owned(), short);
     let text = match kind {
         Some(K::Network) => {
@@ -104,6 +114,22 @@ pub(super) fn sentence(
     };
     debug_assert!(text.chars().count() <= LONGEST, "too long: {text}");
     text
+}
+
+/// What only a torrent fails with. `None` for what has no words of its own.
+fn of_torrent(problem: TorrentProblem) -> Option<&'static str> {
+    Some(match problem {
+        TorrentProblem::NoDetails => {
+            "Couldn’t get this torrent’s details from peers. Check the magnet link, or use its \
+             torrent file."
+        }
+        TorrentProblem::Unreadable => UNREADABLE_TORRENT,
+        TorrentProblem::AlreadyInList => SAME_TORRENT,
+        TorrentProblem::DataDamaged => {
+            "Some data on disk didn’t pass its check. Retry downloads those pieces again."
+        }
+        _ => return None,
+    })
 }
 
 /// What a link leads to that is protected. The core has one kind for all of
