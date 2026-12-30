@@ -130,6 +130,10 @@ pub struct State {
     /// The status of a request refused because of `max_conns`: 429 (at
     /// start), 503 and 403 are what servers use.
     pub cap_status: AtomicU16,
+    /// If set, `max_conns` counts every request for the file, whatever its
+    /// range, and goes on counting it for so long after it has ended: a server
+    /// that notices late that a client is gone.
+    pub cap_linger_ms: AtomicU64,
     /// Transfers `max_conns` counts. A request is counted from the moment it
     /// is let in, so two that arrive together never both get the last place.
     admitted: AtomicUsize,
@@ -427,7 +431,8 @@ impl Server {
         delays.push((path.to_owned(), delay.as_millis() as u64));
     }
 
-    /// Adds a header to every answer of `path` that has a file in it, such as
+    /// Adds a header to every answer of `path` that has a file in it or
+    /// redirects, such as
     /// a `Content-Type`, or a `Content-Encoding` for a body that is packed.
     pub fn set_header(&self, path: &str, name: &str, value: &str) {
         let mut headers = self.state.headers.lock().unwrap();
@@ -606,9 +611,13 @@ async fn handle(
             .map(|(_, to)| to.clone())
     };
     if let Some(to) = redirect {
-        let resp = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let mut resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n"
         );
+        for (_, name, value) in (state.headers.lock().unwrap().iter()).filter(|h| h.0 == req.path) {
+            resp.push_str(&format!("{name}: {value}\r\n"));
+        }
+        resp.push_str("\r\n");
         return socket.write_all(resp.as_bytes()).await;
     }
     let extra = {
@@ -639,8 +648,13 @@ async fn handle(
     } else {
         usize::MAX
     };
+    let limit = match state.cap_linger_ms.load(Ordering::SeqCst) {
+        0 => limit,
+        _ if cap > 0 => cap,
+        _ => usize::MAX,
+    };
     // Held until the transfer is over, however it ends.
-    let Some(_place) = Place::take(&state.admitted, limit) else {
+    let Some(_place) = Place::take(&state, limit) else {
         state.rejected.fetch_add(1, Ordering::SeqCst);
         return refuse(&mut socket, state.cap_status.load(Ordering::SeqCst)).await;
     };
@@ -738,15 +752,16 @@ async fn refuse(socket: &mut TcpStream, status: u16) -> std::io::Result<()> {
 }
 
 /// One of the transfers a server with `max_conns` allows at once.
-struct Place<'a>(&'a AtomicUsize);
+struct Place(Arc<State>);
 
-impl<'a> Place<'a> {
+impl Place {
     /// `None` if `limit` places are taken.
-    fn take(taken: &'a AtomicUsize, limit: usize) -> Option<Self> {
+    fn take(state: &Arc<State>, limit: usize) -> Option<Self> {
+        let taken = &state.admitted;
         let mut n = taken.load(Ordering::SeqCst);
         while n < limit {
             match taken.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(Self(taken)),
+                Ok(_) => return Some(Self(state.clone())),
                 Err(actual) => n = actual,
             }
         }
@@ -754,9 +769,18 @@ impl<'a> Place<'a> {
     }
 }
 
-impl Drop for Place<'_> {
+impl Drop for Place {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let state = self.0.clone();
+        let linger = state.cap_linger_ms.load(Ordering::SeqCst);
+        if linger == 0 {
+            state.admitted.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(linger)).await;
+            state.admitted.fetch_sub(1, Ordering::SeqCst);
+        });
     }
 }
 
@@ -926,6 +950,8 @@ impl Page {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
+        205 => "Reset Content",
         206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",

@@ -17,6 +17,8 @@ BitTorrent, written from scratch. So far:
 - **`dht`**: the distributed hash table (BEP 5), which finds peers without a
   tracker.
 - **`picker`**: which block to ask which peer for.
+- **`webseed`**: which bytes of which file to ask a web server for that has the
+  files of a torrent (BEP 19), and what its answer is worth.
 - **`storage`**: pieces on disk. Which part of which file a block belongs to,
   writing and reading blocks, checking pieces against their hashes, and
   finding out what is there already.
@@ -29,6 +31,7 @@ BitTorrent, written from scratch. So far:
 |---|---|---|
 | none | Formats and messages as plain data, and the storage | `ring`, for SHA-1 and random numbers; `icu_normalizer`, to compare file names |
 | `net` (on by default) | `session::Session`, which downloads and seeds; `tracker::Announcer`, which talks to trackers; `dht::Dht`, a node on a UDP socket | `allmedia-net`, `tokio`, `tracing` |
+| `webseed` (on by default) | The module `webseed`; with `net`, sessions that load from web seeds | none |
 
 Without `net` nothing opens a socket and nothing needs an async runtime, so it
 runs the same in sync code and under any runtime. `storage` reads and writes
@@ -77,7 +80,7 @@ async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 - **The handle.** `stats` is brought up to date four times a second and costs
   nothing to read. `pause` and `resume`, `set_files`, `set_sequential`,
   `set_seed_limit` and `add_peers` change a torrent while it runs; `peers`,
-  `trackers` and `pieces` give its details. The torrent goes on without a
+  `trackers`, `web_seeds` and `pieces` give its details. The torrent goes on without a
   handle, and `Session::get` gives a new one.
 - **Magnet links.** `TorrentRequest::magnet` adds a torrent of which only the
   link is known; the next section is about them.
@@ -92,11 +95,14 @@ async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 - **Peers** come from the trackers, the DHT, other peers (peer exchange), by
   connecting to the session, and from `add_peers`. `peers` says of each who
   named it, and `trackers` has a line for the DHT.
+- **Web seeds** give pieces beside the peers, or without any. A section below
+  is about them.
 - **Private torrents** use their trackers and what the caller names, and
   nothing else: no DHT, no exchange. One without a tracker is refused.
 - **Speed limits.** `TorrentRequest::down` and `up` take a `Throttle`: one
   function that waits until so many bytes may pass. One limiter can stand
   behind many torrents. What the protocol adds to the files counts as well.
+  Web seeds go through `down` like the peers.
 - **The end.** `stop` closes the connections, writes what has arrived, flushes
   the files and tells the trackers, for which it waits three seconds at most.
   Dropping the `Session` breaks everything off at once. In both cases no task
@@ -154,6 +160,106 @@ once when it has nobody to talk to. While it stays alone the pauses grow from 10
 seconds to those 15 minutes, also when the DHT names peers and none of them is
 there any more. Each search also makes us known.
 
+### Web seeds
+
+A torrent can name web servers that have its files: `url-list` in a `.torrent`
+file, `ws` in a magnet link. A session loads from them over HTTP and HTTPS.
+Other kinds of address are passed over.
+
+- **What is asked for.** Whole pieces that nobody has begun, many in a row, so
+  that one request brings them all: 1 MiB at first, then what the server sends
+  in about eight seconds, 16 MiB at most, and always one piece at least. If
+  others can give something too, it is no more than half of what is missing.
+  No piece is asked from a peer and a web seed at once, except at the very end,
+  when nothing else is left.
+- **How many requests.** One at a time for each web seed, and four for a
+  torrent. Of the web seeds that a torrent names, 32 are used.
+- **Everybody gets a turn.** Whoever was asked longest ago is next, but those
+  that were sent away for being slow come after the others.
+- **Slow ones make room.** One that sends less than 64 KiB in a minute goes as
+  soon as somebody else has nothing to do: another web seed, because the four
+  places are taken or because the slow ones hold all that is left, or a
+  connected peer that has the piece and serves us. What the slow one held is
+  given to them, to peers first. Only the time in which we wait for the server
+  counts, not that for the speed limit, for the disk or for a free connection to
+  its host. A minute can turn out nearly twice as long if the server says
+  nothing at its end. So:
+  - `n` web seeds that send less than 16 KiB a minute keep a good one, or a
+    peer, waiting for `n` times two minutes at most. It makes no difference how
+    few pieces are left, how long the torrent has been there, or whether that
+    web seed could not be reached for days. Once it is back, that is noticed at
+    the end of its rest, within an hour.
+  - That counts from when they become slow. One that begins with 64 KiB or more
+    at once has a minute more for that, so with those it is `n` times four
+    minutes.
+  - One that sends 64 KiB a minute and more is not slow. It keeps a request for
+    1 MiB for 32 minutes at most, and a longer one, or a longer piece, for so
+    much longer.
+  - One in between, with 16 KiB a minute and more, goes just as soon at first.
+    Once it was sent away three times in a row it gets twice as long each
+    further time, or it would never get a piece done. For peers only the times
+    count when it had to go for one, so they wait longer only after others that
+    did not get the piece done either; for a web seed only as many as it has
+    failed itself. Even then each of the slow ones keeps 1 MiB for 128 minutes
+    at most, and a longer piece for so much longer.
+  - One that sends less than 16 KiB a minute gets no longer turns. If others
+    that are of no use either have nothing to do again and again, it may never
+    get a piece done.
+- **Busy hosts.** The app opens a limited number of connections to each host,
+  16 by default, for all it does. A web seed that has to wait for one of them
+  gives its place and its pieces back as soon as somebody else has nothing to
+  do. That is no fault of its own, so it does not rest. Meanwhile no other web
+  seed at that host is asked. When it is asked again it is the last in the
+  queue, and so web seeds at two busy hosts could take turns without either ever
+  getting a connection. So between those that had to give way without having
+  completed a piece since, each waits longer every time: half a second, then
+  twice that, up to ten minutes. That is for one file. If a piece has parts of
+  several, each of them is a request that has to wait anew, and for as long. A
+  peer, or a web seed that has not had to give way since its last piece, does
+  not wait for that. If one of them has a free connection again and the others
+  do not, each of the others can keep it waiting for ten minutes at most, or, if
+  they do get their connections in the end, for ten minutes for each file that
+  the piece has a part of. Only where it takes longer than ten minutes at each
+  of the hosts, every time, may nothing come from any of them.
+- **Files that are not wanted** are not asked for. Only where a wanted file
+  shares a piece with its neighbour, those bytes of the neighbour are needed to
+  check the piece, and no others.
+- **Magnet links.** A web seed cannot give the details of a torrent. It is used
+  as soon as a peer has given them.
+- **Private addresses.** Anybody can write a torrent, and it must not make the
+  app ask things of the router or of a server at home. So a web seed on this
+  machine or in a private network is refused, by its link, by the address its
+  name leads to, and after every redirect. It is allowed only at the host of a
+  local tracker of the same torrent: both links have to name the host in the same
+  way, and that has to be a private address, such as `192.168.1.5`, or a local
+  name, such as `nas.local`. A tracker at an ordinary name does not count, also
+  if that name leads to a private address: then its web seed there is refused.
+  The torrent decides this itself, for it names its trackers. But a tracker is
+  asked anyway, so this leads to no device that the torrent could not reach
+  without it. `WebSeedSettings::allow_local` allows it always, for tests.
+- **Logins** in an address are sent as a header, to that server only and not
+  to one it leads to. `web_seeds` shows addresses without login and query.
+- **Switching them off.** `SessionConfig::web_seeds = None`.
+
+What goes wrong has one of three ends. A web seed that is *dropped* is not
+asked again until the torrent is added anew. One that *rests* is asked again
+after 15 seconds, and after twice as long each further time, up to an hour. In
+both cases others get what it was asked for.
+
+| What the web seed does | What happens |
+|---|---|
+| It sends a bad piece | It rests, then gets one piece at a time until one is good. After the third bad piece it is dropped |
+| 404, or any other refusal | Dropped |
+| Its file has another size | Dropped |
+| It ignores ranges and sends the whole file | Taken where the request happened to be for the whole file. The first time it was for a part, dropped, and the file is not read. So it is good for a torrent that fits into one request, and hardly for any other: a run of pieces begins and ends within files, small ones too |
+| It sends the file compressed | Dropped, since nobody could say which bytes have come |
+| It leads elsewhere more than five times, or to something that is not HTTP | Dropped |
+| It is at a private address | Dropped without a request. If only its name leads there, it rests |
+| 429, 503, any other 5xx, 408 or 425 | It rests, and for as long as `Retry-After` says if that is longer, up to an hour |
+| It sends less than 64 KiB in a minute while somebody else has nothing to do | It rests. Its complete pieces are kept, and what there is of the next one is asked for anew |
+| There is no free connection to its host while somebody else has nothing to do | Others are asked in its place. It does not rest |
+| It cannot be reached, says nothing for 30 seconds (`NetConfig::read_timeout`, or `Timing::request` if that is less), or breaks off | It rests. What has come is kept |
+
 ### How it is built
 
 One task owns a torrent and all that is known about it; there are no locks
@@ -165,7 +271,7 @@ Whatever is slow makes the others wait instead of filling the memory:
 
 | What | Limit |
 |---|---|
-| Connections of a session, of a torrent, and of a torrent with one IP address | 200, 50, and 8 in each direction, counting attempts |
+| Connections of a session, of a torrent, and of a torrent with one IP address | 200, 50, and 8 in each direction, counting attempts. 16 can come in where they replace those we dialled; see below |
 | Connections without a whole handshake | 64, and 8 from one IP address |
 | Bytes of a torrent that wait for the disk | 16 MiB, then nothing new is asked for; twice that, then nothing is read |
 | Bytes of blocks between the disk and one peer | 256 KiB |
@@ -177,6 +283,8 @@ Whatever is slow makes the others wait instead of filling the memory:
 | Addresses from other peers that wait to be dialled | 50 |
 | Addresses without anybody there that one IP address may name, as long as the torrent runs | 50, and 10 more for each at which there was somebody. Then those that wait are forgotten |
 | Addresses banned by a session | 10 000, then the oldest is forgotten |
+| Requests to web seeds at the same time, for a torrent | 4, and 1 to each |
+| Web seeds of a torrent | 32 |
 | Memory for the details of a magnet link | 32 MiB, for the largest there may be |
 | Details given to a peer | four times the whole, for each connection |
 
@@ -208,12 +316,17 @@ The first line, the disk queue, the number of jobs and all times are in
 - Made-up addresses from the DHT and from other peers cost a few attempts and a
   share of the list; see the table. Whoever names many at which nobody is
   stops being heard.
-- A peer that was of no use for 20 seconds makes room if others wait.
+- A peer that was of no use for 20 seconds makes room if others wait, for a
+  place in the torrent or for one of the eight at its IP address.
+- Two peers that dial each other at the same moment keep the connection that the
+  one with the greater id has opened, also when there is no place left in the
+  torrent or at the IP address. Of those that others have opened, one IP address
+  can come to 16 in that way, instead of 8.
 - Whoever asks for a torrent that is not there, or that is paused, gets no
   answer.
 
-Not done yet: web seeds are not joined to a session. Only TCP is spoken,
-connections are not encrypted, and no router is asked to open the port.
+Not done yet: only TCP is spoken, connections are not encrypted, and no router
+is asked to open the port.
 
 ## bencode
 
@@ -539,6 +652,10 @@ control characters, dots and spaces at the end of a name) with `_` and puts a
 rules are the same on every system, so a torrent lands on the same paths
 everywhere. Two files that would land on one path, or a file standing where
 another needs a folder, make the torrent invalid.
+
+Invisible characters that set the direction of writing are dropped. With one
+of them, a program called `photo<U+202E>gpj.exe` looks like `photoexe.jpg` in a
+list of files. The names that the crate gives for showing still have them.
 
 A name that is not UTF-8 keeps every byte on its way to the disk: what is
 plain stays, and the rest (the bytes that are not UTF-8, `%`, and all that

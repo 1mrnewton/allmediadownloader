@@ -8,6 +8,8 @@ use super::error::{Error, PathProblem, Unsupported};
 use super::path::{Name, PathTree, check_part, safe_part};
 use crate::InfoHash;
 use crate::bencode::{self, Dict, Value};
+#[cfg(feature = "webseed")]
+use crate::magnet::percent;
 
 /// Bytes in one piece hash (SHA-1).
 const HASH_LEN: usize = InfoHash::LEN;
@@ -257,6 +259,31 @@ impl Info {
         let mut path = PathBuf::from(safe_part(name));
         if !self.single_file {
             path.extend(file.on_disk());
+        }
+        Some(path)
+    }
+
+    /// The name of the torrent and, if it has several files, the path of file
+    /// `index`, as the bytes that the torrent has. `None` as for
+    /// [`safe_path`](Self::safe_path).
+    #[cfg(feature = "webseed")]
+    pub(crate) fn raw_path(&self, index: usize) -> Option<Vec<Vec<u8>>> {
+        /// In a name that had to be escaped, every `%` begins an escape. In
+        /// the others it is what it is.
+        fn raw(shown: &str, on_disk: Option<&String>) -> Vec<u8> {
+            match on_disk.filter(|name| *name != shown) {
+                Some(escaped) => percent::decode_bytes(escaped, false),
+                None => shown.as_bytes().to_vec(),
+            }
+        }
+
+        let file = self.files.get(index).filter(|file| !file.padding)?;
+        let mut path = vec![raw(&self.name, self.name_escaped.as_ref())];
+        if !self.single_file {
+            path.extend(file.path.iter().enumerate().map(|(at, part)| {
+                let on_disk = file.escaped.as_ref().and_then(|path| path.get(at));
+                raw(part, on_disk)
+            }));
         }
         Some(path)
     }

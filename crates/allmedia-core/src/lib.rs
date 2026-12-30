@@ -290,9 +290,9 @@ pub struct CoreConfig {
     pub max_active: Option<usize>,
     /// Connections per download, instead of [`settings::Values::connections`].
     ///
-    /// The number that counts at the start raises
-    /// [`NetConfig::max_connections_per_host`] in [`CoreConfig::net`] if that
-    /// is less, for one download could not have as many otherwise.
+    /// If it is more than [`NetConfig::max_connections_per_host`] in
+    /// [`CoreConfig::net`], so many go to one server, for one download could
+    /// not have as many otherwise.
     pub connections: Option<usize>,
     /// Bytes per second across all downloads, 0 for no limit. Instead of
     /// [`settings::Values::limit_download`].
@@ -1385,11 +1385,11 @@ impl CoreHandle {
     /// - the speed limit, and how many downloads run at the same time. When
     ///   it becomes less, the ones that run go on and no new one starts,
     /// - the download folder, the connections and the default quality, for
-    ///   downloads that are added or read from now on. But the core opens no
+    ///   downloads that are added or read from now on. The core opens no
     ///   more connections to one server, for all downloads together, than
-    ///   [`NetConfig::max_connections_per_host`] or the connections that were
-    ///   set when it started, whichever is more. So of a number above that a
-    ///   download has all only after the next start,
+    ///   [`NetConfig::max_connections_per_host`] or the connections that are
+    ///   set, whichever is more. That counts for the running ones too: when it
+    ///   becomes less, as their connections end,
     /// - the path of ffmpeg, for every download that starts from now on.
     ///   Nothing starts by itself because of it: one that has failed without
     ///   ffmpeg ([`FailureKind::NeedsFfmpeg`]) can be resumed,

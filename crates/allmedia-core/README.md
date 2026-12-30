@@ -123,10 +123,9 @@ the number of downloads at once, the connections, the download folder, the
 default quality, the question for the quality, the path to ffmpeg, the schedule,
 the categories, the command after a download, and what is about torrents.
 
-One of these does not count in full at once. To one server the core opens at
-most 16 connections for all downloads together, or as many as `connections`
-said when the core started if that is more. A number above that is reached after
-the next start.
+To one server the core opens at most 16 connections for all downloads together,
+or as many as `connections` says if that is more. This follows the setting at
+once; when it becomes less, as the connections that are open end.
 
 Of those for torrents, the upload limit and the seed limits count at once, but
 for a torrent that has seed limits of its own. The upload slots count for a

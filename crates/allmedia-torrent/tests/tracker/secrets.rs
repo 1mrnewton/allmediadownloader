@@ -169,6 +169,13 @@ async fn no_failure_shows_the_path_or_the_query_of_a_link() {
         format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n").into()
     })
     .await;
+    let elsewhere = HttpTracker::start(|target| {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: ftp://t.example{target}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .into()
+    })
+    .await;
     // These two repeat what they were asked.
     let echo = HttpTracker::start(|_| {
         let reason = format!("passkey {QUERY_KEY} of {PATH_KEY} is unknown");
@@ -191,6 +198,7 @@ async fn no_failure_shows_the_path_or_the_query_of_a_link() {
         hangs_up.link(&tail),
         nonsense.link(&tail),
         circle.link(&tail),
+        elsewhere.link(&tail),
         echo.link(&tail),
         udp_echo.link(&tail),
         dead(dead_link("http").await),

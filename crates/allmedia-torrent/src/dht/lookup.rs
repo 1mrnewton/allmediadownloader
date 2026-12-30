@@ -450,30 +450,39 @@ impl Lookup {
         for candidate in &mut self.candidates {
             candidate.named_by_others |= by_others && candidate.contact == contact;
         }
+        if contact.id == self.own || !self.rules.allow(contact.address) {
+            return;
+        }
         // An address may come with several ids, because if only the first
         // one counted, a false id could hide a node. Once it has been asked,
         // its answer settles that.
         let state = if !self.sent_to.contains(&contact.address) {
-            let is_known = self.candidates.iter().any(|other| other.contact == contact);
-            (!is_known).then_some(State::New)
+            if self.candidates.iter().any(|other| other.contact == contact) {
+                return;
+            }
+            State::New
+        } else if self.is_in_flight(contact.address) {
+            // The lookup waits for it, as it may be one of the closest. A
+            // seed has no place in the list until somebody names it. Of
+            // several ids the closest one counts, or a false one that is far
+            // away would end the lookup without its answer. A false one that
+            // is close costs no more than the wait for this one query.
+            if let Some(index) = self.asked(contact.address) {
+                let distance = |id: NodeId| id.distance(&self.target);
+                if distance(self.candidates[index].contact.id) <= distance(contact.id) {
+                    return;
+                }
+                self.candidates.remove(index);
+            }
+            State::Asked
         } else {
-            // A seed that is being asked has no place in the list until
-            // somebody names it. From then on the lookup waits for it, as it
-            // may be one of the closest.
-            let has_place = |other: &Candidate| other.contact.address == contact.address;
-            let is_waited_for = self.is_in_flight(contact.address);
-            (is_waited_for && !self.candidates.iter().any(has_place)).then_some(State::Asked)
+            return;
         };
-        if let Some(state) = state
-            && contact.id != self.own
-            && self.rules.allow(contact.address)
-        {
-            self.insert(Candidate {
-                contact,
-                state,
-                named_by_others: by_others,
-            });
-        }
+        self.insert(Candidate {
+            contact,
+            state,
+            named_by_others: by_others,
+        });
     }
 
     fn is_in_flight(&self, address: SocketAddrV4) -> bool {
@@ -1157,6 +1166,48 @@ mod tests {
         }
         lookup.failed(node(1).address);
         assert_eq!(asks(&mut lookup), addresses([9]));
+    }
+
+    #[test]
+    fn a_false_id_does_not_hide_a_node_that_is_being_asked() {
+        // The first to answer names the closest node, which is a seed that
+        // takes its time, under an id far away. The others name it rightly.
+        let mut lookup = seeded([100, 1]);
+        asks(&mut lookup);
+        let mut far = [0; 20];
+        far[0] = 0xf0;
+        let address = node(1).address;
+        let false_name = Contact {
+            id: NodeId::new(far),
+            address,
+        };
+        let mut first = reply(100, []);
+        first.nodes = Some([false_name].into_iter().chain((2..=8).map(node)).collect());
+        lookup.answered(node(100).address, &first);
+        while let Step::Ask { address, .. } = lookup.step() {
+            let n = address.ip().octets()[2];
+            assert_ne!(n, 1);
+            lookup.answered(address, &reply(n, [1, 9]));
+        }
+        assert_eq!(lookup.step(), Step::Wait);
+        // It has one place, whatever it is called after that.
+        lookup.add(false_name, true);
+        let places = |lookup: &Lookup| {
+            let at = |candidate: &&Candidate| candidate.contact.address == address;
+            lookup.candidates.iter().filter(at).count()
+        };
+        assert_eq!(places(&lookup), 1);
+        let mut failed = lookup.clone();
+        lookup.answered(address, &reply(1, []));
+        assert_eq!(lookup.step(), Step::Done);
+        assert_eq!(lookup.closest()[0], node(1));
+
+        // Nothing is left of it if it does not answer.
+        failed.failed(address);
+        assert_eq!(asks(&mut failed), addresses([9]));
+        failed.answered(node(9).address, &reply(9, []));
+        assert_eq!(failed.step(), Step::Done);
+        assert_eq!(failed.closest(), (2..=9).map(node).collect::<Vec<_>>());
     }
 
     #[test]

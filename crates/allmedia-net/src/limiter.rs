@@ -1,6 +1,6 @@
 //! Connection slots per host, and how the downloads on a host share them.
 //!
-//! A host has a fixed number of slots ([`HostLimiter::max_per_host`]). Who
+//! Every host has the same number of slots ([`HostLimiter::max_per_host`]). Who
 //! gets them is decided here, by turns:
 //!
 //! - A request that belongs to nothing larger (a page fetch, a probe) asks
@@ -35,7 +35,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -60,7 +60,7 @@ const NO_PARTY: u64 = 0;
 /// Cheap to clone; clones share the same limits.
 #[derive(Debug, Clone)]
 pub struct HostLimiter {
-    max_per_host: usize,
+    max_per_host: Arc<AtomicUsize>,
     turn_ms: Arc<AtomicU64>,
     hosts: Arc<Mutex<HashMap<String, Arc<Host>>>>,
 }
@@ -75,14 +75,33 @@ pub struct HostPermit {
 impl HostLimiter {
     pub fn new(max_per_host: usize) -> Self {
         Self {
-            max_per_host: max_per_host.max(1),
+            max_per_host: Arc::new(AtomicUsize::new(max_per_host.max(1))),
             turn_ms: Arc::new(AtomicU64::new(DEFAULT_TURN.as_millis() as u64)),
             hosts: Arc::default(),
         }
     }
 
     pub fn max_per_host(&self) -> usize {
-        self.max_per_host
+        self.max_per_host.load(Ordering::Relaxed)
+    }
+
+    /// Changes the number of slots of every host, for all clones of this
+    /// limiter. At least one.
+    ///
+    /// More of them are given to those who wait at once. Of fewer, no open
+    /// connection is closed for: a host that has too many gives no slot away
+    /// until enough of them have ended, or were given up for another party
+    /// ([`HostLimiter::should_yield`]).
+    pub fn set_max_per_host(&self, max: usize) {
+        self.max_per_host.store(max.max(1), Ordering::Relaxed);
+        // One that is made from here on has the new number. And who asks an
+        // older one for a slot is in its queue by the time it is locked here,
+        // or comes after that and sees the number too.
+        let hosts: Vec<_> = self.hosts().values().cloned().collect();
+        for host in hosts {
+            let granted = host.lock().dispatch(host.cap(), Instant::now());
+            deliver(&host, granted);
+        }
     }
 
     /// Waits until a slot for `url`'s host is free.
@@ -101,7 +120,7 @@ impl HostLimiter {
     pub fn available(&self, url: &Url) -> Result<usize, NetError> {
         let host = self.host_for(url)?;
         let state = host.lock();
-        Ok(host.cap - state.in_use)
+        Ok(host.cap().saturating_sub(state.in_use))
     }
 
     /// Joins `url`'s host as a party: something that will hold several
@@ -166,7 +185,8 @@ impl HostLimiter {
             return false;
         };
         let now = Instant::now();
-        host.lock().should_yield(party, host.cap, self.turn(), now)
+        host.lock()
+            .should_yield(party, host.cap(), self.turn(), now)
     }
 
     /// Connections `party` holds on `url`'s host now.
@@ -183,7 +203,7 @@ impl HostLimiter {
     pub fn share(&self, url: &Url) -> Result<usize, NetError> {
         let host = self.host_for(url)?;
         let state = host.lock();
-        Ok(state.share(host.cap))
+        Ok(state.share(host.cap()))
     }
 
     /// The length of a turn, for hosts with fewer slots than parties: how
@@ -201,19 +221,23 @@ impl HostLimiter {
 
     fn host_for(&self, url: &Url) -> Result<Arc<Host>, NetError> {
         let key = host_key(url)?;
-        // A poisoned lock only means another thread panicked mid-insert; the
-        // map itself is still usable.
-        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(hosts
+        Ok(self
+            .hosts()
             .entry(key)
             .or_insert_with(|| {
                 Arc::new(Host {
-                    cap: self.max_per_host,
+                    cap: self.max_per_host.clone(),
                     turn_ms: self.turn_ms.clone(),
                     state: Mutex::default(),
                 })
             })
             .clone())
+    }
+
+    fn hosts(&self) -> MutexGuard<'_, HashMap<String, Arc<Host>>> {
+        // A poisoned lock only means another thread panicked mid-insert; the
+        // map itself is still usable.
+        self.hosts.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -252,7 +276,7 @@ impl Drop for HostPermit {
             let mut state = self.host.lock();
             let now = Instant::now();
             state.release(self.group, turn_length(&self.host.turn_ms), now);
-            state.dispatch(self.host.cap, now)
+            state.dispatch(self.host.cap(), now)
         };
         deliver(&self.host, granted);
     }
@@ -283,7 +307,7 @@ async fn acquire(host: &Arc<Host>, group: u64) -> HostPermit {
             let mut state = host.lock();
             let now = Instant::now();
             let waiting = state.enqueue(group, now);
-            (state.dispatch(host.cap, now), waiting)
+            (state.dispatch(host.cap(), now), waiting)
         };
         deliver(host, granted);
         let mut waiting = Waiting {
@@ -337,13 +361,18 @@ impl Drop for Waiting<'_> {
 /// One host's slots.
 #[derive(Debug)]
 struct Host {
-    cap: usize,
+    /// The limiter's, see [`HostLimiter::set_max_per_host`].
+    cap: Arc<AtomicUsize>,
     /// The limiter's turn length, see [`HostLimiter::set_turn`].
     turn_ms: Arc<AtomicU64>,
     state: Mutex<State>,
 }
 
 impl Host {
+    fn cap(&self) -> usize {
+        self.cap.load(Ordering::Relaxed)
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // Nothing panics while the lock is held; if it ever does, the
         // counts are still the best we have.
@@ -654,6 +683,48 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(20), party.acquire())
             .await
             .ok()
+    }
+
+    #[tokio::test]
+    async fn the_number_of_slots_can_change_at_any_time() {
+        let limiter = HostLimiter::new(2);
+        let party = join(&limiter);
+        let mut held = take(&party, 2).await;
+        let mut waiting = Vec::new();
+        for _ in 0..3 {
+            let (limiter, id) = (limiter.clone(), party.id);
+            waiting.push(tokio::spawn(async move {
+                limiter.acquire_for(&url(A), id).await.unwrap()
+            }));
+        }
+        while limiter.host_for(&url(A)).unwrap().lock().queue.len() < 3 {
+            tokio::task::yield_now().await;
+        }
+
+        // Through a clone, and at once: nobody asks again.
+        limiter.clone().set_max_per_host(5);
+        for waited in waiting {
+            held.push(waited.await.unwrap());
+        }
+        assert_eq!((party.held(), limiter.max_per_host()), (5, 5));
+
+        // Nothing is taken away, and nothing given until enough came back.
+        limiter.set_max_per_host(3);
+        assert_eq!(party.held(), 5);
+        assert_eq!(limiter.available(&url(A)).unwrap(), 0);
+        assert!(!party.should_yield());
+        for _ in 0..2 {
+            held.pop();
+            assert!(try_acquire(&party).await.is_none());
+        }
+        held.pop();
+        held.extend(take(&party, 1).await);
+        assert_eq!(party.held(), 3);
+
+        // Another party has its share of the new number.
+        let other = join(&limiter);
+        limiter.set_max_per_host(0);
+        assert_eq!((limiter.max_per_host(), other.share()), (1, 1));
     }
 
     /// Takes `n` slots for `party`; all must be free.

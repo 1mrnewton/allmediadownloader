@@ -1,6 +1,6 @@
 use reqwest::header::{HeaderName, REFERER};
 
-use crate::HopHeaders;
+use crate::{HopCookies, HopHeaders};
 
 /// What a request asks of [`Net`](crate::Net) beyond its method, link, headers
 /// and body. The default asks for nothing.
@@ -19,6 +19,8 @@ pub struct SendOptions {
     pub(crate) kind: Kind,
     pub(crate) each_hop: HopHeaders,
     pub(crate) once: bool,
+    pub(crate) no_reconnect: bool,
+    pub(crate) cookies: Option<HopCookies>,
 }
 
 /// What the reply is, which decides about the connection it comes over.
@@ -65,6 +67,18 @@ impl SendOptions {
         self
     }
 
+    /// Keeps the cookies that are set on the way in `cookies`, and sends those
+    /// that are there already, each only to the origin that has set it.
+    ///
+    /// Without this they last for the one request: a redirect that sets one
+    /// gets it back at the next link and nobody sees it afterwards. This is
+    /// for work of several requests, of which a later one goes straight to
+    /// the link where the first one ended.
+    pub fn keep_cookies(mut self, cookies: &HopCookies) -> Self {
+        self.cookies = Some(cookies.clone());
+        self
+    }
+
     /// The request is not repeated, whatever the [`RetryPolicy`] says: the
     /// first failure is returned. For something that is not worth the waits.
     /// Redirects are followed as always.
@@ -72,6 +86,15 @@ impl SendOptions {
     /// [`RetryPolicy`]: crate::RetryPolicy
     pub fn once(mut self) -> Self {
         self.once = true;
+        self
+    }
+
+    /// A request that gets no answer, because the connection to the server or
+    /// the proxy failed, is not repeated: that failure is returned at once.
+    /// For who can do something better meanwhile than wait here. A status that
+    /// is worth another try is repeated as always.
+    pub fn no_reconnect(mut self) -> Self {
+        self.no_reconnect = true;
         self
     }
 

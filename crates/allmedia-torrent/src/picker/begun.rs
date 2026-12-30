@@ -192,6 +192,44 @@ impl Begun {
         Some(self.block(number))
     }
 
+    /// How many blocks in a row are free, from the first free one on.
+    pub(super) fn free_in_a_row(&self) -> usize {
+        let is_free = |state: &&State| matches!(state, State::Free);
+        let ahead = self.blocks[self.first_free..].iter();
+        ahead
+            .skip_while(|state| !is_free(state))
+            .take_while(is_free)
+            .count()
+    }
+
+    /// The same as [`ask_again`](Self::ask_again), for up to `how_many` blocks
+    /// that follow each other.
+    pub(super) fn ask_again_in_a_row(
+        &mut self,
+        peer: PeerKey,
+        most: usize,
+        how_many: usize,
+    ) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        let Some(first) = self.least_asked(peer, most) else {
+            return blocks;
+        };
+        for number in first..self.blocks.len() {
+            let State::Asked(asked) = &mut self.blocks[number] else {
+                break;
+            };
+            if blocks.len() == how_many || asked.count() >= most || asked.has(peer) {
+                break;
+            }
+            asked.add(peer);
+            if asked.count() == MOST_ASKED {
+                self.extendable -= 1;
+            }
+            blocks.push(self.block(number));
+        }
+        blocks
+    }
+
     /// Takes back that `peer` is asked for block `number`.
     pub(super) fn release(&mut self, number: usize, peer: PeerKey) {
         let Some(State::Asked(asked)) = self.blocks.get_mut(number) else {

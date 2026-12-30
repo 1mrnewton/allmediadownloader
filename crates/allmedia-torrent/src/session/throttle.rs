@@ -8,7 +8,7 @@ pub type Taken<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// A speed limit. The session does not keep limits itself; it tells one of
 /// these about every byte that comes from peers, or goes to them, and waits
-/// until it says that there is room for more.
+/// until it says that there is room for more. Web seeds count as peers here.
 ///
 /// One throttle can be shared by several torrents, and by other downloads.
 ///

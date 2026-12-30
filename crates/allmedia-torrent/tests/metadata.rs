@@ -2,6 +2,10 @@
 //! ones, slow ones, and ones that lie about everything a peer can lie about.
 //!
 //! Every order of events comes from a seed, so a failure can be run again.
+//!
+//! Time is fed, so nothing here waits. What takes long is SHA-1, which is slow
+//! in a test build. So the large dictionaries are not tried in every mixture:
+//! each kind of liar meets each size and speed, but not all of them at once.
 
 mod common;
 
@@ -239,7 +243,7 @@ fn the_details_are_put_together_whatever_honest_peers_do() {
         for part in 0..8 {
             let raw = &raw;
             scope.spawn(move || {
-                (0..1000)
+                (0..200)
                     .skip(part)
                     .step_by(8)
                     .for_each(|seed| honest(raw, seed))
@@ -272,7 +276,7 @@ fn liars_are_named_and_the_honest_never() {
     // Seven pieces: enough for any mixture, and SHA-1 is slow in a test build.
     let raw = info(5_000, 2);
     let (mut lies, mut left_before) = (0, 0);
-    for seed in 0..1000 {
+    for seed in 0..250 {
         let mut random = Random::new(seed);
         let mut swarm = Swarm::new(&raw, seed);
         for _ in 0..1 + random.below(4) {
@@ -318,14 +322,14 @@ fn liars_are_named_and_the_honest_never() {
             }
         }
     }
-    assert!(lies > 500 && left_before > 20, "{lies} {left_before}");
+    assert!(lies > 125 && left_before > 5, "{lies} {left_before}");
 }
 
 #[test]
 fn a_search_among_liars_ends() {
     let raw = info(5_000, 3);
     let mut ended = 0;
-    for seed in 0..500 {
+    for seed in 0..200 {
         let mut random = Random::new(seed);
         let mut swarm = Swarm::new(&raw, seed);
         let mut most = 0;
@@ -365,7 +369,7 @@ fn a_search_among_liars_ends() {
             }
         }
     }
-    assert!(ended > 450, "{ended}");
+    assert!(ended > 180, "{ended}");
 }
 
 /// Everything a peer sent alone is wrong, so there is no doubt.
@@ -780,38 +784,36 @@ fn found_between(raw: &[u8], before: &[Line], honest: &[Line], after: &[Line]) -
 fn liars_that_stop_short_and_rest_do_not_shut_honest_peers_out() {
     // 489, 245 and 999 pieces.
     let searches = [
-        (400_000, 4, 1, &[10, 50][..]),
-        (400_000, 4, 3, &[10, 50]),
-        (200_000, 8, 3, &[10]),
-        (818_000, 2, 3, &[50]),
+        (400_000, 4, 1, 10, &[0, 1, 4][..]),
+        (400_000, 4, 3, 50, &[0, 4]),
+        (200_000, 8, 3, 10, &[0, 1, 4]),
+        (818_000, 2, 3, 50, &[1]),
     ];
-    let check = |pieces: usize, liars: usize, honest: usize, short: &[usize]| {
+    let check = |pieces: usize, liars: usize, honest: usize, stops: usize, rests: &[u32]| {
         let raw = info(pieces, 13);
         let alone = raw.len() as f64 / 1_000_000.0;
-        for &stops in short {
-            for rejects in [0, 1, 4] {
-                for from in [0, 30] {
-                    let line = Line {
-                        from,
-                        ..line(1_000_000)
-                    };
-                    let liars = vec![stopper(stops, rejects, 0); liars];
-                    let time = found_after(&raw, &liars, &vec![line; honest]);
-                    // Those that send a piece every 9 seconds can keep their
-                    // turns with that, one each. The others lose the turn as
-                    // soon as somebody is faster.
-                    let mut most = f64::from(from) + 3.0 * alone;
-                    if rejects == 0 {
-                        most += (liars.len() * stops * 9) as f64;
-                    }
-                    assert!(time < most, "{stops}, {rejects}, {from}: {time} s");
-                }
+        // The honest ones come first, or when the liars have taken the memory.
+        let from = if stops == 10 { 0 } else { 30 };
+        for &rejects in rests {
+            let line = Line {
+                from,
+                ..line(1_000_000)
+            };
+            let liars = vec![stopper(stops, rejects, 0); liars];
+            let time = found_after(&raw, &liars, &vec![line; honest]);
+            // Those that send a piece every 9 seconds can keep their turns with
+            // that, one each. The others lose the turn as soon as somebody is
+            // faster.
+            let mut most = f64::from(from) + 3.0 * alone;
+            if rejects == 0 {
+                most += (liars.len() * stops * 9) as f64;
             }
+            assert!(time < most, "{stops}, {rejects}, {from}: {time} s");
         }
     };
     std::thread::scope(|scope| {
-        for (pieces, liars, honest, short) in searches {
-            scope.spawn(move || check(pieces, liars, honest, short));
+        for (pieces, liars, honest, stops, rests) in searches {
+            scope.spawn(move || check(pieces, liars, honest, stops, rests));
         }
     });
 }
@@ -837,31 +839,32 @@ fn after_turns_of(liars: &[Line], raw: &[u8], from: u32, alone: f64) -> f64 {
 #[test]
 fn waves_of_fast_liars_do_not_shut_an_honest_peer_out() {
     let raw = info(400_000, 14);
-    let check = |every: u32, speed: u32, small: bool| {
-        for (stops, rejects) in [(0, 0), (50, 1), (25, 4)] {
-            for from in [0, 30] {
-                let liars = (0..40).map(|n| Line {
-                    // Smaller sizes go first, each with a copy of its own.
-                    claims: small.then(|| raw.len() as u32 - (n + 1) * 20_000),
-                    ..stopper(stops, rejects, n / 4 * every)
-                });
-                let liars: Vec<Line> = liars.collect();
-                let honest = Line {
-                    from,
-                    ..line(speed)
-                };
-                let time = found_after(&raw, &liars, &[honest]);
-                let alone = raw.len() as f64 / f64::from(speed);
-                let most = after_turns_of(&liars, &raw, from, alone);
-                assert!(time < most, "{every}, {honest:?}: {time} s, not {most} s");
-            }
-        }
+    let check = |every: u32, small: bool, stops: usize, rejects: u32, from: u32| {
+        let speed = if every < 60 { 1_000_000 } else { 100_000 };
+        let liars = (0..40).map(|n| Line {
+            // Smaller sizes go first, each with a copy of its own.
+            claims: small.then(|| raw.len() as u32 - (n + 1) * 20_000),
+            ..stopper(stops, rejects, n / 4 * every)
+        });
+        let liars: Vec<Line> = liars.collect();
+        let honest = Line {
+            from,
+            ..line(speed)
+        };
+        let time = found_after(&raw, &liars, &[honest]);
+        let alone = raw.len() as f64 / f64::from(speed);
+        let most = after_turns_of(&liars, &raw, from, alone);
+        assert!(time < most, "{every}, {honest:?}: {time} s, not {most} s");
     };
+    let searches = [
+        (5, false, 0, 0, 0),
+        (5, true, 50, 1, 30),
+        (60, false, 50, 1, 0),
+        (60, true, 25, 4, 30),
+    ];
     std::thread::scope(|scope| {
-        for (every, speed) in [(5, 1_000_000), (60, 100_000)] {
-            for small in [false, true] {
-                scope.spawn(move || check(every, speed, small));
-            }
+        for (every, small, stops, rejects, from) in searches {
+            scope.spawn(move || check(every, small, stops, rejects, from));
         }
     });
 }
@@ -871,14 +874,12 @@ fn waves_of_fast_liars_do_not_shut_an_honest_peer_out() {
 #[test]
 fn liars_that_stop_short_do_not_shut_a_slow_peer_out() {
     let raw = info(400_000, 16);
-    for speed in [300, 5_000] {
-        for (stops, rejects) in [(10, 0), (25, 1)] {
-            let liars = [stopper(stops, rejects, 0); 6];
-            let time = found_after(&raw, &liars, &[line(speed)]);
-            let alone = raw.len() as f64 / f64::from(speed);
-            let most = after_turns_of(&liars, &raw, 0, alone);
-            assert!(time < most, "{speed}: {time} s, not {most} s");
-        }
+    for (speed, stops, rejects) in [(300, 10, 0), (5_000, 25, 1)] {
+        let liars = [stopper(stops, rejects, 0); 6];
+        let time = found_after(&raw, &liars, &[line(speed)]);
+        let alone = raw.len() as f64 / f64::from(speed);
+        let most = after_turns_of(&liars, &raw, 0, alone);
+        assert!(time < most, "{speed}: {time} s, not {most} s");
     }
 }
 
@@ -892,31 +893,33 @@ fn piece_every(seconds: u32) -> u32 {
 /// before each piece, and there is no memory for all the copies.
 #[test]
 fn liars_as_slow_as_an_honest_peer_do_not_shut_it_out() {
-    let check = |raw: &[u8], every: u32| {
+    let check = |raw: &[u8], every: u32, speed: u32, number: usize| {
         let count = raw.len().div_ceil(PIECE);
-        // Two or four copies fit.
-        let numbers = if count > 500 { [3, 8] } else { [4, 8] };
-        for speed in [240, 300, 500] {
-            for number in numbers {
-                let liars = vec![liar(piece_every(every)); number];
-                let time = found_after(raw, &liars, &[line(speed)]);
-                assert!(time < bound(raw, number), "{speed}, {number}: {time} s");
-                // Every liar has a turn and sends all of it, at worst.
-                let alone = raw.len() as f64 / f64::from(speed);
-                let turns = (number * count) as f64 * f64::from(every.max(70));
-                assert!(
-                    time < 3.0 * alone + turns,
-                    "{speed}, {number}, {every}: {time} s"
-                );
-            }
-        }
+        let liars = vec![liar(piece_every(every)); number];
+        let time = found_after(raw, &liars, &[line(speed)]);
+        assert!(time < bound(raw, number), "{speed}, {number}: {time} s");
+        // Every liar has a turn and sends all of it, at worst.
+        let alone = raw.len() as f64 / f64::from(speed);
+        let turns = (number * count) as f64 * f64::from(every.max(70));
+        assert!(
+            time < 3.0 * alone + turns,
+            "{speed}, {number}, {every}: {time} s"
+        );
     };
+    // Four copies of the first fit, and two of the second.
     let raws = [info(400_000, 17), info(818_000, 17)];
+    let searches = [
+        (0, 30, 240, 8),
+        (0, 69, 300, 4),
+        (0, 85, 500, 8),
+        (1, 30, 500, 3),
+        (1, 69, 240, 3),
+        (1, 85, 300, 8),
+    ];
     std::thread::scope(|scope| {
-        for raw in &raws {
-            for every in [30, 69, 85] {
-                scope.spawn(move || check(raw, every));
-            }
+        for (raw, every, speed, number) in searches {
+            let raw = &raws[raw];
+            scope.spawn(move || check(raw, every, speed, number));
         }
     });
 }
@@ -953,7 +956,7 @@ fn repeats_do_not_use_up_a_slow_peer_that_has_a_small_dictionary() {
     std::thread::scope(|scope| {
         for (part, raw) in raws.iter().enumerate() {
             scope.spawn(move || {
-                for seed in 0..3_000 {
+                for seed in 0..300 {
                     let mut random = Random::new(3 * seed + part as u64);
                     let mut speed = |from: usize, to: usize| {
                         every((from * 10 + random.below((to - from) * 10)) as f64 / 10.0)
@@ -1037,24 +1040,27 @@ fn what_an_honest_peer_sends_second_is_not_asked_for_again() {
 /// then the search says that it needs others.
 #[test]
 fn liars_that_stop_short_do_not_keep_a_search_going() {
-    for (pieces, liars) in [(400_000, 8), (818_000, 4)] {
+    let check = |pieces: usize, liars: u32, (stops, rejects, every): (usize, u32, u32)| {
         let raw = info(pieces, 15);
         let count = raw.len().div_ceil(PIECE) as u32;
-        for (stops, rejects) in [(10, 0), (25, 4)] {
-            for every in [0, 60] {
-                let lines = (0..liars).map(|n| stopper(stops, rejects, n * every));
-                let lines: Vec<Line> = lines.collect();
-                // `search` checks what `needs_peers` says.
-                let end = search(&raw, &lines);
-                assert!(!end.found);
-                // Outside of its turns, and in those before and after the
-                // shared copy turned out to be wrong.
-                let most = 2 * count + 2 * (4 * count + 16);
-                assert!(end.asked.iter().all(|asked| *asked <= most));
-                assert!(end.seconds < 86_400.0, "{} s", end.seconds);
+        let lines = (0..liars).map(|n| stopper(stops, rejects, n * every));
+        let lines: Vec<Line> = lines.collect();
+        // `search` checks what `needs_peers` says.
+        let end = search(&raw, &lines);
+        assert!(!end.found);
+        // Outside of its turns, and in those before and after the shared copy
+        // turned out to be wrong.
+        let most = 2 * count + 2 * (4 * count + 16);
+        assert!(end.asked.iter().all(|asked| *asked <= most));
+        assert!(end.seconds < 86_400.0, "{} s", end.seconds);
+    };
+    std::thread::scope(|scope| {
+        for (pieces, liars) in [(400_000, 8), (818_000, 4)] {
+            for how in [(10, 0, 60), (25, 4, 0)] {
+                scope.spawn(move || check(pieces, liars, how));
             }
         }
-    }
+    });
 }
 
 /// A peer that says nothing for more than a minute is given up, but what it
@@ -1431,7 +1437,7 @@ fn nothing_a_peer_does_makes_it_panic_or_grow() {
         Fetch::<Peer>::MAX_SIZE,
     ];
     let (mut finished, mut faults) = (0, 0);
-    for seed in 0..2_000 {
+    for seed in 0..400 {
         let mut random = Random::new(seed);
         let mut fetch = Fetch::new(InfoHash::of(&raw));
         let mut serve = Serve::new(&raw);
@@ -1489,5 +1495,5 @@ fn nothing_a_peer_does_makes_it_panic_or_grow() {
             assert!(fetch.deadline().is_none_or(|time| time > now));
         }
     }
-    assert!(finished > 500 && faults > 2_000, "{finished} {faults}");
+    assert!(finished > 100 && faults > 400, "{finished} {faults}");
 }

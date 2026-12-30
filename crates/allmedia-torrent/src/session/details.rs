@@ -322,6 +322,10 @@ impl Seeker {
             Command::Trackers(answer) => {
                 let _ = answer.send(self.crowd.trackers());
             }
+            #[cfg(feature = "webseed")]
+            Command::WebSeeds(answer) => {
+                let _ = answer.send(self.crowd.web_seeds());
+            }
             Command::Pieces(answer) => {
                 let _ = answer.send(None);
             }
@@ -443,6 +447,8 @@ mod tests {
             up: None,
             announcer: None,
             dht: None,
+            #[cfg(feature = "webseed")]
+            web: None,
         };
         let (to_commands, commands) = mpsc::channel(1);
         let (to_arrivals, arrivals) = mpsc::channel(1);
