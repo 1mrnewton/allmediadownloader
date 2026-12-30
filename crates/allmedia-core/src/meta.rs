@@ -14,7 +14,7 @@ use crate::{
     caught::Caught,
     failure::DiskProblem,
     list::{Item, Member},
-    saved::{FileId, FileMark, HomeId},
+    saved::{FileId, FileMark, HomeId, MadeFolder},
     torrents::record::TorrentMeta,
 };
 
@@ -143,6 +143,10 @@ pub(crate) struct JobMeta {
     /// beside it, its file goes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sort_in: Option<PathBuf>,
+    /// The folders that were made for this job because its category has them,
+    /// the innermost first. They go with it, unless there is something in them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) made_folders: Vec<MadeFolder>,
     /// The user has started it whatever the time is
     /// ([`crate::CoreHandle::start_now`]), and not paused it since.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -224,6 +228,7 @@ impl JobMeta {
             file: field(id, &mut map, "file"),
             found_name: field(id, &mut map, "found_name"),
             sort_in: field(id, &mut map, "sort_in"),
+            made_folders: field(id, &mut map, "made_folders").unwrap_or_default(),
             start_now: field(id, &mut map, "start_now").unwrap_or_default(),
             any_time: field(id, &mut map, "any_time").unwrap_or_default(),
             torrent: field(id, &mut map, "torrent"),
@@ -338,6 +343,7 @@ mod tests {
             file: FileMark::at(here),
             found_name: Some("clip (HD).mp4".into()),
             sort_in: Some("/home/ama/Downloads".into()),
+            made_folders: MadeFolder::of(vec![here.parent().unwrap().into()]),
             start_now: true,
             any_time: true,
             torrent: Some(TorrentMeta {
@@ -358,6 +364,7 @@ mod tests {
             same_as: Some(JobId::new()),
             keep_torrent_file: true,
         };
+        assert_eq!(meta.made_folders.len(), 1);
         assert!(meta.part.is_some() && meta.file.is_some() && meta.home.is_some());
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);

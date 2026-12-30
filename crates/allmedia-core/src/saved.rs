@@ -357,6 +357,58 @@ impl HomeId {
     }
 }
 
+/// A folder that was made for a download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MadeFolder {
+    path: PathBuf,
+    /// Somebody can have put another one in its place.
+    id: FileId,
+}
+
+impl MadeFolder {
+    /// The folders that have to be made for `folder`, the innermost first. The
+    /// download folder and those that it is in are not among them: whoever
+    /// made those, they stay.
+    pub(crate) fn missing(folder: &Path, downloads: &Path) -> Vec<PathBuf> {
+        let is_missing = |path: &&Path| matches!(path.try_exists(), Ok(false));
+        let missing = folder.ancestors().take_while(is_missing);
+        let own = missing.filter(|path| !downloads.starts_with(path));
+        own.map(Path::to_owned).collect()
+    }
+
+    /// These, now that they were made.
+    pub(crate) fn of(made: Vec<PathBuf>) -> Vec<Self> {
+        let id = |path: &Path| std::fs::symlink_metadata(path).ok().map(|m| FileId::of(&m));
+        (made.into_iter())
+            .filter_map(|path| {
+                Some(Self {
+                    id: id(&path)?,
+                    path,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether this one is still at its place.
+    fn is_there(&self) -> bool {
+        std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|found| found.is_dir() && self.id.is(FileId::of(&found)))
+    }
+
+    /// Takes the folders away that have nothing in them, and returns those that
+    /// have.
+    pub(crate) fn remove(made: Vec<Self>) -> Vec<Self> {
+        let mut left = made;
+        left.retain(|folder| folder.is_there() && std::fs::remove_dir(&folder.path).is_err());
+        left
+    }
+
+    /// Whether this is `folder` or one that it is in.
+    pub(crate) fn has(&self, folder: &Path) -> bool {
+        folder.starts_with(&self.path)
+    }
+}
+
 /// The top folder of the disk that `folder` is on, which has no links in it.
 fn top_of_disk(folder: &Path) -> Option<(FileId, PathBuf)> {
     let disk = disk_of(&std::fs::metadata(folder).ok()?);

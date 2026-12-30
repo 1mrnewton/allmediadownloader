@@ -31,7 +31,8 @@ use crate::{
         work_path,
     },
     saved::{
-        FileId, FileMark, Home, HomeId, Kept, Look, OnDisk, Saved, is_other_part, is_own_part,
+        FileId, FileMark, Home, HomeId, Kept, Look, MadeFolder, OnDisk, Saved, is_other_part,
+        is_own_part,
     },
     task::{Ended, Given, Internal, JobTask, Lists},
 };
@@ -545,8 +546,9 @@ impl Actor {
             return None;
         }
         let entry = self.jobs.get(&id)?;
-        let (wanted, given) = match self.reserve_place(entry, names, kept, has_parts) {
-            Ok(found) => found,
+        let reserved = self.reserve_place(entry, names, kept, has_parts);
+        let (wanted, given, made) = match reserved {
+            Ok(reserved) => reserved,
             Err(failure) => {
                 self.finished(id, Err(failure.into())).await;
                 return None;
@@ -558,6 +560,7 @@ impl Actor {
         let name = place.dest.file_name();
         entry.rec.filename = Some(name.unwrap_or_default().to_string_lossy().into_owned());
         entry.note_wanted(&wanted, &place.dest);
+        entry.meta.made_folders.splice(..0, made);
         entry.rec.dest = Some(place.dest.clone());
         entry.replace = place.replace;
         entry.to_release = None;
@@ -629,7 +632,8 @@ impl Actor {
 
     /// Reserves the place the job has already, or its first one, which is
     /// named after the first of `names` that is good for a file. Before it
-    /// stands the place that was wanted.
+    /// stands the place that was wanted, and after it what folders were made
+    /// for the job's category.
     ///
     /// A job whose disk is not connected gets none, whatever is in its place:
     /// see [`DiskProblem::Away`].
@@ -639,7 +643,7 @@ impl Actor {
         names: Vec<String>,
         kept: Option<Kept>,
         has_parts: bool,
-    ) -> Result<(PathBuf, Given), Failure> {
+    ) -> Result<(PathBuf, Given, Vec<MadeFolder>), Failure> {
         let rec = &entry.rec;
         // Before anything is made there.
         let own = rec.dest.as_deref();
@@ -656,8 +660,12 @@ impl Actor {
             let reason = format!("couldn't create {}: {e}", what.display());
             Failure::disk(e.into(), reason)
         };
+        let mut made = Vec::new();
         if let Some(folder) = folder {
+            let downloads = entry.meta.sort_in.as_deref();
+            let missing = downloads.map(|downloads| MadeFolder::missing(folder, downloads));
             std::fs::create_dir_all(folder).map_err(|e| failed(folder, &e))?;
+            made = MadeFolder::of(missing.unwrap_or_default());
         }
         let others = self.dests_of_others(rec.id, entry.replace);
         let mut is_anothers = false;
@@ -698,9 +706,12 @@ impl Actor {
                     is_own: !is_anothers,
                     place,
                 };
-                Ok((wanted, given))
+                Ok((wanted, given, made))
             }
-            Err(e) => Err(failed(&part_path(&wanted), &e)),
+            Err(e) => {
+                MadeFolder::remove(made);
+                Err(failed(&part_path(&wanted), &e))
+            }
         }
     }
 
@@ -973,6 +984,24 @@ impl Actor {
         }
         if is_ours && !is_other_part(made, &part) {
             remove_file_quietly(&part);
+        }
+        self.leave_folders(id).await;
+    }
+
+    /// Takes away the folders that were made for a job that has nothing in them
+    /// any more. The next run makes them again.
+    async fn leave_folders(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let made = std::mem::take(&mut entry.meta.made_folders);
+        if made.is_empty() {
+            return;
+        }
+        let count = made.len();
+        entry.meta.made_folders = MadeFolder::remove(made);
+        if entry.meta.made_folders.len() < count {
+            self.save_meta(id).await;
         }
     }
 

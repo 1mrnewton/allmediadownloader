@@ -32,7 +32,8 @@
 //!    for commands) and, during shutdown, by `check_shutdown()`.
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
 //!    download has started it runs in tasks of its own; stop it through its
-//!    control.
+//!    control. That of a removed job is stopped with `cancel`, which waits
+//!    for no disk.
 //! 6. Once `rec.dest` is set it stays, and no other job may take it. It
 //!    changes only when something that is not the job's turns up there
 //!    before the job's own file is complete (`other_dest`, `reserve_place`
@@ -51,6 +52,8 @@
 //!    until then a file of the right size passes for the job's. A job that
 //!    stops with nothing in it gives the name back (`release`); its partial
 //!    file is then not the job's to touch until the name is reserved again.
+//!    With the name go the folders that were made for the job's category
+//!    (`meta.made_folders`), as they do with a removed job, if they are empty.
 //!    While its folder is not there, or another one is in its place
 //!    (`Entry::is_elsewhere`), everything stays as it is, for the folder may
 //!    come back. No run starts over then (`Entry::waits_for_folder`): it

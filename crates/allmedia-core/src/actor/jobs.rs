@@ -27,7 +27,7 @@ use crate::{
     meta::JobMeta,
     naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
-    saved::{FileMark, Finished, Saved},
+    saved::{FileMark, Finished, MadeFolder, Saved},
     torrents::asked::Adding,
 };
 
@@ -458,6 +458,19 @@ impl Actor {
                     removed.left = Some(file);
                 }
                 Some((_, Finished::Nothing)) | None => {}
+            }
+        }
+        // Those with something in them are left to a job that has its file
+        // there, and go with that.
+        for folder in MadeFolder::remove(entry.meta.made_folders) {
+            let is_in = |e: &&mut Entry| {
+                let dest = e.rec.dest.as_deref().filter(|_| !e.meta.released);
+                dest.is_some_and(|dest| folder.has(dest)) && e.meta.torrent.is_none()
+            };
+            if let Some(heir) = self.jobs.values_mut().find(is_in) {
+                heir.meta.made_folders.push(folder);
+                let heir = heir.rec.id;
+                self.save_meta(heir).await;
             }
         }
         self.save(id, Part::Removal).await;

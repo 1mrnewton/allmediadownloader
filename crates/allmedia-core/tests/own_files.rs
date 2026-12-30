@@ -623,6 +623,135 @@ async fn a_file_in_the_folder_of_its_category_is_known_too() {
     }
 }
 
+/// Every file and folder in the download folder.
+fn all_in(folder: &std::path::Path) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut open = vec![folder.to_owned()];
+    while let Some(next) = open.pop() {
+        for entry in std::fs::read_dir(next).into_iter().flatten().flatten() {
+            all.push(
+                entry
+                    .path()
+                    .strip_prefix(folder)
+                    .unwrap()
+                    .display()
+                    .to_string(),
+            );
+            open.push(entry.path());
+        }
+    }
+    all.sort();
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_of_a_category_goes_with_the_download_it_was_made_for() {
+    let mut s = Setup::new("own-folder", LONG).await;
+    s.cfg.timetable = true;
+    s.restart(&[]).await;
+    let downloads = s.dir.join("downloads");
+    let video = s.path("Video");
+    for name in ["/a.mp4", "/b.mp4"] {
+        s.server.add_file(name, LONG, "\"it\"");
+    }
+
+    // Removed in the middle, or complete, and then after a restart too.
+    for (is_complete, restarts) in [(false, false), (true, false), (true, true)] {
+        hold_back(&s.server);
+        let id = s.add("/a.mp4").await;
+        wait_for(&s.core, id, "some of it", |j| j.downloaded > 0).await;
+        assert!(video.is_dir());
+        if is_complete {
+            let_through(&s.server);
+            s.completes(id).await;
+        }
+        if restarts {
+            s.restart(&[]).await;
+        }
+        s.core.remove(id, true).await.unwrap();
+        wait_until("nothing is left", || all_in(&downloads).is_empty()).await;
+        assert!(downloads.is_dir());
+        let_through(&s.server);
+    }
+
+    // The one it was made for goes first, and then the last one in it.
+    let first = s.add("/a.mp4").await;
+    s.completes(first).await;
+    let second = s.add("/b.mp4").await;
+    s.completes(second).await;
+    s.core.remove(first, true).await.unwrap();
+    assert_eq!(all_in(&downloads), ["Video", "Video/b.mp4"]);
+    s.core.remove(second, true).await.unwrap();
+    assert_eq!(all_in(&downloads), [""; 0]);
+
+    // Something else is in it, or it is another one by now.
+    for is_another in [false, true] {
+        let id = s.add("/a.mp4").await;
+        s.completes(id).await;
+        if is_another {
+            std::fs::remove_dir_all(&video).unwrap();
+            std::fs::create_dir(&video).unwrap();
+        } else {
+            std::fs::write(video.join("mine.txt"), "mine").unwrap();
+        }
+        s.core.remove(id, true).await.unwrap();
+        let left: &[&str] = match is_another {
+            true => &["Video"],
+            false => &["Video", "Video/mine.txt"],
+        };
+        assert_eq!(all_in(&downloads), left);
+        std::fs::remove_dir_all(&video).unwrap();
+    }
+    // It was there before.
+    std::fs::create_dir(&video).unwrap();
+    let id = s.add("/a.mp4").await;
+    s.completes(id).await;
+    s.core.remove(id, true).await.unwrap();
+    assert_eq!(all_in(&downloads), ["Video"]);
+    s.core.shutdown().await.unwrap();
+}
+
+/// Wherever it is stopped: while it is asked what the stream has, or for its
+/// first piece, or in one of the moments between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_stops_before_its_first_piece_leaves_nothing() {
+    let mut s = Setup::new("own-no-piece", SIZE).await;
+    let site = Site::new(|_| unreachable!());
+    s.cfg.extractors = site.registry();
+    s.cfg.timetable = true;
+    s.restart(&[]).await;
+    let stream = hls("one", 720, serve_stream(&s.server, "/hls/", ""));
+    site.set(move |url| page(url, "Sunset", vec![stream.clone()]));
+    let downloads = s.dir.join("downloads");
+    let gates = ["/hls/init.mp4", "/hls/seg0.m4s"].map(|path| s.server.hold(path, 0));
+
+    let begun = |j: &JobView| j.dest.is_some() && j.state == JobState::Downloading;
+    for steps in 0..60 {
+        let id = s.add("/watch/1").await;
+        wait_for(&s.core, id, "its beginning", begun).await;
+        for _ in 0..steps {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        s.core.pause(id).await.unwrap();
+        let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+        assert_eq!(paused.downloaded, 0);
+        assert_eq!(all_in(&downloads), [""; 0], "{steps}");
+        s.core.remove(id, false).await.unwrap();
+    }
+
+    // It is made again for the next try.
+    let id = s.add("/watch/1").await;
+    wait_for(&s.core, id, "its beginning", begun).await;
+    s.core.pause(id).await.unwrap();
+    wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+    assert_eq!(all_in(&downloads), [""; 0]);
+    gates.iter().for_each(|gate| gate.open());
+    s.core.resume(id).await.unwrap();
+    s.completes(id).await;
+    assert_eq!(all_in(&downloads), ["Video", "Video/Sunset.mp4"]);
+    s.core.shutdown().await.unwrap();
+}
+
 /// The same format id is one file today and a stream tomorrow, or the other
 /// way round.
 #[tokio::test(flavor = "multi_thread")]
