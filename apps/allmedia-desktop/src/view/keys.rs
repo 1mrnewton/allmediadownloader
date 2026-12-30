@@ -48,6 +48,9 @@ actions!(
         ChooseQuality,
         OpenRowMenu,
         TogglePauseAll,
+        // The details pane.
+        ToggleDetails,
+        LeaveDetails,
         // The filters.
         FilterAll,
         FilterActive,
@@ -76,17 +79,19 @@ actions!(
 );
 
 /// The parts of the window that keys are bound in: all of it, the link
-/// field, the list, and the buttons of a row in the list.
+/// field, the list, the buttons of a row in the list, and the details pane.
 pub(super) const WINDOW: &str = "MainWindow";
 const LINK_FIELD: &str = "LinkField";
 const LIST: &str = "DownloadList";
 pub(super) const ROW_BUTTONS: &str = "RowButtons";
+pub(super) const DETAILS: &str = "Details";
 
 /// Where a key counts. An open menu or dialog holds the keyboard, and it is
 /// inside the window: a key bound out here would come before it.
 const IN_WINDOW: &str = "MainWindow && !Menu && !Dialog";
 const IN_LINK_FIELD: &str = "LinkField && !Menu && !Dialog";
 const IN_LIST: &str = "DownloadList && !Menu && !Dialog";
+const IN_DETAILS: &str = "Details && !Menu && !Dialog";
 /// The keys that press a button, while no button of a row has the focus.
 const ON_ROW: &str = "DownloadList && !RowButtons && !Menu && !Dialog";
 
@@ -154,6 +159,7 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-v", input::Paste, window),
         KeyBinding::new("secondary-shift-p", TogglePauseAll, window),
         KeyBinding::new("secondary-shift-r", RevealSelected, window),
+        KeyBinding::new("secondary-i", ToggleDetails, window),
         KeyBinding::new("secondary-1", FilterAll, window),
         KeyBinding::new("secondary-2", FilterActive, window),
         KeyBinding::new("secondary-3", FilterPaused, window),
@@ -163,6 +169,8 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-,", OpenSettings, window),
         KeyBinding::new("escape", LeaveLinkField, field),
         KeyBinding::new("down", FocusList, field),
+        // As in the empty link field.
+        KeyBinding::new("escape", LeaveDetails, Some(IN_DETAILS)),
         KeyBinding::new("up", SelectPrevious, list),
         KeyBinding::new("down", SelectNext, list),
         KeyBinding::new("space", ToggleSelected, on_row),
@@ -210,6 +218,7 @@ pub(super) enum TabPlace {
     Banner,
     Nav,
     List,
+    Details,
 }
 
 impl TabPlace {
@@ -263,6 +272,9 @@ impl MainView {
             this.focus_link(window, cx);
             this.input
                 .update(cx, |input, cx| input.paste(paste, window, cx));
+        }))
+        .on_action(cx.listener(|this, _: &ToggleDetails, window, cx| {
+            this.toggle_details(window, cx);
         }))
         .on_action(cx.listener(|this, _: &FilterAll, _, cx| this.set_filter(Filter::All, cx)))
         .on_action(cx.listener(|this, _: &FilterActive, _, cx| this.set_filter(Filter::Active, cx)))
@@ -352,12 +364,16 @@ impl MainView {
                 }))
             })
             .map(|list| {
-                // Return opens what there is to open: the file, or the sheet
-                // of a download that waits.
+                // Return opens what there is to open: the file, the sheet of
+                // a download that waits, or else the details.
                 if allows(Command::Open) {
                     list.on_action(runs::<OpenSelected>(Command::Open, cx))
                 } else if allows(Command::ChooseQuality) {
                     list.on_action(runs::<OpenSelected>(Command::ChooseQuality, cx))
+                } else if !self.selected().is_empty() {
+                    list.on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
+                        this.open_details(cx);
+                    }))
                 } else {
                     list
                 }
@@ -376,7 +392,7 @@ impl MainView {
     }
 
     /// The keyboard goes to the list, if it has a row to be on.
-    fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let order = self.order();
         if let Some(id) = self.selection.land(&order) {
             window.focus(&self.list_focus);

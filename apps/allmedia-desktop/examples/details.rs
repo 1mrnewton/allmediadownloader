@@ -5,8 +5,9 @@
 //! `cargo run -p allmedia-desktop --example details` opens the window. After
 //! `--` come words, so that it can be looked at without a hand on the
 //! keyboard: states from `details/samples.rs`, the tab to show, and keys.
-//! `-- torrent files tab down space` shows the files of a torrent and
-//! presses three keys there. `-- running speed live` goes on for as long as
+//! `-- torrent files tab tab down space` shows the files of a torrent and
+//! presses four keys there: the first Tab goes to the tabs, the second to
+//! the files. `-- running speed live` goes on for as long as
 //! the window is open.
 //!
 //! `ALLMEDIA_THEME=dark` or `light` sets the theme. `ALLMEDIA_WINDOW=min`
@@ -22,6 +23,7 @@ use gpui::{
 
 #[path = "../src/assets.rs"]
 mod assets;
+#[allow(dead_code)]
 #[path = "../src/details/mod.rs"]
 mod details;
 #[path = "../src/fonts.rs"]
@@ -50,7 +52,7 @@ use theme::{
     STATUS_BAR_H, TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TOOLBAR_H, TRAFFIC_LIGHTS, TextExt, Theme,
     ThemeChoice, WINDOW_DEFAULT, WINDOW_MIN, features_ui,
 };
-use ui::{BarFill, BarRange, Motion, Stage, keyboard_root, segment_bar};
+use ui::{BarFill, BarRange, Motion, keyboard_root, segment_bar};
 
 /// Between two keys that were given on the command line.
 const KEY_PAUSE: Duration = Duration::from_millis(120);
@@ -62,7 +64,6 @@ const COMPLETES_AFTER: Duration = Duration::from_millis(1500);
 struct Regions {
     pane: Entity<DetailsPane>,
     shown: bool,
-    stage: Stage,
 }
 
 impl Render for Regions {
@@ -146,23 +147,18 @@ impl Render for Regions {
             .text(TEXT_SM)
             .text_color(t.text_secondary)
             .child("Made-up downloads");
-        div()
-            .flex()
-            .size_full()
-            .child(self.stage.begin())
-            .child(sidebar)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(toolbar)
-                    .child(list)
-                    .when(self.shown, |column| column.child(self.pane.clone()))
-                    .child(status),
-            )
+        div().flex().size_full().child(sidebar).child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(toolbar)
+                .child(list)
+                .when(self.shown, |column| column.child(self.pane.clone()))
+                .child(status),
+        )
     }
 }
 
@@ -184,10 +180,9 @@ impl Owner {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let stage = Stage::default();
         let sample = std::mem::take(&mut asked.sample);
         let pane = cx.new(|cx| {
-            let mut pane = DetailsPane::new(stage.clone(), window, cx);
+            let mut pane = DetailsPane::new(window, cx);
             pane.set(sample.details, cx);
             if let Some(tab) = asked.tab {
                 pane.show_tab(tab, cx);
@@ -211,10 +206,9 @@ impl Owner {
                 Regions {
                     pane: pane.clone(),
                     shown: true,
-                    stage: stage.clone(),
                 }
             }),
-            motion: cx.new(|_| Motion::new(stage)),
+            motion: pane.read(cx).motion(),
             pane,
             font,
             focus,
