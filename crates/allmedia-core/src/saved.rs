@@ -214,13 +214,9 @@ impl Home {
     pub(crate) fn of(dest: &Path) -> Option<Self> {
         let folder = dest.parent()?;
         let found = std::fs::metadata(folder).ok().filter(Metadata::is_dir)?;
-        #[cfg(unix)]
-        let disk = Some(std::os::unix::fs::MetadataExt::dev(&found));
-        #[cfg(not(unix))]
-        let disk = None;
         Some(Self {
             folder: folder.to_owned(),
-            disk,
+            disk: disk_of(&found),
         })
     }
 
@@ -237,6 +233,16 @@ impl Home {
         self.disk = self.disk.map(|disk| !disk);
         self
     }
+}
+
+#[cfg(unix)]
+fn disk_of(found: &Metadata) -> Option<u64> {
+    Some(std::os::unix::fs::MetadataExt::dev(found))
+}
+
+#[cfg(not(unix))]
+fn disk_of(_: &Metadata) -> Option<u64> {
+    None
 }
 
 /// The stored form of [`Saved::Parts`].
