@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use allmedia_core::settings::{AskQuality, Change};
 
-use super::{choosing::open_site, torrents::open_torrents, *};
+use super::{super::banners::Matter, choosing::open_site, torrents::open_torrents, *};
 use crate::{
     clipboard::{Shown, tests::watch_the_one_of_tests},
     theme::{SP_8, SP_16},
@@ -75,8 +75,24 @@ impl Screen<'_> {
         self.cx.run_until_parked();
     }
 
-    fn matter(&mut self) -> Option<super::super::banners::Matter> {
+    fn matter(&mut self) -> Option<Matter> {
         self.read(MainView::matter)
+    }
+
+    fn until_offered(&mut self, first: &Shown) {
+        self.until("the offer", |view| {
+            let offered = view.offered.as_ref();
+            offered.is_some_and(|offered| offered.first == *first)
+        });
+    }
+
+    /// Nothing can be saved to the folder: a matter that comes first.
+    fn block_folder(&mut self, is_blocked: bool) {
+        self.view.update(self.cx, |view, cx| {
+            view.folder_blocked = is_blocked;
+            cx.notify();
+        });
+        self.cx.run_until_parked();
     }
 }
 
@@ -274,13 +290,60 @@ fn it_waits_in_a_window_that_is_not_in_front(cx: &mut TestAppContext) {
     screen.cx.update(|window, _| window.activate_window());
     screen.cx.run_until_parked();
     assert_eq!(reads.get(), before + 1);
-    let is_new = |view: &MainView| {
-        let new = Shown::Link("a.example/b.zip".to_owned());
-        view.offered
-            .as_ref()
-            .is_some_and(|offered| offered.first == new)
-    };
-    screen.until("the new one", is_new);
+    screen.until_offered(&Shown::Link("a.example/b.zip".to_owned()));
+}
+
+#[gpui::test]
+fn a_link_counts_as_offered_when_the_window_was_in_front(cx: &mut TestAppContext) {
+    let (mut screen, _) = open_watching("copied-unseen", cx);
+    let link = |at: usize| format!("https://a.example/{at}.zip");
+    let shown = |at: usize| Shown::Link(format!("a.example/{at}.zip"));
+    // One after the other in a browser that is in front.
+    screen.cx.deactivate_window();
+    for at in [1, 2, 3] {
+        screen.copy(&link(at));
+        screen.look();
+        screen.until_offered(&shown(at));
+    }
+    screen.cx.update(|window, _| window.activate_window());
+    screen.cx.run_until_parked();
+    assert_eq!(screen.copy_and_wait(&link(3)).first, shown(3));
+    // Back for the ones that nobody was asked about.
+    screen.cx.deactivate_window();
+    screen.copy(&link(1));
+    screen.look();
+    screen.until_offered(&shown(1));
+    screen.cx.update(|window, _| window.activate_window());
+    screen.cx.run_until_parked();
+    screen.copy(&link(2));
+    screen.look();
+    screen.until_offered(&shown(2));
+    // All three have been in a window in front now.
+    for at in [1, 3, 2] {
+        assert!(screen.copies_in_vain(&link(at)), "{at}");
+    }
+}
+
+#[gpui::test]
+fn a_link_counts_as_offered_when_its_banner_was_the_one(cx: &mut TestAppContext) {
+    let (mut screen, _) = open_watching("copied-covered", cx);
+    screen.block_folder(true);
+    screen.copy_and_wait("https://a.example/one.zip");
+    assert_eq!(screen.matter(), Some(Matter::Folder));
+    assert!(screen.copies_in_vain("some words"));
+    screen.block_folder(false);
+    assert_eq!(screen.matter(), None);
+    // Nobody has seen it.
+    screen.copy_and_wait("https://a.example/one.zip");
+    assert!(matches!(screen.matter(), Some(Matter::Copied(_))));
+    assert!(screen.copies_in_vain("some words"));
+    assert!(screen.copies_in_vain("https://a.example/one.zip"));
+    // It is seen as soon as what was before it is over.
+    screen.block_folder(true);
+    screen.copy_and_wait("https://a.example/two.zip");
+    screen.block_folder(false);
+    assert!(screen.copies_in_vain("some words"));
+    assert!(screen.copies_in_vain("https://a.example/two.zip"));
 }
 
 #[gpui::test]
