@@ -663,6 +663,37 @@ fn another_clock_from_here_on() {
     assert_eq!(show(&track), ["1000-2000 a", "11000-12000 b"]);
 }
 
+/// Two periods can come from different packagers, so what one does says nothing
+/// about the other.
+#[test]
+fn each_clock_is_found_out_on_its_own() {
+    for kinds in [[false, true], [true, false], [true, true], [false, false]] {
+        for lengths in [[10, 3], [3, 10], [1, 1]] {
+            let clock = Clock::StreamOrPiece { first_picture: 0 };
+            let mut joiner = Joiner::new(clock);
+            let mut wanted = Vec::new();
+            let mut number = 0;
+            for (period, (in_piece, length)) in kinds.into_iter().zip(lengths).enumerate() {
+                if period > 0 {
+                    joiner.set_clock(clock);
+                }
+                for _ in 0..length {
+                    let from = number * LENGTH;
+                    let base = if in_piece { 0 } else { from };
+                    let (start, end) = (time(base + 1000), time(base + 2000));
+                    let piece = format!("WEBVTT\n\n{start} --> {end}\nline {number}\n");
+                    joiner.push_webvtt(&piece, from).unwrap();
+                    wanted.push(format!("{}-{} line {number}", from + 1000, from + 2000));
+                    number += 1;
+                }
+            }
+            let subtitles = joiner.finish();
+            assert_eq!(show(&subtitles.track), wanted, "{kinds:?}, {lengths:?}");
+            assert_eq!(subtitles.left_out, 0);
+        }
+    }
+}
+
 /// A document in a sample need not say what the sample says already.
 #[test]
 fn a_sample_gives_its_times_to_a_document_without() {

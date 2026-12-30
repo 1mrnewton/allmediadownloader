@@ -47,7 +47,8 @@ pub enum Clock {
     /// in a manifest, and both are in use. The cues decide, all together: read
     /// the wrong way, most are not on the screen while their piece is. A few
     /// that are odd, or pieces that begin a little earlier or later than the
-    /// caller was told, change nothing.
+    /// caller was told, change nothing. The pieces behind each
+    /// [`Joiner::set_clock`] are decided about on their own.
     StreamOrPiece {
         /// As in [`Clock::Stream`].
         first_picture: u64,
@@ -77,6 +78,8 @@ pub enum Clock {
 #[derive(Debug)]
 pub struct Joiner {
     clock: Clock,
+    /// How often the clock was changed.
+    changes: usize,
     pub(crate) sink: Sink,
     pieces: usize,
     /// Pieces, and the samples in them: what a cue can be repeated in.
@@ -91,6 +94,8 @@ pub struct Joiner {
 struct Parted {
     place: Place,
     part: usize,
+    /// Which clock it was read with: how often that had been changed.
+    clock: usize,
     /// When the piece begins.
     piece: i64,
     times: (i64, i64),
@@ -138,6 +143,7 @@ impl Joiner {
     pub fn with_limits(clock: Clock, limits: &Limits) -> Self {
         Self {
             clock,
+            changes: 0,
             sink: Sink::new(limits),
             pieces: 0,
             parts: 0,
@@ -152,8 +158,12 @@ impl Joiner {
     /// is another one. What it would have said at the first picture of the
     /// whole stream is what it says at the first picture behind the change,
     /// less the time that has passed until there.
+    ///
+    /// Only for a clock that is another one. With [`Clock::StreamOrPiece`] the
+    /// pieces from here on are looked at without those before.
     pub fn set_clock(&mut self, clock: Clock) {
         self.clock = clock;
+        self.changes += 1;
     }
 
     /// Adds a piece of WebVTT that begins at `start`, in milliseconds from
@@ -300,6 +310,7 @@ impl Joiner {
                     at: source.at,
                 },
                 part: self.parts,
+                clock: self.changes,
                 piece: source.piece,
                 times,
                 in_piece,
@@ -324,32 +335,13 @@ impl Joiner {
         (cues, self.sink.steps)
     }
 
-    /// Finds out whether the times go on from piece to piece.
+    /// Finds out whether the times go on from piece to piece, for each clock
+    /// on its own: two periods can come from different packagers.
     fn settle_clock(&mut self) {
         self.begins.sort_unstable();
         self.begins.dedup();
-        // How far the cues reach out of their pieces, on both sides and all
-        // together, and then how far from the beginning of its piece each
-        // begins. One cue adds about as much to the wrong reading as any
-        // other, so it is the many that decide.
-        let mut stream = (0_u128, 0_u128);
-        let mut in_piece = (0_u128, 0_u128);
-        for cue in &self.parted {
-            let Some(other) = cue.in_piece else {
-                continue;
-            };
-            let piece_end = piece_end(&self.begins, cue.piece);
-            for (sum, (start, end)) in [(&mut stream, cue.times), (&mut in_piece, other)] {
-                let before = (cue.piece - start).max(0).unsigned_abs();
-                let behind = (end - piece_end).max(0).unsigned_abs();
-                sum.0 += u128::from(before) + u128::from(behind);
-                sum.1 += u128::from(start.abs_diff(cue.piece));
-            }
-        }
-        if in_piece < stream {
-            for cue in &mut self.parted {
-                cue.times = cue.in_piece.unwrap_or(cue.times);
-            }
+        for cues in self.parted.chunk_by_mut(|a, b| a.clock == b.clock) {
+            settle(cues, &self.begins);
         }
     }
 
@@ -450,6 +442,33 @@ impl Joiner {
             before_start,
             left_out: self.sink.tally.left_out,
             first_left_out: self.sink.tally.first_left_out,
+        }
+    }
+}
+
+/// Picks one of the two readings for all cues of one clock.
+fn settle(cues: &mut [Parted], begins: &[i64]) {
+    // How far the cues reach out of their pieces, on both sides and all
+    // together, and then how far from the beginning of its piece each begins.
+    // One cue adds about as much to the wrong reading as any other, so it is
+    // the many that decide.
+    let mut stream = (0_u128, 0_u128);
+    let mut in_piece = (0_u128, 0_u128);
+    for cue in &*cues {
+        let Some(other) = cue.in_piece else {
+            continue;
+        };
+        let piece_end = piece_end(begins, cue.piece);
+        for (sum, (start, end)) in [(&mut stream, cue.times), (&mut in_piece, other)] {
+            let before = (cue.piece - start).max(0).unsigned_abs();
+            let behind = (end - piece_end).max(0).unsigned_abs();
+            sum.0 += u128::from(before) + u128::from(behind);
+            sum.1 += u128::from(start.abs_diff(cue.piece));
+        }
+    }
+    if in_piece < stream {
+        for cue in cues {
+            cue.times = cue.in_piece.unwrap_or(cue.times);
         }
     }
 }
