@@ -10,7 +10,7 @@ use allmedia_signed::{Kind, MAX_LEN, PublicKey, verify};
 use tracing::{debug, info, warn};
 
 use crate::{
-    Error, Manifest, Package, System, Version,
+    Error, Manifest, OsVersion, Package, System, Version,
     folder::{Folder, Note, failed, is_intact, remove},
     install::{image, tools::Real},
     link::may_fetch,
@@ -34,13 +34,16 @@ pub struct Config {
     pub keys: Vec<PublicKey>,
     /// Which file of a release is the right one. `None`: none is.
     pub system: Option<System>,
+    /// The version of that system. `None`: unknown, and then a file that needs
+    /// a certain one is not offered.
+    pub os: Option<OsVersion>,
     /// How long the manifest may take from one address, all in all.
     pub timeout: Duration,
 }
 
 impl Config {
-    /// For the system this program was built for. Without a source and
-    /// without keys, so that updates are off.
+    /// For the system this program was built for, in the version it runs on.
+    /// Without a source and without keys, so that updates are off.
     pub fn new(net: Net, folder: impl Into<PathBuf>, version: Version) -> Self {
         Self {
             net,
@@ -49,6 +52,7 @@ impl Config {
             sources: Vec::new(),
             keys: Vec::new(),
             system: System::current(),
+            os: OsVersion::current(),
             timeout: Duration::from_secs(60),
         }
     }
@@ -65,6 +69,7 @@ impl fmt::Debug for Config {
             sources,
             keys,
             system,
+            os,
             timeout,
         } = self;
         let sources: Vec<_> = sources.iter().map(shown).collect();
@@ -75,6 +80,7 @@ impl fmt::Debug for Config {
             .field("sources", &sources)
             .field("keys", keys)
             .field("system", system)
+            .field("os", os)
             .field("timeout", timeout)
             .finish()
     }
@@ -93,8 +99,41 @@ pub enum Check {
     /// There is a newer version, but this one is too old to go to it
     /// directly. People have to install it by hand.
     TooOld(News),
-    /// There is a newer version, but no file for this system.
-    NotForThisSystem(News),
+    /// There is a newer version, but it does not run here, for this reason.
+    NotForThisSystem(News, Unfit),
+}
+
+/// Why a newer version does not run on this system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unfit {
+    /// There is no file for it.
+    NoFile,
+    /// The file is for later versions of the system.
+    NeedsOs {
+        min: OsVersion,
+        /// The version there is. `None` if it can't be told.
+        this: Option<OsVersion>,
+    },
+}
+
+impl fmt::Display for Unfit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoFile => f.write_str("there is no file for this system"),
+            Self::NeedsOs {
+                min,
+                this: Some(this),
+            } => write!(
+                f,
+                "it needs version {min} of the system, and this is {this}"
+            ),
+            Self::NeedsOs { min, this: None } => write!(
+                f,
+                "it needs version {min} of the system, and which one this is can't be told"
+            ),
+        }
+    }
 }
 
 /// What to tell people about a version.
@@ -353,7 +392,8 @@ impl Inner {
         Ok(match kept {
             Some((serial, _)) if serial == newest => {
                 let same = |offered: Release| {
-                    offered.version() == release.version() && offered.package == release.package
+                    offered.version() == release.version()
+                        && offered.package.is_same_file(&release.package)
                 };
                 self.offered_by(kept, newest).is_some_and(same)
             }
@@ -398,10 +438,19 @@ impl Inner {
             date: manifest.date,
             notes: manifest.notes,
         };
-        match package {
-            None => Check::NotForThisSystem(news),
-            Some(_) if manifest.direct_from.is_some_and(|from| *ours < from) => Check::TooOld(news),
-            Some(package) => Check::Available(Release {
+        let Some(package) = package else {
+            return Check::NotForThisSystem(news, Unfit::NoFile);
+        };
+        let this = self.config.os;
+        // First, because it can't be installed by hand here either.
+        if let Some(min) = package.min_os
+            && this.is_none_or(|this| this < min)
+        {
+            return Check::NotForThisSystem(news, Unfit::NeedsOs { min, this });
+        }
+        match manifest.direct_from {
+            Some(from) if *ours < from => Check::TooOld(news),
+            _ => Check::Available(Release {
                 news,
                 package,
                 serial,

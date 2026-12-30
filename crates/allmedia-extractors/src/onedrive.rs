@@ -11,6 +11,7 @@ use crate::{
     folder::{Contents, Folders, MAX_FILES, Root, playlist},
     github::url_with,
     gitlab::probe,
+    names::onedrive as name,
 };
 
 const ID: &str = "onedrive";
@@ -266,14 +267,14 @@ struct Visit<'a> {
 impl Visit<'_> {
     /// Opens the share and returns what it is.
     async fn open(&self) -> Result<Value, ExtractError> {
-        let base = self.cx.patches().str(ID, "api_base", API_BASE);
+        let base = self.cx.patches().str(ID, name::api_base, API_BASE);
         let share = format!("u!{}", self.share);
         self.get(&url_with(ID, base, &["shares", &share, "driveItem"])?)
             .await
     }
 
     fn link(&self, item: &Item, rest: &[&str]) -> Result<Url, ExtractError> {
-        let base = self.cx.patches().str(ID, "api_base", API_BASE);
+        let base = self.cx.patches().str(ID, name::api_base, API_BASE);
         let mut path = vec!["drives", &item.drive, "items", &item.id];
         path.extend(rest);
         url_with(ID, base, &path)
@@ -327,7 +328,10 @@ impl Folders for Visit<'_> {
         Box::pin(async move {
             let mut link = self.link(folder, &["children"])?;
             link.query_pairs_mut()
-                .append_pair("$top", self.cx.patches().str(ID, "page_size", PAGE_SIZE))
+                .append_pair(
+                    "$top",
+                    self.cx.patches().str(ID, name::page_size, PAGE_SIZE),
+                )
                 // Not the names and addresses of the people behind it.
                 .append_pair("$select", "id,name,file,folder,package,remoteItem");
             let mut found = Contents::default();
@@ -392,10 +396,10 @@ fn personal_refusal(error: ExtractError, body: &str) -> ExtractError {
 
 /// The token the site gives any visitor. It names no account.
 async fn visitor_token(cx: &ExtractCx) -> Result<String, ExtractError> {
-    let address = cx.patches().str(ID, "token_url", TOKEN_URL);
+    let address = cx.patches().str(ID, name::token_url, TOKEN_URL);
     let url = Url::parse(address)
         .map_err(|_| ExtractError::parse(ID, format!("bad token link {address}")))?;
-    let app = json!({"appId": cx.patches().str(ID, "app_id", APP_ID)});
+    let app = json!({"appId": cx.patches().str(ID, name::app_id, APP_ID)});
     let reply: Value =
         cx.post_json(ID, &url, &[], &app)
             .await
@@ -448,7 +452,7 @@ async fn business_file(
     token: &str,
 ) -> Result<FileInfo, ExtractError> {
     let origin = page.origin().ascii_serialization();
-    let base = cx.patches().str(ID, "sharepoint_base", &origin);
+    let base = cx.patches().str(ID, name::sharepoint_base, &origin);
     let mut path: Vec<&str> = site.iter().map(String::as_str).collect();
     path.extend(["_layouts", "15", "download.aspx"]);
     let mut link = url_with(ID, base, &path)?;

@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::{InstallError, place};
+use crate::Error;
 
 /// With their full paths, so that `$PATH` has no say. No shell sees any of
 /// this: what is handed over is a list of arguments, whatever is in them.
@@ -53,6 +54,11 @@ pub(crate) trait Tools: fmt::Debug + Send + Sync {
         place::exchange(one, other)
     }
 
+    /// Deletes a file or a folder that an install left over, if it is there.
+    fn remove(&self, path: &Path) -> Result<(), Error> {
+        place::remove(path)
+    }
+
     /// A step is done. A test can end the process here.
     fn reached(&self, _step: Step) {}
 }
@@ -70,6 +76,9 @@ pub(crate) enum Step {
     Detached,
     /// The copy was found right.
     CopyChecked,
+    /// The old app was moved aside and the new one is not at its place yet.
+    /// Only on a disk that can't exchange two names.
+    Between,
     /// The new app is at its place.
     Swapped,
     /// The old one has the name under which it is deleted later.

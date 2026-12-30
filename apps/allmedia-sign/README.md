@@ -12,8 +12,10 @@ the bytes of a signed file in [`allmedia-signed`](../../crates/allmedia-signed/R
 allmedia-sign keygen --out <KEYFILE>
 allmedia-sign public <KEYFILE>
 allmedia-sign manifest --version <VERSION> --date <DAY> --notes <URL> --base <URL>
-              [--direct-from <VERSION>] --<SYSTEM> <FILE>...
+              [--direct-from <VERSION>] [--min-macos <VERSION>]
+              --<SYSTEM> <FILE>...
 allmedia-sign sign --kind <KIND> --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
+              [--strict]
 allmedia-sign verify --public <KEY> <FILE>
 ```
 
@@ -97,11 +99,10 @@ occasions.
    }
    ```
 
-   First the id of the extractor, then the name of the value. Both are in the
-   extractor's source, in `crates/allmedia-extractors/src`: `x.rs` reads this one
-   with `patches.str(ID, "query_id", QUERY_ID)`. Take care with them. A name that
-   no extractor asks for changes nothing, and neither this tool nor the app says
-   so.
+   First the id of the extractor, then the name of the value. All of them are
+   listed in `crates/allmedia-extractors/src/names.rs`, and what a value is for
+   shows where the extractor reads it: `x.rs` has this one in
+   `patches.str(ID, name::query_id, QUERY_ID)`.
 
    The file replaces the one before it as a whole, so keep the values that are
    still needed.
@@ -115,7 +116,16 @@ occasions.
        --key /Volumes/KEYS/allmedia-patches.key patches.json --out patches.signed
    ```
 
-   A payload the app could not read is not signed.
+   A payload the app could not read is not signed. A name that no extractor
+   reads would change nothing, and no app would say so. So the tool warns of it,
+   with the name that comes nearest:
+
+   ```
+   warning: no extractor reads `x.querry_id`, so it changes nothing. The nearest name is `x.query_id`.
+   ```
+
+   The file is signed all the same, as such a value may be for apps of an older
+   version. With `--strict` it is not: the tool ends with 1 and writes nothing.
 3. Check the file as the app will:
 
    ```
@@ -191,6 +201,7 @@ To delete the file is not enough here either.
    allmedia-sign manifest --version 0.2.0 --date 2026-12-25 \
        --notes https://files.example/0.2.0.html \
        --base https://files.example/v0.2.0/ \
+       --min-macos 11.0 \
        --macos-aarch64 dist/AllMedia-0.2.0-arm64.dmg \
        --windows-x86_64 dist/AllMedia-0.2.0-x64.msi > update.json
    ```
@@ -200,6 +211,12 @@ To delete the file is not enough here either.
    folders, are refused: only one of them can be there. Add
    `--direct-from 0.1.5` if older versions than that can't go to this one
    directly.
+
+   `--min-macos` is the lowest macOS that the app runs on, `MIN_MACOS` in
+   `packaging/macos/package.sh`. A Mac below it is not offered the update.
+   Without it every Mac is, and on one that is too old the new app would take the
+   place of the one that works, and not start. There is no such option for the
+   other systems: the app can't tell their versions.
 4. Read `update.json`, then sign it, with a serial number higher than in every
    manifest before:
 

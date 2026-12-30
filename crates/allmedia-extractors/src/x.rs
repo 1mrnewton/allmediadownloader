@@ -11,7 +11,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::{items, streams};
+use crate::{items, names::x as name, streams};
 
 const ID: &str = "x";
 
@@ -197,7 +197,7 @@ impl Extractor for X {
 /// visitor: one request for a guest token, one for the post.
 async fn fetch(cx: &ExtractCx, id: &str) -> Result<Value, ExtractError> {
     let patches = cx.patches();
-    let authorization = format!("Bearer {}", patches.str(ID, "bearer", BEARER));
+    let authorization = format!("Bearer {}", patches.str(ID, name::bearer, BEARER));
     let response = cx
         .post(
             &guest_url(patches)?,
@@ -239,28 +239,34 @@ fn turned_away(error: ExtractError) -> ExtractError {
 
 /// Where to ask for a guest token.
 fn guest_url(patches: &PatchSet) -> Result<Url, ExtractError> {
-    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
-    let path = patches.str(ID, "guest_path", GUEST_PATH);
+    let base = patches
+        .str(ID, name::api_base, API_BASE)
+        .trim_end_matches('/');
+    let path = patches.str(ID, name::guest_path, GUEST_PATH);
     Url::parse(&format!("{base}{path}"))
         .map_err(|_| ExtractError::parse(ID, "the guest token address is not a link"))
 }
 
 /// The query for one post, as the web app sends it.
 fn query_url(patches: &PatchSet, id: &str) -> Result<Url, ExtractError> {
-    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
-    let query_id = patches.str(ID, "query_id", QUERY_ID);
-    let operation = patches.str(ID, "operation", OPERATION);
+    let base = patches
+        .str(ID, name::api_base, API_BASE)
+        .trim_end_matches('/');
+    let query_id = patches.str(ID, name::query_id, QUERY_ID);
+    let operation = patches.str(ID, name::operation, OPERATION);
     let mut url = Url::parse(&format!("{base}/graphql/{query_id}/{operation}"))
         .map_err(|_| ExtractError::parse(ID, "the post query address is not a link"))?;
     url.query_pairs_mut()
         .append_pair(
             "variables",
-            &patches.str(ID, "variables", VARIABLES).replace("{id}", id),
+            &patches
+                .str(ID, name::variables, VARIABLES)
+                .replace("{id}", id),
         )
-        .append_pair("features", patches.str(ID, "features", FEATURES))
+        .append_pair("features", patches.str(ID, name::features, FEATURES))
         .append_pair(
             "fieldToggles",
-            patches.str(ID, "field_toggles", FIELD_TOGGLES),
+            patches.str(ID, name::field_toggles, FIELD_TOGGLES),
         );
     Ok(url)
 }
@@ -495,7 +501,7 @@ fn attachment(post: &Post, item: &Value, n: usize, patches: &PatchSet) -> Option
                 return None;
             }
             url.query_pairs_mut()
-                .append_pair("name", patches.str(ID, "picture_size", PICTURE_SIZE));
+                .append_pair("name", patches.str(ID, name::picture_size, PICTURE_SIZE));
             let (_, page) = numbered("photo");
             Some(Attachment::Picture(Box::new(FileInfo::new(
                 ID, name, url, page,

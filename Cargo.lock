@@ -383,6 +383,7 @@ dependencies = [
 name = "allmedia-sign"
 version = "0.1.0"
 dependencies = [
+ "allmedia-extractors",
  "allmedia-net",
  "allmedia-patches",
  "allmedia-scripts",

@@ -10,7 +10,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::frame::Looks;
+use crate::{frame::Looks, names::tiktok as name};
 
 const ID: &str = "tiktok";
 
@@ -191,14 +191,14 @@ fn from_page(
     cookies: Option<&str>,
     patches: &PatchSet,
 ) -> Result<MediaInfo, ExtractError> {
-    let script_id = patches.str(ID, "state_script_id", STATE_SCRIPT_ID);
+    let script_id = patches.str(ID, name::state_script_id, STATE_SCRIPT_ID);
     let state = html::script_by_id(page, script_id)
         .ok_or_else(|| ExtractError::parse(ID, "no page state on the video page"))?;
     let state: Value = serde_json::from_str(&state)
         .map_err(|e| ExtractError::parse(ID, format!("page state: {e}")))?;
     let detail = state
         .get("__DEFAULT_SCOPE__")
-        .and_then(|s| s.get(patches.str(ID, "detail_key", DETAIL_KEY)))
+        .and_then(|s| s.get(patches.str(ID, name::detail_key, DETAIL_KEY)))
         .ok_or_else(|| ExtractError::parse(ID, "no video detail in the page state"))?;
     match number(&detail["statusCode"]) {
         Some(0) | None => {}
@@ -251,7 +251,7 @@ fn from_page(
         .collect();
     info.http_headers.insert(
         "Referer".into(),
-        patches.str(ID, "referer", REFERER).to_owned(),
+        patches.str(ID, name::referer, REFERER).to_owned(),
     );
     if let Some(cookies) = cookies {
         info.http_headers
