@@ -90,6 +90,35 @@ fn times() {
             &["1000-2000 a", "2000-3000 b", "3000-4000 c", "4000-5000 d"],
             0,
         ),
+        (
+            "words in no cue count once until the next",
+            "<div>? begin='1s' end='2s'><span>a</span> b</p><p begin='2s' end='3s'>b</p>c\
+             <x:p begin='3s' end='4s'>c</x:p></div><x:y>d</x:y>",
+            &["2000-3000 b", "3000-4000 c"],
+            3,
+        ),
+        (
+            "a cue that only has words in an element of somebody else's",
+            "<p begin='1s' end='2s'><x:y>a</x:y></p><p begin='2s' end='3s'>b<x:y>c</x:y></p>\
+             <p begin='3s' end='4s'><metadata><title>c</title></metadata></p>\
+             <p begin='4s' end='5s'></p>",
+            &["2000-3000 b"],
+            1,
+        ),
+        (
+            "names that are damaged",
+            "<div><metadata><title>x</title></metadat><qdiv begin='10s'>\
+             <p begin='1s' end='2s'>a<b>b</b></p></div><p begin='20s' end='21s'>c</p>",
+            &["11000-12000 ab", "20000-21000 c"],
+            0,
+        ),
+        (
+            "metadata without an end",
+            "<div><metadata><title>x</title><p begin='1s' end='2s'>a</p></div>\
+             <p begin='2s' end='3s'>b</p>",
+            &["2000-3000 b"],
+            1,
+        ),
     ];
     for (name, text, cues, left_out) in cases {
         check(&[(name, &body(text), cues, *left_out)], read_ttml);
@@ -249,7 +278,8 @@ fn one_broken_end_tag_of_a_hundred() {
 }
 
 /// One byte of a cue's own markup is replaced, at every place and by all kinds
-/// of signs. The other cues are not touched by it.
+/// of signs. The other cues are not touched by it, and the cue itself is there or
+/// counted.
 #[test]
 fn a_damaged_byte_anywhere_in_a_cue() {
     const DAMAGED: usize = 4;
@@ -282,6 +312,7 @@ fn a_damaged_byte_anywhere_in_a_cue() {
             "</p>",
         ),
     ] {
+        let is_in_spans = pattern.contains("<span begin");
         let written: Vec<String> = (0..10)
             .map(|number| {
                 pattern
@@ -296,17 +327,31 @@ fn a_damaged_byte_anywhere_in_a_cue() {
         let whole = read(&written);
         assert_eq!((whole.track.cues.len(), whole.left_out), (10, 0));
         let mut others = whole.track.cues;
-        others.remove(DAMAGED);
+        let own = others.remove(DAMAGED);
 
         let cue = &written[DAMAGED];
-        for at in 0..cue.len() {
+        for at in 0..cue.trim_end().len() {
             for damage in ["\u{fffd}", "", "x", " ", "<", ">", "/", "'", "&", "0"] {
                 let mut written = written.clone();
                 written[DAMAGED] = format!("{}{damage}{}", &cue[..at], &cue[at + 1..]);
                 let what = &written[DAMAGED];
-                let mut rest = read(&written).track.cues;
+                let mut damaged = read(&written);
+                let mut rest = std::mem::take(&mut damaged.track.cues);
                 rest.retain(|cue| others.contains(cue));
                 assert_eq!(rest, others, "{what}");
+                let left = read(&written).track.cues;
+                let left = left.iter().find(|cue| !others.contains(cue));
+                // It is there, perhaps with other words, or it is counted.
+                // What is left of a tag can be words of a paragraph that has
+                // no time of its own, which then counts as well.
+                let wanted = usize::from(left.is_none());
+                let most = wanted + usize::from(is_in_spans);
+                assert!((wanted..=most).contains(&damaged.left_out), "{what}");
+                // A byte that is no UTF-8 is known for one, so it does not
+                // lead to a wrong time.
+                if let Some(left) = left.filter(|_| damage == "\u{fffd}") {
+                    assert_eq!((left.start, left.end), (own.start, own.end), "{what}");
+                }
             }
         }
     }

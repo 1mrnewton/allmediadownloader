@@ -33,6 +33,8 @@ pub(crate) fn read(text: &str, within: Within, sink: &mut Sink) -> Result<(), Er
         open: Vec::new(),
         cues: Vec::new(),
         prefix: "",
+        in_stray_words: false,
+        has_aside_words: false,
         line: 1,
         sink,
     };
@@ -144,6 +146,9 @@ struct Cue {
     length: usize,
     /// Whether the last character was a space that stands for many.
     after_space: bool,
+    /// Whether it had words that could not be told from markup, or from words
+    /// that are not for the screen.
+    has_lost_words: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -192,6 +197,10 @@ struct Reader<'a, 's> {
     cues: Vec<Cue>,
     /// What stands in front of the names that are TTML's.
     prefix: &'a str,
+    /// Whether words in no cue were counted since the last paragraph.
+    in_stray_words: bool,
+    /// Whether the last element that is not for the screen had words.
+    has_aside_words: bool,
     line: usize,
     sink: &'s mut Sink,
 }
@@ -249,6 +258,11 @@ impl<'a> Reader<'a, '_> {
             (Kind::Foreign, Kind::Known | Kind::Unknown) if !self.cues.is_empty() => Kind::Foreign,
             (_, kind) => kind,
         };
+        if tag.is_broken
+            && let Some(cue) = self.cues.last_mut()
+        {
+            cue.has_lost_words = true;
+        }
         if name == "br" {
             if let Some(cue) = self.cues.last_mut().filter(|_| parent_kind.is_shown()) {
                 cue.text.push('\n', &Look::default());
@@ -256,11 +270,17 @@ impl<'a> Reader<'a, '_> {
             // Nothing is ever in it, so a missing end tag does no harm.
             return Ok(());
         }
+        if kind == Kind::Aside && parent_kind != Kind::Aside {
+            self.has_aside_words = false;
+        }
         // A paragraph has none inside it, so the end of the last is missing.
         if kind == Kind::Paragraph
             && let Some(last) = self.open.iter().position(|open| open.kind == kind)
         {
             self.close_to(last)?;
+        }
+        if kind == Kind::Paragraph {
+            self.in_stray_words = false;
         }
 
         let wanted = self.wanted(tag);
@@ -307,11 +327,13 @@ impl<'a> Reader<'a, '_> {
                 at,
                 begin: element.begin,
                 end: element.end,
-                is_damaged: element.is_damaged,
+                // The stray byte may have been in the name of a time.
+                is_damaged: element.is_damaged || tag.has_stray_byte(),
                 is_timed: wanted.end.or(wanted.duration).is_some(),
                 text: TextBuilder::default(),
                 length: 0,
                 after_space: false,
+                has_lost_words: tag.is_broken,
             });
         }
         self.open.push(element);
@@ -395,6 +417,9 @@ impl<'a> Reader<'a, '_> {
         if let Some(index) = index {
             self.close_to(index)?;
         }
+        if local(name) == "p" {
+            self.in_stray_words = false;
+        }
         Ok(())
     }
 
@@ -405,6 +430,16 @@ impl<'a> Reader<'a, '_> {
                 break;
             };
             self.pass(&element);
+            // Its own end is missing, so it is not known where the words for
+            // the screen went on.
+            let is_outermost = self.open.last().is_none_or(|open| open.kind != Kind::Aside);
+            if element.kind == Kind::Aside
+                && is_outermost
+                && self.open.len() > index
+                && self.has_aside_words
+            {
+                self.lose_words();
+            }
             if element.has_cue
                 && let Some(cue) = self.cues.pop()
             {
@@ -417,6 +452,9 @@ impl<'a> Reader<'a, '_> {
     fn finish(&mut self, cue: Cue) -> Result<(), Error> {
         let text = cue.text.finish();
         if text.is_empty() {
+            if cue.has_lost_words {
+                self.leave_out(cue.at);
+            }
             return Ok(());
         }
         let millis = |time: Micros| time.saturating_add(500) / 1000;
@@ -426,10 +464,34 @@ impl<'a> Reader<'a, '_> {
             Within::Sample(_) => (start, true),
         };
         if cue.is_damaged || !is_known {
-            self.sink.leave_out(cue.at);
+            self.leave_out(cue.at);
             return Ok(());
         }
         self.sink.add(Found { start, end, text }, cue.at)
+    }
+
+    /// Counts a cue that has ended. What was lost inside of it is then no loss
+    /// of the paragraph around it as well.
+    fn leave_out(&mut self, at: At) {
+        self.sink.leave_out(at);
+        if let Some(around) = self.cues.last_mut() {
+            around.has_lost_words = false;
+        }
+    }
+
+    /// Words that are not on the screen, though they may have been meant to be.
+    /// The cue they are in counts as left out if it has no others. In no cue
+    /// they are what is left of one, and count once.
+    fn lose_words(&mut self) {
+        if let Some(cue) = self.cues.last_mut() {
+            cue.has_lost_words = true;
+            return;
+        }
+        let around = self.open.get(1).map(|open| local(open.name));
+        if !self.in_stray_words && around.is_some_and(|name| name != "head") {
+            self.in_stray_words = true;
+            self.sink.leave_out(self.at());
+        }
     }
 
     fn words(&mut self, words: &str, has_entities: bool) -> Result<(), Error> {
@@ -438,6 +500,17 @@ impl<'a> Reader<'a, '_> {
         };
         let kind = element.kind;
         let Some(cue) = self.cues.last_mut().filter(|_| kind.is_shown()) else {
+            // What a damaged tag leaves between two cues is no word.
+            let is_word = |c: char| !c.is_whitespace() && !matches!(c, '<' | '>' | '\u{fffd}');
+            let word = words.find(is_word);
+            self.sink.step(word.unwrap_or(words.len()));
+            if word.is_some() {
+                if kind == Kind::Aside {
+                    self.has_aside_words = true;
+                } else {
+                    self.lose_words();
+                }
+            }
             return Ok(());
         };
         cue.length += words.len();

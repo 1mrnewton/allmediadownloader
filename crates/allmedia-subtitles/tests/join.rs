@@ -734,6 +734,46 @@ fn a_stray_byte_in_a_document() {
     assert_eq!(letter.text.words(), "\u{fffd}ine 40.");
 }
 
+/// The same at every byte of one cue of a hundred. The others are all there,
+/// and the cue itself is there at its time or counted.
+#[test]
+fn a_stray_byte_anywhere_in_a_cue() {
+    const DAMAGED: usize = 40;
+    let init = Mp4Track::read(&mp4::init(b"stpp", 1000)).unwrap();
+    let mut text = "<tt><body><div>".to_owned();
+    let mut damaged = 0..0;
+    for number in 0..100 {
+        let from = text.len();
+        text += &format!(
+            "<p begin='{number}s' end='{}s'><span>line</span> {number}</p>",
+            number + 1
+        );
+        if number == DAMAGED {
+            damaged = from..text.len();
+        }
+    }
+    let bytes = (text + "</div></body></tt>").into_bytes();
+    for at in damaged {
+        let mut bytes = bytes.clone();
+        bytes[at] = 0xe9;
+        let mut joiner = Joiner::new(Clock::Stream { first_picture: 0 });
+        let piece = mp4::piece(0, &[(100_000, bytes)]);
+        joiner.push_mp4(&init, &piece, 0).unwrap();
+        let mut subtitles = joiner.finish();
+        let cues = &mut subtitles.track.cues;
+        assert_eq!(cues.len() + subtitles.left_out, 100, "{at}");
+        if subtitles.left_out == 0 {
+            let own = cues.remove(DAMAGED);
+            assert_eq!((own.start, own.end), (40_000, 41_000), "{at}");
+        }
+        let others = (0..100).filter(|number| *number != DAMAGED);
+        for (cue, number) in cues.iter().zip(others) {
+            assert_eq!(cue.start, number as u64 * 1000, "{at}");
+            assert_eq!(cue.text.words(), format!("line {number}"), "{at}");
+        }
+    }
+}
+
 #[test]
 fn an_error_says_which_piece_and_where() {
     let limits = Limits {

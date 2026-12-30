@@ -153,9 +153,15 @@ This is every refusal:
 
 A cue is left out and counted when its times cannot be read or are in the
 wrong order, when a tag with its times is broken, when it is cut off, and in a
-TTML file when nothing says when it ends. Words in a WebVTT file that belong
-to no cue count too, and so does a sample that is not where the piece says it
-is.
+TTML file when nothing says when it ends. Words in a WebVTT or TTML file that
+belong to no cue count too, once until the next cue, and so does a sample that
+is not where the piece says it is.
+
+A cue that has lost only some of its words is kept with the others, and not
+counted. In TTML that happens to words inside a broken tag, or in an element
+with another prefix than the document's own. An element with the right prefix
+and a name that TTML does not have is taken for a damaged one, and its words are
+read.
 
 ## Limits
 

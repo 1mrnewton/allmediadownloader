@@ -39,6 +39,22 @@ impl<'a> Tag<'a> {
             rest: self.attributes,
         }
     }
+
+    /// Whether a byte that was no UTF-8 is in it, outside of the values.
+    pub(crate) fn has_stray_byte(&self) -> bool {
+        let mut quote = None;
+        self.name
+            .chars()
+            .chain(self.attributes.chars())
+            .any(|character| {
+                match quote {
+                    None if matches!(character, '"' | '\'') => quote = Some(character),
+                    Some(open) if character == open => quote = None,
+                    _ => {}
+                }
+                quote.is_none() && character == char::REPLACEMENT_CHARACTER
+            })
+    }
 }
 
 /// The attributes of a tag: names as written, and values with their entities.
