@@ -307,7 +307,13 @@ impl Run<'_, '_> {
             // The last run was cut off just before it tidied up.
             Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
             // Also what was out of reach last time: its folder may be back.
-            Some(job) if same && job.state.can_resume() && failure::may_have_some(&job) => {
+            // And a torrent that has downloaded nothing yet: its files have
+            // their names from the start.
+            Some(job)
+                if same
+                    && job.state.can_resume()
+                    && (failure::may_have_some(&job) || has_files(&job)) =>
+            {
                 self.session.core.resume(job.id).await?;
                 let saved = Some(failure::saved(&job)).filter(|bytes| *bytes > 0);
                 self.had_data = saved.is_some();
@@ -329,7 +335,7 @@ impl Run<'_, '_> {
                         ));
                     }
                     // Takes the partial file along, so its name is free.
-                    self.session.core.remove(job.id, false).await?;
+                    self.session.remove(&job).await?;
                 }
                 if let Err(e) = self.record.save_note(OPTIONS, &self.options) {
                     return Ok(End::Nothing(Err(e)));
@@ -437,6 +443,9 @@ impl Run<'_, '_> {
                 "Paused at {}. Run the same command again to resume.",
                 of_total(&job)
             )),
+            None if has_files(&job) => self.session.say(
+                "Stopped before anything was downloaded. Run the same command again to go on.",
+            ),
             _ => self
                 .session
                 .say("Stopped. Nothing could be kept, so the next run starts over."),
@@ -456,7 +465,7 @@ impl Run<'_, '_> {
                 self.session
                     .say(format_args!("Saved {} ({size})", placed.path.display()));
                 if job.details.torrent.is_some() {
-                    self.session.forget(job.id).await;
+                    self.session.forget(job).await;
                     return End::Nothing(Ok(()));
                 }
                 if let Some(note) = placed.note() {
@@ -466,7 +475,7 @@ impl Run<'_, '_> {
                     self.session.say(remark);
                 }
                 // The database is deleted next; this is for when it can't be.
-                self.session.forget(job.id).await;
+                self.session.forget(job).await;
                 End::Nothing(Ok(()))
             }
             // The record stays, so the same command (with `--force`, say)
@@ -486,7 +495,7 @@ impl Run<'_, '_> {
         // Nothing to continue, so nothing to keep. After Ctrl-C the core has
         // stopped and can't take the partial file away; then the record that
         // names it stays too.
-        let keep = failed.keep || !self.session.forget(job.id).await;
+        let keep = failed.keep || !self.session.forget(job).await;
         let mut stop = failed.stop;
         if job.details.failure == Some(FailureKind::NeedsFfmpeg) {
             let failed = &job.details.format_ids;
@@ -611,6 +620,11 @@ pub(crate) fn is_finished(job: &JobView) -> bool {
     let is_torrent = job.details.torrent.is_some();
     let is_there = |dest: &PathBuf| dest.is_file() || is_torrent && dest.is_dir();
     job.state == JobState::Completed && job.dest.as_ref().is_some_and(is_there)
+}
+
+/// Whether it is a torrent that knows its files, and may have made them.
+fn has_files(job: &JobView) -> bool {
+    job.details.torrent.is_some() && job.dest.is_some()
 }
 
 pub(crate) fn of_total(job: &JobView) -> String {

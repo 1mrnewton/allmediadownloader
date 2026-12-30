@@ -640,7 +640,7 @@ impl<'a, 'f> Several<'a, 'f> {
             // After Ctrl-C the core has stopped and can't take the partial
             // files away; then the record that names them stays too.
             for row in &rows {
-                is_useless &= self.session.forget(row.job.id).await;
+                is_useless &= self.session.forget(&row.job).await;
             }
         } else if rows.iter().any(|row| row.job.state != JobState::Completed) {
             // Only a core that has stopped tells whether the progress is

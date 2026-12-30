@@ -35,6 +35,11 @@ impl Torrent {
             ("two.bin", 200 * KIB + 7),
             ("more/three.bin", 250 * KIB + 3),
         ];
+        Self::of(tracker, files)
+    }
+
+    /// The same folder with these files.
+    fn of<const FILES: usize>(tracker: &str, files: [(&str, usize); FILES]) -> Self {
         let contents = files.map(|(_, length)| allmedia_testkit::body_salted(length, length));
         let hashes = contents.concat();
         let hashes = hashes.chunks(PIECE).map(InfoHash::of);
@@ -465,6 +470,51 @@ async fn a_torrent_that_nobody_has_says_so() {
     tracker.names(&seeder);
     let ran = run(&sandbox, &["get", &file]).ok();
     assert_saved_all(&sandbox, &torrent, &ran);
+    seeder.stop().await;
+}
+
+/// A file that is to be empty is made at once, and complete with that. It is
+/// not in the way of the next run either.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_file_does_not_send_the_next_run_elsewhere() {
+    let sandbox = Sandbox::new("torrent-empty-file");
+    let tracker = Tracker::new().await;
+    let files = [("one.bin", 3 * PIECE + 1), ("more/empty.txt", 0)];
+    let torrent = Torrent::of(&tracker.link, files);
+    let content = torrent.metainfo.to_bytes();
+    let page = Page::new("/get/7", "application/x-bittorrent", content);
+    let link = format!("{}/get/7", serve_pages(vec![page]).await);
+    let args = ["get", &link];
+    let out = sandbox.path("out");
+    // Nobody has it yet.
+    for run in 1..=4 {
+        let mut args = args.to_vec();
+        match run {
+            // The folder was deleted meanwhile.
+            3 => std::fs::remove_dir_all(&out).unwrap(),
+            // Another way to ask for it, with which it begins anew.
+            4 => args.extend(["-H", "X-Way: another"]),
+            _ => {}
+        }
+        let (child, said) = watched(&sandbox, &args);
+        until("the peers", || said().contains("  0 peers\n")).await;
+        until("the empty file", || torrent.is_in(&out, 1)).await;
+        interrupt(&child);
+        assert_eq!(finish(child).code, Some(130));
+        let end = "Stopped before anything was downloaded. Run the same command again to go on.\n";
+        assert!(said().ends_with(end), "{}", said());
+    }
+
+    let seeder = Seeder::new(&sandbox, &torrent, &[0, 1]).await;
+    tracker.names(&seeder);
+    let ran = run(&sandbox, &args).ok();
+    assert!((0..2).all(|at| torrent.is_in(&out, at)), "{}", ran.err);
+    assert_eq!(
+        sandbox.files("out"),
+        ["Album/more/empty.txt", "Album/one.bin"]
+    );
+    assert_eq!(sandbox.files("data"), [""; 0]);
     seeder.stop().await;
 }
 
