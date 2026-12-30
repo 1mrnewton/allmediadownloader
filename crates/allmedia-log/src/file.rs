@@ -75,7 +75,7 @@ impl CappedFile {
         if let Some(folder) = self.path.parent() {
             // Only the log's own folder. If more is missing, the data folder
             // is gone, and making an empty one would hide that.
-            let _ = folder_for_owner_only().create(folder);
+            let _ = make_one_folder(folder);
         }
         append_to(&self.path)
     }
@@ -139,13 +139,13 @@ pub(crate) fn for_owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
     options
 }
 
-/// Makes a folder that nobody but its owner can open. On Windows it has the
-/// rights of the one it is in.
-pub(crate) fn folder_for_owner_only() -> DirBuilder {
-    let mut builder = DirBuilder::new();
+/// Makes a folder in one that is there. Nobody but its owner can open it. On
+/// Windows it has the rights of the one it is in.
+pub(crate) fn make_one_folder(folder: &Path) -> io::Result<()> {
+    let builder = &mut DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    builder.create(folder)
 }
 
 /// Makes `folder` for its owner only, if there is none. The folders above it
@@ -155,7 +155,7 @@ pub(crate) fn make_folder(folder: &Path) -> io::Result<()> {
     if let Some(above) = folder.parent() {
         fs::create_dir_all(above)?;
     }
-    match folder_for_owner_only().create(folder) {
+    match make_one_folder(folder) {
         Err(_) if folder.is_dir() => Ok(()),
         made => made,
     }

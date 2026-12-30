@@ -44,7 +44,7 @@ use std::{
 pub use report::{Report, unseen};
 
 use crate::{
-    file::{folder_for_owner_only, for_owner_only, make_folder, newest_lines},
+    file::{for_owner_only, make_folder, make_one_folder, newest_lines},
     line::{cut, one_line},
 };
 use marker::Marker;
@@ -198,7 +198,7 @@ impl Run {
             // Somebody cleaned up while the app was running. Only this folder
             // is ours to make: the one it is in may be on a disk that was
             // taken out. Another thread may have made it a moment ago.
-            let _ = folder_for_owner_only().create(&self.folder);
+            let _ = make_one_folder(&self.folder);
             options.open(&path)
         })?;
         if let Err(e) = file.write_all(start.as_bytes()) {

@@ -32,9 +32,9 @@ impl Endpoint {
         if let Some(above) = data.parent() {
             fs::create_dir_all(above)?;
         }
-        let mut builder = DirBuilder::new();
+        let builder = &mut DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
         match builder.create(data) {
             Err(_) if data.is_dir() => Ok(()),
             made => made,
