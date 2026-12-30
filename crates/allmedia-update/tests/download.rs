@@ -89,6 +89,31 @@ async fn a_release_is_downloaded_once_and_found_after_a_restart() {
     assert_eq!(site.folder.names(), ["manifest.signed", "seen.json"]);
 }
 
+/// Whatever the umask of the process is: these rights are asked for, and a
+/// umask can only take away.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_is_written_is_for_the_user_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let site = Site::new("private", LEN).await;
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let all = || {
+        assert_eq!(mode(&site.folder.0), 0o700);
+        let entries = fs::read_dir(&site.folder.0).unwrap();
+        let paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+        for path in &paths {
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+        }
+        paths.len()
+    };
+    // The manifest, the note, two locks and a part.
+    cut_off(&site).await;
+    assert_eq!(all(), 5);
+    site.download().await.unwrap();
+    assert_eq!(all(), 5);
+}
+
 #[tokio::test]
 async fn a_download_that_was_cut_off_goes_on() {
     let site = Site::new("cut", LEN).await;

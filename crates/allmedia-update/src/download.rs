@@ -15,7 +15,7 @@ use tracing::{debug, info};
 
 use crate::{
     Error, Package, Ready, Release, Updates,
-    folder::{Folder, Hold, failed, remove},
+    folder::{Folder, Hold, failed, for_owner_only, remove},
     link::may_fetch,
     sha256::Hasher,
     updates::Inner,
@@ -273,7 +273,7 @@ impl PartFile {
         options.create(true).truncate(false).read(true).write(true);
         let mut part = Self {
             path: path.to_owned(),
-            file: options.open(path)?,
+            file: for_owner_only(&mut options).open(path)?,
             len: 0,
             hasher: Hasher::new(),
             hold,
