@@ -3267,44 +3267,312 @@ mod interrupted {
     }
 }
 
+/// A small disk that can be pulled out. It is for as long as this lives.
+#[cfg(target_os = "macos")]
+struct Disk {
+    image: PathBuf,
+    /// Where it is when it is connected. There is an empty folder in its
+    /// place meanwhile.
+    at: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Disk {
+    /// `system` is what it is formatted with.
+    fn new(sandbox: &Sandbox, system: &str, size: &str, at: &Path) -> Self {
+        std::fs::create_dir_all(at).unwrap();
+        let disk = Self {
+            image: sandbox.path("disk.dmg"),
+            at: at.to_owned(),
+        };
+        let image = disk.image.to_str().unwrap();
+        let name = "amd-test";
+        disk.hdiutil(&[
+            "create", "-size", size, "-fs", system, "-volname", name, image,
+        ]);
+        disk
+    }
+
+    fn connect(&self) {
+        let (at, image) = (self.at.to_str().unwrap(), self.image.to_str().unwrap());
+        self.hdiutil(&["attach", "-nobrowse", "-mountpoint", at, image]);
+    }
+
+    /// Without asking whoever writes to it.
+    fn pull_out(&self) {
+        self.hdiutil(&["detach", "-force", self.at.to_str().unwrap()]);
+    }
+
+    /// Fills it to the last byte. Returns the file that does.
+    fn fill(&self) -> PathBuf {
+        let filler = self.at.join("filler");
+        let mut file = std::fs::File::create(&filler).unwrap();
+        for size in [MIB, 4 * KIB, 1] {
+            while std::io::Write::write_all(&mut file, &vec![1; size]).is_ok() {}
+        }
+        let _ = file.sync_all();
+        filler
+    }
+
+    fn hdiutil(&self, args: &[&str]) {
+        let done = Command::new("hdiutil").args(args).output().unwrap();
+        assert!(done.status.success(), "{args:?}: {done:?}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Disk {
+    fn drop(&mut self) {
+        // It may be out already.
+        let mut detach = Command::new("hdiutil");
+        let _ = detach.args(["detach", "-force"]).arg(&self.at).output();
+    }
+}
+
+/// The disk is pulled out while a file is written to it, and comes back.
+#[cfg(unix)]
+mod unplugged {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    use super::*;
+
+    const LEN: usize = 6 * MIB;
+
+    fn set_rights(folder: &Path, mode: u32) {
+        std::fs::set_permissions(folder, Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Whether this user can write into a folder that nobody may write to, as
+    /// root can. Then a folder that is gone is made again.
+    fn may_write_anywhere(sandbox: &Sandbox) -> bool {
+        let locked = sandbox.path("locked");
+        std::fs::create_dir(&locked).unwrap();
+        set_rights(&locked, 0o555);
+        std::fs::create_dir(locked.join("x")).is_ok()
+    }
+
+    /// The names of the files in it, but for those that the system keeps on
+    /// every disk, and beside a file on one that has no room for its marks.
+    fn files(folder: &Path) -> Vec<String> {
+        let names = std::fs::read_dir(folder).unwrap();
+        let all: Vec<String> = names
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let of_system = |name: &String| {
+            let of_disk = [".fseventsd", ".Trashes", ".Spotlight-V100"];
+            let marks_of = name.strip_prefix("._");
+            of_disk.contains(&&**name) || marks_of.is_some_and(|file| all.iter().any(|f| f == file))
+        };
+        let mut names: Vec<_> = all
+            .iter()
+            .filter(|name| !of_system(name))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Waits until the record knows that some of the file with this many bytes
+    /// is safe on the disk. What was not is lost when the disk is pulled out.
+    async fn some_is_safe(sandbox: &Sandbox, len: usize) {
+        let before = format!("{{\"start\":0,\"end\":{},\"downloaded\":", len - 1);
+        let is_safe = |record: Vec<u8>| {
+            let mut found = record.windows(before.len() + 1);
+            found.any(|at| at.starts_with(before.as_bytes()) && at.last() != Some(&b'0'))
+        };
+        until("saved progress", || {
+            let mut records = sandbox.files("data").into_iter();
+            // It can be deleted in between.
+            let read = |file| std::fs::read(sandbox.path("data").join(file));
+            records.any(|file| read(file).is_ok_and(is_safe))
+        })
+        .await;
+    }
+
+    /// `folder` is on the disk that `pull_out` and `connect` are about. Returns
+    /// the first byte that is asked for in the end, if any is missing then: a
+    /// file that is only moved is still written to.
+    async fn one_file_goes_on(
+        sandbox: &Sandbox,
+        folder: &Path,
+        pull_out: impl FnOnce(),
+        connect: impl FnOnce(),
+    ) -> Option<usize> {
+        let server = serve(ServerConfig::new(LEN)).await;
+        let link = server.url();
+        let shown = folder.to_str().unwrap();
+        let args = ["get", link.as_str(), "-c", "1", "-d", shown];
+        // A third of the file.
+        let gate = server.hold("/file.bin", LEN as u64 / 3);
+        let child = sandbox.command(&args).spawn().unwrap();
+        gate.holds(1).await;
+        some_is_safe(sandbox, LEN).await;
+        pull_out();
+        gate.open();
+        let ran = finish(child).fails_with(&format!("error: the folder {shown} is gone\n"));
+        let end = " of 6.00 MB) was in it. Connect its disk again, or put the folder back, and \
+                   the same command goes on from there.\n";
+        assert!(ran.err.ends_with(end), "{}", ran.err);
+        assert_eq!(sandbox.databases().len(), 1);
+
+        // Not yet back: the same words, and nothing is lost.
+        let ran = sandbox.run(&args).fails_with("");
+        assert!(ran.err.contains("Connect its disk again"), "{}", ran.err);
+        assert_eq!(sandbox.databases().len(), 1);
+
+        connect();
+        let from = server.state.range_log.lock().unwrap().len();
+        let served = server.state.bytes_served_on("/file.bin");
+        sandbox.run(&args).ok();
+        // It asks only for what is missing.
+        let first = range_starts(&server, from).into_iter().min();
+        assert!(first.is_none_or(|first| first > 0), "{first:?}");
+        let served = server.state.bytes_served_on("/file.bin") - served;
+        assert!(served < LEN as u64, "{served} is all of it again");
+        assert_eq!(files(folder), ["file.bin"]);
+        assert!(std::fs::read(folder.join("file.bin")).unwrap() == *server.body);
+        assert!(sandbox.databases().is_empty());
+        first
+    }
+
+    async fn items_go_on(
+        sandbox: &Sandbox,
+        folder: &Path,
+        pull_out: impl FnOnce(),
+        connect: impl FnOnce(),
+    ) {
+        let (media, link, bodies) = five_clips(LEN).await;
+        let shown = folder.to_str().unwrap();
+        let args = ["get", &link, "--items", "1,3,5", "-c", "1", "-d", shown];
+        let gate = media.hold("/clip-3.mp4", LEN as u64 / 3);
+        let child = sandbox.command(&args).spawn().unwrap();
+        gate.holds(1).await;
+        some_is_safe(sandbox, bodies[2].len()).await;
+        pull_out();
+        gate.open();
+        let ran = finish(child).fails_with("error: 3 of 3 items failed: 1,3,5\n");
+        let end = format!(
+            "\nThe folder {shown} is gone. Connect its disk again, or put the folder back, and \
+             the same command goes on with what is in it.\n"
+        );
+        assert!(ran.err.ends_with(&end), "{}", ran.err);
+        assert_eq!(sandbox.databases().len(), 1);
+
+        connect();
+        let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4"));
+        let before = [1, 3, 5].map(|n| asked(n).len());
+        let served = media.state.bytes_served_on("/clip-3.mp4");
+        let ran = sandbox.run(&args).ok();
+        assert!(ran.err.contains("has saved 1 of 3 items."), "{}", ran.err);
+        assert_saved(&ran.err, &bodies, &[1, 3, 5]);
+        assert_eq!(asked(1).len(), before[0], "it was complete");
+        let is_from_start = |request: &allmedia_testkit::RequestRecord| {
+            request.method == "GET" && matches!(request.header("range"), None | Some("bytes=0-"))
+        };
+        let again = asked(3).split_off(before[1]);
+        assert!(!again.iter().any(is_from_start), "{again:?}");
+        let served = media.state.bytes_served_on("/clip-3.mp4") - served;
+        assert!(served < LEN as u64, "{served} is all of it again");
+        assert!(asked(5).len() > before[2]);
+        assert_eq!(files(folder).len(), 3, "{:?}", files(folder));
+        assert!(sandbox.databases().is_empty());
+    }
+
+    /// A folder that is moved away and back, where it can't be made again.
+    async fn moved(name: &str, is_list: bool) {
+        let sandbox = Sandbox::new(name);
+        if may_write_anywhere(&sandbox) {
+            return;
+        }
+        let (disks, away) = (sandbox.path("disks"), sandbox.path("away"));
+        let folder = disks.join("clips");
+        std::fs::create_dir(&disks).unwrap();
+        let pull_out = || {
+            std::fs::rename(&folder, &away).unwrap();
+            set_rights(&disks, 0o555);
+        };
+        let connect = || {
+            set_rights(&disks, 0o755);
+            std::fs::rename(&away, &folder).unwrap();
+        };
+        match is_list {
+            true => items_go_on(&sandbox, &folder, pull_out, connect).await,
+            false => {
+                one_file_goes_on(&sandbox, &folder, pull_out, connect).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_goes_on_when_its_folder_is_back() {
+        moved("moved-file", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_go_on_when_their_folder_is_back() {
+        moved("moved-items", true).await;
+    }
+
+    /// The same with a disk. Run with
+    /// `cargo test -p allmedia-cli --test cli -- --ignored disk`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "mounts disk images"]
+    async fn a_disk_that_is_pulled_out_costs_no_progress() {
+        for (system, is_list) in [
+            ("APFS", false),
+            ("HFS+", false),
+            ("ExFAT", false),
+            ("APFS", true),
+            ("ExFAT", true),
+        ] {
+            let name = format!("unplugged-{}-{is_list}", system.trim_end_matches('+'));
+            let sandbox = Sandbox::new(&name);
+            if may_write_anywhere(&sandbox) {
+                return;
+            }
+            let (disks, at) = (sandbox.path("disks"), sandbox.path("disks/usb"));
+            let disk = Disk::new(&sandbox, system, "48m", &at);
+            disk.connect();
+            if is_list {
+                // Its place stays, as on many a Linux system.
+                let folder = at.join("clips");
+                let pull_out = || {
+                    disk.pull_out();
+                    set_rights(&at, 0o555);
+                };
+                items_go_on(&sandbox, &folder, pull_out, || disk.connect()).await;
+            } else {
+                // Its place goes with it, as in /Volumes.
+                let pull_out = || {
+                    disk.pull_out();
+                    std::fs::remove_dir(&at).unwrap();
+                    set_rights(&disks, 0o555);
+                };
+                let connect = || {
+                    set_rights(&disks, 0o755);
+                    std::fs::create_dir(&at).unwrap();
+                    disk.connect();
+                };
+                let first = one_file_goes_on(&sandbox, &at, pull_out, connect).await;
+                assert!(first.is_some_and(|first| first <= LEN / 3), "{first:?}");
+            }
+        }
+    }
+}
+
 /// On disks that really have no room left, which SQLite reports in more ways
 /// than one. Run with `cargo test -p allmedia-cli --test cli -- --ignored disk`.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "mounts disk images"]
 async fn a_data_disk_without_room_is_named() {
-    /// Mounted for as long as this lives.
-    struct Disk(PathBuf);
-
-    impl Drop for Disk {
-        fn drop(&mut self) {
-            let _ = hdiutil(&["detach", "-force", self.0.to_str().unwrap()]);
-        }
-    }
-
-    fn hdiutil(args: &[&str]) -> bool {
-        let done = Command::new("hdiutil").args(args).output().unwrap();
-        done.status.success()
-    }
-
     for system in ["HFS+", "APFS"] {
         let server = serve(ServerConfig::new(16 * MIB)).await;
         let sandbox = Sandbox::new(&format!("full-{}", system.trim_end_matches('+')));
-        let (image, data) = (sandbox.path("disk.dmg"), sandbox.path("data"));
-        let image = image.to_str().unwrap();
-        std::fs::create_dir(&data).unwrap();
-        let shown = data.to_str().unwrap();
-        assert!(hdiutil(&[
-            "create", "-size", "16m", "-fs", system, "-volname", "amd-test", image
-        ]));
-        assert!(hdiutil(&[
-            "attach",
-            "-nobrowse",
-            "-mountpoint",
-            shown,
-            image
-        ]));
-        let disk = Disk(data.clone());
+        let data = sandbox.path("data");
+        let disk = Disk::new(&sandbox, system, "16m", &data);
+        disk.connect();
 
         server.set_chunk_delay("/file.bin", Duration::from_millis(20));
         let link = server.url();
@@ -3318,13 +3586,7 @@ async fn a_data_disk_without_room_is_named() {
         finish(child).stopped();
         server.set_chunk_delay("/file.bin", Duration::ZERO);
 
-        let filler = data.join("filler");
-        let mut file = std::fs::File::create(&filler).unwrap();
-        for size in [MIB, 4 * KIB, 1] {
-            while std::io::Write::write_all(&mut file, &vec![1; size]).is_ok() {}
-        }
-        let _ = file.sync_all();
-        drop(file);
+        let filler = disk.fill();
         let full = format!("error: the disk with {} is full\n", sandbox.records());
         sandbox.run(&args).fails_with(&full);
         let left = sandbox.files("data");
