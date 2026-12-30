@@ -5,9 +5,11 @@
 
 mod support;
 
-use std::sync::atomic::Ordering;
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
-use allmedia_core::{AddRequest, Core, CoreError, CoreHandle, FailureKind, JobId, JobState};
+use allmedia_core::{
+    AddRequest, Core, CoreConfig, CoreError, CoreHandle, FailureKind, JobId, JobState,
+};
 use allmedia_extract::{
     ExtractError, Extraction,
     types::{FormatKind, Playlist, Protocol},
@@ -245,15 +247,23 @@ async fn serve_once(status: u16, mime: &'static str) -> String {
     base
 }
 
+/// A config whose core asks as often as ever, and hardly waits in between.
+/// The engine still does before it asks once more what a file is: 3.5 s
+/// altogether.
+fn without_patience(dir: &Path) -> CoreConfig {
+    let mut cfg = config(dir);
+    cfg.waits.looks = [10, 20, 40].map(Duration::from_millis);
+    cfg.waits.retry = Some(Duration::from_millis(10));
+    cfg
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_works_only_once() {
     let dir = temp_dir("fail-once");
-    let core = Core::spawn(config(&dir)).await.unwrap();
-    for (status, mime, name) in [
-        (403, "application/zip", "a.zip"),
-        (410, "application/zip", "a.zip"),
-        (403, "video/mp4", "a.mp4"),
-    ] {
+    let mut cfg = without_patience(&dir);
+    cfg.max_active = Some(3);
+    let core = Core::spawn(cfg).await.unwrap();
+    let fails = async |status: u16, mime, name| {
         let base = serve_once(status, mime).await;
         let link = format!("{base}/{name}?token=x");
         let id = core.add(AddRequest::new(&link)).await.unwrap();
@@ -265,15 +275,24 @@ async fn a_link_that_works_only_once() {
         core.resume(id).await.unwrap();
         let reason = expect_failure(&core, id, FailureKind::Server).await;
         assert!(reason.contains(&status.to_string()), "{reason}");
-    }
-    let base = serve_once(403, "application/zip").await;
-    match core.inspect(&format!("{base}/b.zip")).await {
-        Err(CoreError::Failed(failure)) => {
-            assert_eq!(failure.kind, FailureKind::LinkExpired);
-            assert!(failure.message.contains("only once"), "{failure}");
+    };
+    let inspected = async {
+        let base = serve_once(403, "application/zip").await;
+        match core.inspect(&format!("{base}/b.zip")).await {
+            Err(CoreError::Failed(failure)) => {
+                assert_eq!(failure.kind, FailureKind::LinkExpired);
+                assert!(failure.message.contains("only once"), "{failure}");
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
-    }
+    };
+    // Each waits for itself, so all at once.
+    tokio::join!(
+        fails(403, "application/zip", "a.zip"),
+        fails(410, "application/zip", "a.zip"),
+        fails(403, "video/mp4", "a.mp4"),
+        inspected,
+    );
     core.shutdown().await.unwrap();
 }
 
@@ -284,15 +303,14 @@ async fn a_server_that_still_counts_the_connection_before_a_pause() {
     let server = serve(ServerConfig::new(2048 * KIB)).await;
     let gate = server.hold("/file.bin", 300 * KIB as u64);
     let dir = temp_dir("fail-lingers");
-    let mut cfg = config(&dir);
+    let mut cfg = without_patience(&dir);
     cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     let link = server.url();
     let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
     wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
     server.state.cap_status.store(403, Ordering::SeqCst);
-    server.state.cap_linger_ms.store(2000, Ordering::SeqCst);
-    server.state.max_conns.store(1, Ordering::SeqCst);
+    server.count_ended(3).await;
 
     core.pause(id).await.unwrap();
     wait_for(&core, id, "the pause", |j| j.state == JobState::Paused).await;
@@ -303,12 +321,15 @@ async fn a_server_that_still_counts_the_connection_before_a_pause() {
         j.state == JobState::Completed
     })
     .await;
-    assert!(server.state.rejected.load(Ordering::SeqCst) > 0);
+    // The look, the question what the file is and the download: each was the
+    // first to ask after another one, and each was refused as often as the
+    // core has patience for.
+    assert_eq!(server.state.rejected.load(Ordering::SeqCst), 3 * 3);
     let dest = job(&core, id).await.dest.unwrap();
     assert!(std::fs::read(dest).unwrap() == *server.body);
 
     // One that is dead costs four requests, and says what the server said.
-    server.state.max_conns.store(0, Ordering::SeqCst);
+    server.count_ended(0).await;
     let before = requests(&server);
     let dead = server.url_for("/dead.bin");
     let id = core.add(AddRequest::new(dead.as_str())).await.unwrap();
