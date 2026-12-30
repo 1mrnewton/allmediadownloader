@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::manifest::{self, Browser, Found, NAME};
+use crate::{
+    command::Problem,
+    manifest::{self, Browser, Found, NAME},
+};
 
 /// What is needed of the registry. A key has its whole name, which begins
 /// with `HKEY_CURRENT_USER\`.
@@ -112,7 +115,7 @@ pub(crate) fn install(
     key: &str,
     place: &Path,
     text: &str,
-) -> Result<String, String> {
+) -> Result<String, Problem> {
     let shown = place.display();
     let value = place
         .to_str()
@@ -121,7 +124,9 @@ pub(crate) fn install(
     if let Some(other) = before.as_deref().filter(|other| !is_same(other, value)) {
         return Err(not_ours(key, other));
     }
-    manifest::install(place, text).map_err(|e| format!("couldn't write {shown}: {e}"))?;
+    if !manifest::install(place, text).map_err(|e| format!("couldn't write {shown}: {e}"))? {
+        return Err(Problem::not_ours(place));
+    }
     registry.set(key, value).map_err(|e| {
         if before.is_none() {
             // Nothing leads to it.
@@ -137,15 +142,15 @@ pub(crate) fn uninstall(
     registry: &dyn Registry,
     key: &str,
     place: &Path,
-) -> Result<String, String> {
+) -> Result<String, Problem> {
     let shown = place.display();
     let value = get(registry, key)?;
     // The file goes also when the key leads to another one by now.
     let mut done = match remove(place) {
         Ok(Found::Removed) => format!("Removed {shown}\n"),
         Ok(Found::Nothing) => String::new(),
-        Ok(Found::Other) => return Err(format!("{shown} is not of this program; left as it is")),
-        Err(e) => return Err(format!("couldn't remove {shown}: {e}")),
+        Ok(Found::Other) => return Err(Problem::not_ours(place)),
+        Err(e) => return Err(format!("couldn't remove {shown}: {e}").into()),
     };
     match value {
         Some(value) if place.to_str().is_some_and(|own| is_same(&value, own)) => {
@@ -170,8 +175,11 @@ fn get(registry: &dyn Registry, key: &str) -> Result<Option<String>, String> {
     Ok(value.filter(|value| !value.is_empty()))
 }
 
-fn not_ours(key: &str, value: &str) -> String {
-    format!("{key} leads to {value}, which is not of this program; left as it is")
+fn not_ours(key: &str, value: &str) -> Problem {
+    Problem::taken(
+        format!("{key} leads to {value}, which is not of this program; left as it is"),
+        value,
+    )
 }
 
 /// The manifest, and those of our folders that have nothing else in them.
@@ -255,13 +263,13 @@ mod tests {
             place(&self.local(), browser)
         }
 
-        fn install(&self, browser: Browser) -> Result<String, String> {
+        fn install(&self, browser: Browser) -> Result<String, Problem> {
             let text = manifest::text(browser, "abc", Path::new("/opt/amd/host")).unwrap();
             let (key, place) = (browser.registry_key(), self.place(browser));
             install(&self.registry, &key, &place, &text)
         }
 
-        fn uninstall(&self, browser: Browser) -> Result<String, String> {
+        fn uninstall(&self, browser: Browser) -> Result<String, Problem> {
             let (key, place) = (browser.registry_key(), self.place(browser));
             uninstall(&self.registry, &key, &place)
         }
@@ -322,11 +330,9 @@ mod tests {
             home.install(Browser::Chrome),
             home.uninstall(Browser::Chrome),
         ] {
-            let problem = result.unwrap_err();
-            assert!(
-                problem.contains(&key) && problem.contains(other),
-                "{problem}"
-            );
+            let Problem { text, taken_by } = result.unwrap_err();
+            assert!(text.contains(&key) && text.contains(other), "{text}");
+            assert_eq!(taken_by.as_deref(), Some(other));
             assert_eq!(home.value(Browser::Chrome).as_deref(), Some(other));
         }
         assert_eq!(home.left(), 0);
@@ -363,9 +369,14 @@ mod tests {
         let place = home.place(Browser::Chrome);
         let text = r#"{"name":"com.example.other"}"#;
         fs::write(&place, text).unwrap();
-        let problem = home.uninstall(Browser::Chrome).unwrap_err();
-        assert!(problem.contains("app.allmedia.host.json"), "{problem}");
-        assert_eq!(fs::read_to_string(&place).unwrap(), text);
+        for result in [
+            home.install(Browser::Chrome),
+            home.uninstall(Browser::Chrome),
+        ] {
+            let taken_by = result.unwrap_err().taken_by.unwrap();
+            assert_eq!(Path::new(&taken_by), place);
+            assert_eq!(fs::read_to_string(&place).unwrap(), text);
+        }
         assert!(home.value(Browser::Chrome).is_some());
     }
 
@@ -415,7 +426,8 @@ mod tests {
         for can_read in [true, false] {
             let registry = Closed(Cell::new(can_read));
             let problem = install(&registry, "KEY", &place, &text).unwrap_err();
-            assert!(problem.contains("KEY"), "{problem}");
+            assert!(problem.text.contains("KEY"), "{problem:?}");
+            assert!(problem.taken_by.is_none());
         }
         assert_eq!(home.left(), 0);
     }
