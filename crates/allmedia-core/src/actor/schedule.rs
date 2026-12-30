@@ -158,7 +158,7 @@ impl Actor {
             remembered: entry.meta.format.clone(),
             item: entry.meta.item.clone(),
         };
-        let link = link_request(url, &entry.rec.headers);
+        let (link, sent) = (self.cookies).with(link_request(url, &entry.rec.headers));
         let ask = entry.question(self.preferences.ask_quality());
         let job = JobTask {
             id,
@@ -167,6 +167,7 @@ impl Actor {
             media: self.media.clone(),
             itx: self.itx.clone(),
             link,
+            sent,
             caught: entry.meta.caught.clone(),
             plan,
             ask,

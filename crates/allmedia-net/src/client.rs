@@ -169,7 +169,7 @@ impl Net {
         loop {
             // Keep a copy for the next attempt; `None` means this is the last
             // try (out of attempts, or the body can't be cloned).
-            let next = if attempt < self.retry.max_attempts {
+            let next = if attempt < self.retry.max_attempts && !options.once {
                 current.try_clone()
             } else {
                 None
@@ -281,6 +281,8 @@ impl Net {
             // A login a redirect put there. For an `http` link, the proxy
             // would get to read it.
             remove_login(request.url_mut());
+            // After the copy for the next link was made, so they stay here.
+            options.each_hop.add_to(&mut request);
             let response = self.exchange(request, options.kind, *followed).await?;
             if let Some(err) = self.proxy_login_error(&response) {
                 return Err(err);

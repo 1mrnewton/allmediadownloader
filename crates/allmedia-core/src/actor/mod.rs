@@ -107,6 +107,7 @@ use crate::{
     Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
     Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace, TorrentProblem, caught,
     choice::{Found, Offer},
+    cookies::Cookies,
     failure::RunFailure,
     live::Sites,
     media::{Media, link_request, parse_selector},
@@ -324,6 +325,7 @@ pub(crate) struct Actor {
     engine: Engine,
     media: Media,
     torrents: Torrents,
+    cookies: Cookies,
     events: broadcast::Sender<CoreEvent>,
     order: Vec<JobId>,
     jobs: HashMap<JobId, Entry>,
@@ -395,6 +397,7 @@ impl Actor {
             &config.net,
         )?;
         let media = Media::new(sites, preferences.selector()?, tools);
+        let cookies = Cookies::load(&config);
         let max_active = preferences.max_active();
 
         let mut order = Vec::new();
@@ -448,6 +451,7 @@ impl Actor {
             engine,
             media,
             torrents,
+            cookies,
             events,
             order,
             jobs,
@@ -510,6 +514,10 @@ impl Actor {
 
     pub(crate) fn sites(&self) -> Sites {
         self.media.sites().clone()
+    }
+
+    pub(crate) fn cookies(&self) -> Cookies {
+        self.cookies.clone()
     }
 
     pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -723,7 +731,7 @@ impl Actor {
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
     ) {
         let link = match jobs::parse_link(url) {
-            Ok(url) => link_request(url, headers),
+            Ok(url) => self.cookies.with(link_request(url, headers)).0,
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
@@ -731,13 +739,14 @@ impl Actor {
         };
         let (media, engine) = (self.media.clone(), self.engine.clone());
         let selector = media.default_selector();
-        self.look(None, reply, async move {
+        let look = async move {
             let what = media.inspect(&engine, link, &selector).await?;
             Ok(Found {
                 what,
                 was_asked: true,
             })
-        });
+        };
+        self.look(None, reply, look);
     }
 
     /// Answers with what a waiting job offers, from memory if it can.
@@ -757,9 +766,9 @@ impl Actor {
             }
         };
         let (media, engine) = (self.media_to_choose_from(id), self.engine.clone());
-        self.look(Some((id, offer.clone())), reply, async move {
-            offer.inspect(&media, &engine, link, &selector).await
-        });
+        let of = Some((id, offer.clone()));
+        let look = async move { offer.inspect(&media, &engine, link, &selector).await };
+        self.look(of, reply, look);
     }
 
     /// The same with a word about each of `qualities` and every format.
@@ -785,9 +794,9 @@ impl Actor {
             }
         };
         let (media, engine) = (self.media_to_choose_from(id), self.engine.clone());
-        self.look(Some((id, offer.clone())), reply, async move {
-            offer.offers(&media, &engine, link, &selectors).await
-        });
+        let of = Some((id, offer.clone()));
+        let look = async move { offer.offers(&media, &engine, link, &selectors).await };
+        self.look(of, reply, look);
     }
 
     /// A job that waits for a choice, and its link.
@@ -798,7 +807,7 @@ impl Actor {
             return Err(jobs::NOT_WAITING);
         }
         let url = jobs::parse_link(&entry.rec.url)?;
-        let link = link_request(url, &entry.rec.headers);
+        let (link, _) = (self.cookies).with(link_request(url, &entry.rec.headers));
         Ok((caught::follow(&entry.meta, link), entry))
     }
 
@@ -1424,6 +1433,7 @@ mod tests {
             events: actor.events.clone(),
             closing: actor.closing(),
             sites: actor.sites(),
+            cookies: actor.cookies(),
             timer: tokio::runtime::Handle::current(),
             runtime: None,
         };

@@ -189,7 +189,8 @@ async fn get_once(
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        let request = request.build().map_err(NetError::from)?;
+        let mut request = request.build().map_err(NetError::from)?;
+        cx.hop_headers().add_to(&mut request);
         let reply = net.send_once(request, |_| true).await?;
         if let Some(to) = reply.redirect() {
             // They are for this server and no other.
@@ -210,7 +211,10 @@ async fn get_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use allmedia_net::{Net, NetConfig, RetryPolicy};
+    use allmedia_net::{
+        HopHeaders, Net, NetConfig, RetryPolicy,
+        header::{COOKIE, HeaderMap},
+    };
     use allmedia_testkit::{Page, serve_pages_logged};
 
     /// Repeats as the app does, without the waits.
@@ -346,7 +350,20 @@ mod tests {
         assert!(referer(here.requests_to("/b")).is_some());
         assert_eq!(referer(there.requests_to("/text")), None);
 
-        let round = get_once(&cx(), &url("/round"), &[]).await;
+        // What depends on the link is asked for at each.
+        let cx = cx().with_hop_headers(HopHeaders::new(|url, _| {
+            let port = url.port().expect("port");
+            HeaderMap::from_iter([(COOKIE, port.into())])
+        }));
+        get_once(&cx, &url("/a"), &headers).await.expect("text");
+        for (server, path) in [(&here, "/a"), (&here, "/b"), (&there, "/text")] {
+            let port = server.base.rsplit(':').next();
+            let asked = server.requests_to(path);
+            assert_eq!(asked[0].header("cookie"), None);
+            assert_eq!(asked[1].header("cookie"), port);
+        }
+
+        let round = get_once(&cx, &url("/round"), &[]).await;
         assert!(matches!(round, Err(ExtractError::RedirectLoop(_))));
     }
 }

@@ -111,6 +111,7 @@ name = "allmedia-core"
 version = "0.1.0"
 dependencies = [
  "allmedia-assemble",
+ "allmedia-cookies",
  "allmedia-engine",
  "allmedia-extract",
  "allmedia-extractors",

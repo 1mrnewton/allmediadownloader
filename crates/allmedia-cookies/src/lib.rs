@@ -15,9 +15,7 @@
 //! let now = SystemTime::now();
 //!
 //! let mut jar = CookieJar::new();
-//! for cookie in CookieList::from_cookies_txt(file)?.import_for("example.com")? {
-//!     jar.add(cookie, now)?;
-//! }
+//! jar.import(CookieList::from_cookies_txt(file)?, "example.com", now)?;
 //!
 //! let page = Url::parse("https://www.example.com/watch?v=1")?;
 //! assert_eq!(jar.header_for(&page, now).as_deref(), Some("sid=made-up"));
@@ -27,7 +25,8 @@
 //! # In
 //!
 //! [`CookieList`] reads a `cookies.txt` or the extension's JSON.
-//! [`CookieList::import_for`] keeps the cookies of the site the user named. A
+//! [`CookieJar::import`] takes the cookies of the site the user named, in place
+//! of those it had. A
 //! cookie that can't be used is left out and reported by its place, as a
 //! [`Refused`]; the others are read all the same. Refused are, among others,
 //! line breaks and separators, which would split the header, and domains that
@@ -79,7 +78,7 @@ pub use url::Url;
 pub use cookie::Cookie;
 pub use error::{Error, Place, Reason, Refused};
 pub use jar::{CookieJar, Site};
-pub use list::CookieList;
+pub use list::{CookieList, Source};
 
 /// The examples in the README are compiled and run with the doc tests.
 #[cfg(doctest)]

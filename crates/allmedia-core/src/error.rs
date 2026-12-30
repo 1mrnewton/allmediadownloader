@@ -3,7 +3,7 @@ use std::{error::Error, fmt, path::PathBuf};
 use allmedia_settings::Invalid;
 use allmedia_store::{JobId, StoreError};
 
-use crate::Failure;
+use crate::{CookiesError, Failure};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -57,6 +57,10 @@ pub enum CoreError {
     /// ([`crate::CoreHandle::choose`]): what kind of failure it is, and the
     /// words for the user.
     Failed(Failure),
+    /// The cookies of a site can't be read, kept or removed
+    /// ([`crate::CoreHandle::import_cookies`]). The words have nothing in them
+    /// of what was read.
+    Cookies(CookiesError),
     /// The core has stopped, but not everything was saved
     /// ([`crate::CoreHandle::shutdown`]). Says what went wrong.
     NotSaved(String),
@@ -91,6 +95,7 @@ impl fmt::Display for CoreError {
                 of,
             } => write!(f, "{refused} of {of} downloads couldn't be {action}"),
             Self::Failed(e) => e.fmt(f),
+            Self::Cookies(e) => e.fmt(f),
             Self::NotSaved(why) => {
                 write!(f, "the downloader stopped without saving everything: {why}")
             }
@@ -106,6 +111,7 @@ impl Error for CoreError {
             Self::Net(e) => Some(e),
             Self::Failed(e) => Some(e),
             Self::InvalidSetting(e) => Some(e),
+            Self::Cookies(e) => Some(e),
             _ => None,
         }
     }
