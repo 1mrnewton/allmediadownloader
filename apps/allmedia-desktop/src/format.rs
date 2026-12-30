@@ -290,13 +290,21 @@ const LEFT_OUT: &str = "…";
 /// nothing between those to leave out, nothing is left out.
 pub(crate) fn middle(text: &str) -> String {
     // A magnet link has no host and no path to keep.
-    if text.starts_with("magnet:") {
+    if is_magnet(text) {
         return text.to_owned();
     }
     match link_without_scheme(text) {
         Some(link) => middle_of_link(link),
         None => middle_of_path(text),
     }
+}
+
+/// Whether this is a magnet link. Its scheme can be in capitals, as that of
+/// any link.
+pub(crate) fn is_magnet(text: &str) -> bool {
+    const START: &str = "magnet:?";
+    let start = text.get(..START.len());
+    start.is_some_and(|start| start.eq_ignore_ascii_case(START))
 }
 
 /// What follows `scheme://`, if the text starts with a scheme.
@@ -710,6 +718,9 @@ mod tests {
     fn a_magnet_link_is_left_alone() {
         let magnet = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&tr=udp://tracker.example/a/b/announce";
         assert_eq!(middle(magnet), magnet);
+        let capitals = magnet.replace("magnet:", "MAGNET:");
+        assert_eq!(middle(&capitals), capitals);
+        assert!(!is_magnet("magnet") && !is_magnet("magnet: a film") && !is_magnet("magné:?"));
     }
 
     #[test]

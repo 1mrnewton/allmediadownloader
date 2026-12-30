@@ -450,8 +450,7 @@ pub(super) const SEPARATOR: &str = " · ";
 /// set as a machine string. Nothing is checked: the core decides what a
 /// link is when it is added.
 pub(super) fn looks_like_link(text: &str) -> bool {
-    let text = text.trim_start();
-    text.contains("://") || text.starts_with("magnet:")
+    text.contains("://") || text.split_whitespace().any(format::is_magnet)
 }
 
 /// The links in a text that was typed or pasted, which stand between spaces
@@ -2827,6 +2826,8 @@ mod tests {
         assert!(looks_like_link("https://example.org/a.zip"));
         assert!(looks_like_link("  ftp://example.org/a.zip"));
         assert!(looks_like_link("magnet:?xt=urn:btih:abc"));
+        assert!(looks_like_link(" MAGNET:?xt=urn:btih:abc"));
+        assert!(looks_like_link("this one: magnet:?xt=urn:btih:abc"));
         assert!(!looks_like_link(""));
         assert!(!looks_like_link("example"));
         assert!(!looks_like_link("a video about magnets"));
@@ -2843,8 +2844,15 @@ mod tests {
                 &[one, "magnet:?xt=a", "notalink"],
             ),
             ("See https://example.com/1.zip", &["See", one]),
+            // A magnet link has no "://", and is one in capitals too.
+            ("See magnet:?xt=a", &["See", "magnet:?xt=a"]),
+            (
+                "MAGNET:?xt=1\nMagnet:?xt=2",
+                &["MAGNET:?xt=1", "Magnet:?xt=2"],
+            ),
             // Nothing in it could be one, so nothing in it was meant as one.
             ("a video about magnets", &["a video about magnets"]),
+            ("magnet: a film", &["magnet: a film"]),
             (" example ", &["example"]),
             (" \n", &[]),
         ] {
