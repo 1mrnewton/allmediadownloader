@@ -39,7 +39,8 @@ use super::{
     timetable::{expected_name, sort, sort_in},
 };
 use crate::{
-    AddRequest, Ask, Choice, CoreConfig, CoreError, CoreEvent, Failure, JobProgress, Settings,
+    AddRequest, Ask, Choice, CoreConfig, CoreError, CoreEvent, Failure, JobProgress, Removed,
+    Settings,
     choice::Found,
     meta::JobMeta,
     task::Internal,
@@ -80,9 +81,14 @@ pub(super) struct Torrents {
     looks: HashMap<JobId, VecDeque<FileChoice>>,
     /// Complete torrents that go on sending when it is time for that.
     held: HashSet<JobId>,
+    /// Who waits to hear which file of a complete torrent stays. That is only
+    /// known when the session has closed them.
+    leaving: HashMap<JobId, Answer>,
     /// Raised when the core has ended, for whoever still reads files.
     ending: Arc<AtomicBool>,
 }
+
+type Answer = oneshot::Sender<Result<Removed, CoreError>>;
 
 /// A torrent that has a task.
 struct Live {
@@ -186,6 +192,7 @@ impl Torrents {
             known: HashMap::new(),
             looks: HashMap::new(),
             held: HashSet::new(),
+            leaving: HashMap::new(),
             ending: Arc::default(),
         }
     }
@@ -1373,6 +1380,21 @@ impl Actor {
         true
     }
 
+    /// Has this removal answered when its files have gone, if that is what is
+    /// to be done and it takes a while. Or gives the answer back.
+    pub(super) fn answer_when_gone(&mut self, id: JobId, answer: Answer) -> Option<Answer> {
+        let entry = self.jobs.get(&id);
+        let is_leaving = entry.is_some_and(|entry| {
+            let is_complete = entry.rec.state == JobState::Completed;
+            is_complete && entry.meta.torrent.is_some() && entry.removing == Some(true)
+        });
+        if !is_leaving {
+            return Some(answer);
+        }
+        self.torrents.leaving.insert(id, answer);
+        None
+    }
+
     /// The part of [`Actor::purge`] that is about the files of a torrent.
     /// Gives one that was to be deleted and was left.
     pub(super) async fn purge_torrent(
@@ -1393,6 +1415,7 @@ impl Actor {
         let mut origins = torrent.origins.clone();
         let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
         let ending = self.torrents.ending.clone();
+        let answer = self.torrents.leaving.remove(&id);
         let removal = tokio::spawn(async move {
             let mut left = None;
             if let Some(info_hash) = info_hash {
@@ -1419,6 +1442,9 @@ impl Actor {
                 left = run.await.ok().flatten();
             }
             hub.kept.forget(id).await;
+            if let Some(answer) = answer {
+                let _ = answer.send(Ok(Removed { left: left.clone() }));
+            }
             left
         });
         // It goes on by itself if it takes longer.

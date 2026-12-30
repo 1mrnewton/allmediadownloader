@@ -608,7 +608,13 @@ impl Actor {
             } => {
                 let r = self.remove(id, delete_files).await;
                 self.schedule().await;
-                let _ = reply.send(r);
+                let reply = match r {
+                    Ok(_) => self.answer_when_gone(id, reply),
+                    Err(_) => Some(reply),
+                };
+                if let Some(reply) = reply {
+                    let _ = reply.send(r);
+                }
             }
             Command::List(reply) => {
                 let _ = reply.send(self.views());

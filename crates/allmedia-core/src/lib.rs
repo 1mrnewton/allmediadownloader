@@ -1118,7 +1118,10 @@ impl CoreHandle {
     /// is set.
     ///
     /// A download that runs stops first, and what it has written goes after
-    /// this has returned.
+    /// this has returned. Only for a complete torrent that is still sending,
+    /// and whose files are to be deleted, this waits until they are: before
+    /// that nobody knows which one stays. That can take a few seconds. The
+    /// job leaves the list at once all the same.
     pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<Removed, CoreError> {
         self.ask(|reply| Command::Remove {
             id,
