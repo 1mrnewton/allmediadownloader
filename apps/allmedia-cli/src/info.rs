@@ -833,7 +833,7 @@ site:        test
         };
         // The download still has all of it.
         assert!(file.url.query().is_some_and(|q| q.contains("tempauth=")));
-        let text = describe(&link, Inspection::File(file), None).unwrap();
+        let text = describe(&link, &Inspection::File(file), None).unwrap();
         assert!(text.ends_with("\nlink:        https://1drv.ms/u/s!abc\n"));
         assert!(!text.contains(['?', '&', '=']), "{text}");
     }
@@ -904,7 +904,7 @@ site:        test
             let link = url(link);
             let net = Net::new(&Default::default()).unwrap();
             let (found, kind) = look_at(&core, net, &link, Vec::new()).await.unwrap();
-            let text = describe(&link, found, kind.as_deref()).unwrap();
+            let text = describe(&link, &found, kind.as_deref()).unwrap();
             assert!(text.ends_with(&end), "{text}");
             assert!(!text.contains("tok3n") && !text.contains("u:p"), "{text}");
         }
