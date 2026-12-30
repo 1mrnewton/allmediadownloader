@@ -134,6 +134,18 @@ First the app and its native host, from the repository's folder:
 cargo build -p allmedia-desktop -p allmedia-native-host
 ```
 
+The app says how to do the rest: Settings, Browser, "Set up…" beside the
+browser. It shows this folder and puts the host's manifest in place. For
+Firefox do step 1 below first, because this folder is not the add-on for it.
+The line says "Connected" once the browser was heard, for which the popup has
+to be opened once.
+
+With `ALLMEDIA_BROWSER_ROOT` set to a folder, the app looks for browsers in
+there and writes manifests below it, and leaves the real ones alone. That is
+for trying the settings, and no browser reads what they write.
+
+The same without the app's help:
+
 ### Chrome and Edge
 
 1. Open `chrome://extensions` (`edge://extensions`), switch on "Developer
