@@ -99,6 +99,17 @@ impl Torrent {
         }
     }
 
+    /// The same torrent, which names a web server that has its files too.
+    pub(crate) fn with_web_seed(mut self, link: &str) -> Self {
+        let mut bytes = self.metainfo.to_bytes();
+        assert_eq!(bytes.pop(), Some(b'e'));
+        bytes.extend(b"8:url-list");
+        bytes.extend(Item::from(link).encode());
+        bytes.push(b'e');
+        self.metainfo = Metainfo::from_bytes(&bytes).unwrap();
+        self
+    }
+
     pub(crate) fn info(&self) -> &Info {
         self.metainfo.info()
     }
