@@ -1,5 +1,6 @@
-//! What an output says about its picture beside the samples: which way up it
-//! is, the shape of its pixels, and the name and the settings of HEVC.
+//! What an output says beside the samples: which way up its picture is, the
+//! shape of its pixels, the name and the settings of HEVC, and what of its sound
+//! is played.
 //!
 //! The inputs are the fixtures with other numbers written into them, or put
 //! together again with Cutlass's writer, so no program is needed. The tests at
@@ -19,7 +20,10 @@ use std::{
 };
 
 use allmedia_media::{Container, Input, MediaOp, Output, StreamDesc, VideoCodec};
-use cutlass_isobmff::{IsoBmffMux, Mux, MuxOptions, Packet, StreamParams, Timescale};
+use cutlass_isobmff::{
+    Demux, Edit, Gapless, IsoBmff, IsoBmffMux, Mux, MuxOptions, Packet, SliceSource, StreamParams,
+    Timescale,
+};
 
 use support::{
     INIT, SEGMENTS, Track, aac,
@@ -425,6 +429,86 @@ fn hevc_whose_sets_change_says_so() {
             assert!(payloads.eq(&samples), "{}: the samples", out.display());
         }
     }
+}
+
+/// The note of the only sound of a file.
+fn note(path: &Path) -> Option<Gapless> {
+    let bytes = fs::read(path).expect("read");
+    let demux = IsoBmff::open(&mut SliceSource::new(&bytes)).expect("opened");
+    demux.streams().iter().find_map(|stream| stream.gapless)
+}
+
+/// Apple's encoder says in a note what of its sound is played, and writes no
+/// edit.
+#[test]
+fn sound_with_a_note_is_played_as_it_was() {
+    let dir = support::scratch("fidelity-note");
+    let input = place("noted.m4a", &dir).expect("place");
+    let origin = read(&input).expect("read");
+    let origin = origin.audio();
+    let wanted = Gapless {
+        priming: 2112,
+        remainder: 704,
+        valid: 32_000,
+    };
+    assert_eq!((note(&input), origin.edits.len()), (Some(wanted), 0));
+
+    // On its own it has the same note again, and a copy of the copy too.
+    let mut from = input.clone();
+    for (name, container) in [
+        ("first.m4a", Container::M4a),
+        ("second.m4a", Container::M4a),
+        ("third.mp4", MP4),
+    ] {
+        let out = dir.join(name);
+        support::run(MediaOp::Remux {
+            input: Input::new(&from, vec![aac(Container::M4a)]),
+            out: Output::new(&out, container),
+        })
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(note(&out), Some(wanted), "{name}");
+        let got = read(&out).expect("read back");
+        assert_eq!(got.audio().edits, [], "{name}");
+        assert_eq!(got.audio().samples, origin.samples, "{name}");
+        from = out;
+    }
+
+    // Beside a picture it is an edit, and the track says that its samples need
+    // those before them.
+    let out = dir.join("both.mp4");
+    support::run(MediaOp::Merge {
+        video: Input::new(fixture("h264.mp4"), vec![h264(MP4)]),
+        audio: vec![Input::new(&input, vec![aac(Container::M4a)])],
+        subtitles: vec![],
+        out: Output::new(&out, MP4),
+    })
+    .expect("merged");
+    assert_eq!(note(&out), None);
+    let got = read(&out).expect("read back");
+    let sound = got.audio();
+    assert_eq!(sound.samples, origin.samples);
+    let ticks = u64::from(got.movie_timescale / sound.timescale);
+    let edit = Edit {
+        segment_duration: 32_000 * ticks,
+        media_time: Some(2112),
+        media_rate: 1 << 16,
+    };
+    assert_eq!(sound.edits, [edit]);
+    let bytes = fs::read(&out).expect("read");
+    let groups = inside(&bytes, b"sbgp").expect("groups");
+    let count = u32::try_from(origin.samples.len()).expect("few");
+    let run = [&b"\0\0\0\0roll\0\0\0\x01"[..], &count.to_be_bytes()];
+    assert!(bytes[groups..].starts_with(&run.concat()));
+
+    // Matroska has its own words for it.
+    let out = dir.join("out.mkv");
+    support::run(MediaOp::Remux {
+        input: Input::new(&input, vec![aac(Container::M4a)]),
+        out: Output::new(&out, Container::Mkv),
+    })
+    .expect("copied");
+    let got = &support::webm::read(&out)[0];
+    assert_eq!(got.entry.codec_delay, 2112 * 1_000_000_000 / 32_000);
 }
 
 /// Runs a program and returns what it says, both ways.

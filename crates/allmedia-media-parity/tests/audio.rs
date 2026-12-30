@@ -241,6 +241,39 @@ fn an_m4a_of_apples_encoder_is_as_long_as_what_went_into_it() {
     }
 }
 
+/// A copy of such a file plays the same, by ffmpeg and by Apple's own reader.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copied_m4a_of_apples_encoder_plays_as_long() {
+    let Some(bench) = Bench::new("copied-note") else {
+        return;
+    };
+    // The line that has the samples to play and those around them.
+    let told = |file: &Path| {
+        let done = Command::new("/usr/bin/afinfo").arg(file).output();
+        let said = String::from_utf8(done.expect("run afinfo").stdout).expect("text");
+        let line = said.lines().find(|line| line.contains("valid frames"));
+        line.map(str::to_owned).expect("a count")
+    };
+    let origin = bench.sound(&[TONES, OTHER], 44_100, "-c:a pcm_s16be", "in.caf");
+    let file = bench.path("in.m4a");
+    let done = Command::new("/usr/bin/afconvert")
+        .args(["-f", "m4af", "-d", "aac", "-b", "128000"])
+        .args([&origin, &file])
+        .output()
+        .expect("run afconvert");
+    assert!(done.status.success(), "{done:?}");
+    let out = bench.path("out.m4a");
+    let op = MediaOp::Remux {
+        input: Input::new(&file, aac(Container::M4a)),
+        out: Output::new(&out, Container::M4a),
+    };
+    block_on(CutlassBackend::new().run(op, &NoProgress, CancelToken::new())).expect("copied");
+    println!("{}", told(&file));
+    assert_eq!(told(&out), told(&file));
+    assert_eq!(bench.decode(&out).len(), bench.decode(&file).len());
+}
+
 /// What a run by the router comes to, and if the input is not fit for the
 /// first backend, by a router without it. That is how `allmedia-assemble` goes
 /// on.

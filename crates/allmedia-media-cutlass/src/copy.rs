@@ -27,15 +27,16 @@ use allmedia_media::{
     Container, MediaError, MediaOutput, Output, Progress, StreamDesc, StreamKind,
 };
 use cutlass_isobmff::{
-    Edit, Error, FileBrand, IsoBmffMux, Mux as _, MuxOptions, Packet, StreamParams,
+    Edit, Error, FileBrand, Gapless, IsoBmffMux, Mux as _, MuxOptions, Packet, StreamParams,
 };
 
 use crate::{
     NAME,
     clock::{Clock, StartsAgain},
-    entry::{self, Look},
+    entry::{self, Addition, Look},
     fault,
     files::{Scratch, Sink, Watch, WriteFault},
+    gapless,
     input::{self, Found, Input, Known, Opened, Samples, Step, Stop},
     job::Control,
     language,
@@ -65,7 +66,11 @@ struct Track {
     timescale: u32,
     /// The track as the input describes it.
     params: StreamParams,
+    /// What of it is played, and in how many ticks a second that is.
     edits: Vec<Cut>,
+    edit_timescale: u32,
+    /// The note that says so, if it is one.
+    gapless: Option<Gapless>,
     look: Option<Look>,
     /// What the output is told about the track.
     wrote: StreamDesc,
@@ -83,12 +88,15 @@ struct Track {
 }
 
 impl Track {
-    fn new(found: Found) -> Self {
+    fn new(found: Found, movie_timescale: u32) -> Self {
+        let (edits, edit_timescale) = found.played(movie_timescale);
         Self {
             to: 0,
             timescale: found.params.timescale.get(),
             params: found.params,
-            edits: found.edits,
+            edits,
+            edit_timescale,
+            gapless: found.gapless,
             look: found.look,
             wrote: found.wrote,
             first_decode: None,
@@ -157,6 +165,13 @@ impl Track {
         packet
     }
 
+    /// The note of the track, if the output has all that it speaks of.
+    fn whole(&self) -> Option<Gapless> {
+        let total = u64::try_from(self.clock).ok()?;
+        let is_at_start = self.first_decode == Some(0);
+        self.gapless?.fitting(total).filter(|_| is_at_start)
+    }
+
     fn span(&self) -> Option<Span> {
         let first_decode = self.first_decode?;
         (self.samples > 0).then_some(Span {
@@ -179,7 +194,6 @@ struct Next {
 /// One input while it is read.
 struct Reading<'a> {
     samples: Box<dyn Samples + 'a>,
-    movie_timescale: u32,
     tracks: Vec<Track>,
     clock: Clock,
     /// The sample read ahead, to tell whose turn it is.
@@ -188,10 +202,13 @@ struct Reading<'a> {
 
 impl<'a> Reading<'a> {
     fn new(opened: Opened<'a>) -> Self {
-        let tracks: Vec<Track> = opened.tracks.into_iter().map(Track::new).collect();
+        let movie_timescale = opened.movie_timescale;
+        let tracks = opened.tracks.into_iter();
+        let tracks: Vec<Track> = tracks
+            .map(|found| Track::new(found, movie_timescale))
+            .collect();
         Self {
             samples: opened.samples,
-            movie_timescale: opened.movie_timescale,
             clock: Clock::new(tracks.iter().map(|track| track.timescale)),
             tracks,
             next: None,
@@ -379,7 +396,7 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
         .flat_map(|reading| {
             reading.tracks.iter().map(|track| timing::Track {
                 timescale: track.timescale,
-                movie_timescale: reading.movie_timescale,
+                movie_timescale: track.edit_timescale,
                 edits: track.edits.clone(),
                 span: track.span(),
             })
@@ -393,9 +410,19 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
             Vec::new(),
         )
     })?;
+    let is_alone = shapes.len() == 1;
+    let mut additions = Vec::new();
     for (track, cuts) in tracks(&readings).zip(edits) {
+        if let Some(note) = track.whole().filter(|_| is_alone) {
+            additions.push(Addition::Movie(gapless::note(note)));
+            continue;
+        }
         if cuts.is_empty() {
             continue;
+        }
+        if track.gapless.is_some() {
+            let samples = u32::try_from(track.samples).unwrap_or(u32::MAX);
+            additions.push(Addition::Table(track.to, gapless::roll(samples)));
         }
         let edits = cuts
             .into_iter()
@@ -426,10 +453,10 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
             MediaError::io(&job.out.path, error)
         }
     })?;
-    let looks: Vec<(u32, &Look)> = tracks(&readings)
-        .filter_map(|track| Some((track.to, track.look.as_ref()?)))
-        .collect();
-    entry::write(&mut file, &looks).map_err(|error| MediaError::io(&job.out.path, error))?;
+    additions.extend(
+        tracks(&readings).filter_map(|track| Some(Addition::Look(track.to, track.look.as_ref()?))),
+    );
+    entry::write(&mut file, &additions).map_err(|error| MediaError::io(&job.out.path, error))?;
     drop(file);
     let streams: Vec<StreamDesc> = tracks(&readings)
         .map(|track| track.wrote.clone().in_container(job.out.container))
@@ -468,13 +495,14 @@ mod tests {
     use crate::heads::Head;
 
     fn track() -> Track {
-        let mut track = Track::new(Found {
+        let found = Found {
             params: StreamParams::video(CodecId::H264, Timescale(1000), 64, 48),
             edits: vec![],
             gapless: None,
             look: None,
             wrote: StreamDesc::video(VideoCodec::H264),
-        });
+        };
+        let mut track = Track::new(found, 1000);
         track.to = 1;
         track
     }

@@ -160,6 +160,16 @@ middle of a stream, or a stream that begins at ten seconds), all tracks
 move up together until it starts at zero; picture and sound keep their
 distance.
 
+**What is played of the sound.** An AAC encoder starts with about 2000 samples
+that are not part of it and fills up its last frame. Most files say in an edit
+what is played. Apple's encoder says it in a note among the tags (`iTunSMPB`)
+and writes no edit. In a copy with that sound alone the note is written again as
+it was, still with no edit, so every player does with it what it did with the
+input. Next to a picture it becomes an edit, and the samples are marked as
+needing the one before them (a group of the kind `roll`), without which Apple's
+decoder leaves out 2112 samples more (`src/gapless.rs`). In Matroska it is
+`CodecDelay` and `DiscardPadding`.
+
 **Picture and sound that were shown together in an input are shown together
 in the output**, within one frame or one packet of sound, however many
 files the input came in. The next section says how, and where the limits are.
@@ -530,7 +540,7 @@ an MP4 they are written from its boxes:
 | the matrix that turns or mirrors a picture | `Projection`, yaw 180 for a mirror, roll for the turn |
 | the shape of its pixels (`pasp`) | `DisplayWidth` and `DisplayHeight`; when that is no whole number of pixels, their ratio in an MKV and the nearest pixel in a WebM, whose guidelines have no ratio |
 | colours, light and screen of HDR (`colr`, `clli`, `mdcv`) | `Colour` |
-| the edit list of the sound | `CodecDelay` and `DiscardPadding` |
+| the edit list of the sound, or the note in its place | `CodecDelay` and `DiscardPadding` |
 
 The files that ffmpeg reads the same from the MP4 and from the output are in
 the tests: eight ways a picture may stand, HDR, and wide pixels.
@@ -705,8 +715,9 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   inputs, protected files, existing outputs, progress.
 - `tests/fidelity.rs`: pictures turned by 90, 180 and 270 degrees, mirrored, and
   both; pixels of 4:3, 40:33 and 1:2; HEVC under both names, with its sets in
-  the description, repeated, only among the pictures, and changing. Plain,
-  fragmented and in pieces. Two more tests need ffmpeg and are ignored by
+  the description, repeated, only among the pictures, with a zero behind them,
+  and changing. Plain, fragmented and in pieces. Sound of Apple's encoder with
+  its note, alone and next to a picture. Two more tests need ffmpeg and are ignored by
   default. One has ffmpeg decode HEVC from every kind of input, and on a Mac
   `avconvert` too.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output and

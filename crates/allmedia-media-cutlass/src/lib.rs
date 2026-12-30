@@ -95,6 +95,7 @@ mod copy;
 mod entry;
 mod fault;
 mod files;
+mod gapless;
 mod heads;
 mod hevc;
 mod input;

@@ -50,7 +50,8 @@ pub(crate) struct Span {
 pub(crate) struct Track {
     /// Ticks per second of the track's sample times.
     pub(crate) timescale: u32,
-    /// Ticks per second of the input movie's edit durations.
+    /// Ticks per second of the durations in its edits: the input movie's, or
+    /// for a note its own.
     pub(crate) movie_timescale: u32,
     /// The edit list the input had; empty when it had none.
     pub(crate) edits: Vec<Cut>,
