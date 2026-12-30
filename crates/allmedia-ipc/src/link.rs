@@ -59,11 +59,18 @@ struct Secret {
 }
 
 impl Secrets {
-    /// The links of `request` and the values of its headers.
+    /// The links of `request` and the values of its headers and cookies.
     pub(crate) fn of(request: &Request) -> Self {
         let mut secrets = Self::default();
-        let Request::Add { links } = request else {
-            return secrets;
+        let links = match request {
+            Request::Add { links } => links.as_slice(),
+            Request::Cookies { cookies, .. } => {
+                for cookie in cookies {
+                    secrets.add(&cookie.value, false);
+                }
+                &[]
+            }
+            Request::Show | Request::Ping => &[],
         };
         for link in links {
             secrets.add(&link.url, true);

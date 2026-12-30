@@ -475,6 +475,46 @@ async fn a_sender_that_is_not_understood_costs_nothing() {
     }
 }
 
+/// Whoever can connect can also say that it is the extension. This keeps out
+/// what comes here without meaning to: a second start, another tool.
+#[tokio::test]
+async fn cookies_are_taken_from_the_extension_only() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let cookies = r#"{"request":"cookies","site":"a.example","cookies":[{"name":"sid","value":"s3cr3t",
+        "domain":"a.example","hostOnly":true,"path":"/","secure":true,"httpOnly":true,"session":true}]"#;
+    for from in ["", r#","from":"edge""#, r#","from":{"browser":"edge"}"#] {
+        let request = frame(&format!("{cookies}{from}}}"));
+        let mut stream = connect(&folder, &[&hello(VERSION)[..], &request].concat()).await;
+        read_frame(&mut stream).await;
+        let expected = serde_json::json!({
+            "reply": "refused",
+            "reason": "invalid",
+            "message": "cookies are taken from the browser extension only",
+        });
+        assert_eq!(read_frame(&mut stream).await, expected, "{from}");
+    }
+    // The first that the app hears of is this one.
+    let request: Request = serde_json::from_str(&format!("{cookies}}}")).unwrap();
+    let edge = Extension::new(Browser::Edge, "1").unwrap();
+    let client = Client::new(&folder.endpoint());
+    let app = async {
+        let heard = listener.next().await;
+        assert!(matches!(&heard, Some(Event::Heard(from)) if *from == edge));
+        let Some(Event::Request {
+            request: got,
+            answer,
+        }) = listener.next().await
+        else {
+            panic!("no request came");
+        };
+        assert_eq!(got, request);
+        assert!(answer.accept());
+    };
+    let ((), reply) = tokio::join!(app, client.send_from(Some(&edge), &request, LIMIT));
+    assert_eq!(reply.unwrap(), Reply::Accepted);
+}
+
 /// It holds the lock and never listens.
 #[tokio::test]
 async fn an_app_that_hangs_is_not_replaced() {

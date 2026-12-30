@@ -358,6 +358,9 @@ async fn receive(
                 Request::Ping => {
                     answer.accept();
                 }
+                Request::Cookies { .. } => {
+                    answer.refuse_with("Cookies can’t be handed over yet.");
+                }
             },
             Some(Event::Heard(from)) => {
                 browsers.heard(from);
