@@ -429,7 +429,7 @@ async fn the_limits_are_there_after_a_restart() {
     };
     let (core, _) = taker().await;
     let id = add(&core, AddRequest::new(one.magnet(seeder.address))).await;
-    let general = SeedLimit::of(&*core.settings().await.unwrap());
+    let general = SeedLimit::of(&core.settings().await.unwrap());
     let is = async |core: &CoreHandle, limits: TorrentLimits| {
         let details = details(core, id).await;
         assert_eq!(details.limits, limits);
