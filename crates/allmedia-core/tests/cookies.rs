@@ -18,12 +18,14 @@ use allmedia_core::{
 };
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
+    types::FormatKind,
 };
 use allmedia_testkit::{RequestRecord, Server, ServerConfig, serve};
 use support::{av::*, warnings::Warnings, *};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
+    sync::watch,
 };
 
 /// In the value of every cookie here, and in nothing else.
@@ -102,8 +104,9 @@ async fn sites(core: &CoreHandle) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// A page whose text is the link to its video. Without the right cookie it
-/// answers 403, which is this site's way to ask for a login.
+/// A page whose text is the link to its video, or to several streams, or to a
+/// silent stream and then its sound. Without the right cookie it answers 403,
+/// which is this site's way to ask for a login.
 struct Members;
 
 impl Extractor for Members {
@@ -126,12 +129,22 @@ impl Extractor for Members {
                 return Err(ExtractError::LoginRequired);
             }
             let (page_url, text) = cx.read_text(response).await?;
-            let media = page_url.join(&text).unwrap();
-            let format = match media.path().ends_with(".m3u8") {
-                true => hls("hls", 720, media),
-                false => mp4("720", 720, media),
-            };
-            page(url, "Clip", vec![format])
+            let links = text.lines().map(|link| page_url.join(link).unwrap());
+            let mut formats: Vec<_> = (links.enumerate())
+                .map(|(nth, media)| {
+                    let id = nth.to_string();
+                    match media.path().rsplit_once('.').unwrap().1 {
+                        "m3u8" => hls(&id, 720, media),
+                        "m4a" => aac(&id, media),
+                        _ => mp4(&id, 720, media),
+                    }
+                })
+                .collect();
+            if formats.iter().any(|f| f.kind == FormatKind::AudioOnly) {
+                formats[0].kind = FormatKind::VideoOnly;
+                formats[0].acodec = None;
+            }
+            page(url, "Clip", formats)
         })
     }
 }
@@ -143,6 +156,40 @@ fn members() -> Registry {
     registry
 }
 
+/// A server that answers each request, given to the last byte, with a status
+/// and a text. Returns where it is.
+async fn answering<A>(answer: impl Fn(String) -> A + Send + Sync + 'static) -> String
+where
+    A: Future<Output = (u16, String)> + Send,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let answer = Arc::new(answer);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = socket.read_u8().await else {
+                        return;
+                    };
+                    request.push(byte);
+                }
+                let (status, body) = answer(String::from_utf8(request).unwrap()).await;
+                let head = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Type: text/plain\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all((head + &body).as_bytes()).await;
+            });
+        }
+    });
+    base
+}
+
 /// A site that shows its page and its file only with the right cookie. It
 /// keeps every request to the last byte.
 struct MembersOnly {
@@ -152,40 +199,19 @@ struct MembersOnly {
 
 impl MembersOnly {
     async fn start(cookie: Option<String>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::<Mutex<Vec<String>>>::default();
         let log = requests.clone();
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let (cookie, log) = (cookie.clone(), log.clone());
-                tokio::spawn(async move {
-                    let mut request = Vec::new();
-                    while !request.ends_with(b"\r\n\r\n") {
-                        let Ok(byte) = socket.read_u8().await else {
-                            return;
-                        };
-                        request.push(byte);
-                    }
-                    let request = String::from_utf8(request).unwrap();
-                    let may = (cookie.as_ref()).is_none_or(|cookie| request.contains(cookie));
-                    let is_page = request.starts_with("GET /watch/");
-                    log.lock().unwrap().push(request);
-                    let (status, body) = match (may, is_page) {
-                        (false, _) => ("403 Forbidden", "sign in"),
-                        (true, true) => ("200 OK", "/clip.mp4"),
-                        (true, false) => ("200 OK", "the video"),
-                    };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
-                         Connection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = socket.write_all((head + body).as_bytes()).await;
-                });
-            }
-        });
+        let base = answering(move |request| {
+            let may = (cookie.as_ref()).is_none_or(|cookie| request.contains(cookie));
+            let is_page = request.starts_with("GET /watch/");
+            log.lock().unwrap().push(request);
+            std::future::ready(match (may, is_page) {
+                (false, _) => (403, "sign in".into()),
+                (true, true) => (200, "/clip.mp4".into()),
+                (true, false) => (200, "the video".into()),
+            })
+        })
+        .await;
         Self { base, requests }
     }
 
@@ -306,6 +332,103 @@ async fn a_server_that_got_no_cookies_says_nothing_about_them() {
     let facts = job(&core, id).await.details.facts;
     assert_eq!((facts.status, facts.cookies_sent), (Some(403), true));
     core.shutdown().await.unwrap();
+    log_hides();
+}
+
+/// The picture and the sound come from two servers at the same time. One
+/// refuses while the other is still being asked: only the one that refused
+/// counts, whichever was asked last.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_parts_only_the_one_that_was_refused_counts() {
+    LazyLock::force(&LOG);
+    // For each request for the sound so many pieces of the picture are
+    // answered: more than are ever on their way at once.
+    const ROUND: usize = 10;
+    for (saved, status, is_tried) in [
+        ("127.0.0.1", 403, false),
+        ("localhost", 403, true),
+        ("127.0.0.1", 401, false),
+        ("localhost", 401, true),
+    ] {
+        // How often the sound was asked for, and pieces of the picture.
+        let (seen, _) = watch::channel((0, 0));
+        let seen = Arc::new(seen);
+
+        let (news, sound_cookies) = (seen.clone(), Arc::<Mutex<Vec<bool>>>::default());
+        let got = sound_cookies.clone();
+        let sound = answering(move |request| {
+            let has_cookie = request.to_lowercase().contains("\r\ncookie:");
+            got.lock().unwrap().push(has_cookie);
+            let mut round = 0;
+            news.send_modify(|(sounds, _)| {
+                *sounds += 1;
+                round = *sounds;
+            });
+            let mut news = news.subscribe();
+            async move {
+                // The last piece of this round is asked for once another one
+                // of it has been answered, so later than this.
+                let _ = news.wait_for(|(_, pieces)| *pieces >= round * ROUND).await;
+                (status, "sign in".into())
+            }
+        })
+        .await
+        .replace("127.0.0.1", "localhost");
+
+        let news = seen.clone();
+        let own = answering(move |request| {
+            let path = request.split(' ').nth(1).unwrap().to_owned();
+            let is_piece = path.starts_with("/piece");
+            let mut nth = 0;
+            if is_piece {
+                news.send_modify(|(_, pieces)| {
+                    *pieces += 1;
+                    nth = *pieces;
+                });
+            }
+            let (mut news, sound) = (news.subscribe(), sound.clone());
+            async move {
+                if is_piece {
+                    let _ = news.wait_for(|(sounds, _)| nth <= *sounds * ROUND).await;
+                    return (200, "a piece".into());
+                }
+                let text = match path.as_str() {
+                    "/watch/parts" => format!("/picture.m3u8\n{sound}/sound.m4a"),
+                    _ => {
+                        let mut list = String::from(
+                            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+                             #EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"piece-init\"\n",
+                        );
+                        for nth in 0..1000 {
+                            list += &format!("#EXTINF:1,\npiece{nth}\n");
+                        }
+                        list + "#EXT-X-ENDLIST\n"
+                    }
+                };
+                (200, text)
+            }
+        })
+        .await;
+
+        let dir = temp_dir(&format!("cookies-parts-{status}-{is_tried}"));
+        let mut cfg = config(&dir);
+        cfg.extractors = members();
+        let core = Core::spawn(cfg).await.unwrap();
+        let file = cookies_txt(&dir, "c.txt", &[(saved, "sid", "saved")]);
+        import(&core, &file, saved).await;
+        let link = AddRequest::new(format!("{own}/watch/parts"));
+        let id = core.add(link).await.unwrap();
+        expect_failure(&core, id, FailureKind::Server).await;
+        let facts = job(&core, id).await.details.facts;
+        assert_eq!(
+            (facts.status, facts.cookies_sent),
+            (Some(status), is_tried),
+            "cookies for {saved}"
+        );
+        let got = sound_cookies.lock().unwrap().clone();
+        assert!(!got.is_empty() && got.iter().all(|got| *got == is_tried));
+        core.shutdown().await.unwrap();
+    }
     log_hides();
 }
 
