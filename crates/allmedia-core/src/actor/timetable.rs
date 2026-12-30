@@ -63,7 +63,8 @@ impl Entry {
     /// Its category as the user's rules are now.
     pub(super) fn category<'a>(&self, timetable: &'a Timetable) -> Option<&'a Category> {
         let name = expected_name(&self.rec, &self.meta);
-        timetable.category(&name, &links_of(&self.rec, &self.meta))
+        let links = links_of(&self.rec, &self.meta);
+        timetable.sorting().category(&name, &links)
     }
 
     /// Whether it still has something to do. One that waits for the network
@@ -99,7 +100,7 @@ pub(super) fn expected_name(rec: &JobRecord, meta: &JobMeta) -> String {
 
 /// The links that tell what site the job is from: its own, and that of the
 /// page it was caught on.
-fn links_of<'a>(rec: &'a JobRecord, meta: &'a JobMeta) -> Vec<&'a str> {
+pub(super) fn links_of<'a>(rec: &'a JobRecord, meta: &'a JobMeta) -> Vec<&'a str> {
     let page = page_link(meta);
     page.into_iter().chain([rec.url.as_str()]).collect()
 }
@@ -111,13 +112,35 @@ pub(super) fn sort(timetable: &Timetable, meta: &JobMeta, rec: &mut JobRecord, n
     let Some(downloads) = meta.sort_in.as_deref().filter(|_| rec.dest.is_none()) else {
         return false;
     };
-    let folder = match timetable.category(name, &links_of(rec, meta)) {
-        Some(category) => category.folder(downloads),
-        None => downloads.to_owned(),
-    };
+    let folder = timetable
+        .sorting()
+        .folder(name, &links_of(rec, meta), downloads);
     let is_new = folder != rec.dir;
     rec.dir = folder;
     is_new
+}
+
+/// Puts a job of an earlier run into its folder for this one.
+///
+/// One that was stopped before its first byte has a place still, with nothing
+/// there. A folder that was given for this run counts for it as for one that
+/// has never started. The place is only left in memory: it counts again in the
+/// next run, unless the job has got another one by then.
+pub(super) fn sort_at_start(timetable: &Timetable, entry: &mut Entry) {
+    let is_outside = |place: &PathBuf| timetable.sorting().is_outside(place);
+    if entry.meta.sort_in.is_some()
+        && entry.rec.dest.as_ref().is_some_and(is_outside)
+        && !entry.has_begun()
+    {
+        entry.rec.dest = None;
+        // The number it has there says nothing about another folder.
+        let wanted = entry.meta.wanted_name.clone();
+        entry.rec.filename = wanted.or(entry.rec.filename.take());
+        entry.rec.resume = None;
+        entry.read_saved();
+    }
+    let name = expected_name(&entry.rec, &entry.meta);
+    sort(timetable, &entry.meta, &mut entry.rec, &name);
 }
 
 /// What goes into a new job's `sort_in` when the user has named no folder.
@@ -270,7 +293,7 @@ impl Actor {
             let name = expected_name(&entry.rec, &entry.meta);
             let links = links_of(&entry.rec, &entry.meta);
             let was = category(&before.categories, &name, &links);
-            let is = self.timetable.category(&name, &links);
+            let is = self.timetable.sorting().category(&name, &links);
             let is_another = was.map(|one| &one.name) != is.map(|one| &one.name);
             let is_moved = sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             // The leave to replace a file was for the other folder.

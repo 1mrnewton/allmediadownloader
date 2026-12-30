@@ -224,6 +224,7 @@ fn media(asked: Asked<'_>, mut fields: Fields<'_>) -> Result<MediaInfo, Fault> {
         http_headers: fields.headers("http_headers")?,
         drm,
         is_live: fields.flag("is_live")?,
+        left_out: vec![],
     };
     fields.finish()?;
     Ok(info)

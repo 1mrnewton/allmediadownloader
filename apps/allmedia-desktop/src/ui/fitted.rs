@@ -5,13 +5,16 @@
 use std::path::Path;
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString, Style, TextRun,
-    Window, div, prelude::*, px, size,
+    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, Font, FontFeatures,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString,
+    Style, TextRun, Window, div, prelude::*, px, size,
 };
 
 use super::tooltip::TooltipExt;
-use crate::{format, paths, theme::TEXT_FIT_SLACK};
+use crate::{
+    format, paths,
+    theme::{TEXT_FIT_SLACK, features_data, features_ui},
+};
 
 /// Says whether a line fits.
 pub(crate) type Fits<'a> = &'a dyn Fn(&str) -> bool;
@@ -22,7 +25,11 @@ pub(crate) struct Fitted {
     whole: SharedString,
     /// What it says with all the room it can use.
     longest: SharedString,
+    /// Of a sentence with a path in it: how long the words before the path
+    /// are, and what can stand after it.
+    around: (usize, Vec<&'static str>),
     best: Box<dyn Fn(Fits) -> String>,
+    has_tip: bool,
     line: Option<ShapedLine>,
     tip: Option<AnyElement>,
 }
@@ -39,7 +46,9 @@ pub(crate) fn fitted_line(
         id,
         whole: whole.into(),
         longest: longest.into(),
+        around: (0, Vec::new()),
         best: Box::new(best),
+        has_tip: true,
         line: None,
         tip: None,
     }
@@ -54,13 +63,32 @@ pub(crate) fn path_line(id: &'static str, path: &Path) -> Fitted {
     })
 }
 
-/// A path as everywhere in the app, and where that is too long only its last
-/// two parts, or its last. The end of a path says the most.
-pub(crate) fn short_path(whole: &str, fits: impl Fn(&str) -> bool) -> String {
-    let short = format::middle(whole);
-    if fits(&short) {
-        return short;
-    }
+/// A sentence with a path in it, which is given as it is shown. The path alone
+/// is shortened, as in [`path_line`], and set like one (§3.2).
+///
+/// `ends` is what can stand after the path, the longest first. A shorter one is
+/// taken where the longer leaves no room for the last part of the path.
+pub(crate) fn path_sentence(
+    id: &'static str,
+    before: impl Into<String>,
+    path: String,
+    ends: &[&'static str],
+) -> Fitted {
+    let (before, ends) = (before.into(), ends.to_vec());
+    let end = ends.first().copied().unwrap_or_default();
+    let whole = format!("{before}{path}{end}");
+    let longest = format!("{before}{}{end}", format::middle(&path));
+    let around = (before.len(), ends.clone());
+    let mut line = fitted_line(id, whole, longest, move |fits| {
+        short_sentence(&before, &path, &ends, fits)
+    });
+    line.around = around;
+    line
+}
+
+/// The ways to write a path that have all of its last part, the longest first:
+/// as everywhere in the app, its last two parts, its last.
+fn with_its_name(whole: &str) -> Vec<String> {
     let stroke = if whole.contains('/') { '/' } else { '\\' };
     let parts: Vec<_> = whole
         .split(stroke)
@@ -71,16 +99,38 @@ pub(crate) fn short_path(whole: &str, fits: impl Fn(&str) -> bool) -> String {
         let end = parts[from..].join(&stroke.to_string());
         Some(format!("…{stroke}{end}"))
     };
-    let name = parts.last().copied().unwrap_or(whole);
-    let shorter = [last(2), last(1), Some(name.to_owned())];
-    if let Some(line) = shorter.into_iter().flatten().find(|line| fits(line)) {
-        return line;
+    let name = parts.last().copied().unwrap_or(whole).to_owned();
+    let ways = [Some(format::middle(whole)), last(2), last(1), Some(name)];
+    ways.into_iter().flatten().collect()
+}
+
+/// A path as everywhere in the app, and where that is too long only its last
+/// two parts, or its last. The end of a path says the most.
+fn short_path(whole: &str, fits: impl Fn(&str) -> bool) -> String {
+    let ways = with_its_name(whole);
+    if let Some(way) = ways.iter().find(|way| fits(way)) {
+        return way.clone();
     }
     // One long name: its beginning.
+    let name = ways.last().map_or(whole, String::as_str);
     let ends = name.char_indices().map(|(at, _)| at).rev();
     ends.map(|end| format!("{}…", name[..end].trim_end()))
         .find(|line| fits(line))
         .unwrap_or_else(|| "…".to_owned())
+}
+
+/// A sentence with a path in it, in the room there is: the longest end that
+/// leaves the last part of the path whole, or else the shortest.
+fn short_sentence(before: &str, path: &str, ends: &[&str], fits: impl Fn(&str) -> bool) -> String {
+    let said = |path: &str, end: &str| format!("{before}{path}{end}");
+    let ways = with_its_name(path);
+    for end in ends {
+        if let Some(way) = ways.iter().find(|way| fits(&said(way, end))) {
+            return said(way, end);
+        }
+    }
+    let end = ends.last().copied().unwrap_or_default();
+    said(&short_path(path, |path| fits(&said(path, end))), end)
 }
 
 /// A text as it is drawn on one line. A folder and a name may have a line
@@ -95,25 +145,55 @@ fn on_one_line(text: SharedString) -> SharedString {
 }
 
 /// A line of text in the style that holds where this is called: only while
-/// elements are laid out or painted.
-fn shape(text: SharedString, window: &Window) -> ShapedLine {
+/// elements are laid out or painted. A path between the words before and after
+/// it, which are this long, is a machine string, and they are not.
+fn shape(text: SharedString, around: (usize, usize), window: &Window) -> ShapedLine {
     let text = on_one_line(text);
     let style = window.text_style();
-    let run = TextRun {
-        len: text.len(),
-        font: style.font(),
+    let run = |len: usize, features: FontFeatures| TextRun {
+        len,
+        font: Font {
+            features,
+            ..style.font()
+        },
         color: style.color,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
+    let (before, after) = around;
+    let runs = if around == (0, 0) {
+        vec![run(text.len(), style.font_features.clone())]
+    } else {
+        let path = text.len() - before - after;
+        vec![
+            run(before, features_ui()),
+            run(path, features_data()),
+            run(after, features_ui()),
+        ]
+    };
     let size = style.font_size.to_pixels(window.rem_size());
-    window.text_system().shape_line(text, size, &[run], None)
+    window.text_system().shape_line(text, size, &runs, None)
 }
 
 /// How wide a line of text is, in the same style.
 pub(super) fn text_width(text: &SharedString, window: &Window) -> Pixels {
-    shape(text.clone(), window).width
+    shape(text.clone(), (0, 0), window).width
+}
+
+impl Fitted {
+    /// For a line in something that has the tooltip for it.
+    pub(crate) fn without_tip(mut self) -> Self {
+        self.has_tip = false;
+        self
+    }
+
+    fn shape(&self, text: SharedString, window: &Window) -> ShapedLine {
+        let (before, ends) = &self.around;
+        let end = ends.iter().find(|end| text.ends_with(**end));
+        let around = (*before, end.map_or(0, |end| end.len()));
+        shape(text, around, window)
+    }
 }
 
 impl IntoElement for Fitted {
@@ -144,7 +224,7 @@ impl Element for Fitted {
         _: &mut App,
     ) -> (LayoutId, ()) {
         let wanted = size(
-            text_width(&self.longest, window).ceil(),
+            self.shape(self.longest.clone(), window).width.ceil(),
             window.line_height(),
         );
         let mut style = Style::default();
@@ -172,18 +252,21 @@ impl Element for Fitted {
         // Layout rounds sizes, and a text must not be cut for that.
         let room = bounds.size.width.ceil() * TEXT_FIT_SLACK;
         let text: SharedString =
-            (self.best)(&|line| text_width(&line.to_owned().into(), window) <= room).into();
+            (self.best)(&|line| self.shape(line.to_owned().into(), window).width <= room).into();
         let text = on_one_line(text);
         if text != self.whole {
             let mut tip = div()
                 .id(self.id)
+                .debug_selector(|| format!("{}: {text}", self.id))
                 .size_full()
-                .tip_in(window.text_style().font_features, self.whole.clone())
+                .when(self.has_tip, |line| {
+                    line.tip_in(window.text_style().font_features, self.whole.clone())
+                })
                 .into_any_element();
             tip.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
             self.tip = Some(tip);
         }
-        self.line = Some(shape(text, window));
+        self.line = Some(self.shape(text, window));
     }
 
     fn paint(
@@ -222,6 +305,31 @@ mod tests {
         assert_eq!(line(7), "Keynot…");
         assert_eq!(line(4), "Key…");
         assert_eq!(line(0), "…");
+    }
+
+    #[test]
+    fn a_sentence_is_shortened_before_the_name_in_it() {
+        let path = "~/Films/Accra/Festivals";
+        let ends = [". Choose another one.", "."];
+        let line = |room: usize| {
+            short_sentence("Can’t write to ", path, &ends, |line| {
+                line.chars().count() <= room
+            })
+        };
+        for (room, said) in [
+            (99, "~/…/Accra/Festivals. Choose another one."),
+            (54, "…/Accra/Festivals. Choose another one."),
+            (45, "Festivals. Choose another one."),
+            (44, "~/…/Accra/Festivals."),
+            (30, "…/Festivals."),
+            (25, "Festivals."),
+            (24, "Festiva…."),
+            (0, "…."),
+        ] {
+            assert_eq!(line(room), format!("Can’t write to {said}"), "{room}");
+        }
+        let plain = short_sentence("Saved to ", path, &["."], |_| false);
+        assert_eq!(plain, "Saved to ….");
     }
 
     #[test]

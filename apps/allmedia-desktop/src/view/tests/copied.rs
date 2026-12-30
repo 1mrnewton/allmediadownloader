@@ -89,7 +89,7 @@ impl Screen<'_> {
     /// Nothing can be saved to the folder: a matter that comes first.
     fn block_folder(&mut self, is_blocked: bool) {
         self.view.update(self.cx, |view, cx| {
-            view.folder_blocked = is_blocked;
+            view.set_blocked(is_blocked.then_some(Path::new("/nowhere")));
             cx.notify();
         });
         self.cx.run_until_parked();
@@ -329,7 +329,7 @@ fn a_link_counts_as_offered_when_its_banner_was_the_one(cx: &mut TestAppContext)
     let (mut screen, _) = open_watching("copied-covered", cx);
     screen.block_folder(true);
     screen.copy_and_wait("https://a.example/one.zip");
-    assert_eq!(screen.matter(), Some(Matter::Folder));
+    assert!(matches!(screen.matter(), Some(Matter::Folder { .. })));
     assert!(screen.copies_in_vain("some words"));
     screen.block_folder(false);
     assert_eq!(screen.matter(), None);

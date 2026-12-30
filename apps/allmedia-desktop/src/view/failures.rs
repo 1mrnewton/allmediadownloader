@@ -11,7 +11,7 @@ use super::needs::Room;
 use crate::{
     format,
     refused::{SAME_TORRENT, UNREADABLE_TORRENT},
-    ui::short_path,
+    ui::{Fitted, path_sentence},
 };
 
 /// Said when there is nothing better to say.
@@ -26,7 +26,8 @@ const EXPIRED: &str =
 pub(super) const TRACKERS_REFUSED: &str =
     "The trackers refused this torrent. Peers are still looked for without them.";
 
-/// A message fits a failed row at the window's default size.
+/// A message fits a failed row at the window's default size. One that names a
+/// folder is fitted to the row that it is in.
 const LONGEST: usize = 100;
 /// The most of a host that leaves room for the sentence.
 const HOST_MAX: usize = 28;
@@ -42,8 +43,57 @@ pub(super) struct Place<'a> {
     pub(super) room: &'a Room,
 }
 
-/// The sentence for a failure. `host` is the server the `link` names, and
-/// `fresh` what can be done if it has expired.
+/// What is said of a failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Said {
+    Text(String),
+    Folder(OfFolder),
+}
+
+/// A sentence that names a folder, and one that says what to do. How much of
+/// the path there is room for is known only when the line is laid out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OfFolder {
+    before: &'static str,
+    /// All of its path, as it is shown.
+    folder: String,
+    /// What follows the path: both sentences to their end, and only the first.
+    ends: [&'static str; 2],
+}
+
+impl Said {
+    /// As one text, for a place where it can have several lines. A path in it
+    /// is shortened as everywhere in the window (§3.5).
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Folder(said) => said.with(&format::middle(&said.folder)),
+        }
+    }
+
+    /// The same with all of the path, however long that is: for a tooltip.
+    pub(super) fn whole(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Folder(said) => said.with(&said.folder),
+        }
+    }
+}
+
+impl OfFolder {
+    fn with(&self, folder: &str) -> String {
+        format!("{}{folder}{}", self.before, self.ends[0])
+    }
+
+    /// On one line, after `start`. Where there is no room for what to do, that
+    /// is in the tooltip, which is up to the caller.
+    pub(super) fn line(&self, id: &'static str, start: &str) -> Fitted {
+        let before = format!("{start}{}", self.before);
+        path_sentence(id, before, self.folder.clone(), &self.ends).without_tip()
+    }
+}
+
+/// The sentence for a failure as one text: see [`failure`].
 pub(super) fn sentence(
     kind: Option<FailureKind>,
     facts: &FailureFacts,
@@ -52,15 +102,28 @@ pub(super) fn sentence(
     place: Place<'_>,
     fresh: Option<FreshLink>,
 ) -> String {
+    failure(kind, facts, link, host, place, fresh).text()
+}
+
+/// What to say of a failure. `host` is the server the `link` names, and
+/// `fresh` what can be done if it has expired.
+pub(super) fn failure(
+    kind: Option<FailureKind>,
+    facts: &FailureFacts,
+    link: &str,
+    host: Option<&str>,
+    place: Place<'_>,
+    fresh: Option<FreshLink>,
+) -> Said {
     use FailureKind as K;
     if let Some(sentence) = facts.torrent.and_then(of_torrent) {
-        return sentence.to_owned();
+        return Said::Text(sentence.to_owned());
     }
     if facts.cookies_sent && is_about_login(kind, facts) {
-        return match needs_login(kind, facts) {
+        return Said::Text(match needs_login(kind, facts) {
             true => login_refused(facts.status),
             false => refused_with_login(facts.status, host),
-        };
+        });
     }
     let short = |host| format::ends(host, HOST_MAX);
     let who = host.map_or_else(|| "The server".to_owned(), short);
@@ -69,7 +132,7 @@ pub(super) fn sentence(
             let who = host.map_or_else(|| "the server".to_owned(), short);
             format!("Can’t reach {who}. Check the connection, then retry.")
         }
-        Some(K::Server) => return answered(facts.status, &who),
+        Some(K::Server) => return Said::Text(answered(facts.status, &who)),
         Some(K::NotFound) => "The file isn’t at this link any more.".to_owned(),
         Some(K::Refused) => {
             format!("{who} refused the download. The link may have expired or need a login.")
@@ -117,23 +180,7 @@ pub(super) fn sentence(
         }
         Some(K::Disk) => match facts.disk {
             Some(DiskProblem::Full { .. }) => place.room.sentence(),
-            // There can be another one in its place.
-            Some(DiskProblem::Away) => about_folder(
-                "The folder ",
-                place.folder,
-                " is gone. Connect its disk, or remove the download to start over.",
-            ),
-            // The settings would change nothing for this one.
-            _ if place.is_kept => about_folder(
-                "The download stays in ",
-                place.folder,
-                ". Make the folder writable, or add the link again.",
-            ),
-            _ => about_folder(
-                "Can’t write to ",
-                place.folder,
-                ". Choose another folder in Settings.",
-            ),
+            _ => return Said::Folder(of_folder(facts, place)),
         },
         Some(K::Internal) if facts.page_not_understood => {
             "Couldn’t read this page. The site may have changed.".to_owned()
@@ -142,7 +189,35 @@ pub(super) fn sentence(
         _ => UNKNOWN.to_owned(),
     };
     debug_assert!(text.chars().count() <= LONGEST, "too long: {text}");
-    text
+    Said::Text(text)
+}
+
+/// The folder is the reason, and not that its disk is full.
+fn of_folder(facts: &FailureFacts, place: Place<'_>) -> OfFolder {
+    let (before, ends) = match facts.disk {
+        // There can be another one in its place.
+        Some(DiskProblem::Away) => (
+            "The folder ",
+            [
+                " is gone. Connect its disk, or remove the download to start over.",
+                " is gone.",
+            ],
+        ),
+        // The settings would change nothing for this one.
+        _ if place.is_kept => (
+            "The download stays in ",
+            [". Make the folder writable, or add the link again.", "."],
+        ),
+        _ => (
+            "Can’t write to ",
+            [". Choose another folder in Settings.", "."],
+        ),
+    };
+    OfFolder {
+        before,
+        folder: place.folder.to_owned(),
+        ends,
+    }
 }
 
 /// What only a torrent fails with. `None` for what has no words of its own.
@@ -273,14 +348,6 @@ pub(super) fn may_need_login(kind: Option<FailureKind>, facts: &FailureFacts) ->
 /// another matter: it has room for one file and none for the next.
 pub(super) fn is_about_folder(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
     kind == Some(FailureKind::Disk) && !matches!(facts.disk, Some(DiskProblem::Full { .. }))
-}
-
-/// A sentence with a folder in it, which is shortened as everywhere in the
-/// window (§3.5).
-fn about_folder(before: &str, folder: &str, after: &str) -> String {
-    let room = LONGEST - before.chars().count() - after.chars().count();
-    let folder = short_path(folder, |text| text.chars().count() <= room);
-    format!("{before}{folder}{after}")
 }
 
 #[cfg(test)]
@@ -658,33 +725,48 @@ mod tests {
 
     #[test]
     fn a_folder_is_shortened_as_everywhere() {
-        let facts = disk(DiskProblem::NoPermission);
-        let said = |folder, is_kept| {
-            let place = at(folder, is_kept);
-            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place, None)
+        let said = |folder, problem, is_kept| {
+            let (facts, place) = (disk(problem), at(folder, is_kept));
+            failure(Some(FailureKind::Disk), &facts, LINK, HOST, place, None)
         };
-        let long = "a name of a folder that goes on and on";
-        let [in_long, is_long] = [
-            format!("/Volumes/a/{long}/Saved"),
-            format!("/Volumes/a/b/{long}"),
-        ];
+        let long = "/Volumes/Films of 2026/Festivals in Accra/Saved";
         for (folder, short) in [
             ("~/Downloads", "~/Downloads"),
             ("~/dev/app/target/qa9/dl2", "~/…/qa9/dl2"),
             (r"C:\Users\ama\Videos\Saved", r"C:\…\Videos\Saved"),
-            // Too long even so.
-            (&in_long, "…/Saved"),
-            (&is_long, "a name of a folder that goe…"),
+            (long, "/Volumes/…/Festivals in Accra/Saved"),
         ] {
-            let text = said(folder, true);
-            let rest = "Make the folder writable, or add the link again.";
-            assert_eq!(text, format!("The download stays in {short}. {rest}"));
+            for (problem, is_kept, before, after) in [
+                (
+                    DiskProblem::NoPermission,
+                    false,
+                    "Can’t write to ",
+                    ". Choose another folder in Settings.",
+                ),
+                (
+                    DiskProblem::NoPermission,
+                    true,
+                    "The download stays in ",
+                    ". Make the folder writable, or add the link again.",
+                ),
+                (
+                    DiskProblem::Away,
+                    true,
+                    "The folder ",
+                    " is gone. Connect its disk, or remove the download to start over.",
+                ),
+            ] {
+                let said = said(folder, problem, is_kept);
+                assert_eq!(said.text(), format!("{before}{short}{after}"));
+                assert_eq!(said.whole(), format!("{before}{folder}{after}"));
+                // Without what to do it is a sentence still.
+                let Said::Folder(said) = said else {
+                    panic!("it names a folder");
+                };
+                let [both, first] = said.ends;
+                assert!(both.starts_with(first) && first.ends_with('.'), "{both}");
+            }
         }
-        // There is more room in the shorter sentence.
-        assert_eq!(
-            said("/Volumes/Films of 2026/Festivals in Accra/Saved", false),
-            "Can’t write to /Volumes/…/Festivals in Accra/Saved. Choose another folder in Settings."
-        );
     }
 
     #[test]
@@ -749,11 +831,9 @@ mod tests {
     #[test]
     fn every_sentence_fits_the_row_and_keeps_the_rules() {
         let host = format!("{}.cdn.example.com", "a".repeat(200));
-        let folder = format!("/Volumes/{}/Downloads", "Müller ".repeat(40));
         for (kind, facts, _) in every_kind() {
             for (host, is_kept) in [(HOST, false), (Some(host.as_str()), true), (None, false)] {
-                let folder = &folder;
-                let place = at(folder, is_kept);
+                let place = at("~/Downloads", is_kept);
                 let text = sentence(Some(kind), &facts, LINK, host, place, None);
                 assert!(text.chars().count() <= LONGEST, "too long: {text}");
                 assert!(text.ends_with('.'), "{text}");

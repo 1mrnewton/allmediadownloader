@@ -16,7 +16,7 @@ use super::facts::{FilePriority, SeedingEnd};
 use crate::saved::{self, FileId};
 
 /// When a torrent stops uploading, instead of what the settings say
-/// ([`crate::Choice::Torrent`]).
+/// ([`crate::Choice::Torrent`], [`crate::TorrentLimits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeedLimit {
     pub ratio: RatioLimit,
@@ -32,11 +32,35 @@ impl SeedLimit {
         }
     }
 
+    /// Without what this torrent has reached: with that it would end again as
+    /// soon as it begins.
+    pub(crate) fn beyond(mut self, torrent: &TorrentMeta) -> Self {
+        let has_sent = |ratio: f64| torrent.uploaded as f64 >= ratio * torrent.has as f64;
+        // If it has nothing, its files were gone when somebody looked. Or only
+        // empty ones are wanted: that is enough for any ratio, and has ended it.
+        let is_known = torrent.has > 0 || torrent.seeding == Seeding::Over(SeedingEnd::Ratio);
+        if is_known && self.ratio.ratio().is_some_and(has_sent) {
+            self.ratio.on = false;
+        }
+        let seeded = Duration::from_secs(torrent.seeded);
+        if self.time.time().is_some_and(|time| seeded >= time) {
+            self.time.on = false;
+        }
+        self
+    }
+
     pub(crate) fn for_session(self) -> session::SeedLimit {
         session::SeedLimit {
             ratio: self.ratio.ratio(),
             time: self.time.time(),
         }
+    }
+}
+
+impl Default for SeedLimit {
+    /// The one of settings that nobody has changed.
+    fn default() -> Self {
+        Self::of(&Values::default())
     }
 }
 
@@ -389,6 +413,9 @@ pub(crate) struct TorrentMeta {
     pub(crate) sequential: bool,
     /// `None`: as in the settings.
     pub(crate) seed_limit: Option<SeedLimit>,
+    /// Bytes per second, beside the general limit.
+    pub(crate) download_limit: Option<u64>,
+    pub(crate) upload_limit: Option<u64>,
     /// Its files are in a folder of their own, because their name was taken
     /// in the folder of the job.
     pub(crate) is_apart: bool,
@@ -463,6 +490,40 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn only_a_limit_that_is_reached_is_switched_off() {
+        let limit = |ratio: bool, time: bool| SeedLimit {
+            ratio: RatioLimit {
+                on: ratio,
+                tenths: 15,
+            },
+            time: TimeLimit {
+                on: time,
+                minutes: 2,
+            },
+        };
+        let torrent = |uploaded, has, seeded| TorrentMeta {
+            uploaded,
+            has,
+            seeded,
+            ..TorrentMeta::default()
+        };
+        let both = limit(true, true);
+        assert_eq!(both.beyond(&torrent(149, 100, 119)), both);
+        assert_eq!(both.beyond(&torrent(150, 100, 119)), limit(false, true));
+        assert_eq!(both.beyond(&torrent(149, 100, 120)), limit(true, false));
+        assert_eq!(both.beyond(&torrent(150, 100, 120)), limit(false, false));
+        // Its files were not there when it was looked at last.
+        let mut nothing = torrent(0, 0, 0);
+        nothing.seeding = Seeding::Over(SeedingEnd::FilesGone);
+        assert_eq!(both.beyond(&nothing), both);
+        // All of its files are empty.
+        nothing.seeding = Seeding::Over(SeedingEnd::Ratio);
+        assert_eq!(both.beyond(&nothing), limit(false, true));
+        let none = limit(false, false);
+        assert_eq!(none.beyond(&torrent(150, 100, 120)), none);
+    }
 
     #[test]
     fn what_the_torrent_has_made_is_known_until_it_is_gone() {

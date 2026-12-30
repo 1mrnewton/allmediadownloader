@@ -151,6 +151,9 @@ pub struct State {
     /// Paths that want a password, as `(path, the Authorization value they
     /// accept)` ([`Server::require_basic_auth`]).
     auth: Mutex<Vec<(String, String)>>,
+    /// Paths that want a cookie, as `(path, name=value)`
+    /// ([`Server::require_cookie`]).
+    cookies: Mutex<Vec<(String, String)>>,
     /// Requests refused with 401 for a missing or wrong `Authorization`.
     pub unauthorized: AtomicUsize,
     /// A delay per 16 KiB for single paths, instead of `chunk_delay_ms`
@@ -419,6 +422,13 @@ impl Server {
         self.url_for(path)
     }
 
+    /// Refuses every request to `path` with `403` that does not have this
+    /// cookie (`name=value`), whatever others it has.
+    pub fn require_cookie(&self, path: &str, cookie: &str) {
+        let mut cookies = self.state.cookies.lock().unwrap();
+        cookies.push((path.to_owned(), cookie.to_owned()));
+    }
+
     /// Throttles one path on its own: `delay` after each 16 KiB written on
     /// every connection to it, instead of `chunk_delay_ms`. With 16 KiB per
     /// 20 ms a connection carries about 0.8 MiB/s, so a file fetched on
@@ -610,6 +620,16 @@ async fn handle(
     if accepted.is_some_and(|accepted| req.header("authorization") != Some(accepted.as_str())) {
         state.unauthorized.fetch_add(1, Ordering::SeqCst);
         let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        return socket.write_all(resp.as_bytes()).await;
+    }
+    let lacks_cookie = {
+        let sent = req.header("cookie").unwrap_or_default();
+        let has = |cookie: &str| sent.split("; ").any(|sent| sent == cookie);
+        let cookies = state.cookies.lock().unwrap();
+        cookies.iter().any(|(p, c)| *p == req.path && !has(c))
+    };
+    if lacks_cookie {
+        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         return socket.write_all(resp.as_bytes()).await;
     }
 

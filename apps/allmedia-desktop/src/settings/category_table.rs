@@ -437,7 +437,7 @@ impl SettingsView {
             icon(glyph.icon(), glyph.color(t)),
             cut_text("name", category.name.clone(), 1),
             rules_line("matches", category),
-            folder(&category.folder(self.save_to()), t),
+            folder(&self.folder_of(category), t),
             more,
             gap,
             t,

@@ -263,6 +263,8 @@ impl Actor {
             }
             _ => None,
         };
+        // What the file will be, as far as that is known.
+        let mut taken = None;
         match choice {
             Choice::Items { items, selector } => {
                 let Some(count) = list_len else {
@@ -289,15 +291,18 @@ impl Actor {
             Choice::Selector(text) => {
                 let selector = parse_selector(text.trim())?;
                 if let Some(offered) = offered {
-                    offered.pick(&selector).map_err(CoreError::Failed)?;
+                    let pick = offered.pick(&selector).map_err(CoreError::Failed)?;
+                    taken = Some(pick.summary());
                 }
                 entry.meta.selector = Some(text.trim().to_owned());
             }
             Choice::Formats(ids) => {
-                entry.meta.format = Some(match offered {
+                let picked = match offered {
                     Some(offered) => offered.chosen(ids)?,
                     None => ids_alone(ids)?,
-                });
+                };
+                entry.meta.format = Some(picked.clone());
+                taken = Some(picked);
             }
         }
         entry.meta.ask = false;
@@ -305,6 +310,11 @@ impl Actor {
         entry.meta.awaiting_choice = false;
         entry.meta.chosen = true;
         entry.offer = Offer::default();
+        if let (Some(entry), Some(taken)) = (self.jobs.get_mut(&id), taken) {
+            // Where the user was told that it goes ([`Actor::goes_to`]).
+            let name = expected_name(&entry.rec, &entry.meta.with_format(Some(taken)));
+            entry.replace &= !sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
+        }
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
         self.look_for_network_of(id);

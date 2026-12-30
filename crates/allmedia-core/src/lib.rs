@@ -116,6 +116,7 @@
 //! given enough ([`settings::Values::seed_ratio`],
 //! [`settings::Values::seed_time`]). [`JobDetails::torrent`] says how it is
 //! doing, and [`CoreHandle::torrent`] tells everything about one.
+//! [`CoreHandle::set_torrent_limits`] gives one torrent limits of its own.
 //!
 //! All of them share one session, which has one port and starts with the
 //! first torrent ([`CoreConfig::torrents`]).
@@ -179,7 +180,8 @@
 //!   of the time ([`settings::slower`]).
 //! - **The categories.** A download without a folder of its own goes to that
 //!   of its category ([`AddRequest::dir`]). A file stays where it is when the
-//!   rules change.
+//!   rules change. [`CoreHandle::goes_to`] says which folder it is before the
+//!   user chooses what to download.
 //! - **After each download** the core runs the user's command
 //!   ([`settings::read_command`]) with the path of the file as the last
 //!   argument, and sends [`CoreEvent::Finished`].
@@ -273,15 +275,15 @@ pub use preferences::selector_for;
 pub use ranges::JobRange;
 pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
 use source::raised;
-pub use timetable::{Clock, SystemClock};
+pub use timetable::{Clock, SystemClock, category_folder};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot, watch},
 };
 pub use torrents::{
-    FilePriority, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig, TorrentDetails,
-    TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo, TorrentPeer,
-    TorrentStage, TorrentTracker, TorrentTrouble,
+    FilePriority, LimitsInForce, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig,
+    TorrentDetails, TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo,
+    TorrentLimits, TorrentPeer, TorrentStage, TorrentTracker, TorrentTrouble,
 };
 use torrents::{TorrentCommand, asked::Adding};
 pub use waits::Waits;
@@ -301,6 +303,10 @@ pub struct CoreConfig {
     /// neither [`CoreConfig::save_to`] nor the settings name another one.
     pub download_dir: PathBuf,
     /// The folder for new downloads, instead of [`settings::Values::save_to`].
+    /// It counts for the categories too: see [`category_folder`]. And for the
+    /// downloads of earlier runs that have not begun, unless the user has named
+    /// a folder for them; they go back to their own if they don't begin in
+    /// this run either.
     pub save_to: Option<PathBuf>,
     /// Downloads running at the same time; the rest wait in the queue.
     /// Instead of [`settings::Values::downloads_at_once`].
@@ -629,10 +635,26 @@ pub enum Choice {
         /// meanwhile. This is slower, and less good for the others who
         /// download it.
         sequential: bool,
-        /// When it stops sending. `None` leaves it at the settings, now and
-        /// when these change.
+        /// When it stops sending, as [`TorrentLimits::seeding`]. `None` leaves
+        /// that as it is: at the settings, if nobody has said otherwise.
         seed_limit: Option<SeedLimit>,
     },
+}
+
+/// Where the files of a choice go ([`CoreHandle::goes_to`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GoesTo {
+    /// All of them go to this folder.
+    Folder(PathBuf),
+    /// Each goes to the folder of its category, and these are several, or it
+    /// is not known yet what the file will be. This is the download folder
+    /// that they are sorted in.
+    Sorted(PathBuf),
+    /// To several folders, and not because of their categories alone: some of
+    /// the jobs were given a folder of their own, or were added while the
+    /// download folder was another one.
+    Several,
 }
 
 impl AddRequest {
@@ -714,6 +736,12 @@ pub struct JobDetails {
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
     pub format: Option<String>,
+    /// The other videos on the page that could not be had, and why: the job
+    /// is the only one that is left. On the page of a protected film it can be
+    /// the trailer, so this belongs beside the title. As the page was when it
+    /// was last read. Empty for an item of a list: what is missing there is in
+    /// [`Playlist::left_out`], which was seen when the items were chosen.
+    pub left_out: Vec<LeftOut>,
     /// What kind of failure [`JobState::Failed`] is. Cleared when the job
     /// is tried again.
     pub failure: Option<FailureKind>,
@@ -926,6 +954,10 @@ pub(crate) enum Command {
         oneshot::Sender<Result<Offers, CoreError>>,
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
+    GoesTo(
+        Vec<(JobId, Choice)>,
+        oneshot::Sender<Result<GoesTo, CoreError>>,
+    ),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
     WaitsForFolder(JobId, oneshot::Sender<Result<bool, CoreError>>),
     Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
@@ -1168,9 +1200,10 @@ impl CoreHandle {
     /// A job that waits for a choice is not started by this
     /// ([`CoreError::NotAllowed`]): it needs [`CoreHandle::choose`].
     ///
-    /// A torrent that is complete sends again. If it had reached a limit
+    /// A torrent that is complete sends again. If it has reached a limit
     /// ([`TorrentFacts::seeding_end`]), that one doesn't count for it any
-    /// more.
+    /// more: it is off in [`TorrentLimits::seeding`]. One that is higher than
+    /// what it has sent by now still counts.
     pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Resume(id, r)).await?
     }
@@ -1382,6 +1415,27 @@ impl CoreHandle {
         self.ask(|r| Command::Choose(id, choice, r)).await?
     }
 
+    /// Which folder the files of these jobs go to if this is chosen for them,
+    /// with the user's categories as they are now. The folder of a job that
+    /// waits for a choice ([`JobDetails::folder`]) goes by what its link
+    /// looks like, and a video and its sound alone can belong to two
+    /// categories.
+    ///
+    /// For the time before [`CoreHandle::choose`]: nothing is changed, and no
+    /// server is asked. While [`CoreHandle::offers`] is at work, the answer
+    /// goes by what was known before, so ask again after it. A choice that
+    /// can't be had is answered as one that nothing is known of.
+    ///
+    /// A job that waits for nothing goes to the folder it has, and so does
+    /// one whose folder the user has named ([`AddRequest::dir`],
+    /// [`CoreHandle::set_folder`]).
+    ///
+    /// Only the server knows the name that a file has in the end. Where it
+    /// says that the file is of another kind than the page did, that counts.
+    pub async fn goes_to(&self, choices: Vec<(JobId, Choice)>) -> Result<GoesTo, CoreError> {
+        self.ask(|r| Command::GoesTo(choices, r)).await?
+    }
+
     /// Has the file of a job go to another folder, which is made if it is not
     /// there. Of a list that waits for a choice it is the folder for all of
     /// its items. When this returns, it is saved, and told with
@@ -1456,6 +1510,28 @@ impl CoreHandle {
             .await?
     }
 
+    /// Gives a torrent limits of its own, or with `None` in their place those
+    /// of the settings again. All three are set. This counts at once, also
+    /// while it runs, and is saved with the job.
+    ///
+    /// A speed limit counts beside the general one, so the smaller of the two
+    /// is what is seen, and what this torrent leaves of the general one is for
+    /// the others. A seeding limit takes the place of the general one. A
+    /// torrent that sends and has reached it ends; one that has ended stays
+    /// so with a higher limit too, until [`CoreHandle::resume`].
+    ///
+    /// [`CoreError::NotAllowed`]: the job is no torrent.
+    /// [`CoreError::InvalidSetting`]: a limit is out of the range that the
+    /// settings have for it. Nothing has changed then.
+    pub async fn set_torrent_limits(
+        &self,
+        id: JobId,
+        limits: TorrentLimits,
+    ) -> Result<(), CoreError> {
+        self.ask(|r| Command::Torrent(TorrentCommand::SetLimits(id, limits, r)))
+            .await?
+    }
+
     /// Ends the sending of a torrent that is complete, for good or until
     /// [`CoreHandle::resume`]. [`CoreError::NotAllowed`] if it isn't complete,
     /// or has ended already.
@@ -1493,10 +1569,10 @@ impl CoreHandle {
     /// - the categories. Downloads that have no file yet go to the folders of
     ///   the new ones; a file that was begun or is complete stays where it is,
     /// - the command after a download, and what is told to the app with
-    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`].
-    /// - the upload limit, and when torrents stop sending, but for those that
-    ///   have a limit of their own. The upload slots are for torrents that
-    ///   start from now on.
+    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`],
+    /// - the upload limit and the upload slots, for torrents that run too,
+    /// - when torrents stop sending, but for those that have a limit of their
+    ///   own ([`CoreHandle::set_torrent_limits`]).
     ///
     /// The port for torrents and the search for peers without a tracker
     /// ([`settings::Values::find_peers`]) count from the first torrent that

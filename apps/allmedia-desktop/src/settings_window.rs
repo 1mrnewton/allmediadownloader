@@ -47,6 +47,17 @@ use crate::{
 /// Opens a file or a folder with the system.
 pub(crate) type OpenPath = Rc<dyn Fn(&Path, &mut App)>;
 
+/// Looks whether files can be saved in a folder, beside the interface.
+pub(crate) type TryFolder = Rc<dyn Fn(PathBuf, &App) -> Task<bool>>;
+
+/// By making a file in it.
+pub(crate) fn try_folder() -> TryFolder {
+    Rc::new(|folder, cx| {
+        cx.background_executor()
+            .spawn(async move { can_write(&folder) })
+    })
+}
+
 /// What the settings need of the app.
 pub(crate) struct Setup {
     pub(crate) core: CoreHandle,
@@ -62,6 +73,7 @@ pub(crate) struct Setup {
     pub(crate) forced: ThemeChoice,
     pub(crate) pick_path: PickPath,
     pub(crate) open_path: OpenPath,
+    pub(crate) try_folder: TryFolder,
 }
 
 /// The settings as the app follows them, and their window while it is open.
@@ -73,6 +85,12 @@ struct Keeper {
     open: Option<Open>,
     /// The look for ffmpeg that counts.
     look: Option<Task<()>>,
+    /// How many folders were chosen for downloads, here or in the banner of
+    /// the main window, and which of these choices the core has been given
+    /// last. One look can take much longer than the next, and an older choice
+    /// never comes after a newer one.
+    folders_chosen: u64,
+    folder_made: u64,
     /// The changes of the window that the core has made.
     made: mpsc::UnboundedSender<ChangeId>,
     _events: Task<()>,
@@ -133,6 +151,8 @@ pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: WindowHandle<MainVie
         now,
         open: None,
         look: None,
+        folders_chosen: 0,
+        folder_made: 0,
         made,
         _events: cx.spawn(async move |this, cx| {
             pump(core, events, heard, this, cx).await;
@@ -296,6 +316,18 @@ pub(crate) fn close(cx: &mut App) {
     }
 }
 
+/// The main window gives the core another folder for downloads. That is newer
+/// than what was chosen in the settings and is still looked at.
+pub(crate) fn folder_chosen_elsewhere(cx: &mut App) {
+    let Some(TheKeeper(keeper)) = cx.try_global() else {
+        return;
+    };
+    keeper.clone().update(cx, |this, _| {
+        this.folders_chosen += 1;
+        this.folder_made = this.folders_chosen;
+    });
+}
+
 /// Sets the theme from the window's appearance, now and whenever the system
 /// switches between light and dark. Replacing the global and redrawing the
 /// window re-themes every surface in one frame.
@@ -372,14 +404,20 @@ impl Keeper {
             Change::SaveTo(Some(folder)) if folder.is_absolute() => folder,
             _ => return self.make(id, change, cx),
         };
-        let folder = folder.clone();
-        let look = cx
-            .background_executor()
-            .spawn(async move { can_write(&folder) });
+        let look = (self.setup.try_folder)(folder.clone(), cx);
+        self.folders_chosen += 1;
+        let choice = self.folders_chosen;
         cx.spawn(async move |this, cx| {
             let can = look.await;
             let _ = this.update(cx, |this, cx| {
+                if choice < this.folder_made {
+                    // A newer one counts by now. The window hears that this
+                    // one is settled, and shows the settings as they are.
+                    let _ = this.made.send(id);
+                    return;
+                }
                 if can {
+                    this.folder_made = choice;
                     return this.make(id, change, cx);
                 }
                 this.on_window(cx, |view, window, cx| {

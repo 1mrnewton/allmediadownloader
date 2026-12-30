@@ -14,7 +14,10 @@ use allmedia_torrent::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::record::{Marks, Seeding, TorrentMeta};
+use super::{
+    limits::{LimitsInForce, TorrentLimits},
+    record::{Marks, Seeding, TorrentMeta},
+};
 use crate::{JobRange, ranges::close_gaps};
 
 /// What is in a torrent, before anything of it is downloaded
@@ -130,9 +133,11 @@ pub enum TorrentStage {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SeedingEnd {
-    /// It has sent as much as [`crate::settings::Values::seed_ratio`] says.
+    /// It has sent as much as [`crate::settings::Values::seed_ratio`] says, or
+    /// its own limit ([`TorrentLimits::seeding`]).
     Ratio,
-    /// It has sent for as long as [`crate::settings::Values::seed_time`] says.
+    /// It has sent for as long as [`crate::settings::Values::seed_time`] says,
+    /// or its own limit.
     Time,
     /// The user has ended it.
     Stopped,
@@ -299,6 +304,11 @@ pub struct TorrentDetails {
     /// Where others can connect to this app, while a torrent has run. The
     /// port is another than that in the settings if that was taken.
     pub listens_at: Option<SocketAddr>,
+    /// What is set for this torrent alone. Where that is `None` the general
+    /// limit counts alone.
+    pub limits: TorrentLimits,
+    /// What comes of that and the general limits, for now.
+    pub in_force: LimitsInForce,
 }
 
 /// How far a file of a torrent is.

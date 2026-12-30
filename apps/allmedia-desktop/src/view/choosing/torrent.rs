@@ -8,7 +8,7 @@ use gpui::{Context, DismissEvent, Entity, Subscription, Task, Window, prelude::*
 use tracing::warn;
 
 use super::{
-    super::{needs, questions::NotTaken, words},
+    super::{model::Row, needs, questions::NotTaken, words},
     MainView, Opened, keys,
 };
 use crate::{
@@ -79,7 +79,8 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let (torrent, files) = offer_of(info);
-        let folder = self.folder_of(&[id]);
+        let own = self.list.get(id).and_then(Row::folder);
+        let folder = own.unwrap_or(&self.folder).to_owned();
         let options = Options {
             space: self.space_in(&folder),
             folder: folder.clone(),

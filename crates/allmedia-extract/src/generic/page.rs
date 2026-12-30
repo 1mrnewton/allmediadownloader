@@ -381,13 +381,12 @@ impl Page {
     }
 
     /// The page's media: one video, or a playlist of several. A video without
-    /// formats is left out, or stands for the page that shows it. The playlist
+    /// formats is left out, or stands for the page that shows it. The answer
     /// says why one is not in it, unless it is no video at all.
     ///
-    /// One that is left alone is no playlist of one, though that could say
-    /// what became of the others: nobody would be asked for its quality, and
-    /// most pages with a protected film and its trailer are read for the first
-    /// time. A job for one of the others finds only that it is not there.
+    /// One that is left alone is no playlist of one: nobody would be asked for
+    /// its quality. It says itself what became of the others. A page of
+    /// another site that stands for the only video can't.
     pub(super) fn describe(&self, videos: Vec<Video>) -> Result<Extraction, ExtractError> {
         let mut entries = Vec::new();
         let mut left_out = Vec::new();
@@ -426,7 +425,10 @@ impl Page {
             }));
         }
         match entries.pop() {
-            Some(PlaylistEntry::Media(info)) => Ok(Extraction::Media(info)),
+            Some(PlaylistEntry::Media(mut info)) => {
+                info.left_out = left_out;
+                Ok(Extraction::Media(info))
+            }
             Some(PlaylistEntry::Url { url, .. }) => Ok(Extraction::Redirect(url)),
             None => Err(match refusal {
                 None | Some(ExtractError::NoMedia(_)) => {

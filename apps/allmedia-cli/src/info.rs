@@ -174,6 +174,9 @@ fn media(m: &MediaInfo, pick: std::result::Result<&[String], &Failure>) -> Strin
     if m.drm {
         out.push_str("drm:         yes (can't be downloaded)\n");
     }
+    if let Some(missing) = ui::left_out(&m.left_out) {
+        let _ = writeln!(out, "left out:    {missing}");
+    }
     let mut rows = vec![["id", "ext", "resolution", "proto", "size", "note"].map(str::to_owned)];
     rows.extend(m.formats.iter().map(|f| row(f, m.duration_ms)));
     // By id: the tracks of one manifest all have its link.
@@ -785,6 +788,36 @@ site:        test
                 assert!(text.contains(&row), "{text}");
             }
         }
+    }
+
+    /// OneDrive's link to a file lets anybody in who has it, for an hour.
+    #[tokio::test]
+    async fn a_file_on_onedrive_is_shown_without_the_query_of_its_link() {
+        const REPLY: &str =
+            include_str!("../../../crates/allmedia-extractors/tests/fixtures/onedrive-item.json");
+        assert!(REPLY.contains("&tempauth="), "no key to leave out");
+        const SHARED: &str = "/shares/u!aHR0cHM6Ly8xZHJ2Lm1zL3UvcyFhYmM/driveItem";
+        let token = r#"{"authScheme": "badger", "token": "invented"}"#;
+        let base = serve_pages(vec![
+            Page::new("/token", "application/json", token),
+            Page::new(SHARED, "application/json", REPLY),
+        ])
+        .await;
+        let mut patches = PatchSet::new();
+        patches.set("onedrive", "token_url", format!("{base}/token").into());
+        patches.set("onedrive", "api_base", base.into());
+        let cx = ExtractCx::new(Net::new(&NetConfig::default()).unwrap())
+            .with_patches(Arc::new(patches));
+        let link = url("https://1drv.ms/u/s!abc");
+        let registry = allmedia_extractors::registry();
+        let Extraction::File(file) = registry.extract(&cx, &link).await.unwrap() else {
+            panic!("expected a file");
+        };
+        // The download still has all of it.
+        assert!(file.url.query().is_some_and(|q| q.contains("tempauth=")));
+        let text = describe(&link, Inspection::File(file), None).unwrap();
+        assert!(text.ends_with("\nlink:        https://1drv.ms/u/s!abc\n"));
+        assert!(!text.contains(['?', '&', '=']), "{text}");
     }
 
     /// A site that shares a file and a folder. The links to the files have a

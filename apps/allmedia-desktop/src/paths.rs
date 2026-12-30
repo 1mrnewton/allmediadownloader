@@ -54,8 +54,12 @@ impl SaveFolder {
 
 impl Paths {
     /// The OS defaults. `ALLMEDIA_DATA_DIR` stands in for the one of the data,
-    /// and `ALLMEDIA_DOWNLOAD_DIR` keeps all new files in another folder
-    /// (development, portable installs).
+    /// and `ALLMEDIA_DOWNLOAD_DIR` for the folder of new downloads
+    /// (development, portable installs). For this run it also has the folders
+    /// of all categories in it ([`allmedia_core::category_folder`]), and takes
+    /// what is in the list from before and has not begun. Two kinds of file go
+    /// elsewhere still: those that the user has named a folder for, and those
+    /// that an earlier run has begun elsewhere.
     pub(crate) fn detect() -> Self {
         let home = home();
         Self {

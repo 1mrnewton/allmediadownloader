@@ -205,6 +205,28 @@ async fn a_protected_path_wants_its_password_on_every_request() {
 }
 
 #[tokio::test]
+async fn a_path_that_wants_a_cookie() {
+    let server = serve(ServerConfig::new(100)).await;
+    let net = net();
+    server.require_cookie("/file.bin", "pass=1");
+    for (cookies, is_let_in) in [
+        (None, false),
+        (Some("pass=12"), false),
+        (Some("a=b; pass=1"), true),
+    ] {
+        let mut b = net.get(server.url());
+        if let Some(cookies) = cookies {
+            b = b.header("Cookie", cookies);
+        }
+        let status = net.send_builder(b).await.map_err(|e| e.status());
+        match is_let_in {
+            true => assert!(status.is_ok(), "{cookies:?}"),
+            false => assert_eq!(status.unwrap_err(), Some(StatusCode::FORBIDDEN)),
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_stream_has_no_length_and_no_ranges() {
     let server = serve(ServerConfig::new(100)).await;
     let stream = server.add_stream("/live", 40 * 1024);

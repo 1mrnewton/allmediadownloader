@@ -69,6 +69,7 @@
 mod expand;
 #[path = "../fresh/actor.rs"]
 mod fresh;
+mod goes_to;
 mod jobs;
 mod progress;
 mod row_facts;
@@ -107,7 +108,7 @@ pub(crate) use save::FIRST_PAUSE;
 use save::{Part, Unsaved};
 use shutdown::Closing;
 pub(crate) use shutdown::SHUTDOWN_GRACE;
-use timetable::{expected_name, known_name, sort};
+use timetable::{known_name, sort_at_start};
 use torrents::Torrents;
 
 use crate::{
@@ -450,7 +451,7 @@ impl Actor {
         let row_facts = RowFacts::new(&config, &net);
         let engine = Engine::new(net.clone());
         let clock = config.timetable.then(|| config.clock.clone());
-        let timetable = Timetable::new(clock, preferences.saved().clone());
+        let timetable = Timetable::new(clock, preferences.saved().clone(), config.save_to.clone());
         let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
         let places = match config.ffmpeg_folders.clone() {
             Some(folders) => Discovery::new()
@@ -578,8 +579,7 @@ impl Actor {
                     place += 1;
                     place
                 });
-                let name = expected_name(&entry.rec, &entry.meta);
-                sort(&actor.timetable, &entry.meta, &mut entry.rec, &name);
+                sort_at_start(&actor.timetable, entry);
                 entry.told_scheduled = entry.scheduled(&actor.timetable);
             }
         }
@@ -705,6 +705,7 @@ impl Actor {
                 self.schedule().await;
                 let _ = reply.send(r);
             }
+            Command::GoesTo(choices, reply) => self.goes_to(choices, reply),
             Command::SetFolder(id, folder, reply) => {
                 let _ = reply.send(self.set_folder(id, folder).await);
             }
@@ -1188,6 +1189,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
                 .as_ref()
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
+            left_out: meta.left_out.clone(),
             failure: meta.failure.filter(|_| has_failed),
             facts: match has_failed {
                 true => meta.facts.clone(),

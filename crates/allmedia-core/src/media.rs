@@ -6,7 +6,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Selector,
-    types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol},
+    types::{FileInfo, Format, LeftOut, MediaInfo, Playlist, Protocol},
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
@@ -19,7 +19,7 @@ use tracing::debug;
 use crate::{
     CoreError, Failure, FailureKind, FormatPick, caught,
     cookies::Sent,
-    failure::after_a_look,
+    failure::{after_a_look, shorten_links},
     list::{Item, item_gone, not_expanded},
     live::Sites,
     naming::name_of_media,
@@ -236,18 +236,26 @@ pub(crate) struct Facts {
     /// `None` for a file a site shares, where there is nothing to choose,
     /// and for a media no format of which can be downloaded.
     pub(crate) format: Option<FormatPick>,
+    /// The others on its page that could not be had. Their words have lost
+    /// what is secret in a link: they are saved.
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 impl Facts {
     /// What is known of `info` before a format is chosen.
     pub(crate) fn of(info: &MediaInfo) -> Self {
         let title = info.title.trim();
+        let mut left_out = info.left_out.clone();
+        for other in &mut left_out {
+            other.message = shorten_links(&other.message);
+        }
         Self {
             title: (!title.is_empty()).then(|| title.to_owned()),
             site: info.extractor.clone(),
             thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
             duration_ms: info.duration_ms,
             format: None,
+            left_out,
         }
     }
 }
@@ -363,8 +371,7 @@ impl Media {
         let looked = match self.extract_patiently(&watched).await {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
-                    // A post can lose items until a single one is left.
-                    Some(item) => item.find(vec![PlaylistEntry::Media(info)], &[]),
+                    Some(item) => item.find_beside(info),
                     None => Ok(info),
                 };
                 return match info {

@@ -1127,6 +1127,39 @@ async fn a_protected_video_of_a_list_is_told() {
     assert_eq!(sandbox.files("out").len(), 2);
 }
 
+/// The page of a film with a free trailer: the trailer is no list, and is not
+/// taken for the film in silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protected_video_beside_the_only_free_one_is_told() {
+    let film = "#EXTM3U\n#EXT-X-TARGETDURATION:9\n\
+        #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://1\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
+        #EXTINF:9,\na.ts\n#EXT-X-ENDLIST\n";
+    let base = serve_pages(vec![
+        Page::new(
+            "/watch",
+            "text/html",
+            "<title>Film</title><video src=\"/film.m3u8\"></video>\
+             <video title=\"Trailer\" src=\"/trailer.mp4\"></video>",
+        ),
+        Page::new("/film.m3u8", "application/vnd.apple.mpegurl", film),
+        Page::new("/trailer.mp4", "video/mp4", vec![b'x'; 20 * KIB]),
+    ])
+    .await;
+    let link = format!("{base}/watch");
+    let sandbox = Sandbox::new("only-free");
+    let words = "1 video is DRM-protected and can't be downloaded";
+    let ran = sandbox.run(&["info", &link]).ok();
+    let lines = format!("title:       Trailer\nsite:        generic\nleft out:    {words}\n\n");
+    assert!(ran.out.starts_with(&lines), "{}", ran.out);
+    for more in [&[][..], &["--items", "all"]] {
+        let ran = sandbox.run(&[&["get", &link], more].concat()).ok();
+        assert_eq!(ran.err.matches(words).count(), 1, "{}", ran.err);
+        assert!(ran.err.contains(&format!("\n{words}.\n")), "{}", ran.err);
+        assert_eq!(sandbox.files("out"), ["Trailer.mp4"]);
+        std::fs::remove_file(sandbox.path("out/Trailer.mp4")).unwrap();
+    }
+}
+
 /// Three digits of it, and the same three.
 #[tokio::test(flavor = "multi_thread")]
 async fn both_commands_tell_one_size_in_one_unit() {

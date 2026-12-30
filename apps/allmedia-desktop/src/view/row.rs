@@ -10,7 +10,9 @@ use gpui::{
 };
 
 use super::{
-    MainView, keys,
+    MainView,
+    failures::Said,
+    keys,
     model::{Action, Bar, Columns, Row, SEPARATOR, Tone},
     words::key,
 };
@@ -425,17 +427,21 @@ impl MainView {
             ui::mark(state.mark(), color).into_any_element()
         };
         let around = self.surroundings();
-        let failure = row.failure_message(&around);
+        let failure = row.failure(&around);
+        let whole = failure.as_ref().map(Said::whole);
         // The facts have a tooltip when they are cut. A failure always has
         // one, on all of the line: also where only a hint of it stands there.
-        let facts = match row.hint(&around).as_ref().or(failure.as_ref()) {
-            Some(text) => Some(
+        let facts = match row.hint(&around).map(Said::Text).or(failure) {
+            Some(Said::Text(text)) => Some(
                 div()
                     .id("failure")
                     .debug_selector(|| format!("hint {text}"))
                     .one_line()
                     .child(format!("{SEPARATOR}{text}")),
             ),
+            Some(Said::Folder(said)) => {
+                Some(div().id("failure").child(said.line("hint", SEPARATOR)))
+            }
             None => Some(row.facts().join(SEPARATOR))
                 .filter(|facts| !facts.is_empty())
                 .map(|facts| {
@@ -476,7 +482,7 @@ impl MainView {
                             .child(state.word()),
                     )
                     .children(facts)
-                    .when_some(failure, |line, failure| line.tip(failure)),
+                    .when_some(whole, |line, whole| line.tip(whole)),
             )
     }
 }

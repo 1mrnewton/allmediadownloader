@@ -1,10 +1,10 @@
 //! The settings window in the app: over a real core, with the main window
 //! beside it, and again after the app has been started anew.
 
-use std::{cell::RefCell, fs, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, fs, rc::Rc, sync::Arc};
 
 use allmedia_core::{
-    Settings,
+    GoesTo, Settings,
     settings::{AskQuality, Change, Field, Limit, Quality, Slot, ThemeChoice as Theming, Time},
 };
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
@@ -20,12 +20,12 @@ use crate::{
     quit::{LastSave, QUIT_WAIT},
     settings::{Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
     settings_window::{self, Setup},
-    sheet::FormatSheet,
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
     title_bar::tests::take_notes,
 };
 
 mod cookies;
+mod folders;
 
 /// The app: both windows, and what the system would do for them.
 struct Desk<'a> {
@@ -34,7 +34,11 @@ struct Desk<'a> {
     picks: Rc<RefCell<Option<PathBuf>>>,
     /// What was opened with the system.
     opened: Rc<RefCell<Vec<PathBuf>>>,
+    held: Held,
 }
+
+/// The folders whose next look ends only when the test says so.
+type Held = Rc<RefCell<HashMap<PathBuf, oneshot::Receiver<()>>>>;
 
 /// The settings window.
 struct Pane {
@@ -58,6 +62,7 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
     });
     let picks: Rc<RefCell<Option<PathBuf>>> = Rc::default();
     let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let held = Held::default();
     let pick_path: PickPath = Rc::new({
         let picks = picks.clone();
         move |_, _, _| Task::ready(picks.take())
@@ -83,6 +88,20 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
             let opened = opened.clone();
             move |path, _| opened.borrow_mut().push(path.to_owned())
         }),
+        try_folder: Rc::new({
+            let held = held.clone();
+            let look = settings_window::try_folder();
+            move |folder, cx| {
+                let gate = held.borrow_mut().remove(&folder);
+                let look = look(folder, cx);
+                cx.spawn(async move |_| {
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                    look.await
+                })
+            }
+        }),
     };
     let now = wait(screen.core().settings()).unwrap();
     screen.cx.update(|window, cx| {
@@ -98,6 +117,7 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
         screen,
         picks,
         opened,
+        held,
     }
 }
 
@@ -1042,7 +1062,8 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     let sentence = says(&mut desk, first);
     let own = "/downloads. Choose another folder in Settings.";
     assert!(sentence.starts_with("Can’t write to ") && sentence.ends_with(own));
-    desk.screen.until("the banner", |view| view.folder_blocked);
+    desk.screen
+        .until("the banner", |view| view.blocked_folder().is_some());
     desk.screen.cx.run_until_parked();
 
     // One that is no better, and the banner is about that one at once.
@@ -1051,7 +1072,7 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     desk.picks.replace(Some(other.clone()));
     desk.screen.press_banner();
     desk.screen.until("the other folder", |view| {
-        view.folder == other && view.folder_blocked && view.folder_watch.is_some()
+        view.folder == other && view.blocked_folder() == Some(&*other)
     });
     close_folder(&other, 0o755);
 
@@ -1059,7 +1080,7 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     desk.screen.press_banner();
     desk.until_set("the folder", |now| now.save_to.as_ref() == Some(&good));
     desk.screen.until("the end of the banner", |view| {
-        view.folder == good && !view.folder_blocked
+        view.folder == good && view.blocked_folder().is_none()
     });
     assert_eq!(says(&mut desk, first), sentence, "it names its own folder");
 
@@ -1150,7 +1171,7 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     let core = desk.screen.core();
     wait(core.change_setting(Change::SaveTo(Some(good.clone())))).unwrap();
     desk.screen.until("the folder", |view| {
-        view.folder == *good && !view.folder_blocked
+        view.folder == *good && view.blocked_folder().is_none()
     });
     desk.screen.click("retry song");
     assert!(desk.screen.file(id) == *song);
@@ -1160,8 +1181,9 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     close_folder(&shut, 0o755);
 }
 
-/// `ALLMEDIA_DOWNLOAD_DIR` keeps a run away from the user's folders, also from
-/// one that they have set.
+/// `ALLMEDIA_DOWNLOAD_DIR` stands in for the folder of new downloads, also for
+/// one that the user has set. What it does to the folders of the categories is
+/// tested in `folders`.
 #[gpui::test]
 fn a_folder_from_the_environment_counts_for_the_run_and_is_not_saved(cx: &mut TestAppContext) {
     let ground = Ground::new("set-given");
@@ -1482,10 +1504,9 @@ fn a_folder_goes_to_the_shared_sheet_that_asked_for_it(cx: &mut TestAppContext) 
     let answer = pickers.borrow_mut().pop().unwrap();
     let _ = answer.send(late.clone());
     desk.screen.cx.run_until_parked();
-    let shown = |desk: &mut Desk, sheet: &Entity<FormatSheet>| {
-        sheet.read_with(desk.screen.cx, |sheet, _| sheet.folder().to_owned())
-    };
-    assert_eq!(shown(&mut desk, &sheet), desk.screen.folders.0.downloads);
+    // Both are videos, and go where those go by themselves.
+    let video = GoesTo::Folder(desk.screen.folders.0.downloads.join("Video"));
+    desk.screen.until_goes_to(&sheet, &video);
 
     // Two ask, and the answer finds two others.
     desk.screen.keys("tab tab tab space");
@@ -1501,10 +1522,11 @@ fn a_folder_goes_to_the_shared_sheet_that_asked_for_it(cx: &mut TestAppContext) 
     let late_picker = pickers.borrow_mut().pop().unwrap();
     let _ = late_picker.send(late.clone());
     desk.screen.cx.run_until_parked();
-    assert_eq!(shown(&mut desk, &sheet), desk.screen.folders.0.downloads);
+    desk.screen.until_goes_to(&sheet, &video);
     own_picker.send(own.clone()).unwrap();
     desk.screen.cx.run_until_parked();
-    assert_eq!(shown(&mut desk, &sheet), own);
+    let shown = sheet.read_with(desk.screen.cx, |sheet, _| sheet.goes_to());
+    assert_eq!(shown, Some(GoesTo::Folder(own.clone())));
 
     // It is for all of them, and for these alone.
     desk.screen.keys("shift-tab shift-tab shift-tab enter");

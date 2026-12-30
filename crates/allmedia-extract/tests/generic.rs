@@ -209,10 +209,17 @@ async fn short_links_go_back_to_the_registry() {
         other => panic!("expected the site's answer, got {other:?}"),
     }
 
-    // A short link to a file is the file: nothing to hand over.
+    // A short link to a file is the file: nothing to hand over. It is named
+    // like what it leads to, and downloaded from where it was asked for.
     let to_file = serve_redirect(format!("{base}/clip.mp4")).await;
     match Generic.extract(&cx, &to_file).await.expect("file") {
-        Extraction::Media(info) => assert_eq!(info.formats[0].id, "direct"),
+        Extraction::Media(info) => {
+            assert_eq!((&*info.title, &*info.formats[0].id), ("clip", "direct"));
+            assert_eq!(
+                (&info.formats[0].url, &info.webpage_url),
+                (&to_file, &to_file)
+            );
+        }
         other => panic!("expected media, got {other:?}"),
     }
 }

@@ -552,7 +552,7 @@ impl Data {
 ///
 /// Done for all words at one place: links get into them from the errors of
 /// extractors, of the engine, and from what a site itself says.
-fn shorten_links(text: &str) -> String {
+pub(crate) fn shorten_links(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(colon) = rest.find("://") {
