@@ -11,6 +11,7 @@
 //!   of it
 //! - `run`: the life of a torrent in the session, in a task of its own
 //! - `hub`: the session, started with the first torrent, and its limits
+//! - `limits`: what one torrent may take and give, beside what counts for all
 //! - `kept`: what is saved beside the database: the torrent files, how far
 //!   each torrent is, the nodes of the DHT
 //! - `place`: where the files go, and their removal
@@ -23,6 +24,7 @@ pub(crate) mod facts;
 pub(crate) mod failures;
 pub(crate) mod hub;
 pub(crate) mod kept;
+pub(crate) mod limits;
 pub(crate) mod place;
 pub(crate) mod record;
 pub(crate) mod run;
@@ -47,6 +49,7 @@ pub use facts::{
     FilePriority, SeedingEnd, TorrentCondition, TorrentDetails, TorrentEntry, TorrentFacts,
     TorrentFileState, TorrentInfo, TorrentPeer, TorrentStage, TorrentTracker, TorrentTrouble,
 };
+pub use limits::{LimitsInForce, TorrentLimits};
 pub use record::SeedLimit;
 
 /// How torrents reach others, beside what the user can set
@@ -131,6 +134,7 @@ pub(crate) enum TorrentCommand {
         oneshot::Sender<Result<(), CoreError>>,
     ),
     SetSequential(JobId, bool, oneshot::Sender<Result<(), CoreError>>),
+    SetLimits(JobId, TorrentLimits, oneshot::Sender<Result<(), CoreError>>),
     StopSeeding(JobId, oneshot::Sender<Result<(), CoreError>>),
 }
 

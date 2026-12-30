@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::addresses::PeerSource;
-use super::config::SeedLimit;
+use super::config::{Enough, SeedLimit};
 use super::trackers::TrackerInfo;
 #[cfg(feature = "webseed")]
 use super::web::WebSeedInfo;
@@ -110,6 +110,10 @@ pub struct TorrentStats {
     pub dials: u64,
     /// How long it has been seeding, with earlier runs.
     pub seeding: Duration,
+    /// It has reached this part of its [`SeedLimit`]. From then on it is about
+    /// to end, or has ended, and another limit changes nothing. `None` if it
+    /// was stopped before that.
+    pub enough: Option<Enough>,
     /// Bytes held in memory for the disk and for peers.
     pub buffered: usize,
 }
@@ -135,6 +139,7 @@ impl TorrentStats {
             addresses: 0,
             dials: 0,
             seeding: Duration::ZERO,
+            enough: None,
             buffered: 0,
         }
     }
@@ -316,14 +321,16 @@ impl TorrentHandle {
         self.send(Command::SetSequential(is_sequential)).await
     }
 
-    /// Changes when it has given enough.
+    /// Changes when it has given enough. It is too late for that once it has
+    /// reached the limit before this one ([`TorrentStats::enough`]).
     pub async fn set_seed_limit(&self, limit: SeedLimit) -> Result<(), Error> {
         self.send(Command::SetSeeding(limit)).await
     }
 
     /// Changes [`TorrentRequest::upload_slots`](super::TorrentRequest::upload_slots).
-    /// For a torrent that runs it counts from the next check of its files:
-    /// this is for one that waits for the [choice](Self::choose).
+    /// This counts at once, also for a torrent that runs: with more slots,
+    /// peers that wait get one, and with fewer, some lose theirs. What is on
+    /// its way to those still arrives.
     pub async fn set_upload_slots(&self, slots: usize) -> Result<(), Error> {
         self.send(Command::SetUploadSlots(slots)).await
     }
@@ -408,7 +415,8 @@ impl TorrentHandle {
     }
 
     /// Waits until the torrent has ended: somebody has stopped it, or it has
-    /// reached its [`SeedLimit`]. An error says that it has failed.
+    /// reached its [`SeedLimit`], which [`TorrentStats::enough`] tells. An
+    /// error says that it has failed.
     pub async fn wait(&self) -> Result<(), Error> {
         self.wait_for(|stats| match &stats.state {
             TorrentState::Failed(error) => Some(Err(error.clone())),

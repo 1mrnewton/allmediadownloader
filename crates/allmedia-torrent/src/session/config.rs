@@ -293,14 +293,25 @@ impl SeedLimit {
         time: None,
     };
 
-    /// True if a torrent has given enough that has `has` bytes, has sent
-    /// `sent` and was seeding for so long.
-    pub(super) fn is_reached(&self, sent: u64, has: u64, seeding: Duration) -> bool {
-        let by_ratio = self
-            .ratio
-            .is_some_and(|ratio| sent as f64 >= ratio * has as f64);
-        by_ratio || self.time.is_some_and(|time| seeding >= time)
+    /// Which of the two a torrent has reached that has `has` bytes, has sent
+    /// `sent` and was seeding for so long. The ratio, if it is both.
+    pub(super) fn reached(&self, sent: u64, has: u64, seeding: Duration) -> Option<Enough> {
+        let has_sent = |ratio: f64| sent as f64 >= ratio * has as f64;
+        if self.ratio.is_some_and(has_sent) {
+            return Some(Enough::Ratio);
+        }
+        let is_time = self.time.is_some_and(|time| seeding >= time);
+        is_time.then_some(Enough::Time)
     }
+}
+
+/// Which part of its [`SeedLimit`] a torrent has reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enough {
+    /// It has sent as much as [`SeedLimit::ratio`] says.
+    Ratio,
+    /// It was seeding for as long as [`SeedLimit::time`] says.
+    Time,
 }
 
 #[cfg(test)]
@@ -310,24 +321,27 @@ mod tests {
     #[test]
     fn the_first_limit_that_is_reached_counts() {
         let second = Duration::from_secs(1);
-        assert!(!SeedLimit::NONE.is_reached(u64::MAX, 1, second * 1_000_000));
+        let never = SeedLimit::NONE.reached(u64::MAX, 1, second * 1_000_000);
+        assert_eq!(never, None);
         let both = SeedLimit {
             ratio: Some(1.5),
             time: Some(60 * second),
         };
-        assert!(!both.is_reached(149, 100, 59 * second));
-        assert!(both.is_reached(150, 100, second));
-        assert!(both.is_reached(0, 100, 60 * second));
+        assert_eq!(both.reached(149, 100, 59 * second), None);
+        assert_eq!(both.reached(150, 100, second), Some(Enough::Ratio));
+        assert_eq!(both.reached(0, 100, 60 * second), Some(Enough::Time));
+        assert_eq!(both.reached(150, 100, 60 * second), Some(Enough::Ratio));
         let at_once = SeedLimit {
             ratio: Some(0.0),
             time: None,
         };
-        assert!(at_once.is_reached(0, 100, Duration::ZERO));
+        let reached = at_once.reached(0, 100, Duration::ZERO);
+        assert_eq!(reached, Some(Enough::Ratio));
         // Not a number is never reached, and does no harm.
         let nonsense = SeedLimit {
             ratio: Some(f64::NAN),
             time: None,
         };
-        assert!(!nonsense.is_reached(u64::MAX, 1, second));
+        assert_eq!(nonsense.reached(u64::MAX, 1, second), None);
     }
 }

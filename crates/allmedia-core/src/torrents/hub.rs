@@ -7,17 +7,17 @@ use std::{
     time::Duration,
 };
 
-use allmedia_engine::{RateLimiter, RateShare};
+use allmedia_engine::RateLimiter;
 use allmedia_net::Net;
 use allmedia_settings::PORTS;
 use allmedia_torrent::{
     InfoHash,
-    session::{DhtSettings, Session, SessionConfig, Taken, Throttle, TorrentRequest},
+    session::{DhtSettings, Session, SessionConfig, TorrentRequest},
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tracing::{info, warn};
 
-use super::{TorrentConfig, failures, kept::Kept, run::Event};
+use super::{TorrentConfig, failures, kept::Kept, limits::OwnLimits, run::Event};
 use crate::{Failure, FailureKind, task::Internal};
 
 /// How many ports are tried before the system may name one.
@@ -151,11 +151,18 @@ impl Hub {
         open(any(0)).await
     }
 
-    /// Adds the limits to a torrent. The one for downloads is that of the
-    /// whole app: a torrent has its share in it like any other download.
-    pub(crate) fn limit(&self, request: &mut TorrentRequest) {
-        request.down = Some(Arc::new(Share(self.down.share())));
-        request.up = Some(Arc::new(Share(self.up.share())));
+    /// Adds the limits to a torrent, beside its own. The one for downloads is
+    /// that of the whole app: a torrent has its share in it like any other
+    /// download.
+    pub(crate) fn limit(&self, request: &mut TorrentRequest, own: &OwnLimits) {
+        request.down = Some(own.down(self.down.share()));
+        request.up = Some(own.up(self.up.share()));
+    }
+
+    /// The limits for all, for downloads and for what is sent, in bytes per
+    /// second. 0 is none.
+    pub(crate) fn rates(&self) -> (u64, u64) {
+        (self.down.rate(), self.up.rate())
     }
 
     /// Where peers can connect. `None` while there is no session.
@@ -203,16 +210,6 @@ fn a_port() -> io::Result<u16> {
     let count = u64::from(PORTS.end() - PORTS.start()) + 1;
     let port = u64::from(*PORTS.start()) + random % count;
     u16::try_from(port).map_err(io::Error::other)
-}
-
-/// A torrent's share of a limit.
-#[derive(Debug)]
-struct Share(RateShare);
-
-impl Throttle for Share {
-    fn take(&self, bytes: u64) -> Taken<'_> {
-        Box::pin(self.0.consume(bytes))
-    }
 }
 
 #[cfg(test)]
