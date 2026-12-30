@@ -370,12 +370,27 @@ impl<P: Counted> File<P> {
         }
     }
 
-    /// If there was one after `last`. One that seems to be still to come is
-    /// from before the clock was set back, and there is nothing to wait for.
+    /// If there was one after `last`, or if the server still wants to be left
+    /// alone since.
     async fn look_of_another(&self, last: &Last, pace: &Pace) -> Option<Look> {
-        let look = self.fetcher.last_look().await?;
-        let after_last = look.at > last.look.at && look.at <= (pace.now)();
-        after_last.then_some(look)
+        let mut look = self.fetcher.last_look().await?;
+        let now = (pace.now)();
+        if look.at > now {
+            // The clock was set back since. As in `rest`, all of it counts
+            // from now.
+            look.at = now;
+            return match self.fetcher.keep_look(look).await {
+                Ok(look) => Some(look),
+                // It will seem to be still to come the next time as well. So
+                // what the server wants is waited for, but only once.
+                Err(_) => (look.leave_alone > last.look.leave_alone).then_some(look),
+            };
+        }
+        // Not only one that was later than `last`: when a clock is set back,
+        // the other program may have noticed, and this one not.
+        let since = now.duration_since(look.at).unwrap_or_default();
+        let is_left_alone = look.leave_alone.min(LONGEST_PAUSE) > since;
+        (look.at > last.look.at || is_left_alone).then_some(look)
     }
 
     /// Takes into use what another program has brought.
@@ -583,10 +598,12 @@ mod tests {
         }
 
         /// Waits until the app has read it a few times more. If it was time
-        /// for a look, that has begun by then.
+        /// for a look, the server was asked by then: up to the end of a look
+        /// it is read four times, and an app that was just dropped may read it
+        /// once more, too.
         async fn is_read(&self) {
             let reads = || lock(&self.0).1;
-            let enough = reads() + 4;
+            let enough = reads() + 8;
             while reads() < enough {
                 sleep(Duration::from_millis(1)).await;
             }
@@ -675,6 +692,23 @@ mod tests {
             let closing = watch::Sender::new(false);
             sites.keep_fresh(closing.subscribe());
             App { sites, closing }
+        }
+
+        /// Another program with the folder was told at `at` to leave the
+        /// server alone for a day.
+        async fn another_was_told(&self, source: Url, at: SystemTime) {
+            let net = Net::new(&NetConfig::default()).unwrap();
+            let app = "0.1.0".parse().unwrap();
+            let mut config = Config::new(net, &*self.folder, app);
+            config.source = Some(source);
+            let look = Look {
+                at,
+                is_over: true,
+                failures: 1,
+                leave_alone: DAY,
+            };
+            let kept = Fetcher::<Payload>::new(config).keep_look(look).await;
+            assert_eq!(kept.unwrap(), look);
         }
     }
 
@@ -834,6 +868,11 @@ mod tests {
             place.wall.goes_on(HOUR + MINUTE);
             place.wall.is_read().await;
             assert_eq!(looks(), 3);
+            // To its end. One that was cut short would count as a failure.
+            let now = crate::live::unix_ms(place.wall.now());
+            while app.sites.status().looked_at != Some(now) {
+                sleep(Duration::from_millis(1)).await;
+            }
             drop(app);
 
             // While no app runs. Each start is a short one, as those of the
@@ -849,6 +888,121 @@ mod tests {
             let _app = place.start(source);
             place.wall.is_read().await;
             assert_eq!(looks(), 4);
+        }
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Program and server for the next tests: the program has looked once, and
+    /// an hour later another one was told to leave the server alone for a day.
+    async fn told_to_another(name: &str) -> (Place, App, PageServer) {
+        let (server, source) = nothing_there().await;
+        let mut place = Place::new(name);
+        place.again_after = 5 * MINUTE;
+        let app = place.start(source.clone());
+        app.has_looked().await;
+        place.wall.goes_on(HOUR);
+        place.another_was_told(source, place.wall.now()).await;
+        (place, app, server)
+    }
+
+    /// Nothing is asked in the day from now, neither by itself nor for a page.
+    /// Then it is.
+    async fn leaves_the_server_alone_for_a_day(place: &Place, app: &App, server: &PageServer) {
+        let looks = || server.requests_to(FILE).len();
+        let mut passed = Duration::ZERO;
+        for until in [Duration::ZERO, 6 * HOUR, 8 * HOUR, DAY - MINUTE] {
+            place.wall.goes_on(until - passed);
+            passed = until;
+            place.wall.is_read().await;
+            is_not_understood(&app.sites).await;
+            assert_eq!(looks(), 1, "after {until:?}");
+        }
+        place.wall.goes_on(MINUTE);
+        is_not_understood(&app.sites).await;
+        assert_eq!(looks(), 2);
+    }
+
+    /// The clock is set back to before what the other one was told, and not to
+    /// before the last look of this program.
+    #[tokio::test]
+    async fn what_another_was_told_a_minute_from_now_counts() {
+        let (place, app, server) = told_to_another("told-later").await;
+        place.wall.is_set_back(MINUTE);
+        leaves_the_server_alone_for_a_day(&place, &app, &server).await;
+    }
+
+    /// The other one has seen that the clock was set back, and put its note
+    /// right. This one slept, and by now it is later than its own last look.
+    #[tokio::test]
+    async fn what_another_was_told_before_the_last_look_counts() {
+        let (server, source) = nothing_there().await;
+        let mut place = Place::new("told-before");
+        place.again_after = 5 * MINUTE;
+        let app = place.start(source.clone());
+        app.has_looked().await;
+        let before = place.wall.now() - MINUTE;
+        place.another_was_told(source, before).await;
+        place.wall.goes_on(DAY - 2 * MINUTE);
+        is_not_understood(&app.sites).await;
+        assert_eq!(server.requests_to(FILE).len(), 1);
+        place.wall.goes_on(MINUTE);
+        is_not_understood(&app.sites).await;
+        assert_eq!(server.requests_to(FILE).len(), 2);
+    }
+
+    /// A folder in which nothing can be made, until this is dropped.
+    #[cfg(unix)]
+    struct ReadOnly<'a>(&'a std::path::Path);
+
+    #[cfg(unix)]
+    impl<'a> ReadOnly<'a> {
+        fn new(folder: &'a std::path::Path) -> Self {
+            let folder = Self(folder);
+            folder.allow(0o555);
+            folder
+        }
+
+        fn allow(&self, mode: u32) {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(self.0, mode).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReadOnly<'_> {
+        fn drop(&mut self) {
+            self.allow(0o755);
+        }
+    }
+
+    /// As on a disk that is full: the note can't be put right.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_note_that_can_not_be_changed_costs_no_more_than_one_pause() {
+        for (told, pause) in [(false, 7 * HOUR), (true, DAY + 4 * HOUR)] {
+            let (server, source) = nothing_there().await;
+            let looks = || server.requests_to(FILE).len();
+            let place = Place::new("read-only");
+            let app = place.start(source.clone());
+            app.has_looked().await;
+            if told {
+                place.wall.goes_on(HOUR);
+                place.another_was_told(source, place.wall.now()).await;
+            }
+            let _read_only = ReadOnly::new(&place.folder);
+            place.wall.is_set_back(100 * DAY);
+            place.wall.is_read().await;
+            place.wall.goes_on(6 * HOUR - MINUTE);
+            place.wall.is_read().await;
+            assert_eq!(looks(), 1);
+            // It finds the note once the pause of its own is over.
+            place.wall.goes_on(HOUR + MINUTE);
+            place.wall.is_read().await;
+            assert_eq!(looks(), if told { 1 } else { 2 });
+            place.wall.goes_on(pause);
+            place.wall.is_read().await;
+            assert_eq!(looks(), if told { 2 } else { 3 });
         }
     }
 
