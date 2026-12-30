@@ -14,7 +14,7 @@ use std::{
 use allmedia_extract::ExtractError;
 use gpui::Task;
 
-use super::{super::commands::Command as Act, choosing::Site, *};
+use super::{super::commands::Command as Act, choosing::Site, hand_over, *};
 use crate::cookies::tests::{SECRET, VALID, cookies_txt};
 
 const FILM: &str = "what is in the film";
@@ -386,7 +386,7 @@ fn role() {
     screen.click("cookies post.mp4");
     let refused = "This isn’t a cookies.txt file.";
     screen.until_it_says(refused);
-    said.extend(super::hand_over::from_click_to_download(&mut screen));
+    said.extend(hand_over::from_click_to_download(&mut screen));
     let said = said.join("\n") + &screen.told().join("\n") + &screen.message(id);
     println!("says: {}", said.replace('\n', "\nsays: "));
     let log = fs::read_to_string(log).unwrap();
@@ -408,6 +408,7 @@ fn no_cookie_is_ever_shown_or_logged() {
         .args(["--exact", "view::tests::logins::role", "--ignored"])
         .arg("--nocapture")
         .env(ROLE, "1")
+        .env(hand_over::HOST, hand_over::host())
         .env("ALLMEDIA_LOG", "debug")
         .output()
         .unwrap();

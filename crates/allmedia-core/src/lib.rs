@@ -252,6 +252,7 @@ pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
+pub use allmedia_torrent::session::PeerSource as TorrentPeerSource;
 pub use caught::CaughtPage;
 pub use cookies::{
     CookiePlace, CookieReason, CookieSite, CookieSource, CookiesError, CookiesFile, CookiesFrom,

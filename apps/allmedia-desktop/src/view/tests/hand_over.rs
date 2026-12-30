@@ -3,6 +3,7 @@
 //! socket. No browser takes part, and all cookies are made up.
 
 use std::{
+    env,
     io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
@@ -25,10 +26,20 @@ use crate::{
 const FROM_EXTENSION: &str =
     include_str!("../../../../allmedia-native-host/tests/cookies-from-extension.json");
 
+/// Names the native host to a test that runs in a process of its own.
+pub(super) const HOST: &str = "ALLMEDIA_DESKTOP_TEST_HOST";
+
 /// The native host as it is now. Cargo builds it for its own tests only.
-fn host() -> &'static Path {
-    static HOST: OnceLock<PathBuf> = OnceLock::new();
-    HOST.get_or_init(|| {
+///
+/// It is built once for all: each build takes the program away for a moment and
+/// puts it back, new or not, and nobody can start it in between. So a test that
+/// starts another process builds it before, and tells that process with `HOST`.
+pub(super) fn host() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        if let Some(built) = env::var_os(HOST) {
+            return built.into();
+        }
         let built = Command::new(env!("CARGO"))
             .args(["build", "--package", "allmedia-native-host"])
             .args(["--message-format", "json"])
