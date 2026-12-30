@@ -1446,3 +1446,55 @@ impl Harness<'_> {
         });
     }
 }
+
+// ---- where it goes ------------------------------------------------------------
+
+#[gpui::test]
+fn the_sheet_says_nothing_of_a_folder_until_it_is_known(cx: &mut TestAppContext) {
+    let mut sheet = open_as(
+        one(&["a"]),
+        Preset::Best,
+        |options| options.goes_to = None,
+        cx,
+    );
+    assert!(sheet.cx.debug_bounds("save to").is_none());
+    sheet.bounds("Save to");
+    assert!(sheet.chosen().is_some(), "it can be used");
+    sheet.update(|sheet, cx| sheet.set_goes_to(GoesTo::Several, cx));
+    sheet.bounds("Several folders");
+    assert!(sheet.cx.debug_bounds("sorted by category").is_none());
+}
+
+/// The words are never cut, and the path makes room for them.
+#[gpui::test]
+fn a_long_folder_and_its_words_fit_the_smallest_window(cx: &mut TestAppContext) {
+    let folder = "/Volumes/Media Archive/Conference recordings/2026/Keynotes and talks";
+    let sorted = GoesTo::Sorted(folder.into());
+    let mut sheet = open_as(
+        one(&["a"]),
+        Preset::Best,
+        |options| options.goes_to = Some(sorted),
+        cx,
+    );
+    sheet.make_window_smallest();
+    sheet.cx.run_until_parked();
+    let [label, path, words, primary] =
+        ["Save to", "save to", "sorted by category", "primary"].map(|name| sheet.bounds(name));
+    assert!(label.right() < path.left() && path.right() < words.left());
+    assert!(words.right() < primary.left());
+    assert!(path.size.width > px(0.));
+    // What it says is all there in the tooltip.
+    let at = path.center();
+    sheet.cx.simulate_mouse_move(at, None, Modifiers::default());
+    sheet.cx.executor().advance_clock(Duration::from_secs(1));
+    sheet.cx.run_until_parked();
+    sheet.bounds("tip /Volumes/Media Archive/Conference recordings/2026/Keynotes and talks");
+
+    // A folder that is picked is one, and stays.
+    sheet.update(|sheet, cx| {
+        sheet.set_folder("/own".into(), cx);
+        sheet.set_goes_to(GoesTo::Folder("/other".into()), cx);
+    });
+    let goes_to = sheet.sheet.read_with(sheet.cx, |sheet, _| sheet.goes_to());
+    assert_eq!(goes_to, Some(GoesTo::Folder("/own".into())));
+}

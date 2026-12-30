@@ -1444,6 +1444,7 @@ impl FormatSheet {
     fn save_to(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let said = |text: &'static str| {
             div()
+                .debug_selector(move || text.into())
                 .flex_none()
                 .text(TEXT_SM)
                 .text_color(t.text_tertiary)
@@ -1455,7 +1456,11 @@ impl FormatSheet {
             GoesTo::Folder(folder) | GoesTo::Sorted(folder) => {
                 path_line("folder", &folder).into_any_element()
             }
-            _ => div().one_line().child(SEVERAL_FOLDERS).into_any_element(),
+            _ => div()
+                .debug_selector(|| SEVERAL_FOLDERS.into())
+                .one_line()
+                .child(SEVERAL_FOLDERS)
+                .into_any_element(),
         });
         div()
             .flex()
