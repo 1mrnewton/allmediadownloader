@@ -429,7 +429,6 @@ async fn requests_that_make_no_sense_are_refused_with_a_reason() {
     }
 }
 
-/// It holds the lock and never listens.
 /// The messages of builds that name nobody, and of ones that this build does
 /// not understand.
 #[tokio::test]
@@ -476,6 +475,7 @@ async fn a_sender_that_is_not_understood_costs_nothing() {
     }
 }
 
+/// It holds the lock and never listens.
 #[tokio::test]
 async fn an_app_that_hangs_is_not_replaced() {
     let folder = Folder::new();
