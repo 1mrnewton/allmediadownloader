@@ -847,6 +847,18 @@ impl Removal {
         });
         // Nothing is asked about a piece any more: from here on files go.
         drop(storage);
+        self.delete(&own, side_file)
+    }
+
+    /// Deletes these files, each only if it is still as it was seen: all of
+    /// them were looked at before the first one goes, and that can take long.
+    /// Then the folders that are empty.
+    fn delete(
+        &self,
+        own: &HashMap<usize, FileMark>,
+        side_file: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let Self { root, info, .. } = self;
         let mut useless = Vec::new();
         if let Some(side_file) = side_file {
             remove_file(&side_file);
@@ -857,8 +869,6 @@ impl Removal {
             let Some(path) = info.safe_path(file).map(|path| root.join(path)) else {
                 continue;
             };
-            // All of them were looked at before the first one goes, and that
-            // can take long. One that has changed since is somebody else's.
             let is_as_seen = |seen: &FileMark| FileMark::at(&path).is_some_and(|at| at.is(*seen));
             if own.get(&file).is_some_and(is_as_seen) {
                 remove_file(&path);

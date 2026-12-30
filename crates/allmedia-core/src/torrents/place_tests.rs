@@ -164,15 +164,18 @@ impl Stage {
         Ok(settled.origins.into_iter().map(|(_, now)| now).collect())
     }
 
-    fn remove(&self, past: &Past, all: bool) -> Option<PathBuf> {
-        let removal = Removal {
+    fn removal(&self, past: &Past, all: bool) -> Removal {
+        Removal {
             root: self.dir.to_path_buf(),
             info: self.info.clone(),
             past: past.clone(),
             is_apart: false,
             all,
-        };
-        removal.run(&NEVER)
+        }
+    }
+
+    fn remove(&self, past: &Past, all: bool) -> Option<PathBuf> {
+        self.removal(past, all).run(&NEVER)
     }
 }
 
@@ -303,12 +306,15 @@ fn what_was_written_into_an_unfinished_file_is_the_users() {
         });
         let others = [length, length / 2, 2 * length, 4].map(|length| vec![7; length]);
         let tagged = [stage.right(0), b"TAG"].concat();
+        let mut last = stage.right(0).to_vec();
+        last[length - 1] ^= 1;
+        let cut = stage.right(0)[..length - 5].to_vec();
         let blocks: &[(usize, usize)] = match piece {
             BLOCK => &[],
             _ => &[(1, 0), (1, 2), (4, 3)],
         };
         for stop in STOPS {
-            for content in edited.iter().chain(&others).chain([&tagged]) {
+            for content in edited.iter().chain(&others).chain([&tagged, &last, &cut]) {
                 let past = stage.run_into(&[0, 2, 5], blocks, stop);
                 fs::write(&path, content).unwrap();
                 let refused = refused(stage.settle(&past, &now_at(&path)));
@@ -319,6 +325,35 @@ fn what_was_written_into_an_unfinished_file_is_the_users() {
                 assert!(fs::read(&path).unwrap() == *content, "{stop:?} {length}");
                 fs::remove_file(&path).unwrap();
             }
+        }
+    }
+}
+
+/// The other files take long to look at, or it does itself.
+#[test]
+fn what_changes_between_the_look_and_the_removal_stays() {
+    let stage = Stage::new("place-late", 2 * PIECE, 50_000);
+    let [whole, begun] = [0, 1].map(|file| stage.path(file));
+    let edit = |path: &Path| {
+        let mut content = fs::read(path).unwrap();
+        content[9] ^= 1;
+        fs::write(path, content).unwrap();
+        touch(path);
+    };
+    let put = |path: &Path| replace(path, &fs::read(path).unwrap());
+    for change in [&edit as &dyn Fn(&Path), &put] {
+        for changed in [&whole, &begun] {
+            let past = stage.run(&[0, 1, 3], Stop::Killed);
+            let removal = stage.removal(&past, true);
+            let storage = DiskStorage::open(&*stage.dir, &stage.info, Selection::only([]));
+            let own = removal.own(&storage.unwrap(), &NEVER).unwrap();
+            assert_eq!(own.len(), 2);
+            change(changed);
+            let content = fs::read(changed).unwrap();
+            assert_eq!(removal.delete(&own, None).as_ref(), Some(changed));
+            assert_eq!(fs::read(changed).unwrap(), content);
+            assert_eq!([&whole, &begun].iter().filter(|p| p.exists()).count(), 1);
+            fs::remove_dir_all(stage.dir.join("t")).unwrap();
         }
     }
 }
@@ -745,13 +780,7 @@ fn nothing_is_read_any_more_when_it_is_called_off() {
     let result = settle(&stage.dir, &stage.info, &marks, &[0], &past, &asks, &ended);
     let cancelled = failures::of_storage(&Error::Cancelled);
     assert_eq!(*result.unwrap_err().failure, cancelled);
-    let removal = Removal {
-        root: stage.dir.to_path_buf(),
-        info: stage.info.clone(),
-        past,
-        is_apart: false,
-        all: true,
-    };
+    let removal = stage.removal(&past, true);
     assert_eq!(removal.run(&ended), Some(stage.path(0)));
     assert!(stage.path(0).exists());
 }
