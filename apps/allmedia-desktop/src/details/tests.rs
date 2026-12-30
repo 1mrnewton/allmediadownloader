@@ -357,6 +357,33 @@ fn the_facts_stand_in_four_columns_or_two(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_folder_with_a_line_break_and_a_signed_link_are_drawn(cx: &mut TestAppContext) {
+    let mut pane = open(one(plain()), cx);
+    // Where the button behind the link is says how long the link is.
+    let link_end = |pane: &mut Harness| {
+        let place = pane.read(|pane| pane.link_button.place.get());
+        place.left() - pane.bounds("fact Link").left()
+    };
+    pane.edit(|download| {
+        download.folder = Some("/downloads/a\nb".into());
+        download.link = "https://files.example.org/image.iso".into();
+    });
+    let short = link_end(&mut pane);
+    assert!(short > px(100.));
+    let signature = "aB3/x9~Q".repeat(200);
+    let signed = format!("https://files.example.org/image.iso?Signature={signature}");
+    pane.edit(|download| download.link = signed.into());
+    assert_eq!(link_end(&mut pane), short);
+    // And in a window that leaves neither of them its room.
+    pane.resize((520., 692.));
+    pane.edit(|download| {
+        download.folder = Some(format!("/downloads/{}", "a\n".repeat(200)).into());
+        download.link = "https://example.org/a\nb".into();
+    });
+    assert!(link_end(&mut pane) > px(0.));
+}
+
+#[gpui::test]
 fn each_range_of_the_bar_has_a_place_for_its_tooltip(cx: &mut TestAppContext) {
     let mut pane = open(one(plain()), cx);
     let bar = pane.bounds("details bar");

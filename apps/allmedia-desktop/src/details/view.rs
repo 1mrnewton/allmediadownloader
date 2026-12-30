@@ -9,17 +9,14 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
-use super::{
-    Details,
-    parts::{is_keyboard_nav, shows_ring},
-};
+use super::Details;
 use crate::{
     theme::{
         BORDER, CONTROL_SM, DETAILS_BREAK_FACTS, DETAILS_H, DETAILS_MIN_H, DETAILS_TAB_BAR_H,
         MARKER, MS_DONE_FADE, MS_DONE_HOLD, R_SM, Ring, SP_12, SP_16, SP_20, SPLITTER_HIT, TEXT_MD,
         TEXT_MD_STRONG, TextExt, Theme, WINDOW_DEFAULT, focus_ring,
     },
-    ui::{IconButton, Scrollbar, Stage, hover_label},
+    ui::{IconButton, Scrollbar, Stage, hover_label, is_keyboard_nav, shows_ring},
 };
 
 /// The part of the main column that the pane may take, so that the list keeps
