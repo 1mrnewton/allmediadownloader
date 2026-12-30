@@ -111,10 +111,7 @@ pub(super) fn sort(timetable: &Timetable, meta: &JobMeta, rec: &mut JobRecord, n
     let Some(downloads) = meta.sort_in.as_deref().filter(|_| rec.dest.is_none()) else {
         return false;
     };
-    let folder = match timetable.category(name, &links_of(rec, meta)) {
-        Some(category) => category.folder(downloads),
-        None => downloads.to_owned(),
-    };
+    let folder = timetable.folder(name, &links_of(rec, meta), downloads);
     let is_new = folder != rec.dir;
     rec.dir = folder;
     is_new

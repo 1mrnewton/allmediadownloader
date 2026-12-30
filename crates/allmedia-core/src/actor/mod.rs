@@ -447,7 +447,7 @@ impl Actor {
         let row_facts = RowFacts::new(&config, &net);
         let engine = Engine::new(net.clone());
         let clock = config.timetable.then(|| config.clock.clone());
-        let timetable = Timetable::new(clock, preferences.saved().clone());
+        let timetable = Timetable::new(clock, preferences.saved().clone(), config.save_to.clone());
         let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
         let places = match config.ffmpeg_folders.clone() {
             Some(folders) => Discovery::new()

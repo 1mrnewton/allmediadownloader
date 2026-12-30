@@ -1,7 +1,11 @@
-//! Which category a download is in.
+//! Which category a download is in, and which folder that has.
+
+use std::path::{Path, PathBuf};
 
 use allmedia_net::Url;
 use allmedia_settings::Category;
+
+use crate::naming::first_good;
 
 /// The category of a file of this name from the site of these links: its own,
 /// and that of the page it was found on. `None` is "Other".
@@ -17,6 +21,23 @@ pub(crate) fn category<'a>(
     let hosts: Vec<String> = links.iter().flat_map(|link| forms_of_host(link)).collect();
     let is_from = |one: &Category| hosts.iter().any(|host| one.matches(name, Some(host)));
     (categories.iter()).find(|one| one.matches(name, None) || is_from(one))
+}
+
+/// Where the downloads of a category go that are sorted in this download
+/// folder.
+///
+/// `given` is the folder that the app was given for this run
+/// ([`crate::CoreConfig::save_to`]). It is there to keep a run away from the
+/// user's own folders. So a category whose folder is a whole path, which can
+/// be anywhere, has one with its name in the given folder meanwhile.
+pub fn category_folder(category: &Category, downloads: &Path, given: Option<&Path>) -> PathBuf {
+    let is_whole = |folder: &PathBuf| !folder.is_relative();
+    match given {
+        Some(given) if category.folder.as_ref().is_some_and(is_whole) => {
+            given.join(first_good([category.name.clone()]))
+        }
+        _ => category.folder(downloads),
+    }
 }
 
 /// The host of a link, in both forms if it has two.
@@ -39,6 +60,42 @@ mod tests {
     use allmedia_settings::{read_sites, read_types};
 
     use super::*;
+
+    #[test]
+    fn a_whole_path_is_left_for_the_given_folder() {
+        let whole = std::env::temp_dir().join("books");
+        let of = |name: &str, folder: Option<&Path>, given: Option<&str>| {
+            let category = Category {
+                name: name.into(),
+                folder: folder.map(Path::to_owned),
+                ..Category::default()
+            };
+            category_folder(&category, Path::new("downloads"), given.map(Path::new))
+        };
+        let inside = Path::new("My books");
+        for (name, folder, given, expected) in [
+            ("Books", None, None, PathBuf::from("downloads")),
+            ("Books", None, Some("given"), "downloads".into()),
+            ("Books", Some(inside), None, "downloads/My books".into()),
+            (
+                "Books",
+                Some(inside),
+                Some("given"),
+                "downloads/My books".into(),
+            ),
+            ("Books", Some(&*whole), None, whole.clone()),
+            ("Books", Some(&*whole), Some("given"), "given/Books".into()),
+            // The name of a category is no path.
+            ("../up", Some(&*whole), Some("given"), "given/_up".into()),
+            ("..", Some(&*whole), Some("given"), "given/download".into()),
+        ] {
+            assert_eq!(
+                of(name, folder, given),
+                expected,
+                "{name} {folder:?} {given:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_site_matches_however_it_was_typed() {

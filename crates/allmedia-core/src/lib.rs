@@ -272,7 +272,7 @@ pub use preferences::selector_for;
 pub use ranges::JobRange;
 pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
 use source::raised;
-pub use timetable::{Clock, SystemClock};
+pub use timetable::{Clock, SystemClock, category_folder};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot, watch},
@@ -299,6 +299,7 @@ pub struct CoreConfig {
     /// neither [`CoreConfig::save_to`] nor the settings name another one.
     pub download_dir: PathBuf,
     /// The folder for new downloads, instead of [`settings::Values::save_to`].
+    /// It counts for the categories too: see [`category_folder`].
     pub save_to: Option<PathBuf>,
     /// Downloads running at the same time; the rest wait in the queue.
     /// Instead of [`settings::Values::downloads_at_once`].

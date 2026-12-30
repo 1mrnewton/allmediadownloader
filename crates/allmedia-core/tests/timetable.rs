@@ -756,6 +756,67 @@ async fn a_download_goes_to_the_folder_of_its_category() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_folder_for_the_run_counts_for_the_categories_too() {
+    let dir = temp_dir("categories-given");
+    let server = serve(ServerConfig::new(20 * KIB)).await;
+    for path in ["/list.pdf", "/clip.mp4", "/later.pdf"] {
+        server.add_file(path, 20 * KIB, "\"f\"");
+    }
+    let mut cfg = at_any_time(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    // One job is there from before, and has not begun.
+    let apart = dir.join("apart").join("books");
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let mut categories = vec![category("My/books", "pdf", "", Some(apart.clone()))];
+    categories.extend(standard());
+    change(&core, [Change::Categories(categories.clone())]).await;
+    let later = AddRequest {
+        paused: true,
+        ..AddRequest::new(server.url_for("/later.pdf"))
+    };
+    let later = core.add(later).await.unwrap();
+    let is_to_go = |job: JobView| job.details.folder.unwrap();
+    assert_eq!(is_to_go(job(&core, later).await), apart);
+    core.shutdown().await.unwrap();
+
+    // For one run there is another folder.
+    let given = dir.join("given");
+    let of_run = CoreConfig {
+        save_to: Some(given.clone()),
+        ..cfg.clone()
+    };
+    let core = Core::spawn(of_run).await.unwrap();
+    assert_eq!(is_to_go(job(&core, later).await), given.join("My_books"));
+    for (path, place) in [
+        ("/list.pdf", "My_books/list.pdf"),
+        ("/clip.mp4", "Video/clip.mp4"),
+    ] {
+        let id = core
+            .add(AddRequest::new(server.url_for(path)))
+            .await
+            .unwrap();
+        let done = wait_for(&core, id, path, is(JobState::Completed)).await;
+        assert_eq!(done.dest, Some(given.join(place)));
+    }
+    // Also after a change of the rules, and with nothing changed in them.
+    categories[0].name = "Papers".into();
+    change(&core, [Change::Categories(categories.clone())]).await;
+    assert_eq!(is_to_go(job(&core, later).await), given.join("Papers"));
+    let saved = core.settings().await.unwrap();
+    assert_eq!(saved.categories[0].folder, Some(apart.clone()));
+    core.shutdown().await.unwrap();
+    assert!(!dir.join("apart").exists() && !dir.join("downloads").exists());
+
+    // Without it the user's own folder counts again.
+    let core = Core::spawn(cfg).await.unwrap();
+    assert_eq!(is_to_go(job(&core, later).await), apart);
+    core.resume(later).await.unwrap();
+    let done = wait_for(&core, later, "the end", is(JobState::Completed)).await;
+    assert_eq!(done.dest, Some(apart.join("later.pdf")));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_name_found_before_its_time_says_where_a_job_belongs() {
     let dir = temp_dir("categories-early");
     let server = serve(ServerConfig {
