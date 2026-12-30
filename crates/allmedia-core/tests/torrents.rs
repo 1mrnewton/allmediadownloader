@@ -280,13 +280,7 @@ async fn a_killed_core_checks_what_there_is() {
     );
     assert!(kept.join(format!("{id}.torrent")).exists());
 
-    let core = loop {
-        // The one before may take a moment to let go of the database.
-        match Core::spawn(config.clone()).await {
-            Err(e) if e.is_in_use() => tokio::time::sleep(Duration::from_millis(20)).await,
-            started => break started.unwrap(),
-        }
-    };
+    let core = started_again(&config).await;
     let mut events = core.subscribe();
     completed(&core, id).await;
     assert_eq!(torrent.found_in(&config.download_dir), [0, 1]);
@@ -833,36 +827,206 @@ async fn a_file_that_takes_the_place_of_an_unfinished_one_stays() {
     let torrent = Torrent::single("Film.mkv", 2_000_000);
     let seeder = Seeder::new(&dir, &torrent).await;
     let right = &torrent.files[0].1;
-    let mut wrong = right.clone();
-    // In a piece that comes first.
-    wrong[9] ^= 1;
-    for (content, is_paused, delete_files) in [
-        (&right[..], false, false),
-        (&wrong, false, false),
-        (b"mine", false, false),
-        (right, true, false),
-        (&wrong, true, true),
-        (b"mine", true, true),
-        (b"mine", false, true),
+    for (kind, is_paused, delete_files) in [
+        (Kind::Right, false, false),
+        (Kind::Edited, false, false),
+        (Kind::Mine, false, false),
+        (Kind::Right, true, false),
+        (Kind::Edited, true, true),
+        (Kind::Mine, true, true),
+        (Kind::Mine, false, true),
     ] {
         let (config, core, id) = begun(&dir, &torrent, &seeder).await;
         let place = config.download_dir.join("Film.mkv");
         assert!(place.exists());
-        core.set_sequential(id, true).await.unwrap();
         if is_paused {
             core.pause(id).await.unwrap();
             wait_for(&core, id, "the pause", is(JobState::Paused)).await;
         }
+        let content = &kind.content(&core, id, right).await;
         put(&dir, &place, content);
-        if is_paused && content != right {
+        if is_paused && kind != Kind::Right {
             core.resume(id).await.unwrap();
             let (_, words) = wait_for_failure(&core, id).await;
             assert!(words.contains("there is a file"), "{words}");
         }
         removed(&core, &dir, id, delete_files).await;
+        assert_eq!(std::fs::read(&place).unwrap(), *content);
+        core.shutdown().await.unwrap();
+        std::fs::remove_file(&place).unwrap();
+    }
+    seeder.core.shutdown().await.unwrap();
+}
+
+/// What the user puts at the place of a file.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Right,
+    /// The right one, but for a byte that the torrent does not have yet.
+    Edited,
+    Mine,
+}
+
+impl Kind {
+    async fn content(self, core: &CoreHandle, id: JobId, right: &[u8]) -> Vec<u8> {
+        let mut content = right.to_vec();
+        match self {
+            Self::Right => {}
+            Self::Edited => {
+                let there = core.torrent(id).await.unwrap().ranges;
+                let is_there = |at: &usize| {
+                    let at = *at as u64;
+                    there
+                        .iter()
+                        .any(|range| range.start <= at && at < range.end)
+                };
+                let pieces = (0..right.len()).step_by(PIECE);
+                let missing = pieces.rev().find(|at| !is_there(at)).unwrap();
+                content[missing] ^= 1;
+            }
+            Self::Mine => content = b"mine".repeat(right.len() / 5),
+        }
+        content
+    }
+}
+
+/// Another core with the data of one that was cut off.
+async fn started_again(config: &allmedia_core::CoreConfig) -> CoreHandle {
+    loop {
+        // The one before may take a moment to let go of the database.
+        match Core::spawn(config.clone()).await {
+            Err(e) if e.is_in_use() => tokio::time::sleep(Duration::from_millis(20)).await,
+            started => return started.unwrap(),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_takes_the_place_of_an_unfinished_one_after_a_crash_stays() {
+    let dir = temp_dir("torrent-crashed");
+    let torrent = Torrent::single("Film.mkv", 2_000_000);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let right = &torrent.files[0].1;
+    for (kind, goes_on) in [
+        (Kind::Mine, true),
+        (Kind::Edited, true),
+        (Kind::Right, true),
+        (Kind::Mine, false),
+        (Kind::Edited, false),
+    ] {
+        let (mut config, core, id) = begun(&dir, &torrent, &seeder).await;
+        let place = config.download_dir.join("Film.mkv");
+        let content = kind.content(&core, id, right).await;
+        drop(core);
+        put(&dir, &place, &content);
+        config.resume_on_start = goes_on;
+        let core = started_again(&config).await;
+        if goes_on && kind == Kind::Right {
+            completed(&core, id).await;
+        } else if goes_on {
+            let (_, words) = wait_for_failure(&core, id).await;
+            assert!(words.contains("there is a file"), "{words}");
+        }
+        removed(&core, &dir, id, true).await;
         assert_eq!(std::fs::read(&place).unwrap(), content);
         core.shutdown().await.unwrap();
         std::fs::remove_file(&place).unwrap();
+    }
+
+    // Without that it is the torrent's own, and goes with it.
+    let (mut config, core, id) = begun(&dir, &torrent, &seeder).await;
+    drop(core);
+    config.resume_on_start = false;
+    let core = started_again(&config).await;
+    removed(&core, &dir, id, true).await;
+    assert_eq!(files_in(&config.download_dir), [""; 0]);
+    core.shutdown().await.unwrap();
+    seeder.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_user_does_to_a_complete_file_before_a_crash_is_not_undone() {
+    let dir = temp_dir("torrent-crashed-edited");
+    let names = [("a", 100_000), ("b", 1_900_000)];
+    let torrent = Torrent::new("Al", &names, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let (config, core, id) = begun(&dir, &torrent, &seeder).await;
+    let first = config.download_dir.join("Al/a");
+    let high = vec![(0, FilePriority::High)];
+    core.set_files(id, high).await.unwrap();
+    let is_there = async || {
+        let details = core.torrent(id).await.unwrap();
+        details.files[0].has == 100_000
+    };
+    while !is_there().await {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(core);
+    let mine = edited(&first);
+    let core = started_again(&config).await;
+    let (failed, words) = wait_for_failure(&core, id).await;
+    assert_eq!(problem(&failed), TorrentProblem::DataDamaged);
+    assert!(words.contains("Al/a"), "{words}");
+    assert_eq!(std::fs::read(&first).unwrap(), mine);
+    // Now they know.
+    core.resume(id).await.unwrap();
+    completed(&core, id).await;
+    assert_eq!(torrent.found_in(&config.download_dir), [0, 1]);
+    core.shutdown().await.unwrap();
+    seeder.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_file_is_mended_that_the_user_has_not_heard_of() {
+    let dir = temp_dir("torrent-unheard");
+    // The first ends where a piece does, so it can be the user's own.
+    let names = [("a", 4 * PIECE), ("b", 100_000)];
+    let torrent = Torrent::new("Al", &names, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let config = torrent_config(&dir.join("other"));
+    let downloads = config.download_dir.clone();
+    let [first, second] = ["Al/a", "Al/b"].map(|name| downloads.join(name));
+    for (is_found, is_late) in [(true, false), (true, true), (false, true)] {
+        let core = Core::spawn(config.clone()).await.unwrap();
+        if is_found {
+            put(&dir, &first, &torrent.files[0].1);
+        }
+        let request = asking(torrent.magnet(seeder.address));
+        let id = core.add(request).await.unwrap();
+        offered(&core, id).await;
+        core.choose(id, files(&[0])).await.unwrap();
+        completed(&core, id).await;
+        let more = vec![(1, FilePriority::Normal)];
+        core.set_files(id, more).await.unwrap();
+        let both = |j: &allmedia_core::JobView| {
+            j.state == JobState::Completed && facts(j).files == Some((2, 2))
+        };
+        wait_for(&core, id, "both", both).await;
+        core.shutdown().await.unwrap();
+
+        // Both are changed, but nobody says so of the second: the first is in
+        // the way before, or the second was changed later.
+        let mine = edited(&first);
+        let mut other = (!is_late).then(|| edited(&second));
+        let core = Core::spawn(config.clone()).await.unwrap();
+        let (_, words) = wait_for_failure(&core, id).await;
+        assert!(words.contains("Al/a") && !words.contains("Al/b"), "{words}");
+        let other = other.take().unwrap_or_else(|| edited(&second));
+        let skip = vec![(0, FilePriority::Skip)];
+        core.set_files(id, skip).await.unwrap();
+        core.resume(id).await.unwrap();
+        let (_, words) = wait_for_failure(&core, id).await;
+        assert!(words.contains("Al/b") && !words.contains("Al/a"), "{words}");
+        assert_eq!(std::fs::read(&first).unwrap(), mine);
+        assert_eq!(std::fs::read(&second).unwrap(), other);
+
+        core.resume(id).await.unwrap();
+        completed(&core, id).await;
+        assert_eq!(std::fs::read(&first).unwrap(), mine);
+        assert_eq!(std::fs::read(&second).unwrap(), torrent.files[1].1);
+        core.remove(id, false).await.unwrap();
+        core.shutdown().await.unwrap();
+        std::fs::remove_dir_all(downloads.join("Al")).unwrap();
     }
     seeder.core.shutdown().await.unwrap();
 }
