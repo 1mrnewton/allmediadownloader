@@ -161,10 +161,13 @@ pub(crate) fn uninstall(
     Ok(done)
 }
 
+/// Where `key` leads. An empty value leads nowhere and is nobody's, so it is
+/// the same as none.
 fn get(registry: &dyn Registry, key: &str) -> Result<Option<String>, String> {
-    registry
+    let value = registry
         .get(key)
-        .map_err(|e| format!("couldn't read {key}: {e}"))
+        .map_err(|e| format!("couldn't read {key}: {e}"))?;
+    Ok(value.filter(|value| !value.is_empty()))
 }
 
 fn not_ours(key: &str, value: &str) -> String {
@@ -334,6 +337,22 @@ mod tests {
         home.registry.set(&key, other).unwrap();
         home.uninstall(Browser::Edge).unwrap_err();
         assert_eq!(home.value(Browser::Edge).as_deref(), Some(other));
+        assert_eq!(home.left(), 0);
+    }
+
+    #[test]
+    fn a_key_with_an_empty_value_is_nobodys() {
+        let home = Home::new();
+        let key = Browser::Chrome.registry_key();
+        home.registry.set(&key, "").unwrap();
+        let said = home.uninstall(Browser::Chrome).unwrap();
+        assert!(said.starts_with("There is no "), "{said}");
+
+        home.install(Browser::Chrome).unwrap();
+        let value = home.value(Browser::Chrome).unwrap();
+        assert_eq!(Path::new(&value), home.place(Browser::Chrome));
+        home.uninstall(Browser::Chrome).unwrap();
+        assert_eq!(home.value(Browser::Chrome), None);
         assert_eq!(home.left(), 0);
     }
 
