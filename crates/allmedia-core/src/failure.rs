@@ -871,8 +871,15 @@ fn crashed(e: &dyn Error) -> Failure {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use std::sync::Arc;
+
     use allmedia_extract::Elsewhere;
+    use allmedia_net::{Net, NetConfig};
     use allmedia_store::JobId;
+    use allmedia_stream::{
+        BoxFuture, Decryptor, EncryptedPiece, FetchOptions, StreamRequest, aes::Aes128Error, fetch,
+    };
+    use allmedia_testkit::{Page, serve_pages};
 
     use super::*;
     use crate::naming::work_path;
@@ -1263,6 +1270,60 @@ mod tests {
             let failure = said(&own, io::ErrorKind::PermissionDenied);
             assert!(failure.message.starts_with(own.to_str().unwrap()));
         }
+    }
+
+    /// Has no room for the plain bytes of any piece.
+    #[derive(Debug)]
+    struct NoRoomToDecrypt;
+
+    impl Decryptor for NoRoomToDecrypt {
+        fn decrypt<'a>(
+            &'a self,
+            piece: EncryptedPiece<'a>,
+        ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+            let full = Aes128Error::Io {
+                piece: piece.piece,
+                source: Arc::new(io::ErrorKind::StorageFull.into()),
+            };
+            Box::pin(async move { Err(full.into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_fills_up_while_a_stream_is_decrypted_is_a_full_disk() {
+        let list = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+                    #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n\
+                    #EXTINF:4.0,\nseg.ts\n#EXT-X-ENDLIST\n";
+        let base = serve_pages(vec![
+            Page::new("/index.m3u8", "application/vnd.apple.mpegurl", list),
+            Page::new("/seg.ts", "video/mp2t", [7; 32]),
+        ])
+        .await;
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/allmedia-core-tests")
+            .join(format!("full-while-decrypting-{}", std::process::id()));
+        let work = work_path(&folder.join("Film.mp4"), JobId::new());
+        std::fs::create_dir_all(&work).unwrap();
+
+        let net = Net::new(&NetConfig::default()).unwrap();
+        let link = Url::parse(&format!("{base}/index.m3u8")).unwrap();
+        let options = FetchOptions {
+            decryptor: Some(Arc::new(NoRoomToDecrypt)),
+            ..FetchOptions::default()
+        };
+        let request = StreamRequest::new(link);
+        let error = fetch(&net, &request, &work.join("part-0"), &options).await;
+        let failure = Failure::from(error.unwrap_err());
+        assert_eq!(failure.kind, FailureKind::Disk);
+        assert_eq!(failure.facts.disk, Some(DiskProblem::Full { room: None }));
+        assert_eq!(
+            failure.message,
+            format!(
+                "not enough space on the disk that {} is on; free up some and try again",
+                folder.display()
+            )
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
