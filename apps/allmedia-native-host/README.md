@@ -13,7 +13,7 @@ Each message is a length of 32 bits in the machine's byte order, then that
 many bytes of JSON in UTF-8.
 
 From the extension; of a link only `url` is required, and `from` is optional in
-all three:
+the first three:
 
 ```text
 {"v":1,"id":7,"type":"ping","from":{"browser":"edge","version":"0.1.0"}}
@@ -21,6 +21,10 @@ all three:
 {"v":1,"id":9,"type":"add","links":[{"url":"https://…","kind":"caught",
  "page_url":"https://…","page_title":"…","file_name":"…",
  "headers":[{"name":"Referer","value":"…"}]}],
+ "from":{"browser":"edge","version":"0.1.0"}}
+{"v":1,"id":10,"type":"cookies","site":"www.example.com","cookies":[{"name":"…",
+ "value":"…","domain":".example.com","hostOnly":false,"path":"/","secure":true,
+ "httpOnly":true,"session":false,"expirationDate":1999999999.5}],
  "from":{"browser":"edge","version":"0.1.0"}}
 ```
 
@@ -37,10 +41,10 @@ To the extension:
 
 | `error` | What happened | Did the app get it? |
 |---|---|---|
-| `not_running` | The app does not run and could not be started, was not ready after 15 seconds, hangs, or can't be reached | No |
+| `not_running` | The app does not run and could not be started, or must not be for this message, was not ready after 15 seconds, hangs, or can't be reached | No |
 | `refused` | The app said no; `message` has its reason | Yes, and did not take it |
-| `bad_request` | Not a message of this contract, another `v`, or not one link within the limits of `allmedia-ipc` | No |
-| `version` | The running app is of a build that this one can't talk to | No |
+| `bad_request` | Not a message of this contract, another `v`, or not one link within the limits of `allmedia-ipc`, or a cookie that breaks them | No |
+| `version` | The running app is of a build that this one can't talk to, or that does not know this message | No |
 | `unknown_outcome` | The request was sent and no answer came | Nobody knows. It is never sent again |
 
 - `id` is a whole number. Every message with a readable one gets exactly one
@@ -51,6 +55,13 @@ To the extension:
 - Fields that are not known are ignored. An optional field may be `null`.
 - `ping` never starts the app. If the app runs and can't be used, a ping gets
   a failure (`version`, `not_running`) and not `"running":true`.
+- `cookies` hands over the login of one site, because the user has clicked for
+  it. `site` is the host of the page, and a cookie has the fields of the
+  browsers' `cookies` interface: those above are required but for
+  `expirationDate`, and `partitionKey` goes on as well. All of them are taken or
+  none. The app says yes once it asks the user whether to keep them; what the
+  user says is not told. It never starts the app, and needs a `from`. This
+  program passes them on and keeps nothing.
 - `add` and `show` start the app if it does not run and wait up to 15 seconds
   for it to listen. A running app has 15 seconds to answer.
 - From the browser at most 1 MiB is taken (`allmedia_ipc::MAX_FRAME`). A
@@ -85,7 +96,7 @@ To the extension:
   than 32 KiB in its value. If no link is left, that is a `bad_request` too.
 
 Stdout has nothing but these messages. Errors go to stderr, one line each,
-without a link, title or header in them. The program ends with code 0 when
+without a link, title, header or cookie in them. The program ends with code 0 when
 its input ends.
 
 ## Where the app is
