@@ -937,8 +937,12 @@ async fn a_real_disk_that_is_pulled_out_leaves_no_holes() {
             }
             std::fs::copy(&image, &then).unwrap();
             drop(mounted);
-            s.core.pause(id).await.unwrap();
-            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            // It notices by itself that the disk is gone, or is told to stop
+            // before that.
+            let _ = s.core.pause(id).await;
+            let has_stopped =
+                |j: &JobView| matches!(j.state, JobState::Paused | JobState::Failed { .. });
+            wait_for(&s.core, id, "its end", has_stopped).await;
             s.restart().await;
 
             let _mounted = Mounted::new(&then, &disk);
