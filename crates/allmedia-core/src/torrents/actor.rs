@@ -916,9 +916,8 @@ impl Actor {
         });
     }
 
-    /// A setting has changed. What is not here counts later: the upload
-    /// slots for a torrent that starts, the port and the search for peers
-    /// for the next start of the app, if there was a torrent in this one.
+    /// A setting has changed. Those for the port and the search for peers count
+    /// from the next start of the app, if there was a torrent in this one.
     pub(super) fn torrent_setting(&mut self, field: Field) {
         let settings = self.preferences.saved().clone();
         match field {
@@ -933,6 +932,12 @@ impl Actor {
                     if torrent.is_some_and(|torrent| torrent.seed_limit.is_none()) {
                         let _ = live.orders.send(Order::Limit(limit));
                     }
+                }
+            }
+            Field::UploadSlots => {
+                let slots = upload_slots(&settings);
+                for live in self.torrents.live.values() {
+                    let _ = live.orders.send(Order::UploadSlots(slots));
                 }
             }
             Field::TorrentPort | Field::FindPeers => self.torrents.hub.wish(of(&settings)),

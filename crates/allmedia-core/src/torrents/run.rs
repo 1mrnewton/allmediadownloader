@@ -187,6 +187,7 @@ pub(crate) enum Order {
     },
     Sequential(bool),
     Limit(SeedLimit),
+    UploadSlots(usize),
 }
 
 /// What the task and the actor both see.
@@ -652,6 +653,9 @@ impl TorrentTask {
                     Order::Limit(new) => {
                         limit = new;
                         let _ = handle.set_seed_limit(new).await;
+                    }
+                    Order::UploadSlots(slots) => {
+                        let _ = handle.set_upload_slots(slots).await;
                     }
                     Order::Files { files, before, reply } => {
                         let set = handle.set_files(files).await;
