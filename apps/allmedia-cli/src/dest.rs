@@ -428,7 +428,9 @@ mod tests {
     #[test]
     fn a_name_that_windows_does_not_take_is_refused() {
         with_dir("signs", |dir| {
-            for name in ["a: b.mp4", "a?.mp4"] {
+            // One letter before the colon would be a disk, and `join` would
+            // leave `dir` for it.
+            for name in ["Part 1: b.mp4", "a?.mp4"] {
                 for path in [dir.join(name), dir.join(name).join("c.mp4")] {
                     let refused = Dest::new(&output(path, false), dir).map(|_| ());
                     assert!(refused.unwrap_err().contains(name));
