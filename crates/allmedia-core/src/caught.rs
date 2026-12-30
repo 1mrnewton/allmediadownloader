@@ -93,8 +93,9 @@ fn host_only(link: &str) -> String {
     shown.unwrap_or_else(|| HIDDEN.to_owned())
 }
 
-/// What a job keeps of its [`CaughtPage`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What a job keeps of its [`CaughtPage`]. Its `Debug` output shows as little
+/// as that one's.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Caught {
     /// The page's link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +107,17 @@ pub(crate) struct Caught {
     /// `None` until one of the links has led to something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     way: Option<Way>,
+}
+
+impl fmt::Debug for Caught {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Caught")
+            .field("page", &self.page.as_deref().map(host_only))
+            .field("title", &self.title.as_ref().map(|_| HIDDEN))
+            .field("wants_link", &self.wants_link)
+            .field("way", &self.way)
+            .finish()
+    }
 }
 
 /// Which of the two links a job goes for.
@@ -326,6 +338,17 @@ mod tests {
         ] {
             assert!(shown.contains(part), "{shown}");
         }
+
+        // Nor does what the job keeps of it.
+        let meta = JobMeta {
+            caught: request.page.and_then(Caught::new),
+            ..JobMeta::default()
+        };
+        let title = meta.caught.as_ref().and_then(Caught::page_title);
+        let shown = format!("{meta:?} {title:?}");
+        assert!(title.is_some() && !shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("https://site.example/…"), "{shown}");
+
         let broken = AddRequest::new("s3cr3t\nhttps://a.example/");
         assert!(!format!("{broken:?}").contains("s3cr3t"));
     }

@@ -2,11 +2,12 @@
 //! every stream has (`master.m3u8`), in a number or in a hash. The page has a
 //! title, and that is what the user knows it by.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use allmedia_extract::{types::MediaInfo, util::name_from_url};
 use allmedia_net::Url;
 
+use super::HIDDEN;
 use crate::naming::{name_from_path, stem_from_title};
 
 /// Words that say what kind of thing a link leads to, and not what it is.
@@ -84,9 +85,16 @@ const HASH: usize = 12;
 /// key and no name.
 const KEY: usize = 16;
 
-/// The title of the page a link was caught on. Cheap to clone.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The title of the page a link was caught on. Cheap to clone. Its `Debug`
+/// output does not have it.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PageTitle(Arc<str>);
+
+impl fmt::Debug for PageTitle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PageTitle").field(&HIDDEN).finish()
+    }
+}
 
 impl PageTitle {
     pub(super) fn new(title: &str) -> Self {
