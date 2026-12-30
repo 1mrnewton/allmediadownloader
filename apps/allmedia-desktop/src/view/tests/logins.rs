@@ -21,14 +21,14 @@ const FILM: &str = "what is in the film";
 
 /// A server with one file, for whoever sends the right cookie. All others get
 /// a 401, or what it was started with.
-struct Members {
-    base: String,
+pub(super) struct Members {
+    pub(super) base: String,
     /// The requests, and whether each had a cookie.
     requests: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Members {
-    fn start(cookie: String) -> Self {
+    pub(super) fn start(cookie: String) -> Self {
         Self::refusing(cookie, "401 Unauthorized")
     }
 
@@ -47,7 +47,7 @@ impl Members {
         Self { base, requests }
     }
 
-    fn asked(&self) -> Vec<bool> {
+    pub(super) fn asked(&self) -> Vec<bool> {
         self.requests.lock().unwrap().clone()
     }
 }
@@ -114,7 +114,7 @@ impl Screen<'_> {
         })
     }
 
-    fn until_failed(&mut self, id: JobId, sentence: &str) {
+    pub(super) fn until_failed(&mut self, id: JobId, sentence: &str) {
         self.until(sentence, |view| {
             let row = view.list.get(id);
             let said = row.and_then(|row| row.failure_message(&view.surroundings()));
@@ -123,7 +123,7 @@ impl Screen<'_> {
     }
 
     /// Lets it work until there is a toast with this sentence.
-    fn until_it_says(&mut self, sentence: &str) {
+    pub(super) fn until_it_says(&mut self, sentence: &str) {
         let end = Instant::now() + PATIENCE;
         while !self.told().iter().any(|text| text == sentence) {
             assert!(Instant::now() < end, "timed out waiting for: {sentence}");
@@ -133,7 +133,7 @@ impl Screen<'_> {
     }
 
     /// What the dialog says, once it is open.
-    fn until_asked(&mut self) -> Vec<String> {
+    pub(super) fn until_asked(&mut self) -> Vec<String> {
         let end = Instant::now() + PATIENCE;
         loop {
             self.cx.run_until_parked();
@@ -147,7 +147,7 @@ impl Screen<'_> {
         }
     }
 
-    fn is_asking(&mut self) -> bool {
+    pub(super) fn is_asking(&mut self) -> bool {
         self.view
             .read_with(self.cx, |view, cx| view.asks_for_cookies(cx))
     }
@@ -386,7 +386,9 @@ fn role() {
     screen.click("cookies post.mp4");
     let refused = "This isn’t a cookies.txt file.";
     screen.until_it_says(refused);
-    let said = said.join("\n") + &screen.told().join("\n") + &screen.message(id);
+    let handed_over = super::hand_over::from_click_to_download(&mut screen);
+    let said =
+        said.join("\n") + &handed_over.join("\n") + &screen.told().join("\n") + &screen.message(id);
     println!("says: {}", said.replace('\n', "\nsays: "));
     let log = fs::read_to_string(log).unwrap();
     println!("logs: {}", log.replace('\n', "\nlogs: "));
@@ -416,6 +418,8 @@ fn no_cookie_is_ever_shown_or_logged() {
     // It does listen.
     for part in [
         "says: Cookies for 127.0.0.1 imported.",
+        "says: Import cookies for example.com?",
+        "cookies from the browser",
         "logs: ",
         "401",
         "DEBUG",
