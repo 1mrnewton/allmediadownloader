@@ -42,7 +42,15 @@ impl Stage {
     }
 
     fn of(name: &str, piece: usize, first: usize, second: usize) -> Self {
-        let content: Vec<u8> = (0..first + second)
+        match second {
+            0 => Self::with(name, piece, &[first]),
+            _ => Self::with(name, piece, &[first, second]),
+        }
+    }
+
+    /// A file for each length.
+    fn with(name: &str, piece: usize, lengths: &[usize]) -> Self {
+        let content: Vec<u8> = (0..lengths.iter().sum())
             .map(|at| (at * 7 / 5 % 251) as u8 + 1)
             .collect();
         let hashes = content.chunks(piece).map(InfoHash::of);
@@ -53,9 +61,14 @@ impl Stage {
                 ("path", Item::list([Item::from(name)])),
             ])
         };
-        let files = match second {
-            0 => ("length", Item::from(first as i64)),
-            _ => ("files", Item::list([file("a", first), file("b", second)])),
+        let files = match lengths {
+            [only] => ("length", Item::from(*only as i64)),
+            [first, second] => ("files", Item::list([file("a", *first), file("b", *second)])),
+            many => {
+                let files = many.iter().enumerate();
+                let files = files.map(|(at, length)| file(&at.to_string(), *length));
+                ("files", Item::list(files))
+            }
         };
         let info = Item::dict([
             files,
@@ -70,7 +83,7 @@ impl Stage {
             info,
             piece,
             content,
-            first,
+            first: lengths[0],
         }
     }
 
@@ -186,6 +199,36 @@ fn refused(result: Result<Vec<Origin>, Refusal>) -> String {
 /// The leave to mend the first file as it is now.
 fn now_at(path: &Path) -> Told {
     vec![(0, FileMark::at(path).unwrap())]
+}
+
+/// What a [`Sight`] has cost.
+#[derive(Debug, Default, PartialEq)]
+struct Cost {
+    /// The pieces that were held against their hashes, in order.
+    verified: Vec<u32>,
+    /// How often the file was opened that was opened most.
+    opened: usize,
+}
+
+thread_local! {
+    /// The last one of this thread.
+    static COST: RefCell<Cost> = RefCell::default();
+}
+
+pub(super) fn note_sight(sight: &Sight<'_>) {
+    let mut verified = sight.verified.take();
+    verified.sort_unstable();
+    let whole = sight.whole.borrow();
+    let opened = |file| {
+        // To hold its bytes against the hash the sight opens it by itself.
+        sight.storage.times_opened(file) as usize + usize::from(whole.contains_key(&file))
+    };
+    let opened = (0..sight.info.files().len()).map(opened).max();
+    let cost = Cost {
+        verified,
+        opened: opened.unwrap_or(0),
+    };
+    COST.set(cost);
 }
 
 const STOPS: [Stop; 3] = [Stop::Clean, Stop::Killed, Stop::KilledEarly];
@@ -589,6 +632,106 @@ fn the_user_hears_of_every_file_that_is_to_be_mended() {
         assert!(words.contains(&*path.to_string_lossy()), "{words}");
     }
     assert_eq!(both.told, second.told);
+}
+
+/// To see whether it is long enough, to be hashed, and to look for a block that
+/// is missing or for its own bytes, from both sides. In between it is closed:
+/// only so many files are open at once.
+const OPENED: usize = 4;
+
+#[test]
+fn a_piece_is_looked_at_once_however_many_files_share_it() {
+    const FILES: usize = 2000;
+    const LENGTH: usize = 4096;
+    let blocks_of_half = FILES / 2 * LENGTH / BLOCK;
+    // All files in one piece, or in two.
+    for blocks in [512, 256] {
+        let name = format!("place-many-{blocks}");
+        let stage = Stage::with(&name, blocks * BLOCK, &[LENGTH; FILES]);
+        let pieces: Vec<u32> = (0..stage.info.piece_count() as u32).collect();
+        assert_eq!(pieces.len(), 512 / blocks);
+        let folder = stage.dir.join("t");
+        let count = || fs::read_dir(&folder).map_or(0, Iterator::count);
+        // One half of each piece, so that every file that is there shares its
+        // piece with one that is not.
+        let half: Vec<(usize, usize)> = (0..blocks_of_half)
+            .map(|at| (at % pieces.len(), at / pieces.len()))
+            .collect();
+        let begun = || {
+            let past = stage.run_into(&[], &half, Stop::KilledEarly);
+            assert_eq!((count(), past.proofs.len()), (FILES / 2, FILES / 2));
+            past
+        };
+        let looked_once = |what: &str| {
+            let cost = COST.take();
+            assert_eq!(cost.verified, pieces, "{what}");
+            assert!(cost.opened <= OPENED, "{what}: {}", cost.opened);
+        };
+
+        // Nobody has touched them: it goes on, or they go.
+        for all in [true, false] {
+            let past = begun();
+            let now = stage.settle(&past, &Told::new()).unwrap();
+            looked_once("a start");
+            let made = now.iter().filter(|now| **now == Origin::Made).count();
+            assert_eq!(made, FILES / 2);
+            assert_eq!(stage.remove(&past, all), None);
+            looked_once("a removal");
+            assert_eq!(count(), 0);
+        }
+
+        // Nothing is missing any more, but the first and the last are not as
+        // they were. Each of the others asks whether a neighbour is to blame.
+        let all: Vec<(usize, usize)> = (0..FILES * LENGTH / BLOCK)
+            .map(|at| (at / blocks, at % blocks))
+            .collect();
+        let past = stage.run_into(&[], &all, Stop::KilledEarly);
+        for at in [0, FILES - 1] {
+            let mut content = fs::read(stage.path(at)).unwrap();
+            content.extend(b"TAG");
+            fs::write(stage.path(at), content).unwrap();
+        }
+        refused(stage.settle(&past, &Told::new()));
+        assert!(stage.remove(&past, true).is_some());
+        looked_once("a removal with a changed file");
+        assert!(stage.path(0).exists() && stage.path(FILES - 1).exists());
+        fs::remove_dir_all(&folder).unwrap();
+
+        // All of them were complete, and have another time by now.
+        let numbers: Vec<usize> = pieces.iter().map(|piece| *piece as usize).collect();
+        for stop in [Stop::Clean, Stop::KilledEarly] {
+            let past = stage.run(&numbers, stop);
+            (0..FILES).for_each(|at| touch(&stage.path(at)));
+            let now = stage.settle(&past, &Told::new()).unwrap();
+            looked_once("a start with whole files");
+            assert!(now.iter().all(|now| *now == Origin::Whole));
+            // The same files, of which nobody knows anything.
+            let unknown = Past {
+                origins: Origins::default(),
+                proofs: Proofs::new(),
+                saved: Vec::new(),
+                is_last: true,
+            };
+            let now = stage.settle(&unknown, &Told::new()).unwrap();
+            looked_once("a start with files of somebody else");
+            assert!(now.iter().all(|now| *now == Origin::Found));
+            assert_eq!(stage.remove(&past, true), None);
+            looked_once("a removal of whole files");
+            assert_eq!(count(), 0);
+        }
+
+        // It was stopped in the middle, and they have another time.
+        let past = stage.run_into(&[], &half, Stop::Clean);
+        let there = (0..FILES).map(|at| stage.path(at));
+        there
+            .filter(|path| path.exists())
+            .for_each(|path| touch(&path));
+        assert!(stage.remove(&past, true).is_some());
+        let cost = COST.take();
+        assert!(cost.verified.len() <= pieces.len(), "{cost:?}");
+        assert!(cost.opened <= OPENED, "{cost:?}");
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }
 
 #[test]

@@ -231,6 +231,16 @@ struct Sight<'a> {
     written_to: Known<usize, Result<bool, Rc<Error>>>,
     /// See [`is_right`](Self::is_right).
     whole: Known<usize, Result<bool, Failure>>,
+    /// Each piece as often as the storage was asked about it.
+    #[cfg(test)]
+    verified: RefCell<Vec<u32>>,
+}
+
+#[cfg(test)]
+impl Drop for Sight<'_> {
+    fn drop(&mut self) {
+        tests::note_sight(self);
+    }
 }
 
 /// What was found out, for the next one who asks. An error is one of the
@@ -285,6 +295,8 @@ impl<'a> Sight<'a> {
             causes: RefCell::default(),
             written_to: Known::default(),
             whole: Known::default(),
+            #[cfg(test)]
+            verified: RefCell::default(),
         })
     }
 
@@ -305,6 +317,8 @@ impl<'a> Sight<'a> {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled.into());
             }
+            #[cfg(test)]
+            self.verified.borrow_mut().push(piece);
             Ok(self.storage.verify(piece)?)
         })
     }
