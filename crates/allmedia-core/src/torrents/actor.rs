@@ -40,6 +40,7 @@ use super::{
 };
 use crate::{
     AddRequest, Ask, Choice, CoreConfig, CoreError, CoreEvent, Failure, JobProgress, Settings,
+    choice::Found,
     meta::JobMeta,
     task::Internal,
     torrents::{
@@ -565,7 +566,10 @@ impl Actor {
             };
             // The next try asks the peers again.
             let metainfo = metainfo.ok_or_else(failures::no_details)?;
-            Ok(make(Box::new(TorrentInfo::of(&metainfo))))
+            Ok(Found {
+                what: make(Box::new(TorrentInfo::of(&metainfo))),
+                was_asked: false,
+            })
         });
     }
 

@@ -126,11 +126,15 @@ pub(crate) enum Internal {
         /// for the same.
         offer: Offer,
         failure: Failure,
+        /// Whether a server has answered during that.
+        was_answered: bool,
         /// Dropped once the job has failed.
         done: oneshot::Sender<()>,
     },
     /// About the torrents.
     Torrent(Event),
+    /// From no run of a job: a server has said something to a look at a link.
+    Answered,
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),

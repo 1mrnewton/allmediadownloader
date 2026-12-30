@@ -91,6 +91,17 @@ impl Actor {
         if self.shutdown.is_some() {
             return;
         }
+        // Without a network one after the other would only fail. They go on
+        // when it is back.
+        if !self.row_facts.network.is_down() {
+            self.start_what_is_ready().await;
+        }
+        // Told on the next progress tick.
+        self.queue_moved = true;
+        self.settle();
+    }
+
+    async fn start_what_is_ready(&mut self) {
         let mut running = self.jobs.values().filter(|e| e.run.is_some()).count();
         for id in self.order.clone() {
             let ready = self.jobs.get(&id).is_some_and(|e| {
@@ -109,9 +120,6 @@ impl Actor {
                 }
             }
         }
-        // Told on the next progress tick.
-        self.queue_moved = true;
-        self.settle();
     }
 
     async fn start(&mut self, id: JobId) {
@@ -176,6 +184,7 @@ impl Actor {
         self.next_generation += 1;
 
         let generation = job.generation;
+        let answers_before = self.row_facts.net.answers();
         let task = job.spawn();
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.meter = SpeedMeter::new();
@@ -185,6 +194,7 @@ impl Actor {
                 phase: Phase::Probing,
                 pause_requested: false,
             });
+            entry.row.answers_before = answers_before;
             entry.asked = ask;
             entry.has_looked = false;
         }
@@ -213,6 +223,9 @@ impl Actor {
                 facts,
             } => {
                 if self.run_mut(id, generation).is_some() {
+                    if self.was_answered(id) {
+                        self.has_answered(id);
+                    }
                     self.learned(id, facts).await;
                 }
             }
@@ -253,6 +266,10 @@ impl Actor {
                 names,
                 reply,
             } => {
+                let is_known = total.is_some() && self.run_mut(id, generation).is_some();
+                if is_known && self.was_answered(id) {
+                    self.has_answered(id);
+                }
                 let place = self.assign_dest(id, generation, total, names).await;
                 if place.is_some() {
                     self.drop_other_form(id, has_parts).await;
@@ -285,6 +302,11 @@ impl Actor {
                     control.pause();
                 }
                 run.phase = Phase::Downloading(control);
+                if let Some(entry) = self.jobs.get_mut(&id) {
+                    entry.row.begins(entry.rec.downloaded);
+                }
+                // From now on it is known how much room it wants.
+                self.row_facts.disks.look_soon();
             }
             Internal::Finished {
                 id,
@@ -299,13 +321,15 @@ impl Actor {
                 id,
                 offer,
                 failure,
+                was_answered,
                 done,
             } => {
-                self.cannot_offer(id, &offer, failure).await;
+                self.cannot_offer(id, &offer, failure, was_answered).await;
                 self.settle();
                 drop(done);
             }
             Internal::Torrent(event) => self.torrent_event(event).await,
+            Internal::Answered => self.row_facts.network.answered(),
             Internal::Tried(tried) => self.tried(tried).await,
             Internal::Crashed { id, generation } => {
                 let Some(run) = self.run_mut(id, generation) else {
@@ -333,16 +357,24 @@ impl Actor {
         meta.site = Some(facts.site);
         // A page that says less than it did last time takes nothing back.
         meta.title = facts.title.or(meta.title.take());
-        meta.thumbnail = facts.thumbnail.or(meta.thumbnail.take());
+        // Many sites make a new link for the same picture each time. The one
+        // whose picture is here stays, or it would not be found again at the
+        // next start.
+        if entry.row.picture.is_none() {
+            meta.thumbnail = facts.thumbnail.or(meta.thumbnail.take());
+        }
         meta.duration_ms = facts.duration_ms.or(meta.duration_ms);
         // The first choice stays for the life of the job; the task was told
         // to take it again, so this is the same format.
         meta.format = facts.format.or(meta.format.take());
-        if *meta != before {
+        let is_new = *meta != before;
+        if is_new {
             // The format says what the file will be.
             let name = expected_name(&entry.rec, &entry.meta);
             entry.replace &= !sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             self.save_meta(id).await;
+        }
+        if self.find_picture(id, true) || is_new {
             self.announce(id);
         }
     }
@@ -359,6 +391,8 @@ impl Actor {
         entry.meta.awaiting_choice = true;
         // An earlier run may have picked one, when nobody was to be asked.
         entry.meta.format = None;
+        // Whoever chooses wants to know whether it fits.
+        self.row_facts.disks.look_soon();
         entry.meta.found_name = None;
         // The mark first: a job that is saved as under way with the mark on
         // it loads as waiting.
@@ -369,8 +403,15 @@ impl Actor {
     }
 
     /// There is nothing to choose from any more, and the job fails like one
-    /// whose page can't be read the first time. The next try asks again.
-    async fn cannot_offer(&mut self, id: JobId, offer: &Offer, failure: Failure) {
+    /// whose page can't be read the first time: also in that it waits for the
+    /// network if there is none. The next try asks again.
+    async fn cannot_offer(
+        &mut self,
+        id: JobId,
+        offer: &Offer,
+        failure: Failure,
+        was_answered: bool,
+    ) {
         let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
         // The user may have chosen in the meantime.
         let Some(entry) = entry.filter(|e| e.awaits_choice() && e.offer.is(offer)) else {
@@ -380,7 +421,9 @@ impl Actor {
         entry.offer = Offer::default();
         entry.meta.awaiting_choice = false;
         entry.meta.list_len = None;
+        self.judge_failure(id, &failure, was_answered, false);
         self.fail(id, failure).await;
+        self.note_no_network().await;
     }
 
     /// What the user chose cannot be had, and nothing was downloaded yet:
@@ -596,6 +639,8 @@ impl Actor {
     }
 
     pub(super) async fn finished(&mut self, id: JobId, result: Result<Ended, RunFailure>) {
+        self.row_facts.disks.look_soon();
+        self.judge_end(id, &result);
         if let Ok(Ended::Completed { path, .. }) = &result
             && let Some(entry) = self.jobs.get(&id)
             && let Some(dest) = entry.rec.dest.clone()
@@ -746,6 +791,8 @@ impl Actor {
             }
         }
 
+        // Before anybody asks whether everything has finished.
+        self.note_no_network().await;
         self.schedule().await;
         self.check_shutdown().await;
     }

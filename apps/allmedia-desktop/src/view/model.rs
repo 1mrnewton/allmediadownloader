@@ -1023,6 +1023,8 @@ impl Downloads {
                 }
             }
             CoreEvent::Settings(settings) => return self.set_settings(&settings),
+            // Nothing on screen says any of it yet.
+            CoreEvent::Conditions(_) => return false,
             // They change nothing in the list.
             CoreEvent::Finished { .. } | CoreEvent::AllFinished(_) | CoreEvent::MoreToDo => {
                 return false;

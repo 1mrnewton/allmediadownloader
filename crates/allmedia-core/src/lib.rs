@@ -42,10 +42,15 @@
 //! ## What a job knows
 //!
 //! [`JobView::details`] carries what the core has learned about a job: the
-//! title, the site, a thumbnail, the chosen format, its place in the queue,
-//! and for a failed job the [`FailureKind`], which tells a UI what to offer
+//! title, the site, the chosen format, its place in the queue, and for a
+//! failed job the [`FailureKind`], which tells a UI what to offer
 //! (sign in, try later, nothing). [`FailureFacts`] beside it have what else
 //! is known, as numbers and not as words. It is saved with the job.
+//!
+//! Its small picture ([`JobDetails::picture`]) is a file on this machine, in
+//! a folder beside the database. It is fetched when the page has been read,
+//! and [`CoreEvent::Changed`] tells when it is there. A download never waits
+//! for it. [`CoreHandle::picture`] gets one for a link without a job.
 //!
 //! Which bytes of a file are on disk is in [`JobProgress::ranges`] while the
 //! job runs, and in [`JobDetails::ranges`] while it does not.
@@ -54,6 +59,20 @@
 //! media and its formats, with the one a download would take. The types it
 //! answers with are re-exported here, so an app needs no other crate to
 //! read them.
+//!
+//! ## What is true for all of them
+//!
+//! [`CoreHandle::conditions`] has what is not about one job, and
+//! [`CoreEvent::Conditions`] tells when it changes: how much room is on the
+//! disks the downloads go to, and whether what runs still fits
+//! ([`DiskSpace::is_low`]). A job that failed because its disk was full says
+//! when there is room for it again ([`JobDetails::has_room`]).
+//!
+//! It also has whether there is no network at all
+//! ([`Conditions::no_network`]). Jobs that fail for that reason are marked
+//! ([`JobDetails::waits_for_network`]), the queue stands still, and all of
+//! them go on by themselves when the network is back, or at the next of the
+//! schedule's times. A paused job stays paused.
 //!
 //! ## Letting the user choose
 //!
@@ -148,8 +167,8 @@
 //! as they happen; progress for all running jobs arrives as one batched
 //! [`CoreEvent::Progress`] about 10 times a second. When the queue moves,
 //! the jobs in it hear of their new places in the same rhythm, the front of
-//! the queue first. If a receiver falls behind
-//! it gets `RecvError::Lagged`; call [`CoreHandle::list`] to resync.
+//! the queue first. If a receiver falls behind it gets `RecvError::Lagged`;
+//! call [`CoreHandle::list`] and [`CoreHandle::conditions`] to resync.
 
 mod actor;
 mod choice;
@@ -163,6 +182,7 @@ mod naming;
 mod pick;
 mod preferences;
 mod ranges;
+mod row_facts;
 mod saved;
 mod source;
 mod task;
@@ -193,13 +213,17 @@ use allmedia_net::NetConfig;
 pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
+pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
 pub use error::CoreError;
-pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, TorrentProblem};
+pub use failure::{
+    DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, TorrentProblem, Unreached,
+};
 pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
 pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
 pub use ranges::JobRange;
+pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
 use source::raised;
 pub use timetable::{Clock, SystemClock};
 use tokio::{
@@ -272,6 +296,17 @@ pub struct CoreConfig {
     /// The media backends to use instead of the app's own: Cutlass, then
     /// ffmpeg. For tests, and for a build with other backends.
     pub media: Option<MediaRouter>,
+    /// Fetch the small picture of each download ([`JobDetails::picture`])
+    /// and keep it in the folder `thumbnails` beside the database. On unless
+    /// it is turned off, for an app that shows none. A core without a
+    /// database has no place for them and fetches none.
+    pub pictures: bool,
+    /// When there is no network, downloads wait for it and then go on by
+    /// themselves ([`Conditions::no_network`]). Off for a program that is to
+    /// end when nothing more can be done: there each of them just fails.
+    pub wait_for_network: bool,
+    /// How the core looks at the disks and for the network.
+    pub watch: Watch,
     /// Whether what the user has set to happen by itself does: the schedule,
     /// the folders of the categories, and what follows a download. On, unless
     /// it is turned off. Then downloads run at any time and go to the folder
@@ -323,6 +358,9 @@ impl CoreConfig {
             ffmpeg: None,
             ffmpeg_folders: None,
             media: None,
+            pictures: true,
+            wait_for_network: true,
+            watch: Watch::default(),
             timetable: true,
             clock: Arc::new(SystemClock),
             torrents: TorrentConfig::default(),
@@ -592,6 +630,13 @@ pub struct JobDetails {
     pub host: Option<String>,
     /// Link to the media's largest thumbnail.
     pub thumbnail: Option<String>,
+    /// That thumbnail as a file on this machine, once it has been fetched.
+    /// [`CoreEvent::Changed`] tells when it is there. `None` too when it
+    /// can't be had: a job never fails or waits because of it.
+    ///
+    /// The file can go when room is needed for others, and is fetched again
+    /// at the next start. So a file that isn't there is no picture.
+    pub picture: Option<Picture>,
     /// Length of the media in milliseconds.
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
@@ -603,6 +648,19 @@ pub struct JobDetails {
     /// the disk and how much to free on it. Empty for a job that has not
     /// failed.
     pub facts: FailureFacts,
+    /// The job has failed because its disk was full
+    /// ([`DiskProblem::Full`]), and by now there is room for the rest of it.
+    /// It does not start by itself: [`CoreHandle::resume`] works now.
+    ///
+    /// This is looked at as [`Conditions::disks`] are. It goes back to `false`
+    /// if the room is gone again.
+    pub has_room: bool,
+    /// The job has failed because there is no network
+    /// ([`Conditions::no_network`]). It goes on by itself when that is back,
+    /// also after a restart, or at the next of the schedule's times if it is
+    /// back outside of them. Until then it can be paused, and
+    /// [`CoreHandle::resume`] has its server looked at right away.
+    pub waits_for_network: bool,
     /// What was saved of the download, in bytes, if the folder it is in was
     /// not there when the last try ended. [`JobView::downloaded`] is 0 then.
     ///
@@ -715,6 +773,9 @@ pub enum CoreEvent {
     /// The settings have changed, whoever changed them. All of them as they
     /// are now.
     Settings(Arc<Settings>),
+    /// Something has changed that is not about one download, such as the
+    /// room on a disk. All of it as it is now.
+    Conditions(Arc<Conditions>),
     /// A download has completed, right after the [`CoreEvent::Changed`] that
     /// says so. Sent once for each, and not for one that was complete when
     /// the core started.
@@ -727,9 +788,10 @@ pub enum CoreEvent {
         then: settings::WhenDone,
     },
     /// A download has completed or failed, and now there is nothing left to
-    /// do: none runs, waits in the queue or for its time, or for a choice.
-    /// Those that the user paused don't count, but pausing or removing the
-    /// last one is no such moment.
+    /// do: none runs, waits in the queue or for its time, for the network
+    /// ([`JobDetails::waits_for_network`]), or for a choice. Those that the
+    /// user paused don't count, but pausing or removing the last one is no
+    /// such moment.
     ///
     /// Sent once, with what the user wants done then
     /// ([`settings::Values::when_all_done`]), which is for the app to do. It
@@ -752,10 +814,16 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<Removed, CoreError>>,
     },
     List(oneshot::Sender<Vec<JobView>>),
+    Conditions(oneshot::Sender<Arc<Conditions>>),
     Inspect {
         url: String,
         headers: Vec<(String, String)>,
         reply: oneshot::Sender<Result<Inspection, CoreError>>,
+    },
+    Picture {
+        link: String,
+        page: String,
+        reply: oneshot::Sender<Result<Option<Picture>, CoreError>>,
     },
     Choices(JobId, oneshot::Sender<Result<Inspection, CoreError>>),
     Offers(
@@ -1013,6 +1081,19 @@ impl CoreHandle {
         self.ask(Command::List).await
     }
 
+    /// What is not about one download but about all of them, such as how much
+    /// room there is on the disks.
+    ///
+    /// Each change is told once with [`CoreEvent::Conditions`]. The core looks
+    /// at the disks about every 10 seconds, and right after a download has
+    /// ended or a folder has changed, for as long as somebody has
+    /// [subscribed](CoreHandle::subscribe) or a download runs. Otherwise
+    /// nothing is looked at, and this is how it was last. Before the first
+    /// look, which comes right after subscribing, nothing is known.
+    pub async fn conditions(&self) -> Result<Arc<Conditions>, CoreError> {
+        self.ask(Command::Conditions).await
+    }
+
     /// What is behind a link, without adding a download: the media on a
     /// page with its formats and the one a download would take, a file a
     /// site shares, a list of items, or an ordinary file as its server
@@ -1040,6 +1121,25 @@ impl CoreHandle {
             reply,
         })
         .await?
+    }
+
+    /// The small picture at `link`, which was found on `page`, as a file on
+    /// this machine: for a media that [`CoreHandle::inspect`] has found, or
+    /// an item of a list ([`MediaInfo::best_thumbnail`]). A job has its own
+    /// in [`JobDetails::picture`].
+    ///
+    /// It is fetched if it isn't here yet. If a job in the list has the link
+    /// `page`, its headers are used as they are for its own picture, which is
+    /// for the origin of the page alone. A page on the internet can't have
+    /// anything fetched from this machine or the user's own network.
+    ///
+    /// `None`: there is no picture that can be used, or this core keeps none
+    /// ([`CoreConfig::pictures`]). [`CoreError::Failed`]: its server was not
+    /// reached, or the picture can't be saved, and a later call can work.
+    pub async fn picture(&self, link: &str, page: &str) -> Result<Option<Picture>, CoreError> {
+        let (link, page) = (link.to_owned(), page.to_owned());
+        self.ask(|reply| Command::Picture { link, page, reply })
+            .await?
     }
 
     /// What a job that waits for a choice ([`JobDetails::awaiting_choice`])

@@ -57,6 +57,10 @@ pub(crate) struct JobMeta {
     /// What is known of that failure.
     #[serde(skip_serializing_if = "is_default")]
     pub(crate) facts: FailureFacts,
+    /// It failed because there was no network, and goes on by itself when
+    /// that is back ([`crate::JobDetails::waits_for_network`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) waits_for_network: bool,
     /// The user wants to choose the format ([`crate::Ask::Always`]) and has
     /// not done so yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -181,6 +185,7 @@ impl JobMeta {
             selector: field(id, &mut map, "selector"),
             failure: field(id, &mut map, "failure"),
             facts,
+            waits_for_network: field(id, &mut map, "waits_for_network").unwrap_or_default(),
             ask: field(id, &mut map, "ask").unwrap_or_default(),
             ask_as_set: field(id, &mut map, "ask_as_set").unwrap_or_default(),
             awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
@@ -237,7 +242,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        DiskFull, SeedLimit, SeedingEnd, Settings, TorrentProblem, torrents::record::Seeding,
+        DiskFull, SeedLimit, SeedingEnd, Settings, TorrentProblem, Unreached,
+        torrents::record::Seeding,
     };
 
     fn read(text: &str) -> JobMeta {
@@ -269,7 +275,13 @@ mod tests {
                 not_handled: Some("Photo posts".into()),
                 instead: Some("open a video".into()),
                 torrent: Some(TorrentProblem::DataDamaged),
+                unreached: Some(Box::new(Unreached {
+                    server: "https://l.example:81".into(),
+                    refused: true,
+                    is_proxy: true,
+                })),
             },
+            waits_for_network: true,
             ask: true,
             ask_as_set: true,
             awaiting_choice: true,
