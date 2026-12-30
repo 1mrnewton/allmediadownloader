@@ -21,7 +21,7 @@ use std::{
 use allmedia_stream::{
     Cancel, FetchOptions, Fetched, Progress, ProgressFn, StreamError, StreamRequest, fetch,
 };
-use support::{Reply, Server, Vod, playlist, segment_index};
+use support::{Reply, Request, Server, Vod, playlist, segment_index};
 
 /// The segments the state file of `folder` lists as complete.
 fn recorded(folder: &Path) -> BTreeSet<usize> {
@@ -70,6 +70,22 @@ fn asked(server: &Server) -> BTreeSet<usize> {
         .collect();
     assert_eq!(segments.len(), targets.len(), "a segment was asked twice");
     segments
+}
+
+/// The header that says which fetch a request is of.
+const FETCH: &str = "x-fetch";
+
+/// `request` as fetch number `fetch` makes it. A fetch that is stopped can
+/// leave requests on the wire, and the server notes them when it comes to
+/// them, which may be long after the next fetch began. By their number they
+/// are told apart, whenever that is.
+fn numbered(request: &StreamRequest, fetch: usize) -> StreamRequest {
+    request.clone().header(FETCH, fetch.to_string())
+}
+
+/// The number of the fetch that made `request`.
+fn number(request: &Request) -> usize {
+    request.header(FETCH).unwrap().parse().unwrap()
 }
 
 fn assert_byte_exact(fetched: &Fetched, vod: &Vod) {
@@ -766,23 +782,25 @@ async fn a_fetch_dropped_again_and_again_ends_byte_exact() {
     let (net, options) = (support::net(), patient());
 
     // Dropped one step later each time, and started again at once, until one
-    // comes to its end. What was complete by then is not asked for again.
-    for last in 1.. {
-        let complete = listed(&folder).unwrap_or_default();
-        server.forget();
-        let ended = steps(last, pin!(fetch(&net, &request, &folder, &options))).await;
-        let targets = server.targets();
-        let again: Vec<usize> = targets
-            .iter()
-            .filter_map(|target| segment_index(target))
-            .filter(|index| complete.contains(index))
-            .collect();
-        assert_eq!(again, [], "after {last} steps");
-        if let Some(result) = ended {
-            result.unwrap();
+    // comes to its end.
+    let mut complete = Vec::new();
+    for fetches in 0.. {
+        complete.push(listed(&folder).unwrap_or_default());
+        let request = numbered(&request, fetches);
+        let fetching = pin!(fetch(&net, &request, &folder, &options));
+        if let Some(ended) = steps(fetches + 1, fetching).await {
+            ended.unwrap();
             break;
         }
     }
+    // What was complete when a fetch began is not asked for again by it.
+    let again: Vec<(usize, usize)> = server
+        .requests()
+        .iter()
+        .filter_map(|request| Some((number(request), segment_index(&request.target)?)))
+        .filter(|(fetch, segment)| complete[*fetch].contains(segment))
+        .collect();
+    assert_eq!(again, [], "(fetch, segment) asked for again");
     let fetched = fetch(&net, &request, &folder, &options).await.unwrap();
     assert_byte_exact(&fetched, &vod);
     assert_eq!(part_files(&folder), Vec::<String>::new());
