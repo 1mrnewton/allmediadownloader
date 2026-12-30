@@ -2,16 +2,18 @@
 //! the sheet offers, the choice becomes the core's, and a refusal becomes
 //! what the sheet does next. Plain data, no drawing.
 //!
-//! The core alone decides what can be downloaded. It says beforehand what
-//! the best quality takes; about any other choice it speaks when it gets it.
-//! So a preset says what it gives only where that is sure, and else nothing.
+//! The core alone decides what can be downloaded. What its page told is there
+//! at once ([`found`]), and with it what the best quality takes. What the
+//! other qualities take, and which formats can be had, it finds out while the
+//! sheet is open ([`told`]). Until then, and for the items of a list, a preset
+//! says what it gives only where that is sure, and else nothing.
 
 use std::borrow::Cow;
 
 use allmedia_core::{
     Choice as CoreChoice, CoreError, DEFAULT_FORMAT, DiskProblem, Failure, FailureFacts,
-    FailureKind, Format, FormatKind, FormatPick, Inspection, LeftOutReason, MediaInfo, Playlist,
-    PlaylistEntry, Preset as CorePreset, Protocol, Quality, Selection, Selector,
+    FailureKind, Format, FormatKind, FormatPick, Inspection, LeftOutReason, MediaInfo, Offers,
+    Playlist, PlaylistEntry, Protocol, Quality, Selection, Selector, selector_for,
 };
 
 use super::{failures, needs::Room, words};
@@ -153,7 +155,52 @@ pub(super) fn media(offer: &Offer) -> FileKind {
     }
 }
 
-/// What the sheet offers for one video or sound. `None` for a file.
+/// What the core is to be asked about a video whose sheet is open: the
+/// presets, in the order of their rows.
+pub(super) fn asked(default: &Quality) -> Vec<Quality> {
+    presets(default).map(quality).to_vec()
+}
+
+/// What the sheet offers for one video or sound by the core's word about each
+/// quality that it was [`asked`] about, and each format. The core judges a
+/// choice by the same. `None` if the page has become something else: whoever
+/// chooses is told so then.
+pub(super) fn told(found: &Offers, default: &Quality) -> Option<Offer> {
+    let Offers::Media {
+        info,
+        qualities,
+        formats,
+        ..
+    } = found
+    else {
+        return None;
+    };
+    let presets = presets(default);
+    let of_preset = |preset| {
+        let at = presets.iter().position(|other| *other == preset)?;
+        qualities.get(at)
+    };
+    let of_format = |format: &Format| {
+        let mut ids = info.formats.iter().map(|format| &format.id);
+        formats.get(ids.position(|id| *id == format.id)?)
+    };
+    let answers = Answers {
+        presets: &presets,
+        takes: &|_, preset| match of_preset(preset) {
+            Some(Ok(pick)) => Picked::of(pick).take(),
+            Some(Err(why)) => Take::Nothing(reason(why.kind)),
+            None => Take::Untold,
+        },
+        reason: &|format| {
+            let why = of_format(format)?.alone.as_ref().err()?;
+            Some(reason(why.kind))
+        },
+    };
+    Some(without_languages(Offer::from_media(info, &answers), info))
+}
+
+/// What the sheet offers for one video or sound by what its page told. `None`
+/// for a file.
 fn offer(found: &Inspection, default: &Quality) -> Option<Offer> {
     let Inspection::Media { info, pick, .. } = found else {
         return None;
@@ -166,11 +213,15 @@ fn offer(found: &Inspection, default: &Quality) -> Option<Offer> {
             (Preset::Best, Err(why)) => Take::Nothing(reason(why.kind)),
             (_, pick) => foretold(info, &asked, preset, pick.as_ref().ok().map(Picked::of)),
         },
-        // It does not say that of a single format before it is chosen.
+        // It has not said that of a single format yet.
         reason: &|_| None,
     };
-    let mut offer = Offer::from_inspection(found, &answers)?;
-    // A choice of the core has no place for a language yet.
+    let offer = Offer::from_inspection(found, &answers)?;
+    Some(without_languages(offer, info))
+}
+
+/// A choice of the core has no place for a language yet.
+fn without_languages(mut offer: Offer, info: &MediaInfo) -> Offer {
     if let Contents::One {
         sounds, subtitles, ..
     } = &mut offer.contents
@@ -179,7 +230,7 @@ fn offer(found: &Inspection, default: &Quality) -> Option<Offer> {
         sounds.clear();
         subtitles.clear();
     }
-    Some(offer)
+    offer
 }
 
 /// What the sheet offers for a list. An error when nothing in it can be had,
@@ -318,14 +369,16 @@ pub(super) fn for_core(choice: &Choice) -> CoreChoice {
 }
 
 fn selector(preset: Preset) -> String {
+    selector_for(&quality(preset))
+}
+
+/// What this preset asks for.
+fn quality(preset: Preset) -> Quality {
     match preset {
-        // The one the core's own pick is made with.
-        Preset::Best => DEFAULT_FORMAT.to_owned(),
-        Preset::UpTo(lines) => CorePreset::MaxHeight(lines).selector(),
-        Preset::Compatible => CorePreset::Compatible.selector(),
         // The core's own takes a whole video where there is no sound on its
         // own. Nobody who asked for sound alone wants that.
-        Preset::Audio => "ba".to_owned(),
+        Preset::Audio => Quality::Selector("ba".to_owned()),
+        preset => default(preset),
     }
 }
 
@@ -499,7 +552,9 @@ pub(super) fn refusal(error: &CoreError, choice: &Choice) -> Refusal {
         CoreError::Failed(why) => match why.kind {
             FailureKind::LinkExpired | FailureKind::FormatGone => Refusal::ReadAgain,
             kind if is_about_a_format(kind) => {
-                Refusal::PickAnother(reason(kind), pick_another(kind))
+                let reason = reason(kind);
+                let text = pick_another(&reason);
+                Refusal::PickAnother(reason, text)
             }
             _ => Refusal::Stay(in_words(why)),
         },
@@ -553,18 +608,24 @@ fn in_words(why: &Failure) -> String {
     failures::sentence(Some(why.kind), &why.facts, "", None, place)
 }
 
-fn pick_another(kind: FailureKind) -> &'static str {
-    match kind {
-        FailureKind::NeedsFfmpeg => {
+fn pick_another(why: &Reason) -> &'static str {
+    match why {
+        Reason::NeedsFfmpeg => {
             "This quality needs ffmpeg, and it isn’t installed. Pick another one."
         }
-        FailureKind::NeedsStreams => "The app can’t download this quality yet. Pick another one.",
-        FailureKind::Drm => {
+        Reason::Protected => {
             "This quality is DRM-protected and can’t be downloaded. Pick another one."
         }
-        FailureKind::Other => "This quality isn’t offered for this video. Pick another one.",
-        kind if is_for_now(kind) => "This quality can’t be reached right now. Pick another one.",
-        _ => "The app can’t download this quality. Pick another one.",
+        why if *why == Reason::not_offered() => {
+            "This quality isn’t offered for this video. Pick another one."
+        }
+        why if *why == Reason::not_reached() => {
+            "This quality can’t be reached right now. Pick another one."
+        }
+        why if *why == reason(FailureKind::NeedsStreams) => {
+            "The app can’t download this quality yet. Pick another one."
+        }
+        Reason::Other(_) => "The app can’t download this quality. Pick another one.",
     }
 }
 
@@ -618,6 +679,17 @@ pub(super) fn outcome(preset: Preset, answers: &[(usize, Result<(), CoreError>)]
 }
 
 impl Outcome {
+    /// These were wanted too, and were not asked for: it was known that they
+    /// can't be had in this quality. They stay as if they had been refused.
+    pub(super) fn hold_back(&mut self, lacking: Vec<(usize, Reason)>) {
+        let refused = lacking.into_iter().map(|(item, reason)| Refused {
+            item,
+            text: pick_another(&reason),
+            reason,
+        });
+        self.refused.extend(refused);
+    }
+
     /// What the top of a sheet for several says about those that were
     /// refused.
     pub(super) fn text(&self) -> String {

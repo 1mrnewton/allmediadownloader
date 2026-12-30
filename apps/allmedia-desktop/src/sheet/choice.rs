@@ -33,6 +33,9 @@ pub(super) enum Row {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Choosing {
     row: Option<Row>,
+    /// The user has chosen the row, or what they chose has turned out not to
+    /// be there. Otherwise it is the default, or the next best thing.
+    is_own: bool,
     table_open: bool,
     /// One for each of several videos: whether it is wanted. One that can't
     /// be had with the preset is not ticked for as long.
@@ -46,6 +49,7 @@ impl Choosing {
         let row = first_row(offer, default);
         Self {
             row,
+            is_own: false,
             table_open: matches!(row, Some(Row::Format(_))),
             ticked: offer.videos().iter().map(|v| v.reason.is_none()).collect(),
         }
@@ -72,6 +76,7 @@ impl Choosing {
         if let Some(row) = same {
             fresh.choose(new, row);
         }
+        fresh.is_own = self.is_own;
 
         // A list can hold one video twice: they are matched in their order.
         let mut before: HashMap<&str, VecDeque<bool>> = HashMap::new();
@@ -88,6 +93,27 @@ impl Choosing {
         fresh
     }
 
+    /// The same choice, now that more is known of the same offer. Where the
+    /// default can't be had after all, the next best thing is chosen. Nothing
+    /// takes the place of what the user has chosen.
+    pub(super) fn refined(&self, old: &Offer, new: &Offer, default: Preset) -> Self {
+        let mut fresh = self.renewed(old, new, default);
+        if !self.is_own {
+            fresh.row = first_row(new, default);
+        } else if fresh.named(new) != self.named(old) {
+            fresh.row = None;
+        }
+        fresh
+    }
+
+    /// The chosen row by what it stands for.
+    fn named(&self, offer: &Offer) -> Option<Choice> {
+        Some(match self.row? {
+            Row::Preset(ix) => Choice::Preset(offer.presets[ix].preset),
+            Row::Format(ix) => Choice::Format(offer.formats()[ix].id.clone()),
+        })
+    }
+
     pub(super) fn row(&self) -> Option<Row> {
         self.row
     }
@@ -102,15 +128,15 @@ impl Choosing {
             return;
         }
         self.row = Some(row);
+        self.is_own = true;
         self.table_open |= matches!(row, Row::Format(_));
     }
 
-    /// `row` has turned out not to be available, as `offer` says by now.
-    /// Nothing takes its place: that would be a choice nobody made.
-    pub(super) fn bar(&mut self, row: Row) {
-        if self.row == Some(row) {
-            self.row = None;
-        }
+    /// The chosen row has turned out not to be available. Nothing takes its
+    /// place: that would be a choice nobody made.
+    pub(super) fn choose_nothing(&mut self) {
+        self.row = None;
+        self.is_own = true;
     }
 
     /// The rows in sight that can be chosen: those of the table count while
@@ -147,6 +173,7 @@ impl Choosing {
         };
         if let Some(row) = rows.get(next) {
             self.row = Some(*row);
+            self.is_own = true;
         }
     }
 
@@ -156,10 +183,12 @@ impl Choosing {
     /// chosen, until the table opens again.
     pub(super) fn toggle_table(&mut self, offer: &Offer, default: Preset) {
         self.table_open = !self.table_open;
-        if self.table_open {
-            self.row = self.row.or_else(|| first_row(offer, default));
-        } else if matches!(self.row, Some(Row::Format(_))) {
+        if self.table_open && self.row.is_none() {
+            self.row = first_row(offer, default);
+            self.is_own = false;
+        } else if !self.table_open && matches!(self.row, Some(Row::Format(_))) {
             self.row = first_row(offer, default).filter(|row| matches!(row, Row::Preset(_)));
+            self.is_own = false;
         }
     }
 
@@ -207,6 +236,22 @@ impl Choosing {
         videos
             .filter(|(video, ticked)| !**ticked && video.reason.is_none())
             .filter_map(|(video, _)| video.item)
+            .collect()
+    }
+
+    /// Those that are wanted, and can be had with another preset but not with
+    /// this one: their items, and why.
+    pub(super) fn lacking(&self, offer: &Offer, preset: Preset) -> Vec<(usize, Reason)> {
+        let Some(at) = offer.presets.iter().position(|p| p.preset == preset) else {
+            return Vec::new();
+        };
+        let videos = offer.videos().iter().zip(&self.ticked);
+        videos
+            .filter(|(video, ticked)| **ticked && video.reason.is_none())
+            .filter_map(|(video, _)| {
+                let reason = video.fits.get(at)?.reason.clone()?;
+                Some((video.item?, reason))
+            })
             .collect()
     }
 

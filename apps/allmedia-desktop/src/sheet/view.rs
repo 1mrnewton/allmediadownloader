@@ -203,6 +203,20 @@ impl FormatSheet {
         formats.map(|format| format.format.to_string()).collect()
     }
 
+    /// What each preset gives, or why it can't be had.
+    pub(crate) fn presets_said(&self) -> Vec<(String, Option<Reason>)> {
+        let presets = self.offer.presets.iter();
+        let said = |offered: &PresetOffer| (offered.facts.to_string(), offered.reason.clone());
+        presets.map(said).collect()
+    }
+
+    /// Why each format can't be had, if it can't, by its id.
+    pub(crate) fn formats_said(&self) -> Vec<(String, Option<Reason>)> {
+        let formats = self.offer.formats().iter();
+        let said = |format: &FormatOffer| (format.id.clone(), format.reason.clone());
+        formats.map(said).collect()
+    }
+
     /// Why each of several videos can't be ticked now.
     pub(crate) fn reasons(&self) -> Vec<Option<Reason>> {
         let videos = 0..self.offer.videos().len();
@@ -327,6 +341,30 @@ impl FormatSheet {
         cx.notify();
     }
 
+    /// More is known of what is offered: what a quality gives, or that it
+    /// can't be had. Nothing that the user did is undone, unless it was to
+    /// choose something that turns out not to be there.
+    pub(crate) fn refine(&mut self, offer: Offer, cx: &mut Context<Self>) {
+        let before = self.chosen.row();
+        self.chosen = self.chosen.refined(&self.offer, &offer, self.default);
+        self.offer = offer;
+        if self.offer.lacks_ffmpeg() {
+            if self.message != Some(Message::NeedsFfmpeg) {
+                self.set_message(Some(Message::NeedsFfmpeg), cx);
+            }
+        } else if self.message == Some(Message::NeedsFfmpeg) {
+            self.set_message(None, cx);
+        }
+        // What is chosen instead may be out of sight.
+        self.to_reveal |= self.chosen.row() != before;
+        cx.notify();
+    }
+
+    /// Whether it asks about several videos or files.
+    pub(crate) fn is_for_several(&self) -> bool {
+        self.offer.is_for_several()
+    }
+
     /// The picture of the video has come, or is another one.
     pub(crate) fn set_picture(&mut self, file: Option<Arc<Path>>, cx: &mut Context<Self>) {
         if self.offer.picture != file {
@@ -368,8 +406,21 @@ impl FormatSheet {
         cx: &mut Context<Self>,
     ) {
         let has_moved_on = self.chosen.choice(&self.offer).as_ref() != Some(choice);
-        if let Some(row) = self.offer.bar(choice, reason) {
-            self.chosen.bar(row);
+        self.refuse_sent(choice, reason, text, has_moved_on, cx);
+    }
+
+    /// The same, where the sheet itself can't tell whether the user has chosen
+    /// something else since: it was for several videos then.
+    pub(crate) fn refuse_sent(
+        &mut self,
+        choice: &Choice,
+        reason: Reason,
+        text: impl Into<SharedString>,
+        has_moved_on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.offer.bar(choice, reason) && !has_moved_on {
+            self.chosen.choose_nothing();
         }
         if self.offer.lacks_ffmpeg() {
             // Another one is of no use.
@@ -404,6 +455,18 @@ impl FormatSheet {
     /// One that can't be had with what is chosen is not among them.
     pub(crate) fn unwanted(&self) -> Vec<usize> {
         self.chosen.unwanted(&self.offer)
+    }
+
+    /// The videos that are wanted and can't be had with this preset, but with
+    /// another one, by their items.
+    pub(crate) fn lacking(&self, preset: Preset) -> Vec<(usize, Reason)> {
+        self.chosen.lacking(&self.offer, preset)
+    }
+
+    /// The preset that is chosen now.
+    pub(crate) fn preset_chosen(&self) -> Option<Preset> {
+        let at = self.chosen.preset()?;
+        Some(self.offer.presets.get(at)?.preset)
     }
 
     /// These of several videos can't be had with this preset, each for its

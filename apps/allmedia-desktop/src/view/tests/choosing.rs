@@ -23,7 +23,7 @@ use gpui::{FocusHandle, MouseDownEvent, MouseUpEvent, Point};
 
 use super::{super::needs::tests::only, *};
 use crate::{
-    sheet::{Choice, FormatSheet, Message, Preset},
+    sheet::{Choice, FormatSheet, Message, Preset, Reason},
     theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
 };
 
@@ -208,6 +208,12 @@ pub(super) fn media(page: &Url, formats: Vec<Format>) -> MediaInfo {
     }
 }
 
+/// The playlist of a stream that is protected.
+const PROTECTED: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+    #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",\
+    KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"\n\
+    #EXTINF:4,\n0.ts\n#EXT-X-ENDLIST\n";
+
 /// Where a server was that is gone.
 fn dead_link(path: &str) -> Url {
     // Nobody listens there once this is closed.
@@ -218,7 +224,7 @@ fn dead_link(path: &str) -> Url {
 
 /// The stream the core is tested with, served at `/film.mpd`, as an extractor
 /// lists it: two pictures, said to be this high, and a sound.
-fn film(server: &Server, heights: [u32; 2]) -> [Format; 3] {
+pub(super) fn film(server: &Server, heights: [u32; 2]) -> [Format; 3] {
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/allmedia-core");
     for file in fs::read_dir(core.join("tests/fixtures/dash")).unwrap() {
         let file = file.unwrap();
@@ -276,7 +282,7 @@ impl Screen<'_> {
     }
 
     /// Adds a link of the site as the browser does: without the link field.
-    fn hand_over(&mut self, video: &str) -> JobId {
+    pub(super) fn hand_over(&mut self, video: &str) -> JobId {
         let core = self.read_core();
         let request = AddRequest {
             ask: Ask::Always,
@@ -340,6 +346,13 @@ impl Screen<'_> {
         });
         assert_eq!(heading, format!("{count} videos"));
         (sheet, names)
+    }
+
+    /// The core has said what can be had of what the open sheet is for.
+    pub(super) fn until_told(&mut self) {
+        self.until("the core's word", |view| {
+            view.choosing.is_open() && !view.choosing.is_asking()
+        });
     }
 
     fn until_some_sheet(&mut self) -> Entity<FormatSheet> {
@@ -442,7 +455,7 @@ impl Screen<'_> {
         }
     }
 
-    fn read_core(&self) -> CoreHandle {
+    pub(super) fn read_core(&self) -> CoreHandle {
         self.view.read_with(self.cx, |view, _| view.core.clone())
     }
 }
@@ -970,19 +983,23 @@ fn what_the_core_refuses_is_marked_and_another_is_picked(cx: &mut TestAppContext
     let ground = Ground::new("choose-refused");
     let site = Site::new(&ground.server);
     let whole = ground.server.add_file("/low.mp4", 60_000, "\"v1\"");
-    let part = |id: &str, kind| Format {
-        kind,
-        ..format(id, 1080, &ground.server.url_for("/high.mp4"))
-    };
-    // Nothing here can take a stream.
+    let protected = PROTECTED.into();
+    ground.server.add_body("/high.m3u8", protected, "\"v1\"");
+    // The core can't say of each format whether it can be had before this
+    // has answered.
+    let [slow, ..] = film(&ground.server, [240, 144]);
+    let gate = ground.server.hold("/film.mpd", 0);
     site.offer(vec![
         Format {
             protocol: Protocol::Hls,
-            ..part("stream", FormatKind::Muxed)
+            ..format("stream", 1080, &ground.server.url_for("/high.m3u8"))
         },
         format("low", 360, &ground.server.url_for("/low.mp4")),
+        slow,
     ]);
-    let config = site.config(&ground);
+    let mut config = site.config(&ground);
+    config.media = None;
+    config.net.retry.max_attempts = 1;
     let mut screen = open_on(ground, config, cx);
     screen.paste("talk");
     let sheet = screen.until_sheet("talk");
@@ -999,6 +1016,7 @@ fn what_the_core_refuses_is_marked_and_another_is_picked(cx: &mut TestAppContext
         panic!("the keys never came to it");
     };
     step_to_stream(&mut screen);
+    assert!(screen.read(|view| view.choosing.is_asking()));
     screen.keys("enter");
     let end = Instant::now() + PATIENCE;
     while sheet
@@ -1012,6 +1030,13 @@ fn what_the_core_refuses_is_marked_and_another_is_picked(cx: &mut TestAppContext
     assert!(said.unwrap().ends_with("Pick another one."));
     assert_eq!(sheet.read_with(screen.cx, |sheet, _| sheet.chosen()), None);
     assert_eq!(screen.state(id), Some("Choose quality"));
+    // The core is asked for the rest again, and what it says chooses nothing
+    // either.
+    gate.open();
+    screen.until_told();
+    assert_eq!(sheet.read_with(screen.cx, |sheet, _| sheet.chosen()), None);
+    let said = sheet.read_with(screen.cx, |sheet, _| sheet.message_text());
+    assert!(said.unwrap().ends_with("Pick another one."));
     screen.keys("down enter");
     assert!(screen.file(id) == *whole);
 }
@@ -1073,14 +1098,10 @@ fn no_sheet_opens_for_what_cannot_be_downloaded_at_all(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn streams_that_all_turn_out_protected_fail_in_their_row(cx: &mut TestAppContext) {
-    const PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
-        #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",\
-        KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"\n\
-        #EXTINF:4,\n0.ts\n#EXT-X-ENDLIST\n";
     let ground = Ground::new("choose-protected-streams");
     let stream = |id: &str, kind| {
         let path = format!("/{id}.m3u8");
-        ground.server.add_body(&path, PLAYLIST.into(), "\"v1\"");
+        ground.server.add_body(&path, PROTECTED.into(), "\"v1\"");
         Format {
             kind,
             protocol: Protocol::Hls,
@@ -1160,11 +1181,11 @@ fn every_quality_of_a_manifest_can_be_chosen(cx: &mut TestAppContext) {
         screen.paste(video);
         let sheet = screen.until_sheet(video);
         let id = screen.until_waits(video);
+        screen.until_told();
         let (offered, facts) =
             sheet.read_with(screen.cx, |sheet, _| (sheet.offered(), sheet.facts()));
         assert_eq!(offered.len(), 4, "{offered:?}");
-        // Nobody has said yet what sound alone becomes.
-        assert_eq!(facts, ["1080p · MP4", "720p · MP4", "1080p · MP4", ""]);
+        assert_eq!(facts, ["1080p · MP4", "720p · MP4", "1080p · MP4", "M4A"]);
         screen.keys(keys);
         let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
         assert_eq!(chosen, Some(Choice::Preset(preset)));
@@ -1202,7 +1223,9 @@ fn a_server_that_does_not_answer_is_waited_for_once(cx: &mut TestAppContext) {
     // For a sheet that opens by itself.
     screen.paste("talk");
     screen.until_sheet("talk");
-    assert_eq!(asked(), 1);
+    screen.until_told();
+    // Once before it, and once more while it is open.
+    assert_eq!(asked(), 2);
     screen.keys("escape");
     screen.until("the row to go", |view| view.list.rows().is_empty());
 
@@ -1210,17 +1233,19 @@ fn a_server_that_does_not_answer_is_waited_for_once(cx: &mut TestAppContext) {
     screen.write("the next link");
     screen.hand_over("later");
     let id = screen.until_waits("later");
-    assert_eq!(asked(), 2);
+    assert_eq!(asked(), 3);
     screen.click("choose later");
     screen.until_sheet("later");
-    assert_eq!(asked(), 2);
+    screen.until_told();
+    assert_eq!(asked(), 4);
     screen.keys("escape");
     screen.until("the sheet to close", |view| !view.choosing.is_open());
     // Whoever comes back to it wants to know whether it answers by now.
     assert_eq!(screen.state(id), Some("Choose quality"));
     screen.click("choose later");
     screen.until_sheet("later");
-    assert_eq!(asked(), 3);
+    screen.until_told();
+    assert_eq!(asked(), 6);
 }
 
 #[gpui::test]
@@ -1280,9 +1305,10 @@ fn a_manifest_beside_a_stream_on_a_dead_server_can_be_chosen(cx: &mut TestAppCon
     screen.paste("talk");
     let sheet = screen.until_sheet("talk");
     let id = screen.until_waits("talk");
+    screen.until_told();
+    // The most compatible is the stream as well.
     let offered = sheet.read_with(screen.cx, |sheet, _| sheet.offered());
-    let all_but_the_best = [Preset::UpTo(720), Preset::Compatible, Preset::Audio];
-    assert_eq!(offered, all_but_the_best);
+    assert_eq!(offered, [Preset::UpTo(720), Preset::Audio]);
     let chosen = sheet.read_with(screen.cx, |sheet, _| sheet.chosen());
     assert_eq!(chosen, Some(Choice::Preset(Preset::UpTo(720))));
     screen.keys("enter");
@@ -2034,8 +2060,11 @@ fn those_that_are_refused_say_why_in_the_sheet_they_share(cx: &mut TestAppContex
     screen.add_together(&site, &["one", "whole", "two", "unwanted"], &[]);
     let (sheet, _) = screen.until_shared(4);
     let ids = ["one", "whole", "two", "unwanted"].map(|name| screen.until_waits(name));
-    screen.click("preset 1");
+    screen.until_told();
+    // It can be unticked only while it can be had.
+    screen.click("preset 3");
     screen.click("video 3");
+    screen.click("preset 1");
     screen.keys("enter");
     screen.file(ids[1]);
     let look = |screen: &mut Screen| {
@@ -2057,7 +2086,8 @@ fn those_that_are_refused_say_why_in_the_sheet_they_share(cx: &mut TestAppContex
         (sheet.videos_named(), sheet.reasons())
     });
     assert_eq!(names, ["one", "two", "unwanted"]);
-    assert_eq!(whys.iter().filter(|why| why.is_some()).count(), 2);
+    // The last can't be had in this quality either.
+    assert!(whys.iter().all(|why| *why == Some(Reason::NeedsFfmpeg)));
     for id in [ids[0], ids[2], ids[3]] {
         assert_eq!(screen.state(id), Some("Choose quality"));
     }
